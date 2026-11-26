@@ -93,11 +93,20 @@ if os.environ.get('USAGE_RESTART_MODE') == 'missing_result':
         if any(isinstance(m.get('content'), str) and m['content'].startswith(probe.CONTINUE_PREFIX)
                for m in body.get('messages', []) if m['role'] == 'user'):
             self.server.requests.append(body)
-            value = json.dumps({'id': 'missing-result', 'choices': [{'index': 0,
-                'message': {'role': 'assistant', 'content': 'injected result-writer death'}, 'finish_reason': 'stop'}],
-                'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}).encode()
+            choice = {'index': 0, 'message': {'role': 'assistant', 'content': 'injected result-writer death'},
+                      'finish_reason': 'stop'}
+            content_type = 'application/json'
+            if body.get('stream'):
+                choice['delta'] = choice.pop('message')
+                value = ('data: ' + json.dumps({'id': 'missing-result', 'object': 'chat.completion.chunk',
+                    'choices': [choice], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}})
+                    + '\n\ndata: [DONE]\n\n').encode()
+                content_type = 'text/event-stream'
+            else:
+                value = json.dumps({'id': 'missing-result', 'choices': [choice],
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}).encode()
             self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(value)))
             self.end_headers()
             self.wfile.write(value)
