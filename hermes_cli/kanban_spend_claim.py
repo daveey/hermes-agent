@@ -53,6 +53,14 @@ def claim_check(conn, task_id):
         from hermes_cli.kanban_usage_ingress_schema import pending as ingress_pending
         if ingress_pending(conn, task_id):
             return refuse('usage_accounting_pending')
+        from hermes_cli.kanban_usage_custody import shadow_pending
+        import sqlite3
+        from hermes_state_runtime import RuntimeStoreError
+        try:
+            if shadow_pending(conn, task_id):
+                return refuse('usage_accounting_pending')
+        except (sqlite3.Error, OSError, RuntimeStoreError, ValueError, TypeError):
+            return refuse('usage_accounting_unavailable')
         from hermes_cli.kanban_usage_accounting import enforced
         if dispositions.present(conn, task_id):
             if home is None:

@@ -112,11 +112,11 @@ def _seal_check(conn, change, seal, value, run):
     return None
 
 
-def classify(conn, change):
+def classify(conn, change, *, check_existing=True):
     """Return typed refusal or local run FK; pending_sync never supplies custody."""
     try:
         value = _payload(change.fields.get('payload'))
-        old = _existing(conn, change, value)
+        old = _existing(conn, change, value) if check_existing else None
         if old:
             return old, None
         if not change.origin_gateway or not change.uid or change.op != 'upsert':
@@ -210,6 +210,9 @@ def retain(conn, change, reason):
     if prior is not None:
         if tuple(prior) != (wire, task, run_uid):
             raise RuntimeStoreError('usage_retention_identity_conflict')
+        if reason != 'dependency':
+            from hermes_cli.kanban_usage_ingress_schema import diagnose
+            diagnose(conn, key, reason, int(time.time()))
         return  # first observation and its timestamp are immutable
     conn.execute('''INSERT OR IGNORE INTO usage_sync_retained
         (origin,event_uid,wire_digest,task_id,run_uid,wire,reason,observed_at) VALUES(?,?,?,?,?,?,?,?)''',
@@ -244,16 +247,15 @@ def projection(conn, change):
 def replay(conn, apply_one, own, result):
     """Writer-bound dependency retries; originals and replay markers commit together."""
     from hermes_cli.kanban_db_sync import RemoteChange
-    rows = conn.execute('''SELECT r.origin,r.event_uid,r.wire_digest,r.wire FROM usage_sync_retained r
-        LEFT JOIN usage_sync_replayed p USING(origin,event_uid,wire_digest)
-        WHERE r.reason='dependency' AND p.event_uid IS NULL ORDER BY r.rowid''').fetchall()
-    for origin, uid, wire_digest, wire in rows:
+    from hermes_cli.kanban_usage_ingress_schema import unresolved
+    rows = [row for row in unresolved(conn) if row[4] == 'dependency']
+    for origin, uid, wire_digest, wire, _ in rows:
         change = RemoteChange(**json.loads(wire))
         reason, _ = classify(conn, change)
         if reason in ('dependency',):
             continue
         if reason is not None and reason != 'duplicate':
-            # Keep original dependency unresolved and append typed conflict.
+            # Keep the first observation and append a restrictive diagnosis.
             retain(conn, change, reason)
             continue
         if reason != 'duplicate':

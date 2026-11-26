@@ -917,6 +917,8 @@ def open_shadow(slug: str, gateway: str) -> sqlite3.Connection:
         quarantine.restore(conn, quarantine.load_rebuild(path), path)
         from hermes_cli import kanban_review_relation_recovery as reviews
         reviews.restore(conn, reviews.load(path, slug))
+        from hermes_cli import kanban_usage_custody as usage_custody
+        usage_custody.recover(conn, path)
         cleanup.pop_all()
         return conn
 
@@ -956,6 +958,8 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             before_rebuild(replica)
             reviews.save(replica, path, slug, stop_unfreeze=repair_stop)
             quarantine.save_rebuild(replica, path)
+            from hermes_cli import kanban_usage_custody as usage_custody
+            usage_custody.save_rebuild(replica, path)
             stack.close()
             invalidate(path)  # must close the pooled descriptor BEFORE unlinking its database
             path.unlink(missing_ok=True)
@@ -1026,12 +1030,15 @@ def _sync_board_locked(slug: str, path: Path, hub: Hub, gateway: str) -> RoundRe
         refuse_if_schema_ahead(live)  # before pull/repair: an older core must not act on a newer board [daveey]
         ensure_identity(live, slug, gateway)
         from hermes_cli import kanban_sync_quarantine as quarantine
+        from hermes_cli import kanban_usage_custody as usage_custody
         # An earlier round may have committed a quarantine before a later page
         # failed. Copy that safety state before sending anything this round.
         replica_path = shadow_path(slug)
-        if replica_path.exists() and quarantine.file_holds(replica_path):
+        if replica_path.exists():
             with connection(replica_path, lambda: open_shadow(slug, gateway)) as replica:
-                quarantine.adopt(replica, live)
+                usage_custody.adopt(replica, live)
+                if quarantine.file_holds(replica_path):
+                    quarantine.adopt(replica, live)
         # Send before pulling as well as after: a pull backlog never holds local edits back (9 h, t_01a1d36ddcea59fe).
         # Safe: the Board merges on base_version + field HLC, an acked task's sync_version fences off older feed
         # copies of it, and rejections are resolved here as after the pulls. A failed send never stops the pulls
@@ -1045,8 +1052,9 @@ def _sync_board_locked(slug: str, path: Path, hub: Hub, gateway: str) -> RoundRe
             _log.info("kanban sync: %s push before the pull failed (%s); pulling anyway", slug, exc)
         from hermes_cli.kanban_sync_apply_budget import round_pushes
         from hermes_cli.kanban_sync_apply_receipts import delivery_target
-        with delivery_target(live), round_pushes(live, hub, slug, gateway, mode, result, evidence), quarantine.mirroring(live), _pulled_replica(slug, hub, gateway) as (replica, pulled, rebuilt):
+        with delivery_target(live), round_pushes(live, hub, slug, gateway, mode, result, evidence), quarantine.mirroring(live), usage_custody.mirroring(live), _pulled_replica(slug, hub, gateway) as (replica, pulled, rebuilt):
             quarantine.adopt(replica, live)
+            usage_custody.adopt(replica, live)
             quarantine.notify(live, slug)  # one hub card per new receipt (kanban_sync_quarantine_notice); never raises
             result.pulled = pulled
             result.behind = pulled.more

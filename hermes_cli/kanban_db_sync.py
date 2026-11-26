@@ -1378,11 +1378,12 @@ def apply_remote_changes(
     result = ApplyResult(cursor=new_cursor, local_pending_wins=local_pending_wins)
     from hermes_cli import kanban_containment_replica as containment
     from hermes_cli.kanban_sync_apply_budget import check_budget, transaction_budget
+    from hermes_cli.kanban_usage_custody import page_fence
     from hermes_cli import kanban_home_feed as home_feed
     home_active = home_feed.active(conn)
     containment.prepare_apply(conn, [ch for ch in changes if not home_feed.blocked(conn, ch)]
                               if home_active else changes)
-    with page_writer(conn, (*SYNCED_TABLES, "kanban_sync_outbox", "kanban_sync_state"),
+    with page_fence(conn), page_writer(conn, (*SYNCED_TABLES, "kanban_sync_outbox", "kanban_sync_state"),
                      cache=bool(changes) and keep is None, allow_nested=allow_nested), transaction_budget(conn):
         result.revision_before = _repair_revision(conn)
         # Serialize with set_mode(off): a feed fetched before detach must not

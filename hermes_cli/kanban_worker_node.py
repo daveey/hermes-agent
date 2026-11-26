@@ -549,6 +549,9 @@ def import_cards(conn: sqlite3.Connection, replica: sqlite3.Connection, ids: Ite
     from hermes_cli import kanban_containment_replica as containment
     from hermes_cli.kanban_containment_lifecycle import ContainmentRefused
     _IMPORT_REFUSALS.clear()
+    from hermes_cli import kanban_usage_custody as usage_custody
+    ids = list(ids)
+    usage_custody.adopt(replica, conn, ids)
     changes: list[sync.RemoteChange] = []
     done: list[str] = []
     for tid in ids:
