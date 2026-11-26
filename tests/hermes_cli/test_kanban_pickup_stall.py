@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_worker_node as wn
+from hermes_cli.kanban_usage_protocol import register
 from tests.hermes_cli import test_kanban_worker_node as support
 
 WORKER, HUB = support.WORKER, support.HUB
@@ -42,6 +43,7 @@ def _age(worker, tid, seconds):
     """Make the replica say the card became ready ``seconds`` ago (the Board's ``ready_since`` and creation)."""
     path = wn._replica_path(worker.conn)
     with sqlite3.connect(path) as replica:
+        register(replica)
         replica.execute("UPDATE tasks SET ready_since = COALESCE(ready_since, created_at * 1000) - ?, "
                         "created_at = created_at - ? WHERE id = ?", (seconds * 1000, seconds, tid))
 
@@ -561,6 +563,7 @@ def _moved_onto(hub, worker, tid, ago, to=WORKER, kind="moved"):
     hub.round()
     worker.round()
     with sqlite3.connect(wn._replica_path(worker.conn)) as replica:
+        register(replica)
         n = replica.execute("UPDATE task_events SET created_at = created_at - ? WHERE task_id = ? AND kind = ?",
                             (ago, tid, kind)).rowcount
     assert n == 1
@@ -606,6 +609,7 @@ def test_a_move_older_than_ready_since_or_naming_another_machine_does_not_restar
     _moved_onto(hub, worker, tid, 5000)  # pinned here long before it last became ready
     _age(worker, tid, 700)
     with sqlite3.connect(wn._replica_path(worker.conn)) as rw:  # newer events that are not a move onto WORKER
+        register(rw)
         for kind, labels in (("moved", ["machine:worker-9"]), ("skipped_unplaceable", [f"machine:{WORKER}"])):
             rw.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, "
                        "CAST(strftime('%s','now') AS INTEGER))", (tid, kind, json.dumps({"runs_on": labels})))

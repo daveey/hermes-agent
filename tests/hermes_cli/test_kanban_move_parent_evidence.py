@@ -193,6 +193,8 @@ def test_refresh_reads_status_and_result_in_one_snapshot(moved_parent, monkeypat
     def change_between_reads(live, replica, wanted, scoped=None):
         other = sqlite3.connect(path, isolation_level=None)
         try:
+            from hermes_cli.kanban_usage_protocol import register
+            register(other)
             other.execute("BEGIN IMMEDIATE")
             other.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent,))
             other.execute("UPDATE task_runs SET outcome = 'crashed' WHERE task_id = ?", (parent,))

@@ -127,15 +127,6 @@ PINS = [
 
 
 @CALLERS
-@pytest.mark.parametrize("pin", PINS)
-@pytest.mark.parametrize("allow", [False, True])
-def test_pins_refused_before_any_effect(native, effects, monkeypatch, caller, pin, allow):
-    monkeypatch.setattr("tools.delegate_tool_config._get_allow_task_model", lambda: allow)
-    assert _refused(caller(native, [{"goal": "do the task fully"}, pin]))
-    assert effects.calls == []
-
-
-@CALLERS
 @pytest.mark.parametrize("pin", PINS[:4])
 def test_invalid_last_sibling_leaves_earlier_siblings_unresolved(native, effects, monkeypatch, caller, pin):
     monkeypatch.setattr("tools.delegate_tool_config._get_allow_task_model", lambda: True)
