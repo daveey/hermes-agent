@@ -50,7 +50,8 @@ from hermes_cli.kanban_usage_accounting import pending
 with closing(connect(board='owned')) as conn:
     rows = conn.execute('SELECT kind,payload FROM task_events ORDER BY id').fetchall()
     run = conn.execute('SELECT task_id,id FROM task_runs ORDER BY id DESC LIMIT 1').fetchone()
-    result = [json.loads(payload) for kind, payload in rows if kind == 'worker_result'][-1]
+    results = [json.loads(payload) for kind, payload in rows if kind == 'worker_result']
+    result = results[-1] if results else {}
     receipt = dict(adapters=sorted({json.loads(payload)['payload']['adapter'] for kind, payload in rows if kind == 'usage_request_started'}),
                    required_reservations=sum(kind == 'usage_worker_reserved' and json.loads(payload).get('required_protocol') == 2 for kind, payload in rows),
                    starts=sum(kind == 'usage_execution_started' for kind, _ in rows),
