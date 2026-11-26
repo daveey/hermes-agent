@@ -208,7 +208,8 @@ class _ReadOnlyBoard(sqlite3.Connection):
     :class:`BoardSchemaNotOwned` with the refusal line."""
 
     hermes_schema_refusal = ""
-    _SIGNS = ("readonly", "read-only", "has no column named", "no such column", "no such table")
+    _SIGNS = ("readonly", "read-only", "has no column named", "no such column", "no such table",
+              "no such function: hermes_usage_protocol")  # persistent write fence can fail during prepare, before RO
 
     def cursor(self, factory=sqlite3.Cursor):
         if not issubclass(factory, _ReadOnlyCursorMixin):

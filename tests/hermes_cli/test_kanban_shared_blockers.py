@@ -41,8 +41,8 @@ def test_operator_release_event_time(kanban_home, own_only, delta, expected, ide
         ms = int(time.time()) * 1000 + 500
         uid = lambda stamp, suffix: (_event_uid(stamp, suffix) if identity == "v7" else
                                     None if identity == "missing" else "00000000-0000-4000-8000-000000000001")
-        # Unsynced fixture schema has no transport columns.
-        conn.execute("ALTER TABLE task_events ADD COLUMN uid TEXT")
+        # Accounting guards declare nullable transport identity even when unsynced.
+        assert 'uid' in {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}
         # Keep the initial assertions older than the release, including their UUIDs.
         with kb.write_txn(conn):
             conn.execute("UPDATE task_events SET uid=NULL, created_at=?", (ms // 1000 - 10,))
@@ -60,7 +60,7 @@ def test_release_selects_latest_clock_not_latest_local_id(kanban_home, own_only)
     with kbc.connect_closing() as conn:
         target = _blocked_behind(conn, "target")
         assert kb.unblock_task(conn, target)
-        conn.execute("ALTER TABLE task_events ADD COLUMN uid TEXT")
+        assert 'uid' in {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}
         ms = int(time.time()) * 1000
         with kb.write_txn(conn):
             # All earlier assertions and the unblock share the same millisecond.
@@ -87,7 +87,7 @@ def test_backfilled_uid_orders_by_created_at(kanban_home, own_only, other_uid, b
         target = _blocked_behind(conn, "target")
         peer = _blocked_behind(conn, "peer")
         assert kb.unblock_task(conn, target)
-        conn.execute("ALTER TABLE task_events ADD COLUMN uid TEXT")
+        assert 'uid' in {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}
         older = int(time.time()) - 100
         newer = older + 5
         backfill_ms = (older + 60) * 1000 + 250     # stamped long after both events

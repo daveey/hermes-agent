@@ -148,7 +148,7 @@ def test_delayed_older_episode_does_not_replace_latest_open_owner(kanban_home, m
                              {"owner_task_id": first, "awaiting": RECORD, "reason": "late old delivery"})
             rows = conn.execute("SELECT id FROM task_events WHERE task_id=? AND kind=? ORDER BY id", (tid, kaw.ESCALATED_EVENT)).fetchall()
             if with_uid:
-                conn.execute("ALTER TABLE task_events ADD COLUMN uid TEXT")
+                assert 'uid' in {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}
                 # The older event arrives last. Both origin clocks share a second;
                 # UUID time, not local arrival or random UUID suffix, selects the successor.
                 for row, ms in zip(rows, (1, 9, 2), strict=True):

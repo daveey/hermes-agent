@@ -31,6 +31,8 @@ def _observed(worker, tid, ago, runs_on):
     payload = {"version": 1, "code": "reserved", "state": "assigned", "machine": WORKER,
                "lifecycle": {"runs_on": None if runs_on is None else json.dumps(runs_on), "run_count": 0}}
     with sqlite3.connect(wn._replica_path(worker.conn)) as rw:
+        from hermes_cli.kanban_usage_protocol import register
+        register(rw)
         rw.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'worker_queue_reason', ?, "
                    "CAST(strftime('%s','now') AS INTEGER) - ?)", (tid, json.dumps(payload), ago))
 
@@ -68,6 +70,8 @@ def test_observations_naming_this_machine_or_bad_payloads_do_not_restart_the_clo
     tid = _reserved_card(hub, worker)
     _observed(worker, tid, 30, [f"machine:{WORKER}"])
     with sqlite3.connect(wn._replica_path(worker.conn)) as rw:
+        from hermes_cli.kanban_usage_protocol import register
+        register(rw)
         rw.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'worker_queue_reason', "
                    "'not json', CAST(strftime('%s','now') AS INTEGER))", (tid,))
     replica = wn.open_replica(worker.conn)

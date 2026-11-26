@@ -63,6 +63,8 @@ def test_card_resumed_mid_gc_keeps_its_workspace(board, monkeypatch):
         if not resumed:
             other = sqlite3.connect(db, timeout=0.5, isolation_level=None)
             try:
+                from hermes_cli.kanban_usage_protocol import register
+                register(other)
                 for tid, tpath in tasks:
                     if tpath.exists():
                         other.execute("UPDATE tasks SET status='running' WHERE id=?", (tid,))

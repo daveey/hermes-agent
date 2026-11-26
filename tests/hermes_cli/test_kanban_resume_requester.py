@@ -90,6 +90,10 @@ def test_tick_creates_one_fresh_in_scope_requester_and_its_resume_applies(board,
     target = board["target"]
     with kbc.connect() as conn:
         park = rx._park_event_id(conn, target)
+        original_park = conn.execute('SELECT uid,payload FROM task_events WHERE id=?', (park,)).fetchone()
+        assert original_park['uid'] is None  # nullable transport schema does not backfill history
+        park_identity = json.loads(original_park['payload'])['_recovery_history_v1']['identity']
+        assert park_identity
         _tick(conn)
         _tick(conn)  # idempotent: one card per park
         cards = _recovery_cards(conn, target)
@@ -99,7 +103,7 @@ def test_tick_creates_one_fresh_in_scope_requester_and_its_resume_applies(board,
         assert (task.status, task.assignee, task.created_by) == ("ready", "default", rr.CREATED_BY)
         assert target in task.body and "kanban_supervisor_request" in task.body
         assert conn.execute("SELECT idempotency_key FROM tasks WHERE id = ?", (rec,)).fetchone()[0] == \
-            f"recovery:{target}:{park}"
+            f"recovery:{target}:{park_identity}"
         assert [e.payload for e in kb.list_events(conn, target) if e.kind == rr.EVENT] == [
             {"recovery_task_id": rec, "park_event_id": park}]
         # in scope (1 hop) and post-park by construction; every fence passes

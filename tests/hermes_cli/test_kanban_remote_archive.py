@@ -167,7 +167,7 @@ def test_archive_is_refused_with_the_holder_named_when_the_board_cannot_carry_a_
     tid = _running_on_worker(hub, worker, svc)
     hub.enter()
     for (name,) in hub.conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
-                                    "AND tbl_name = 'task_events'").fetchall():
+                                    "AND tbl_name = 'task_events' AND name GLOB 'kanban_sync_*'").fetchall():
         hub.conn.execute(f"DROP TRIGGER {name}")
     out = _tool("_handle_archive", {"task_id": tid})
     assert out.get("code") == "remote_live_lease" and out.get("holder") == WORKER, out
