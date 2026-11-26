@@ -136,6 +136,54 @@ def _load(conn, uid, home):
 
 
 def activate(conn, ratification_event_uid):
+    from hermes_cli.kanban_usage_native_source import Withdrawn
+    try:
+        return _activate(conn, ratification_event_uid)
+    except Withdrawn as exc:
+        # Recovery is a read-only, consistent committed-event snapshot. Native
+        # withdrawal never permits finishing an interrupted activation.
+        conn.execute('BEGIN')
+        try:
+            actor = _authority(conn)
+            value = _load(conn, ratification_event_uid, actor['gateway'])
+            if value['source_binding_sha256'] != exc.binding_sha256 or actor != value['ratifier']:
+                raise Refused('historical_ratification_source_changed') from None
+            committed = _committed(conn, value, ratification_event_uid, actor, int(time.time()))
+            if committed is None:
+                raise Refused('native_request_revision_changed') from None
+            return dict(committed, status='already_committed_authority_now_withdrawn', admission_authority=False)
+        finally:
+            conn.rollback()
+
+
+def _committed(conn, value, ratification_event_uid, actor, now):
+    selected = cert.ratification(value)
+    policy = digest(dict(ratification_id=value['ratification_id'], selected_sha256=value['selected_sha256'],
+                         expires_at=selection.EXPIRES))
+    existing = {}
+    for task in selected['tasks']:
+        for uid, raw, origin in _events(conn, task, cert.ACTIVATED):
+            old = _strict(raw.encode())
+            if old.get('certificate', {}).get('authority_kind') != value['authority_kind']:
+                continue
+            cert.activation(old, task, origin, actor['gateway'], now)
+            if (old.get('policy_id') != policy or task in existing or old['certificate'] != value
+                    or old['ratification_event_uid'] != ratification_event_uid):
+                raise Refused('historical_activation_conflict')
+            existing[task] = uid
+    audits = [(uid, _strict(raw.encode()), origin) for uid, raw, origin in _events(conn, TARGET.owner_task, cert.AUDIT)
+              if _strict(raw.encode()).get('policy_id') == policy]
+    if not existing and not audits:
+        return None
+    expected = dict(version=1, certificate=value, ratification_event_uid=ratification_event_uid,
+                    policy_id=policy, event_uids=existing, expires_at=selection.EXPIRES)
+    if (set(existing) != set(selected['tasks']) or len(audits) != 1
+            or audits[0][2] != actor['gateway'] or audits[0][1] != expected):
+        raise Refused('historical_activation_incomplete')
+    return dict(applied=False, policy_id=policy, event_uids=existing, audit_uid=audits[0][0])
+
+
+def _activate(conn, ratification_event_uid):
     if conn.in_transaction:
         raise Refused('historical_source_lock_order')
     actor = _authority(conn)
@@ -154,24 +202,11 @@ def activate(conn, ratification_event_uid):
         now = int(time.time())
         policy = digest(dict(ratification_id=value['ratification_id'], selected_sha256=value['selected_sha256'],
                              expires_at=selection.EXPIRES))
-        existing, outputs = {}, {}
-        for task in selected['tasks']:
-            for uid, raw, origin in _events(conn, task, cert.ACTIVATED):
-                old = _strict(raw.encode())
-                if old.get('certificate', {}).get('authority_kind') != value['authority_kind']:
-                    continue
-                cert.activation(old, task, origin, actor['gateway'], now)
-                if old.get('policy_id') != policy or task in existing:
-                    raise Refused('historical_activation_conflict')
-                existing[task] = uid
-        if existing:
-            audits = [(uid, raw, origin) for uid, raw, origin in _events(conn, TARGET.owner_task, cert.AUDIT)
-                      if _strict(raw.encode()).get('policy_id') == policy]
-            if (set(existing) != set(selected['tasks']) or len(audits) != 1
-                    or audits[0][2] != actor['gateway']):
-                raise Refused('historical_activation_incomplete')
+        outputs = {}
+        committed = _committed(conn, value, ratification_event_uid, actor, now)
+        if committed is not None:
             proof.validate_identity()
-            return dict(applied=False, policy_id=policy, event_uids=existing, audit_uid=audits[0][0])
+            return committed
         if now >= selection.EXPIRES:
             raise Refused('historical_policy_expired')
         for task, entries in selected['tasks'].items():

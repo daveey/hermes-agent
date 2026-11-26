@@ -118,6 +118,9 @@ async def _worker_request(connection, ref, params, *, operation):
     if operation == "persist" and isinstance(params.get("operation"), str) and params["operation"].startswith("delegation."):
         from gateway.session_worker_delegation import worker_delegation_request
         return await worker_delegation_request(connection, ref, params)
+    if operation == "persist" and params.get("operation") == "kanban.usage":
+        from gateway.session_worker_usage import worker_usage_request
+        return await worker_usage_request(connection, ref, params)
     if operation == "persist" and params.get("operation") == "child.reserve":
         from gateway.session_worker_child import worker_child_request
         return await worker_child_request(connection, ref, params)

@@ -16,6 +16,14 @@ from hermes_cli.kanban_selfwork_local_source import digest
 from hermes_cli.kanban_selfwork_exception import Refused, _strict
 
 
+class Withdrawn(Refused):
+    """Validated identical native evidence, now withdrawn; never write authority."""
+
+    def __init__(self, binding_sha256):
+        super().__init__('native_request_revision_changed')
+        self.binding_sha256 = binding_sha256
+
+
 class Evidence(dict):
     """Keep the reservation alive and recheck file identity immediately before commit."""
 
@@ -131,17 +139,19 @@ def _read(conn, namespace, oid, profile, install, task, choice_value, fingerprin
             or not isinstance(binding, dict) or set(binding) != {'digest', 'questionKey', 'scopeDigest'}
             or not all(isinstance(v, str) and v for v in binding.values())):
         raise Refused('native_operation_binding_mismatch')
-    _current(conn, namespace, row['session'], op, frozen)
     receipt = dict(destination='kanban_ask', board='default', task=task, operationId=oid, value=choice_value,
                    executionStarted=False, fingerprint=fingerprint)
     if op.get('receipt') != receipt:
         raise Refused('native_operation_receipt_mismatch')
     immutable = {k: op.get(k) for k in ('operationId', 'owner', 'requestId', 'revision', 'idempotencyKey',
                                        'decision', 'recordedAt', 'intent', 'provenance', 'binding')}
-    return dict(operation=op, snapshot=snapshot, receipt=receipt,
+    evidence = dict(operation=op, snapshot=snapshot, receipt=receipt,
                 binding_sha256=digest(dict(operation=immutable, projection=dict(projection))),
                 source=dict(install=install, profile=profile, session=row['session'],
                             requestId=op['requestId'], revision=op['revision']))
+    if _current(conn, namespace, row['session'], op, frozen):
+        raise Withdrawn(evidence['binding_sha256'])
+    return evidence
 
 
 def _choice(frozen, snapshot, intent, decision, value):
@@ -171,7 +181,8 @@ def _current(conn, namespace, session, op, frozen):
                     (namespace, op['requestId'], op['revision']), 'native_revision_missing_or_ambiguous')
     resolution = dict(choiceId=op['decision']['choiceId'], operationId=op['operationId'],
                       revision=op['revision'], recordedAt=op['recordedAt'])
-    if (current['revision'] != op['revision'] or current['state'] == 'withdrawn'
+    if (current['revision'] != op['revision']
             or _strict((current['resolution'] or 'null').encode()) != resolution
             or _strict(revision[0].encode()) != frozen):
         raise Refused('native_request_revision_changed')
+    return current['state'] == 'withdrawn'

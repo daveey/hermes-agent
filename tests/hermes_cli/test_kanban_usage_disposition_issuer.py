@@ -107,6 +107,51 @@ def test_status_recovers_committed_target_map_without_reissuing_after_withdrawal
     assert not hub.conn.in_transaction
 
 
+def test_activate_recovers_committed_withdrawal_without_authority_or_writes(issuance):
+    hub, selected, path, _ = issuance
+    ratified = issuer.ratify(hub.conn, selected)
+    active = issuer.activate(hub.conn, ratified['ratification_event_uid'])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE requests SET state='withdrawn'")
+    before = hub.conn.total_changes
+    recovered = issuer.activate(hub.conn, ratified['ratification_event_uid'])
+    assert recovered == dict(applied=False, policy_id=active['policy_id'],
+                            event_uids=active['event_uids'], audit_uid=active['audit_uid'],
+                            status='already_committed_authority_now_withdrawn', admission_authority=False)
+    assert hub.conn.total_changes == before
+    assert not hub.conn.in_transaction
+
+
+@pytest.mark.parametrize('corruption', ['missing_target', 'missing_audit', 'changed_map', 'changed_ratifier', 'changed_source'])
+def test_withdrawn_recovery_never_repairs_or_accepts_incomplete_commit(issuance, monkeypatch, corruption):
+    hub, selected, path, actor = issuance
+    ratified = issuer.ratify(hub.conn, selected)
+    active = issuer.activate(hub.conn, ratified['ratification_event_uid'])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE requests SET state='withdrawn'")
+    def change_source():
+        # Validated operation identity is part of the immutable source binding.
+        with sqlite3.connect(path) as native_conn:
+            op = json.loads(native_conn.execute('SELECT body FROM operations').fetchone()[0])
+            op['recordedAt'] = 'changed-time'
+            native_conn.execute('UPDATE operations SET body=?', (json.dumps(op),))
+    raw = hub.conn.execute('SELECT payload FROM task_events WHERE uid=?', (active['audit_uid'],)).fetchone()[0]
+    audit = dict(json.loads(raw), event_uids={})
+    mutations = dict(
+        missing_target=lambda: hub.conn.execute('DELETE FROM task_events WHERE uid=?', (next(iter(active['event_uids'].values())),)),
+        missing_audit=lambda: hub.conn.execute('DELETE FROM task_events WHERE uid=?', (active['audit_uid'],)),
+        changed_map=lambda: hub.conn.execute('UPDATE task_events SET payload=? WHERE uid=?', (json.dumps(audit), active['audit_uid'])),
+        changed_ratifier=lambda: monkeypatch.setattr(issuer, '_authority', lambda conn: dict(actor, session='other-chat')),
+        changed_source=change_source)
+    with kb.write_txn(hub.conn):
+        mutations[corruption]()
+    before = hub.conn.total_changes
+    with pytest.raises(Refused):
+        issuer.activate(hub.conn, ratified['ratification_event_uid'])
+    assert hub.conn.total_changes == before
+    assert not hub.conn.in_transaction
+
+
 def test_native_withdrawal_before_ratify_leaves_no_event(issuance):
     hub, selected, path, _ = issuance
     with sqlite3.connect(path) as conn:
