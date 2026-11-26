@@ -93,4 +93,6 @@ def record_restart_interruption(policy, checkpoint=None):
                 'claim_lock': context['claim_lock'],
                 **{k: checkpoint.get(k) for k in ('session_id', 'request_id', 'admission_id', 'cause')}},
                 run_id=context['run_id'])
+        from hermes_cli.kanban_usage_result import unsealed_fields
+        payload.update(unsealed_fields(conn, context) or {})
         kb._append_event(conn, task.id, 'worker_result', payload, run_id=context['run_id'])

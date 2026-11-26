@@ -91,10 +91,15 @@ def _scope(conn, binding, execution):
     return row
 
 
-def _current(conn, binding, execution, run):
+def _current(conn, binding, execution, run, *, action):
     task = conn.execute('SELECT status,current_run_id,claim_lock FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
-    if (task is None or tuple(task) != ('running', binding['run_id'], binding['claim_lock'])
-            or run[2] != 'running' or run[4] is not None):
+    live = (task is not None and tuple(task) == ('running', binding['run_id'], binding['claim_lock'])
+            and run[2] == 'running' and run[4] is None)
+    # Lifecycle tools finish the product before the model's final reply. The
+    # SAME adopted execution may finish that response, but no new execution can
+    # start on a closed run. Reclaim/release never authorizes another callback.
+    finishing = action != 'begin_execution' and run[2] == 'done' and run[4] is not None
+    if not live and not finishing and action != 'close_execution':
         _refuse('stale_kanban_claim')
     admitted = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                             (binding['task_id'], binding['run_id'])).fetchone()
@@ -182,7 +187,7 @@ def apply(conn, *, binding, execution, sequence, payload):
             return dict(old['result'], event_uid=uid)
     if own and sequence <= max(v['sequence'] for _, v in own):
         _refuse('usage_sequence_invalid')
-    _current(conn, binding, execution, run)
+    _current(conn, binding, execution, run, action=action)
     effect = _effect(inventory, own, action, payload, execution)
     result = dict(protocol=2, run_uid=run[0], **{k: effect[k] for k in ('execution_index', 'request_ordinal', 'request_count', 'usage', 'exact') if k in effect})
     value = dict(version=2, run_uid=run[0], claim_lock=binding['claim_lock'], execution=execution,

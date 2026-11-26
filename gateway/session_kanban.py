@@ -458,6 +458,8 @@ def _record_worker_result(context, code, last_output, failure=None, extra=None, 
             final_usage = (code == 0 and not (extra or {}).get('continuable') and all(
                 valid_counter(usage.get('usage', {}).get(key)) for key in
                 ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')))
+            from hermes_cli.kanban_usage_result import unsealed_fields
+            scoped_usage = unsealed_fields(conn, context)
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
@@ -466,6 +468,7 @@ def _record_worker_result(context, code, last_output, failure=None, extra=None, 
                  **usage,  # the event FK transports as immutable run_uid, never the payload's integer id
                  **(extra or {}), **refusal_fields(failure), **identity_fields,
                  'usage_final': final_usage, 'usage_no_turn': no_turn is True and agent is None,
+                 **(scoped_usage or {}),  # v2 never lends instance/session counters run authority
                  **({'death_proof_version': 1} if strict_death_proof else {})},
                 run_id=context['run_id'])
 
