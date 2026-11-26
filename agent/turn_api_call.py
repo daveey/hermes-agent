@@ -122,11 +122,26 @@ def perform_api_call(
                 adapter=f'main/{agent.provider}/{agent.api_mode}/stream', logical_id=api_request_id)
         from agent import relay_llm
         from agent.usage_execution import physical_call
+        from agent.client_lifecycle import ClientLifecycleMixin
+
+        # Only the built-in native dispatch graph delegates to the shared Messages
+        # seam. Custom transports still get the conservative outer opaque gap.
+        from run_agent import AIAgent
+        native_dispatch = (agent.api_mode == 'anthropic_messages' and
+            getattr(getattr(agent, '_interruptible_api_call', None), '__func__', None)
+            is AIAgent._interruptible_api_call and
+            getattr(getattr(agent, '_anthropic_messages_create', None), '__func__', None)
+            is ClientLifecycleMixin._anthropic_messages_create)
+        def invoke(request):
+            if native_dispatch:
+                from agent.usage_execution import owned_dispatch
+                return owned_dispatch(agent._interruptible_api_call, request)
+            return physical_call(agent._interruptible_api_call, request,
+                adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id)
 
         return relay_llm.execute(
             next_api_kwargs,
-            lambda request: physical_call(agent._interruptible_api_call, request,
-                adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id),
+            invoke,
             session_id=str(agent.session_id or ""),
             name=str(agent.provider or "provider"),
             model_name=str(agent.model or ""),

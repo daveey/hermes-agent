@@ -2591,19 +2591,23 @@ def _provider_outcome(response: Any, error: Optional[Exception], judged: list) -
     raise error
 
 
-def _provider_callback(create: Callable[[dict[str, Any]], Any], judged: list) -> Callable[[dict[str, Any]], Any]:
+def _provider_callback(create: Callable[[dict[str, Any]], Any], judged: list, *, owned=False) -> Callable[[dict[str, Any]], Any]:
     def call(request: dict[str, Any]) -> Any:
         judged.clear()
-        from agent.usage_execution import physical_call
-        return _provider_outcome(*_outcome(physical_call, create, request, adapter='auxiliary/sync/opaque'), judged)
+        from agent.usage_execution import physical_call, owned_dispatch
+        outcome = (_outcome(owned_dispatch, create, request) if owned else
+            _outcome(physical_call, create, request, adapter='auxiliary/sync/opaque'))
+        return _provider_outcome(*outcome, judged)
     return call
 
 
-def _provider_callback_async(create: Callable[[dict[str, Any]], Any], judged: list) -> Callable[[dict[str, Any]], Any]:
+def _provider_callback_async(create: Callable[[dict[str, Any]], Any], judged: list, *, owned=False) -> Callable[[dict[str, Any]], Any]:
     async def call(request: dict[str, Any]) -> Any:
         judged.clear()
-        from agent.usage_execution import physical_call_async
-        return _provider_outcome(*await _aoutcome(physical_call_async(create, request, adapter='auxiliary/async/opaque')), judged)
+        from agent.usage_execution import physical_call_async, owned_dispatch_async
+        outcome = (owned_dispatch_async(create, request) if owned else
+            physical_call_async(create, request, adapter='auxiliary/async/opaque'))
+        return _provider_outcome(*await _aoutcome(outcome), judged)
     return call
 
 
@@ -2624,8 +2628,12 @@ def _relay_sync_completion(
     task = relay_context.get("task")
     relay_context["stream_provider"] = provider or relay_context.get("provider")
     judged: list[_ClassifiedAttempt] = []
-    callback = _provider_callback(
-        create or (lambda request: _create_with_progress(client, request, task, provider=provider or "")), judged)
+    from agent.usage_anthropic import owns_auxiliary
+    built_in = lambda request: _create_with_progress(client, request, task, provider=provider or "")
+    # This exact built-in shim reaches the owned native Messages seam BEFORE it
+    # normalizes away cache fields. No custom create/client can select this path.
+    callback = _provider_callback(create or built_in, judged,
+        owned=create is None and owns_auxiliary(client))
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     # Isolate only the provider callback so the owning thread can unwind its lease/DB
     # transaction on hard cancel without touching the shared client.
@@ -2663,8 +2671,10 @@ async def _relay_async_completion(
     kwargs = prepare_chat_messages(client, kwargs)
     # Async twin of the seam default above (#98466).
     judged: list[_ClassifiedAttempt] = []
-    callback = _provider_callback_async(
-        create or (lambda request: _acreate_with_progress(client, request, provider=provider or "")), judged)
+    from agent.usage_anthropic import owns_auxiliary
+    built_in = lambda request: _acreate_with_progress(client, request, provider=provider or "")
+    callback = _provider_callback_async(create or built_in, judged,
+        owned=create is None and owns_auxiliary(client, asynchronous=True))
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
         return await callback(kwargs)

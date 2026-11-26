@@ -768,8 +768,9 @@ def buffer_anthropic_tool_input(api_kwargs: dict[str, Any], base_url: str | None
 class _UsageNormalizingStream:
     """Raw SSE iterator proxy that fills ``usage: null`` before the SDK accumulates it (#60683)."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, on_raw_event=None):
         self._inner = inner
+        self._on_raw_event = on_raw_event
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -779,6 +780,8 @@ class _UsageNormalizingStream:
         from anthropic.types import MessageDeltaUsage, Usage
         output_tokens = 0
         for event in self._inner:
+            if self._on_raw_event is not None:
+                self._on_raw_event(event)  # accounting BEFORE synthetic compatibility defaults
             etype = getattr(event, "type", None)
             if etype == "message_start":
                 message = getattr(event, "message", None)
@@ -794,7 +797,7 @@ class _UsageNormalizingStream:
             yield event
 
 
-def normalize_stream_usage(message_stream: Any) -> Any:
+def normalize_stream_usage(message_stream: Any, *, on_raw_event=None) -> Any:
     """Patch ``usage: null`` on raw SSE events before the SDK accumulates them.
 
     Anthropic-compatible providers (MiniMax) send ``usage: null`` on message_start and/or
@@ -803,7 +806,7 @@ def normalize_stream_usage(message_stream: Any) -> Any:
     raw = getattr(message_stream, "_raw_stream", None)
     if raw is None or not hasattr(raw, "__iter__"):
         return message_stream
-    message_stream._raw_stream = _UsageNormalizingStream(raw)
+    message_stream._raw_stream = _UsageNormalizingStream(raw, on_raw_event)
     return message_stream
 
 
@@ -820,10 +823,10 @@ def _is_stream_unavailable_error(exc: Exception) -> bool:
     return is_streaming_access_denied_error(exc)
 
 
-def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response):
+def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response, *, on_raw_event=None):
     """``messages.stream()`` -> final Message, ticking the best-effort callbacks."""
     with stream_fn(**{k: v for k, v in api_kwargs.items() if k != "stream"}) as stream:
-        stream = normalize_stream_usage(stream)  # MiniMax usage:null (#60683), same as the main turn
+        stream = normalize_stream_usage(stream, on_raw_event=on_raw_event)  # MiniMax usage:null (#60683)
         if callable(on_response):
             try:
                 on_response(getattr(stream, "response", None))
@@ -878,11 +881,13 @@ def create_anthropic_message(
     ``on_response(httpx_response)`` exposes headers the parsed Message drops (Nous Portal's
     ``x-nous-credits-*`` balance family)."""
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
+    from agent import usage_anthropic
     messages_api = getattr(client, "messages", None)
     stream_fn = getattr(messages_api, "stream", None)
     if prefer_stream and callable(stream_fn):
         try:
-            return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
+            return usage_anthropic.stream(client, api_kwargs, _stream_final_message,
+                log_prefix, on_stream_event, on_response)
         except TimeoutError:
             raise
         except Exception as exc:
@@ -891,4 +896,4 @@ def create_anthropic_message(
             logger.debug(
                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
             )
-    return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+    return usage_anthropic.create(client, api_kwargs)

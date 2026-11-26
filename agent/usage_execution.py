@@ -31,6 +31,7 @@ class _Execution:
 
 _CONTEXT: ContextVar[_Execution | None] = ContextVar('kanban_usage_execution', default=None)
 _NESTED: ContextVar[Any] = ContextVar('kanban_usage_physical_callback', default=None)
+_DISPATCH: ContextVar[tuple] = ContextVar('kanban_usage_owned_dispatch', default=())
 # One managed worker serves one turn. This restriction catches a thread which
 # forgot copy_context; it never supplies authority or a store to that thread.
 _required = 0
@@ -96,7 +97,7 @@ def managed_scope(frame, store):
     return execution_scope(store, protocol=frame['usage_protocol'])
 
 
-def _begin(adapter, logical_id, request):
+def _begin(adapter, logical_id, request, *, coverage='opaque'):
     state = _CONTEXT.get()
     if state is None:
         with _required_lock:
@@ -108,11 +109,49 @@ def _begin(adapter, logical_id, request):
             raise AccountingFatal('usage_execution_unavailable')
         if _NESTED.get() is request:
             return None, None
-        reply = _persist(state, dict(action='begin_request', adapter=adapter, logical_id=logical_id, coverage='opaque'))
+        reply = _persist(state, dict(action='begin_request', adapter=adapter, logical_id=logical_id, coverage=coverage))
         if type(reply.get('request_ordinal')) is not int or reply['request_ordinal'] < 1:
             state.poisoned = True
             raise AccountingFatal('usage_request_ack_required')
+        for witness in _DISPATCH.get():
+            witness['started'] = True
         return state, reply['request_ordinal']
+
+
+@contextmanager
+def _owned_dispatch_scope():
+    state = _CONTEXT.get()
+    if state is None:
+        with _required_lock:
+            if _required or _managed_required:
+                raise AccountingFatal('usage_context_missing')
+        yield
+        return
+    witness = {'started': False}
+    token = _DISPATCH.set((*_DISPATCH.get(), witness))
+    try:
+        with _callback_scope(state):
+            yield
+            if not witness['started']:
+                state.poisoned = True
+                raise AccountingFatal('usage_owned_dispatch_unmetered')
+    finally:
+        _DISPATCH.reset(token)
+
+
+def owned_dispatch(callback, request):
+    """Only built-in instrumented dispatch graphs may delegate their physical gaps.
+
+    If a wrapper/plugin silently bypasses the seam, never certify an empty set.
+    This is a local fail-closed witness, not a synthesized request or receipt.
+    """
+    with _owned_dispatch_scope():
+        return callback(request)
+
+
+async def owned_dispatch_async(callback, request):
+    with _owned_dispatch_scope():
+        return await callback(request)
 
 
 def _known(response):
@@ -146,13 +185,13 @@ def _observe(state, ordinal, response):
         _observe_usage(state, ordinal, _known(response), terminal=True)
 
 
-def _observe_usage(state, ordinal, known, *, terminal):
+def _observe_usage(state, ordinal, known, *, terminal, complete=False):
     if state is not None:
         with state.lock:
             if state.closed or state.poisoned:
                 raise AccountingFatal('usage_execution_unavailable')
             _persist(state, dict(action='observe_request', request_ordinal=ordinal,
-                                 usage=known, terminal=terminal, complete=False))
+                                 usage=known, terminal=terminal, complete=complete))
 
 
 @contextmanager
