@@ -118,7 +118,13 @@ def test_tick_creates_one_fresh_in_scope_requester_and_its_resume_applies(board,
         req = ksr.get_request(conn, out["request_id"])
         assert req["status"] == "done" and req["result"][0]["outcome"] == "applied", req
         assert kb.get_task(conn, target).status == "ready"
-        assert _via_resume(conn, target) == [{"via": rx.VIA, "request_id": out["request_id"], "by": rec}]
+        resumed = _via_resume(conn, target)
+        assert len(resumed) == 1
+        causal = resumed[0].pop('_recovery_history_v1')
+        import uuid
+        assert uuid.UUID(causal['identity']).version == 4
+        assert causal['predecessors'] == [park_identity]
+        assert resumed == [{"via": rx.VIA, "request_id": out["request_id"], "by": rec}]
         _tick(conn)
         assert _recovery_cards(conn, target) == [rec]  # released: no new card
 
