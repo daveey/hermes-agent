@@ -87,6 +87,8 @@ def _sqlite_connect(path: Path, *, check_same_thread: bool = True) -> sqlite3.Co
         register(conn)
         from hermes_cli.kanban_sync_writer_gate import register as register_writer
         register_writer(conn)
+        from hermes_cli.kanban_usage_protocol import register as register_usage_protocol
+        register_usage_protocol(conn)
     except BaseException:
         # A half-open connection would leak its fd AND leave a stale entry in the
         # connect_tracked registry (cleared only on close), permanently blocking
@@ -1067,6 +1069,8 @@ def apply_schema_steps(conn: sqlite3.Connection) -> None:
     # A native source-generation primitive, not an optional display-cache table:
     # replay it in the schema-owner reference too, so foreign cores cannot migrate it.
     kanban_governor_revision.install(conn)
+    from hermes_cli.kanban_usage_protocol import ensure_schema as ensure_usage_protocol
+    ensure_usage_protocol(conn)
 
 
 @contextlib.contextmanager
