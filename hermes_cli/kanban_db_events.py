@@ -37,8 +37,10 @@ def append_event(conn: sqlite3.Connection, task_id: str, kind: str, payload: dic
     now = int(time.time())
     payload = stamp_actionability(conn, task_id, kind, payload, now=now)
     stamped = stamp(conn, task_id, kind, payload, run_id)
-    cur = conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)", (
-        task_id, run_id, kind, json.dumps(stamped, ensure_ascii=False) if stamped else None, now))
+    from hermes_cli.kanban_usage_origin import local_origin
+    origin = local_origin(conn, kind)
+    cur = conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at, origin_gateway) VALUES (?, ?, ?, ?, ?, ?)", (
+        task_id, run_id, kind, json.dumps(stamped, ensure_ascii=False) if stamped else None, now, origin))
     if isinstance(payload, dict) and 'actionability_intent' in payload:
         from hermes_cli.kanban_actionability_intents import capture
         from hermes_cli import kanban_db_sync as sync
