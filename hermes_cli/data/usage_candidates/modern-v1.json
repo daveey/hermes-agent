@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "status": "proposed_not_ratified_not_activated",
+  "candidate_kind": "modern_failed_singleton_v1",
+  "implementation_owner": "t_01a2132ee05d1962",
+  "coordinator": "t_01a20e50e6d56778",
+  "acceptance_owner": "t_01a215be02ab25c2",
+  "original_request_id": "sw-6da53461a17f77646652e804900721ec3f9dd180001ddae22f1ec495eb51ac56",
+  "creator_scope_comment_uid": "01a215d7-6f83-755a-8566-e23f285968df",
+  "source_evidence_archive_sha256": "aecba973ac8180d228a70ab290efae17e92d5b0b7d18c0245ffbffa0e3c7bc68",
+  "exact_closed_run_cutoff": 1795658976,
+  "expires_at": 1795912700,
+  "tasks": {
+    "t_01a2157ddd663620": [
+      {
+        "run_uid": "01a2159d-503c-78ce-a005-7686cd800b9d",
+        "source_result_event_uid": "01a2159d-7ad8-7a4f-9e43-851d7a3be85c",
+        "original_source_gateway": "worker-a2",
+        "ended_at": 1795658976,
+        "observed_product_exit_code": 75,
+        "observed_usage_final": false,
+        "observed_usage_no_turn": false,
+        "classification": "UNKNOWN_with_partial_zero_observations",
+        "lower_bound": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0
+        }
+      }
+    ]
+  },
+  "native_ratification": null,
+  "scope_note": "One explicit task/run/source-event only. Source zeros are observed lower bounds, not exact usage or absence of auxiliary consumption. Original41 and separate92 stay unchanged; no future UID, broad failed-run exemption, new spend or authority inferred."
+}

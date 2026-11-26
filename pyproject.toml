@@ -748,6 +748,7 @@ include = [
 hermes_cli = [
   "observability/schemas/*.json",
   "data/*.json",
+  "data/usage_candidates/*.json",
   "local_runtime/*.json",
   "process_supervisor.sh",
 ]

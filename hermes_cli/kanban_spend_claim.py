@@ -17,6 +17,17 @@ def claim_check(conn, task_id):
 
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli import kanban_db_sync as sync
+    from hermes_cli import kanban_usage_disposition_eval as dispositions
+    from hermes_cli.kanban_selfwork_exception import Refused
+
+    # Configuration is prepared outside the board writer. A certificate arriving
+    # after this read refuses this attempt, rather than gaining a cached waiver.
+    home = None
+    if dispositions.present(conn, task_id):
+        try:
+            home = dispositions.configured_home()
+        except (ConfigBackendUnavailable, Refused):
+            pass
 
     def refuse(reason):
         sync.defer_claim(task_id, reason, sync.ORIGIN_LOCAL)
@@ -40,8 +51,25 @@ def claim_check(conn, task_id):
         if decision.pending(conn, task_id):
             return refuse("decision_pending")
         from hermes_cli.kanban_usage_accounting import enforced
-        if enforced(conn, task_id, accounting_cfg):
-            return refuse("usage_accounting_pending")
+        if dispositions.present(conn, task_id):
+            if home is None:
+                return refuse('historical_intake_home_unavailable')
+            from contextlib import nullcontext
+            import sqlite3
+            from hermes_cli import kanban_db as kb
+            try:
+                # Preflight may acquire a bounded writer snapshot; the actual
+                # ready/review CAS reuses its existing writer and re-evaluates.
+                with nullcontext() if conn.in_transaction else kb.write_txn(conn, no_retry=True):
+                    state = dispositions.evaluate(conn, task_id, home)
+                    if state.reason:
+                        return refuse(state.reason)
+                    if state.effective_pending:
+                        return refuse('usage_accounting_pending')
+            except (sqlite3.Error, Refused):
+                return refuse('historical_accounting_unavailable')
+        elif enforced(conn, task_id, accounting_cfg):
+            return refuse('usage_accounting_pending')
         lim = budget.card_limits(conn, task_id, board)
         if budget.over(budget.spend(conn, task_id), lim) is None:
             return replan_refused(conn, task_id)
