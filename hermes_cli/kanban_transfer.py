@@ -72,6 +72,8 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     from hermes_cli.kanban_containment_guard import inert_snapshot
+    from hermes_cli.kanban_usage_protocol import register
+    register(conn)  # Validate known fences; do not drop custody or authorize a summary.
     inert_snapshot(conn)
     conn.execute("DELETE FROM kanban_notify_subs")
     conn.execute(
