@@ -156,7 +156,8 @@ def enforced(conn, task_id, cfg=None):
     # Protocol-2 executions explicitly promise complete owner accounting. The
     # ordinary legacy observe policy cannot silently waive that prerequisite.
     modern = {r[0] for r in conn.execute("SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND "
-        "(kind IN ('usage_execution_started','usage_run_sealed') OR (kind='worker_result' AND json_valid(payload) "
+        "(kind IN ('usage_execution_started','usage_run_sealed') OR "
+        "(kind='usage_worker_reserved' AND json_valid(payload) AND json_type(payload,'$.required_protocol') IS NOT NULL) OR (kind='worker_result' AND json_valid(payload) "
         "AND json_type(payload,'$.usage_seal')='object'))", (task_id,))}
     strict = [rid for rid in runs if rid in modern]
     if mode != 'enforce':
@@ -187,6 +188,7 @@ def pending(conn, task_id):
     admitted = {r[0] for r in conn.execute(
         "SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND (kind IN "
         "('owner_admitted','worker_bound','usage_execution_started','usage_run_sealed') OR "
+        "(kind='usage_worker_reserved' AND json_valid(payload) AND json_type(payload,'$.required_protocol') IS NOT NULL) OR "
         "(kind='worker_result' AND json_valid(payload) AND json_type(payload,'$.usage_seal')='object'))",
         (task_id,))}
     unused, used, released_runs = set(), set(), set()

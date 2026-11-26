@@ -46,7 +46,8 @@ def _reduce(seal):
         execution = reservation['execution']
         journal.validate_execution(execution)
         key = execution['execution_id'], execution['generation']
-        if (set(reservation) != {'event_uid', 'version', 'run_uid', 'claim_lock', 'execution', 'owner_epoch', 'record_digest'}
+        if (set(reservation) - {'required_protocol'} != {'event_uid', 'version', 'run_uid', 'claim_lock', 'execution', 'owner_epoch', 'record_digest'}
+                or ('required_protocol' in reservation and (type(reservation['required_protocol']) is not int or reservation['required_protocol'] != 2))
                 or key in reserved or not journal._text(reservation['event_uid'])
                 or reservation['run_uid'] != seal['run_uid'] or reservation['claim_lock'] != seal['claim_lock']
                 or reservation['version'] != 2 or type(reservation['owner_epoch']) is not int
@@ -87,6 +88,15 @@ def _reduce(seal):
             exact = exact and any(identity == r['execution'] for r in reserved.values())
             if evidence['payload'].get('claim_lock') != seal['claim_lock']:
                 journal._refuse('usage_seal_binding_invalid')
+        elif evidence['kind'] == 'usage_execution_unknown':
+            value = evidence['payload']
+            reservation = next((r for r in reserved.values() if r['event_uid'] == value.get('reservation_uid')), None)
+            if (reservation is None or any(value.get(k) != reservation[k] for k in (
+                    'version', 'run_uid', 'claim_lock', 'execution', 'owner_epoch'))
+                    or value.get('reason') != 'owner_epoch_released' or value.get('record_digest') != digest({
+                        k: v for k, v in value.items() if k != 'record_digest'})):
+                journal._refuse('usage_seal_unknown_invalid')
+            exact = False
         else:
             journal._refuse('usage_seal_binding_invalid')
     exact = exact and kinds == {'owner_admitted', 'worker_bound'}
@@ -137,7 +147,7 @@ def build(conn, context):
     origin = journal._origin(conn)
     for uid, kind, raw, source in conn.execute(
             "SELECT uid,kind,payload,origin_gateway FROM task_events WHERE task_id=? AND run_id=? "
-            "AND kind IN ('worker_bound','owner_admitted') ORDER BY id", (task, run_id)):
+            "AND kind IN ('worker_bound','owner_admitted','usage_execution_unknown') ORDER BY id", (task, run_id)):
         if (source or origin) != origin:
             journal._refuse('usage_seal_binding_invalid')
         bindings.append(dict(uid=uid, kind=kind, payload=json.loads(raw)))

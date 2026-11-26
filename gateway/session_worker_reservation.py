@@ -102,6 +102,10 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
         scope = dict(profile_id=authority.profile_id, session_id=sid, execution_id=execution_id,
                      generation=generation, pid=pid, birth=birth, secret=secret)
         claim = admission_fingerprint(canonical_target=sid, payload=scope | {'principal': worker_subject or principal_id})
+        # The bootstrap pipe is still closed. Conserve explicit v2 intent on
+        # the board BEFORE the runtime assignment can commit or the child boot.
+        from gateway.session_worker_usage import reserve_required_root
+        reserve_required_root(authority, scope)
         conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                      "VALUES(?,?,'compute',?,?,'registered',?)",
                      (execution_id, sid, authority.epoch, generation, _secret_digest(claim)))

@@ -33,6 +33,10 @@ def reserve(conn, binding, execution, owner_epoch):
     old = reservations(conn, binding['task_id'], binding['run_id'], run[0])
     key = execution['execution_id'], execution['generation']
     value = dict(version=2, run_uid=run[0], claim_lock=binding['claim_lock'], execution=execution, owner_epoch=owner_epoch)
+    if binding.get('usage_protocol') is not None:
+        if type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2:
+            _refuse('usage_protocol_required')
+        value['required_protocol'] = 2
     value['record_digest'] = digest(value)
     if key in old:
         original = {k: v for k, v in old[key].items() if k != 'event_uid'}

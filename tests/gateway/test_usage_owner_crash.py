@@ -1,0 +1,80 @@
+"""SIGKILL crosses both board/runtime reservation commits, not a caught exception."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import connect_closing
+from hermes_state import SessionDB
+import hermes_state_runtime as rt
+from tests.gateway.fixtures.local_recovery_probe import child_env
+from tests.hermes_cli import test_kanban_usage_journal as journal
+from tests.waiting import wait_until
+
+running = journal.running
+
+
+@pytest.mark.platforms('linux')
+@pytest.mark.parametrize('point', ['board_before_runtime', 'runtime_before_begin'])
+def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(running, tmp_path, monkeypatch, point):
+    board, binding, _ = running
+    home = tmp_path / 'owner'
+    home.mkdir()
+    binding_file = tmp_path / 'binding.json'
+    binding_file.write_text(json.dumps(binding))
+    root = Path(__file__).resolve().parents[2]
+    env = child_env()
+    env.update(HERMES_HOME=str(home), HOME=str(tmp_path / 'user'), USERPROFILE=str(tmp_path / 'user'),
+               PYTHONPATH=str(root), HERMES_DISABLE_LAZY_INSTALLS='1')
+    log = (tmp_path / 'crash.log').open('w')
+    process = subprocess.Popen([sys.executable, str(root / 'tests/gateway/fixtures/usage_owner_crash.py'),
+                                str(home), str(binding_file), point], cwd=root, env=env,
+                               stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        assert wait_until(lambda: (home / 'ready.json').exists() or process.poll() is not None, timeout=30)
+        assert process.poll() is None, (tmp_path / 'crash.log').read_text()
+        scope = json.loads((home / 'ready.json').read_text())
+        os.kill(process.pid, signal.SIGKILL)
+        assert process.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=10)
+        log.close()
+    with connect_closing(board) as conn:
+        before = conn.execute("SELECT uid,payload FROM task_events WHERE kind='usage_worker_reserved'").fetchall()
+        assert len(before) == 1
+        wire = before[0][1]
+        assert json.loads(wire)['required_protocol'] == 2
+    # A second real owner store/epoch consumes the original native policy receipt.
+    # No live-session injection or worker result is used for accounting recovery.
+    db = SessionDB(home / 'state.db')
+    try:
+        count = db._read_one("SELECT COUNT(*) FROM worker_executions WHERE execution_id=?", (scope['execution_id'],))[0]
+        assert count == (0 if point == 'board_before_runtime' else 1)
+        epoch = rt.begin_runtime_epoch(db, instance_id='successor')
+        rt.recover_session_inputs(db, epoch=epoch)
+        from gateway.session_usage_recovery import recover_required_usage
+        recover_required_usage(db, epoch)
+        recover_required_usage(db, epoch)
+    finally:
+        db.close()
+    with connect_closing(board) as conn:
+        unknown = conn.execute("SELECT payload FROM task_events WHERE kind='usage_execution_unknown'").fetchall()
+        assert len(unknown) == 1
+        assert json.loads(unknown[0][0])['reservation_uid'] == before[0][0]
+        assert conn.execute("SELECT payload FROM task_events WHERE kind='usage_worker_reserved'").fetchone()[0] == wire
+        assert not conn.execute("SELECT 1 FROM task_events WHERE kind IN ('worker_result','usage_execution_closed','usage_execution_started')").fetchone()
+        kb.complete_task(conn, binding['task_id'], summary='fixture lifecycle only')
+        conn.execute("UPDATE tasks SET status='ready',current_run_id=NULL WHERE id=?", (binding['task_id'],))
+        monkeypatch.setattr('hermes_cli.config.load_config', lambda: {'kanban': {'usage_accounting': {'mode': 'observe'}}})
+        assert kb.claim_task(conn, binding['task_id']) is None
+        from hermes_cli.kanban_db_sync import pop_claim_deferral
+        assert pop_claim_deferral(binding['task_id']) == 'usage_accounting_pending'
+        neighbor = kb.create_task(conn, title='healthy independent crash control', assignee='default')
+        assert kb.claim_task(conn, neighbor)

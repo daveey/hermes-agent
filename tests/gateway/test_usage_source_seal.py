@@ -104,6 +104,34 @@ def test_incomplete_inventory_never_certifies_success(running, gap):
         assert pending(conn, binding['task_id']) == [binding['run_id']]
 
 
+def test_unknown_epoch_cannot_become_exact_after_late_empty_close(running):
+    from gateway.session_usage_recovery import _recover_board
+    from hermes_cli.kanban_usage_inventory import reserve
+    path, original, execution = running
+    binding = dict(original, usage_protocol=2)
+    execution = dict(execution, execution_id='admission-worker:lost-owner')
+    scope = path, binding, execution
+    with connect_closing(path) as conn, kb.write_txn(conn):
+        # Match the actual product binding to this fixture execution.
+        row = conn.execute("SELECT id,payload FROM task_events WHERE kind='worker_bound'").fetchone()
+        conn.execute('UPDATE task_events SET payload=? WHERE id=?',
+                     (json.dumps(dict(json.loads(row[1]), usage_execution=execution)), row[0]))
+        reserve(conn, binding, execution, 1)
+    journal.apply(scope, 1, 'begin_execution')
+    journal.apply(scope, 2, 'begin_request', adapter='single', logical_id=None, coverage='single_attempt')
+    journal.apply(scope, 3, 'observe_request', request_ordinal=1,
+                  usage=dict(input_tokens=10, output_tokens=2, cache_read_tokens=77, cache_write_tokens=0),
+                  terminal=True, complete=True)
+    _recover_board(binding, execution['session_id'], 2)
+    # A late stored close is not authority to erase the epoch's durable UNKNOWN.
+    journal.apply(scope, 4, 'close_execution')
+    _finish(scope)
+    result = _events(scope, 'worker_result')[-1]
+    assert result['usage_final'] is False and result['usage_no_turn'] is False
+    assert result['usage']['cache_read_tokens'] == 77
+    assert any(v['kind'] == 'usage_execution_unknown' for v in result['usage_seal']['bindings'])
+
+
 def test_result_before_close_finalizes_only_after_owner_close_and_replays_once(running):
     from hermes_cli.kanban_usage_inventory import reserve
     from gateway.session_worker_usage import _board_first

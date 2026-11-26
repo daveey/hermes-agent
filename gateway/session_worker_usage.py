@@ -68,7 +68,10 @@ def optional_binding(authority, params):
     with authority.db._read_ctx() as conn:
         row = conn.execute('SELECT session_id FROM worker_executions WHERE execution_id=?', (root,)).fetchone()
     session_id = row[0] if row else params['session_id']
-    live = authority.sessions.get(authority.logical_owner(session_id))
+    sessions = getattr(authority, 'sessions', {})
+    if not sessions:
+        return None
+    live = sessions.get(authority.logical_owner(session_id))
     policy = policy_for_source(authority.runner, live.source) if live is not None else None
     if policy is None or policy.source != 'kanban' or not policy.kanban_json:
         return None
@@ -88,6 +91,38 @@ def reserve_adopted(authority, params):
     reserve_child_usage(binding, execution, authority.epoch)
 
 
+def bootstrap_protocol(policy, scope):
+    """Only a committed exact reservation can opt a bootstrap into v2."""
+    if not policy.kanban_json:
+        return {}
+    binding = json.loads(policy.kanban_json)
+    if binding.get('usage_protocol') is None:
+        return {}
+    if type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2:
+        raise RuntimeStoreError('usage_protocol_required')
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli.kanban_usage_inventory import reservations
+    with connect_closing(Path(binding['db'])) as conn:
+        row = conn.execute('SELECT uid FROM task_runs WHERE task_id=? AND id=?',
+                           (binding['task_id'], binding['run_id'])).fetchone()
+        values = reservations(conn, binding['task_id'], binding['run_id'], row[0] if row else None)
+    value = values.get((scope['execution_id'], scope['generation']))
+    execution = {k: scope[k] for k in ('execution_id', 'generation', 'session_id', 'pid', 'birth')}
+    if (not value or value.get('required_protocol') != 2 or value['execution'] != execution
+            or value['claim_lock'] != binding['claim_lock'] or value['owner_epoch'] != scope['epoch']):
+        raise RuntimeStoreError('usage_required_reservation_missing')
+    return {'usage_protocol': 2}
+
+
+def reserve_required_root(authority, scope):
+    """Trusted frozen native policy, not presence of generic legacy reservations."""
+    binding = optional_binding(authority, scope)
+    if binding is not None and binding.get('usage_protocol') is not None:
+        if type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2:
+            raise RuntimeStoreError('usage_protocol_required')
+        reserve_child_usage(binding, scope, authority.epoch)
+
+
 def reserve_child_usage(binding, scope, epoch):
     execution = {key: scope[key] for key in ('execution_id', 'generation', 'session_id', 'pid', 'birth')}
     from hermes_cli.kanban_db_connect import connect_closing
@@ -95,6 +130,8 @@ def reserve_child_usage(binding, scope, epoch):
     from hermes_cli.kanban_usage_inventory import reserve
     with connect_closing(Path(binding['db'])) as conn, kb.write_txn(conn):
         if 'uid' not in {r[1] for r in conn.execute('PRAGMA table_info(task_runs)')}:
+            if binding.get('usage_protocol') is not None:
+                raise RuntimeStoreError('usage_run_uid_required')
             return
         reserve(conn, binding, execution, epoch)
 

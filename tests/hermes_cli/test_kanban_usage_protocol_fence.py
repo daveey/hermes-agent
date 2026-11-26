@@ -70,6 +70,33 @@ def test_summary_first_never_obtains_authority_from_payload_or_source_name(board
             conn.execute("INSERT INTO task_events(task_id,run_id,kind,payload,created_at,origin_gateway) VALUES(?,?,'worker_result',?,1,'trusted-source')", (tid, rid, payload))
 
 
+def test_known_prebegin_predecessor_migrates_on_cached_reopen(board_home):
+    from hermes_cli import kanban_usage_protocol as protocol
+    with connect_closing() as conn:
+        tid = kb.create_task(conn, title='known predecessor', assignee='default')
+        legacy = dict(protocol._legacy_triggers())
+        for name, in conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'usage_protocol2_*'").fetchall():
+            if name not in legacy:
+                conn.execute('DROP TRIGGER ' + name)
+    # The canonical initialized-path cache is deliberately NOT cleared.
+    with connect_closing() as conn:
+        installed = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE name GLOB 'usage_protocol2_*'"))
+        assert installed.keys() == dict(protocol._triggers()).keys()
+        assert kb.claim_task(conn, tid)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'changed'])
+def test_partial_new_fence_never_migrates_as_known_predecessor(board_home, damage):
+    with connect_closing() as conn:
+        kb.create_task(conn, title='unknown prebegin schema', assignee='default')
+        conn.execute('DROP TRIGGER usage_protocol2_prebegin_insert')
+        if damage == 'changed':
+            conn.execute('CREATE TRIGGER usage_protocol2_prebegin_insert BEFORE INSERT ON task_events BEGIN SELECT 1; END')
+    with pytest.raises(sqlite3.DatabaseError, match='usage_protocol_schema_unknown'):
+        with connect_closing():
+            pass
+
+
 def test_unknown_fence_schema_refuses_reopen_instead_of_silently_accepting_it(board_home):
     with connect_closing() as conn:
         tid = kb.create_task(conn, title='unknown schema fixture', assignee='default')

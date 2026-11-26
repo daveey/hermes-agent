@@ -18,7 +18,20 @@ def register(conn: sqlite3.Connection) -> None:
     present = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE name GLOB 'usage_protocol2_*'"))
     if present:
         expected = dict(_triggers())
-        if present.keys() != expected.keys() or any(_norm(present[k]) != _norm(expected[k]) for k in present):
+        legacy = dict(_legacy_triggers())
+        if present.keys() == legacy.keys() and all(_norm(present[k]) == _norm(legacy[k]) for k in present):
+            # Explicit known predecessor only: additive upgrade also runs on
+            # canonical schema-cache reopen. Unknown/partial definitions refuse.
+            conn.execute('SAVEPOINT usage_prebegin_upgrade')
+            try:
+                for name, sql in expected.items():
+                    _trigger(conn, name, sql)
+                conn.execute('RELEASE usage_prebegin_upgrade')
+            except BaseException:
+                conn.execute('ROLLBACK TO usage_prebegin_upgrade')
+                conn.execute('RELEASE usage_prebegin_upgrade')
+                raise
+        elif present.keys() != expected.keys() or any(_norm(present[k]) != _norm(expected[k]) for k in present):
             raise sqlite3.DatabaseError('usage_protocol_schema_unknown')
 
 
@@ -35,6 +48,40 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 def _triggers():
+    yield from _legacy_triggers()
+    for action in ('INSERT', 'UPDATE'):
+        name = 'usage_protocol2_prebegin_' + action.lower()
+        yield name, f"""CREATE TRIGGER {name} BEFORE {action} ON task_events
+            WHEN NEW.kind='worker_result' AND EXISTS (
+                SELECT 1 FROM task_events e WHERE e.task_id=NEW.task_id AND e.run_id=NEW.run_id
+                AND e.kind='usage_worker_reserved' AND json_valid(e.payload)
+                AND json_type(e.payload,'$.required_protocol') IS NOT NULL)
+            BEGIN
+                SELECT CASE WHEN json_valid(NEW.payload) IS NOT 1 OR
+                    NOT ((json_type(NEW.payload,'$.usage_final') IS 'false'
+                          AND json_type(NEW.payload,'$.usage_no_turn') IS 'false') OR
+                         (json_type(NEW.payload,'$.usage_final') IS 'true'
+                          AND hermes_usage_summary_authorized(NEW.uid,NEW.task_id,NEW.run_id,NEW.kind,NEW.payload,NEW.origin_gateway) IS 1))
+                    THEN RAISE(ABORT,'usage required reservation needs cumulative seal') END;
+            END"""
+    yield from _intent_triggers()
+
+
+def _intent_triggers():
+    protected = "(old.kind='usage_execution_unknown' OR (old.kind='usage_worker_reserved' AND json_valid(old.payload) AND json_type(old.payload,'$.required_protocol') IS NOT NULL))"
+    changed = '(old.task_id IS NOT NEW.task_id OR old.run_id IS NOT NEW.run_id OR old.kind IS NOT NEW.kind OR old.payload IS NOT NEW.payload OR (old.uid IS NOT NULL AND old.uid IS NOT NEW.uid) OR (old.origin_gateway IS NOT NULL AND old.origin_gateway IS NOT NEW.origin_gateway))'
+    for action in ('INSERT', 'UPDATE', 'DELETE'):
+        name = 'usage_protocol2_intent_' + action.lower()
+        if action == 'INSERT':
+            condition = f'EXISTS (SELECT 1 FROM task_events old WHERE (old.id=NEW.id OR old.uid=NEW.uid) AND {protected} AND {changed})'
+        elif action == 'UPDATE':
+            condition = protected + ' AND ' + changed
+        else:
+            condition = protected
+        yield name, f"CREATE TRIGGER {name} BEFORE {action} ON task_events WHEN {condition} BEGIN SELECT RAISE(ABORT,'usage required intent immutable'); END"
+
+
+def _legacy_triggers():
     protocol = "SELECT CASE WHEN typeof(hermes_usage_protocol()) != 'integer' OR hermes_usage_protocol() != 2 THEN RAISE(ABORT,'usage protocol 2 required') END;"
     changes = (
         ('tasks', 'INSERT'),

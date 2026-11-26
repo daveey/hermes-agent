@@ -19,7 +19,9 @@ def unsealed_fields(conn, context):
 
 def _known_fields(conn, context):
     task, run_id = context['task_id'], context['run_id']
-    if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='usage_execution_started'",
+    if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND "
+                    "(kind='usage_execution_started' OR (kind='usage_worker_reserved' AND json_valid(payload) "
+                    "AND json_type(payload,'$.required_protocol') IS NOT NULL))",
                     (task, run_id)).fetchone() is None:
         return None
     run_uid = conn.execute('SELECT uid FROM task_runs WHERE id=? AND task_id=?', (run_id, task)).fetchone()[0]

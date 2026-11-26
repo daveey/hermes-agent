@@ -21,7 +21,7 @@ def _sealed(conn, task, rid):
                     and value['exit_code'] == 0 and not value.get('continuable') and value.get('usage') == seal['usage']
                     and value.get('claim_lock') == seal['claim_lock']):
                 summaries.append(seal['root_digest'])
-        elif kind in (*KINDS.values(), 'usage_worker_reserved', 'worker_bound', 'owner_admitted'):
+        elif kind in (*KINDS.values(), 'usage_worker_reserved', 'usage_execution_unknown', 'worker_bound', 'owner_admitted'):
             details.append((uid, kind, value, origin))
     if not carriers:
         return False
@@ -50,7 +50,8 @@ def filter_settled(conn, task, good):
     """Legacy rows stay unchanged; any v2 evidence requires conserved full-run proof."""
     scoped = {r[0] for r in conn.execute(
         "SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND (kind IN "
-        "('usage_execution_started','usage_run_sealed') OR (kind='worker_result' AND json_valid(payload) "
+        "('usage_execution_started','usage_run_sealed') OR "
+        "(kind='usage_worker_reserved' AND json_valid(payload) AND json_type(payload,'$.required_protocol') IS NOT NULL) OR (kind='worker_result' AND json_valid(payload) "
         "AND json_type(payload,'$.usage_seal') IS NOT NULL))", (task,))}
     for rid in good & scoped:
         try:

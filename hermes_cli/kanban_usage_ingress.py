@@ -13,7 +13,7 @@ from hermes_cli.kanban_usage_seal import validate
 from hermes_state_runtime import RuntimeStoreError
 
 _CONTEXT = ContextVar('usage_exact_ingress', default=None)
-KINDS_V2 = {*KINDS.values(), 'usage_worker_reserved', 'usage_run_sealed'}
+KINDS_V2 = {*KINDS.values(), 'usage_worker_reserved', 'usage_execution_unknown', 'usage_run_sealed'}
 
 
 def authorized(conn, *row):

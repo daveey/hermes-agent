@@ -25,6 +25,7 @@ def test_real_managed_accounting_socket(tmp_path):
                             cwd=root, env=env, capture_output=True, text=True, timeout=180, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     receipt = json.loads((home / 'usage-socket-receipt.json').read_text())
+    assert receipt['required_reservations'] == receipt['starts']
     assert receipt['starts'] >= 1
     assert any(value.startswith('main/') for value in receipt['adapters']), receipt
     assert any(value.startswith('auxiliary/') for value in receipt['adapters']), receipt

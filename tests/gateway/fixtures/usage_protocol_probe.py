@@ -52,6 +52,7 @@ with closing(connect(board='owned')) as conn:
     run = conn.execute('SELECT task_id,id FROM task_runs ORDER BY id DESC LIMIT 1').fetchone()
     result = [json.loads(payload) for kind, payload in rows if kind == 'worker_result'][-1]
     receipt = dict(adapters=sorted({json.loads(payload)['payload']['adapter'] for kind, payload in rows if kind == 'usage_request_started'}),
+                   required_reservations=sum(kind == 'usage_worker_reserved' and json.loads(payload).get('required_protocol') == 2 for kind, payload in rows),
                    starts=sum(kind == 'usage_execution_started' for kind, _ in rows),
                    requests=sum(kind == 'usage_request_started' for kind, _ in rows),
                    closes=sum(kind == 'usage_execution_closed' for kind, _ in rows),
