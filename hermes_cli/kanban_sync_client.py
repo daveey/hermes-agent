@@ -861,6 +861,9 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
         nxt = int(page.get("next", cursor))
         if (not page.get("changes") and nxt == cursor and not page.get("more")
                 and not (sync.sync_state(conn) or {}).get("applying")):
+            from hermes_cli.kanban_usage_ingress_schema import has_dependencies
+            if has_dependencies(conn):
+                apply_page(conn, [], new_cursor=cursor, board=board, observers=observers, local_pending_wins=True)
             # An idle poll: no change, same cursor. The apply would only rewrite ``applying`` and ``cursor`` to
             # the values they hold, a write transaction (WAL frame, fsync, observer wake) every round on every
             # board for nothing. [daveey]

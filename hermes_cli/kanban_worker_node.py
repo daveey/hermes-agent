@@ -738,6 +738,10 @@ def _usage_pending(replica: sqlite3.Connection, card: sqlite3.Row) -> Optional[t
     evicted and copied again each tick: 16 such cards filled every worker's window and hid the review of the accounting fix itself (t_01a2159cd5eccf77, 2026-11-26). Any
     failure copies as before: the claim check still decides after the copy."""
     try:
+        from hermes_cli.kanban_usage_ingress_schema import pending as ingress_pending
+        if evidence := ingress_pending(replica, card['id']):
+            return ('usage_accounting_pending: retained accounting evidence',
+                    ('usage_accounting_pending', tuple(evidence)))
         from hermes_cli.kanban_usage_accounting import enforced
         runs = enforced(replica, card["id"])
     except Exception:  # health: allow BLE001 -- pickup evidence must never stop a pickup

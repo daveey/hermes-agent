@@ -30,6 +30,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute('ALTER TABLE task_events ADD COLUMN uid TEXT')
     for name, sql in _triggers():
         _trigger(conn, name, sql)
+    from hermes_cli.kanban_usage_ingress_schema import ensure
+    ensure(conn)
 
 
 def _triggers():

@@ -50,6 +50,9 @@ def claim_check(conn, task_id):
     def refused():
         if decision.pending(conn, task_id):
             return refuse("decision_pending")
+        from hermes_cli.kanban_usage_ingress_schema import pending as ingress_pending
+        if ingress_pending(conn, task_id):
+            return refuse('usage_accounting_pending')
         from hermes_cli.kanban_usage_accounting import enforced
         if dispositions.present(conn, task_id):
             if home is None:

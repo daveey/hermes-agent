@@ -26,7 +26,9 @@ def _sealed(conn, task, rid):
     if not carriers:
         return False
     seal = carriers[0][0]
-    if (not row or row[0] != seal['run_uid'] or row[1] != seal['claim_lock'] or seal['task_id'] != task
+    # claim_lock is machine-local, not transported. Authenticated matching
+    # worker_bound details supply the remote claim identity below.
+    if (not row or row[0] != seal['run_uid'] or row[1] not in (None, seal['claim_lock']) or seal['task_id'] != task
             or dict(status=row[2], started_at=row[3], ended_at=row[4]) != seal['closure']
             or row[2] != 'done' or not seal['exact'] or not summaries
             or set(summaries) != {seal['root_digest']}):
@@ -37,6 +39,8 @@ def _sealed(conn, task, rid):
     expected.update({r['event_uid']: ('usage_worker_reserved', {k: v for k, v in r.items() if k != 'event_uid'}) for r in seal['reservations']})
     expected.update({r['uid']: (r['kind'], r['payload']) for r in seal['bindings']})
     if len(expected) != len(seal['records']) + len(seal['reservations']) + len(seal['bindings']):
+        return False
+    if not any(kind == 'worker_bound' for _, kind, _, _ in details):
         return False
     return all(expected.get(uid) == (kind, value) and (origin or _origin(conn)) == seal['owner_gateway']
                for uid, kind, value, origin in details)

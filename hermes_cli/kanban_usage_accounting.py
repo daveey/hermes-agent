@@ -152,16 +152,22 @@ def gate_policy(cfg=None):
 def enforced(conn, task_id, cfg=None):
     """The :func:`pending` runs admission refuses on under :func:`gate_policy`."""
     mode, after = gate_policy(cfg)
-    if mode != 'enforce':
-        return []
     runs = pending(conn, task_id)
+    # Protocol-2 executions explicitly promise complete owner accounting. The
+    # ordinary legacy observe policy cannot silently waive that prerequisite.
+    modern = {r[0] for r in conn.execute("SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND "
+        "(kind IN ('usage_execution_started','usage_run_sealed') OR (kind='worker_result' AND json_valid(payload) "
+        "AND json_type(payload,'$.usage_seal')='object'))", (task_id,))}
+    strict = [rid for rid in runs if rid in modern]
+    if mode != 'enforce':
+        return strict
     if not runs or after is None:
         return runs
     marks = ','.join('?' for _ in runs)
     ended = dict(conn.execute(
         f"SELECT id,ended_at FROM task_runs WHERE task_id=? AND id IN ({marks})", (task_id, *runs)))
     # An unclosed row has no end time yet: it is new by definition.
-    return [rid for rid in runs if ended.get(rid) is None or ended[rid] >= after]
+    return [rid for rid in runs if rid in strict or ended.get(rid) is None or ended[rid] >= after]
 
 
 def pending(conn, task_id):
@@ -179,7 +185,9 @@ def pending(conn, task_id):
         (task_id,)).fetchall()
     usages = receipts(conn, task_id, [r[0] for r in rows])
     admitted = {r[0] for r in conn.execute(
-        "SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND kind IN ('owner_admitted','worker_bound')",
+        "SELECT DISTINCT run_id FROM task_events WHERE task_id=? AND (kind IN "
+        "('owner_admitted','worker_bound','usage_execution_started','usage_run_sealed') OR "
+        "(kind='worker_result' AND json_valid(payload) AND json_type(payload,'$.usage_seal')='object'))",
         (task_id,))}
     unused, used, released_runs = set(), set(), set()
     for run_id, raw in conn.execute(

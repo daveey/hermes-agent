@@ -8,7 +8,10 @@ from hermes_state_runtime import RuntimeStoreError
 
 
 def source_authorized(conn, uid, task, run_id, kind, raw, origin):
-    """No SQL flag lends authority. Remote summary ingress remains unsupported here."""
+    """Source reconstruction or ONE exact authenticated imported row, never a SQL flag."""
+    from hermes_cli.kanban_usage_ingress import authorized
+    if authorized(conn, uid, task, run_id, kind, raw, origin):
+        return 1
     try:
         value = json.loads(raw)
         seal = validate(value['usage_seal'])

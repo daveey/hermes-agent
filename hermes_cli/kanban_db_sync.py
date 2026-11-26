@@ -1411,6 +1411,11 @@ def apply_remote_changes(
             if result.left_terminal or result.reopened:  # a wake never reopens a done card [daveey]
                 from hermes_cli.kanban_terminal_guard import enforce_after_apply
                 enforce_after_apply(conn, result.left_terminal, result.reopened)
+        from hermes_cli.kanban_usage_ingress import replay
+        from hermes_cli.kanban_usage_ingress_schema import has_dependencies
+        if has_dependencies(conn):
+            conn.execute('UPDATE kanban_sync_state SET applying=1')
+            replay(conn, _apply_one, _state(conn)['gateway_id'], result)
         # Cursor-only pages have no capture triggers to suppress. Avoid dirtying
         # the state row at all when both persisted values already match.
         conn.execute("UPDATE kanban_sync_state SET cursor = ?, applying = 0 "
@@ -1458,7 +1463,10 @@ def _apply_one(conn: sqlite3.Connection, ch: RemoteChange, own: str, result: App
         result.skipped += 1
         return
     handler = _APPLY_HANDLERS[(ch.table == "tasks", ch.op)]
-    if handler(conn, ch, own, result):
+    from hermes_cli.kanban_usage_ingress import projection
+    with projection(conn, ch) as accepted:
+        applied = accepted and handler(conn, ch, own, result)
+    if applied:
         result.applied += 1
     else:
         result.skipped += 1
