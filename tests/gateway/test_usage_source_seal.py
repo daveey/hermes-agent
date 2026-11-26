@@ -178,6 +178,23 @@ def test_unvalidated_summary_or_different_total_never_gets_source_sql_authority(
                 kb._append_event(conn, running[1]['task_id'], 'worker_result', result, run_id=running[1]['run_id'])
 
 
+def test_source_seal_is_not_remote_ingress_authority_even_with_applying_flag(running):
+    import sqlite3
+    complete_execution(running, 1000)
+    _finish(running)
+    result = _events(running, 'worker_result')[-1]
+    with connect_closing(running[0]) as conn:
+        origin = conn.execute('SELECT gateway_id FROM kanban_sync_state').fetchone()[0]
+        with kb.write_txn(conn):
+            conn.execute("UPDATE kanban_sync_state SET gateway_id='other-receiver',applying=1")
+        with pytest.raises(sqlite3.IntegrityError, match='usage cumulative seal required'):
+            with kb.write_txn(conn):
+                from hermes_cli.kanban_db_sync import uuid7
+                conn.execute('INSERT INTO task_events(uid,task_id,run_id,kind,payload,origin_gateway,created_at) '
+                             "VALUES (?,?,?,'worker_result',?,?,0)",
+                             (uuid7(), running[1]['task_id'], running[1]['run_id'], json.dumps(result), origin))
+
+
 def test_late_conflicting_detail_makes_previously_good_run_pending(running):
     from hermes_cli.kanban_usage_accounting import pending
     complete_execution(running, 1000)
