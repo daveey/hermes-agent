@@ -35,6 +35,8 @@ def _replicate(conn, monkeypatch, tmp_path, task, reviews, *, metadata, before_p
     path = tmp_path / "replica.db"
     replica = sqlite3.connect(path)
     conn.backup(replica)
+    from hermes_cli.kanban_usage_protocol import register
+    register(replica)
     # The review parents were created on a worker node: the hub file only knows their
     # status through the remote-parent table, never their runs or events.
     with kb.write_txn(conn):

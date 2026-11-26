@@ -43,6 +43,8 @@ def world(hub, tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
     board = kdb.init_db(tmp_path / "kanban.db")
     conn = sqlite3.connect(board, isolation_level=None)
+    from hermes_cli.kanban_usage_protocol import register
+    register(conn)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
     assert {"session_id", "human_request", "block_kind"} <= cols
     for tid, status, sid in [("t1", "running", "mine1"), ("t2", "todo", "mine1"), ("tp", "running", "other"),

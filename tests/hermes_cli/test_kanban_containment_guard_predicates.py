@@ -59,6 +59,8 @@ def test_inert_snapshot_neutralizes_delete_only_on_private_copy(board):
     episode = fixtures.contain(board, relay, target, spec)["episode"]
     with sqlite3.connect(":memory:") as private:
         board.backup(private)
+        from hermes_cli.kanban_usage_protocol import register
+        register(private)
         guard.inert_snapshot(private)
         assert private.execute("SELECT kanban_containment_delete(?)", (relay,)).fetchone()[0] == 0
         private.execute("UPDATE tasks SET status='ready' WHERE id=?", (relay,))

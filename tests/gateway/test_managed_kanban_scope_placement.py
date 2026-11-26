@@ -231,6 +231,8 @@ def test_stale_claim_fails_closed_before_spawn(run_scope, mutate):
     else:
         import sqlite3
         with sqlite3.connect(run_scope.db) as conn:
+            from hermes_cli.kanban_usage_protocol import register
+            register(conn)
             conn.execute("UPDATE tasks SET status='ready'")
     spawned = []
     with pytest.raises(scope_mod.ScopePlacementError):
@@ -241,6 +243,8 @@ def test_stale_claim_fails_closed_before_spawn(run_scope, mutate):
 def test_submitter_in_other_runs_scope_fails_closed(run_scope):
     import sqlite3
     with sqlite3.connect(run_scope.db) as conn:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         conn.execute("UPDATE task_runs SET worker_pid=?", (os.getpid(),))
     # our own cgroup is not a run scope: unchanged, not a failure
     assert scope_mod.resolve_run_scope(run_scope.policy) is None
@@ -263,6 +267,8 @@ from types import SimpleNamespace
 from gateway import session_kanban_scope as scope_mod
 ctx, submitter = json.loads(sys.argv[1]), int(sys.argv[2]) or os.getpid()
 with sqlite3.connect(ctx['db']) as conn:
+    from hermes_cli.kanban_usage_protocol import register
+    register(conn)
     conn.execute('UPDATE task_runs SET worker_pid=?', (submitter,))
 try:
     print(json.dumps({'target': str(scope_mod.resolve_run_scope(SimpleNamespace(kanban_json=json.dumps(ctx))))}))
@@ -391,6 +397,8 @@ def test_pid_publication_after_scope_resolution_started(run_scope, monkeypatch):
     real_connect = sqlite3.connect
     observed = threading.Event()
     with real_connect(run_scope.db) as conn:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         conn.execute('UPDATE task_runs SET worker_pid=NULL')
 
     def connect(*args, **kwargs):
@@ -404,6 +412,7 @@ def test_pid_publication_after_scope_resolution_started(run_scope, monkeypatch):
         assert observed.wait(5)
         assert not pending.done()
         with real_connect(run_scope.db) as conn:
+            register(conn)
             conn.execute('UPDATE task_runs SET worker_pid=?', (run_scope.submitter.pid,))
         assert pending.result(timeout=5).name == run_scope.unit
 

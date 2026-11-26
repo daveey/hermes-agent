@@ -114,6 +114,8 @@ def connect_existing(path):
         # released to the Board (worker-a1, t_01a1d65b80d2e9f4). Writes nothing.
         from hermes_cli import kanban_db_sync as sync
         sync.register_without_install(conn, sync._db_key(conn) or str(path))
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn, upgrade=False)
         yield conn
 
 

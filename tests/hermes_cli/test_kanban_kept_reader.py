@@ -85,6 +85,8 @@ def _replace_board(path: Path, title: str) -> None:
         src.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # the old -wal must hold no frames for the new file
     dst = sqlite3.connect(copy, isolation_level=None)
     try:
+        from hermes_cli.kanban_usage_protocol import register
+        register(dst)
         dst.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_restored', ?, 'triage', 0)",
                     (title,))
         dst.execute("PRAGMA journal_mode=DELETE")

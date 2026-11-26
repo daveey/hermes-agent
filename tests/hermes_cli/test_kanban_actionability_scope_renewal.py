@@ -12,7 +12,7 @@ board = support.board
 def test_renewed_scope_is_not_a_private_hold(board, monkeypatch, canonical_uid):
     if canonical_uid:
         # Give new events transport identities distinct from local integer IDs.
-        board.execute('ALTER TABLE task_events ADD COLUMN uid TEXT')
+        assert 'uid' in {row[1] for row in board.execute('PRAGMA table_info(task_events)')}
         board.execute("CREATE TRIGGER fixture_event_uid AFTER INSERT ON task_events "
                       "BEGIN UPDATE task_events SET uid='canonical-' || NEW.id WHERE id=NEW.id; END")
     tid, _, episode = support.stopped(board, monkeypatch)

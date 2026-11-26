@@ -110,6 +110,8 @@ def test_invalid_source_claim_refuses_before_spawn(claim, change):
     from gateway.session_kanban_scope import placing_spawn
     attach(claim, 'holder_reuse', **({'task_id': 'foreign-task'} if change == 'source_task' else {}))
     with closing(sqlite3.connect(claim.db)) as conn:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         mutations = {
             'task_claim': ('UPDATE tasks SET claim_lock=? WHERE id=?', ('new-claim', claim.task.id)),
             'run_claim': ('UPDATE task_runs SET claim_lock=? WHERE id=?', ('new-claim', claim.task.current_run_id)),

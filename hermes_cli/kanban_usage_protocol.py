@@ -9,7 +9,8 @@ has no UDF and cannot execute through this store.
 import sqlite3
 
 
-def register(conn: sqlite3.Connection) -> None:
+def register(conn: sqlite3.Connection, *, upgrade: bool = True) -> None:
+    """Install genuine writer functions and validate fences; observers never migrate."""
     conn.create_function('hermes_usage_protocol', 0, lambda: 2)
     from hermes_cli.kanban_usage_summary_guard import source_authorized
     conn.create_function('hermes_usage_summary_authorized', 6, lambda *row: source_authorized(conn, *row))
@@ -19,7 +20,7 @@ def register(conn: sqlite3.Connection) -> None:
     if present:
         expected = dict(_triggers())
         legacy = dict(_legacy_triggers())
-        if present.keys() == legacy.keys() and all(_norm(present[k]) == _norm(legacy[k]) for k in present):
+        if upgrade and present.keys() == legacy.keys() and all(_norm(present[k]) == _norm(legacy[k]) for k in present):
             # Explicit known predecessor only: additive upgrade also runs on
             # canonical schema-cache reopen. Unknown/partial definitions refuse.
             conn.execute('SAVEPOINT usage_prebegin_upgrade')
@@ -37,10 +38,12 @@ def register(conn: sqlite3.Connection) -> None:
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Canonical additive migration; deliberately no rollback/drop API."""
-    # Unsynced canonical boards have not installed sync's optional UID column.
-    # The exact-row guard must compile there too; NULL never authorizes a final.
-    if 'uid' not in {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}:
-        conn.execute('ALTER TABLE task_events ADD COLUMN uid TEXT')
+    # Unsynced/rebuilt legacy tables may lack either transport identity column.
+    # Both are referenced by persistent guards; NULL never authorizes a final.
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(task_events)')}
+    for name in ('uid', 'origin_gateway'):
+        if name not in columns:
+            conn.execute(f'ALTER TABLE task_events ADD COLUMN {name} TEXT')
     for name, sql in _triggers():
         _trigger(conn, name, sql)
     from hermes_cli.kanban_usage_ingress_schema import ensure

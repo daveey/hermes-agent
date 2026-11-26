@@ -41,6 +41,7 @@ def _sibling_write_and_close(path: Path, task_id: str) -> None:
     unlinks -wal/-shm (what the gateway/CLI/worker processes do all day)."""
     code = (
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+        "from hermes_cli.kanban_usage_protocol import register; register(c); "
         "c.execute(\"INSERT INTO tasks (id, status, session_id) VALUES (?, 'ready', 's2')\", (sys.argv[2],)); "
         "c.commit(); c.close()"
     )

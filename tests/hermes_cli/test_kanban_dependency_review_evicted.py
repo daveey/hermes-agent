@@ -26,6 +26,8 @@ def evicted(board, monkeypatch, tmp_path, request):
     replica = sqlite3.connect(path)
     replica.row_factory = sqlite3.Row
     board.backup(replica)
+    from hermes_cli.kanban_usage_protocol import register
+    register(replica)
     # Model the executor's eviction: links persist, local task and its history do not.
     with kb.write_txn(board):
         board.execute("DELETE FROM task_runs WHERE task_id = ?", (old,))

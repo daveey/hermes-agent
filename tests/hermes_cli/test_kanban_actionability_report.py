@@ -354,6 +354,8 @@ def test_report_snapshot_pins_counts_across_writer_commit(board):
         if not changed:
             changed = True
             with sqlite3.connect(path) as writer:
+                from hermes_cli.kanban_usage_protocol import register
+                register(writer)
                 writer.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
         return original(self, task_id)
     with patch.object(Reader, 'task', read):

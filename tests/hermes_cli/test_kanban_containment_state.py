@@ -200,6 +200,8 @@ def test_writer_permit_is_transaction_connection_and_task_scoped(board):
     # A new connection registers its own functions against the durable triggers.
     path = board.execute("PRAGMA database_list").fetchone()[2]
     with sqlite3.connect(path, isolation_level=None) as peer:
+        from hermes_cli.kanban_usage_protocol import register
+        register(peer)
         guard.install(peer)
         assert guard.pending(peer, relay)
         with kb.write_txn(board):
