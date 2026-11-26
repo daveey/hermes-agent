@@ -116,14 +116,17 @@ def perform_api_call(
         from hermes_cli.web_turn_stages import mark
         mark('model_admitted')
         if _use_streaming:
-            return agent._interruptible_streaming_api_call(
-                next_api_kwargs, on_first_delta=_stop_spinner
-            )
+            from agent.usage_execution import physical_call
+            return physical_call(lambda request: agent._interruptible_streaming_api_call(
+                request, on_first_delta=_stop_spinner), next_api_kwargs,
+                adapter=f'main/{agent.provider}/{agent.api_mode}/stream', logical_id=api_request_id)
         from agent import relay_llm
+        from agent.usage_execution import physical_call
 
         return relay_llm.execute(
             next_api_kwargs,
-            agent._interruptible_api_call,
+            lambda request: physical_call(agent._interruptible_api_call, request,
+                adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id),
             session_id=str(agent.session_id or ""),
             name=str(agent.provider or "provider"),
             model_name=str(agent.model or ""),

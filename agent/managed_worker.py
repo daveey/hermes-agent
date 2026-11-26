@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 import sys
 import threading
+from agent.usage_execution import AccountingFatal
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,9 @@ def encode_frame(frame):
 
 
 def validate_bootstrap(frame):
-    if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+    if set(frame) - {'attachments_v1', 'usage_protocol'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+        raise ValueError('invalid_managed_worker_bootstrap')
+    if 'usage_protocol' in frame and (type(frame['usage_protocol']) is not int or frame['usage_protocol'] != 2):
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
@@ -350,7 +353,10 @@ def execute(frame, channel):
     from tools.approval import register_gateway_notify, unregister_gateway_notify
     agent = None
     completed = False
+    accounting = contextlib.ExitStack()
     try:
+        from agent.usage_execution import managed_scope
+        accounting.enter_context(managed_scope(frame, store))
         from gateway.session_worker_credentials import hydrate_credentials
         hydrated = hydrate_credentials(frame, rpc)
         if hydrated is not frame:
@@ -443,6 +449,7 @@ def execute(frame, channel):
             from agent.title_generator import wait_for_title_upgrades
             wait_for_title_upgrades()
             store.flush_token_counts()
+            accounting.close()  # owner inventory closes before product result may close the run
             if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
                 result['final_response'] = ''
             channel.send('result', result=result_frame(result))
@@ -452,21 +459,25 @@ def execute(frame, channel):
             channel.send('finished')
             completed = True
     finally:
-        # [daveey] Capsule cards: seal the observation on success (observer ``close``), leave a failed run
-        # poisoned and unsealed; None and a no-op for ordinary cards. Revoke runs whatever the seal did.
         try:
-            if observation_finish(completed) not in (None, 0):
-                logger.warning('capsule observation left unsealed')
+            # Capsule observation failure must not skip accounting/store cleanup.
+            try:
+                if observation_finish(completed) not in (None, 0):
+                    logger.warning('capsule observation left unsealed')
+            finally:
+                observation_revoke()
+            unregister_gateway_notify(frame['route'])
+            if agent is not None:
+                retire_agent(agent)
         finally:
-            observation_revoke()
-        unregister_gateway_notify(frame['route'])
-        if agent is not None:
-            retire_agent(agent)
-        try:
-            store.close()
-        finally:
-            with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
-                rpc.close()
+            try:
+                try:
+                    accounting.close()
+                finally:
+                    store.close()
+            finally:
+                with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
+                    rpc.close()
 
 
 def _construct_agent(frame, factory, policy, **kwargs):
@@ -540,7 +551,7 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception as exc:
+    except (Exception, AccountingFatal) as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
         if frame is not None:  # [daveey] a Kanban attempt books one redacted cause line on its card
