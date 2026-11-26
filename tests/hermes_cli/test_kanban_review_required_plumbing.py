@@ -154,7 +154,8 @@ def test_migration_adds_column_default_false_to_legacy_db(home):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="legacy row", assignee="default")
         # Reconstruct the pre-column schema, including its pre-column trigger set.
-        triggers = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='tasks'").fetchall()
+        triggers = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='tasks' "
+                                "AND sql LIKE '%review_required%'").fetchall()
         for row in triggers:
             conn.execute('DROP TRIGGER "' + row[0].replace('"', '""') + '"')
         conn.execute("ALTER TABLE tasks DROP COLUMN review_required")

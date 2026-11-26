@@ -13,9 +13,16 @@ META = '_recovery_history_v1'
 
 
 def synced(conn):
-    # A detached board can still contain replayed history. Schema presence, not
-    # today's sync toggle, determines whether insertion order is trustworthy.
-    return any(r[1] == 'uid' for r in conn.execute('PRAGMA table_info(task_events)'))
+    # Accounting adds nullable transport columns on local boards too. They do
+    # not turn grandfathered local history into a transported causal history.
+    # Detaching sync never removes its state table; imported UID/causal evidence
+    # also remains authoritative in a copy without that table. Never backfill it.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_sync_state'").fetchone():
+        return True
+    identity = 'uid IS NOT NULL OR ' if any(r[1] == 'uid' for r in conn.execute('PRAGMA table_info(task_events)')) else ''
+    return conn.execute('SELECT 1 FROM task_events WHERE ' + identity +
+                        "CASE WHEN json_valid(payload) THEN json_type(payload,'$._recovery_history_v1') IS NOT NULL "
+                        "ELSE instr(payload,'_recovery_history_v1')>0 END LIMIT 1").fetchone() is not None
 
 
 def metadata(row):
@@ -27,7 +34,7 @@ def metadata(row):
 def identity(row):
     if row is None:
         return None
-    return metadata(row).get('identity') or row['uid']
+    return metadata(row).get('identity') or dict(row).get('uid')
 
 
 def events(conn, target, kinds):

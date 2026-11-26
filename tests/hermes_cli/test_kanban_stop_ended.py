@@ -147,6 +147,8 @@ def test_stopped_card_cannot_be_claimed_reopened_relinked_or_replaced(shadow):
         stop.apply(shadow, owner=token, **args(shadow, target))
     path = shadow.execute('PRAGMA database_list').fetchone()[2]
     raw = sqlite3.connect(path, isolation_level=None)  # an older/other local writer: only the stored triggers apply
+    from hermes_cli.kanban_usage_protocol import register
+    register(raw)  # Isolate the independent administrative-stop fence, not accounting downgrade.
     raw.execute('PRAGMA recursive_triggers=OFF')
     assert not kb.claim_task(shadow, target, claimer='default')
     writes = [

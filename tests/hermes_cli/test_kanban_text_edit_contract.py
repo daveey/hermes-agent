@@ -101,11 +101,12 @@ def test_unsynced_original_history_not_stamped(kanban_home):
     with kbc.connect_closing() as conn:
         tid = new(conn)
         before = [tuple(row) for row in conn.execute("SELECT * FROM task_events")]
-        assert "uid" not in {r[1] for r in conn.execute("PRAGMA table_info(task_events)")}
+        assert all(row['uid'] is None for row in conn.execute("SELECT uid FROM task_events"))
         assert api().edit_text(conn, tid, request())["ok"]
         after = list(conn.execute("SELECT * FROM task_events ORDER BY id"))
-        assert [tuple(row)[:-1] for row in after[:-1]] == before
+        assert [tuple(row) for row in after[:-1]] == before
         assert all(row["uid"] is None for row in after[:-1])
+        assert after[-1]['uid']  # Only the new exact CAS receipt acquires identity.
 
 
 def synced(conn, home, tid, mode="primary", owner="owner"):

@@ -83,6 +83,8 @@ def _raw(sql, params=()):
     """A commit from a separate plain connection (no kanban helpers, no events)."""
     conn = sqlite3.connect(str(kb.kanban_db_path()))
     try:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         conn.execute(sql, params)
         conn.commit()
     finally:

@@ -19,6 +19,8 @@ _subs_reads = helpers._subs_reads
 @contextlib.contextmanager
 def writer(path):
     with contextlib.closing(sqlite3.connect(path)) as conn:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         with conn:
             yield conn
 

@@ -46,6 +46,8 @@ def test_running_row_preserves_board_and_pointer(registered):
     _, path = registered
     with sqlite3.connect(path) as conn:
         # Use the full production schema's defaults, no actual worker spawned.
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)
         conn.execute("INSERT INTO tasks (id, title, status, assignee, created_at) "
                      "VALUES ('t_busy', 'Busy', 'running', 'default', 1)")
     with pytest.raises(ValueError, match='running cards'):

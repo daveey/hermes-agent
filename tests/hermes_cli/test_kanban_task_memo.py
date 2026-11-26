@@ -120,6 +120,8 @@ def test_retained_connection_cannot_poison_replacement(tmp_path, managed):
     with sqlite3.connect(path) as original:
         original.execute("UPDATE tasks SET title='changed'")
     with sqlite3.connect(replacement) as newer:
+        from hermes_cli.kanban_usage_protocol import register
+        register(newer)
         newer.execute("UPDATE tasks SET status='done', created_on=?", (OWN,))
     from hermes_cli import kanban_lockguard
     opening = kanban_lockguard.connect if managed else sqlite3.connect

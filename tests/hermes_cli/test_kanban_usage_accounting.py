@@ -324,6 +324,32 @@ def test_pending_diagnostic_names_original_receipt_not_lease_reset(kanban_home):
     assert 'Do not reset history' in text
 
 
+@pytest.mark.parametrize('lane', ['ready', 'review'])
+def test_quota_wall_zero_snapshot_stays_unknown(kanban_home, lane):
+    # Reported exit75 shape, not a reconstruction of the reporter's private board.
+    from hermes_cli.kanban_usage_accounting import pending
+    with kbc.connect_closing() as conn:
+        tid, context = released(conn, lane=lane)
+        agent = SimpleNamespace(**dict.fromkeys((
+            'session_input_tokens', 'session_output_tokens',
+            'session_cache_read_tokens', 'session_cache_write_tokens'), 0))
+        session_kanban._record_worker_result(
+            context, 75, 'Subscription quota unavailable', agent=agent)
+        result = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
+            (tid,)).fetchone()[0])
+        assert result['exit_code'] == 75
+        assert result['usage_final'] is False and result['usage_no_turn'] is False
+        assert result['usage'] == dict.fromkeys((
+            'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'), 0)
+        assert pending(conn, tid) == [context['run_id']]
+        claim = kb.claim_task if lane == 'ready' else kb.claim_review_task
+        assert claim(conn, tid) is None
+        assert sync.pop_claim_deferral(tid) == 'usage_accounting_pending'
+        healthy = kb.create_task(conn, title='independent healthy quota control', assignee='default')
+        assert kb.claim_task(conn, healthy) is not None
+
+
 def test_unused_preturn_release_keeps_healthy_progress(kanban_home):
     with kbc.connect_closing() as conn:
         tid, _ = released(conn, admitted=False)

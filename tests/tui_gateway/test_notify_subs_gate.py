@@ -114,6 +114,8 @@ def test_without_the_counter_triggers_the_rows_are_read_on_every_commit(board):
     before = idle.board_signature(path, CHAT)
     with _subs_reads(path) as reads:
         with contextlib.closing(sqlite3.connect(path)) as raw:
+            from hermes_cli.kanban_usage_protocol import register
+            register(raw)
             raw.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tasks[1],))
             raw.commit()
         assert idle.board_signature(path, CHAT) == before

@@ -289,6 +289,8 @@ def test_stale_selected_payload_is_not_marked(board, monkeypatch):
         path = board.execute('PRAGMA database_list').fetchone()[2]
         peer = sqlite3.connect(path, isolation_level=None)
         try:
+            from hermes_cli.kanban_usage_protocol import register
+            register(peer)
             peer.execute('UPDATE task_events SET payload=? WHERE id=123', ('{"creator_task_id":"raced"}',))
         finally:
             peer.close()
@@ -1156,7 +1158,10 @@ def test_caller_owned_transaction_uses_literal_unfiltered_without_ddl_or_envelop
 
 def peer(board):
     path = board.execute('PRAGMA database_list').fetchone()[2]
-    return sqlite3.connect(path, isolation_level=None)
+    conn = sqlite3.connect(path, isolation_level=None)
+    from hermes_cli.kanban_usage_protocol import register
+    register(conn)
+    return conn
 
 
 def test_peer_commit_before_snapshot_unhides_changed_marked_event(board, monkeypatch):

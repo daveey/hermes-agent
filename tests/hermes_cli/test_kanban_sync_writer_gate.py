@@ -33,6 +33,8 @@ def board(tmp_path, monkeypatch):
 def test_preopened_legacy_writer_is_refused_after_activation(board):
     path, conn = board
     old = sqlite3.connect(path, isolation_level=None)  # noqa: kanban-lockguard -- fixture old-core connection
+    from hermes_cli.kanban_usage_protocol import register
+    register(old)  # Account-capable but lacks the independent replay-writer revision.
     try:
         assert old.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
         with kb.write_txn(conn):
@@ -80,6 +82,8 @@ def test_install_does_not_activate_or_certify(board):
     path, conn = board
     assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='replay_writer_gate1'").fetchone() is None
     old = sqlite3.connect(path, isolation_level=None)  # noqa: kanban-lockguard -- inactive old-core fixture
+    from hermes_cli.kanban_usage_protocol import register
+    register(old)
     try:
         old.execute("INSERT INTO tasks(id,title,status,created_at) VALUES ('t_old','old','todo',1)")
         row = conn.execute("SELECT capture_protocol,identity_state FROM kanban_sync_outbox").fetchone()
@@ -150,6 +154,8 @@ def test_gate_activation_rolls_back_with_real_ddl_failure(board):
         conn.set_authorizer(None)
     assert list(conn.iterdump()) == before
     old = sqlite3.connect(path, isolation_level=None)  # noqa: kanban-lockguard -- rollback compatibility
+    from hermes_cli.kanban_usage_protocol import register
+    register(old)
     try:
         old.execute("INSERT INTO tasks(id,title,status,created_at) VALUES ('t_old','old','todo',1)")
     finally:

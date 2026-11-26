@@ -54,7 +54,7 @@ from hermes_cli.kanban_sync_pending import (discard_replica_writes, guard_replic
                                            without_pending)
 from hermes_cli import kanban_sync_refusal as refusal  # one board's ContainmentRefused ends only its round
 from hermes_cli.kanban_containment_lifecycle import ContainmentRefused
-from hermes_cli.kanban_sync_connections import connection, connection_scope, invalidate
+from hermes_cli.kanban_sync_connections import connection, connection_scope, invalidate, round_connections
 from hermes_cli.kanban_sync_hub_routes import HubRoutesMixin
 from hermes_cli.kanban_sync_diff_rows import task_rows as _task_rows
 from hermes_cli.kanban_replay_sender import PushResult, ReplayFault, push
@@ -1011,7 +1011,7 @@ def sync_board(slug: str, path: Path, hub: Hub, gateway: str) -> RoundResult:
     """Exclude explicit detach until this round's repairs and sends have ended."""
     from hermes_cli.kanban_placement import config_snapshot
     from hermes_cli.kanban_sync_guard import board_sync_lock
-    with board_sync_lock(path), config_snapshot():  # one placement load per round, not one per placeholder check
+    with board_sync_lock(path), config_snapshot(), round_connections():
         return _sync_board_locked(slug, path, hub, gateway)
 
 

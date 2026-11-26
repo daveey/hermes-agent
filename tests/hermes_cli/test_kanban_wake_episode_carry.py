@@ -17,6 +17,8 @@ def replica(conn):
     other = sqlite3.connect(":memory:", isolation_level=None)
     other.row_factory = sqlite3.Row
     conn.backup(other)
+    from hermes_cli.kanban_usage_protocol import register
+    register(other)
     other.execute("UPDATE wake_episode_identity SET source = ? WHERE id = 1", (str(uuid.uuid4()),))
     return other
 

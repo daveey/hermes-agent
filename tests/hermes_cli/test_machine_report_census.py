@@ -124,6 +124,8 @@ def test_a_replaced_board_file_is_read_again(host, monkeypatch):
     copy = paths["one"].with_name("copy.db")
     copy.write_bytes(paths["one"].read_bytes())
     edit = sqlite3.connect(copy)
+    from hermes_cli.kanban_usage_protocol import register
+    register(edit)
     edit.execute("UPDATE tasks SET status = 'done'")
     edit.commit()
     edit.close()

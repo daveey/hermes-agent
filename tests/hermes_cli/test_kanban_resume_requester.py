@@ -92,8 +92,8 @@ def test_tick_creates_one_fresh_in_scope_requester_and_its_resume_applies(board,
         park = rx._park_event_id(conn, target)
         original_park = conn.execute('SELECT uid,payload FROM task_events WHERE id=?', (park,)).fetchone()
         assert original_park['uid'] is None  # nullable transport schema does not backfill history
-        park_identity = json.loads(original_park['payload'])['_recovery_history_v1']['identity']
-        assert park_identity
+        assert '_recovery_history_v1' not in json.loads(original_park['payload'])
+        park_identity = park  # original local recovery order; nullable columns do not enable sync
         _tick(conn)
         _tick(conn)  # idempotent: one card per park
         cards = _recovery_cards(conn, target)
@@ -119,11 +119,6 @@ def test_tick_creates_one_fresh_in_scope_requester_and_its_resume_applies(board,
         assert req["status"] == "done" and req["result"][0]["outcome"] == "applied", req
         assert kb.get_task(conn, target).status == "ready"
         resumed = _via_resume(conn, target)
-        assert len(resumed) == 1
-        causal = resumed[0].pop('_recovery_history_v1')
-        import uuid
-        assert uuid.UUID(causal['identity']).version == 4
-        assert causal['predecessors'] == [park_identity]
         assert resumed == [{"via": rx.VIA, "request_id": out["request_id"], "by": rec}]
         _tick(conn)
         assert _recovery_cards(conn, target) == [rec]  # released: no new card

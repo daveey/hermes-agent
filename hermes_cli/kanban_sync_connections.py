@@ -99,6 +99,16 @@ def connection(path: Path, opener: Callable[[], sqlite3.Connection]) -> Iterator
                 pool.close()  # A later push can fail after the shadow was already returned.
 
 
+@contextmanager
+def round_connections() -> Iterator[None]:
+    """Reuse the loop's pool, or own only this standalone round's descriptors."""
+    if getattr(_local, 'pool', None) is not None:
+        yield
+    else:
+        with connection_scope():
+            yield
+
+
 def invalidate(path: Path) -> None:
     """Close an idle cached handle before replacing its file (e.g. retention resync)."""
     pool = getattr(_local, "pool", None)
