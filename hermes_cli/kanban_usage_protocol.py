@@ -1,18 +1,18 @@
 """Persistent board-writer downgrade fence for the v2 usage protocol. [daveey]
 
-The connection's revision is not accounting proof. Until source sealing and exact
-trusted-ingress validation are wired, ALL v2 true summaries are refused, including
-ones containing an invented seal. No production bootstrap is enabled by this file.
-Migration is monotone: old code has no UDF and cannot execute through this store.
+The connection's revision is not accounting proof. True source summaries require
+an identical validated local seal and complete conserved source inventory. Remote
+ingress remains closed until exact-row authenticated validation is installed.
+No production bootstrap is enabled by this file. Migration is monotone: old code
+has no UDF and cannot execute through this store.
 """
 import sqlite3
 
 
 def register(conn: sqlite3.Connection) -> None:
     conn.create_function('hermes_usage_protocol', 0, lambda: 2)
-    # Closed by default, never a payload-selected bypass or SQL-selectable flag.
-    # Replace with the exact-row/source validator only once its implementation is complete.
-    conn.create_function('hermes_usage_summary_authorized', 6, lambda *row: 0)
+    from hermes_cli.kanban_usage_summary_guard import source_authorized
+    conn.create_function('hermes_usage_summary_authorized', 6, lambda *row: source_authorized(conn, *row))
     # Canonical schema caching can skip migration on reopen. Check the installed
     # fence here too, before any claim/result operation can run.
     present = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE name GLOB 'usage_protocol2_*'"))

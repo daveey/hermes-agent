@@ -39,7 +39,7 @@ def delegation_limits(authority, execution_id, session_id):
     return _limit(section, 'max_concurrent_children'), _limit(section, 'max_spawn_depth')
 
 
-def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_id, identity, principal, limits, refused):
+def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_id, identity, principal, limits, refused, usage_binding=None):
     from hermes_state_ids import new_session_id
     from hermes_state_keys import admission_fingerprint
     from hermes_state_runtime import _secret_digest
@@ -72,6 +72,9 @@ def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_i
     claim = admission_fingerprint(canonical_target=child_sid, payload=scope | {'principal': principal})
     conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                  "VALUES(?,?,'child',?,0,'running',?)", (child_eid, child_sid, epoch, _secret_digest(claim)))
+    if usage_binding is not None:
+        from gateway.session_worker_usage import reserve_child_usage
+        reserve_child_usage(usage_binding, scope, epoch)
     return {'child': {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}}
 
 
@@ -94,9 +97,11 @@ async def worker_child_request(connection, ref, params):
             limits = delegation_limits(authority, params['execution_id'], params['session_id'])
         except RuntimeStoreError as exc:
             refused = exc.reason
+        from gateway.session_worker_usage import optional_binding
         handler = partial(reserve_child_execution, epoch=params['epoch'], execution_id=params['execution_id'],
                           identity={key: params[key] for key in ('profile_id', 'pid', 'birth')},
-                          principal=connection.actor.subject, limits=limits, refused=refused)
+                          principal=connection.actor.subject, limits=limits, refused=refused,
+                          usage_binding=optional_binding(authority, params))
         return apply_worker_receipt(authority.db, **{key: params[key] for key in (
             'epoch', 'execution_id', 'session_id', 'generation', 'sequence', 'operation', 'payload')},
             handlers={'child.reserve': handler})

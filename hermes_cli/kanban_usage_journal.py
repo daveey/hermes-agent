@@ -78,13 +78,17 @@ def records(conn, task, run_id, run_uid):
     return result
 
 
-def _scope(conn, binding, execution):
+def validate_execution(execution):
     if (not isinstance(execution, dict) or set(execution) != {'execution_id', 'generation', 'session_id', 'pid', 'birth'}
             or not _text(execution['execution_id']) or not _text(execution['session_id'])
             or type(execution['generation']) is not int or execution['generation'] < 0
             or type(execution['pid']) is not int or execution['pid'] < 1
             or type(execution['birth']) not in (int, float) or not math.isfinite(execution['birth'])):
         _refuse('invalid_params')
+
+
+def _scope(conn, binding, execution):
+    validate_execution(execution)
     row = conn.execute('SELECT uid,task_id,status,claim_lock,ended_at FROM task_runs WHERE id=?', (binding['run_id'],)).fetchone()
     if row is None or not row[0] or row[1] != binding['task_id'] or row[3] != binding['claim_lock']:
         _refuse('stale_kanban_claim')
@@ -103,7 +107,7 @@ def _current(conn, binding, execution, run, *, action):
         _refuse('stale_kanban_claim')
     admitted = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                             (binding['task_id'], binding['run_id'])).fetchone()
-    if admitted is None or json.loads(admitted[0]).get('session_id') != execution['session_id']:
+    if admitted is None or json.loads(admitted[0]).get('session_id') != binding.get('accounting_session_id', execution['session_id']):
         _refuse('usage_owner_binding_unavailable')
     if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='usage_run_sealed'",
                     (binding['task_id'], binding['run_id'])).fetchone():

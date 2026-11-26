@@ -256,8 +256,11 @@ def bind_worker_context(frame):
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
             from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
             fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
-                             'started_at': fingerprint}, run_id=context['run_id'])
+            bound_payload = {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'started_at': fingerprint}
+            if frame.get('usage_protocol') == 2:
+                bound_payload['usage_execution'] = {key: frame['scope'][key] for key in (
+                    'execution_id', 'generation', 'session_id', 'pid', 'birth')}
+            kb._append_event(conn, task.id, 'worker_bound', bound_payload, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
                                    (task.id, context['run_id'])).fetchone()
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
@@ -460,6 +463,9 @@ def _record_worker_result(context, code, last_output, failure=None, extra=None, 
                 ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens')))
             from hermes_cli.kanban_usage_result import unsealed_fields
             scoped_usage = unsealed_fields(conn, context)
+            if scoped_usage is not None and code == 0 and not (extra or {}).get('continuable'):
+                from hermes_cli.kanban_usage_result import sealed_fields
+                scoped_usage = sealed_fields(conn, context) or scoped_usage
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',

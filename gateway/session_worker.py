@@ -168,8 +168,11 @@ async def _worker_request(connection, ref, params, *, operation):
         return await asyncio.to_thread(worker_turn_lease, authority.db, epoch=authority.epoch,
                                        **scope, holder=params['holder'], native_origin=operation == 'nativeOrigin')
     if operation == 'adopt':
-        return await asyncio.to_thread(adopt_worker_execution, authority.db, epoch=authority.epoch,
-                                       **scope, adoption_secret=claim)
+        result = await asyncio.to_thread(adopt_worker_execution, authority.db, epoch=authority.epoch,
+                                        **scope, adoption_secret=claim)
+        from gateway.session_worker_usage import reserve_adopted
+        await asyncio.to_thread(reserve_adopted, authority, params)
+        return result
     result = await asyncio.to_thread(mutate_worker_execution, authority.db, epoch=params['epoch'],
         **scope, sequence=params['sequence'], operation=params['operation'], payload=params['payload'])
     if params['operation'] == 'execution.finish':

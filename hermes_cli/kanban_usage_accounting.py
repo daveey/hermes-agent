@@ -115,7 +115,8 @@ def settled(conn, task_id, run_ids, usages):
         if all(value >= usages.get(rid, {}).get(key, 0) for key, value in zip(keys, final)):
             good.add(rid)
     good.update(rid for rid in run_ids if rid not in good and no_turn(conn, task_id, rid, usages.get(rid, {})))
-    return good
+    from hermes_cli.kanban_usage_seal_reduce import filter_settled
+    return filter_settled(conn, task_id, good)
 
 
 MODES = ('observe', 'enforce')
