@@ -13,7 +13,6 @@ import threading
 import time
 
 from hermes_cli.code_attestation_snapshot import SECTIONS
-from hermes_cli.code_attestation_inventory import _metadata_reason
 from hermes_cli.code_provenance_progress import CaptureProgress, unavailable
 
 
@@ -22,6 +21,24 @@ TTL_SECONDS = 30.0
 MAX_PAGE_BYTES = 256 * 1024
 MAX_PAGE_ENTRIES = 128
 _FLIGHT = threading.Lock()
+_METADATA_REASONS = frozenset({
+    'retained_shape', 'retained_scan_runtime', 'snapshot_name', 'module_type',
+    'namespace_shape', 'namespace_module_limit', 'namespace_total_limit', 'namespace_key',
+    'namespace_scan_runtime', 'namespace_scan_type', 'filename_type', 'namespace_dynamic',
+    'class_module_limit', 'class_total_limit', 'class_metadata_key', 'class_scan_runtime',
+})
+
+
+def _metadata_reason(error, sanitized):
+    if type(error) is not ValueError or sanitized != 'module_metadata_unavailable':
+        return None
+    raw = object.__getattribute__(error, '__dict__')
+    if type(raw) is not dict:
+        return None
+    reason = dict.get(raw, '_metadata_refusal_reason')
+    if type(reason) is str and reason in _METADATA_REASONS:
+        return reason
+    return None
 
 
 def _error(code):

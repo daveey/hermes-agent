@@ -4,30 +4,12 @@ from types import ModuleType
 MAX_MODULE_NAMESPACE_ITEMS = 16384
 MAX_INVENTORY_NAMESPACE_ITEMS = 1048576
 _MODULE_DICT = ModuleType.__dict__['__dict__']
-_METADATA_REASONS = frozenset({
-    'retained_shape', 'retained_scan_runtime', 'snapshot_name', 'module_type',
-    'namespace_shape', 'namespace_module_limit', 'namespace_total_limit', 'namespace_key',
-    'namespace_scan_runtime', 'namespace_scan_type', 'filename_type', 'namespace_dynamic',
-    'class_module_limit', 'class_total_limit', 'class_metadata_key', 'class_scan_runtime',
-})
 
 
 def _metadata_error(reason):
     error = ValueError('module_metadata_unavailable')
     error._metadata_refusal_reason = reason
     return error
-
-
-def _metadata_reason(error, sanitized):
-    if type(error) is not ValueError or sanitized != 'module_metadata_unavailable':
-        return None
-    raw = object.__getattribute__(error, '__dict__')
-    if type(raw) is not dict:
-        return None
-    reason = dict.get(raw, '_metadata_refusal_reason')
-    if type(reason) is str and reason in _METADATA_REASONS:
-        return reason
-    return None
 
 
 def inventory_modules(ledger, *, deadline=None, progress=None):

@@ -225,6 +225,16 @@ def test_reason_caps_precedence_at_actual_constants(local, total, class_scan):
         assert call() is None
 
 
+def test_class_local_count_restarts_for_each_base():
+    size = inv.MAX_MODULE_NAMESPACE_ITEMS // 2 + 1
+    attrs = {f'padding_{i}': None for i in range(size - 2)}
+    parent = type('ParentBoundary', (ModuleType,), dict(attrs))
+    child = type('ChildBoundary', (parent,), dict(attrs))
+    budget = [0]
+    assert inv._check_class_metadata(child, deadline=None, budget=budget) is None
+    assert budget == [size * 2]
+
+
 def test_reason_class_total_includes_instance_and_bases():
     class Parent(ModuleType):
         parent = None

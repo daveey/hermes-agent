@@ -82,7 +82,10 @@ def test_sanitizer_literal_named_subclasses_cannot_supply_reason(capture, base):
 
 
 def test_exact_error_literal_is_independent(capture):
-    assert without_reason(capture.invoke(carrier(message='entry_too_large'))) == pc._error('entry_too_large')
+    error = carrier(message='entry_too_large')
+    # Inspect extraction too: the waiter error guard would otherwise mask this gate.
+    assert pc._metadata_reason(error, 'entry_too_large') is None
+    assert without_reason(capture.invoke(error)) == pc._error('entry_too_large')
 
 
 def test_exact_dict_guard_not_masked_by_unbound_get(capture):
@@ -99,9 +102,9 @@ def test_exact_dict_guard_not_masked_by_unbound_get(capture):
 
 class HostileReason(str):
     def __hash__(self):
-        pytest.fail('reason hash callback')
+        raise AssertionError('reason hash callback')
     def __eq__(self, other):
-        pytest.fail('reason equality callback')
+        raise AssertionError('reason equality callback')
 
 
 @pytest.mark.parametrize('reason', [None, True, {}, HostileReason('namespace_dynamic'),
