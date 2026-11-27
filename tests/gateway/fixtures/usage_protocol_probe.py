@@ -23,6 +23,7 @@ def stage_then_spawn(*args, **kwargs):
         home = Path(os.environ['HERMES_HOME'])
         config = json.loads((home / 'config.yaml').read_text())
         config['kanban']['sync'] = {'enabled': True}
+        config['kanban']['usage_protocol'] = 2
         (home / 'config.yaml').write_text(json.dumps(config))
         with closing(connect(board='owned')) as conn:
             sync.install_or_remove(conn, str(conn.execute('PRAGMA database_list').fetchone()[2]))

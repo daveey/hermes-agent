@@ -14,7 +14,8 @@ live_claim = auth.live_claim
 
 
 @pytest.mark.asyncio
-async def test_usage_after_real_worker_compression_keeps_original_execution(live_claim):
+@pytest.mark.parametrize('rotations', [1, 2])
+async def test_usage_after_real_worker_compression_keeps_original_execution(live_claim, rotations):
     connection, ref, params, board = live_claim
     owner = connection.authority
     root = params['session_id']
@@ -26,27 +27,31 @@ async def test_usage_after_real_worker_compression_keeps_original_execution(live
     scope = {k: v for k, v in params.items() if k not in ('epoch', 'sequence', 'operation', 'payload')}
     await worker_request(connection, ref, scope, operation='adopt')
     await worker_request(connection, ref, params, operation='persist')
-    holder = 'usage-compression-holder'
-    assert owner.db.try_acquire_compression_lock(root, holder)
-    child = root + '-compressed'
-    publication = await worker_request(connection, ref, dict(params, sequence=2,
-        operation='compression.publish', payload={
-            'child_session_id': child, 'source': 'kanban',
-            'messages': [{'role': 'assistant', 'content': 'summary'}],
-            'model': None, 'model_config': None, 'system_prompt': None,
-            'cwd': None, 'profile_name': None, 'compression_lock_holder': holder,
-            'require_compression_lease': True, 'require_lease_refresh': False,
-            'lease_ttl_seconds': 300.0, 'watermark': None, 'watermark_ceiling': None,
-        }), operation='persist')
-    assert publication['worker_assignment'] == {'parent': root, 'session_id': child}
-    assert owner.logical_owner(child) == root
-    moved = dict(params, session_id=child, sequence=3, payload={
+    parent, current_ref = root, ref
+    for rotation in range(rotations):
+        holder = 'usage-compression-holder'
+        assert owner.db.try_acquire_compression_lock(parent, holder)
+        child = parent + '-compressed'
+        publication = await worker_request(connection, current_ref, dict(params,
+            session_id=parent, sequence=2 + rotation,
+            operation='compression.publish', payload={
+                'child_session_id': child, 'source': 'kanban',
+                'messages': [{'role': 'assistant', 'content': 'summary'}],
+                'model': None, 'model_config': None, 'system_prompt': None,
+                'cwd': None, 'profile_name': None, 'compression_lock_holder': holder,
+                'require_compression_lease': True, 'require_lease_refresh': False,
+                'lease_ttl_seconds': 300.0, 'watermark': None, 'watermark_ceiling': None,
+            }), operation='persist')
+        assert publication['worker_assignment'] == {'parent': parent, 'session_id': child}
+        assert owner.logical_owner(child) == root
+        parent, current_ref = child, SessionRef(ref.profile_id, child)
+    moved = dict(params, session_id=parent, sequence=2 + rotations, payload={
         'action': 'begin_request', 'adapter': 'opaque', 'logical_id': None, 'coverage': 'opaque'})
-    child_ref = SessionRef(ref.profile_id, child)
+    child_ref = current_ref
     answer = await worker_request(connection, child_ref, moved, operation='persist')
     assert answer['request_ordinal'] == 1
     assert await worker_request(connection, child_ref, moved, operation='persist') == answer
-    close = await worker_request(connection, child_ref, dict(moved, sequence=4,
+    close = await worker_request(connection, child_ref, dict(moved, sequence=3 + rotations,
         payload={'action': 'close_execution'}), operation='persist')
     assert close['request_count'] == 1 and close['exact'] is False
     with connect_closing(board[0]) as conn:

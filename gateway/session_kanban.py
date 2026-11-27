@@ -16,6 +16,14 @@ def build_kanban_policy(connection, params, config):
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
+    # [daveey] An explicit trusted owner opt-in affects only newly frozen
+    # policies. Never infer v2 from a caller flag or retrofit an existing run.
+    kanban_config = config.get('kanban', {})
+    if not isinstance(kanban_config, dict):
+        raise RuntimeStoreError('usage_protocol_configuration_invalid')
+    usage_protocol = kanban_config.get('usage_protocol', 1)
+    if type(usage_protocol) is not int or usage_protocol not in (1, 2):
+        raise RuntimeStoreError('usage_protocol_configuration_invalid')
     if not connection.native_owner or 'session:create' not in actor.capabilities:
         raise RuntimeStoreError('permission_denied')
     if actor.profile_id != authority.profile_id:
@@ -35,6 +43,7 @@ def build_kanban_policy(connection, params, config):
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
                     or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
                 raise RuntimeStoreError('stale_kanban_claim')
+            usage_identity_missing = usage_protocol == 2 and ('uid' not in run.keys() or not isinstance(run['uid'], str) or not run['uid'])
             if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
@@ -60,6 +69,9 @@ def build_kanban_policy(connection, params, config):
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
+    if usage_identity_missing:
+        # The canonical read-only policy builder cannot repair identity.
+        raise RuntimeStoreError('usage_run_identity_required')
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', pinned_model), ('provider', pinned_provider), ('reasoning', task.reasoning_effort)):
@@ -77,6 +89,8 @@ def build_kanban_policy(connection, params, config):
         context_workspace=context_workspace,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True, capsule=capsule)
     context['db'] = str(path)
+    if usage_protocol == 2:
+        context['usage_protocol'] = 2
     if resume_from is not None:  # [daveey] planned and copied off-loop in run_task, after session creation
         from gateway.session_kanban_resume import resume_context
         context['restart_candidate'] = {**resume_from, 'assignee': task.assignee}
@@ -93,7 +107,7 @@ def build_kanban_policy(connection, params, config):
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
-    from gateway.run import _load_gateway_config
+    from gateway.session_kanban_usage_config import load_config
     from gateway.session_local import create_local_session
     from gateway.session_contract import Submission
     from gateway.session_local_recovery import local_identity, _restore_receipt_policy
@@ -122,7 +136,8 @@ async def run_task(connection, params):
     else:
         # Context construction reads the board, recovery history and routing policy.
         # Cold/contended reads must not starve this owner's receipt/control RPCs.
-        policy, private = await asyncio.to_thread(build_kanban_policy, connection, params, _load_gateway_config())
+        config = await asyncio.to_thread(load_config)
+        policy, private = await asyncio.to_thread(build_kanban_policy, connection, params, config)
         # [daveey] Capsule-required card without live run-bound transport refuses before session creation.
         await asyncio.to_thread(require_capsule_transport, policy)
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
