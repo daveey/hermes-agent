@@ -17,11 +17,19 @@ def recover_required_usage(db, epoch):
         rows = runtime.execute('SELECT key,value FROM state_meta WHERE key>=? AND key<?',
                                (POLICY_PREFIX, POLICY_PREFIX + '\uffff')).fetchall()
         for key, raw in rows:
-            saved = json.loads(raw)
-            policy = saved.get('policy', {})
-            if policy.get('source') != 'kanban' or not policy.get('kanban_json'):
+            # Local recovery owns diagnostics/quarantine for damaged receipts.
+            # A corrupt neighbour must not prevent recovery of valid reservations;
+            # skipping it here supplies no accounting finality or release authority.
+            try:
+                saved = json.loads(raw)
+                policy = saved.get('policy', {}) if isinstance(saved, dict) else None
+                if not isinstance(policy, dict) or policy.get('source') != 'kanban' or not policy.get('kanban_json'):
+                    continue
+                binding = json.loads(policy['kanban_json'])
+            except (ValueError, TypeError):
                 continue
-            binding = json.loads(policy['kanban_json'])
+            if not isinstance(binding, dict):
+                continue
             if binding.get('usage_protocol') is None:
                 continue
             if (type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2

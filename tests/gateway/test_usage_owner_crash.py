@@ -20,8 +20,17 @@ running = journal.running
 
 
 @pytest.mark.platforms('linux')
-@pytest.mark.parametrize('point', ['board_before_runtime', 'runtime_before_begin'])
-def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(running, tmp_path, monkeypatch, point):
+@pytest.mark.parametrize('point, damage, own', [
+    ('board_before_runtime', None, False), ('runtime_before_begin', None, False),
+    *[('runtime_before_begin', raw, False) for raw in (
+        '{broken', 'null', '[]', '{"policy": null}', '{"policy": []}',
+        '{"policy":{"source":"kanban","kanban_json":"{broken"}}',
+        '{"policy":{"source":"kanban","kanban_json":"[]"}}',
+    )],
+    ('runtime_before_begin', '{broken', True),
+    ('runtime_before_begin', '{"policy":{"source":"kanban","kanban_json":"[]"}}', True),
+])
+def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(running, tmp_path, monkeypatch, point, damage, own):
     board, binding, _ = running
     home = tmp_path / 'owner'
     home.mkdir()
@@ -60,14 +69,27 @@ def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(
         epoch = rt.begin_runtime_epoch(db, instance_id='successor')
         rt.recover_session_inputs(db, epoch=epoch)
         from gateway.session_usage_recovery import recover_required_usage
+        from hermes_state_local import POLICY_PREFIX
+        damage_key = POLICY_PREFIX + 'broken-neighbor'
+        if own:
+            keys = db._read_all('SELECT key FROM state_meta WHERE key>=? AND key<?',
+                                (POLICY_PREFIX, POLICY_PREFIX + '\uffff'))
+            assert len(keys) == 1
+            damage_key = keys[0][0]
+            db._write_sql('DELETE FROM state_meta WHERE key=?', (damage_key,))
+        if damage is not None:
+            db._write_sql('INSERT INTO state_meta(key,value) VALUES (?,?)', (damage_key, damage))
         recover_required_usage(db, epoch)
         recover_required_usage(db, epoch)
+        if damage is not None:
+            assert db._read_one('SELECT value FROM state_meta WHERE key=?', (damage_key,))[0] == damage
     finally:
         db.close()
     with connect_closing(board) as conn:
         unknown = conn.execute("SELECT payload FROM task_events WHERE kind='usage_execution_unknown'").fetchall()
-        assert len(unknown) == 1
-        assert json.loads(unknown[0][0])['reservation_uid'] == before[0][0]
+        assert len(unknown) == (0 if own else 1)
+        if not own:
+            assert json.loads(unknown[0][0])['reservation_uid'] == before[0][0]
         assert conn.execute("SELECT payload FROM task_events WHERE kind='usage_worker_reserved'").fetchone()[0] == wire
         assert not conn.execute("SELECT 1 FROM task_events WHERE kind IN ('worker_result','usage_execution_closed','usage_execution_started')").fetchone()
         kb.complete_task(conn, binding['task_id'], summary='fixture lifecycle only')

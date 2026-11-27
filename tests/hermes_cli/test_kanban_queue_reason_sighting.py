@@ -100,6 +100,8 @@ def test_the_reserved_worker_raises_no_alarm_at_any_tick(conn, clock, gws):
     alarms = []
     for at, following in itertools.pairwise(ticks[59:]):  # from 10 min in: the log as of each reply, until the next
         with sqlite3.connect(wn._replica_path(worker.conn)) as rw:
+            from hermes_cli.kanban_usage_protocol import register
+            register(rw)
             rw.execute("DELETE FROM task_events WHERE task_id=? AND kind=?", (tid, qr.EVENT))
             for created, payload in rows:
                 if created <= at:

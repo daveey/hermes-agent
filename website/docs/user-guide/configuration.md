@@ -98,6 +98,19 @@ legacy behavior. Do not enable on an older installed revision: it ignores the
 control. A merge alone is not deployment evidence; verify the installed revision,
 effective config and a natural updater observation on each host.
 
+## Kanban usage protocol
+
+`kanban.usage_protocol` defaults to `1` for compatibility. An explicit integer `2`
+opts **future** native Kanban policies into run-UID-bound execution reservations,
+source receipts and fail-closed unsettled-usage admission. Unsupported values,
+missing immutable run identity or unreadable configuration refuse policy creation;
+no run identity or final usage is fabricated. Missing, interrupted or opaque
+execution evidence remains UNKNOWN until supported source recovery establishes
+otherwise. Changing this setting does not downgrade already frozen v2 policies,
+backfill historical receipts, clear debt or independent holds, or authorize a
+workload. Enabling v2 in a live installation is a separate rollout decision;
+shipping the implementation does not enable it.
+
 ## Kanban fairness evidence capture
 
 Fairness evidence capture is opt-in and does not change scheduling or scoring.

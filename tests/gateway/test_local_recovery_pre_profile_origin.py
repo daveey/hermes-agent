@@ -135,10 +135,13 @@ async def test_a_refused_receipt_names_its_failing_check_in_the_log(tmp_path, mo
     ref = create_local_session(served, actor, {'request_id': damage, 'source': 'gui',
                                                'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
     _RECEIPT_DAMAGE[damage](db, ref.session_id)
+    healthy = create_local_session(served, actor, {'request_id': damage + '-healthy', 'source': 'gui',
+                                                 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
 
     with caplog.at_level(logging.WARNING, logger='gateway.session_local_recovery'):
         cold, _, _ = await _served_authority(tmp_path, monkeypatch, 'second', db=db)
         assert ref.session_id not in cold.sessions
+        assert healthy.session_id in cold.sessions
         recovery = [r.getMessage() for r in caplog.records if ref.session_id in r.getMessage()]
         assert any(clause in message for message in recovery), recovery
         assert len(recovery) == 1, f'one boot warning per refused receipt: {recovery}'
