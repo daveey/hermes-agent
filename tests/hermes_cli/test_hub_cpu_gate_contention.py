@@ -193,6 +193,7 @@ def test_an_overrun_names_its_stage_and_hold_in_the_refusal(board, monkeypatch, 
     conn, home = board
     _hub_boards(conn, home)
     t = task(conn)
+    advisory(home)  # real setup is outside the measured hold; do not age out before prelease
     clock = _contended(monkeypatch, 0.2)  # 200 ms per handoff: even a few calls per board overrun 2.25 s
     monkeypatch.setattr(cm, "sample", lambda *a, **k: pytest.fail("the locked gate reads the sampler, never samples"))
     with caplog.at_level(logging.INFO, logger="hermes_cli.kanban_admission"):
@@ -202,6 +203,19 @@ def test_an_overrun_names_its_stage_and_hold_in_the_refusal(board, monkeypatch, 
     assert "'stage': 'hold_after_census'" in line, line
     assert "'hold_ms':" in line and "'budget_ms': 2250" in line, line
     assert clock.handoffs > 0
+
+
+def test_aged_setup_sample_refuses_before_the_contended_census(board, monkeypatch):
+    """An aged setup sample is prelease UNKNOWN, not a measured hold overrun."""
+    conn, home = board
+    _hub_boards(conn, home)
+    t = task(conn)
+    advisory(home, age_ms=ka.PRELEASE_MAX_AGE_MS + 1)
+    clock = _contended(monkeypatch, 0.2)
+    monkeypatch.setattr(cm, "sample", lambda *a, **k: pytest.fail("claims never sample CPU"))
+    assert kb.claim_task(conn, t) is None
+    refused(conn, t, False, "hub_cpu_unknown")
+    assert clock.handoffs == 0
 
 
 def _expires_during_census(mp):
