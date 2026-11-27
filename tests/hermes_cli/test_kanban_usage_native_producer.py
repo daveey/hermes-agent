@@ -37,6 +37,7 @@ def test_real_native_producer_to_cli_authority_and_claim(modern_issuance, gws, t
     companion = os.environ.get('HERMES_TEST_NATIVE_PRODUCER_SOURCE')
     if not companion:
         pytest.skip('operator integration requires explicit user-steps companion source')
+    assert companion is not None
     companion = Path(companion)
     assert (companion / 'tests/test_kanban_mirror.py').is_file()
     monkeypatch.syspath_prepend(str(companion / 'tests'))
