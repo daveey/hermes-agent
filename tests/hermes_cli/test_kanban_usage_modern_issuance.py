@@ -43,11 +43,14 @@ def modern_issuance(modern_selection, issuance, monkeypatch):
         # Explicit original-source fixture carrier. Not a real transport receipt.
         hub.conn.execute('UPDATE task_events SET origin_gateway=? WHERE task_id=?',
                          (entry['original_source_gateway'], task))
-        kb._append_event(hub.conn, task, 'worker_result', dict(pid=os.getpid(), claim_lock=lock,
-            exit_code=75, usage={}, usage_final=False, usage_no_turn=False), run_id=rid)
-        eid = hub.conn.execute("SELECT max(id) FROM task_events WHERE task_id=? AND kind='worker_result'", (task,)).fetchone()[0]
-        hub.conn.execute('UPDATE task_events SET uid=?,origin_gateway=? WHERE id=?',
-            (entry['source_result_event_uid'], entry['original_source_gateway'], eid))
+        # Seed original source identity at INSERT, so the real outbox captures
+        # exactly the same immutable UID/origin later required on a worker.
+        hub.conn.execute('INSERT INTO task_events(uid,task_id,run_id,kind,payload,created_at,origin_gateway) '
+                         'VALUES(?,?,?,?,?,?,?)',
+                         (entry['source_result_event_uid'], task, rid, 'worker_result',
+                          json.dumps(dict(pid=os.getpid(), claim_lock=lock, exit_code=75,
+                                          usage={}, usage_final=False, usage_no_turn=False)),
+                          manifest['historical_cutoff']-10, entry['original_source_gateway']))
     monkeypatch.setattr(connections, 'connect_closing', lambda: nullcontext(hub.conn))
     monkeypatch.setattr(issuer, '_original', lambda: None)
     return value, (hub, None, manifest, task, rid, lock)
