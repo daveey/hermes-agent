@@ -55,6 +55,12 @@ def binding(frozen):
     return dict(questionKey=body['questionKey'], scopeDigest=body['scopeDigest'], digest=digest(body))
 
 
+def _reason(value, suffix):
+    prefix = ('modern_amendment' if value['authority_kind'] == 'modern_failed_native_choice_v1'
+              else 'amendment')
+    return prefix + '_exact_native_ratification_' + suffix
+
+
 def _discover(value):
     from hermes_cli.kanban_card_answer_runtime import _profile
     from hermes_cli.install_identity import get_install_id
@@ -75,20 +81,20 @@ def _discover(value):
                 "AND json_extract(p.snapshot,'$.ask.scope')=? LIMIT 2",
                 (namespace, TARGET.owner_task, ask_scope(value))).fetchall()
     except (OSError, sqlite3.Error):
-        raise Refused('amendment_exact_native_ratification_missing') from None
+        raise Refused(_reason(value, 'missing')) from None
     if len(rows) != 1:
-        raise Refused('amendment_exact_native_ratification_missing')
+        raise Refused(_reason(value, 'missing'))
     try:
         oid, raw, snapshot, frozen = rows[0]
         op, snap, request = _strict(raw.encode()), _strict(snapshot.encode()), _strict(frozen.encode())
         if snap['ask']['choices'] != _CHOICES or op['binding'] != binding(request) or oid == selection.DECISION:
-            raise Refused('amendment_exact_native_ratification_mismatch')
+            raise Refused(_reason(value, 'mismatch'))
         return dict(operation_id=oid, task=TARGET.owner_task, choice_value='ratify_scoped_unknown',
                     fingerprint=digest([op['intent'], op['decision']]), binding=op['binding'])
     except Refused:
         raise
     except (ValueError, TypeError, KeyError, AttributeError):
-        raise Refused('amendment_exact_native_ratification_mismatch') from None
+        raise Refused(_reason(value, 'mismatch')) from None
 
 
 @contextmanager
@@ -102,5 +108,5 @@ def reservation(value):
             request = evidence['operation']['intent']['request']
             if (snap['ask'].get('scope') != ask_scope(selected) or snap['ask'].get('choices') != _CHOICES
                     or evidence['operation'].get('binding') != binding(request)):
-                raise Refused('amendment_exact_native_ratification_mismatch')
+                raise Refused(_reason(value, 'mismatch'))
         yield evidence

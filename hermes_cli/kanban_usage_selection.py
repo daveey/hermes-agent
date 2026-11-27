@@ -36,7 +36,7 @@ _POLICIES = {
         'e6143765b6e69d0864b7680cabaaa3a32dcf6d5041eaf90e9f529994aac881b3', 1795653500, 41, 'lower_bound'),
     'amendment_native_choice_v1': Policy('amendment-v1.json',
         '67de998008164359b6f4988a926f38c457fe69be2e91321f98dd2077b3e62062', 1795653500, 92, 'known_lower_bound'),
-    'modern_failed_singleton_native_choice_v1': Policy('modern-v1.json',
+    'modern_failed_native_choice_v1': Policy('modern-v1.json',
         '8a17190bdb10bcfa3601a975fb490c2635f069354d26971243df6af42712ff97', 1795658976, 1, 'lower_bound'),
 }
 
@@ -100,7 +100,7 @@ def candidate(kind):
         converted = []
         for entry in entries:
             fields = dict(run_uid=entry['run_uid'], lower_bound=entry[policy.floor_key])
-            if kind == 'modern_failed_singleton_native_choice_v1':
+            if kind == 'modern_failed_native_choice_v1':
                 fields.update(source_result_event_uid=entry['source_result_event_uid'],
                               original_source_gateway=entry['original_source_gateway'])
             converted.append(_entry(fields))

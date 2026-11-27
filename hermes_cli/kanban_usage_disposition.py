@@ -225,23 +225,29 @@ def _activate(conn, ratification_event_uid):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('ratify', 'ratify-amendment'):
+    ratifiers = {'ratify': 'historical_native_choice_v1',
+                 'ratify-amendment': 'amendment_native_choice_v1',
+                 'ratify-modern-amendment': 'modern_failed_native_choice_v1'}
+    preparers = {'prepare-amendment': 'amendment_native_choice_v1',
+                 'prepare-modern-amendment': 'modern_failed_native_choice_v1'}
+    for name in ratifiers:
         commands.add_parser(name).add_argument('selection')
     commands.add_parser('activate').add_argument('ratification_event_uid')
-    prepare = commands.add_parser('prepare-amendment')
-    prepare.add_argument('candidate')
-    prepare.add_argument('selection')
+    for name in preparers:
+        prepare = commands.add_parser(name)
+        prepare.add_argument('candidate')
+        prepare.add_argument('selection')
     commands.add_parser('status')
     args = parser.parse_args(argv)
     from pathlib import Path
     from hermes_cli import kanban_db as kb
     try:
-        if args.command in ('ratify', 'ratify-amendment', 'prepare-amendment'):
+        expected = {**ratifiers, **preparers}
+        if args.command in expected:
             selected = selection.validate(selection.decode(Path(args.selection).read_bytes()))
-            base = selected['authority_kind'] == 'historical_native_choice_v1'
-            if base != (args.command == 'ratify'):
+            if selected['authority_kind'] != expected[args.command]:
                 raise Refused('historical_command_authority_mismatch')
-            if args.command == 'prepare-amendment':
+            if args.command in preparers:
                 import hashlib
                 if hashlib.sha256(Path(args.candidate).read_bytes()).hexdigest() != selected['proposal_sha256']:
                     raise Refused('candidate_integrity')

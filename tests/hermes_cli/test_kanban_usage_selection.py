@@ -17,7 +17,7 @@ def manifest(kind='historical_native_choice_v1') -> dict:
 
 
 @pytest.mark.parametrize('kind', ['historical_native_choice_v1', 'amendment_native_choice_v1',
-                                  'modern_failed_singleton_native_choice_v1'])
+                                  'modern_failed_native_choice_v1'])
 def test_candidate_selection_is_data_not_authority(kind):
     raw = manifest(kind)
     validated = selection.validate(raw)
@@ -93,7 +93,7 @@ def test_duplicate_uid_across_tasks_is_not_two_pairs():
 
 
 def test_modern_requires_original_event_and_partial_zero_fields():
-    raw = manifest('modern_failed_singleton_native_choice_v1')
+    raw = manifest('modern_failed_native_choice_v1')
     task = next(iter(raw['tasks']))
     entry = raw['tasks'][task][0]
     assert entry['lower_bound'] == dict(input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0)
