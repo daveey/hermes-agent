@@ -7,6 +7,7 @@ census ran ~1.3 s; census + the independent ~1 s sample + the recount overran th
 overrun was reported as an unknown CPU reading. The advisory could not predict it, so the lease churned.
 """
 import json
+import threading
 import time
 
 import pytest
@@ -76,19 +77,33 @@ def test_advisory_keeps_lease_headroom_so_the_accepted_sample_is_still_fresh_und
     refused(conn, t, False, "hub_cpu_unknown")
 
 
-def test_sample_accepted_before_the_lease_is_still_fresh_after_a_slow_lease(board, monkeypatch):
+@pytest.mark.parametrize("setup_delay_s", [0, 0.25])
+def test_sample_accepted_before_the_lease_is_still_fresh_after_a_slow_lease(board, monkeypatch, setup_delay_s):
     conn, home = board
     configure(home)
+    t = task(conn)
+    # Real setup/scheduling must finish before this near-boundary sample is stamped.
+    if setup_delay_s:
+        threading.Event().wait(setup_delay_s)  # health: allow HX013 -- inject the setup delay that exhausted sample freshness
     advisory(home, age_ms=PRELEASE_MAX_AGE_MS - 100)
     no_own_sample(monkeypatch)
-    real_gate, real_now = sync.claim_gate, ka._now
+    measured = mm.read_hub_cpu_sample(home)
+    now = time.time()
+    assert 0 <= now * 1000 - measured["cpu_busy_sample_end_ms"] <= PRELEASE_MAX_AGE_MS
+    # Only the modeled lease advances the CPU reader clock, not fixture I/O or host load.
+    monkeypatch.setattr(ka, "_now", lambda: now)
+    real_gate = sync.claim_gate
+    leases = []
 
     def slow_lease(*a, **k):  # the Board round-trip ages the sample by most of the headroom
-        monkeypatch.setattr(ka, "_now", lambda: real_now() + (ka.ADVISORY_MAX_AGE_MS - PRELEASE_MAX_AGE_MS - 500) / 1000)
+        leases.append(True)
+        monkeypatch.setattr(ka, "_now", lambda: now + (ka.ADVISORY_MAX_AGE_MS - PRELEASE_MAX_AGE_MS - 500) / 1000)
         return real_gate(*a, **k)
     monkeypatch.setattr(sync, "claim_gate", slow_lease)
-    t = task(conn)
     assert kb.claim_task(conn, t) is not None
+    assert leases == [True]
+    assert mm.read_hub_cpu_sample(home) == measured
+    assert PRELEASE_MAX_AGE_MS < ka._now() * 1000 - measured["cpu_busy_sample_end_ms"] < ka.ADVISORY_MAX_AGE_MS
 
 
 @pytest.mark.parametrize("change,reason", [("stale", "hub_cpu_sample_stale"), ("missing", "hub_cpu_sample_stale"),
