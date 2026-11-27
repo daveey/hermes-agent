@@ -45,9 +45,10 @@ def test_reason_retained_shape(kind):
     assert ledger._modules is retained
 
 
-def test_reason_retained_map_limit_and_detachment(monkeypatch):
+@pytest.mark.parametrize('retained_filename', [None, 'source.py'])
+def test_reason_retained_map_limit_and_detachment(monkeypatch, retained_filename):
     monkeypatch.setattr(ca, 'MAX_UNITS', 1)
-    retained = {('one', 1): (None, None)}
+    retained = {('one', 1): (None, retained_filename)}
     ledger = SimpleNamespace(_modules=retained)
     assert inv._retained_modules(ledger, deadline=None) == retained
     assert inv._retained_modules(ledger, deadline=None) is not retained
