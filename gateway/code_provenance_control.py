@@ -13,6 +13,7 @@ import threading
 import time
 
 from hermes_cli.code_attestation_snapshot import SECTIONS
+from hermes_cli.code_attestation_inventory import _metadata_reason
 from hermes_cli.code_provenance_progress import CaptureProgress, unavailable
 
 
@@ -25,6 +26,10 @@ _FLIGHT = threading.Lock()
 
 def _error(code):
     return {'purpose': 'diagnostic_only', 'complete': False, 'error': code}
+
+
+def _metadata_record(reason):
+    return {'schema': 1, 'reason': reason}
 
 
 def _settle(result, progress):
@@ -137,6 +142,7 @@ class CodeProvenanceControl:
                 # Fixed/class-only errors, never exception text containing paths/secrets.
                 box['error'] = str(exc) if type(exc) is ValueError and str(exc) in {
                     'entry_too_large', 'snapshot_too_large', 'module_metadata_unavailable'} else type(exc).__name__
+                box['metadata_reason'] = _metadata_reason(exc, box['error'])
             except Exception:  # health: allow BLE001 -- settle private worker failures without logging arbitrary secret-bearing exception text
                 # Do not expose arbitrary exception messages or custom class names.
                 # BaseException remains outside this ordinary-failure contract.
@@ -162,7 +168,11 @@ class CodeProvenanceControl:
                 return _settle(_error('capture_timeout'), progress)
         try:
             if 'error' in box:
-                return _settle(_error(box['error']), progress)
+                result = _settle(_error(box['error']), progress)
+                reason = box.get('metadata_reason')
+                if result['error'] == 'module_metadata_unavailable' and reason is not None:
+                    result['metadata_refusal'] = _metadata_record(reason)
+                return result
             snapshot, disk, ledger = box['value']
             if self.identity() != identity or ca._installed is not ledger:
                 return _settle(_error('identity_changed'), progress)

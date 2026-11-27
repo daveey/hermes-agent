@@ -89,6 +89,35 @@ monotonic begin/end, process/start/instance identity, current identity/generatio
 raw count/digest and per-section counts/digests. Current generation is a lock-free
 scalar observation and can advance again immediately; it is not an integrity gate.
 
+### Optional metadata refusal reason
+
+A terminal `module_metadata_unavailable` failure may add a **top-level**
+`metadata_refusal` beside (never inside) the unchanged `diagnostics` object:
+
+```json
+{"schema":1,"reason":"namespace_dynamic"}
+```
+
+This record has exactly `schema` (integer 1) and `reason`. The finite reasons are
+`retained_shape`, `retained_scan_runtime`, `snapshot_name`, `module_type`,
+`namespace_shape`, `namespace_module_limit`, `namespace_total_limit`,
+`namespace_key`, `namespace_scan_runtime`, `namespace_scan_type`, `filename_type`,
+`namespace_dynamic`, `class_module_limit`, `class_total_limit`,
+`class_metadata_key`, and `class_scan_runtime`. Local namespace limits take
+precedence if the local and aggregate limits are both exceeded. It contains no
+module/name/path/key, exception text, size or trust receipt. The additive record
+and its key fit within 128 UTF-8 bytes under standard transport encoding.
+
+Older or unannotated producers omit it; absence means unavailable, not success.
+Only the current, completed failed flight can carry a reason. Timeout, successful
+capture, identity refusal and recorder-failure fallback do not. It is never
+cached, page-queryable, or added to an old successful snapshot. It does not change
+fixed error strings, progress keys, section digests, callbacks, caps or deadlines.
+A reason localizes a refusal family; it establishes neither its production cause
+nor recovery, trust or positive attestation. Resource-allocation failures follow
+the existing worker generic-failure/waiter propagation policies, not a new
+instrumentation recovery promise.
+
 ## Bounds and consistency
 
 One immutable in-memory snapshot per authenticated peer; no persistent server
