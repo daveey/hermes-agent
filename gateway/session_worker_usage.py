@@ -50,14 +50,15 @@ def _binding(authority, session_id, execution_id=None):
     logical = authority.logical_owner(session_id)
     live = authority.sessions.get(logical)
     policy = policy_for_source(authority.runner, live.source) if live is not None else None
-    if policy is None or policy.source != 'kanban' or not policy.kanban_json or logical != session_id:
-        # Same-run child coverage must be explicitly reserved by its owner. Do
-        # not silently lend a root's policy to an unregistered child execution.
+    if policy is None or policy.source != 'kanban' or not policy.kanban_json:
+        # Only trusted runtime ancestry above selects a delegated root. Physical
+        # compression is already resolved by the owner's durable lineage; it
+        # must not change the admitted policy or the accounting session identity.
         raise RuntimeStoreError('usage_admitted_policy_required')
     context = json.loads(policy.kanban_json)
     if not isinstance(context, dict) or not {'db', 'task_id', 'run_id', 'claim_lock'} <= set(context):
         raise RuntimeStoreError('usage_admitted_policy_required')
-    return dict(context, accounting_session_id=session_id)
+    return dict(context, accounting_session_id=logical)
 
 
 def optional_binding(authority, params):

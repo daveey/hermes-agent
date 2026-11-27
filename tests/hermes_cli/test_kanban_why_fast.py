@@ -72,13 +72,15 @@ def test_snapshot_reader_fallbacks_and_parity(board, monkeypatch):
         path = governors._db_path(conn)
         snap_path = governors.snapshot_path(conn)
         original = json.loads(snap_path.read_text())
+        # Both readers must observe the same source age; real I/O can cross a
+        # rounding boundary between them. Keep age parity in the assertion.
+        monkeypatch.setattr(fast.time, "time", lambda: original["tick_at"] + 1)
         expected = cli.why(conn, tid)
         actual = fast.read_answer(path, tid)
         assert actual is not None
         for result in (expected, actual):
             result.pop("elapsed_s")
-            result["first_stop"].pop("age_s")
-            result["recorded"].pop("age_s")
+            assert result["age_s"] == result["first_stop"]["age_s"] == result["recorded"]["age_s"] == 1.0
         assert actual == expected
         for update in ({"version": 999}, {"tick_at": 0}, {"tick_at": 1e20},
                        {"cards": {}}, {"cards": []}, {"tick_at": "invalid"}):

@@ -88,7 +88,14 @@ def test_tool_cli_rest_read_actual_persisted_evidence(capacity_board, monkeypatc
                 assert reason in [r["code"] for r in payload["capacity_evidence"]["reasons"]]
                 assert payload["capacity_evidence"]["observed_at_ms"] == tool["capacity_evidence"]["observed_at_ms"]
                 work = [value for value in payload["execution_observations"] if value["source"] == "kanban.card"]
-                assert len(work) == 1 and work[0]["state"] == ("waiting" if tid == child else "queued")
+                # These cards have never had an execution. Fresh capacity
+                # diagnostics cannot invent a qualified execution or its clock.
+                assert len(work) == 1 and work[0]["state"] == "unknown"
+                assert work[0]["freshness"] == "unknown"
+                assert work[0]["unknown_reason"] == "missing_qualified_identity"
+                assert work[0]["identity"].get("run_id") is None
+                assert payload["task"]["current_run_id"] is None
+                assert payload["task"]["status"] == ("todo" if tid == child else "ready")
                 assert work[0]["identity"]["work_id"] == tid
                 assert work[0]["last_progress"] is None
                 if tid == child:
