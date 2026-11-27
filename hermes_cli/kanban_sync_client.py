@@ -53,6 +53,7 @@ from hermes_cli import kanban_sync_probe_diag as probe_diag, kanban_sync_sweep_c
 from hermes_cli.kanban_sync_pending import (discard_replica_writes, guard_replica, pending_task_fields,
                                            without_pending)
 from hermes_cli import kanban_sync_refusal as refusal  # one board's ContainmentRefused ends only its round
+from hermes_cli import kanban_usage_custody as usage_custody
 from hermes_cli.kanban_containment_lifecycle import ContainmentRefused
 from hermes_cli.kanban_sync_connections import connection, connection_scope, invalidate, round_connections
 from hermes_cli.kanban_sync_hub_routes import HubRoutesMixin
@@ -861,9 +862,7 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
         nxt = int(page.get("next", cursor))
         if (not page.get("changes") and nxt == cursor and not page.get("more")
                 and not (sync.sync_state(conn) or {}).get("applying")):
-            from hermes_cli.kanban_usage_ingress_schema import has_dependencies
-            if has_dependencies(conn):
-                apply_page(conn, [], new_cursor=cursor, board=board, observers=observers, local_pending_wins=True)
+            usage_custody.replay_dependencies(conn, cursor, board, observers, apply_page)
             # An idle poll: no change, same cursor. The apply would only rewrite ``applying`` and ``cursor`` to
             # the values they hold, a write transaction (WAL frame, fsync, observer wake) every round on every
             # board for nothing. [daveey]
@@ -913,12 +912,9 @@ def open_shadow(slug: str, gateway: str) -> sqlite3.Connection:
         cleanup.callback(conn.close)
         ensure_identity(conn, slug, gateway)
         guard_replica(conn)  # only the pull writes a replica (kanban_sync_pending.guard_replica)
-        from hermes_cli import kanban_sync_quarantine as quarantine
-        quarantine.restore(conn, quarantine.load_rebuild(path), path)
+        usage_custody.restore_shadow(conn, path)
         from hermes_cli import kanban_review_relation_recovery as reviews
         reviews.restore(conn, reviews.load(path, slug))
-        from hermes_cli import kanban_usage_custody as usage_custody
-        usage_custody.recover(conn, path)
         cleanup.pop_all()
         return conn
 
@@ -953,13 +949,10 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             before = acw.statuses(replica, getattr(exc, "status_changed", None))  # read before the file goes
             reason = 'consumed changes while stop-frozen' if repair_stop else 'cursor below the retention floor'
             _log.warning("kanban sync: %s replica %s; rebuilding from a snapshot", slug, reason)
-            from hermes_cli import kanban_sync_quarantine as quarantine
             from hermes_cli.kanban_sync_apply_receipts import before_rebuild
             before_rebuild(replica)
             reviews.save(replica, path, slug, stop_unfreeze=repair_stop)
-            quarantine.save_rebuild(replica, path)
-            from hermes_cli import kanban_usage_custody as usage_custody
-            usage_custody.save_rebuild(replica, path)
+            usage_custody.save_shadow(replica, path)
             stack.close()
             invalidate(path)  # must close the pooled descriptor BEFORE unlinking its database
             path.unlink(missing_ok=True)
@@ -1030,15 +1023,10 @@ def _sync_board_locked(slug: str, path: Path, hub: Hub, gateway: str) -> RoundRe
         refuse_if_schema_ahead(live)  # before pull/repair: an older core must not act on a newer board [daveey]
         ensure_identity(live, slug, gateway)
         from hermes_cli import kanban_sync_quarantine as quarantine
-        from hermes_cli import kanban_usage_custody as usage_custody
+
         # An earlier round may have committed a quarantine before a later page
         # failed. Copy that safety state before sending anything this round.
-        replica_path = shadow_path(slug)
-        if replica_path.exists():
-            with connection(replica_path, lambda: open_shadow(slug, gateway)) as replica:
-                usage_custody.adopt(replica, live)
-                if quarantine.file_holds(replica_path):
-                    quarantine.adopt(replica, live)
+        usage_custody.adopt_existing(live, shadow_path(slug), lambda: open_shadow(slug, gateway))
         # Send before pulling as well as after: a pull backlog never holds local edits back (9 h, t_01a1d36ddcea59fe).
         # Safe: the Board merges on base_version + field HLC, an acked task's sync_version fences off older feed
         # copies of it, and rejections are resolved here as after the pulls. A failed send never stops the pulls

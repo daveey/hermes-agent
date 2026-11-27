@@ -1879,10 +1879,7 @@ DEFAULT_CONFIG = {
         "failure_repeat_alert_hours": 6,
     },
     "bb_owner_response": {"source": None},
-    "kanban": {
-        # [daveey] New native policies only: 2 requires immutable synced run identity
-        # and request-ledger accounting. Unsupported transports remain UNKNOWN.
-        "usage_protocol": 1,
+    "kanban": {"usage_protocol": 1,  # [daveey] Opt-in 2: future frozen policies require synced run identity.
         # Evidence only; never changes urgency or starts capture without explicit activation.
         "fairness_capture": {"enabled": False, "capture_id": None, "directory": None, "max_bytes": 536870912},
         "self_work": {"sample_rate": 0.2, "freeze_guards": True},  # Reversible self-work policies. [daveey]

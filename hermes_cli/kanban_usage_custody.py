@@ -119,6 +119,35 @@ def adopt(source, dest, tasks=None):
     restore(dest, data)
 
 
+def adopt_existing(live, path, opener):
+    """Reconcile both retained safety stores before sending any live outbox."""
+    from hermes_cli import kanban_sync_quarantine as quarantine
+    from hermes_cli.kanban_sync_connections import connection
+    if path.exists():
+        with connection(path, opener) as replica:
+            adopt(replica, live)
+            if quarantine.file_holds(path):
+                quarantine.adopt(replica, live)
+
+
+def restore_shadow(conn, path):
+    from hermes_cli import kanban_sync_quarantine as quarantine
+    quarantine.restore(conn, quarantine.load_rebuild(path), path)
+    recover(conn, path)
+
+
+def save_shadow(conn, path):
+    from hermes_cli import kanban_sync_quarantine as quarantine
+    quarantine.save_rebuild(conn, path)
+    save_rebuild(conn, path)
+
+
+def replay_dependencies(conn, cursor, board, observers, apply_page):
+    from hermes_cli.kanban_usage_ingress_schema import has_dependencies
+    if has_dependencies(conn):
+        apply_page(conn, [], new_cursor=cursor, board=board, observers=observers, local_pending_wins=True)
+
+
 def _path(path):
     return path.with_suffix('.usage-custody.json')
 
