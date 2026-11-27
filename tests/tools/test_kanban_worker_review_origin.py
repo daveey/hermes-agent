@@ -22,6 +22,10 @@ def test_ship_review_without_ambient_origin(home, monkeypatch, worker):
     monkeypatch.setenv('HERMES_SESSION_KEY', helpers.WORKER)
     creator = helpers._replica(home)
     with kbc.connect_closing(home / 'kanban/sync-shadow/default.db') as shadow:
+        # Pickup reads accounting custody from this same-board source. Bind its
+        # real sync identity rather than constructing an unidentifiable replica.
+        from hermes_cli import kanban_sync_client as sync
+        sync.ensure_identity(shadow, 'default', 'macbook')
         row = shadow.execute('SELECT * FROM tasks WHERE id=?', (creator,)).fetchone()
     with kbc.connect_closing() as conn:
         # Pickup copies the task/run, not foreign chat links, into the live file.
@@ -30,6 +34,7 @@ def test_ship_review_without_ambient_origin(home, monkeypatch, worker):
                      + ','.join('?' for _ in columns) + ')', tuple(row))
         conn.execute("UPDATE tasks SET created_on='macbook' WHERE id=?", (creator,))
         conn.commit()
+    run_uid = None
     if worker != 'none':
         monkeypatch.setenv('HERMES_KANBAN_TASK', creator)
     if worker == 'bound':
@@ -41,11 +46,11 @@ def test_ship_review_without_ambient_origin(home, monkeypatch, worker):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (creator,))
             conn.commit()
             assert kb.claim_task(conn, creator) is not None
-            conn.execute('UPDATE task_runs SET uid=? WHERE task_id=?', ('authenticated-run', creator))
-            conn.commit()
+            run_uid = conn.execute('SELECT uid FROM task_runs WHERE task_id=?', (creator,)).fetchone()[0]
+            assert run_uid
         monkeypatch.setattr(provenance, 'forwarding_authority', lambda *a, **k: {
             'creator': {'gateway': 'macbook', 'profile': 'default', 'board': 'default', 'task_id': creator},
-            'run_uid': 'authenticated-run'})
+            'run_uid': run_uid})
     monkeypatch.setattr(kp, 'config', lambda: {'worker_queue': {'here': 'pool:worker'}})
     monkeypatch.setattr(kp, 'linux_pool_gateway', lambda *a: True)
     monkeypatch.setattr(kp, 'remote_state', lambda rid: None)
@@ -85,7 +90,7 @@ def test_ship_review_without_ambient_origin(home, monkeypatch, worker):
     assert argv[argv.index('--origin-session') + 1] == helpers.FOREIGN_CHAT
     assert argv[argv.index('--origin-gateway') + 1] == 'macbook'
     assert argv[argv.index('--creator-task') + 1] == creator
-    assert argv[argv.index('--creator-run') + 1] == 'authenticated-run'
+    assert argv[argv.index('--creator-run') + 1] == run_uid
     options = dict(v.split('=', 1) for i, v in enumerate(argv) if i and argv[i-1] == '--option')
     assert json.loads(options['body']) == request['body']
     assert json.loads(options['idempotency_key']) == request['idempotency_key']
