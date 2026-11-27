@@ -110,7 +110,11 @@ class HostileReason(str):
 @pytest.mark.parametrize('reason', [None, True, {}, HostileReason('namespace_dynamic'),
                                    'unknown', 'x' * 10000])
 def test_invalid_reason_never_dispatches_or_emits(capture, reason):
-    assert without_reason(capture.invoke(carrier(reason))) == pc._error('module_metadata_unavailable')
+    error = carrier(reason)
+    # A worker's stored sanitized error can mask extraction failure: assert the
+    # callback-free extraction itself as well as the final omission contract.
+    assert pc._metadata_reason(error, 'module_metadata_unavailable') is None
+    assert without_reason(capture.invoke(error)) == pc._error('module_metadata_unavailable')
 
 
 def test_missing_reason_and_arbitrary_attributes_are_not_examined(capture):
