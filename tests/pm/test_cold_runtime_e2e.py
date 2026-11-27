@@ -98,20 +98,22 @@ def test_cold_cli_builds_own_runtime_discovers_plugins_and_repairs_app(tmp_path,
     source = Path(__file__).resolve().parents[2]
     repo = tmp_path / "source"
     repo.mkdir()
-    for name in ("pm", "hermes_cli", "hermes_agent"):
+    for name in ("pm", "hermes_cli", "hermes_agent", "agent", "hermes_platform", "tools"):
         shutil.copytree(source / name, repo / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for name in ("utils.py", "hermes_constants.py", "hermes_yaml.py",
+    for name in ("utils.py", "hermes_constants.py", "hermes_yaml.py", "hermes_scope.py",
                  "hermes_bootstrap.py", "hermes_dir_acl.py"):
         shutil.copy2(source / name, repo / name)
     # No production application lock or metadata enters this source snapshot.
     recipe = tomllib.loads((repo / "pm" / "pyproject.toml").read_text())
     yaml_requirement = next(dep for dep in recipe["project"]["dependencies"]
                             if dep.startswith("ruamel.yaml"))
+    app_dependencies = tomllib.loads((source / "pyproject.toml").read_text())["project"]["dependencies"]
+    dotenv_requirement = next(dep for dep in app_dependencies if dep.startswith("python-dotenv"))
     (repo / "pyproject.toml").write_text(
         '[project]\nname="cold-pm-app"\nversion="0.0.0"\n'
         'requires-python=">=3.14,<3.15"\n'
-        f'dependencies=[{json.dumps(yaml_requirement)}]\n'
+        f'dependencies=[{json.dumps(yaml_requirement)}, {json.dumps(dotenv_requirement)}]\n'
         '[project.optional-dependencies]\nall=[]\n'
         '[tool.uv]\npackage=false\n', encoding="utf-8",
     )
@@ -192,7 +194,12 @@ assert importlib.util.find_spec('idna') is None
         if bootstrap_name:
             # The installed launcher still starts on the old interpreter after
             # a source swap. Completion must re-exec before importing the app.
-            (repo / ".git").mkdir()
+            # Completion refreshes source identity: an empty .git is unverifiable.
+            _run(["git", "init", "-q"], cwd=repo, env=env)
+            _run(["git", "add", "pyproject.toml"], cwd=repo, env=env)
+            _run(["git", "-c", "user.name=Cold fixture", "-c",
+                  "user.email=fixture@example.invalid", "commit", "-qm", "fixture source"],
+                 cwd=repo, env=env)
             (repo / "install-stamp.json").write_text(
                 json.dumps({"updateMechanism": "self"}), encoding="utf-8",
             )
@@ -200,20 +207,31 @@ assert importlib.util.find_spec('idna') is None
             lock.write_bytes(lock.read_bytes() + b"\n# source update\n")
             entry = repo / "launch_probe.py"
             entry.write_text(
+                # Bootstrap-only explicit completion, not the update CLI/application.
+                "import sys; sys.argv[1:] = ['update']\n"
                 "import hermes_bootstrap\n"
                 "import idna, json, sys\n"
                 "print(json.dumps({'python': sys.executable, 'version': list(sys.version_info[:2]), "
                 "'idna': idna.__file__}))\n", encoding="utf-8",
             )
+            # Passive launch defers UNKNOWN after its bounded one-second currency
+            # probe; legacy Python need not complete that probe within the budget.
+            # Exercise the supported explicit-update remedy without speed assumptions.
             launched = _run([str(bootstrap_python), "-B", str(entry)], cwd=repo, env=env)
             launch_report = json.loads(launched.stdout)
-            assert Path(launch_report["python"]).is_relative_to(store)
+            assert Path(launch_report["python"]).is_relative_to(store), launched.stderr
             assert launch_report["version"] == list(sys.version_info[:2])
             assert Path(launch_report["idna"]).is_relative_to(hermes_home / "installs")
             assert launched.stderr.count("completing source-update dependencies") == 1
             # The launch finished the update's shared tail, whose maintenance migrates
             # config.yaml; `pm repair` below must then leave that migrated file alone.
             assert "_config_version" in config.read_text()
+            completed_config = config.read_bytes()
+            again = _run([str(bootstrap_python), "-B", str(entry)], cwd=repo, env=env)
+            assert json.loads(again.stdout) == launch_report
+            assert "completing source-update dependencies" not in again.stderr
+            assert "source-update completion failed" not in again.stderr
+            assert config.read_bytes() == completed_config
     finally:
         server.shutdown()
         server.server_close()
