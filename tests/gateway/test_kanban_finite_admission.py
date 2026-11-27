@@ -33,7 +33,7 @@ def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkey
         task = kb.claim_task(conn, task_id)
     config = {'model': {'default': 'loop-model', 'provider': 'custom'},
               'platform_toolsets': {'cli': ['terminal']}}
-    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+    monkeypatch.setattr('gateway.session_kanban_usage_config.load_config', lambda: config)
     ref = SessionRef(str(tmp_path), 'owner-session')
     policies = []
 

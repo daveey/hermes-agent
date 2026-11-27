@@ -161,7 +161,7 @@ async def _run_task_refuses(tmp_path, monkeypatch):
     import gateway.session_kanban as sk
     connection, params, config = _board(tmp_path, monkeypatch, local=False)
     created = []
-    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+    monkeypatch.setattr('gateway.session_kanban_usage_config.load_config', lambda: config)
     monkeypatch.setattr('gateway.session_local.create_local_session', lambda *a, **k: created.append(a))
     connection.authority.db = SimpleNamespace(db_path=str(tmp_path / 'owner.db'), get_session=lambda sid: None)
     await sk.run_task(connection, params)

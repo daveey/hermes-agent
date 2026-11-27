@@ -38,7 +38,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(kb, '_pid_alive', lambda pid: False)
     monkeypatch.setattr(kbd, '_worker_final_output', lambda *a, **kw: '')
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
-    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
+    monkeypatch.setattr('gateway.session_kanban_usage_config.load_config', lambda: config)
     # The real resolver is exercised in its own test; here the window is fixed so no lookup runs.
     monkeypatch.setattr('gateway.session_kanban_resume.compaction_threshold_tokens', lambda policy: 100_000)
     from hermes_state import SessionDB
