@@ -141,8 +141,9 @@ def store(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize('gated', [False, True])
 @pytest.mark.parametrize('fault', [None, 'switch', 'step', 'descriptor', 'thread'])
-def test_worker_exits_early_only_when_its_cleanup_is_verified(store, monkeypatch, fault):
+def test_worker_exits_early_only_when_its_cleanup_is_verified(store, monkeypatch, fault, gated):
     from hermes_cli import sessions_capture_process as module
     from tests.hermes_cli.test_sessions_native_startup import selected
     marker, diagnostics = store / 'ordinary-exit', store / 'child-stderr'
@@ -154,7 +155,7 @@ def test_worker_exits_early_only_when_its_cleanup_is_verified(store, monkeypatch
             return original(*args, **kwargs)
     monkeypatch.setattr(module, 'spawn_owned', diagnostic_spawn)
     capture = CaptureProcess(seconds=30, command=runtime_command(
-        Path(ROOT), code=EXIT_PROBE.format(marker=str(marker), fault=fault)))
+        Path(ROOT), code=EXIT_PROBE.format(marker=str(marker), fault=fault)), ready_byte=gated)
     try:
         # One frame, EOF and exit code 0 are what the parent requires of either exit path.
         try:

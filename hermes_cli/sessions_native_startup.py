@@ -37,7 +37,8 @@ class SessionsRuntime:
         paths = [home / filename for _, home in targets for filename in ('state.db', 'config.yaml')]
         self.source = SessionsSource(self.store, SourceId(self.scope, 'sessions.display', 'canonical'),
                                      paths, self.capture, reconcile=self.reconcile,
-                                     capture_many=self.capture_many if hasattr(self.capture_reader, 'capture_many') else None)
+                                     capture_many=self.capture_many if hasattr(self.capture_reader, 'capture_many') else None,
+                                     ready_wait=self.ready_wait if hasattr(self.capture_reader, 'last_ready_wait') else None)
         self.generation = 0
         self.ready = False
         self._stopping = False
@@ -74,6 +75,10 @@ class SessionsRuntime:
             if isinstance(body, bytes):
                 self._observe(body)
         return bodies
+
+    def ready_wait(self):
+        """Seconds the reader's last call waited for its child to start (feed thread)."""
+        return self.capture_reader.last_ready_wait
 
     def _observe(self, body):
         import json

@@ -23,6 +23,16 @@ MAX_REQUEST = 16 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 # A standby older than this is not used: it imported its code, and leased its dependencies, that long ago.
 STANDBY_MAX_AGE_S = 30
+# The worker writes READY once its interpreter and reader imports are up, before it reads the
+# request, when its environment carries READY_ENV=1 (set or removed by the reader at every spawn).
+READY = b'R'
+READY_ENV = 'HERMES_SESSIONS_CAPTURE_READY'
+
+
+def ready_gate_enabled():
+    """Rollback: HERMES_SESSIONS_CAPTURE_READY_GATE=0 restores one budget over start and capture."""
+    # health: allow HX002 -- creator-defined rollback switch, never a credential
+    return os.environ.get('HERMES_SESSIONS_CAPTURE_READY_GATE', '1').strip() != '0'
 
 
 class CaptureUnavailable(RuntimeError):
@@ -90,9 +100,16 @@ class CaptureProcess:
     not wait for it: the child that call is still spawning is retired by ``prepare`` itself, which
     raises if it cannot stop it (custody retained in ``_retiring``: ``close()`` again).
     """
-    def __init__(self, *, seconds=5, max_bytes=MAX_RESPONSE, command=None):
+    def __init__(self, *, seconds=5, max_bytes=MAX_RESPONSE, command=None, ready_byte=None):
         self.seconds, self.max_bytes = seconds, min(max_bytes, MAX_RESPONSE)
         self.command = command
+        # Ready gate: the worker announces the end of its interpreter start and imports with one
+        # byte, and the ``seconds`` capture budget starts there; the start has its own ``seconds``
+        # bound. A custom command speaks the plain wire unless the caller says otherwise.
+        self.ready_byte = (command is None and ready_gate_enabled()) if ready_byte is None else ready_byte
+        # Seconds the last request waited for the ready byte, measured from before the spawn (or
+        # from the request, for a standby). Feed-thread-only, like ``_child``.
+        self.last_ready_wait = 0.0
         self._lock = threading.RLock()
         self._child = None
         self._standby = None
@@ -103,9 +120,16 @@ class CaptureProcess:
         # Resolve installation-bound Python/dependencies, not ambient python/PYTHONPATH.
         command = self.command or runtime_command(Path(project_root_str()),
                                                    module='hermes_cli.sessions_capture_worker')
+        env = build_subprocess_env()
+        # Always set or remove it: an inherited value must not make a child send a byte this
+        # reader does not expect.
+        if self.ready_byte:
+            env[READY_ENV] = '1'
+        else:
+            env.pop(READY_ENV, None)
         return spawn_owned(command, purpose='sessions-canonical-capture',
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           env=build_subprocess_env())
+                           env=env)
 
     def prepare(self):
         """Spawn the standby the next capture will use (it imports while it waits for the request).
@@ -174,12 +198,44 @@ class CaptureProcess:
                 bodies.append(CaptureUnavailable('reader_error'))
             else:
                 raise CaptureUnavailable('invalid_body')
-        if time.monotonic() - started > self.seconds:
+        if time.monotonic() - started - self.last_ready_wait > self.seconds:
             raise CaptureUnavailable('timeout')
         return bodies
 
+    def _send_and_await_ready(self, child, request, started, deadline):
+        """Write the request, then (gated) wait for the ready byte; return the capture deadline.
+
+        The request is written BEFORE the ready byte is read, so a child without the ready byte (an
+        older worker after a rollback) answers at once with a frame, refused as 'protocol', never a
+        stall. The start (spawn, interpreter, imports) has its own ``seconds`` bound, from before the
+        spawn; the capture budget then starts at readiness. The caller still charges the whole wall to
+        its duty window. Runs inside ``_request``'s cleanup, so every exit stops and accounts the child.
+        """
+        # Small request fits the pipe; a non-reading child must not block the owner.
+        os.set_blocking(child.stdin.fileno(), False)
+        wire = struct.pack('!I', len(request)) + request
+        offset = 0
+        while offset < len(wire):
+            _wait(child.stdin, selectors.EVENT_WRITE, deadline)
+            offset += os.write(child.stdin.fileno(), wire[offset:])
+        child.stdin.close()
+        if not self.ready_byte:
+            return deadline
+        try:
+            marker = _read_exact(child.stdout.fileno(), 1, deadline)
+        except CaptureUnavailable as error:
+            if error.reason == 'timeout':
+                raise CaptureUnavailable('start_timeout') from None
+            raise
+        if marker != READY:
+            raise CaptureUnavailable('protocol')
+        ready = time.monotonic()
+        self.last_ready_wait = ready - started
+        return ready + self.seconds
+
     def _request(self, value):
         started = time.monotonic()
+        self.last_ready_wait = 0.0
         deadline = started + self.seconds
         request = json.dumps(value, allow_nan=False).encode('utf-8')
         if len(request) > MAX_REQUEST:
@@ -216,14 +272,7 @@ class CaptureProcess:
         assert child is not None
         cpu_s, completed = None, False
         try:
-            # Small request fits the pipe; a non-reading child must not block the owner.
-            os.set_blocking(child.stdin.fileno(), False)
-            wire = struct.pack('!I', len(request)) + request
-            offset = 0
-            while offset < len(wire):
-                _wait(child.stdin, selectors.EVENT_WRITE, deadline)
-                offset += os.write(child.stdin.fileno(), wire[offset:])
-            child.stdin.close()
+            deadline = self._send_and_await_ready(child, request, started, deadline)
             size = struct.unpack('!I', _read_exact(child.stdout.fileno(), 4, deadline))[0]
             if size > self.max_bytes:
                 raise CaptureUnavailable('response_bytes')

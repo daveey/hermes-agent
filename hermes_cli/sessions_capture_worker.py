@@ -38,10 +38,18 @@ def capture(name, selector):
 
 def main():
     incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
+    # Ready gate: the reader sets or removes this flag at every spawn. Taken before the imports, so
+    # nothing this worker starts (at import or later) inherits it.
+    # health: allow HX002 -- reader-to-worker wire flag set per spawn, never a credential
+    ready = os.environ.pop('HERMES_SESSIONS_CAPTURE_READY', None) == '1'
     baseline = _open_fds()
     # Libraries/plugins may print, at import too. Never permit such output to enter IPC framing.
     with redirect_stdout(sys.stderr):
         preimport()
+    # One byte on the real stdout, before the request is read, only when this reader asked.
+    if ready:
+        outgoing.write(b'R')
+        outgoing.flush()
     header = incoming.read(4)
     if len(header) != 4:
         return 2

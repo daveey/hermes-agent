@@ -19,6 +19,7 @@ from hermes_cli.fact_store import view_key
 from hermes_cli.sessions_capture_timing import CaptureTimingLog
 
 logger = logging.getLogger(__name__)
+_ready_log = logging.getLogger('hermes_cli.sessions_capture_ready')
 
 
 @dataclass(frozen=True)
@@ -32,10 +33,14 @@ class SessionViewCapture:
 class SessionsSource:
     """Bounded per-endpoint inventories with read-touch LRU and fair dirty order."""
     def __init__(self, store, source, paths, capture, *, max_views=32,
-                 max_bytes=12 * 1024 * 1024, refresh_seconds=30, reconcile=None, capture_many=None):
+                 max_bytes=12 * 1024 * 1024, refresh_seconds=30, reconcile=None, capture_many=None,
+                 ready_wait=None):
         self.store, self.source = store, source
         self.paths, self.reader = tuple(paths), capture
         self.reader_many = capture_many
+        # Seconds the reader's last call waited for its child to start (excluded from the capture
+        # budget, never from duty); None = the whole call is budget.
+        self.ready_wait = ready_wait
         self.max_views, self.max_bytes = max_views, max_bytes
         self.refresh_seconds, self.reconcile = refresh_seconds, reconcile
         self._lock = threading.Lock()
@@ -161,12 +166,23 @@ class SessionsSource:
                 raise CaptureUnavailable('bytes')
         except Exception as error:  # health: allow BLE001 -- transport fault invalidates each selected view
             bodies = [error] * len(keys)
-        facts = tuple(self._fact(key, body, started, budget) for key, body in zip(keys, bodies))
+        # The capture budget starts when the reader's child was ready (its start has its own bound in
+        # the reader); the duty window below still starts at ``started``.
+        ready_wait = 0.0
+        if self.ready_wait is not None:
+            try:
+                ready_wait = float(self.ready_wait())
+            except Exception:  # health: allow BLE001 -- an unreadable wait leaves the stricter budget
+                ready_wait = 0.0
+            if not 0.0 <= ready_wait < float('inf'):
+                ready_wait = 0.0
+        facts = tuple(self._fact(key, body, started, budget, ready_wait) for key, body in zip(keys, bodies))
         timing = None
         with self._lock:
-            # <=50% duty charges the WHOLE batch, including spawn and serialization. One exception:
-            # the boot standby child was spawned before its batch began, so that one-time wall is
-            # not charged here; its CPU still is recorded (sessions.capture.child), used or not.
+            # <=50% duty charges the WHOLE batch, including spawn, the child's interpreter start and
+            # imports (the reader's ready wait) and serialization. One exception: the boot standby
+            # child was spawned before its batch began, so that one-time wall is not charged here;
+            # its CPU still is recorded (sessions.capture.child), used or not.
             ended = time.monotonic()
             self._next_capture = ended + max(.2, ended - started)
             due = self._deadline()
@@ -180,9 +196,16 @@ class SessionsSource:
                                serial_first=serial_last - len(facts) + 1, serial_last=serial_last,
                                selected=len(facts), failed=sum(bool(f.error_code) for f in facts),
                                started=started, ended=ended, notbefore=notbefore)
+            # A separate logger: the timing record's key set is a fixed wire for duty verifiers.
+            try:
+                _ready_log.info(json.dumps({'event': 'sessions.capture.ready', 'pid': self._timings.pid,
+                                            'instance': self._timings.instance, 'seq': seq,
+                                            'ready_wait': ready_wait}, allow_nan=False, separators=(',', ':')))
+            except Exception:  # health: allow BLE001 -- an observation must never fail the capture
+                logger.debug('sessions capture ready record unavailable', exc_info=True)
         return capture
 
-    def _fact(self, key, body, started, budget):
+    def _fact(self, key, body, started, budget, ready_wait=0.0):
         observed = time.time()
         self._serial += 1
         reason, encoded_bytes = 'reader_error', None
@@ -192,7 +215,7 @@ class SessionsSource:
             encoded_bytes = len(body) if isinstance(body, bytes) else None
             reason = ('invalid_type' if encoded_bytes is None else
                       'bytes' if encoded_bytes > min(budget.max_bytes, self.max_bytes) else
-                      'elapsed' if time.monotonic() - started > budget.max_seconds else None)
+                      'elapsed' if time.monotonic() - started - ready_wait > budget.max_seconds else None)
             if reason is not None:
                 raise CaptureBudgetExceeded('sessions view exceeds capture budget')
             fact = Fact(key, {'encoded': body}, source_vector=((self.source, self._serial),),
@@ -207,9 +230,11 @@ class SessionsSource:
                 if report:
                     self._failed.add(key)
             if report:
-                # No selector, path, payload or exception text; once per failure episode.
-                logger.warning('sessions capture unavailable reason=%s elapsed_seconds=%.3f encoded_bytes=%s',
-                               reason or 'reader_error', time.monotonic() - started, encoded_bytes)
+                # No selector, path, payload or exception text; once per failure episode. Elapsed is the
+                # whole batch wall; ready_wait_seconds is the reader child's start within it.
+                logger.warning('sessions capture unavailable reason=%s elapsed_seconds=%.3f encoded_bytes=%s '
+                               'ready_wait_seconds=%.3f',
+                               reason or 'reader_error', time.monotonic() - started, encoded_bytes, ready_wait)
             old = self.store.snapshot(self.source.scope).get(key)
             fact = (evolve(old, health='stale', error_code='sessions_capture_failed') if old is not None
                     else Fact(key, {}, error_code='sessions_capture_failed'))
