@@ -23,13 +23,16 @@ def pairs(path, ids, statuses):
     [daveey] The receipt dedup asked ``read(path, [sid])`` once per alias, each through its own guarded connection:
     a third of every links projection on the hub (2026-11-23), all of it under ``_links_lock``. A session is
     associated with a task here exactly when ``read(path, [session])`` would list it (creator or counted
-    subscriber, listed status, not a watch). Same connection ownership and optional-subscriptions boundary."""
+    subscriber, listed status, not a watch). Same connection ownership and optional-subscriptions boundary.
+
+    Membership only, so the cards are not annotated: on the hub serve (2026-11-28) the triage-history read behind
+    that annotation was 82 of the 117 profile samples in this function, for fields nothing here returns."""
     from hermes_cli.kanban_session_activity import _execution_transaction, _open_ro
     from hermes_cli.kanban_session_outcome_tasks import select_listed_local_task_set
 
     with closing(_open_ro(path, timeout=0.5)) as conn, _execution_transaction(conn):
         conn.row_factory = sqlite3.Row
-        _found, members = select_listed_local_task_set(conn, ids, statuses, strict=False)
+        _found, members = select_listed_local_task_set(conn, ids, statuses, strict=False, annotate_cards=False)
         return [{"session": sid, "id": tid} for sid, tid in members]
 
 

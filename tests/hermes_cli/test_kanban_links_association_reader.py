@@ -189,3 +189,46 @@ def test_busy_board_answers_a_new_alias_set_from_each_aliases_last_read(tmp_path
             activity._without_local_open_duplicates([unseen], gateway='gw', profile='default')
     finally:
         activity._reset_cache_for_tests()
+
+
+def test_pairs_reads_membership_without_the_triage_history(tmp_path, monkeypatch):
+    """The dedup uses ``(session, task)`` membership only. Annotating the cards loaded every triage card's event
+    history on each links projection (hub 2026-11-28: 82 of this reader's 117 profile samples)."""
+    from hermes_cli import kanban_triage_attention as attention
+    from hermes_cli import kanban_session_outcome_tasks as selection
+    from hermes_cli.kanban_links_associations import pairs, read
+
+    board = tmp_path / 'kanban.db'
+    conn = fixtures._connect(board)
+    for tid, status, sid in [('open', 'running', 'tip'), ('stuck', 'triage', 'tip'), ('sub', 'triage', 'elsewhere')]:
+        fixtures._insert_task(conn, tid, status, sid)
+    fixtures._sub(conn, 'sub', 'tip', 'created')
+    conn.commit()
+    conn.close()
+    statuses = (*activity.LISTED_STATUSES, 'triage')
+    expected = {('tip', t['id']) for t in read(board, ['tip'], statuses)}
+    assert {'open', 'stuck', 'sub'} == {tid for _sid, tid in expected}
+    annotated = []
+    real = attention.annotate
+
+    def counting(conn, rows):
+        rows = list(rows)
+        annotated.append(len(rows))
+        return real(conn, rows)
+
+    monkeypatch.setattr(attention, 'annotate', counting)
+    assert {(p['session'], p['id']) for p in pairs(board, ['tip'], statuses)} == expected
+    assert annotated == [], 'the membership read annotated its cards'
+    # Every other caller keeps the annotated cards.
+    assert {t['id'] for t in read(board, ['tip'], statuses)} == {'open', 'stuck', 'sub'}
+    assert annotated == [3]
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(board)) as raw:
+        raw.row_factory = sqlite3.Row
+        found, members = selection.select_listed_local_task_set(raw, ['tip'], statuses)
+        bare, bare_members = selection.select_listed_local_task_set(raw, ['tip'], statuses, annotate_cards=False)
+    assert annotated == [3, 3]
+    assert members == bare_members and set(found) == set(bare)
+    assert all('triage_entered_at' in card for card in found.values())
+    assert not any('triage_entered_at' in card for card in bare.values())

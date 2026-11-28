@@ -137,11 +137,13 @@ def test_failure_retries_only_at_floor_and_worker_survives():
 
 
 def test_floor_is_from_start_not_completion_and_active_polls_still_coalesce():
+    """A check that outlasts the floor still starts its trailing check on the floor measured from its START: here
+    0.5 s of work earns the cost floor of 5 s from the start, not 5 s after completion."""
     entered, release = threading.Event(), threading.Event()
     calls = []
 
     def refresh(scope):
-        calls.append(scope)
+        calls.append((scope, condition.now))
         if len(calls) == 1:
             entered.set()
             assert release.wait(5)
@@ -153,11 +155,111 @@ def test_floor_is_from_start_not_completion_and_active_polls_still_coalesce():
         for _ in range(20):
             owner.submit(('A',))
         with condition:
-            condition.now += 4
+            condition.now += 0.5
     finally:
         release.set()
     settle(owner, condition)
-    assert calls == [('A',)]
+    assert calls == [(('A',), 100.0)]
+    owner.submit(('A',))
+    condition.advance(4.25)  # 104.75: past the plain floor, short of the cost floor
+    assert calls == [(('A',), 100.0)]
+    condition.advance(0.25)
+    settle(owner, condition)
+    assert calls == [(('A',), 100.0), (('A',), 105.0)]
+
+
+def _slow_owner(seconds):
+    """A refresher whose first check of each scope takes ``seconds`` on the test clock."""
+    calls, slow = [], set()
+
+    def refresh(scope):
+        calls.append((scope, condition.now))
+        if scope not in slow:
+            slow.add(scope)
+            with condition:
+                condition.now += seconds
+
+    owner, condition = owner_for(refresh)
+    return owner, condition, calls
+
+
+def test_slow_check_delays_its_next_start_in_proportion_to_its_cost():
+    """Hub 2026-11-28: an 8.8 s projection restarted on the 3 s floor was always in flight. Its next start is now
+    COST_FACTOR times its duration after its start."""
+    from hermes_cli import kanban_links_refresh as refresh_module
+
+    owner, condition, calls = _slow_owner(1.0)
+    scope = ('A',)
+    owner.submit(scope)
+    settle(owner, condition)
+    assert condition.now == 101.0
+    owner.submit(scope)
+    for _ in range(20):
+        owner.submit(scope)  # display polls during the cooldown coalesce into the one trailing check
+    due = 100.0 + refresh_module.COST_FACTOR * 1.0
+    assert due == 110.0
+    condition.advance(8.75)  # 109.75
+    assert calls == [(scope, 100.0)], 'restarted on the three-second floor'
+    assert owner.busy
+    condition.advance(0.25)
+    settle(owner, condition)
+    assert calls == [(scope, 100.0), (scope, due)]
+    # The second check was instant: the plain floor applies again.
+    owner.submit(scope)
+    condition.advance(2.75)
+    assert len(calls) == 2
+    condition.advance(0.25)
+    settle(owner, condition)
+    assert calls[-1] == (scope, due + 3.0)
+
+
+def test_cost_floor_is_capped_and_per_scope():
+    from hermes_cli import kanban_links_refresh as refresh_module
+
+    owner, condition, calls = _slow_owner(10.0)
     owner.submit(('A',))
     settle(owner, condition)
-    assert calls == [('A',), ('A',)]
+    owner.submit(('A',))
+    owner.submit(('B',))  # another scope is not behind A's cooldown
+    wait_until(lambda: len(calls) == 2 and condition.now == 120.0, timeout=5)
+    condition.advance(0)  # A's trailing check is still queued: wait for the worker to park on its deadline
+    assert calls == [(('A',), 100.0), (('B',), 110.0)]
+    assert refresh_module.COST_FACTOR * 10.0 > refresh_module.MAX_FLOOR_S
+    assert condition.now == 120.0 and refresh_module.MAX_FLOOR_S == 30.0
+    condition.advance(9.75)
+    assert len(calls) == 2
+    condition.advance(0.25)
+    settle(owner, condition)
+    assert calls[-1] == (('A',), 100.0 + refresh_module.MAX_FLOOR_S)
+    assert len(owner._next_start) <= 4
+
+
+def test_failed_slow_check_also_earns_its_cost_floor():
+    calls = []
+
+    def refresh(scope):
+        calls.append(condition.now)
+        if len(calls) == 1:
+            with condition:
+                condition.now += 0.5
+            raise RuntimeError('controlled refresh failure')
+
+    owner, condition = owner_for(refresh)
+    owner.submit(('A',))
+    settle(owner, condition)
+    owner.submit(('A',))
+    condition.advance(4.25)
+    assert calls == [100.0]
+    condition.advance(0.25)
+    settle(owner, condition)
+    assert calls == [100.0, 105.0]
+
+
+def test_next_start_bounds():
+    from hermes_cli.kanban_links_refresh import next_start
+
+    assert next_start(10.0, 10.0) == 13.0
+    assert next_start(10.0, 10.25) == 13.0
+    assert next_start(10.0, 11.0) == 20.0
+    assert next_start(10.0, 500.0) == 40.0
+    assert next_start(10.0, 9.0) == 13.0  # a clock that went backwards never shortens the floor

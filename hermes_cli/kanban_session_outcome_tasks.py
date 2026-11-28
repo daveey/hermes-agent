@@ -24,6 +24,7 @@ def select_listed_local_tasks(conn: sqlite3.Connection, ids: list[str], statuses
 
 
 def select_listed_local_task_set(conn: sqlite3.Connection, ids: Iterable[str], statuses: tuple[str, ...], *, strict: bool = True,
+                                 annotate_cards: bool = True,
                                  ) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], str]]:
     """Return canonical cards AND complete ``(session, task) -> via`` membership.
 
@@ -33,6 +34,9 @@ def select_listed_local_task_set(conn: sqlite3.Connection, ids: Iterable[str], s
     Missing legacy subscriptions are supported; other subscriber SQL errors
     propagate rather than certifying partial coverage. Only the historical union
     wrapper opts into ``strict=False`` to retain its optional-read boundary.
+    ``annotate_cards=False`` is for a caller that uses the membership only: the
+    cards then carry no triage or retained-stop fields (that read loads every
+    triage card's event history).
     """
     from hermes_cli.kanban_session_activity import _TASK_FIELDS, _counted_sub_clause
     from hermes_cli.kanban_watch import not_watch_sql as _not_watch
@@ -78,8 +82,9 @@ def select_listed_local_task_set(conn: sqlite3.Connection, ids: Iterable[str], s
     except sqlite3.Error:  # board predates notify subscriptions
         if strict and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kanban_notify_subs'").fetchone():
             raise
-    from hermes_cli.kanban_triage_attention import annotate
-    annotate(conn, found.values())
+    if annotate_cards:
+        from hermes_cli.kanban_triage_attention import annotate
+        annotate(conn, found.values())
     return found, pairs
 
 

@@ -52,6 +52,16 @@ def refresh_decided(hit: tuple | None, fingerprint: tuple, fresh: bool, now: flo
             build()
 
 
+FLOOR_S = 3.0
+COST_FACTOR = 10.0
+MAX_FLOOR_S = 30.0
+
+
+def next_start(started: float, finished: float) -> float:
+    """Earliest next start of a scope whose check ran ``started``..``finished`` (the refresher's clock)."""
+    return started + min(MAX_FLOOR_S, max(FLOOR_S, COST_FACTOR * (finished - started)))
+
+
 class ScopeRefresher:
     """One lazy process-lifetime daemon; pending and active scopes share one bound.
 
@@ -59,6 +69,13 @@ class ScopeRefresher:
     which is released before the worker goes idle. Repeated polls of an active or
     queued scope coalesce. Starts of each scope are at least three seconds apart;
     a trailing queued check wakes at its deadline without further display polls.
+    [daveey] A check that took long pushes that scope's next start further out, to
+    ``COST_FACTOR`` times its duration from its start (at most ``MAX_FLOOR_S``, the
+    cadence the in-process display facts recapture at). Hub serve 2026-11-28: 1,027
+    rebuilds in 4.2 h at 2.7 CPU-seconds (8.8 s wall) each, restarted three seconds
+    after the previous start, kept one always in flight: 18% of a core for a display
+    read that is stale by contract. A check that finishes in under 0.3 s keeps the
+    three-second floor.
     Both the queue and cooldown history are capacity-bounded. If cooldown history
     is full, new scopes wait for its earliest expiry rather than evicting a live
     cooldown (which would let scope churn bypass the floor). A full queue leaves
@@ -135,9 +152,10 @@ class ScopeRefresher:
                     # no context and need no wake until a new submission arrives.
                     delay = min(self._next_start.values()) - now if self._pending else None
                     self._ready.wait(delay)
-                self._next_start[scope] = now + 3.0
+                self._next_start[scope] = now + FLOOR_S
                 self._active = scope
                 context = self._pending[scope]
+                started = now
             try:
                 from hermes_cli import loop_accounting  # one check; nested .build counts actual rebuilds
                 context.run(loop_accounting.timed, "links_refresh", self._refresh, scope)
@@ -146,6 +164,9 @@ class ScopeRefresher:
                              exc_info=True)
             finally:
                 with self._ready:
+                    # The worker is the only pruner of ``_next_start`` and it was busy here, so this scope's
+                    # entry is still held: lengthening it never grows the bounded cooldown history.
+                    self._next_start[scope] = next_start(started, self._clock())
                     del self._pending[scope]
                     context = None  # release captured values before acknowledging drain
                     self._active = None
