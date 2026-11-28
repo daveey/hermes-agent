@@ -60,7 +60,7 @@ def panel_bundle(inputs, *, now, resolutions=()):
     return {**deepcopy(inputs.get('runtime') or {}),
             'gateway': gateway, 'gateway_aliases': aliases, 'profile': identity.get('profile') or 'default',
             'session': inputs['tip'], 'lineage': list(parts.get('ids') or []),
-            'computed_at': now, 'qualified_cards': True, 'cards': cards,
+            'computed_at': inputs.get('acquired_at', now), 'qualified_cards': True, 'cards': cards,
             'tasks': [r for r in rows.values() if r.get('linked')],
             'closure': [r for r in rows.values() if not r.get('linked')],
             'done': [r for r in rows.values() if r.get('status') in ('done', 'archived')],

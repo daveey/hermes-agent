@@ -237,10 +237,12 @@ class CardClassifier:
             self.v['detail'] = f'status unknown · last known: {historical}'
             self.v['details'].append('Task source freshness: stale; read current authoritative task state before acting.')
             if age_s <= 300:
-                self.v['detail'] += f' · on {gw} (synced {age_s}s ago)'
+                age = relative(synced_row, 'ago') if self.wire else f'{age_s}s ago'
+                self.v['detail'] += f' · on {gw} (synced {age})'
             else:
                 _drop_park(self.v, self.park_lines)
-                self.v['detail'] += f' · as of {pacific(synced_row)}, {gw} not synced for {max(1, age_s // 60)} min'
+                age = relative(synced_row, 'elapsed') if self.wire else f'{max(1, age_s // 60)} min'
+                self.v['detail'] += f' · as of {pacific(synced_row)}, {gw} not synced for {age}'
                 self.v['details'].append('Historical board status: the owner has not synced recently; this does not establish current execution.')
             self.v['details'].append(f"Reported by {gw}'s board; no live run evidence reached this gateway.")
             self.sections['ready' if self.state == 'ready' or queued else 'waiting'].append(self.v)

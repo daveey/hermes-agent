@@ -71,6 +71,12 @@ stays unknown; only proven last-known running retains the agent category. Execut
 join source expiry, triage and clock deadlines in `next_change_at`. Acquisitions within the classifier's
 bounded skew use the same deadline policy, so a newly observed process cannot run without an expiry timer.
 
+Collection captures `acquired_at` before its reads; reducing frozen inputs never renews that clock.
+Reported replica execution carries independent strict read-age (60 s) and sync-age (300 s) ceilings,
+with timers at the first representable instant after each inclusive boundary. Normal Board source expiry
+is narrower (180 s) and remains independent: a real reread can renew acquisition, never the replica pull.
+Stale parked wording changes at sync + 301 s; relative ages are wire clock templates, not semantic revisions.
+
 Current proof boundaries: historical panel replay is preservation, not the complete v2 disagreement
 acceptance; successful-successor runtime visibility, remaining semantic deadlines and full disposable-board
 shadow acceptance still require their P2 audit. Do not infer deployment or consumer cutover from these tests.

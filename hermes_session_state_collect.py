@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -130,6 +131,7 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
     import hermes_state_outcome as so
     from hermes_state_session_status_snapshot import collect_parts
 
+    acquired_at = time.time()
     row = so._row(db, tip) or {}
     stored = so._parse(row.get("outcome_json")) or None
     parts = collect_parts(db, tip, stored, trigger=trigger, concluding=concluding, card_rows=True)
@@ -149,7 +151,7 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
     runtime, runtime_errors = collect_runtime(db, parts)
     errors.update(runtime_errors)
     stored_status = (stored or {}).get("status") if isinstance(stored, dict) else None
-    return {"tip": tip, "lineage": lineage_of(parts["identity"], tip), "parts": parts,
+    return {"tip": tip, "lineage": lineage_of(parts["identity"], tip), "parts": parts, "acquired_at": acquired_at,
             "errors": errors, "stored_status": stored_status if isinstance(stored_status, dict) else None,
             "gateway_aliases": gateway_aliases(Path(db.db_path).parent),
             "trigger": trigger, "dependency_graph": dependency_graph, "requests": requests, "runtime": runtime}

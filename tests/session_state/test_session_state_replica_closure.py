@@ -75,7 +75,13 @@ def test_replica_freshness_never_promotes_bad_or_expired_source(store, replica, 
 def test_replica_source_expiry_uses_next_change_timer(store, replica, clock):
     obj = store.recompute("chat")
     assert obj["next_change_at"] > clock.now
-    clock.now = obj["next_change_at"] + 0.01
+    # The first timer may refresh a legitimate local read of this snapshot.
+    # Expire the independent producer source, not whichever timer happens first.
+    from hermes_cli.kanban_session_activity import HUB_STALE_AFTER_S
+
+    with sqlite3.connect(replica) as conn:
+        synced = conn.execute('SELECT pulled_at FROM kanban_sync_state').fetchone()[0]
+    clock.now = synced + HUB_STALE_AFTER_S + 0.01
     drain(store)
     after = store.get("chat")
     assert after["rev"] > obj["rev"]

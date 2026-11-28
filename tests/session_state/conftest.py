@@ -82,6 +82,10 @@ def clock():
 def store(db, clock, tmp_path, monkeypatch):
     # The store serves only the home whose state.db it owns (``current()``): make that the active home.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from types import SimpleNamespace
+    import hermes_session_state_collect as collector
+
+    monkeypatch.setattr(collector, 'time', SimpleNamespace(time=clock))
     made = SessionStateStore(db, clock=clock, divergence_path=tmp_path / "logs" / "divergence.jsonl")
     previous = install(made)
     pushed: list[dict] = []
