@@ -66,6 +66,12 @@ class HubRoutesMixin:
             "GET", f"/v2/boards/{quote(board, safe='')}/containment/capability"
         )
 
+    def human_block_preflight(self, board: str, task: str) -> dict:
+        """Private read-only human resolution; absence/outage is never clearance."""
+        from urllib.parse import quote, urlencode
+        return self._call("GET", f"/v2/boards/{quote(board, safe='')}/human-block?"
+                          + urlencode({"task": task}), max_response_bytes=8192)
+
     def reviewer_allowance(self, board: str, task: str) -> dict:
         """SELECT-only diagnostic, with a small hard response bound; never a lease grant."""
         from urllib.parse import quote, urlencode

@@ -31,15 +31,38 @@ def cmd_unblock(args):
         rc = cli._ids_error(ids, cli._REASON_FLAG_HINT, conn)
         if rc:
             return rc
-        op = cli._commented(reason, author, "UNBLOCK", lambda tid, comment: kb.unblock_task(
-            conn, tid, comment=comment, event_extra={"actor": cli_actor()},
-            precondition=cli_guard(args, tid, "unblock")))
+        op = cli._commented(reason, author, "UNBLOCK", lambda tid, comment: _unblock(
+            conn, tid, comment, args, cli_actor()))
         rc = cli._bulk_apply(
             ids, lambda tid: capture_refusal(lambda: op(tid), tid, refused),
             lambda tid: f"Unblocked {tid}{suffix}; {unblock_verdict(conn, tid)}",
             lambda tid: refused[tid]["error"] if tid in refused else (
                 kb.unblock_refusal(conn, tid) or f"cannot unblock {tid} (not blocked/scheduled?)"), conn=conn)
         return UNREAD_EXIT if refused else rc
+
+
+def _unblock(conn, tid, comment, args, actor):
+    from hermes_cli import kanban_db_sync as sync
+    from hermes_cli import kanban_human_unblock as human
+    from hermes_cli.kanban_continuation import HUMAN_BLOCK_KINDS
+    from hermes_cli.kanban_terminal_guard import unblock_held
+    guard = cli_guard(args, tid, 'unblock')
+    row = conn.execute('SELECT block_kind FROM tasks WHERE id=?', (tid,)).fetchone()
+    if sync.board_mode(conn) != 'primary' or not sync.sync_state(conn) or not (
+            row and row[0] in HUMAN_BLOCK_KINDS or human.pending(conn, tid)):
+        return kb.unblock_task(conn, tid, comment=comment, event_extra={'actor': actor}, precondition=guard)
+
+    def checked(conn):
+        if unblock_held(conn, tid, event_extra={'actor': actor}):
+            raise ValueError(kb.unblock_refusal(conn, tid) or 'terminal release held')
+        guard(conn)
+
+    try:
+        human.execute(conn, tid, reason=comment, guard=checked)
+        return True
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return False
 
 
 def cmd_promote(args):

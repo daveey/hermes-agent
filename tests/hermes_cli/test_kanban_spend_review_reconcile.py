@@ -105,7 +105,7 @@ def test_unknown_with_new_fence_read_only(kanban_home, spend_reviewer, board, mo
         if fence == "human":
             kb.add_comment(conn, tid, "operator", "Wait for me", writer_kind="human")
         elif fence == "containment":
-            monkeypatch.setattr(caused, "fenced", lambda *a: True)
+            monkeypatch.setattr(caused, "fenced", lambda *a, **kw: True)
         elif fence == "cap":
             monkeypatch.setattr(caused, "grant_count", lambda *a: 2)
         else:

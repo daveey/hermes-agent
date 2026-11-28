@@ -13,6 +13,9 @@ def wire_fields(table: str, fields: dict) -> dict:
 
 def translate(row: dict, hlc: str) -> dict:
     """One outbox row -> one row op; semantic retain keeps immutable request bytes."""
+    if row["op"] == "unblock_human":
+        from hermes_cli.kanban_human_unblock import frozen_wire
+        return frozen_wire(row)
     if row["op"] == "retain":
         from hermes_cli.kanban_retain_transport import frozen_wire
         return frozen_wire(row)

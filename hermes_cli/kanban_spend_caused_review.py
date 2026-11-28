@@ -52,14 +52,17 @@ def effective_cause(conn, task_id, stop):
     return next((c for c in causes if c), None)
 
 
-def fenced(conn, task_id):
+def fenced(conn, task_id, *, resolved_human=False):
     from hermes_cli.kanban_home_transfer import frozen
     from hermes_cli.kanban_containment_guard import pending
     from hermes_cli.kanban_stop_ended import stopped_at
     from hermes_cli.kanban_continuation import HUMAN_BLOCK_KINDS
     row = conn.execute("SELECT status,human_request,block_kind,current_run_id FROM tasks WHERE id=?",
                        (task_id,)).fetchone()
-    return (frozen(conn, task_id) or row is None or row[0] != "triage" or bool(row[1]) or row[2] in HUMAN_BLOCK_KINDS
+    from hermes_cli import kanban_db_sync as sync
+    canonical = sync.board_mode(conn) == 'primary' and bool(sync.sync_state(conn))
+    return (frozen(conn, task_id) or row is None or row[0] != "triage" or bool(row[1])
+            or row[2] in HUMAN_BLOCK_KINDS and not (canonical and resolved_human)
             or row[3] is not None or pending(conn, task_id) or stopped_at(conn, task_id) is not None)
 
 
@@ -248,11 +251,14 @@ def review(conn, task_id, episode, verdict, ctx):
     from hermes_cli import kanban_spend_review_request as journal
     from hermes_cli.kanban_home_transfer import frozen as home_frozen
     frozen = journal.get(conn, task_id, episode)
+    from hermes_cli import kanban_spend_human_resolution as human
+    resolution = human.observe(conn, task_id) if human.residue(conn, task_id) else None
     try:
         stop = decision.strict_episode(conn, task_id)
         enabled, cap = reviewer.settings()
         cause = effective_cause(conn, task_id, stop) if stop else None
-        allowed = (stop is not None and reviewer.episode_of(stop) == episode and not fenced(conn, task_id)
+        allowed = (stop is not None and reviewer.episode_of(stop) == episode
+                   and not fenced(conn, task_id, resolved_human=resolution == 'resolved')
                    and not foreign_copy(conn, task_id) and not reviewer._disposed(conn, task_id, episode)
                    and not reviewer._human_after_stop(conn, task_id, stop) and enabled
                    and (cause in CAUSES or (cause is None and reviewer._refusal(conn, task_id, episode) is None))

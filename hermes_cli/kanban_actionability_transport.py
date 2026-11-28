@@ -95,6 +95,9 @@ def frozen_wire(row: dict) -> dict:
 
 
 def outbound(conn, row: dict) -> dict:
+    if row['op'] == 'unblock_human':
+        from hermes_cli.kanban_human_unblock import outbound as human_outbound
+        return human_outbound(conn, row)
     if row['op'] == 'retain':
         return retain.outbound(conn, row)
     wire = frozen_wire(row)
@@ -119,7 +122,7 @@ def capability(hub, board: str) -> dict:
 
 def own_batch(rows: list[dict]) -> list[dict]:
     for i, row in enumerate(rows):
-        if row['op'] in ('retain', KIND):
+        if row['op'] in ('retain', KIND, 'unblock_human'):
             return rows[:i] if i else rows[:1]
     return rows
 
@@ -201,6 +204,9 @@ def before_send(conn, rows, hub, board) -> None:
 
 
 def record_result(conn, row: dict, result: dict, *, final: bool = False) -> str:
+    if row.get('op') == 'unblock_human':
+        from hermes_cli.kanban_human_unblock import record_result as human_result
+        return human_result(conn, row, result, final=final)
     if row.get('op') != KIND:
         return retain.record_result(conn, row, result, final=final)
     old = command(conn, row['op_id'])

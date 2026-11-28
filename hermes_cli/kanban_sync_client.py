@@ -671,7 +671,7 @@ def _push_legacy(conn: sqlite3.Connection, hub: Hub, board: str, gateway: str, *
             from hermes_cli import kanban_sync_envelope as envelopes
             envelopes.prune_parents(conn)
             rows, _wire, parents = _within_batch(conn, rows, [{} for _r in rows], gateway)
-            wire = [retain_transport.outbound(conn, r) if r["op"] in ("retain", "actionability_record") else envelopes.outbound(conn, r, lambda r=r: strip_stale_push(
+            wire = [retain_transport.outbound(conn, r) if r["op"] in ("retain", "actionability_record", "unblock_human") else envelopes.outbound(conn, r, lambda r=r: strip_stale_push(
                 conn, wire_ops.translate(_full_row_if_unseen(conn, r), _next_hlc(conn, gateway))), supported=bool(origin_cap),
                 reassessment=type(origin_cap.get("owner_reassessment_v1")) is int and origin_cap["owner_reassessment_v1"] == 1) for r in rows]
             parents = [(envelopes.parent(conn, tid, lambda op=op: op, supported=bool(origin_cap)), tid) for op, tid in parents]
@@ -694,7 +694,7 @@ def _push_legacy(conn: sqlite3.Connection, hub: Hub, board: str, gateway: str, *
                     row = rejected_parent(conn, parents, res)
                 if row is None:
                     continue
-                if row["op"] in ("retain", "actionability_record"):
+                if row["op"] in ("retain", "actionability_record", "unblock_human"):
                     result = retain_transport.record_result(conn, row, res)
                     setattr(out, result, getattr(out, result) + 1)
                     continue  # No generic transient remap, mirror edits or acknowledgement authority.

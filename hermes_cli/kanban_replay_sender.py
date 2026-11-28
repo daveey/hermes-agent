@@ -20,7 +20,8 @@ from hermes_cli.kanban_replay_reconcile import reconcile
 # Physical operation stays in the outbox; only the transport spelling is normalized.
 _WIRE_OPS = {'upsert': 'upsert', 'delete': 'delete', 'compat': 'upsert',
              'compat_import': 'upsert', 'import': 'upsert', 'restore': 'upsert',
-             'retain': 'retain', 'actionability_record': 'actionability_record', 'release': 'release'}
+             'retain': 'retain', 'actionability_record': 'actionability_record', 'release': 'release',
+             'unblock_human': 'unblock_human'}
 
 
 def _wire_op(physical):

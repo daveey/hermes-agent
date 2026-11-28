@@ -347,7 +347,7 @@ def test_frozen_request_is_resent_only_while_the_stop_is_still_reviewable(primar
     monkeypatch.setattr(reviewer, "_refusal", lambda conn, task, episode: refusal)
     monkeypatch.setattr(reviewer, "state", lambda conn, task, episode: reviewer.STARTED)
     monkeypatch.setattr(wake_check, "foreign_copy", lambda conn, task: False)
-    monkeypatch.setattr(caused_review, "fenced", lambda conn, task: False)
+    monkeypatch.setattr(caused_review, "fenced", lambda conn, task, *, resolved_human=False: False)
     monkeypatch.setattr(caused_review, "grant_count", lambda conn, task: 0)
     monkeypatch.setattr(caused_review, "effective_cause", effective_cause)
     monkeypatch.setattr(caused_review, "canonical", canonical)

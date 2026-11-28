@@ -1,7 +1,7 @@
 """Existing command custody adapted to final processed-prefix verdicts. [daveey]"""
 from hermes_cli import kanban_actionability_transport as commands
 
-FROZEN = ('retain', 'actionability_record')
+FROZEN = ('retain', 'actionability_record', 'unblock_human')
 CONTROLS = (*FROZEN, 'release')
 
 

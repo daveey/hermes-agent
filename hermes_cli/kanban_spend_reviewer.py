@@ -162,7 +162,8 @@ def consecutive_grants(conn: sqlite3.Connection, task_id: str) -> int:
     return count
 
 
-def eligible(conn: sqlite3.Connection, task_id: str, episode: str, cfg: Optional[tuple[bool, int]] = None) -> bool:
+def eligible(conn: sqlite3.Connection, task_id: str, episode: str, cfg: Optional[tuple[bool, int]] = None,
+             *, resolved_human: bool = False) -> bool:
     """An ordinary, undisposed stop on a home card that has not been reviewed and is under the grant cap."""
     from hermes_cli import kanban_spend_decision as decision
     from hermes_cli.kanban_refusal_receipt import restricted
@@ -182,7 +183,7 @@ def eligible(conn: sqlite3.Connection, task_id: str, episode: str, cfg: Optional
         return False
     cause = caused.effective_cause(conn, task_id, stop)
     if cause in caused.CAUSES:
-        if caused.fenced(conn, task_id) or caused.grant_count(conn, task_id) >= min(max_grants, 2):
+        if caused.fenced(conn, task_id, resolved_human=resolved_human) or caused.grant_count(conn, task_id) >= min(max_grants, 2):
             return False
     elif cause or decision.execution_restricted(conn, task_id):
         return False
@@ -200,10 +201,10 @@ def _disposed(conn: sqlite3.Connection, task_id: str, episode: str) -> bool:
 
 
 def queue(conn: sqlite3.Connection, task_id: str, episode: str, *, backlog: bool = False,
-          cfg: Optional[tuple[bool, int]] = None, now: Optional[int] = None) -> bool:
+          cfg: Optional[tuple[bool, int]] = None, now: Optional[int] = None, resolved_human: bool = False) -> bool:
     """Inside the caller's write transaction: queue one review of ``episode`` when eligible."""
     from hermes_cli import kanban_db as kb
-    if not eligible(conn, task_id, episode, cfg):
+    if not eligible(conn, task_id, episode, cfg, resolved_human=resolved_human):
         return False
     from hermes_cli import kanban_spend_caused_review as caused
     from hermes_cli.kanban_spend_decision import strict_episode as pending_episode
@@ -249,10 +250,26 @@ def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
         try:
             episode = None if task_id in skip else _current_episode(conn, task_id)
             noticed = _notice_at(conn, task_id, episode) if episode else None
-            if episode is None or noticed is None or noticed > now - delay or not eligible(conn, task_id, episode, cfg):
+            if episode is None or noticed is None or noticed > now - delay:
+                continue
+            from hermes_cli import kanban_spend_human_resolution as human
+            from hermes_cli import kanban_spend_caused_review as caused
+            from hermes_cli.kanban_spend_decision import strict_episode
+            resolution = None
+            if human.residue(conn, task_id) and caused.effective_cause(conn, task_id, strict_episode(conn, task_id)) in caused.CAUSES:
+                # Optimistic residue exemption screens only the cheap independent
+                # predicates. It never queues or grants without the private read.
+                if not eligible(conn, task_id, episode, cfg, resolved_human=True):
+                    continue
+                resolution = human.observe(conn, task_id)
+                if resolution != 'resolved':
+                    human.diagnose(conn, task_id, episode, resolution)
+                    continue
+            if not eligible(conn, task_id, episode, cfg, resolved_human=resolution == 'resolved'):
                 continue
             with kb.write_txn(conn):
-                if _current_episode(conn, task_id) == episode and queue(conn, task_id, episode, backlog=True, cfg=cfg, now=now):
+                if _current_episode(conn, task_id) == episode and queue(conn, task_id, episode, backlog=True, cfg=cfg, now=now,
+                                                                       resolved_human=resolution == 'resolved'):
                     queued.append(task_id)
         except Exception:  # health: allow BLE001 -- per-card boundary; rollback retains this hold, siblings proceed
             logger.exception("kanban: spend review backlog skipped %s; hold retained", task_id)
