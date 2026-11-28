@@ -44,7 +44,7 @@ def _cards(bundle, panel, graph):
             red=not stale and not row.get('resolution') and (section == 'needs_you' or
                 view.get('attention') == 'triage_overdue'), section=section,
             wait_kind=view.get('wait_kind'), last_wait_kind=view.get('last_wait_kind'),
-            eta=view.get('wait_eta'), view=view)
+            eta=view.get('wait_eta') if type(view.get('wait_eta')) in (int, float) else None, view=view)
     return out
 
 
@@ -101,13 +101,19 @@ def unified(inputs, *, now, resolutions):
     ident = parts['identity']
     kind = {'needs_you': 'decision', 'stuck': 'unresolved', 'attention': 'unresolved',
             'unknown': 'unresolved', 'idle': 'unresolved'}.get(status, status)
+    from hermes_session_state_deadlines import panel_deadlines
+
+    deadlines = panel_deadlines(bundle, panel, now)
+    expiry = _next_change(cards, [*inputs['dependency_graph']['rows'].values(),
+                                  *bundle.get('processes', []), *bundle.get('subagents', [])], now)
+    if expiry is not None:
+        deadlines.append(expiry)
     return SessionState(
         identity=Identity(gateway=ident['gateway'], profile=ident['profile'],
                           lineage=inputs['lineage'], tip=inputs['tip']),
         session=_session({'reason': reason}, parts), header=header, cards=cards, asks=asks,
         resolutions=deepcopy(resolutions[-50:]), sources=sources,
-        next_change_at=_next_change(cards, [*inputs['dependency_graph']['rows'].values(),
-                                           *bundle.get('processes', []), *bundle.get('subagents', [])], now),
+        next_change_at=min(deadlines, default=None),
         legacy={'kind': kind, 'reason': reason, 'stripe': stripe},
         sections=panel['sections'], groups=panel['groups'],
         settlement=receipt(parts, coverage, revisions, failures))

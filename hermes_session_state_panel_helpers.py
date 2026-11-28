@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -467,7 +468,10 @@ def wait_info(row, now, *, wire=False):
         else:
             timer = f'{"⚠ " if now - due >= 1800 else ""}overdue by {relative(due, "elapsed") if wire else short_dur(now - due)} ({"backstop " if backstop else ""}was due {pacific(due)})'
         clock = {'reason': reason, 'tail': ' · '.join(p for p in (watch, age, timer) if p)}
+        crossings = (math.nextafter(due, math.inf), due + 1800)
         return {'text': clock_line(clock), 'clock': clock, 'raw': on if on != match[0] and not recorded['reason'] else '',
+                'next_change_at': next((at for at in crossings if at > now), None),
+                'due_at': due,
                 'urls': [], 'kind': 'clock', 'eta': eta, 'prerequisite': reason, 'next_actor': actor,
                 'next_check': f'{"clock backstop" if backstop else "the clock"} at {pacific(due)}'}
     urls = [u.rstrip('.,;') for u in _URL.findall(on)]
@@ -1065,12 +1069,17 @@ def decision_text(request, now, *, wire=False):
     resolution = obj(request.get('resolution'))
     choice = next((c for c in request.get('choices') or [] if isinstance(c, dict) and c.get('id') == resolution.get('choiceId')), {})
     label = clean(re.sub(r'\s*\(recommended\)\s*$', '', text(choice.get('label')), flags=re.IGNORECASE)) or 'Answered'
-    try:
-        at = datetime.fromisoformat(text(resolution.get('recordedAt'))).timestamp()
-    except ValueError:
-        at = 0
+    at = decision_recorded_at(request)
     # A decision that sat undelivered for long is no longer "waiting for the turn to end": say so.
     return f'{label} · not delivered yet, recorded {relative(at, "ago") if wire else ago(at, now)}' if at and now - at > RECORDED_STALE_S else f'{label} · delivers when this turn ends'
+
+
+def decision_recorded_at(request):
+    """Shared timestamp for wording and its semantic deadline; no implicit clock."""
+    try:
+        return datetime.fromisoformat(text(obj(request.get('resolution')).get('recordedAt'))).timestamp()
+    except ValueError:
+        return 0
 
 
 def recorded(request):
