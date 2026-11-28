@@ -120,6 +120,49 @@ describe('exhausted recovery', () => {
     }
   })
 
+  it('follows only the newly reported reset once a re-check adopts one', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const now = 1_800_000_000_000
+      vi.setSystemTime(now)
+      const walled = { ...failure, reset_at: now / 1000 + 60 }
+      const later = { ...failure, reset_at: now / 1000 + 660 }
+
+      const requestGateway = vi.fn(async (method: string) =>
+        (method === 'setup.status' ? { provider_configured: true } : { ok: false, ...later }) as never
+      )
+
+      const live = { scope, requestGateway }
+      const rounds = () => requestGateway.mock.calls.filter(call => call[0] === 'setup.runtime_check').length
+      $desktopOnboarding.set({ ...$desktopOnboarding.get(), configured: true, exhausted: walled, requested: true })
+      const view = render(<ExhaustedRecovery ctx={live} failure={walled} />)
+
+      // The overlay re-renders with the wall the store now holds, as its parent does.
+      const unsubscribe = $desktopOnboarding.listen(state => {
+        if (state.exhausted) {
+          view.rerender(<ExhaustedRecovery ctx={live} failure={state.exhausted} />)
+        }
+      })
+
+      try {
+        await vi.advanceTimersByTimeAsync(62_000)
+        expect(rounds()).toBe(1)
+        expect($desktopOnboarding.get().exhausted?.reset_at).toBe(later.reset_at)
+
+        // The superseded chain's backoff (15 s, 30 s, ...) is gone; only the new reset is waited for.
+        await vi.advanceTimersByTimeAsync(599_000)
+        expect(rounds()).toBe(1)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(rounds()).toBe(2)
+      } finally {
+        unsubscribe()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('arms no re-check without a reported reset, after dismissal, or before a reset beyond the timer cap', async () => {
     vi.useFakeTimers()
 

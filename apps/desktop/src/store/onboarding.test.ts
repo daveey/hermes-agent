@@ -206,6 +206,67 @@ describe('refreshOnboarding', () => {
     expect($desktopOnboarding.get()).toMatchObject({ manual: true, requested: true })
   })
 
+  it('keeps the exhausted overlay up when only setup.status answers its re-check', async () => {
+    // The route check has not answered (the backend's "readiness check still in progress");
+    // configured credentials alone were just as true while the wall stood.
+    const requestGateway: OnboardingContext['requestGateway'] = async method => {
+      if (method === 'setup.status') {
+        return { provider_configured: true } as never
+      }
+
+      throw new Error('readiness check still in progress')
+    }
+
+    const onCompleted = vi.fn()
+    const overlay = walledOverlay(Date.now() / 1000 - 1)
+    $desktopOnboarding.set(overlay)
+
+    expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(true)
+    expect($desktopOnboarding.get()).toEqual(overlay)
+    expect(onCompleted).not.toHaveBeenCalled()
+  })
+
+  it('asks nothing for an exhausted wall whose overlay is not showing', async () => {
+    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
+    const dismissed = { ...walledOverlay(Date.now() / 1000 - 1), requested: false }
+    $desktopOnboarding.set(dismissed)
+
+    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect($desktopOnboarding.get()).toEqual(dismissed)
+  })
+
+  it('discards a late ready when the exhausted overlay was dismissed or replaced by a newer wall during the round', async () => {
+    const newer = { failure_kind: 'exhausted' as const, provider: 'anthropic', reset_at: Date.now() / 1000 + 7200 }
+
+    const during: Array<() => DesktopOnboardingState> = [
+      // Dismissed: the same wall object, no longer requested.
+      () => ({ ...$desktopOnboarding.get(), requested: false }),
+      // A newer wall took the overlay over.
+      () => ({ ...$desktopOnboarding.get(), exhausted: newer })
+    ]
+
+    for (const change of during) {
+      const onCompleted = vi.fn()
+      let expected: DesktopOnboardingState | undefined
+
+      const requestGateway: OnboardingContext['requestGateway'] = async method => {
+        if (method === 'setup.runtime_check') {
+          expected = change()
+          $desktopOnboarding.set(expected)
+        }
+
+        return { ok: true, provider_configured: true } as never
+      }
+
+      $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
+      expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(false)
+      expect(expected).toBeDefined()
+      expect($desktopOnboarding.get()).toEqual(expected)
+      expect(onCompleted).not.toHaveBeenCalled()
+    }
+  })
+
   it('keeps onboarding work in its initiating lifetime and profile', async () => {
     const { startManualOnboarding, startProviderOAuth, saveOnboardingApiKey, closeManualOnboarding } =
       await import('./onboarding')

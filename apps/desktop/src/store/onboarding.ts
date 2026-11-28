@@ -1031,7 +1031,8 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
  * Returns whether that overlay is still up, i.e. whether the caller should ask again later.
  *
  * Deliberately not `refreshOnboarding`: this round can only take the overlay down (the route
- * resolves again) or refresh its wall. It never downgrades the install. An unanswered round
+ * check itself reports the route resolving again) or refresh its wall. It never downgrades the
+ * install. An unanswered round
  * proves nothing, and an answered not-ready of another kind (e.g. auth_missing) is not this
  * overlay's verdict to act on: the overlay's own actions and the ordinary submit/launch paths
  * surface it. A user action during the round (picker opened, overlay dismissed, a newer wall)
@@ -1056,7 +1057,10 @@ export async function recheckExhaustedOverlay(ctx: OnboardingContext): Promise<b
     return false
   }
 
-  if (runtime.ready) {
+  // Only the route check itself lifts the overlay. `setup.status` saying credentials are
+  // configured was just as true while the wall stood, so a round where the route check did
+  // not answer (still in progress, timed out) is asked again, not taken as resolved.
+  if (runtime.ready && runtime.source === 'runtime_check') {
     completeDesktopOnboarding()
     await applyFreeTierIntro(ctx, runtime)
     ctx.onCompleted?.()
