@@ -102,7 +102,20 @@ def _add_card_details_chunk(conn: sqlite3.Connection, found: dict[str, dict[str,
         except sqlite3.Error:
             return []
 
-    for r in rows(f"SELECT *, MAX(created_at) AS at FROM task_events WHERE task_id IN ({ph}) GROUP BY task_id"):
+    # GROUP BY + MAX walks every historical event even with idx_events_task.
+    # Seek its maximum timestamp per selected card, then the first row at that
+    # timestamp (the grouped reader's tie winner). All-NULL legacy histories
+    # select their last row, as SQLite's grouped MAX does. One statement keeps
+    # selection and payload on the same snapshot without an index migration.
+    wanted = ",".join("(?)" for _ in ids)
+    for r in rows(f"""WITH wanted(task_id) AS (VALUES {wanted})
+        SELECT e.*, e.created_at AS at FROM task_events e WHERE e.rowid IN (
+            SELECT COALESCE(
+                (SELECT MIN(rowid) FROM task_events
+                 WHERE task_id = w.task_id AND created_at = (
+                     SELECT MAX(created_at) FROM task_events WHERE task_id = w.task_id)),
+                (SELECT MAX(rowid) FROM task_events WHERE task_id = w.task_id AND created_at IS NULL))
+            FROM wanted w)"""):
         found[r["task_id"]].update(activity_kind=r["kind"], activity_at=r["at"])
         event = dict(r)
         found[r["task_id"]]["_execution_event"] = {
