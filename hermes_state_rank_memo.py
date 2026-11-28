@@ -22,10 +22,11 @@ SQLite's order) no lower than before, the new page is the top of ``R``. Proof: a
 on the previous page, so it was not admitted or ranked strictly below the previous boundary, and none of
 its inputs moved (its own row, its parent, its chain's rows and messages); the previous page rows alone
 still fill the page at or above that boundary. Otherwise (a page row removed or lowered) the exact query
-runs. A params change is a different key, so a fresh entry from the exact query. SQLite ranks only
-dirty's relatives plus the page rows that had a child when the entry was put (``_rerank``; the triggers stamp
-a deleted or re-parented member's own id, never its old parent): any other page row moved none of its
-inputs, so the memo's sort key for it IS its exact one, and it is merged back in SQLite's order.
+runs. A params change is a different key, so a fresh entry from the exact query. SQLite ranks only dirty's current relatives and its previous descendant-map roots. The bounded map
+walks all parent edges (even currently ineligible ones) in the page's read snapshot, so deletes,
+re-parenting and marker transitions cannot hide old ancestry. Overflow keeps the conservative set of
+all page rows with children; no partial map is trusted. Untouched retained roots reuse their map.
+Other page rows moved none of their inputs, so their memo sort keys remain exact.
 
 Previews. ``_preview_raw`` (the first eligible user message, ~95% of the page projection on the hub) is
 cached per store as ``{session_id: (transcript_revision, raw)}`` and used in SQL only when the row's
@@ -57,6 +58,7 @@ LOWERED_TABLE = "session_rank_lowered"
 OUTCOMES: Counter = Counter()  # served / reranked / fallback/<reason> (tests, P1 via loop_accounting)
 
 _MAX_ENTRIES = 64
+_MAX_DEPENDENCIES = 8192  # root/descendant pairs per page; overflow never certifies a partial map
 _MAX_PREVIEWS = 8192
 _MAX_PREVIEW_CHARS = 4096
 _PREVIEW_TRIGGERS = {  # name -> columns its UPDATE OF list must name for the preview cache to be exact
@@ -190,7 +192,9 @@ class _Entry:
     keys: dict  # id -> sort key
     eff: dict  # id -> effective_last_active as SQLite returned it
     started: dict  # id -> started_at as SQLite returned it (rebuilds a kept row's sort key)
-    rooted: set  # page ids that had a child at put time (``_rerank`` always re-ranks them)
+    rooted: set  # conservative fallback when dependency capture exceeds its bound
+    dependencies: Optional[dict] = None  # descendant -> previous page roots; None is NOT a certificate
+    descendants: dict = field(default_factory=dict)  # root -> descendants, for incremental retirement
     dirty: set = field(default_factory=set)
 
 
@@ -272,11 +276,17 @@ class RankMemo:
                     del self.entries[key]
         return None
 
-    def put(self, conn: sqlite3.Connection, key: tuple, rows: list) -> _Entry:
+    def put(self, conn: sqlite3.Connection, key: tuple, rows: list,
+            previous: Optional[_Entry] = None, touched: Optional[set] = None) -> _Entry:
         ids = [r[0] for r in rows]
         rooted = set(json.loads(conn.execute(_ROOTED_SQL, (json.dumps(ids),)).fetchone()[0] or "[]"))
         entry = _Entry(ids, {r[0]: sort_key(r[3], r[1], r[0]) for r in rows},
                        {r[0]: r[3] for r in rows}, {r[0]: r[1] for r in rows}, rooted)
+        # Dependency refresh mutates the old maps under the store lock. Evict
+        # before mutation: a failed SQLite read must not leave a partial map
+        # eligible for reuse on the next request.
+        self.entries.pop(key, None)
+        _dependencies(conn, entry, previous, touched or set())
         self.entries[key] = entry
         self.entries.move_to_end(key)
         while len(self.entries) > _MAX_ENTRIES:
@@ -322,6 +332,48 @@ _RELATIVES_SQL = """
 _ROOTED_SQL = ("SELECT json_group_array(DISTINCT parent_session_id) FROM sessions "
                "WHERE parent_session_id IN (SELECT value FROM json_each(?))")
 
+# UNION (not UNION ALL) terminates cycles. Walk ALL parent edges, irrespective of
+# current chain eligibility: changing a marker/admission can activate an old edge.
+# The recursive LIMIT bounds production, not just Python's consumption of rows.
+_DEPENDENCIES_SQL = """
+    WITH RECURSIVE deps(root, id) AS (
+        SELECT c.parent_session_id, c.id FROM sessions c
+        WHERE c.parent_session_id IN (SELECT value FROM json_each(?))
+        UNION
+        SELECT deps.root, c.id FROM deps JOIN sessions c ON c.parent_session_id = deps.id
+        LIMIT ?
+    ) SELECT root, id FROM deps"""
+
+
+def _dependencies(conn, entry: _Entry, previous: Optional[_Entry], touched: set) -> None:
+    """Capture in the ranking snapshot; reuse only untouched retained roots' complete maps."""
+    if previous is not None and previous.dependencies is None:
+        return  # overflow remains conservative until the next exact rebuild
+    reverse = previous.dependencies if previous is not None else {}
+    assert reverse is not None  # the overflow case returned above
+    forward = previous.descendants if previous is not None else {}
+    refresh = entry.rooted if previous is None else entry.rooted & (touched | (entry.rooted - previous.rooted))
+    for root in (set(forward) - entry.rooted) | refresh:
+        for sid in forward.pop(root, ()):
+            reverse[sid].remove(root)
+            if not reverse[sid]:
+                del reverse[sid]
+    remaining = _MAX_DEPENDENCIES - sum(map(len, forward.values()))
+    pairs = list(conn.execute(_DEPENDENCIES_SQL, (json.dumps(sorted(refresh)), remaining + 1))) if refresh else []
+    if len(pairs) > remaining:
+        return  # discard BOTH maps, never retain a truncated certificate
+    for root, sid in pairs:
+        forward.setdefault(root, set()).add(sid)
+        reverse.setdefault(sid, set()).add(root)
+    entry.dependencies, entry.descendants = reverse, forward
+
+
+def _touched(entry: _Entry, relatives: set) -> set:
+    old = entry.rooted if entry.dependencies is None else set().union(
+        *(entry.dependencies.get(sid, ()) for sid in entry.dirty))
+    return relatives | old
+
+
 _IDS_HEAD = "SELECT s.id, s.started_at, "  # + last_active, _effective_last_active from ranked_query
 
 
@@ -338,15 +390,13 @@ def _account(outcome: str) -> None:
 
 
 def _rerank(entry: _Entry, relatives: set, restricted_ids) -> list:
-    """The exact ranking of ``R`` = previous page ∪ ``relatives``, best first, stepping SQLite only through
-    ``relatives`` and the page rows that had a child (``entry.rooted``). Any other page row moved none of
-    its inputs (module doc), so its sort key and effective_last_active are the memo's. ``relatives`` alone
-    is not enough: the change triggers stamp only a row's own id, so a chain member deleted, re-parented or
-    detached no longer leads back to the page row whose chain it left (that row's key can drop); every such
-    row had a child when the entry was put, so it is in ``rooted``. Merged in SQLite's order (``sort_key``,
-    a total order: ids are unique). Re-ranking the whole previous page brought every row of a 2000-row tree
-    page back to Python on each refresh, under the store lock, for the few rows a write touched."""
-    touched = relatives | entry.rooted
+    """Merge exact dirty relatives and old dependent roots with untouched page keys.
+
+    A deleted/reparented member no longer leads back to the root it left. The
+    previous snapshot's complete reverse map supplies that root; an overflowed
+    entry conservatively reranks every rooted row instead. Sort in SQLite order.
+    """
+    touched = _touched(entry, relatives)
     fresh = list(restricted_ids(sorted(touched))) if touched else []
     kept = [(sid, entry.started[sid], None, entry.eff[sid]) for sid in entry.ids if sid not in touched]
     return sorted(kept + fresh, key=lambda r: sort_key(r[3], r[1], r[0]), reverse=True)
@@ -389,7 +439,7 @@ def ranked_ids(conn, memo: RankMemo, key: tuple, need: int, exact_ids, restricte
         _account(f"fallback/{reason}")
         return rows
     rows = rows[:need]
-    memo.put(conn, key, rows)
+    memo.put(conn, key, rows, entry, _touched(entry, relatives))
     _account("reranked")
     return rows
 
