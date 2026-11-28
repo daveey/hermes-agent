@@ -61,8 +61,9 @@ def unified(inputs, *, now, resolutions):
     parts = dict(inputs['parts'])
     # Canonical views supersede only the same request, including a just-resolved
     # one; unrelated legacy questions remain visible.
-    request_ids = {r['requestId'] for r in inputs.get('requests', [])}
-    parts['control_asks'] = [a for a in parts.get('control_asks', []) if a['id'] not in request_ids]
+    request_refs = [{'request_id': r['requestId'], **r['owner']} for r in inputs.get('requests', [])]
+    parts['control_asks'] = [a for a in parts.get('control_asks', [])
+                             if a.get('request_ref') not in request_refs]
     prior = (inputs.get('previous_state') or {}).get('settlement') or {}
     if prior.get('identity') == parts['identity']:
         parts['prior'] = prior

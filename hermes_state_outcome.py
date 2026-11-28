@@ -118,6 +118,12 @@ def _decision_item(raw: Any) -> Optional[dict[str, Any]]:
                             "state": "open"}
     if _str(raw.get("card_id")):
         item["card_id"] = _str(raw.get("card_id"))
+    if "request_ref" in raw:
+        ref = raw["request_ref"]
+        fields = ("request_id", "gatewayId", "profile", "storedSessionId")
+        if not isinstance(ref, dict) or any(not _str(ref.get(field)) for field in fields):
+            return None
+        item["request_ref"] = {field: ref[field] for field in fields}
     return item
 
 
