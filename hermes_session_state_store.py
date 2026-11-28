@@ -8,7 +8,8 @@ state.db (``session_state``), recomputed in full by the pluggable pure reducer w
   lineage to it, so an event about a card or any session id resolves to the objects it changes without a scan.
 * **rev**: one store-wide monotonic counter (``session_state_meta.rev``), persisted, bumped only when an object's
   semantic digest (excluding ``rev``/``computed_at`` and timer metadata ``next_change_at``) changes.
-  Timer-only renewals persist the schedule without a status push or advancing ``computed_at``.
+  Timer-only renewals write just the ``next_change_at`` column (readers splice it into the body), without a
+  status push or advancing ``computed_at``.
 * **timer**: each object's ``next_change_at`` is the only timer: when it falls due the lineage is recomputed.
 * **reconciliation**: every :data:`RECONCILE_S` the rows of gone sessions and of sessions ended more than
   :data:`RETAIN_S` ago are pruned, then the next :data:`RECONCILE_BATCH` persisted lineages (round-robin) are
@@ -55,6 +56,15 @@ _DIVERGENT = {  # v1 status kind -> v2 header statuses that agree with it
     "running": {"running"}, "waiting": {"waiting"}, "decision": {"needs_you", "waiting"},
     "done": {"done"}, "muted": {"muted"}, "unresolved": {"stuck", "attention", "unknown", "idle", "needs_you"},
 }
+
+
+def _loaded(body: str, due: Any) -> dict[str, Any]:
+    """A persisted object with its schedule column spliced in: a timer-only renewal writes only that column,
+    so the body's ``next_change_at`` can be older than the row's."""
+    obj = json.loads(body)
+    if obj.get("next_change_at") != due:
+        obj["next_change_at"] = due
+    return obj
 
 
 def digest(obj: dict[str, Any]) -> str:
@@ -143,20 +153,20 @@ class SessionStateStore:
         """The persisted object of the lineage ``session_id`` belongs to (any id of it), or None. No compute."""
         with self.db._read_ctx() as conn:
             row = conn.execute(
-                "SELECT s.body FROM session_state s WHERE s.lineage = COALESCE("
+                "SELECT s.body, s.next_change_at FROM session_state s WHERE s.lineage = COALESCE("
                 "(SELECT lineage FROM session_state_alias WHERE session_id = ?), ?)",
                 (session_id, session_id)).fetchone()
-        return json.loads(row[0]) if row else None
+        return _loaded(row[0], row[1]) if row else None
 
     def changes_since(self, rev: int, lineages: Optional[Iterable[str]] = None) -> list[dict[str, Any]]:
         """Every persisted object whose ``rev`` is above ``rev`` (optionally only these lineages), oldest first."""
-        sql = "SELECT body FROM session_state WHERE rev > ?"
+        sql = "SELECT body, next_change_at FROM session_state WHERE rev > ?"
         args: list[Any] = [int(rev)]
         if lineages is not None:
             sql += " AND lineage IN (SELECT value FROM json_each(?))"
             args.append(json.dumps(sorted(set(lineages))))
         with self.db._read_ctx() as conn:
-            return [json.loads(r[0]) for r in conn.execute(sql + " ORDER BY rev", args)]
+            return [_loaded(r[0], r[1]) for r in conn.execute(sql + " ORDER BY rev", args)]
 
     def resolutions(self, lineage: str) -> list[dict[str, Any]]:
         with self.db._read_ctx() as conn:
@@ -212,7 +222,8 @@ class SessionStateStore:
 
         def unchanged(conn) -> Optional[dict]:
             """The persisted object when nothing (object, card index, aliases) would change, else None."""
-            row = conn.execute("SELECT digest, body FROM session_state WHERE lineage = ?", (lineage,)).fetchone()
+            row = conn.execute("SELECT digest, body, next_change_at FROM session_state WHERE lineage = ?",
+                               (lineage,)).fetchone()
             if row is None or row[0] != new_digest:
                 return None
             have_cards = [str(r[0]) for r in conn.execute(
@@ -222,7 +233,7 @@ class SessionStateStore:
                 "(SELECT value FROM json_each(?))", (json.dumps(ids),))}
             if have_cards != cards or have_ids != {sid: lineage for sid in ids}:
                 return None
-            kept = json.loads(row[1])
+            kept = _loaded(row[1], row[2])
             return kept if kept.get('next_change_at') == obj.get('next_change_at') else None
 
         # Exact no-ops do not write. A genuine acquisition may renew only the
@@ -233,18 +244,20 @@ class SessionStateStore:
             return False, kept
 
         def write(conn):
-            row = conn.execute("SELECT digest, body FROM session_state WHERE lineage = ?", (lineage,)).fetchone()
+            row = conn.execute("SELECT digest, body, next_change_at FROM session_state WHERE lineage = ?",
+                               (lineage,)).fetchone()
             conn.execute("DELETE FROM session_state_cards WHERE lineage = ?", (lineage,))
             conn.executemany("INSERT OR IGNORE INTO session_state_cards (card_key, lineage) VALUES (?, ?)",
                              [(key, lineage) for key in cards])
             conn.executemany("INSERT OR REPLACE INTO session_state_alias (session_id, lineage) VALUES (?, ?)",
                              [(sid, lineage) for sid in ids])
             if row is not None and row[0] == new_digest:
-                kept = json.loads(row[1])
+                kept = _loaded(row[1], row[2])
                 if kept.get('next_change_at') != obj.get('next_change_at'):
+                    # Timer-only renewal: one column, not the whole body (readers splice it in).
                     kept['next_change_at'] = obj.get('next_change_at')
-                    conn.execute('UPDATE session_state SET body=?, next_change_at=? WHERE lineage=?',
-                                 (json.dumps(kept, sort_keys=True), kept['next_change_at'], lineage))
+                    conn.execute('UPDATE session_state SET next_change_at=? WHERE lineage=?',
+                                 (kept['next_change_at'], lineage))
                 return False, kept
             meta = conn.execute("SELECT value FROM session_state_meta WHERE key = 'rev'").fetchone()
             rev = (int(meta[0]) if meta else 0) + 1
