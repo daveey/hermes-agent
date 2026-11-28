@@ -16,21 +16,64 @@ def residue(conn, task):
     return bool(row and not row[0] and row[1] in HUMAN_BLOCK_KINDS)
 
 
-def observe(conn, task):
-    """No local proof fallback; never perform HTTP under a SQLite transaction."""
-    from hermes_cli import kanban_sync_client as client
-    from hermes_cli.kanban_human_unblock import preflight
-    state = sync.sync_state(conn)
-    if conn.in_transaction or not state or sync.board_mode(conn) != 'primary':
-        return 'unavailable'
-    try:
-        hub = client.Hub(client.load_identity(), deadline=time.monotonic() + 5)
+#: Canonical reads one maintenance pass may spend: count and wall clock (slow successes count too).
+PASS_READS = 8
+PASS_SECONDS = 10.0
+READ_SECONDS = 5.0
+
+
+class Reader:
+    """One pass of canonical residue reads.
+
+    The Board capability is read once. The first transport/auth failure marks the
+    pass down, so later cards get 'unavailable' without HTTP: an outage cannot fan
+    out. A pass also stops after PASS_READS reads or PASS_SECONDS, slow successes
+    included; skipped cards report 'deferred' and are retried next pass. A Board
+    that does not advertise human_unblock gives 'unsupported': never resolved.
+    """
+
+    def __init__(self, *, reads=PASS_READS, seconds=PASS_SECONDS, clock=time.monotonic):
+        self.left, self.clock = reads, clock
+        self.until = clock() + seconds
+        self.down = False
+        self.supported = None
+        self.calls = 0
+
+    def _hub(self):
+        from hermes_cli import kanban_sync_client as client
+        return client.Hub(client.load_identity(), deadline=min(self.clock() + READ_SECONDS, self.until))
+
+    def observe(self, conn, task):
+        """No local proof fallback; never perform HTTP under a SQLite transaction."""
+        from hermes_cli import kanban_sync_client as client
+        from hermes_cli.kanban_human_unblock import preflight, supported
+        state = sync.sync_state(conn)
+        if conn.in_transaction or not state or sync.board_mode(conn) != 'primary' or self.down:
+            return 'unavailable'
+        if self.supported is False:
+            return 'unsupported'
+        if self.left <= 0 or self.clock() >= self.until:
+            return 'deferred'
+        self.left -= 1
+        self.calls += 1
         try:
-            return preflight(hub, state['board_id'], task)['resolution']
-        finally:
-            hub.close()
-    except (ValueError, OSError, RuntimeError, client.Resync):
-        return 'unavailable'
+            hub = self._hub()
+            try:
+                if self.supported is None:
+                    self.supported = supported(hub, state['board_id'])
+                    if not self.supported:
+                        return 'unsupported'
+                return preflight(hub, state['board_id'], task)['resolution']
+            finally:
+                hub.close()
+        except (ValueError, OSError, RuntimeError, client.Resync):
+            self.down = True
+            return 'unavailable'
+
+
+def observe(conn, task):
+    """One-card read (settlement path); same rules as a Reader pass."""
+    return Reader(reads=1, seconds=READ_SECONDS).observe(conn, task)
 
 
 def diagnose(conn, task, episode, observation):

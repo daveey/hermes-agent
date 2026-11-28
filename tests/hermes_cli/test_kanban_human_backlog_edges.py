@@ -32,7 +32,7 @@ def test_backlog_observation_requires_resolved_and_queues_real_episode(stopped, 
         assert c is conn and not c.in_transaction
         reads.append(tid)
         return observation
-    monkeypatch.setattr(human, 'observe', observe)
+    monkeypatch.setattr(human.Reader, 'observe', lambda self, c, tid: observe(c, tid))
     queued = reviewer.queue_backlog(conn, now=now, cfg=(True, 2))
     assert reads == [task]
     assert queued == ([task] if observation == 'resolved' else [])
@@ -54,7 +54,7 @@ def test_missing_backlog_evidence_is_quiet_refusal_not_caught_type_error(stopped
     if missing == 'notice':
         row = conn.execute('SELECT MAX(created_at) FROM task_events WHERE task_id=?', (task,)).fetchone()
         now = row[0] + 301
-    monkeypatch.setattr(human, 'observe', lambda *a: pytest.fail('missing evidence reached private HTTP'))
+    monkeypatch.setattr(human.Reader, 'observe', lambda self, *a: pytest.fail('missing evidence reached private HTTP'))
     caplog.set_level(logging.ERROR, logger=reviewer.__name__)
     assert reviewer.queue_backlog(conn, now=now, cfg=(True, 2),
                                   skip={task} if missing == 'episode' else set()) == []
@@ -74,7 +74,7 @@ def test_optimistic_exemption_only_screens_supported_causes(stopped, monkeypatch
         flags.append(resolved_human)
         return original(c, tid, ep, cfg, resolved_human=resolved_human)
     monkeypatch.setattr(reviewer, 'eligible', eligible)
-    monkeypatch.setattr(human, 'observe', lambda *a: reads.append(task) or 'resolved')
+    monkeypatch.setattr(human.Reader, 'observe', lambda self, *a: reads.append(task) or 'resolved')
     assert reviewer.queue_backlog(conn, now=now, cfg=(True, 2)) == ([task] if cause == 'scope_stopped' else [])
     assert reads == ([task] if cause == 'scope_stopped' else [])
     assert flags and all(flags) if cause == 'scope_stopped' else flags == [False]
@@ -84,7 +84,7 @@ def test_optimistic_exemption_only_screens_supported_causes(stopped, monkeypatch
 def test_current_episode_rechecked_inside_transaction_before_queue(stopped, monkeypatch, changed):
     conn, _owner, task, episode = stopped
     now = notice(conn, task, episode)
-    monkeypatch.setattr(human, 'observe', lambda *a: 'resolved')
+    monkeypatch.setattr(human.Reader, 'observe', lambda self, *a: 'resolved')
     current = reviewer._current_episode
     calls = []
     def read(c, tid):

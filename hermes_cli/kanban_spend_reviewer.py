@@ -236,15 +236,24 @@ def _notice_at(conn: sqlite3.Connection, task_id: str, episode: str) -> Optional
 
 
 def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
-                  skip: frozenset | set = frozenset()) -> list[str]:
+                  skip: frozenset | set = frozenset(), reader=None) -> list[str]:
     """Stops routed to a chat or decision card that nobody decided within ``BACKLOG_AFTER`` seconds of that
-    stop's own notice. Eligibility is read first, so an ineligible stop never takes the write lock."""
+    stop's own notice. Eligibility is read first, so an ineligible stop never takes the write lock.
+    Canonical human-residue reads share one bounded Reader per pass (count, wall clock, first outage)."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_spend_human_resolution as human
     from hermes_cli.kanban_spend_decision import NOTICE
+    reader = reader if reader is not None else human.Reader()
     delay = review_after_seconds()
     rows = conn.execute("SELECT DISTINCT t.id FROM tasks t JOIN task_events e ON e.task_id = t.id "
-                        "WHERE t.status = 'triage' AND e.kind = ? AND e.created_at <= ?",
+                        "WHERE t.status = 'triage' AND e.kind = ? AND e.created_at <= ? ORDER BY t.id",
                         (NOTICE, now - delay)).fetchall()
+    # Round-robin: a pass whose read budget ran out resumes after the last card it read,
+    # so the same first cards never starve the rest of the backlog.
+    after = _BACKLOG_CURSOR.get('after')
+    if after is not None:
+        rows = [r for r in rows if r[0] > after] + [r for r in rows if r[0] <= after]
+    last_read, deferred = None, False
     queued = []
     for (task_id,) in rows:
         try:
@@ -252,7 +261,6 @@ def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
             noticed = _notice_at(conn, task_id, episode) if episode else None
             if episode is None or noticed is None or noticed > now - delay:
                 continue
-            from hermes_cli import kanban_spend_human_resolution as human
             from hermes_cli import kanban_spend_caused_review as caused
             from hermes_cli.kanban_spend_decision import strict_episode
             resolution = None
@@ -261,9 +269,17 @@ def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
                 # predicates. It never queues or grants without the private read.
                 if not eligible(conn, task_id, episode, cfg, resolved_human=True):
                     continue
-                resolution = human.observe(conn, task_id)
+                resolution = reader.observe(conn, task_id)
+                if resolution == 'deferred':
+                    deferred = True
+                else:
+                    last_read = task_id
                 if resolution != 'resolved':
-                    human.diagnose(conn, task_id, episode, resolution)
+                    # 'deferred' (pass budget spent) retries next pass without a diagnostic;
+                    # an old Board ('unsupported') holds like an unavailable proof.
+                    if resolution != 'deferred':
+                        human.diagnose(conn, task_id, episode,
+                                       'unavailable' if resolution == 'unsupported' else resolution)
                     continue
             if not eligible(conn, task_id, episode, cfg, resolved_human=resolution == 'resolved'):
                 continue
@@ -273,7 +289,12 @@ def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
                     queued.append(task_id)
         except Exception:  # health: allow BLE001 -- per-card boundary; rollback retains this hold, siblings proceed
             logger.exception("kanban: spend review backlog skipped %s; hold retained", task_id)
+    _BACKLOG_CURSOR['after'] = last_read if deferred else None
     return queued
+
+
+#: Process-local round-robin position for budgeted backlog reads (advisory ordering only).
+_BACKLOG_CURSOR: dict = {}
 
 
 def _episode_or_none(conn: sqlite3.Connection, task_id: str) -> Optional[str]:

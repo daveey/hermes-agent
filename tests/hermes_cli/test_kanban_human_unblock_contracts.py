@@ -181,6 +181,9 @@ def test_execute_keeps_frozen_command_and_observes_canonical_pull(captured, monk
         ident = SimpleNamespace(gateway='home')
         def __init__(self, identity, *, deadline):
             calls.append('open')
+        def decision_retain_capability(self, board):
+            calls.append('capability')
+            return {'decision_retain': 1, 'human_unblock': 1}
         def human_block_preflight(self, board, tid):
             calls.append('preflight')
             return helpers.snapshot() | {'task': tid}
@@ -207,7 +210,7 @@ def test_execute_keeps_frozen_command_and_observes_canonical_pull(captured, monk
     else:
         with pytest.raises(ValueError, match='delivery unknown' if outcome == 'unknown' else 'canonical human unblock refused'):
             human.execute(conn, task, guard=guard)
-    prefix = ['open'] if pending else ['open', 'push', 'pull', 'preflight', 'guard']
+    prefix = ['open'] if pending else ['open', 'capability', 'push', 'pull', 'preflight', 'guard']
     assert calls == prefix + ['guard', 'push'] + (['pull'] if outcome == 'applied' else []) + ['close']
     if pending:
         assert human.command(conn, owned['op_id'])['request_json'] == owned['request_json']

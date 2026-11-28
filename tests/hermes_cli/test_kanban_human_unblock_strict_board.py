@@ -29,7 +29,10 @@ def server(tmp_path, monkeypatch):
         if os.environ.get('HERMES_COMPOSED_REQUIRED'):
             pytest.fail('composed opt-in required')
         pytest.skip('requires disposable Board checkout opt-in')
-    worker = Path(__file__).resolve().parents[3] / 'board-source/worker'
+    source = os.environ.get('HERMES_COMPOSED_BOARD_SOURCE')
+    if not source:
+        pytest.fail('HERMES_COMPOSED_BOARD_SOURCE (hermes-hub checkout with worker/node_modules) required')
+    worker = Path(source) / 'worker'
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]

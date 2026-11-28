@@ -196,6 +196,8 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 #     hermes-mods CI running that core regression against its own plugin).
 #   * HERMES_COMPOSED_BOARD_URL / REQUIRED arm the loopback-only owner-release
 #     transport proof and make an unavailable fixture fail instead of silently skip.
+#     HERMES_COMPOSED_BOARD_SOURCE is the hermes-hub checkout whose worker the
+#     restart-capable human-unblock fixtures launch on loopback (a path).
 #     Never forward its admin key (the disposable fixture uses a public test key).
 #
 # These are test-infrastructure knobs, not credentials — same class as the
@@ -217,7 +219,7 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
   HERMES_TEST_SSH_HOST HERMES_TEST_SSH_USER HERMES_TEST_SSH_PORT \
   HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE HERMES_TEST_DOCKER_MOUNT_ROOT \
-  HERMES_COMPOSED_BOARD_URL HERMES_COMPOSED_REQUIRED; do
+  HERMES_COMPOSED_BOARD_URL HERMES_COMPOSED_REQUIRED HERMES_COMPOSED_BOARD_SOURCE; do
   if [ -n "${!_test_var:-}" ]; then
     TEST_ENV+=("$_test_var=${!_test_var}")
   fi

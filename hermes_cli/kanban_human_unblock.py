@@ -22,6 +22,26 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
+class Unsupported(Exception):
+    """The serving Board positively advertises no human_unblock1 (an old Board)."""
+
+
+def supported(hub, board):
+    """Board capability negotiation; transport/auth failure raises, never downgrades.
+
+    True only for human_unblock == 1. A well-formed capability without the field is an
+    old Board (False). Anything else (malformed body, unknown version) fails closed.
+    """
+    value = hub.decision_retain_capability(board)
+    if not isinstance(value, dict) or type(value.get('decision_retain')) is not int:
+        raise ValueError('Board capability unavailable or malformed')
+    if 'human_unblock' not in value:
+        return False
+    if type(value['human_unblock']) is not int or value['human_unblock'] != 1:
+        raise ValueError('Board human_unblock capability version not understood')
+    return True
+
+
 def preflight(hub, board, task):
     """Bounded authenticated private read; unavailable never means unresolved."""
     value = hub.human_block_preflight(board, task)
@@ -164,6 +184,9 @@ def execute(conn, task, *, reason=None, guard):
     try:
         owned = pending(conn, task)
         if not owned:
+            # Only a fresh request negotiates: a frozen typed command is never downgraded.
+            if not supported(hub, board):
+                raise Unsupported('Board lacks human_unblock1')
             client.push(conn, hub, board, hub.ident.gateway, primary=True)
             client.pull(conn, hub, board, observers=True, partition=hub.ident.gateway)
             snapshot = preflight(hub, board, task)

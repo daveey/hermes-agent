@@ -60,6 +60,11 @@ def _unblock(conn, tid, comment, args, actor):
     try:
         human.execute(conn, tid, reason=comment, guard=checked)
         return True
+    except human.Unsupported:
+        # Old Board (positively advertised, not an outage): keep the pre-typed CLI unblock.
+        # It writes no private mark, so canonical resolution stays unavailable and the
+        # spend reviewer keeps this human residue held.
+        return kb.unblock_task(conn, tid, comment=comment, event_extra={'actor': actor}, precondition=guard)
     except (ValueError, OSError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return False

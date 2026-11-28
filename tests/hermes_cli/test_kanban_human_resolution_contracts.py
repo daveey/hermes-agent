@@ -45,6 +45,9 @@ def test_observation_closes_transport_and_distinguishes_absence(stopped, monkeyp
         def __init__(self, identity, *, deadline):
             import time
             assert 0 < deadline - time.monotonic() <= 5
+        def decision_retain_capability(self, board):
+            calls.append(('capability', board))
+            return {'decision_retain': 1, 'human_unblock': 1}
         def human_block_preflight(self, board, tid):
             assert not conn.in_transaction
             calls.append((board, tid))
@@ -58,7 +61,7 @@ def test_observation_closes_transport_and_distinguishes_absence(stopped, monkeyp
     monkeypatch.setattr(client, 'load_identity', lambda: object())
     monkeypatch.setattr(client, 'Hub', Hub)
     assert human.observe(conn, task) == (outcome if outcome in ('resolved', 'unresolved') else 'unavailable')
-    assert calls == [('board', task), 'close']
+    assert calls == [('capability', 'board'), ('board', task), 'close']
 
 
 @pytest.mark.parametrize('mode,state,writer', [('shadow', True, False), ('primary', False, False), ('primary', True, True)])
