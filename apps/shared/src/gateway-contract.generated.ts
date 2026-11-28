@@ -2044,6 +2044,7 @@ export interface ClientCapabilitiesResult {
   server_requests: string[]
   declines_not_shown?: boolean
   canonical_clarify_batch?: boolean
+  canonical_turn_latency?: boolean
 }
 /** Client→server method params / server→client request params. Unknown keys are rejected. */
 export type Params = Record<string, never>
@@ -5577,6 +5578,7 @@ export interface CanonicalSubmitParams {
   api_text?: string | null
   model_override?: CanonicalModelOverride | null
   clarify_batch?: boolean
+  latency_trace?: TurnLatencyTrace | null
 }
 export interface CanonicalAttachment {
   path: string
@@ -5592,6 +5594,11 @@ export interface CanonicalModelOverride {
   model: string
   provider?: string | null
   reasoning?: string | null
+}
+/** Opaque observation IDs, never routing or authorization. */
+export interface TurnLatencyTrace {
+  trace_id: string
+  root_span_id: string
 }
 /** ``prompt.submit``: the admission receipt, or ``{voice_stopped: true}``. */
 export type CanonicalSubmitResult = AdmissionStatus | CanonicalVoiceStopped

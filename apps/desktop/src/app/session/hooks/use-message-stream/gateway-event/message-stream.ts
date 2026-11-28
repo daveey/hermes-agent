@@ -9,6 +9,7 @@ import { playCompletionSound } from '@/lib/completion-sound'
 import { parseErrorSurface, withRefusalSentence } from '@/lib/error-surface'
 import { triggerHaptic } from '@/lib/haptics'
 import { isSessionBusyRefusal } from '@/lib/session-busy-refusal'
+import { noteTurnLatencyDelta, type TurnTraceIds } from '@/lib/turn-latency'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import { clearSettledClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
@@ -266,6 +267,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
 
   if (event.type === 'message.delta') {
     if (sessionId) {
+      noteTurnLatencyDelta(sessionId, payload?.latency_trace as TurnTraceIds | undefined, segmentStamp(payload)?.turnId, coerceGatewayText(payload?.text))
       appendAssistantDelta(sessionId, coerceGatewayText(payload?.text), occurredAt, segmentStamp(payload))
     }
 

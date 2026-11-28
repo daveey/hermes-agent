@@ -12058,6 +12058,17 @@
             "default": false,
             "title": "Clarify Batch",
             "type": "boolean"
+          },
+          "latency_trace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnLatencyTrace"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -12647,6 +12658,11 @@
           "canonical_clarify_batch": {
             "default": false,
             "title": "Canonical Clarify Batch",
+            "type": "boolean"
+          },
+          "canonical_turn_latency": {
+            "default": false,
+            "title": "Canonical Turn Latency",
             "type": "boolean"
           }
         },
@@ -48409,6 +48425,26 @@
           "role"
         ],
         "title": "TranscriptMessage",
+        "type": "object"
+      },
+      "TurnLatencyTrace": {
+        "additionalProperties": false,
+        "description": "Opaque observation IDs, never routing or authorization.",
+        "properties": {
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "root_span_id": {
+            "title": "Root Span Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id",
+          "root_span_id"
+        ],
+        "title": "TurnLatencyTrace",
         "type": "object"
       },
       "TurnStatus": {

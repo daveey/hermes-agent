@@ -57,6 +57,16 @@ export interface ClientLocalGatewayEventMap {
     session_id?: string
     start_ms: number
   }
+  'desktop.turn_latency': {
+    name: 'turn.send'
+    trace_id: string
+    root_span_id: string
+    duration_ms: number
+    start_ms: number
+    session_id: string
+    gateway?: string
+    profile?: string
+  }
   'gateway.protocol_error': { preview?: string }
   'gateway.reconnecting': { attempt?: number; delay_ms?: number }
   'gateway.start_timeout': { cwd?: string; python?: string; stderr_tail?: string }

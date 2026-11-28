@@ -8,6 +8,7 @@ import { optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { setMutableRef } from '@/lib/mutable-ref'
 import { credentialFailureMetadata } from '@/lib/provider-setup-errors'
+import { captureTurnLatencyStart, prepareTurnLatency, turnLatencyParams } from '@/lib/turn-latency'
 import {
   isVoicePlaybackActive,
   markVoicePlaybackInterrupted,
@@ -276,6 +277,13 @@ function isDefiniteSubmitRefusal(error: unknown): boolean {
   return isChatModelLoadingError(error) || isPreAdmissionRefusal(error)
 }
 
+function submitImageAttachments(attachments: ComposerAttachment[]) {
+  const images = attachments.filter(attachment => attachment.kind === 'image' && attachment.mime)
+    .map(attachment => ({ path: attachment.path!, mime: attachment.mime! }))
+
+  return images.length ? { attachments: images } : {}
+}
+
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -297,6 +305,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
   return useCallback(
     async (rawText: string, options?: SubmitTextOptions) => {
+      const latencyStart = captureTurnLatencyStart()
+
       // [daveey] A chat opened read-only from an asleep gateway has no runtime
       // and no reachable owner: say so instead of dialing it (draft kept).
       const asleep = asleepOpenFor(
@@ -1178,15 +1188,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           displayText: options?.displayText
         })
 
-        const imageAttachments = syncedAttachments
-          .filter(attachment => attachment.kind === 'image' && attachment.mime)
-          .map(attachment => ({ path: attachment.path!, mime: attachment.mime! }))
-
         const submitParams = (targetId: string) => ({
           session_id: targetId,
           text,
           submission_id: submissionId,
-          ...(imageAttachments.length && { attachments: imageAttachments }),
+          ...prepareTurnLatency(retained, options, queueAdmission, liveSessionId, targetStoredSessionId, latencyStart),
+          ...submitImageAttachments(syncedAttachments),
           ...(interrupted && { interrupted }),
           // Off-screen widget intent: the gateway types the persisted user
           // row display_kind=hidden so no client renders it as a bubble.
@@ -1255,7 +1262,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                   throw new Error('Legacy submission acknowledgement is unknown; automatic retry is unsafe')
                 }
 
-                const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
+                const params = turnLatencyParams(prepared.params, liveId)
 
                 const sendIdentityless = async () => {
                   prepared.legacyAttempted = true

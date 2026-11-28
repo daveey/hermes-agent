@@ -27,12 +27,14 @@ import { formatElapsed, useElapsedSeconds, useMeasuredDuration } from '@/compone
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { GeneratedImage } from '@/components/chat/generated-image-result'
 import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { useI18n } from '@/i18n'
 import { mcpTargets, toolLabels } from '@/lib/connector-tools'
 import { generatedImageFromResult } from '@/lib/generated-images'
 import { separateGluedReasoningBlocks } from '@/lib/reasoning-blocks'
 import { isTodoToolName } from '@/lib/todos'
 import { type CardToolName, isCardTool, isCardToolName } from '@/lib/tool-render-class'
+import { finishTurnLatencyPaint } from '@/lib/turn-latency'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
 import { cn } from '@/lib/utils'
 import { onboardingChatStore } from '@/store/onboarding-session'
@@ -206,7 +208,20 @@ const PREVIEW_RELOCK_THRESHOLD_PX = 24
 type TimelineTextPartProps = TextMessagePartProps & { completedAt?: number; timestamp?: number }
 
 const TimelineMarkdownText: FC<TimelineTextPartProps> = ({ completedAt, timestamp }) => {
-  const { text } = useMessagePartText()
+  const part = useMessagePartText() as ReturnType<typeof useMessagePartText> & { streamSpan?: { turnId?: string } }
+  const { text } = part
+  const sessionId = useStore(useSessionView().$runtimeId)
+  const ref = useRef<HTMLDivElement | null>(null)
+  const turnId = part.streamSpan?.turnId
+  const paneVisible = usePaneVisible()
+  const visibleRef = useRef(paneVisible)
+  visibleRef.current = paneVisible
+  const hasText = !!text.trim()
+  useEffect(() => {
+    if (!paneVisible) { return }
+
+    return finishTurnLatencyPaint(sessionId, turnId, ref.current, () => visibleRef.current)
+  }, [sessionId, turnId, hasText, paneVisible])
 
   // assistant-ui adds an empty continuation after a tool starts. It is not
   // prose yet and must not create paragraph spacing above pending approvals.
@@ -217,7 +232,7 @@ const TimelineMarkdownText: FC<TimelineTextPartProps> = ({ completedAt, timestam
   return (
     <>
       <TimelineTimestamp className="mb-0.5 block" completedAt={completedAt} timestamp={timestamp} />
-      <MarkdownText />
+      <div ref={ref}><MarkdownText /></div>
     </>
   )
 }

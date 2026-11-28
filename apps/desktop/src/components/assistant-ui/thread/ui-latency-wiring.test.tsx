@@ -1,11 +1,13 @@
 import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime } from '@assistant-ui/react'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { StrictMode } from 'react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { onGatewayEvent } from '@/contrib/events'
+import { beginTurnLatency, noteTurnLatencyDelta, resetTurnLatency } from '@/lib/turn-latency'
 import { peekUiLatency, resetUiLatencyForTests, startUiLatency } from '@/lib/ui-latency'
+import { $activeSessionId } from '@/store/session'
 
 import { stubThreadEnvironment, stubThreadViewportSize } from '../test-utils'
 
@@ -73,8 +75,38 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  resetTurnLatency()
+  vi.restoreAllMocks()
   off()
   resetUiLatencyForTests()
+})
+
+describe('traced send through real assistant prose render', () => {
+  it('requires matching stream text in a visible pane, then emits the original send identity', async () => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+    $activeSessionId.set('runtime-1')
+    const turns: Array<Record<string, unknown>> = []
+    const stop = onGatewayEvent('desktop.turn_latency', event => turns.push({ ...event.payload }))
+
+    try {
+      const ids = beginTurnLatency('runtime-1', 'stored-1')!
+      expect(ids).toBeDefined()
+      noteTurnLatencyDelta('runtime-1', ids, 'wire-turn-1', 'reply')
+      const messages = transcript('traced')
+      Object.assign(messages[1].content[0], { streamSpan: { turnId: 'wire-turn-1', segmentId: 'text-1' } })
+      const view = render(<Pane messages={transcript('other')} stored="stored-1" />)
+      await settle()
+      expect(turns).toEqual([])
+      view.rerender(<Pane messages={messages} stored="stored-1" visible={false} />)
+      await settle()
+      expect(turns).toEqual([])
+      view.rerender(<Pane messages={messages} stored="stored-1" />)
+      expect(turns).toEqual([])
+      await waitFor(() => expect(turns).toHaveLength(1))
+      expect(turns[0]).toMatchObject({ ...ids, session_id: 'stored-1', name: 'turn.send' })
+    } finally { stop(); $activeSessionId.set(null) }
+  })
 })
 
 describe('ui.session_switch wiring through the real Thread', () => {

@@ -225,6 +225,10 @@ export class JsonRpcGatewayClient {
     return this.channel.clarifyBatch
   }
 
+  protected get backendTurnLatency(): boolean {
+    return this.channel.turnLatency
+  }
+
   /**
    * `connectTimeoutMs` overrides the constructor's limit for this one dial (Desktop stretches it while a remote
    * backend's link is slow). A dial that hits the limit rejects with `GATEWAY_CONNECT_TIMEOUT_CODE` as `code`.

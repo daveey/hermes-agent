@@ -311,6 +311,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _publish_execution(self, event_type, payload):
         if self._approval_owner is not None:
+            from hermes_cli.web_turn_stages import current
+            trace = current()
+            if trace is not None:
+                payload = {**payload, 'latency_trace': trace.wire()}
             authority, session_id, generation = self._approval_owner
             return authority.publish_execution(
                 session_id, generation, event_type, self._stamp_segment(generation, event_type, payload))
@@ -407,6 +411,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     return
                 delivered = bool(delta_sinks)
                 if text is not None:
+                    from hermes_cli.web_turn_stages import first_text
+                    first_text(text)
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
                 elif local_viewer_route:
                     # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
