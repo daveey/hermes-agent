@@ -79,10 +79,34 @@ def collect_graph(cards: list[dict], paths: dict[str, Path], gateway: str) -> di
     return result
 
 
+class _SnapshotRows:
+    """Raw rows within one graph's read-only transactions, before annotation/freshness edits."""
+
+    def __init__(self):
+        self._cache: dict[tuple[Any, str, bool], dict | None] = {}
+
+    def read(self, conn, tid: str, *, remote: bool = False) -> dict | None:
+        if conn is None:
+            return None
+        key = (conn, tid, remote)
+        if key in self._cache:
+            row = self._cache[key]
+        else:
+            row = _read(conn, tid) if remote else _rows(conn, {tid}).get(tid)
+            # Wide fanout can discover far more parents than closure admits.
+            # Keep ordinary reads beyond the retention budget, not extra rows.
+            if len(self._cache) < MAX_CLOSURE:
+                self._cache[key] = row
+        # Parent discovery adds freshness and callers annotate evidence. Never
+        # let those detached edits become the raw row seen by another edge.
+        return dict(row) if row is not None else None
+
+
 def _board(out: dict, roots: list[dict], board: str, gateway: str, live, replica) -> None:
     from hermes_cli.kanban_triage_attention import annotate
 
     fresh = _freshness(replica, time.time()) if replica is not None else {"stale": True, "synced_at": None}
+    source_rows = _SnapshotRows()
     listed = {str(c.get("key") or f"{board}/{c['id']}"): c for c in roots}
     queue = [(key, c, 0, True) for key, c in listed.items()]
     visited: set[str] = set()
@@ -100,7 +124,7 @@ def _board(out: dict, roots: list[dict], board: str, gateway: str, live, replica
         # Board shadows carry default-profile cards. A named-profile ledger row
         # is a different owner, not permission to borrow a matching default ID.
         profile = row.get("profile") or row.get("owner_profile") or "default"
-        raw = _read(replica, tid) if remote else (_rows(live, {tid}).get(tid) if live is not None else None)
+        raw = source_rows.read(replica if remote else live, tid, remote=remote)
         matched = raw is not None and (not remote or (raw["gateway"] != "?"
                   and raw["gateway"] == row.get("gateway") and profile == "default"))
         evidence = {**row, "board": board, "key": key, "linked": linked}
@@ -127,8 +151,8 @@ def _board(out: dict, roots: list[dict], board: str, gateway: str, live, replica
         for pid in pids:
             # Live membership is authoritative only within the local graph. A
             # foreign root's dependencies are resolved within its Board shadow.
-            local = _rows(live, {pid}).get(pid) if not remote and live is not None else None
-            parent = local or _read(replica, pid)
+            local = source_rows.read(live, pid) if not remote else None
+            parent = local or source_rows.read(replica, pid, remote=True)
             if local is not None:
                 pkey = f"{board}/{pid}"
             else:
