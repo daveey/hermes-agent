@@ -5,7 +5,7 @@ input is the already classified presentation, shared with every surface.
 """
 from copy import deepcopy
 
-from hermes_state_session_status import _coverage, _failures, _SUCCESS, _TURN_REASONS
+from hermes_state_session_status import _coverage, _failures, _OPEN, _SUCCESS, _TURN_REASONS
 from hermes_state_session_status_snapshot import assemble
 
 
@@ -65,7 +65,7 @@ def settle(parts, panel, snapshot, coverage, failures):
 def _terminal(parts, snapshot, coverage, failures, own):
     work = [w for w in snapshot['work'] if not (
         w.get('passive') is True and w.get('state') in ('watching', 'scheduled'))]
-    if any(w.get('state') in ('running', 'waiting', 'pending', 'queued', 'scheduled') for w in work):
+    if any(w.get('state') in _OPEN for w in work):
         return 'waiting', 'waiting', 'linked_work_open'
     if coverage['state'] != 'complete':
         return 'unknown', 'none', 'source_unknown'

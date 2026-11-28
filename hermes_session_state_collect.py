@@ -116,6 +116,15 @@ def _block_starts(conn: sqlite3.Connection, ids: set[str]) -> dict[str, str]:
     return start
 
 
+def gateway_aliases(home: Path) -> list[str]:
+    """Read only the installation owning this database, never mint an identity."""
+    from hermes_constants import get_default_hermes_root
+    from hermes_cli.install_identity import _read_existing
+
+    install, _ = _read_existing(get_default_hermes_root(home=home) / 'install_id')
+    return [f'install:{install}'] if install else []
+
+
 def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset[str] = frozenset()) -> dict[str, Any]:
     """Every input :func:`hermes_session_state_reducer.reduce` needs for the lineage whose live tip is ``tip``."""
     import hermes_state_outcome as so
@@ -142,4 +151,5 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
     stored_status = (stored or {}).get("status") if isinstance(stored, dict) else None
     return {"tip": tip, "lineage": lineage_of(parts["identity"], tip), "parts": parts,
             "errors": errors, "stored_status": stored_status if isinstance(stored_status, dict) else None,
+            "gateway_aliases": gateway_aliases(Path(db.db_path).parent),
             "trigger": trigger, "dependency_graph": dependency_graph, "requests": requests, "runtime": runtime}

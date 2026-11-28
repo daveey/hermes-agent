@@ -15,7 +15,7 @@ def test_local_closure_reads_actual_current_attempt(db, board, clock, monkeypatc
     import hermes_constants
     from pathlib import Path
 
-    monkeypatch.setattr(hermes_constants, 'get_default_hermes_root', lambda: Path(db.db_path).parent)
+    monkeypatch.setattr(hermes_constants, 'get_default_hermes_root', lambda *, home=None: Path(db.db_path).parent)
     parent = kb.create_task(board, title='Build', assignee='worker')
     assert kb.claim_task(board, parent) is not None
     with kb.write_txn(board):

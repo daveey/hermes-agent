@@ -4,15 +4,18 @@ from copy import deepcopy
 from hermes_session_state_panel_helpers import key, _aliases, _matches
 
 
-def _resolution(row, graph_key, episode, resolutions, requests, *, requests_known=True):
-    matches = [(i, r) for i, r in enumerate(requests) if any(_matches(row, a) for a in _aliases(r))]
+def _resolution(row, graph_key, episode, resolutions, requests, *, requests_known=True, same_gateway=()):
+    matches = [(i, r) for i, r in enumerate(requests)
+               if any(_matches(row, a, same_gateway) for a in _aliases(r))]
     request_ids = {r.get('requestId') for _, r in matches}
+    known_ids = {r.get('requestId') for r in requests}
     live_ids = {r.get('requestId') for _, r in matches
                 if r.get('state') in ('open', 'needs_context') and not r.get('resolution')}
     accepted = [r for r in resolutions if episode is not None
                 and r.get('card') == graph_key and r.get('episode') == episode
                 and r.get('delivery') == 'committed'
-                and (not request_ids or r.get('request_id') in request_ids)]
+                and (not request_ids or r.get('request_id') in request_ids)
+                and (r.get('request_id') not in known_ids or r.get('request_id') in request_ids)]
     answered = {r.get('request_id') for r in accepted}
     consumed = {i for i, r in matches if r.get('requestId') in answered}
     # A sibling remains live; an answer still removes its own request immediately.
@@ -26,6 +29,9 @@ def panel_bundle(inputs, *, now, resolutions=()):
     parts = inputs['parts']
     identity = parts['identity']
     graph = inputs['dependency_graph']
+    aliases = list(inputs.get('gateway_aliases') or [])
+    gateway = identity.get('gateway') or 'local'
+    same_gateway = frozenset([gateway, *aliases])
     rows = {}
     requests = inputs.get('requests') or []
     requests_known = not any(name.startswith('requests:') for name in inputs.get('errors') or {})
@@ -40,7 +46,8 @@ def panel_bundle(inputs, *, now, resolutions=()):
             row['stale'] = True
         episode = graph['episodes'].get(graph_key)
         row['resolution'], own_consumed = _resolution(
-            row, graph_key, episode, resolutions, requests, requests_known=requests_known)
+            row, graph_key, episode, resolutions, requests,
+            requests_known=requests_known, same_gateway=same_gateway)
         consumed.update(own_consumed)
         rows[graph_key] = row
     cards = {}
@@ -51,7 +58,7 @@ def panel_bundle(inputs, *, now, resolutions=()):
             'qualified_parents': parents,
             'links': {'parents': [p['id'] for p in parents]}, 'link_tasks': parents}}
     return {**deepcopy(inputs.get('runtime') or {}),
-            'gateway': identity.get('gateway') or 'local', 'profile': identity.get('profile') or 'default',
+            'gateway': gateway, 'gateway_aliases': aliases, 'profile': identity.get('profile') or 'default',
             'session': inputs['tip'], 'lineage': list(parts.get('ids') or []),
             'computed_at': now, 'qualified_cards': True, 'cards': cards,
             'tasks': [r for r in rows.values() if r.get('linked')],

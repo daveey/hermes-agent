@@ -1,6 +1,8 @@
 """V2 owns settlement history even after v1 stops publishing. [daveey]"""
 from copy import deepcopy
 
+import pytest
+
 from hermes_session_state_collect import collect
 from hermes_session_state_reducer import reduce
 
@@ -62,3 +64,37 @@ def test_missing_failed_child_is_retained_until_acknowledged(store, db, monkeypa
     third = store.recompute('chat')
     assert third['settlement']['failures'] == []
     assert third['header']['status'] == 'idle'
+
+
+@pytest.mark.parametrize('state', ['ready', 'todo', 'running', 'waiting', 'blocked', 'scheduled',
+                                  'review', 'triage', 'external_running', 'external_unknown',
+                                  'source_unknown', 'pending', 'queued', 'producer_wait', 'triage_overdue'])
+def test_open_goal_states_remain_waits_not_failures(db, state):
+    inputs = collect(db, 'chat')
+    parts = inputs['parts']
+    parts['started'] = True
+    parts['turn'] = {'state': 'completed', 'generation': parts['generation']}
+    parts['goals'] = [{'id': 'goal:work', 'kind': 'goal', 'state': state}]
+    result = reduce(inputs, now=1000)
+    assert result.header.status == 'waiting'
+    assert result.header.reason_codes == ['linked_work_open']
+
+
+@pytest.mark.parametrize('state', ['watching', 'scheduled'])
+def test_passive_goals_do_not_prevent_successful_settlement(db, state):
+    inputs = collect(db, 'chat')
+    parts = inputs['parts']
+    parts['started'] = True
+    parts['turn'] = {'state': 'completed', 'generation': parts['generation']}
+    parts['goals'] = [{'id': 'goal:watch', 'kind': 'goal', 'state': state, 'passive': True}]
+    assert reduce(inputs, now=1000).header.status == 'done'
+
+
+def test_foreign_turn_generation_never_certifies_done(db):
+    inputs = collect(db, 'chat')
+    parts = inputs['parts']
+    parts['started'] = True
+    parts['turn'] = {'state': 'completed', 'generation': parts['generation'] + 1}
+    result = reduce(inputs, now=1000)
+    assert result.header.status == 'attention'
+    assert result.header.reason_codes == ['turn_generation_mismatch']
