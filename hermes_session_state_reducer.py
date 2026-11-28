@@ -208,7 +208,8 @@ def _next_change(cards: dict[str, Card], rows: list[dict], now: float) -> Option
             at = observed if observed is not None and now < observed <= now + SKEW_S else now
             projected = project(observation, now=at)
             until = _num(projected.get('valid_until'))
-            if projected.get('state') == 'running' and until is not None and until > now:
+            if (projected.get('state') in ('running', 'waiting', 'unknown')
+                    and _num(projected.get('age_seconds')) is not None and until is not None and until > now):
                 due.append(until)
     due += [t for row in rows if (t := _num(row.get("source_expires_at"))) is not None and t > now]
     due += [c.eta for c in cards.values() if c.eta is not None and c.eta > now and c.blocked_on == "clock"]

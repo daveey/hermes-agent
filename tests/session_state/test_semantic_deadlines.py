@@ -18,20 +18,28 @@ def test_real_clock_wait_runs_past_due_and_warning(store, board, clock, linked):
     stamp = datetime.fromtimestamp(due, UTC).isoformat()
     assert kb.schedule_task(board, task, reason=f'SCHEDULED_UNTIL={stamp} Release window',
                             clock_only=True, awaiting={'kind': 'clock', 'why': 'Release window'})
+    from hermes_session_state_deadlines import panel_deadlines
+    from hermes_session_state_panel import reduce_panel
+    from hermes_session_state_panel_inputs import panel_bundle
+
+    inputs = collect(store.db, 'chat')
+    bundle = panel_bundle(inputs, now=clock.now, resolutions=[])
+    panel = reduce_panel(bundle, now=clock.now, wire=True)
+    assert math.nextafter(due, math.inf) in panel_deadlines(bundle, panel, clock.now)
     before = store.recompute('chat')
-    assert before['next_change_at'] == math.nextafter(due, math.inf)
+    assert before['next_change_at'] <= math.nextafter(due, math.inf)
     assert 'left' in before['cards'][f'default/{task}']['detail']
-    clock.now = before['next_change_at']
+    clock.now = math.nextafter(due, math.inf)
     store.run_once()
     overdue = store.get('chat')
     assert overdue['rev'] > before['rev']
     assert 'overdue by' in overdue['cards'][f'default/{task}']['detail']
-    assert overdue['next_change_at'] == due + 1800
-    clock.now = overdue['next_change_at']
+    assert overdue['next_change_at'] <= due + 1800
+    clock.now = due + 1800
     store.run_once()
     warning = store.get('chat')
     assert '⚠' in warning['cards'][f'default/{task}']['detail']
-    assert warning['next_change_at'] is None
+    assert warning['next_change_at'] > clock.now  # Freshly acquired source still has its own lease.
 
 
 def fixed_inputs(db, board, store, monkeypatch, **fields):

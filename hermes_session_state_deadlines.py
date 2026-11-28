@@ -2,6 +2,7 @@
 import math
 
 from hermes_session_state_panel_helpers import (
+    DELIVERY_KINDS, HISTORICAL_DELIVERY_S,
     QUIET_S, STUCK_S, SPEND_ESCALATION_S, RECORDED_STALE_S,
     decision_recorded_at, key, number, obj, recorded, spend_review, wait_info,
 )
@@ -16,6 +17,10 @@ def panel_deadlines(bundle, panel, now):
             due.append(row['synced_at'] + 301)
         if row.get('resolution') or row.get('stale') or row.get('partial_source_unknown'):
             continue
+        if view.get('parked'):
+            due.append(math.nextafter(bundle['computed_at'] + 60, math.inf))
+            if view.get('wait_kind') in DELIVERY_KINDS:
+                due.append(math.nextafter(bundle['computed_at'] + HISTORICAL_DELIVERY_S, math.inf))
         clock = wait_info(row, now, wire=True)
         if view.get('wait_kind') == 'clock':
             due.append(clock.get('next_change_at'))

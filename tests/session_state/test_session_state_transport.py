@@ -28,27 +28,49 @@ def _triage_card(board):
     return kb.create_task(board, title="Stuck", assignee="worker", session_id="chat", triage=True)
 
 
-def test_next_change_at_fires_the_600s_triage_threshold(store, board, clock):
+def test_next_change_at_fires_the_600s_triage_threshold(store, board, clock, monkeypatch):
     task = _triage_card(board)
     # Anchor to the committed episode, not elapsed wall time after create_task's post-commit work.
     clock.now = board.execute(
         "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'created' ORDER BY id LIMIT 1",
         (task,),
     ).fetchone()[0]
+    from copy import deepcopy
+    from hermes_session_state_collect import collect
+
+    inputs = collect(store.db, 'chat')
+    monkeypatch.setattr(store, '_collect', lambda *a, **kw: deepcopy(inputs))
     first = store.recompute("chat")
     card = first["cards"][f"default/{task}"]
     assert card["lifecycle"] == "triage" and card["red"] is False
-    due = first["next_change_at"]
-    assert due is not None and 599 <= due - clock.now <= 601  # the entry event stamps whole seconds
+    import math
+
+    due = math.nextafter(clock.now + 600, math.inf)
+    assert first['next_change_at'] <= due
+    visited = []
+    for _ in range(20):
+        next_due = store.get('chat')['next_change_at']
+        visited.append(next_due)
+        if next_due >= due:
+            break
+        clock.now = next_due
+        drain(store, rounds=1)
+        assert store.metrics()['errors'] == 0
+        assert store.get('chat')['next_change_at'] > next_due
+        assert store.get('chat')['cards'][f'default/{task}']['red'] is False
+    else:
+        pytest.fail(f'triage deadline did not advance within 20 reads: {visited}, target={due}')
     clock.now = due - 1
     drain(store, rounds=1)
-    assert store.metrics()["timer_fires"] == 0
+    assert store.get('chat')['cards'][f'default/{task}']['red'] is False
+    fires = store.metrics()['timer_fires']
     clock.now = due
     drain(store, rounds=1)
-    assert store.metrics()["timer_fires"] == 1
+    assert store.metrics()["timer_fires"] == fires + 1
     fired = store.get("chat")
     assert fired["rev"] > first["rev"] and fired["cards"][f"default/{task}"]["red"] is True
-    assert fired["header"]["status"] == "stuck" and fired["next_change_at"] is None
+    assert fired["header"]["status"] == "stuck"
+    assert fired['next_change_at'] is None or fired['next_change_at'] > clock.now
 
 
 def test_get_serves_the_persisted_row_without_collecting(store, board, client, monkeypatch):

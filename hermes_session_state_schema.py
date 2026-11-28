@@ -5,7 +5,8 @@ Spec: ``docs/designs/session-state-v2.md``; machine schema ``schemas/session_sta
 the reducer builds a :class:`SessionState` and publishes ``to_dict()``; consumers read the dict.
 
 Ownership: ``SessionStateStore`` (``hermes_session_state_store``) is the only writer. ``rev`` and ``computed_at``
-are store-owned (never part of the digest that gates ``rev``); everything else is reducer output.
+are store-owned (never part of the digest that gates ``rev``). ``next_change_at`` is reducer-owned scheduling
+metadata, also excluded from the semantic digest so timer renewal alone cannot publish a new status.
 """
 from __future__ import annotations
 

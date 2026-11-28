@@ -7,7 +7,8 @@ state.db (``session_state``), recomputed in full by the pluggable pure reducer w
   dependency closure, local and replica) to the lineage, and ``session_state_alias`` maps every session id of the
   lineage to it, so an event about a card or any session id resolves to the objects it changes without a scan.
 * **rev**: one store-wide monotonic counter (``session_state_meta.rev``), persisted, bumped only when an object's
-  digest (canonical JSON without ``rev``/``computed_at``) changes; equal recomputes never churn it.
+  semantic digest (excluding ``rev``/``computed_at`` and timer metadata ``next_change_at``) changes.
+  Timer-only renewals persist the schedule without a status push or advancing ``computed_at``.
 * **timer**: each object's ``next_change_at`` is the only timer: when it falls due the lineage is recomputed.
 * **reconciliation**: every :data:`RECONCILE_S` the rows of gone sessions and of sessions ended more than
   :data:`RETAIN_S` ago are pruned, then the next :data:`RECONCILE_BATCH` persisted lineages (round-robin) are
@@ -60,7 +61,7 @@ def digest(obj: dict[str, Any]) -> str:
     """SHA-256 of the canonical object without its store-owned fields."""
     from hermes_session_state_schema import STORE_OWNED
 
-    semantic = {k: v for k, v in obj.items() if k not in STORE_OWNED}
+    semantic = {k: v for k, v in obj.items() if k not in STORE_OWNED and k != 'next_change_at'}
     return hashlib.sha256(json.dumps(semantic, sort_keys=True, separators=(",", ":"), default=str)
                           .encode("utf-8")).hexdigest()
 
@@ -221,10 +222,11 @@ class SessionStateStore:
                 "(SELECT value FROM json_each(?))", (json.dumps(ids),))}
             if have_cards != cards or have_ids != {sid: lineage for sid in ids}:
                 return None
-            return json.loads(row[1])
+            kept = json.loads(row[1])
+            return kept if kept.get('next_change_at') == obj.get('next_change_at') else None
 
-        # Digest no-churn means no write at all: a no-op recompute must not touch state.db (WAL churn on every
-        # event, and a live writer under backup/recovery source-unchanged checks).
+        # Exact no-ops do not write. A genuine acquisition may renew only the
+        # reducer timer: persist that schedule without publishing a new status.
         with self.db._read_ctx() as conn:
             kept = unchanged(conn)
         if kept is not None:
@@ -239,6 +241,10 @@ class SessionStateStore:
                              [(sid, lineage) for sid in ids])
             if row is not None and row[0] == new_digest:
                 kept = json.loads(row[1])
+                if kept.get('next_change_at') != obj.get('next_change_at'):
+                    kept['next_change_at'] = obj.get('next_change_at')
+                    conn.execute('UPDATE session_state SET body=?, next_change_at=? WHERE lineage=?',
+                                 (json.dumps(kept, sort_keys=True), kept['next_change_at'], lineage))
                 return False, kept
             meta = conn.execute("SELECT value FROM session_state_meta WHERE key = 'rev'").fetchone()
             rev = (int(meta[0]) if meta else 0) + 1

@@ -17,7 +17,8 @@ def _blocked(view):
         return None
     if section == 'needs_you':
         return 'human'
-    if view.get('evidence_state') == 'unknown' and not view.get('parked'):
+    if view.get('evidence_state') == 'unknown' and (not view.get('parked') or
+            (view.get('last_wait_kind') and not view.get('wait_kind'))):
         return 'unknown'
     if view.get('wait_kind'):
         return view['wait_kind']

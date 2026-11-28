@@ -40,7 +40,10 @@ def test_store_wakes_at_executor_expiry_without_a_source_write(store, replica, c
     before = store.recompute('chat')
     parent = 'remote/default/default/parent'
     assert before['cards'][parent]['section'] == 'running'
-    clock.now = before['next_change_at']
+    inputs = collect(store.db, 'chat')
+    expiry = inputs['dependency_graph']['rows'][parent]['execution_observations'][0]['valid_until']
+    assert before['next_change_at'] <= expiry
+    clock.now = expiry
     store.run_once()
     after = store.get('chat')
     assert after['rev'] > before['rev']
@@ -73,7 +76,9 @@ def test_closure_executor_observation_and_expiry(db, replica, clock):
     assert obs['state'] == 'running'
     before = reduce(inputs, now=clock.now)
     assert before.cards['remote/default/default/parent'].section == 'running'
-    assert before.next_change_at == obs['valid_until']
+    assert before.next_change_at < obs['valid_until']  # Parked child read expires first.
+    intermediate = reduce(inputs, now=before.next_change_at)
+    assert intermediate.next_change_at == obs['valid_until']
     after = reduce(inputs, now=obs['valid_until'])
     assert after.cards['remote/default/default/parent'].section != 'running'
 
