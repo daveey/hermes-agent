@@ -33,6 +33,12 @@ in the partial live file. A completion marker without a handoff does not reset t
 Cancelled/missing/empty-plan replans receive replacement episodes without resetting prior attempts.
 
 Replans carry the normal three-failure breaker and are exempt from recursive auto-replanning.
+Standing listeners explicitly registered by exact task ID in the validated `kanban.passive_intake`
+policy are also exempt from new nonconvergence replans: each activation settles a finite batch,
+not the listener's lifetime goal. This classification does not assert probe liveness or grant a
+wake/custody exemption; existing exact-command and observed-custody checks still govern those.
+Already-created replan prerequisites remain binding and their completed handoff is still applied.
+Removing the registration restores normal convergence counting without resetting run history.
 `max_retries` may raise the convergence threshold; an authenticated release's finite additional-run
 mandate also raises it rather than being discarded. Existing no-progress, spend, containment,
 permission, review and CI gates remain independent and retain precedence. Replanning grants no

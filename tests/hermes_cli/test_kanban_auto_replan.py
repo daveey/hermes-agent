@@ -43,6 +43,54 @@ def test_dispatch_creates_one_parent_before_ninth_run(kanban_home, lane):
         assert replan.state(conn, tid).count == 0
 
 
+def test_declared_standing_intake_is_not_nonconverging(kanban_home, monkeypatch):
+    from hermes_cli import kanban_passive_intake as passive
+
+    with kbc.connect_closing() as conn:
+        tid = _card(conn, 81)
+        ordinary = _card(conn)
+        policy = {tid: '/usr/bin/python3 /listener.py --after 123'}
+        monkeypatch.setattr(passive, 'snapshot', lambda: policy)
+        assert replan.state(conn, tid) is None
+        assert not replan.claim_refused(conn, tid)
+        assert replan.hold(conn, tid) is None
+        assert not kb.parent_ids(conn, tid)
+        assert kb.get_task(conn, tid).status == 'ready'
+        assert replan.state(conn, ordinary).due
+        policy.clear()
+        assert replan.state(conn, tid).due
+        assert replan.hold(conn, tid)
+
+
+def test_standing_declaration_preserves_existing_replan(kanban_home, monkeypatch):
+    from hermes_cli import kanban_passive_intake as passive
+
+    with kbc.connect_closing() as conn:
+        tid = _card(conn)
+        parent = replan.hold(conn, tid)
+        monkeypatch.setattr(passive, 'snapshot', lambda: {tid: '/listener'})
+        assert replan.state(conn, tid).parent == parent
+        assert replan.claim_refused(conn, tid)
+        assert kb.parent_ids(conn, tid) == [parent]
+        assert kb.complete_task(conn, parent, result='Retain standing acceptance')
+        kb.recompute_ready(conn)
+        assert replan.hold(conn, tid) is None
+        assert replan.state(conn, tid) is None
+        assert 'Retain standing acceptance' in kb.get_task(conn, tid).body
+
+
+def test_standing_intake_spend_hold_still_wins(kanban_home, monkeypatch):
+    from hermes_cli import kanban_passive_intake as passive
+
+    with kbc.connect_closing() as conn:
+        tid = _card(conn, 15)
+        monkeypatch.setattr(passive, 'snapshot', lambda: {tid: '/listener'})
+        result = dispatch.dispatch_once(conn, spawn_fn=helpers.Spawns())
+        assert (tid, 'spend_budget:triage') in result.no_progress_held
+        assert kb.get_task(conn, tid).status == 'triage'
+        assert not kb.parent_ids(conn, tid)
+
+
 def test_eighth_allowed_ninth_claim_refused(kanban_home):
     with kbc.connect_closing() as conn:
         tid = _card(conn, 7)

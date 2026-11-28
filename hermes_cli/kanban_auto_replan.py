@@ -88,6 +88,12 @@ def state(conn, tid) -> State | None:
             continue
         return State(request['episode'], len(set(rows) - set(baseline)), request['threshold'],
                      tuple(request['baseline']), parent)
+    from hermes_cli.kanban_passive_intake import snapshot
+
+    # Explicit standing listeners settle finite batches, not their lifetime goal.
+    # Keep existing prerequisites above; this exemption grants no spend or admission.
+    if tid in snapshot():
+        return None
     threshold = _threshold(conn, tid, rows, baseline)
     return State(episode, len(set(rows) - set(baseline)), threshold, tuple(rows))
 
