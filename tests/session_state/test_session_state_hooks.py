@@ -102,11 +102,18 @@ def test_state_db_transcript_write_from_another_process(store, db, tmp_path):
     assert [s["id"] for s in parent["session"]["subagents"]] == ["subagent:child"]
 
 
-def test_process_lifecycle_wake(store, registry):
+def test_process_lifecycle_wake(store, registry, monkeypatch):
+    import os
+    from hermes_cli import process_session_activity as psa, kanban_execution_observations as keo
+    from tools.process_registry import ProcessRegistry
+
+    psa._reset_cache_for_tests()
+    monkeypatch.setattr(keo, 'local_scope', lambda: ('local', 'default'))
     watcher = ProcessWatcher(store, registry)
     store.add_tick(watcher)
     drain(store)
-    live = ProcessSession(id="proc_live", command="sleep 60", cwd="/", task_id="task", parent_session_id="chat")
+    live = ProcessSession(id="proc_live", command="sleep 60", cwd="/", task_id="task", parent_session_id="chat",
+                          pid=os.getpid(), host_start_time=ProcessRegistry._safe_host_start_time(os.getpid()))
     registry._running[live.id] = live
     publish(registry)
     drain(store)

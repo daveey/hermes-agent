@@ -198,11 +198,16 @@ def _header(status_v1: dict, cards: dict[str, Card], asks: list[Ask], muted: boo
 def _next_change(cards: dict[str, Card], rows: list[dict], now: float) -> Optional[float]:
     from hermes_cli.kanban_triage_attention import next_transition
     from hermes_cli.execution_observations import project
+    from hermes_session_state_panel_helpers import SKEW_S
 
     due = [t for row in rows if (t := next_transition(row, now=now)) is not None]
     for row in rows:
         for observation in row.get('execution_observations') or []:
-            projected = project(observation, now=now)
+            observed = _num(observation.get('observed_at'))
+            # Match the classifier's bounded acquisition skew. Otherwise a probe
+            # obtained during collection can be running without an expiry timer.
+            at = observed if observed is not None and now < observed <= now + SKEW_S else now
+            projected = project(observation, now=at)
             until = _num(projected.get('valid_until'))
             if projected.get('state') == 'running' and until is not None and until > now:
                 due.append(until)

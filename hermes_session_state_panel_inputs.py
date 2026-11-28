@@ -50,7 +50,8 @@ def panel_bundle(inputs, *, now, resolutions=()):
             'task': row, 'owner': row['gateway'], 'events': row.get('events') or [],
             'qualified_parents': parents,
             'links': {'parents': [p['id'] for p in parents]}, 'link_tasks': parents}}
-    return {'gateway': identity.get('gateway') or 'local', 'profile': identity.get('profile') or 'default',
+    return {**deepcopy(inputs.get('runtime') or {}),
+            'gateway': identity.get('gateway') or 'local', 'profile': identity.get('profile') or 'default',
             'session': inputs['tip'], 'lineage': list(parts.get('ids') or []),
             'computed_at': now, 'qualified_cards': True, 'cards': cards,
             'tasks': [r for r in rows.values() if r.get('linked')],

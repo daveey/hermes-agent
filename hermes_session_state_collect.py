@@ -135,7 +135,11 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
 
     requests, request_errors = collect_requests(Path(db.db_path).parent, tip, parts['ids'], parts['identity'])
     errors.update(request_errors)
+    from hermes_session_state_runtime import collect_runtime
+
+    runtime, runtime_errors = collect_runtime(db, parts)
+    errors.update(runtime_errors)
     stored_status = (stored or {}).get("status") if isinstance(stored, dict) else None
     return {"tip": tip, "lineage": lineage_of(parts["identity"], tip), "parts": parts,
             "errors": errors, "stored_status": stored_status if isinstance(stored_status, dict) else None,
-            "trigger": trigger, "dependency_graph": dependency_graph, "requests": requests}
+            "trigger": trigger, "dependency_graph": dependency_graph, "requests": requests, "runtime": runtime}

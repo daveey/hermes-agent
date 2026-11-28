@@ -141,12 +141,19 @@ def _runtime_rows(bundle, subagents, processes, rentals, sections, seen, now, wi
                 continue
             seen.add(v['key'])
             ev = observation(row, now, kind, projector) if kind != 'machine' else {'state': 'running'}
+            terminal = row.get('runtime_state')
+            if terminal in ('failed', 'lost', 'succeeded'):
+                ev = {'state': terminal}
             if kind == 'process' and row.get('work_id') and bundle.get('session') and row.get('gateway') and row.get('profile'):
                 v['actions'].append({'kind': 'open_process', 'label': 'Open process',
                     'target': {'id': row['work_id'], 'session': bundle['session'],
                                'gateway': row['gateway'], 'profile': row['profile']}})
             v.update(evidence_state=ev.get('state'), detail='rented machine' if kind == 'machine' else ev.get('state', 'unknown').replace('_', ' ') + (f' ({ev["unknown_reason"].replace("_", " ")})' if ev.get('unknown_reason') else ''))
-            sections['running' if ev.get('state') == 'running' else 'waiting'].append(v)
+            state = ev.get('state') or 'unknown'
+            section = {'running': 'running', 'failed': 'stuck', 'lost': 'stuck', 'succeeded': 'done'}.get(state, 'waiting')
+            if state == 'unknown' and ev.get('last_known_state') == 'running':
+                v['last_wait_kind'] = 'agent'
+            sections[section].append(v)
 
 
 def _done_rows(bundle, sections, seen, diagnostic_rows, now, wire):

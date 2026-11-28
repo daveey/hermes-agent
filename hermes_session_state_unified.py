@@ -68,6 +68,9 @@ def unified(inputs, *, now, resolutions):
         parts['prior'] = prior
     bundle = panel_bundle(inputs, now=now, resolutions=resolutions)
     panel = reduce_panel(bundle, now=now, wire=True)
+    from hermes_session_state_runtime import settle_runtime
+
+    parts = settle_runtime(parts, panel)
     cards = _cards(bundle, panel, inputs['dependency_graph'])
     asks = _asks(panel, cards)
     snapshot, coverage, revisions, failures = evidence(
@@ -102,7 +105,8 @@ def unified(inputs, *, now, resolutions):
                           lineage=inputs['lineage'], tip=inputs['tip']),
         session=_session({'reason': reason}, parts), header=header, cards=cards, asks=asks,
         resolutions=deepcopy(resolutions[-50:]), sources=sources,
-        next_change_at=_next_change(cards, list(inputs['dependency_graph']['rows'].values()), now),
+        next_change_at=_next_change(cards, [*inputs['dependency_graph']['rows'].values(),
+                                           *bundle.get('processes', []), *bundle.get('subagents', [])], now),
         legacy={'kind': kind, 'reason': reason, 'stripe': stripe},
         sections=panel['sections'], groups=panel['groups'],
         settlement=receipt(parts, coverage, revisions, failures))
