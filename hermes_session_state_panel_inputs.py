@@ -4,7 +4,7 @@ from copy import deepcopy
 from hermes_session_state_panel_helpers import key, _aliases, _matches
 
 
-def _resolution(row, graph_key, episode, resolutions, requests):
+def _resolution(row, graph_key, episode, resolutions, requests, *, requests_known=True):
     matches = [(i, r) for i, r in enumerate(requests) if any(_matches(row, a) for a in _aliases(r))]
     request_ids = {r.get('requestId') for _, r in matches}
     live_ids = {r.get('requestId') for _, r in matches
@@ -16,7 +16,7 @@ def _resolution(row, graph_key, episode, resolutions, requests):
     answered = {r.get('request_id') for r in accepted}
     consumed = {i for i, r in matches if r.get('requestId') in answered}
     # A sibling remains live; an answer still removes its own request immediately.
-    if not accepted or live_ids - answered:
+    if not accepted or live_ids - answered or not requests_known:
         return None, consumed
     return deepcopy(accepted[-1]), consumed
 
@@ -28,6 +28,7 @@ def panel_bundle(inputs, *, now, resolutions=()):
     graph = inputs['dependency_graph']
     rows = {}
     requests = inputs.get('requests') or []
+    requests_known = not any(name.startswith('requests:') for name in inputs.get('errors') or {})
     consumed = set()
     for graph_key, source in graph['rows'].items():
         row = deepcopy(source)
@@ -38,7 +39,8 @@ def panel_bundle(inputs, *, now, resolutions=()):
         if type(expiry) in (int, float) and now >= expiry:
             row['stale'] = True
         episode = graph['episodes'].get(graph_key)
-        row['resolution'], own_consumed = _resolution(row, graph_key, episode, resolutions, requests)
+        row['resolution'], own_consumed = _resolution(
+            row, graph_key, episode, resolutions, requests, requests_known=requests_known)
         consumed.update(own_consumed)
         rows[graph_key] = row
     cards = {}

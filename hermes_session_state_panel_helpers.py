@@ -693,7 +693,7 @@ def human_owned(row):
     """Use the shared attention contract only for readable card snapshots."""
     # Partial source coverage is panel-local evidence: an old mirror ask cannot
     # become current merely because core can still validate its stored request.
-    if row.get('stale') or row.get('partial_source_unknown'):
+    if row.get('stale') or row.get('partial_source_unknown') or row.get('resolution'):
         return False
     try:
         from hermes_cli.kanban_open_asks import needs_you

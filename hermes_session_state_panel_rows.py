@@ -177,7 +177,7 @@ class CardClassifier:
             since = number(obj(self.row.get('wait')).get('waiting_since'))
             age = f" · {(relative(since, 'elapsed') if self.wire else short_dur(self.now - since))}" if 0 < since <= self.now else ''
             dep_status = text(self.dependency.get('status'))
-            dep_label = 'your check' if self.dependency_check else triage_label(self.dependency, self.bundle, self.now, wire=self.wire) if dep_status == 'triage' else dep_status
+            dep_label = 'unblocked by you' if self.dependency.get('resolution') else 'your check' if self.dependency_check else triage_label(self.dependency, self.bundle, self.now, wire=self.wire) if dep_status == 'triage' else dep_status
             dep_state = f' ({dep_label})' if dep_label else ''
             dependency_prefix = f'waiting on: {title}{dep_state}{location}'
             self.dependency_prefixes[self.k] = (key(self.dependency), dependency_prefix)
