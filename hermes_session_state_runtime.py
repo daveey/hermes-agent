@@ -70,6 +70,22 @@ def collect_runtime(db, parts):
     return out, errors
 
 
+def settle_process_history(parts, panel, failures):
+    """Project the settlement verdict without independently deciding successor success.
+
+    assemble/_failures alone own historical failure retirement. Keep the exit's
+    actual failed evidence in history, but do not leave handled work in Stuck.
+    """
+    retained = {f['id'] for f in failures}
+    handled = {p['id'].removeprefix('process:') for p in parts['processes']
+               if p['state'] == 'failed' and p['id'] not in retained}
+    for row in panel['sections']['stuck'][:]:
+        if row['kind'] == 'process' and row['id'] in handled:
+            panel['sections']['stuck'].remove(row)
+            row['detail'] = 'previous failed exit · handled by a successful later turn'
+            panel['sections']['done'].append(row)
+
+
 def settle_runtime(parts, panel):
     """Settlement and session metadata use the very same classified runtime rows."""
     result = dict(parts)

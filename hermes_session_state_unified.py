@@ -68,7 +68,7 @@ def unified(inputs, *, now, resolutions):
         parts['prior'] = prior
     bundle = panel_bundle(inputs, now=now, resolutions=resolutions)
     panel = reduce_panel(bundle, now=now, wire=True)
-    from hermes_session_state_runtime import settle_runtime
+    from hermes_session_state_runtime import settle_runtime, settle_process_history
 
     parts = settle_runtime(parts, panel)
     cards = _cards(bundle, panel, inputs['dependency_graph'])
@@ -81,7 +81,8 @@ def unified(inputs, *, now, resolutions):
         panel['sections']['needs_you'].append({'kind': 'control', 'id': control['id'],
             'key': 'control:' + control['id'], 'title': control.get('question') or 'Needs your response',
             'detail': '', 'details': [], 'actions': []})
-    panel['header']['counts']['needs_you'] = len(panel['sections']['needs_you'])
+    settle_process_history(parts, panel, failures)
+    panel['header']['counts'] = {section: len(rows) for section, rows in panel['sections'].items()}
     from hermes_session_state_panel_helpers import section_pips
 
     panel['header']['pips'] = [p for s, rows in panel['sections'].items() for p in section_pips(s, rows)]

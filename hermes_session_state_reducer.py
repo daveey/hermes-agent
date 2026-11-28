@@ -219,9 +219,10 @@ def _session(status_v1: dict, parts: dict) -> Session:
     turn = dict(parts.get("turn") or {})
     processes = [{"id": p["id"], "state": p["state"]} for p in parts.get("processes") or ()]
     subagents = [{"id": s["id"], "state": s["state"]} for s in parts.get("subagents") or ()]
-    if turn.get("state") == "running" or any(i["state"] == "running" for i in processes + subagents):
+    own = turn.get("generation") == parts.get("generation")
+    if (own and turn.get("state") == "running") or any(i["state"] == "running" for i in processes + subagents):
         mode = "running"
-    elif turn.get("state") == "failed" or status_v1.get("reason") == "turn_failed":
+    elif own and (turn.get("state") == "failed" or status_v1.get("reason") == "turn_failed"):
         mode = "failed"
     else:
         mode = "idle"
