@@ -30,20 +30,27 @@ def _placeholders(ids: list) -> str:
 
 
 def _rows_by_task(conn: sqlite3.Connection, table: str, row_ids: list) -> dict[str, tuple]:
+    # One SQLite row per task where exact: wide rows cost a GIL hand-off per row (load_rows).
+    from plugins.kanban.dashboard.board_event_history import load_rows
+
+    columns, packed = load_rows(conn, table, row_ids)
     by_task: dict[str, list] = {tid: [] for tid in row_ids}
-    if row_ids:
+    wide_ids = [tid for tid in by_task if tid not in packed]
+    if wide_ids:
         # Only per-task arrival order is consumed. Sorting SELECT * in SQLite
         # builds a temporary B-tree containing every payload/metadata byte, often
         # spilling to disk on a cold board. Sort row references after grouping
         # instead; the task index need not have arrival-id order (backfills can
         # have older timestamps). No history or scalar columns are discarded.
         for row in conn.execute(
-                f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(row_ids)})", tuple(row_ids)):
+                f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(wide_ids)})", tuple(wide_ids)):
             by_task.setdefault(row["task_id"], []).append(row)
         for rows in by_task.values():
             rows.sort(key=lambda row: row["id"])
-    return {tid: (kd.EventHistory(v) if table == "task_events"
-                  else tuple(MappingProxyType(dict(row)) for row in v)) for tid, v in by_task.items()}
+    for tid, rows in packed.items():
+        by_task[tid] = [dict(zip(columns, row)) for row in rows]
+    return {tid: (kd.EventHistory(v) if table == "task_events" else tuple(MappingProxyType(dict(row)) for row in v))
+            for tid, v in by_task.items()}
 
 
 def _raw(rows) -> tuple:

@@ -22,6 +22,14 @@ def same_histories(conn, histories: dict) -> dict[str, bool]:
     """
     if not histories:
         return {}
+    # One row per task where exact (see ``load_rows``); the rest compare wide rows.
+    columns, packed = load_rows(conn, "task_events", histories)
+    matches = {tid: (not history or tuple(history[0].keys()) == columns)
+               and marshal.dumps(packed[tid], 2) == marshal.dumps(_raw(history), 2)
+               for tid, history in histories.items() if tid in packed}
+    histories = {tid: history for tid, history in histories.items() if tid not in packed}
+    if not histories:
+        return matches
     cur = conn.cursor()
     cur.row_factory = None
     try:
@@ -31,7 +39,7 @@ def same_histories(conn, histories: dict) -> dict[str, bool]:
         keys = tuple(d[0] for d in cur.description)
     finally:
         cur.close()
-    matches = {tid: not history for tid, history in histories.items()}
+    matches.update({tid: not history for tid, history in histories.items()})
     # idx_events_task is (task_id, created_at), not (task_id, id). Avoid
     # SQLite's wide-row temporary B-tree; order detached tuples in Python.
     rows.sort(key=itemgetter(keys.index('task_id'), keys.index('id')))
@@ -131,6 +139,56 @@ def extend(conn, wanted: dict) -> tuple[dict, dict]:
         after[tid] = (history[:stable], history[stable - 1]["id"] if stable else None, count)
     keep.update(_tails(conn, after, columns, EventHistory))
     return keep, seals
+
+
+def load_rows(conn, table: str, ids) -> tuple[tuple, dict]:
+    """``(columns, {task id: value tuples in id order})`` of ``table``'s rows for ``ids``, read as
+    ONE SQLite row per task.
+
+    Why not wide rows: the ``sqlite3`` module drops the GIL around every step, and in a hub
+    process with any busy Python thread a re-acquire can wait up to a switch interval. Stepping
+    a cold board's ~66k event rows then took 15-250 s instead of 0.2 s (offline, copied hub DB,
+    1-4 spinning threads), under the board's refresh lock, failing every Desktop poll behind it.
+    ``row_text`` is built in C, so the GIL hand-offs scale with tasks, not rows.
+
+    Only tasks it can decode exactly are returned; the caller reads the rest (and everything on
+    SQLite < 3.44 or with a non-str ``text_factory``) as wide rows. Integers, text and NULL decode
+    natively (JSON escapes every newline and NUL); a task holding a tagged blob/real value, or
+    text that is not valid UTF-8, is left out. A task without rows maps to ``()``.
+    """
+    ids = tuple(dict.fromkeys(ids))
+    if not ids or not ORDERED_AGGREGATES or getattr(conn, "text_factory", None) is not str:
+        return (), {}
+    import json
+
+    quoted = '"' + table.replace('"', '""') + '"'
+    cur = conn.cursor()
+    cur.row_factory = None
+    try:
+        columns = tuple(d[0] for d in cur.execute(f"SELECT * FROM {quoted} LIMIT 0").description)
+        texts = dict(cur.execute(
+            f"SELECT task_id, CAST(group_concat({row_text(columns)}, char(10) ORDER BY id) AS BLOB) FROM {quoted} "
+            f"WHERE task_id IN ({_ph(len(ids))}) GROUP BY task_id", ids).fetchall())
+    except sqlite3.DataError:  # a history beyond SQLITE_MAX_LENGTH: read them all as wide rows
+        return (), {}
+    finally:
+        cur.close()
+    out = {}
+    for tid in ids:
+        text = texts.get(tid)
+        if not text:
+            out[tid] = ()
+            continue
+        if b'{"' in text:  # only json_object emits this: a tagged blob/real (strings escape quotes)
+            continue
+        try:
+            rows = json.loads(b"[" + text.replace(b"\n", b",") + b"]")
+        except ValueError:  # includes UnicodeDecodeError: legacy non-UTF-8 text
+            continue
+        if any(len(row) != len(columns) for row in rows):
+            continue
+        out[tid] = tuple(map(tuple, rows))
+    return columns, out
 
 
 def _usable(history, seal, columns, history_type) -> bool:

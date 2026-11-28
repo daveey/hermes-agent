@@ -120,7 +120,9 @@ def _traced_read(mod):
 
     with unittest.mock.patch.object(kanban_generation, "open_ro", observe):
         warm, saved = _warm(mod)
-    scans = [s for s in statements if s.startswith("SELECT * FROM task_events WHERE")]
+    # A whole-history read, wide or packed (board_event_history.load_rows).
+    scans = [s for s in statements if s.startswith("SELECT * FROM task_events WHERE")
+             or ('FROM "task_events" WHERE task_id IN' in s and "group_concat" in s)]
     return warm, saved, statements, scans
 
 

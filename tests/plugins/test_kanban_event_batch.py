@@ -32,7 +32,9 @@ def test_title_edits_batch_exact_history_reads(board, monkeypatch):
         conn.close()
     statements.clear()
     helpers._read(board)
-    scans = [s for s in statements if s.startswith('SELECT * FROM task_events WHERE')]
+    # Wide or packed (one row per task, board_event_history.load_rows): still one batched read.
+    scans = [s for s in statements if s.startswith('SELECT * FROM task_events WHERE')
+             or ('FROM "task_events" WHERE task_id IN' in s and 'group_concat' in s)]
     assert len(scans) == 1, scans
     assert ' IN (' in scans[0]
     assert len(ids) > 1
