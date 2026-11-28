@@ -27,7 +27,9 @@ def test_request_identity_through_collect_and_store(store, different):
 
 
 @pytest.mark.parametrize('ref', [None, False, [], {}, {'request_id': 'one'},
-    dict(request_id='one', **dict(OWNER, profile=''))])
+    *[dict(dict(request_id='one', **OWNER), **{field: invalid})
+      for field in ('request_id', 'gatewayId', 'profile', 'storedSessionId')
+      for invalid in ('', None, False, 17)]])
 def test_malformed_bound_reference_is_unknown_not_empty(store, ref):
     item = dict(id='legacy', question='A legacy question', state='open', choices=[], request_ref=ref)
     outcome.register_outcome_provider('legacy', lambda sid: {'decision_items': [item]})
