@@ -182,7 +182,9 @@ def load_rows(conn, table: str, ids) -> tuple[tuple, dict]:
         if b'{"' in text:  # only json_object emits this: a tagged blob/real (strings escape quotes)
             continue
         try:
-            rows = json.loads(b"[" + text.replace(b"\n", b",") + b"]")
+            # Strict decode: json.loads(bytes) uses surrogatepass, so UTF-8-encoded surrogates
+            # would decode to lone '\ud800' where the wide read raises.
+            rows = json.loads((b"[" + text.replace(b"\n", b",") + b"]").decode("utf-8"))
         except ValueError:  # includes UnicodeDecodeError: legacy non-UTF-8 text
             continue
         if any(len(row) != len(columns) for row in rows):

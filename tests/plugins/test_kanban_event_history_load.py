@@ -124,8 +124,10 @@ def test_invalid_utf8_text_falls_back_to_wide_rows():
     conn = _db()
     _insert(conn, "bad", "x")
     conn.execute("UPDATE task_events SET payload = CAST(x'ff41' AS TEXT) WHERE task_id = 'bad'")
+    _insert(conn, "surrogate", "x")  # UTF-8-encoded lone surrogate: the wide read raises on it
+    conn.execute("UPDATE task_events SET payload = CAST(x'eda080' AS TEXT) WHERE task_id = 'surrogate'")
     _insert(conn, "good", "ok")
-    assert set(beh.load_rows(conn, "task_events", ["bad", "good"])[1]) == {"good"}
+    assert set(beh.load_rows(conn, "task_events", ["bad", "surrogate", "good"])[1]) == {"good"}
     conn.text_factory = bytes  # task ids would not match: read everything as wide rows
     assert beh.load_rows(conn, "task_events", ["good"]) == ((), {})
 
