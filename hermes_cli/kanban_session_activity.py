@@ -1348,9 +1348,9 @@ def _read_board(path: Path, *, parked: bool, stalled: bool) -> tuple[dict[str, A
     reads: dict[str, Any] = {}
     read_at = time.time()
     complete = True
+    from hermes_cli.kanban_read_trace import transaction
     with contextlib.closing(_open_ro(path)) as conn:
-        conn.execute("BEGIN")
-        try:
+        with transaction(conn, source='_read_board'):
             try:
                 reads["unseen"] = _unseen_on(conn)
             except sqlite3.Error as exc:
@@ -1397,8 +1397,6 @@ def _read_board(path: Path, *, parked: bool, stalled: bool) -> tuple[dict[str, A
                     _log.debug("kanban stalled read failed for %s: %s", path, exc)
                     reads["stall_rows"] = (set(), {}, {})
                     complete = False
-        finally:
-            conn.execute("COMMIT")
     if parked:
         _parked_sink.pairs = (set(), set())
         try:
