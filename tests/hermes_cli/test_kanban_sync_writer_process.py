@@ -14,6 +14,8 @@ board = helpers.board
 def _writer(path, revision, channel):
     conn = sqlite3.connect(path, isolation_level=None)  # noqa: kanban-lockguard -- old-writer fixture
     try:
+        from hermes_cli.kanban_usage_protocol import register
+        register(conn)  # old only in replay revision; accounting functions stay genuine
         if revision is not None:
             conn.create_function('replay_writer_revision', 0, lambda: revision)
         conn.execute('SELECT count(*) FROM tasks').fetchone()

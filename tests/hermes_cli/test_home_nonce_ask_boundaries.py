@@ -120,6 +120,8 @@ def test_ask_baseline_is_durable_bounded_write_free_and_never_resolves(board):
     assert ask.reconcile(board, now=START)['silent'] == []
     path = board.execute('PRAGMA database_list').fetchone()[2]
     with sqlite3.connect(path) as peer:
+        from hermes_cli.kanban_usage_protocol import register
+        register(peer)  # reopened genuine writer connection
         peer.row_factory = sqlite3.Row
         before = peer.total_changes
         assert ask.reconcile(peer, now=START + LIMIT)['silent'] == []

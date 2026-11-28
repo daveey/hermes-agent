@@ -182,6 +182,8 @@ def test_tasks_unique_identity_replace_cannot_delete_a_prepared_old_card(board):
     path = board.execute("PRAGMA database_list").fetchone()[2]
     # Raw extant SQLite clients do not execute the Python replace guard.
     with sqlite3.connect(path) as other:
+        from hermes_cli.kanban_usage_protocol import register
+        register(other)  # genuine accounting writer functions; the home fence must still refuse
         with pytest.raises(sqlite3.IntegrityError, match="home transfer prepared"):
             other.execute("INSERT OR REPLACE INTO tasks(id,title,status,created_at,idempotency_key) "
                           "VALUES('different-task','wrong identity','todo',1,'prepared-unique-key')")

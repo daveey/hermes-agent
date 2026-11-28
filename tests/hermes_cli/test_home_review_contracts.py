@@ -63,6 +63,8 @@ def test_transfer_liveness_grace_is_bounded_and_survives_reopen(board):
     assert wake.restore_missing_checks(board, now=start)['woken'] == []
     path = board.execute('PRAGMA database_list').fetchone()[2]
     with sqlite3.connect(path) as other:
+        from hermes_cli.kanban_usage_protocol import register
+        register(other)  # reopened genuine writer connection
         other.row_factory = sqlite3.Row
         before = other.total_changes
         assert wake.restore_missing_checks(other, now=start + limit)['woken'] == []

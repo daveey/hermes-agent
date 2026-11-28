@@ -30,7 +30,9 @@ def test_next_read_without_notification(long_card, monkeypatch, mutation):
     if mutation == 'replace':
         copy = path.with_name('replacement.db')
         with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(copy)) as dst:
+            from hermes_cli.kanban_usage_protocol import register
             src.backup(dst)
+            register(dst)  # raw writer fixture: genuine accounting writer functions
             dst.execute("UPDATE task_events SET payload='replacement' WHERE task_id=?", (tid,))
             dst.commit()
         for suffix in ('-wal', '-shm'):
@@ -38,6 +40,8 @@ def test_next_read_without_notification(long_card, monkeypatch, mutation):
         os.replace(copy, path)
     else:
         with closing(sqlite3.connect(path)) as writer:
+            from hermes_cli.kanban_usage_protocol import register
+            register(writer)  # raw writer fixture: genuine accounting writer functions
             if mutation in ('insert', 'heartbeat'):
                 writer.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES (?,?,?,?)",
                                (tid, 'heartbeat' if mutation == 'heartbeat' else 'dispatch_skipped', '{}', 9))
