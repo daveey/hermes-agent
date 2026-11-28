@@ -17,8 +17,9 @@ Needs a DISPOSABLE local wrangler (never a live Board)::
 Use one per-file worker: the native fixture binds exact gateway names; running
 these two files concurrently would rotate each other's disposable enrollment keys.
 
-The server must run with ADMIN_KEY_SHA256=sha256("review-local-admin"). Without it the
-module skips (HERMES_COMPOSED_REQUIRED=1 turns the skip into a failure).
+The server must be selected explicitly and run with ADMIN_KEY_SHA256=sha256("review-local-admin").
+Only a missing opt-in skips; HERMES_COMPOSED_REQUIRED=1 makes missing opt-in fail.
+An explicitly selected server's authentication or startup errors always fail.
 """
 from __future__ import annotations
 
@@ -26,7 +27,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -92,14 +92,15 @@ def _raw(path, key=None, body=None):
 
 @pytest.fixture(scope="module")
 def server():
+    if not os.environ.get("HERMES_COMPOSED_BOARD_URL"):
+        message = "requires explicit HERMES_COMPOSED_BOARD_URL for a disposable owner-release Board"
+        if os.environ.get("HERMES_COMPOSED_REQUIRED") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     parts = urllib.parse.urlsplit(URL)
     assert parts.hostname in {"127.0.0.1", "localhost"}, "composed harness refuses non-local Boards"
-    try:
-        _raw("/v1/admin/gateways", ADMIN, {"name": "ct-probe-" + uuid.uuid4().hex[:6]})
-    except (OSError, urllib.error.URLError) as exc:  # URLError subclasses OSError; HTTPError too
-        if os.environ.get("HERMES_COMPOSED_REQUIRED") == "1":
-            raise
-        pytest.skip(f"no disposable local wrangler Board at {URL}: {exc}")
+    # Once selected, authentication/startup failures are real failures, not an optional skip.
+    _raw("/v1/admin/gateways", ADMIN, {"name": "ct-probe-" + uuid.uuid4().hex[:6]})
     return URL
 
 
