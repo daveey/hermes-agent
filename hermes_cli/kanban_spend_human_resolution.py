@@ -25,17 +25,23 @@ READ_SECONDS = 5.0
 class Reader:
     """One pass of canonical residue reads.
 
-    The Board capability is read once. The first transport/auth failure marks the
-    pass down, so later cards get 'unavailable' without HTTP: an outage cannot fan
-    out. A pass also stops after PASS_READS reads or PASS_SECONDS, slow successes
-    included; skipped cards report 'deferred' and are retried next pass. A Board
-    that does not advertise human_unblock gives 'unsupported': never resolved.
+    The Board capability is read once. The first Board-wide failure (transport,
+    resync, 401/429/5xx, a failed capability read) marks the pass down, so later
+    cards get 'unavailable' without HTTP: an outage cannot fan out. A task-local
+    refusal from a healthy Board (other 4xx, a preflight body that fails
+    validation) is that card's 'unavailable' only and does not latch, so one
+    persistently refused card cannot starve the cards behind it. A pass also stops
+    after PASS_READS reads or PASS_SECONDS, slow successes and refusals included;
+    skipped cards report 'deferred' and are retried next pass. A Board that does
+    not advertise human_unblock gives 'unsupported': never resolved. ``tripped``
+    names the card whose read latched the pass, so the caller can rotate past it.
     """
 
     def __init__(self, *, reads=PASS_READS, seconds=PASS_SECONDS, clock=time.monotonic):
         self.left, self.clock = reads, clock
         self.until = clock() + seconds
         self.down = False
+        self.tripped = None
         self.supported = None
         self.calls = 0
 
@@ -56,6 +62,7 @@ class Reader:
             return 'deferred'
         self.left -= 1
         self.calls += 1
+        stage = 'capability'
         try:
             hub = self._hub()
             try:
@@ -63,12 +70,28 @@ class Reader:
                     self.supported = supported(hub, state['board_id'])
                     if not self.supported:
                         return 'unsupported'
+                stage = 'preflight'
                 return preflight(hub, state['board_id'], task)['resolution']
             finally:
                 hub.close()
-        except (ValueError, OSError, RuntimeError, client.Resync):
-            self.down = True
+        except (ValueError, OSError, RuntimeError, client.Resync) as exc:
+            if stage == 'preflight' and task_local(exc):
+                return 'unavailable'
+            self.down, self.tripped = True, task
             return 'unavailable'
+
+
+def task_local(exc):
+    """A refusal about this one card from a Board that answered; anything else is Board-wide.
+
+    Validation of one card's preflight body and HTTP 4xx other than 401/408/429 are
+    task-local. Transport, resync, redirects, 401/408/429, 5xx and unknown runtime
+    errors latch the pass (fail closed: the card stays held either way).
+    """
+    from hermes_cli import kanban_sync_client as client
+    if isinstance(exc, client.HubError):
+        return 400 <= exc.status < 500 and exc.status not in (401, 408, 429)
+    return isinstance(exc, ValueError)
 
 
 def observe(conn, task):

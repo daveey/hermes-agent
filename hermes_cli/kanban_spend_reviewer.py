@@ -289,7 +289,9 @@ def queue_backlog(conn: sqlite3.Connection, *, now: int, cfg: tuple[bool, int],
                     queued.append(task_id)
         except Exception:  # health: allow BLE001 -- per-card boundary; rollback retains this hold, siblings proceed
             logger.exception("kanban: spend review backlog skipped %s; hold retained", task_id)
-    _BACKLOG_CURSOR['after'] = last_read if deferred else None
+    # A pass latched by a Board-wide failure resumes after the card that tripped it,
+    # so a card whose read keeps failing cannot hold the head of every later pass.
+    _BACKLOG_CURSOR['after'] = (reader.tripped if reader.down else None) or (last_read if deferred else None)
     return queued
 
 
