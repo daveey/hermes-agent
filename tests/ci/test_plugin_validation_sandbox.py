@@ -112,15 +112,43 @@ def work(tmp_path):
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _probe_python() -> str:
+    # These probes need only the stdlib. Prefer the trusted system interpreter
+    # already exposed by the sandbox's /usr mount: the pytest interpreter may
+    # live under ~/.hermes, which the sandbox MUST refuse to expose.
+    system = Path("/usr/bin/python3")
+    return os.path.realpath(system if os.access(system, os.X_OK) else sys.executable)
+
+
 def _py(code: str) -> list[str]:
-    # The base interpreter (not a venv shim), isolated: only the stdlib is needed.
-    return [os.path.realpath(sys.executable), "-I", "-c", textwrap.dedent(code)]
+    return [_probe_python(), "-I", "-c", textwrap.dedent(code)]
 
 
 def _python_mounts() -> list[str]:
-    """--ro mounts that make this interpreter usable inside the sandbox."""
+    """--ro mounts needed by the selected stdlib probe, not by pytest."""
+    if Path(_probe_python()).parts[1:2] == ("usr",):
+        return []
     prefix = Path(os.path.realpath(sys.base_prefix))
-    return [] if prefix.parts[1:2] == ("usr",) else ["--ro", str(prefix)]
+    return ["--ro", str(prefix)]
+
+
+def test_stdlib_probe_does_not_expose_managed_pytest_home(monkeypatch):
+    system = Path("/usr/bin/python3")
+    # This Linux suite's fallback must remain usable when there is no /usr
+    # interpreter; selection is tested independently from kernel isolation.
+    monkeypatch.setattr(os, "access", lambda path, mode: Path(path) == system)
+    monkeypatch.setattr(sys, "executable", "/home/runner/.hermes/tools/python/bin/python3")
+    monkeypatch.setattr(sys, "base_prefix", "/home/runner/.hermes/tools/python")
+    assert _py("pass") == [os.path.realpath(system), "-I", "-c", "pass"]
+    assert _python_mounts() == []
+
+
+def test_stdlib_probe_preserves_non_system_fallback(monkeypatch):
+    monkeypatch.setattr(os, "access", lambda path, mode: False)
+    monkeypatch.setattr(sys, "executable", "/opt/test-python/bin/python3")
+    monkeypatch.setattr(sys, "base_prefix", "/opt/test-python")
+    assert _py("pass") == [os.path.realpath(sys.executable), "-I", "-c", "pass"]
+    assert _python_mounts() == ["--ro", os.path.realpath(sys.base_prefix)]
 
 
 def _public_https_reachable() -> bool:
