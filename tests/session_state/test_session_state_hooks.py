@@ -78,7 +78,11 @@ def test_replica_sync_arrival(store, kanban_root, monkeypatch):
         conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES ('t_remote', 'completed', '{}')")
     watcher._remote = None  # only the by-id index path may deliver this one
     drain(store)
-    assert "hub/default/t_remote" not in _last(store)["cards"]  # done leaves the listed cards
+    history = _last(store)['cards']['hub/default/t_remote']
+    assert history['lifecycle'] == 'done'
+    # Expired source cannot certify completion even when its last lifecycle is terminal.
+    assert history['section'] == 'waiting' and history['blocked_on'] == 'unknown'
+    assert _last(store)['sections']['done'] == []
 
 
 def test_turn_start_and_end_through_refresh_outcome(store, db):

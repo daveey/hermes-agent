@@ -240,7 +240,12 @@ def test_archive_action(store, board, client):
     store.recompute("chat")
     reply = client.post("/api/session-state/actions", json={
         "action": "archive", "session_id": "chat", "card": f"default/{task}", "episode": None}).json()
-    assert reply["ok"] and f"default/{task}" not in reply["object"]["cards"]
+    assert reply['ok']
+    card = reply['object']['cards'][f'default/{task}']
+    assert card['lifecycle'] == 'archived'
+    assert card['section'] == 'done' and not card['red']
+    assert reply['object']['sections']['ready'] == []
+    assert store.get('chat') == reply['object']
 
 
 def _post(client, action, task, episode, **extra):

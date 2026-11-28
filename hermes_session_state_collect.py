@@ -136,10 +136,19 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
     stored = so._parse(row.get("outcome_json")) or None
     parts = collect_parts(db, tip, stored, trigger=trigger, concluding=concluding, card_rows=True)
     errors: dict[str, str] = {}
+    # V1's obligation list intentionally excludes terminal rows. V2 also owns
+    # confirmed history, so read it separately without widening v1 classification.
+    from hermes_cli.kanban_session_activity import session_outcome_tasks
+
+    try:
+        history = session_outcome_tasks(parts['ids'], ('done', 'archived'), stale_ok=True)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        history = []
+        errors['card_history'] = type(exc).__name__
     paths = board_paths()
     from hermes_session_state_graph import collect_graph
 
-    dependency_graph = collect_graph(list(parts.get("card_rows") or ()), paths,
+    dependency_graph = collect_graph([*parts.get("card_rows", ()), *history], paths,
                                      str(parts["identity"].get("gateway") or "local"))
     errors.update(dependency_graph["errors"])
     from hermes_session_state_requests import collect_requests
