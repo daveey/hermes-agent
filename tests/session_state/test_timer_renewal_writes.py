@@ -41,7 +41,7 @@ def test_timer_only_renewal_keeps_body_bytes(db, board, store, clock):
     assert len(store.pushed) == 1
 
 
-def test_renewed_schedule_survives_reopen_and_repeat(db, board, store, clock):
+def test_renewed_schedule_survives_reopen_and_repeat(db, board, store, clock, monkeypatch):
     from hermes_session_state_store import SessionStateStore
 
     _parked(board)
@@ -51,7 +51,17 @@ def test_renewed_schedule_survives_reopen_and_repeat(db, board, store, clock):
     renewed = store.recompute('chat')
     # A recompute with the same renewed schedule is an exact no-op (no write at all).
     body, column, _ = _row(db)
+    writes = []
+    real_write = db._execute_write
+
+    def counted(fn, *args, **kwargs):
+        writes.append(fn)
+        return real_write(fn, *args, **kwargs)
+
+    monkeypatch.setattr(db, '_execute_write', counted)
     assert store.recompute('chat') == renewed
+    assert writes == []
+    monkeypatch.setattr(db, '_execute_write', real_write)
     assert _row(db)[:2] == (body, column)
 
     reopened = SessionStateStore(db, clock=clock)
