@@ -932,7 +932,12 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   // auto-dismiss on runtime-ready — the whole point is to let them add /
   // switch a provider while already configured. Just ensure the provider
   // list is loaded and show the picker.
-  if ($desktopOnboarding.get().exhausted && $desktopOnboarding.get().requested) {
+  // [daveey] A requested exhausted-provider overlay holds while the wall stands. Once its known
+  // reset has passed the round below runs again, so the overlay gives way on its own.
+  const held = $desktopOnboarding.get()
+  const liftsAt = held.exhausted?.reset_at
+
+  if (held.exhausted && held.requested && !(typeof liftsAt === 'number' && liftsAt * 1000 <= Date.now())) {
     return false
   }
 

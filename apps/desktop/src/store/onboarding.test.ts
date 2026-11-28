@@ -117,6 +117,29 @@ describe('refreshOnboarding', () => {
     expect(api).not.toHaveBeenCalled()
   })
 
+  it('holds a requested exhausted overlay while its wall stands and lets it give way after the reset', async () => {
+    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
+
+    const walled = (reset_at: null | number) =>
+      baseState({
+        configured: true,
+        requested: true,
+        exhausted: { failure_kind: 'exhausted', provider: 'anthropic', reset_at }
+      })
+
+    for (const standing of [Date.now() / 1000 + 3600, null]) {
+      $desktopOnboarding.set(walled(standing))
+      expect(await refreshOnboarding({ requestGateway })).toBe(false)
+      expect(requestGateway).not.toHaveBeenCalled()
+      expect($desktopOnboarding.get().exhausted?.reset_at).toBe(standing)
+    }
+
+    $desktopOnboarding.set(walled(Date.now() / 1000 - 1))
+    expect(await refreshOnboarding({ requestGateway })).toBe(true)
+    expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: false })
+    expect($desktopOnboarding.get().exhausted).toBeUndefined()
+  })
+
   it('keeps onboarding work in its initiating lifetime and profile', async () => {
     const { startManualOnboarding, startProviderOAuth, saveOnboardingApiKey, closeManualOnboarding } =
       await import('./onboarding')

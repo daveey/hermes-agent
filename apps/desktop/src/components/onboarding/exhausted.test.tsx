@@ -62,6 +62,35 @@ describe('exhausted recovery', () => {
     expect(closeManualOnboarding).toHaveBeenCalledOnce()
   })
 
+  it('re-checks readiness once the reported reset has passed, and arms nothing without one', () => {
+    vi.useFakeTimers()
+
+    try {
+      const now = 1_800_000_000_000
+      vi.setSystemTime(now)
+      const requestGateway = vi.fn(async (_method: string) => ({ ok: true, provider_configured: true }) as never)
+      const live = { scope, requestGateway }
+      const view = render(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: now / 1000 + 60 }} />)
+      vi.advanceTimersByTime(60_000)
+      expect(requestGateway).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(2_000)
+      expect(requestGateway.mock.calls.map(call => call[0]).sort()).toEqual(['setup.runtime_check', 'setup.status'])
+
+      // A dismissed overlay takes its pending re-check with it.
+      requestGateway.mockClear()
+      view.rerender(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: now / 1000 + 600 }} />)
+      view.unmount()
+      vi.advanceTimersByTime(700_000)
+      expect(requestGateway).not.toHaveBeenCalled()
+
+      render(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: null }} />)
+      vi.advanceTimersByTime(2_147_483_647)
+      expect(requestGateway).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('carries structured warning metadata to requested recovery instead of requiring legacy auth wording', () => {
     requestDesktopOnboardingForCredentialWarning('Quota reached', failure, scope, 'chat')
     const pending = consumePendingCredentialWarning(scope, 'chat')

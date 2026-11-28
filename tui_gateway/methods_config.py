@@ -484,8 +484,8 @@ def _(rid, params: dict) -> dict:
             except Exception as exc:
                 # Still inside the probe's profile/secret scope, including on the readiness worker.
                 provider = pinned or getattr(exc, "provider", "") or ""
-                from tui_gateway.credential_failure import exception_failure_fields
-                fields = exception_failure_fields(exc, provider) or credential_failure_fields(provider)
+                from tui_gateway.credential_failure import readiness_failure_fields
+                fields = readiness_failure_fields(exc, provider)
                 return {"ok": False, "model": startup_model, "error": str(exc), **fields, **scoped}
             provider_configured = bool(_has_any_provider_configured(strict_profile_scope=bool(profile)))
             provider = runtime.get("provider") or "provider"

@@ -89,6 +89,59 @@ def test_runtime_fallback_success_is_not_exhausted(tmp_path, monkeypatch):
     assert "failure_kind" not in result
 
 
+def _runtime_check_raising(monkeypatch, tmp_path, exc, rows):
+    from tui_gateway import server
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    pool(tmp_path, rows)
+    monkeypatch.setattr(server, "_resolve_startup_runtime", lambda: ("claude-opus-5-5", "anthropic"))
+    monkeypatch.setattr(server, "_load_cfg", lambda: {"model": {"provider": "anthropic"}})
+    def fail(*a, **kw):
+        raise exc
+    monkeypatch.setattr(server, "_resolve_agent_model_runtime", fail)
+    return server.handle_request({"id": "r", "method": "setup.runtime_check", "params": {}})["result"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "fallback-chain"])
+def test_runtime_check_quota_wall_is_exhaustion_not_first_run_setup(tmp_path, monkeypatch, wrapped):
+    """A per-model subscription cooldown leaves every pool row healthy: the typed wall carries the verdict."""
+    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
+    from hermes_cli.auth import AuthError
+    from hermes_cli.fallback_errors import ProviderFallbackError
+    reset = 4102444800.5
+    wall = SubscriptionQuotaUnavailable("anthropic", "claude-opus-5-5", reset)
+    exc = ProviderFallbackError([("anthropic", "claude-opus-5-5", wall),
+                                 ("openrouter", "other", AuthError("no credential"))]) if wrapped else wall
+    healthy = [row(None, last_status="ready", last_error_code=None), row(None, id="b", last_status="ready")]
+    result = _runtime_check_raising(monkeypatch, tmp_path, exc, healthy)
+    assert result["ok"] is False
+    assert "Subscription quota unavailable for anthropic/claude-opus-5-5" in result["error"]
+    assert (result["failure_kind"], result["provider"], result["reset_at"]) == ("exhausted", "anthropic", reset)
+
+
+def test_runtime_check_quota_wall_without_a_numeric_reset(tmp_path, monkeypatch):
+    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
+    for reset in (None, True):
+        result = _runtime_check_raising(
+            monkeypatch, tmp_path, SubscriptionQuotaUnavailable("anthropic", "claude-opus-5-5", reset), [])
+        assert (result["failure_kind"], result["provider"], result["reset_at"]) == ("exhausted", "anthropic", None)
+
+
+def test_readiness_fields_blame_the_wall_when_no_pin_is_known_and_leave_other_failures_alone(tmp_path, monkeypatch):
+    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
+    from hermes_cli.auth import AuthError
+    from hermes_cli.fallback_errors import ProviderFallbackError
+    from tui_gateway.credential_failure import readiness_failure_fields
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    pool(tmp_path, [row(None, last_status="ready")])
+    wall = SubscriptionQuotaUnavailable("openai-codex", "gpt-6-astra", 4102444800)
+    assert readiness_failure_fields(wall) == {
+        "failure_kind": "exhausted", "provider": "openai-codex", "reset_at": 4102444800.0}
+    # Only the PRIMARY's wall classifies the chain: a walled fallback behind a broken pin is not exhaustion.
+    chain = ProviderFallbackError([("anthropic", "m", AuthError("opaque")), ("openai-codex", "gpt-6-astra", wall)])
+    assert readiness_failure_fields(chain, "anthropic")["failure_kind"] == "auth_missing"
+    assert readiness_failure_fields(RuntimeError("quota exhausted"), "anthropic")["failure_kind"] == "auth_missing"
+
+
 def test_credential_warning_carries_same_fields(tmp_path, monkeypatch):
     from tui_gateway import server
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

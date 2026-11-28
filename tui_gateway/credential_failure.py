@@ -71,6 +71,27 @@ def exception_failure_fields(error, provider: str = "", *, pool=None) -> dict:
     return fields
 
 
+def readiness_failure_fields(error, provider: str = "") -> dict:
+    """[daveey] ``setup.runtime_check``'s classification of a failed route resolution.
+
+    A subscription-quota wall is a per-model cooldown: the pool rows stay healthy, so the pool read
+    alone says ``auth_missing`` and the Desktop raised first-run setup over a configured install
+    until its next launch. The typed wall is exhaustion with its own reset."""
+    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
+    from hermes_cli.fallback_errors import ProviderFallbackError
+
+    cause, blamed = error, provider
+    if isinstance(error, ProviderFallbackError) and error.failures:
+        primary, _, cause = error.failures[0]
+        blamed = primary or provider
+    if isinstance(cause, SubscriptionQuotaUnavailable):
+        reset = cause.resets_at
+        known = isinstance(reset, (int, float)) and not isinstance(reset, bool)
+        return {"failure_kind": "exhausted", "provider": str(blamed or cause.provider or ""),
+                "reset_at": float(reset) if known else None}
+    return exception_failure_fields(error, provider) or credential_failure_fields(provider)
+
+
 def build_failure_fields(error, session: dict) -> dict:
     from tui_gateway import server
     overrides = session.get("model_override") or session.get("resume_runtime_overrides") or {}
