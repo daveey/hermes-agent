@@ -268,3 +268,30 @@ def test_acknowledgement_travels_detached_through_annotate_markers_and_projectio
 def test_acknowledgement_is_not_a_lifecycle_kind():
     assert ACK not in attention.LIFECYCLE_KINDS and ACK in attention.ATTENTION_KINDS
     assert attention.landing(ACK, {'status': 'ready'}) is None
+
+
+def test_annotation_decodes_each_lifecycle_payload_at_most_twice(monkeypatch):
+    """Episode and acknowledgement share the captured episode, not a second history walk."""
+    import collections
+    import json
+    import sqlite3
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, '
+                 'payload TEXT, created_at INTEGER)')
+    payloads = [json.dumps({'status': 'triage', 'reason': 'x' * 10000, 'n': n}) for n in range(3)]
+    for n, (kind, raw) in enumerate(zip(('contained', 'blocked', ACK), payloads)):
+        conn.execute('INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)',
+                     ('t1', kind, raw, NOW - 7200 + n * 1000))
+    loads, calls = json.loads, collections.Counter()
+
+    def counted(raw, *args, **kwargs):
+        calls[raw] += 1
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(attention.json, 'loads', counted)
+    row = attention.annotate(conn, [{'id': 't1', 'status': 'triage'}])[0]
+    assert row['triage_entered_at'] == NOW - 7200
+    assert row['triage_quiet_until'] == NOW - 5200 + DAY
+    assert max(calls[raw] for raw in payloads) <= 2
+    conn.close()

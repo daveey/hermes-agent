@@ -99,16 +99,18 @@ def current_entry(row):
         return None
     if 'triage_entered_at' in row:
         return _epoch(row['triage_entered_at'])
-    events = [event for event in row.get('events') or () if isinstance(event, dict)
-              and landing(event.get('kind'), _obj(event.get('payload'))) is not None]
+    # Keep each already-derived landing with its event: payloads can contain large
+    # checkpoint prose, and deriving it again after sorting reparses that prose.
+    events = [(event, landing(event.get('kind'), _obj(event.get('payload'))))
+              for event in row.get('events') or () if isinstance(event, dict)]
+    events = [(event, landed) for event, landed in events if landed is not None]
     # Imported histories have arrival IDs, not lifecycle order. An invalid lifecycle
     # clock cannot be positioned safely; do not sort it before an exit and invent age.
-    if any(_epoch(event.get('created_at')) is None for event in events):
+    if any(_epoch(event.get('created_at')) is None for event, _landed in events):
         return None
     phase, entered, episode = None, None, []
     # ``arrived`` is the caller's order (annotate reads ORDER BY id).
-    for arrived, event in sorted(enumerate(events), key=lambda item: _event_order(item[1])):
-        landed = landing(event.get('kind'), _obj(event.get('payload')))
+    for arrived, (event, landed) in sorted(enumerate(events), key=lambda item: _event_order(item[1][0])):
         if landed == 'triage' and phase != 'triage':
             entered, episode = event['created_at'], []
         elif landed != 'triage':
@@ -120,7 +122,7 @@ def current_entry(row):
     # An episode event that arrived before the chosen entry but carries a strictly later clock (a future-dated
     # entry followed by a sane repeated hold) leaves the real entry unknowable: never let the repeat stand in.
     first = episode[0]
-    if any(arrived < first and events[arrived]['created_at'] > entered for arrived in episode):
+    if any(arrived < first and events[arrived][0]['created_at'] > entered for arrived in episode):
         return None
     return entered
 
@@ -207,6 +209,9 @@ def annotate(conn, rows):
     for row in rows:
         history = {'status': row.get('status'), 'events': events.get(str(row['id']), ())}
         row['triage_entered_at'] = current_entry(history)
+        # This exact captured history already established its episode (including
+        # an unknown one); acknowledgement derivation need not walk it again.
+        history['triage_entered_at'] = row['triage_entered_at']
         # Present only while acknowledged, so unacknowledged cards keep their exact detached shape.
         until = quiet_until(history)
         if until is None:
