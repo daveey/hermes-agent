@@ -1585,7 +1585,7 @@ describe('usePromptActions slash.exec dispatch payloads', () => {
     expect(calls[1]?.params).toEqual({
       session_id: RUNTIME_SESSION_ID,
       submission_id: expect.any(String),
-      text: 'write the implementation plan'
+      text: 'write the implementation plan', latency_trace: { trace_id: expect.stringMatching(/^[0-9a-f]{32}$/), root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/) }
     })
 
     const renderedText = states
@@ -2284,7 +2284,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
     expect(await handle!.submitText('continue remotely')).toBe(true)
     expect(ambientRequest).toHaveBeenCalledWith(
       'prompt.submit',
-      { submission_id: expect.any(String), session_id: 'runtime-remote', text: 'continue remotely' },
+      { submission_id: expect.any(String), session_id: 'runtime-remote', text: 'continue remotely', latency_trace: expect.any(Object) },
       1_800_000
     )
     expect(requestGatewayForAgent).not.toHaveBeenCalled()
@@ -2316,7 +2316,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'hello after a stop'
+        text: 'hello after a stop', latency_trace: expect.any(Object)
       },
       1_800_000
     )
@@ -2393,7 +2393,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'stop! rude interruption',
+        text: 'stop! rude interruption', latency_trace: expect.any(Object),
         interrupted: true
       },
       1_800_000
@@ -2405,7 +2405,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'follow-up without a barge'
+        text: 'follow-up without a barge', latency_trace: expect.any(Object)
       },
       1_800_000
     )
@@ -2709,7 +2709,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: 'rt-tab',
         submission_id: expect.any(String),
-        text: 'kickoff for the tab'
+        text: 'kickoff for the tab', latency_trace: expect.any(Object)
       },
       1_800_000
     )
@@ -3445,7 +3445,7 @@ describe('usePromptActions file attachment sync', () => {
     expect(calls[1]?.params).toEqual({
       session_id: RUNTIME_SESSION_ID,
       submission_id: expect.any(String),
-      text: '@file:.hermes/desktop-attachments/report.txt\n\nconvert this to epub'
+      text: '@file:.hermes/desktop-attachments/report.txt\n\nconvert this to epub', latency_trace: expect.any(Object)
     })
   })
 
@@ -3502,7 +3502,7 @@ describe('usePromptActions file attachment sync', () => {
       params: {
         submission_id: expect.any(String),
         session_id: RUNTIME_SESSION_ID,
-        text: '@file:.hermes/desktop-attachments/report.txt\n\nsummarize'
+        text: '@file:.hermes/desktop-attachments/report.txt\n\nsummarize', latency_trace: expect.any(Object)
       }
     })
   })
@@ -3844,7 +3844,7 @@ describe('usePromptActions file attachment sync', () => {
       params: {
         submission_id: expect.any(String),
         session_id: RUNTIME_SESSION_ID,
-        text: '@file:data/report.txt\n\nsummarize'
+        text: '@file:data/report.txt\n\nsummarize', latency_trace: expect.any(Object)
       }
     })
   })
@@ -4342,7 +4342,7 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
     expect(calls).toEqual([
       {
         method: 'prompt.submit',
-        params: { submission_id: expect.any(String), session_id: NEW_RUNTIME_ID, text: 'first message of a new chat' }
+        params: { submission_id: expect.any(String), session_id: NEW_RUNTIME_ID, text: 'first message of a new chat', latency_trace: expect.any(Object) }
       }
     ])
   })
@@ -4401,7 +4401,7 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
       {
         session_id: NEW_RUNTIME_ID,
         submission_id: expect.any(String),
-        text: 'hello'
+        text: 'hello', latency_trace: expect.any(Object)
       },
       1_800_000
     )
@@ -4699,7 +4699,7 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
         params: {
           submission_id: expect.any(String),
           session_id: RESUMED_RUNTIME_ID,
-          text: 'deliver despite lagging local publication'
+          text: 'deliver despite lagging local publication', latency_trace: expect.any(Object)
         }
       }
     ])

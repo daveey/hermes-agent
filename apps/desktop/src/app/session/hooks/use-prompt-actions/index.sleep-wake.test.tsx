@@ -98,7 +98,11 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       submission_id: expect.any(String),
       session_id: RECOVERED_SESSION_ID,
-      text: 'message after wake'
+      text: 'message after wake',
+      latency_trace: {
+        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+      }
     })
   })
 
@@ -152,7 +156,11 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       submission_id: expect.any(String),
       session_id: RECOVERED_SESSION_ID,
-      text: 'remote follow-up after reap'
+      text: 'remote follow-up after reap',
+      latency_trace: {
+        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+      }
     })
   })
 
@@ -571,7 +579,11 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       session_id: RECOVERED_SESSION_ID,
       submission_id: expect.any(String),
-      text: 'message during starved loop'
+      text: 'message during starved loop',
+      latency_trace: {
+        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+      }
     })
   })
 
@@ -695,7 +707,11 @@ describe('usePromptActions sleep/wake session recovery', () => {
       {
         submission_id: expect.any(String),
         session_id: RECOVERED_SESSION_ID,
-        text: 'follow-up while the profile route is rebinding'
+        text: 'follow-up while the profile route is rebinding',
+        latency_trace: {
+          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+        }
       },
       1_800_000
     )
@@ -737,7 +753,11 @@ describe('usePromptActions sleep/wake session recovery', () => {
       {
         submission_id: expect.any(String),
         session_id: RECOVERED_SESSION_ID,
-        text: 'stay in the routed profile session'
+        text: 'stay in the routed profile session',
+        latency_trace: {
+          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+        }
       },
       1_800_000
     )
@@ -770,7 +790,15 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(resumeStoredSession).not.toHaveBeenCalled()
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
-      { submission_id: expect.any(String), session_id: RECOVERED_SESSION_ID, text: 'normal follow-up' },
+      {
+        submission_id: expect.any(String),
+        session_id: RECOVERED_SESSION_ID,
+        text: 'normal follow-up',
+        latency_trace: {
+          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+        }
+      },
       1_800_000
     )
   })
@@ -827,7 +855,15 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(await handle!.submitText('retry after recovery')).toBe(true)
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
-      { submission_id: expect.any(String), session_id: RECOVERED_SESSION_ID, text: 'retry after recovery' },
+      {
+        submission_id: expect.any(String),
+        session_id: RECOVERED_SESSION_ID,
+        text: 'retry after recovery',
+        latency_trace: {
+          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
+        }
+      },
       1_800_000
     )
   })
