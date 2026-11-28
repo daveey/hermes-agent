@@ -4,10 +4,9 @@ No I/O and no implicit clock: ``now`` is an argument, and every value derives fr
 (``hermes_session_state_collect.collect``) and the store's persisted resolutions. Equal inputs and ``now`` give an
 equal object, so the store's digest gate never churns ``rev``.
 
-P1 ships :func:`legacy_adapter`: the session verdict is today's ``hermes_state_session_status.reduce_status`` over
-the v1 snapshot assembled by the same code the v1 producer uses (``assemble``), and v2's card map, blocked-on
-classification, counts/pips, renderer rule (design item 7) and ``next_change_at`` are derived from the same inputs.
-P2 replaces it with the ported panel classifier through :func:`register_reducer`.
+The default is the core-owned unified panel classifier. Header/stripe and card/runtime presentation
+share that classification; pure coverage/failure settlement preserves turn custody. :func:`legacy_adapter`
+is retained only as an explicit P1 compatibility option, never invoked by the default store path.
 
 ``next_change_at`` is the only timer the store runs: the earliest future instant at which this object changes with
 no new event (a triage card crossing the 600 s red threshold, a clock wait's due time).
@@ -30,7 +29,7 @@ _WAIT_COLOUR = {"ci": "light_blue", "clock": "light_blue", "deploy": "purple"}
 
 
 def register_reducer(fn: Optional[Reducer]) -> None:
-    """Replace the reducer (``fn(inputs, *, now, resolutions) -> SessionState``); ``None`` restores the adapter."""
+    """Replace the reducer (``fn(inputs, *, now, resolutions) -> SessionState``); ``None`` restores the unified default."""
     if fn is not None and not callable(fn):
         raise ValueError("register_reducer needs a callable")
     _reducer[0] = fn
