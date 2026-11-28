@@ -1,0 +1,89 @@
+"""Card, ask and header projections of the one classification. [daveey]"""
+import copy
+import time
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_session_state_collect import collect
+from hermes_session_state_panel_helpers import key
+from hermes_session_state_reducer import reduce
+from hermes_session_state_unified import _asks, _blocked, _cards
+
+GRAPH = {'parents': {}, 'episodes': {}}
+
+
+def _card(view, **fields):
+    row = {'state_key': 'default/work', 'id': 'work', 'board': 'default', 'gateway': 'local',
+           'profile': 'default', 'status': 'blocked', **fields}
+    bundle = {'tasks': [row], 'closure': []}
+    return _cards(bundle, {'classified': {key(row): view}}, GRAPH)['default/work']
+
+
+def test_unreadable_source_withdraws_the_block_reason_and_red():
+    view = {'section': 'needs_you', 'wait_kind': 'ci'}
+    assert _card(view).blocked_on == 'human' and _card(view).red
+    for field in ('stale', 'partial_source_unknown'):
+        card = _card(view, **{field: True})
+        assert card.blocked_on == 'unknown' and not card.red
+        assert card.source['freshness'] == 'unknown'
+
+
+def test_resolved_episode_is_not_red():
+    assert not _card({'section': 'needs_you'}, resolution={'request_id': 'one'}).red
+
+
+def test_detail_run_and_eta_projection():
+    assert _card({'situation': 'Approve the deploy'}).detail == 'Approve the deploy'
+    assert _card({}).detail == ''
+    assert _card({}, current_run_id=7).run == {'id': 7}
+    assert _card({}).run is None
+    assert _card({'wait_eta': 5.5}).eta == 5.5
+    assert _card({'wait_eta': '5.5'}).eta is None
+
+
+def test_ready_work_waits_on_capacity_and_other_idle_work_on_its_agent():
+    assert _blocked({'section': 'ready'}) == 'capacity'
+    assert _blocked({'section': 'waiting'}) == 'agent'
+
+
+def test_ask_question_prefers_the_situation_then_the_title():
+    panel = {'sections': {'needs_you': [{'key': 'one', 'title': 'Deploy', 'situation': 'Ship now?'},
+                                        {'key': 'two', 'title': 'Rollback'}]}}
+    assert [ask.question for ask in _asks(panel, {})] == ['Ship now?', 'Rollback']
+
+
+def test_foreign_settlement_history_is_not_adopted(db):
+    inputs = collect(db, 'chat')
+    identity = inputs['parts']['identity']
+    failure = {'id': 'subagent:child', 'generation': 0, 'state': 'failed'}
+    inputs['previous_state'] = {'settlement': {
+        'status_version': 1, 'identity': {**identity, 'session_id': 'another-chat'}, 'failures': [failure]}}
+    foreign = reduce(inputs, now=1000)
+    assert foreign.settlement['failures'] == []
+    assert foreign.header.status != 'attention'
+    inputs['previous_state']['settlement']['identity'] = copy.deepcopy(identity)
+    assert reduce(inputs, now=1000).settlement['failures'] == [failure]
+
+
+def test_control_ask_is_a_counted_needs_you_row(db):
+    inputs = collect(db, 'chat')
+    inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?'}]
+    state = reduce(inputs, now=1000)
+    assert [row['key'] for row in state.sections['needs_you']] == ['control:approval-one']
+    assert state.header.counts['needs_you'] == 1
+
+
+@pytest.mark.parametrize('ask', [False, True])
+def test_delivery_colour_applies_only_to_a_waiting_header(db, board, ask):
+    task = kb.create_task(board, title='Deploy', assignee='worker', session_id='chat')
+    inputs = collect(db, 'chat')
+    inputs['dependency_graph']['rows'][f'default/{task}'].update(
+        status='scheduled', block_kind='time',
+        wait={'wait_kind': 'ci', 'wait_state': 'external_running', 'waiting_on': 'ci'})
+    if ask:
+        inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?'}]
+    state = reduce(inputs, now=time.time())
+    assert state.cards[f'default/{task}'].wait_kind == 'ci'
+    assert (state.header.status, state.header.colour) == (
+        ('needs_you', 'red') if ask else ('waiting', 'light_blue'))
