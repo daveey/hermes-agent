@@ -211,7 +211,12 @@ def _group_attention(groups, bundle, requests, same_gateway, live_request, now, 
         detail = obj(owned_card(group, bundle).get('detail'))
         card = {**obj(detail.get('task')), **({'events': detail['events']} if 'events' in detail else {}), **group}
         if card.get('resolution'):
-            group.update(section='waiting', wait_kind='agent', detail='unblocked by you · waiting on its agent')
+            resolution = card['resolution']
+            label = resolution.get('label') or resolution.get('action') or 'resolved'
+            at = number(resolution.get('at'))
+            when = relative(at, 'ago') if wire else ago(at, now)
+            group.update(section='waiting', wait_kind='agent',
+                         detail=f'unblocked by you · {label} · {when}')
             continue
         matches = [r for r in requests if any(_matches(card, a, same_gateway) for a in _aliases(r))]
         # Canonical retirement outranks a preserved board human_request, just as

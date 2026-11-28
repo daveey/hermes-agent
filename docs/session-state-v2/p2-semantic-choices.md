@@ -50,10 +50,19 @@ V2 now reads linked done/archived rows through the same owner-qualified producti
 separately from v1. A history read failure is explicit unknown coverage and cannot certify done;
 recovery restores the history. Unrelated chat history is excluded. No v1 selection was widened.
 
+## Paired classification shadow
+
+The companion mods `plugins/session-panel/tests/test_session_state_board_shadow.py` now
+compares all17 plus five resolution variants from the exact collector call used by the
+persisted store. Exact changed-leaf allowlists include reasons; unknown additions, null
+versus absent, binding changes and row reorder are rejected. This is classifier-boundary
+shadow, not independent legacy Feed I/O or native UI proof. Its shared-parent variant
+exposed missing choice/time on resolved group text; `test_shared_resolution_copy.py`
+covers label/action/fallback and wire/display variants after the fix.
+
 ## Proof boundaries still open
 
-This ledger and all17 semantic suite do not substitute for the required full field-level legacy/v2
-shadow allowlist, resolution/re-block/shared-group shadow variants, remaining clause mutation audit,
+The all17 and shadow suites do not substitute for the remaining clause mutation audit,
 paired-head canonical publication, independent review and required CI. Historical panel replay remains
 immutable and separate. P3 owns all-surface same-rev rendering and poll removal; P4 owns red-row brief
 invariant/drafting, action endpoint and history fan-out. Native timing and 24-hour reconciliation are
