@@ -14,6 +14,7 @@ import {
   DEFAULT_ONBOARDING_REASON,
   type DesktopOnboardingState,
   type OnboardingContext,
+  recheckExhaustedOverlay,
   recheckExternalSignin,
   refreshOnboarding,
   requestDesktopOnboarding,
@@ -94,6 +95,14 @@ function fallbackTimeoutGateway(): OnboardingContext['requestGateway'] {
   }
 }
 
+function walledOverlay(reset_at: null | number): DesktopOnboardingState {
+  return baseState({
+    configured: true,
+    requested: true,
+    exhausted: { failure_kind: 'exhausted', provider: 'anthropic', reset_at }
+  })
+}
+
 describe('refreshOnboarding', () => {
   it('routes exhausted credentials to recovery without deleting the configured cache or loading the first-run picker', async () => {
     $desktopOnboarding.set(baseState({ configured: null }))
@@ -117,27 +126,84 @@ describe('refreshOnboarding', () => {
     expect(api).not.toHaveBeenCalled()
   })
 
-  it('holds a requested exhausted overlay while its wall stands and lets it give way after the reset', async () => {
+  it('holds a requested exhausted overlay on an ordinary refresh, before and after its reset', async () => {
     const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
 
-    const walled = (reset_at: null | number) =>
-      baseState({
-        configured: true,
-        requested: true,
-        exhausted: { failure_kind: 'exhausted', provider: 'anthropic', reset_at }
-      })
-
-    for (const standing of [Date.now() / 1000 + 3600, null]) {
-      $desktopOnboarding.set(walled(standing))
+    for (const reset_at of [Date.now() / 1000 + 3600, Date.now() / 1000 - 1, null]) {
+      $desktopOnboarding.set(walledOverlay(reset_at))
       expect(await refreshOnboarding({ requestGateway })).toBe(false)
       expect(requestGateway).not.toHaveBeenCalled()
-      expect($desktopOnboarding.get().exhausted?.reset_at).toBe(standing)
+      expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: true, exhausted: { reset_at } })
     }
+  })
 
-    $desktopOnboarding.set(walled(Date.now() / 1000 - 1))
-    expect(await refreshOnboarding({ requestGateway })).toBe(true)
+  it('lets a requested exhausted overlay give way when its re-check finds the route resolving again', async () => {
+    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
+    const onCompleted = vi.fn()
+
+    $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
+    expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(false)
     expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: false })
     expect($desktopOnboarding.get().exhausted).toBeUndefined()
+    expect(onCompleted).toHaveBeenCalledOnce()
+
+    // Nothing to re-check once the overlay is gone.
+    requestGateway.mockClear()
+    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
+    expect(requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('never downgrades a configured install from an exhausted-overlay re-check that is unanswered or not ready', async () => {
+    const authLost: OnboardingContext['requestGateway'] = async method =>
+      (method === 'setup.status'
+        ? { provider_configured: true }
+        : { ok: false, failure_kind: 'auth_missing', error: 'No usable credentials found.' }) as never
+
+    for (const requestGateway of [fallbackTimeoutGateway(), authLost]) {
+      const overlay = walledOverlay(Date.now() / 1000 - 1)
+      $desktopOnboarding.set(overlay)
+      window.localStorage.setItem('hermes-desktop-onboarded-v1', '1')
+
+      // Still up: the caller asks again later.
+      expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
+      expect($desktopOnboarding.get()).toEqual(overlay)
+      expect(window.localStorage.getItem('hermes-desktop-onboarded-v1')).toBe('1')
+    }
+  })
+
+  it('keeps a still-walled exhausted overlay up and adopts the newly reported reset', async () => {
+    const reset_at = Math.floor(Date.now() / 1000) - 1
+    let next = reset_at
+
+    const requestGateway: OnboardingContext['requestGateway'] = async method =>
+      (method === 'setup.status'
+        ? { provider_configured: true }
+        : { ok: false, failure_kind: 'exhausted', provider: 'anthropic', reset_at: next }) as never
+
+    $desktopOnboarding.set(walledOverlay(reset_at))
+    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
+    expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: true, exhausted: { reset_at } })
+
+    next = reset_at + 7200
+    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
+    expect($desktopOnboarding.get()).toMatchObject({ requested: true, exhausted: { reset_at: next } })
+  })
+
+  it('does not let a late ready from an exhausted-overlay re-check dismiss a flow the user opened meanwhile', async () => {
+    const { startManualOnboarding } = await import('./onboarding')
+    installApiMock(async () => ({ providers: [] }))
+
+    const requestGateway: OnboardingContext['requestGateway'] = async method => {
+      if (method === 'setup.runtime_check') {
+        startManualOnboarding(null)
+      }
+
+      return { ok: true, provider_configured: true } as never
+    }
+
+    $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
+    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
+    expect($desktopOnboarding.get()).toMatchObject({ manual: true, requested: true })
   })
 
   it('keeps onboarding work in its initiating lifetime and profile', async () => {

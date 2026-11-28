@@ -932,12 +932,7 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   // auto-dismiss on runtime-ready — the whole point is to let them add /
   // switch a provider while already configured. Just ensure the provider
   // list is loaded and show the picker.
-  // [daveey] A requested exhausted-provider overlay holds while the wall stands. Once its known
-  // reset has passed the round below runs again, so the overlay gives way on its own.
-  const held = $desktopOnboarding.get()
-  const liftsAt = held.exhausted?.reset_at
-
-  if (held.exhausted && held.requested && !(typeof liftsAt === 'number' && liftsAt * 1000 <= Date.now())) {
+  if ($desktopOnboarding.get().exhausted && $desktopOnboarding.get().requested) {
     return false
   }
 
@@ -1029,6 +1024,51 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   await refreshProviders()
 
   return false
+}
+
+/**
+ * [daveey] Re-check a requested exhausted-provider overlay once its wall should have lifted.
+ * Returns whether that overlay is still up, i.e. whether the caller should ask again later.
+ *
+ * Deliberately not `refreshOnboarding`: this round can only take the overlay down (the route
+ * resolves again) or refresh its wall. It never downgrades the install. An unanswered round
+ * proves nothing, and an answered not-ready of another kind (e.g. auth_missing) is not this
+ * overlay's verdict to act on: the overlay's own actions and the ordinary submit/launch paths
+ * surface it. A user action during the round (picker opened, overlay dismissed, a newer wall)
+ * wins over a late answer.
+ */
+export async function recheckExhaustedOverlay(ctx: OnboardingContext): Promise<boolean> {
+  const held = $desktopOnboarding.get().exhausted
+
+  const up = () => {
+    const now = $desktopOnboarding.get()
+
+    return now.exhausted === held && now.requested && !now.manual
+  }
+
+  if (!held || !up()) {
+    return false
+  }
+
+  const runtime = await checkRuntime(ctx)
+
+  if (!up()) {
+    return false
+  }
+
+  if (runtime.ready) {
+    completeDesktopOnboarding()
+    await applyFreeTierIntro(ctx, runtime)
+    ctx.onCompleted?.()
+
+    return false
+  }
+
+  if (runtime.failure_kind === 'exhausted') {
+    patch({ exhausted: runtime, reason: runtime.reason })
+  }
+
+  return true
 }
 
 /**

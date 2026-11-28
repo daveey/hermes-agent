@@ -62,7 +62,65 @@ describe('exhausted recovery', () => {
     expect(closeManualOnboarding).toHaveBeenCalledOnce()
   })
 
-  it('re-checks readiness once the reported reset has passed, and arms nothing without one', () => {
+  it('re-checks after the reported reset, repeats while the overlay stays up, and stops when it gives way', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const now = 1_800_000_000_000
+      vi.setSystemTime(now)
+      const reset_at = now / 1000 + 60
+      const walled = { ...failure, reset_at }
+      let answer: 'down' | 'ready' | 'walled' = 'walled'
+
+      const requestGateway = vi.fn(async (method: string) => {
+        if (answer === 'down') {
+          throw new Error(`request timed out: ${method}`)
+        }
+
+        return (
+          answer === 'ready' || method === 'setup.status'
+            ? { ok: true, provider_configured: true }
+            : { ok: false, ...walled }
+        ) as never
+      })
+
+      const live = { scope, requestGateway }
+      const rounds = () => requestGateway.mock.calls.filter(call => call[0] === 'setup.runtime_check').length
+      $desktopOnboarding.set({ ...$desktopOnboarding.get(), configured: true, exhausted: walled, requested: true })
+      render(<ExhaustedRecovery ctx={live} failure={walled} />)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(requestGateway).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(requestGateway.mock.calls.map(call => call[0]).sort()).toEqual(['setup.runtime_check', 'setup.status'])
+
+      // Still walled with the same reset (a backend clock behind this one): asked again, backing off.
+      await vi.advanceTimersByTimeAsync(14_000)
+      expect(rounds()).toBe(1)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(rounds()).toBe(2)
+
+      // A round nobody answers keeps the overlay and the install, and is asked again too.
+      answer = 'down'
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(rounds()).toBe(3)
+      expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: true, exhausted: { reset_at } })
+
+      answer = 'ready'
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(rounds()).toBe(4)
+      expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: false })
+      expect($desktopOnboarding.get().exhausted).toBeUndefined()
+
+      // Gone: nothing is armed after it.
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      expect(rounds()).toBe(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('arms no re-check without a reported reset, after dismissal, or before a reset beyond the timer cap', async () => {
     vi.useFakeTimers()
 
     try {
@@ -70,22 +128,31 @@ describe('exhausted recovery', () => {
       vi.setSystemTime(now)
       const requestGateway = vi.fn(async (_method: string) => ({ ok: true, provider_configured: true }) as never)
       const live = { scope, requestGateway }
-      const view = render(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: now / 1000 + 60 }} />)
-      vi.advanceTimersByTime(60_000)
-      expect(requestGateway).not.toHaveBeenCalled()
-      vi.advanceTimersByTime(2_000)
-      expect(requestGateway.mock.calls.map(call => call[0]).sort()).toEqual(['setup.runtime_check', 'setup.status'])
+
+      const show = (reset_at: null | number) => {
+        const walled = { ...failure, reset_at }
+        $desktopOnboarding.set({ ...$desktopOnboarding.get(), configured: true, exhausted: walled, requested: true })
+
+        return render(<ExhaustedRecovery ctx={live} failure={walled} />)
+      }
 
       // A dismissed overlay takes its pending re-check with it.
-      requestGateway.mockClear()
-      view.rerender(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: now / 1000 + 600 }} />)
-      view.unmount()
-      vi.advanceTimersByTime(700_000)
+      show(now / 1000 + 600).unmount()
+      await vi.advanceTimersByTimeAsync(700_000)
       expect(requestGateway).not.toHaveBeenCalled()
 
-      render(<ExhaustedRecovery ctx={live} failure={{ ...failure, reset_at: null }} />)
-      vi.advanceTimersByTime(2_147_483_647)
+      show(null).unmount()
+      await vi.advanceTimersByTimeAsync(2_147_483_647)
       expect(requestGateway).not.toHaveBeenCalled()
+
+      // 30 days out: the capped timer step makes no request, and the re-check still comes when due.
+      const far = Date.now() / 1000 + 30 * 86_400
+      show(far)
+      await vi.advanceTimersByTimeAsync(2_147_483_647)
+      expect(requestGateway).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(30 * 86_400_000 - 2_147_483_647 + 2_000)
+      expect(requestGateway).toHaveBeenCalled()
+      expect($desktopOnboarding.get().requested).toBe(false)
     } finally {
       vi.useRealTimers()
     }

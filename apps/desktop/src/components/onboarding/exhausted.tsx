@@ -7,7 +7,7 @@ import type { CredentialFailureMetadata } from '@/lib/runtime-readiness'
 import {
   closeManualOnboarding,
   type OnboardingContext,
-  refreshOnboarding,
+  recheckExhaustedOverlay,
   startManualOnboarding,
   startManualProviderOAuth
 } from '@/store/onboarding'
@@ -15,8 +15,10 @@ import { setModelPickerOpen } from '@/store/session'
 
 // The backend's clock and this one differ a little: ask slightly after the reset, not on it.
 const RESET_RECHECK_SLACK_MS = 2_000
-// setTimeout fires at once past 2^31-1 ms; a later reset re-checks at the cap and holds if still walled.
+// setTimeout fires at once past 2^31-1 ms: a later reset is waited for in capped steps, with no request.
 const MAX_TIMER_MS = 2_147_483_647
+// A re-check that leaves the overlay up (still walled, or no answer) is repeated, backing off to the cap.
+const RECHECK_RETRY_MS = [15_000, 30_000, 60_000, 120_000, 300_000]
 
 export function ExhaustedRecovery({ failure, ctx }: { failure: CredentialFailureMetadata; ctx: OnboardingContext }) {
   const { t } = useI18n()
@@ -48,10 +50,38 @@ export function ExhaustedRecovery({ failure, ctx }: { failure: CredentialFailure
       return
     }
 
-    const wait = Math.min(Math.max(0, resetAt * 1000 - Date.now()) + RESET_RECHECK_SLACK_MS, MAX_TIMER_MS)
-    const timer = window.setTimeout(() => void refreshOnboarding(ctx), wait)
+    const dueAt = resetAt * 1000 + RESET_RECHECK_SLACK_MS
+    let stopped = false
+    let attempt = 0
+    let timer: number | undefined
 
-    return () => window.clearTimeout(timer)
+    const arm = (wait: number) => {
+      timer = window.setTimeout(
+        () => {
+          if (Date.now() < dueAt) {
+            arm(dueAt - Date.now())
+
+            return
+          }
+
+          void recheckExhaustedOverlay(ctx)
+            .catch(() => true)
+            .then(stillUp => {
+              if (!stopped && stillUp) {
+                arm(RECHECK_RETRY_MS[Math.min(attempt++, RECHECK_RETRY_MS.length - 1)])
+              }
+            })
+        },
+        Math.min(Math.max(0, wait), MAX_TIMER_MS)
+      )
+    }
+
+    arm(dueAt - Date.now())
+
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
   }, [ctx, resetAt])
 
   return (
