@@ -156,3 +156,50 @@ def test_concurrent_activation_receipts_remain_incomplete_until_all_return(paylo
     assert not worker.is_alive()
     assert receipt.observation()['state'] == 'overlapping_activation'
     assert not receipt.observation()['completed']
+
+
+def _reset_receipt(monkeypatch):
+    for name, value in (("_receipt", None), ("_sequence", 0), ("_active", 0), ("_overlap", False)):
+        monkeypatch.setattr(receipt, name, value)
+
+
+def test_finish_ignores_token_from_another_process(monkeypatch):
+    _reset_receipt(monkeypatch)
+    receipt.finish((os.getpid() + 1, 1), "activated", "/foreign/site-packages")
+    assert receipt._active == 0
+    assert receipt.observation() == {"state": "unknown", "completed": False}
+    # The process's own later activation is unaffected by the ignored token.
+    receipt.finish(receipt.begin(), "activated", "/own/site-packages")
+    assert receipt._active == 0
+    assert receipt.observation()["completed"]
+
+
+@pytest.mark.platforms('posix')
+def test_child_forked_mid_activation_cannot_complete_parent_token(monkeypatch):
+    import select
+    import signal
+    _reset_receipt(monkeypatch)
+    token = receipt.begin()
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(read_fd)
+            receipt.finish(token, "activated", "/parent/site-packages")
+            os.write(write_fd, json.dumps({"active": receipt._active,
+                                           "observation": receipt.observation()}).encode())
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    try:
+        if not select.select([read_fd], [], [], 10)[0]:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("fork child did not report")
+        value = json.loads(os.read(read_fd, 4096))
+    finally:
+        os.close(read_fd)
+        os.waitpid(pid, 0)
+    assert value == {"active": 0, "observation": {"state": "unknown", "completed": False}}
+    assert receipt.observation()["state"] == "in_progress"
+    receipt.finish(token, "activated", "/parent/site-packages")
+    assert receipt.observation()["completed"] and receipt._active == 0

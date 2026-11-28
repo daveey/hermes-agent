@@ -190,3 +190,41 @@ def test_fork_resets_identity_and_activation_locked_mutexes():
         os.close(read_fd)
         os.waitpid(pid, 0)
 
+
+def test_session_boot_header_is_scoped_to_session_reads(ledger):
+    client = TestClient(ws.app)
+    client.headers[ws._SESSION_HEADER_NAME] = ws._SESSION_TOKEN
+    # Positive control: the same authenticated client does get the binding.
+    assert "x-hermes-boot-id" in client.get("/api/sessions").headers
+    for response in (client.get("/api/runtime/evidence"), client.get("/api/status"),
+                     client.post("/api/sessions"), client.delete("/api/sessions")):
+        assert response.status_code not in (401, 403)
+        assert "x-hermes-boot-id" not in response.headers
+        assert "x-hermes-process-id" not in response.headers
+
+
+@pytest.mark.parametrize("status,bound", [(200, True), (404, True), (401, False), (403, False)])
+def test_session_boot_header_excludes_downstream_auth_failures(status, bound):
+    import asyncio
+    from starlette.requests import Request
+    from starlette.responses import Response
+    request = Request({"type": "http", "method": "GET", "path": "/api/sessions",
+                       "headers": [], "query_string": b""})
+    async def call_next(_):
+        return Response(status_code=status)
+    response = asyncio.run(evidence.session_boot_middleware(request, call_next))
+    assert response.status_code == status
+    assert ("x-hermes-boot-id" in response.headers) is bound
+    assert ("x-hermes-process-id" in response.headers) is bound
+
+
+def test_route_outside_allowlist_is_withheld(ledger, monkeypatch):
+    import json
+    for route in sorted(evidence.ROUTES):
+        monkeypatch.setattr(ledger, "route", route)
+        assert evidence.ledger_metadata()["boot"]["route"] == route
+    monkeypatch.setattr(ledger, "route", "private-route:/private/token")
+    result = evidence.ledger_metadata()
+    assert result["boot"]["route"] is None
+    assert "private" not in json.dumps(result["boot"])
+
