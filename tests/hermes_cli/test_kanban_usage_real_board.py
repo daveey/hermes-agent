@@ -27,7 +27,7 @@ def test_captured_release_actual_board_lease_refuses_until_receipt(tmp_path, mon
     client.ensure_identity(conn, 'default', GATEWAY)
     sync.set_mode(conn, 'primary')
     previous = sync.set_lease_client(client.HubLeaseClient(hub))
-    monkeypatch.setattr(client, 'Hub', lambda identity: SharedHub(hub))
+    monkeypatch.setattr(client, 'Hub', lambda identity, timeout=None, deadline=None: SharedHub(hub))
     monkeypatch.setattr(client, 'load_identity', lambda: hub.ident)
     try:
         tid = kb.create_task(conn, title='isolated captured missing-result accounting', assignee='worker', runs_on=[])
