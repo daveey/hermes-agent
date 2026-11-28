@@ -65,3 +65,17 @@ def test_protocol_two_frozen_from_config_not_caller(tmp_path, monkeypatch):
     later, _ = build_kanban_policy(connection, params, config)
     assert json.loads(later.kanban_json).get('usage_protocol', 1) == 1
     assert json.loads(policy.kanban_json)['usage_protocol'] == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_config_is_unknown_policy_not_evidenced_protocol_one(owner, tmp_path, monkeypatch):
+    from gateway.session_kanban import run_task
+    from gateway import run
+    connection, params, _ = _board(tmp_path, monkeypatch)
+    connection.authority = owner
+    monkeypatch.setattr(run, '_gateway_config_home', lambda: tmp_path)
+    (tmp_path / 'config.yaml').unlink()  # simulate deleted policy after task setup
+    assert not (tmp_path / 'config.yaml').exists()
+    with pytest.raises(RuntimeStoreError, match='^usage_protocol_configuration_unavailable$'):
+        await run_task(connection, params)
+    assert not (tmp_path / 'config.yaml').exists()

@@ -27,10 +27,11 @@ running = journal.running
         '{"policy":{"source":"kanban","kanban_json":"{broken"}}',
         '{"policy":{"source":"kanban","kanban_json":"[]"}}',
     )],
+    *[('runtime_before_begin', {'stale': kind}, False) for kind in ('missing_run', 'missing_board', 'wrong_claim')],
     ('runtime_before_begin', '{broken', True),
     ('runtime_before_begin', '{"policy":{"source":"kanban","kanban_json":"[]"}}', True),
 ])
-def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(running, tmp_path, monkeypatch, point, damage, own):
+def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(running, tmp_path, monkeypatch, point, damage, own, caplog):
     board, binding, _ = running
     home = tmp_path / 'owner'
     home.mkdir()
@@ -77,10 +78,31 @@ def test_killed_owner_recovery_conserves_required_unknown_and_actual_claim_hold(
             assert len(keys) == 1
             damage_key = keys[0][0]
             db._write_sql('DELETE FROM state_meta WHERE key=?', (damage_key,))
+        stale_path = home / 'removed-board.db'
+        if isinstance(damage, dict):
+            # Persist a well-formed orphan BEFORE the healthy policy in key order.
+            # No mutation of canonical board history or of the healthy receipt.
+            original = db._read_one('SELECT value FROM state_meta WHERE key>=? AND key<?',
+                                    (POLICY_PREFIX, POLICY_PREFIX + '\uffff'))[0]
+            saved = json.loads(original)
+            saved['session_id'] = '000-orphan'
+            orphan = json.loads(saved['policy']['kanban_json'])
+            if damage['stale'] == 'missing_run':
+                orphan['run_id'] += 100000
+            elif damage['stale'] == 'missing_board':
+                orphan['db'] = str(stale_path)
+            else:
+                orphan['claim_lock'] += ':stale'
+            saved['policy']['kanban_json'] = json.dumps(orphan)
+            damage = json.dumps(saved)
+            damage_key = POLICY_PREFIX + saved['session_id']
         if damage is not None:
             db._write_sql('INSERT INTO state_meta(key,value) VALUES (?,?)', (damage_key, damage))
         recover_required_usage(db, epoch)
         recover_required_usage(db, epoch)
+        assert not stale_path.exists(), 'recovery must not recreate a removed board'
+        if damage_key == POLICY_PREFIX + '000-orphan':
+            assert 'usage_recovery_binding_pending' in caplog.text
         if damage is not None:
             assert db._read_one('SELECT value FROM state_meta WHERE key=?', (damage_key,))[0] == damage
     finally:

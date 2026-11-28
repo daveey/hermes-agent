@@ -111,6 +111,21 @@ backfill historical receipts, clear debt or independent holds, or authorize a
 workload. Enabling v2 in a live installation is a separate rollout decision;
 shipping the implementation does not enable it.
 
+A missing `config.yaml` is unreadable policy, not evidence of protocol 1: native
+Kanban policy creation refuses rather than guessing that a deleted configuration
+had no v2 opt-in. This applies even to otherwise legacy profiles; restore a valid
+configuration through the normal configuration tooling before retrying. A readable
+configuration with no `kanban.usage_protocol` key still defaults to 1.
+
+On owner restart, an unavailable board or stale saved run binding is isolated from
+healthy reservations. The original policy remains unchanged, a
+`usage_recovery_binding_pending` warning is emitted, and recovery retries on the
+next owner epoch after the binding's backing store is restored. This supplies no
+usage finality, no-turn proof or admission override. Required accounting witnesses
+remain retained rather than being silently compacted; their total storage is not
+bounded by ordinary event GC. Old heartbeat/progress rows on terminal tasks still
+follow the normal retention cutoff, including on required-v2 tasks.
+
 ## Kanban fairness evidence capture
 
 Fairness evidence capture is opt-in and does not change scheduling or scoring.

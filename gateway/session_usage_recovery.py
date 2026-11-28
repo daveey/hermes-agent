@@ -1,5 +1,7 @@
 """Source owner recovery conserves reservations; epoch loss never proves zero. [daveey]"""
 import json
+import logging
+import sqlite3
 from pathlib import Path
 
 from hermes_state_local import POLICY_PREFIX
@@ -32,10 +34,17 @@ def recover_required_usage(db, epoch):
                 continue
             if binding.get('usage_protocol') is None:
                 continue
-            if (type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2
-                    or key != POLICY_PREFIX + saved['session_id']):
-                raise RuntimeStoreError('usage_recovery_policy_invalid')
-            _recover_board(binding, saved['session_id'], epoch)
+            try:
+                if (type(binding['usage_protocol']) is not int or binding['usage_protocol'] != 2
+                        or key != POLICY_PREFIX + saved['session_id']):
+                    raise RuntimeStoreError('usage_recovery_policy_invalid')
+                _recover_board(binding, saved['session_id'], epoch)
+            except (RuntimeStoreError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+                # One unavailable/stale board cannot veto unrelated recovery.
+                # Its original policy/reservation remains pending, unchanged.
+                # Retry on the next owner epoch; never infer a final or no-turn.
+                logging.getLogger(__name__).warning('usage_recovery_binding_pending: %s', type(exc).__name__)
+
     db._execute_write(write)
 
 
@@ -45,7 +54,10 @@ def _recover_board(binding, root_session, epoch):
     from hermes_cli.kanban_usage_inventory import reservations
     from hermes_cli.kanban_usage_journal import records
     from hermes_cli.kanban_selfwork_local_source import digest
-    with connect_closing(Path(binding['db'])) as conn, kb.write_txn(conn):
+    path = Path(binding['db'])
+    if not path.is_file():
+        raise RuntimeStoreError('usage_recovery_board_unavailable')
+    with connect_closing(path) as conn, kb.write_txn(conn):
         row = conn.execute('SELECT uid,claim_lock FROM task_runs WHERE task_id=? AND id=?',
                            (binding['task_id'], binding['run_id'])).fetchone()
         if not row or row[1] != binding['claim_lock']:

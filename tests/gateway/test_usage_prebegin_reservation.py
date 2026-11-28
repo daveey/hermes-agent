@@ -166,12 +166,19 @@ def test_required_inventory_does_not_abort_independent_event_gc(reservation):
         kb.complete_task(conn, board[1]['task_id'], summary='fixture only')
         conn.execute("UPDATE task_events SET created_at=1 WHERE task_id=?", (board[1]['task_id'],))
         original = [tuple(r) for r in conn.execute('SELECT uid,kind,payload FROM task_events WHERE task_id=? ORDER BY id', (board[1]['task_id'],))]
+        # Transient progress is not part of the accounting/custody witness.
+        # Retaining a required reservation must not retain these forever.
+        with kb.write_txn(conn):
+            for kind in ('heartbeat', 'progress'):
+                kb._append_event(conn, board[1]['task_id'], kind, {'message': 'transient'}, run_id=board[1]['run_id'])
+            conn.execute("UPDATE task_events SET created_at=1 WHERE task_id=? AND kind IN ('heartbeat','progress')", (board[1]['task_id'],))
         neighbor = kb.create_task(conn, title='ordinary gc control', assignee='default')
         kb.claim_task(conn, neighbor)
         kb.complete_task(conn, neighbor, summary='ordinary completed fixture')
         conn.execute('UPDATE task_events SET created_at=1 WHERE task_id=?', (neighbor,))
         assert kb.gc_events(conn, older_than_seconds=1) > 0
         assert not conn.execute('SELECT 1 FROM task_events WHERE task_id=?', (neighbor,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind IN ('heartbeat','progress')", (board[1]['task_id'],)).fetchone()
         assert original == [tuple(r) for r in conn.execute('SELECT uid,kind,payload FROM task_events WHERE task_id=? ORDER BY id', (board[1]['task_id'],))]
 
 
