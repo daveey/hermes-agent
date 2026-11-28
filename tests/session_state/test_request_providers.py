@@ -22,11 +22,24 @@ def test_known_empty_source_and_replacement_custody(tmp_path, monkeypatch):
     old = register_request_provider('test', lambda context: None)
     new = register_request_provider('test', lambda context: [])
     old()
+    assert collect_requests(tmp_path, 'chat', ['chat'], {}) == ([], {})
+    # Re-registering the same callable still creates a new lifetime.
+    observed = []
+
+    def reader(context):
+        observed.append(context['tip'])
+        return []
+
+    first = register_request_provider('test', reader)
+    replacement = register_request_provider('test', reader)
+    first()
     try:
         assert collect_requests(tmp_path, 'chat', ['chat'], {}) == ([], {})
+        assert observed == ['chat']
         assert collect_requests(tmp_path / 'foreign', 'chat', ['chat'], {}) == ([], {})
     finally:
         new()
+        replacement()
 
 
 def test_provider_capture_is_detached_and_scoped(tmp_path, monkeypatch):

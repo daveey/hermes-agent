@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Callable
 
-_READERS: dict[tuple[str, str], Callable] = {}
+_READERS: dict[tuple[str, str], tuple[object, Callable]] = {}
 _LOCK = RLock()
 
 
@@ -23,12 +23,13 @@ def register_request_provider(name: str, reader: Callable) -> Callable[[], None]
     if not isinstance(name, str) or not name.strip() or not callable(reader):
         raise ValueError('request provider requires a name and callable')
     key = (str(get_hermes_home().resolve()), name)
+    registration = (object(), reader)
     with _LOCK:
-        _READERS[key] = reader
+        _READERS[key] = registration
 
     def dispose():
         with _LOCK:
-            if _READERS.get(key) is reader:
+            if _READERS.get(key) is registration:
                 del _READERS[key]
 
     return dispose
@@ -36,7 +37,8 @@ def register_request_provider(name: str, reader: Callable) -> Callable[[], None]
 
 def collect_requests(home: Path, tip: str, lineage: list[str], identity: dict) -> tuple[list, dict]:
     with _LOCK:
-        readers = [(name, fn) for (owner, name), fn in _READERS.items() if owner == str(home.resolve())]
+        readers = [(name, entry[1]) for (owner, name), entry in _READERS.items()
+                   if owner == str(home.resolve())]
     requests, errors = [], {}
     context = {'home': home, 'tip': tip, 'lineage': list(lineage), 'identity': deepcopy(identity)}
     for name, reader in readers:
