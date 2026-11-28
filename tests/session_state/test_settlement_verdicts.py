@@ -76,3 +76,10 @@ def test_unknown_card_withdraws_card_coverage(db):
     snapshot, coverage, _revisions, _failures = evidence(parts, cards, [], now=1000, errors={})
     assert snapshot['sources']['cards']['coverage'] == 'unknown'
     assert coverage['state'] != 'complete'
+
+
+def test_receipt_without_turn_evidence_keeps_an_empty_mapping():
+    from hermes_session_state_settlement import receipt
+
+    parts = {'identity': {'gateway': 'local'}, 'generation': 3}
+    assert receipt(parts, COMPLETE, {}, [])['turn_evidence'] == {}

@@ -125,3 +125,11 @@ def test_handled_process_exit_does_not_retire_a_same_named_child():
     assert panel['sections']['stuck'] == [child]
     assert panel['sections']['done'] == [process]
     assert 'handled by a successful later turn' in process['detail']
+
+
+def test_running_process_row_is_not_retired_as_a_handled_exit():
+    live = {'kind': 'process', 'id': 'proc', 'detail': 'quiet'}
+    panel = {'sections': {'stuck': [live], 'done': []}}
+    settle_process_history({'processes': [{'id': 'process:proc', 'state': 'running'}]}, panel, [])
+    assert panel['sections'] == {'stuck': [live], 'done': []}
+    assert live['detail'] == 'quiet'

@@ -9,6 +9,9 @@ from hermes_session_state_collect import collect
 from hermes_session_state_panel_helpers import key
 from hermes_session_state_reducer import reduce
 from hermes_session_state_unified import _asks, _blocked, _cards
+from tests.session_state import test_session_state_replica_closure as helpers
+
+replica = helpers.replica
 
 GRAPH = {'parents': {}, 'episodes': {}}
 
@@ -47,6 +50,12 @@ def test_ready_work_waits_on_capacity_and_other_idle_work_on_its_agent():
     assert _blocked({'section': 'waiting'}) == 'agent'
 
 
+def test_parked_wait_with_a_current_kind_keeps_that_kind():
+    view = {'section': 'waiting', 'evidence_state': 'unknown', 'parked': True, 'last_wait_kind': 'ci'}
+    assert _blocked(view) == 'unknown'
+    assert _blocked({**view, 'wait_kind': 'ci'}) == 'ci'
+
+
 def test_ask_question_prefers_the_situation_then_the_title():
     panel = {'sections': {'needs_you': [{'key': 'one', 'title': 'Deploy', 'situation': 'Ship now?'},
                                         {'key': 'two', 'title': 'Rollback'}]}}
@@ -68,10 +77,27 @@ def test_foreign_settlement_history_is_not_adopted(db):
 
 def test_control_ask_is_a_counted_needs_you_row(db):
     inputs = collect(db, 'chat')
-    inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?'}]
+    inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?'}, {'id': 'bare'}]
     state = reduce(inputs, now=1000)
-    assert [row['key'] for row in state.sections['needs_you']] == ['control:approval-one']
-    assert state.header.counts['needs_you'] == 1
+    assert [(row['key'], row['title']) for row in state.sections['needs_you']] == [
+        ('control:approval-one', 'Proceed?'), ('control:bare', 'Needs your response')]
+    assert state.header.counts['needs_you'] == 2
+
+
+def test_local_presentation_reads_through_the_captured_replica(db, board, replica, monkeypatch):
+    from hermes_cli import kanban_session_wait_rows as wait_rows
+
+    task = kb.create_task(board, title='Deploy', assignee='worker', session_id='chat')
+    seen = {}
+    original = wait_rows._local_wait_info
+
+    def record(conn, ids, *args, replica=..., **kwargs):
+        seen.update({tid: replica is not None and replica is not ... for tid in ids})
+        return original(conn, ids, *args, replica=replica, **kwargs)
+
+    monkeypatch.setattr(wait_rows, '_local_wait_info', record)
+    collect(db, 'chat')
+    assert seen == {task: True, 'child': False, 'parent': False}
 
 
 @pytest.mark.parametrize('ask', [False, True])
