@@ -67,20 +67,21 @@ def _path_hash(value):
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_PATH_KEYS = frozenset({"filename", "path", "executable", "prefix", "base_prefix"})
+_PROJECTORS = {
+    **dict.fromkeys(_PATH_KEYS, _path_hash),
+    "generation": lambda value: value,
+    "withheld_field_count": lambda value: value,
+    "kind": lambda value: value if value in KINDS else "withheld",
+    "route": lambda value: value if value in ROUTES else None,
+    "git_blob": lambda value: _digest(value, 40),
+    "boot_sha": lambda value: _digest(value, 40),
+}
+
+
 def _project(row):
-    result = {}
-    for key, value in row.items():
-        if key in ("filename", "path", "executable", "prefix", "base_prefix"):
-            result[key + "_sha256"] = _path_hash(value)
-        elif key in ("generation", "withheld_field_count"):
-            result[key] = value
-        elif key == "kind":
-            result[key] = value if value in KINDS else "withheld"
-        elif key == "route":
-            result[key] = value if value in ROUTES else None
-        else:
-            result[key] = _digest(value, 40 if key in ("git_blob", "boot_sha") else 64)
-    return result
+    return {(key + "_sha256" if key in _PATH_KEYS else key):
+            _PROJECTORS.get(key, _digest)(value) for key, value in row.items()}
 
 
 def _section(total, rows):
