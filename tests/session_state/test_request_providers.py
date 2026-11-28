@@ -5,16 +5,39 @@ from hermes_session_state_collect import collect
 from hermes_session_state_requests import collect_requests, register_request_provider
 
 
-@pytest.mark.parametrize('value', [None, {}, False, 0, '', 'bad', [None], [{'requestId': 'id'}]])
+@pytest.mark.parametrize('value', [
+    None, {}, False, 0, '', 'bad', [None], ['bad'], [{'requestId': 'id'}],
+    [{'requestId': 5, 'owner': {}}], [{'requestId': '', 'owner': {}}], [{'requestId': 'id', 'owner': 'x'}],
+])
 def test_malformed_request_source_is_unknown(db, tmp_path, monkeypatch, value):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     dispose = register_request_provider('test', lambda context: value)
     try:
         inputs = collect(db, 'chat')
         assert inputs['requests'] == []
-        assert 'requests:test' in inputs['errors']
+        # The diagnostic names the broken provider contract, not an incidental crash.
+        assert inputs['errors']['requests:test'].startswith('ValueError: request provider must return')
     finally:
         dispose()
+
+
+def test_canonical_request_list_is_accepted(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    value = [{'requestId': 'id', 'owner': {}}]
+    dispose = register_request_provider('test', lambda context: value)
+    try:
+        assert collect_requests(tmp_path, 'chat', ['chat'], {}) == (value, {})
+    finally:
+        dispose()
+
+
+def test_disposed_provider_is_no_longer_read(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    observed = []
+    dispose = register_request_provider('test', lambda context: observed.append(1) or [])
+    dispose()
+    assert collect_requests(tmp_path, 'chat', ['chat'], {}) == ([], {})
+    assert observed == []
 
 
 def test_known_empty_source_and_replacement_custody(tmp_path, monkeypatch):

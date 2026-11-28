@@ -113,3 +113,50 @@ def test_delivery_colour_applies_only_to_a_waiting_header(db, board, ask):
     assert state.cards[f'default/{task}'].wait_kind == 'ci'
     assert (state.header.status, state.header.colour) == (
         ('needs_you', 'red') if ask else ('waiting', 'light_blue'))
+
+
+def test_ask_identity_and_choices_project_from_the_row():
+    options = [{'id': 'a', 'label': 'Ship'}]
+    panel = {'sections': {'needs_you': [{'key': 'row-one', 'title': 'Deploy', 'request_id': 'req-1',
+                                         'options': options},
+                                        {'key': 'row-two', 'title': 'Rollback'}]}}
+    asks = _asks(panel, {})
+    assert [(a.id, a.choices) for a in asks] == [('req-1', options), ('row-two', [])]
+    asks[0].choices[0]['label'] = 'changed'
+    assert options[0]['label'] == 'Ship'
+
+
+def test_card_title_and_lifecycle_fall_back_to_the_id_and_unknown():
+    card = _card({}, status=None)
+    assert (card.title, card.lifecycle) == ('work', 'unknown')
+    card = _card({}, title='Deploy')
+    assert (card.title, card.lifecycle) == ('Deploy', 'blocked')
+
+
+@pytest.mark.parametrize('section', ['running', 'done'])
+def test_running_and_done_cards_are_not_blocked(section):
+    assert _blocked({'section': section, 'wait_kind': 'ci'}) is None
+    assert _blocked({'section': section}) is None
+
+
+def test_overdue_triage_is_red_without_a_human_ask():
+    assert _card({'section': 'stuck', 'attention': 'triage_overdue'}).red
+    assert not _card({'section': 'stuck'}).red
+    assert not _card({'section': 'stuck', 'attention': 'triage'}).red
+
+
+def test_control_asks_project_question_and_choices(db):
+    inputs = collect(db, 'chat')
+    choices = [{'id': 'yes', 'label': 'Yes'}]
+    inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?', 'choices': choices},
+                                       {'id': 'bare'}]
+    state = reduce(inputs, now=1000)
+    assert [(a.id, a.question, a.choices) for a in state.asks] == [
+        ('approval-one', 'Proceed?', choices), ('bare', '', [])]
+
+
+def test_header_pips_drop_only_the_display_label(db):
+    inputs = collect(db, 'chat')
+    inputs['parts']['control_asks'] = [{'id': 'approval-one', 'question': 'Proceed?'}]
+    state = reduce(inputs, now=1000)
+    assert state.header.pips == [{'section': 'needs_you', 'count': 1}]

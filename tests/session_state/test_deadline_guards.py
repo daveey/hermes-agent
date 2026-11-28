@@ -55,6 +55,18 @@ def test_missing_progress_or_review_time_is_not_the_epoch():
     assert panel_deadlines(bundle, panel, 0.0) == []
 
 
+def test_undated_recorded_answer_is_not_the_epoch():
+    bundle, panel = fixture({'section': 'waiting'})
+    bundle['tasks'] = []
+    bundle['requests'] = [{'state': 'open', 'resolution': {'recordedAt': 'invalid'}}]
+    assert panel_deadlines(bundle, panel, 0.0) == []
+
+
+def test_run_start_is_progress_until_the_first_activity():
+    bundle, panel = fixture({'section': 'running'}, status='running', current_run_started_at=NOW - 10)
+    assert panel_deadlines(bundle, panel, NOW) == [NOW - 10 + 1200, NOW - 10 + 7200]
+
+
 @pytest.mark.parametrize('kind, expected', [
     ('spend_review_started', []), ('spend_review_escalated', [NOW - 10 + 1800])])
 def test_only_an_escalated_spend_review_arms_the_escalation_timer(kind, expected):

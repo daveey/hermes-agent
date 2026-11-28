@@ -83,3 +83,50 @@ def test_receipt_without_turn_evidence_keeps_an_empty_mapping():
 
     parts = {'identity': {'gateway': 'local'}, 'generation': 3}
     assert receipt(parts, COMPLETE, {}, [])['turn_evidence'] == {}
+    kept = {'generation': 3, 'admitted': ['lease:one'], 'settled': []}
+    assert receipt({**parts, 'evidence': kept}, COMPLETE, {}, [])['turn_evidence'] == kept
+
+
+def _work(*items):
+    return {'asks': [], 'work': [dict(item) for item in items]}
+
+
+UNKNOWN = {'evidence_state': 'unknown'}
+OTHER_TURN = {'state': 'running', 'generation': 2}
+OPEN = ('waiting', 'waiting', 'linked_work_open')
+DONE = ('done', 'done', 'work_settled')
+
+
+@pytest.mark.parametrize('parts, panel, snapshot, coverage, verdict', [
+    ({**_parts(), 'muted': True}, _panel(needs_you=[{}]), _work(), COMPLETE, ('muted', 'blocked', 'muted')),
+    (_parts(), _panel(stuck=[{}], running=[{}]), _work(), COMPLETE, ('stuck', 'stuck', 'linked_work_stuck')),
+    (_parts(), _panel(groups=[{'section': 'stuck'}]), _work(), COMPLETE, ('stuck', 'stuck', 'linked_work_stuck')),
+    (_parts(), _panel(groups=[{'section': 'waiting'}]), _work(), COMPLETE, DONE),
+    (_parts(state='running'), _panel(running=[{}]), _work(), COMPLETE, ('running', 'waiting', 'own_turn_active')),
+    (_parts(**OTHER_TURN), _panel(running=[{}]), _work(), COMPLETE, ('running', 'waiting', 'linked_work_running')),
+    (_parts(**OTHER_TURN), _panel(), _work(), COMPLETE, ('attention', 'attention', 'turn_generation_mismatch')),
+    (_parts(), _panel(waiting=[UNKNOWN]), _work(), COMPLETE, ('waiting', 'none', 'linked_status_unknown')),
+    (_parts(), _panel(ready=[UNKNOWN]), _work(), COMPLETE, ('waiting', 'none', 'linked_status_unknown')),
+    (_parts(), _panel(waiting=[{**UNKNOWN, 'parked': True}]), _work(), COMPLETE, OPEN),
+    (_parts(), _panel(waiting=[{'parked': False}]), _work(), COMPLETE, OPEN),
+    (_parts(), _panel(ready=[{}]), _work(), COMPLETE, OPEN),
+    (_parts(), _panel(waiting=[{}, {'wait_kind': 'ci'}]), _work(), COMPLETE,
+     ('waiting', 'external', 'linked_work_open')),
+    (_parts(), _panel(waiting=[{'wait_kind': 'agent'}]), _work(), COMPLETE, OPEN),
+    (_parts(), _panel(), _work({'state': 'running'}), {'state': 'unknown'}, OPEN),
+    (_parts(), _panel(), _work({'state': 'watching', 'passive': True}), COMPLETE, DONE),
+    (_parts(), _panel(), _work({'state': 'scheduled', 'passive': True}), COMPLETE, DONE),
+    (_parts(), _panel(), _work({'state': 'scheduled'}), COMPLETE, OPEN),
+    (_parts(), _panel(), _work({'state': 'running', 'passive': True}), COMPLETE, OPEN),
+    (_parts(), _panel(), _work({'state': 'watching'}), COMPLETE,
+     ('attention', 'attention', 'linked_work_unsuccessful')),
+    (_parts(), _panel(), _work({'state': 'succeeded'}), COMPLETE, DONE),
+    (_parts(), _panel(), _work(), {'state': 'unknown'}, ('unknown', 'none', 'source_unknown')),
+    ({**_parts(state='never_started'), 'started': False}, _panel(), _work(), COMPLETE, ('idle', 'none', 'empty')),
+    ({**_parts(state='never_started', generation=2), 'started': False}, _panel(), _work(), COMPLETE,
+     ('idle', 'none', 'empty')),
+    (_parts(state='never_started'), _panel(), _work(), COMPLETE, ('attention', 'attention', 'interrupted')),
+    ({**_parts(), 'started': False}, _panel(), _work(), COMPLETE, DONE),
+])
+def test_verdict_precedence(parts, panel, snapshot, coverage, verdict):
+    assert settle(parts, panel, snapshot, coverage, []) == verdict

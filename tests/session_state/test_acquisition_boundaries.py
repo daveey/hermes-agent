@@ -84,6 +84,18 @@ def test_session_mode_failed_needs_own_failed_evidence(turn, reason, mode):
     assert _session({'reason': reason}, {'turn': turn, 'generation': 1}).mode == mode
 
 
+@pytest.mark.parametrize('turn, items, mode', [
+    ({'state': 'running', 'generation': 1}, [], 'running'),
+    ({'state': 'running', 'generation': 2}, [], 'idle'),
+    ({'state': 'completed', 'generation': 1}, [{'id': 'process:proc', 'state': 'running'}], 'running'),
+    ({'state': 'completed', 'generation': 1}, [{'id': 'process:proc', 'state': 'failed'}], 'idle'),
+])
+def test_session_mode_running_needs_own_turn_or_live_work(turn, items, mode):
+    parts = {'turn': turn, 'generation': 1}
+    assert _session({'reason': 'work_settled'}, {**parts, 'processes': items}).mode == mode
+    assert _session({'reason': 'work_settled'}, {**parts, 'subagents': items}).mode == mode
+
+
 def test_observation_without_an_expiry_arms_no_timer(monkeypatch):
     import hermes_cli.execution_observations as observations
 

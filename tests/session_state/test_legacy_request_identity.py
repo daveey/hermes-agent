@@ -36,3 +36,11 @@ def test_malformed_bound_reference_is_unknown_not_empty(store, ref):
     result = store.recompute('chat')
     assert result['sources']['controls']['coverage'] == 'unknown'
     assert result['header']['status'] != 'done'
+
+
+@pytest.mark.parametrize('ref', [None, False, [], 'request-one', 17])
+def test_non_mapping_bound_reference_is_rejected_not_raised(ref):
+    item = dict(id='legacy', question='A legacy question', state='open', choices=[], request_ref=ref)
+    assert outcome._decision_item(item) is None
+    item['request_ref'] = dict(request_id='request-one', **OWNER)
+    assert outcome._decision_item(item)['request_ref'] == item['request_ref']
