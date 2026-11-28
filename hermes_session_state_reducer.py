@@ -37,7 +37,9 @@ def register_reducer(fn: Optional[Reducer]) -> None:
 
 
 def reduce(inputs: dict[str, Any], *, now: float, resolutions: list[dict] | None = None) -> SessionState:
-    return (_reducer[0] or legacy_adapter)(inputs, now=now, resolutions=list(resolutions or ()))
+    from hermes_session_state_unified import unified
+
+    return (_reducer[0] or unified)(inputs, now=now, resolutions=list(resolutions or ()))
 
 
 def _str(value: Any) -> str:
@@ -195,8 +197,15 @@ def _header(status_v1: dict, cards: dict[str, Card], asks: list[Ask], muted: boo
 
 def _next_change(cards: dict[str, Card], rows: list[dict], now: float) -> Optional[float]:
     from hermes_cli.kanban_triage_attention import next_transition
+    from hermes_cli.execution_observations import project
 
     due = [t for row in rows if (t := next_transition(row, now=now)) is not None]
+    for row in rows:
+        for observation in row.get('execution_observations') or []:
+            projected = project(observation, now=now)
+            until = _num(projected.get('valid_until'))
+            if projected.get('state') == 'running' and until is not None and until > now:
+                due.append(until)
     due += [t for row in rows if (t := _num(row.get("source_expires_at"))) is not None and t > now]
     due += [c.eta for c in cards.values() if c.eta is not None and c.eta > now and c.blocked_on == "clock"]
     return min(due) if due else None

@@ -57,6 +57,10 @@ class Card:
     resolution: Optional[dict[str, Any]] = None  # the resolution recorded for block_episode, when any
     red: bool = False  # a live human ask or overdue triage that no resolution covers
     eta: Optional[float] = None
+    section: str = 'waiting'
+    wait_kind: Optional[str] = None
+    last_wait_kind: Optional[str] = None
+    view: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -105,6 +109,9 @@ class SessionState:
     version: int = VERSION
     rev: int = 0
     computed_at: float = 0.0
+    sections: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    groups: list[dict[str, Any]] = field(default_factory=list)
+    settlement: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -149,7 +156,8 @@ JSON_SCHEMA: dict[str, Any] = {
                 "blocked_on": {"enum": [*BLOCKED_ON, None]}, "detail": _STR,
                 "parents": {"type": "array", "items": _STR}, "linked": {"type": "boolean"}, "via": _NSTR,
                 "run": _NOBJ, "block_episode": _NSTR, "resolution": _NOBJ, "red": {"type": "boolean"},
-                "eta": _NNUM,
+                "eta": _NNUM, "section": {"enum": list(SECTIONS)}, "wait_kind": _NSTR,
+                "last_wait_kind": _NSTR, "view": _OBJ,
                 "source": {"type": "object", "required": ["freshness", "synced_at"],
                            "properties": {"freshness": {"enum": list(FRESHNESS)}, "synced_at": _NNUM}}}}},
         "asks": {"type": "array", "items": {
@@ -171,6 +179,9 @@ JSON_SCHEMA: dict[str, Any] = {
             "type": "object", "required": ["coverage"],
             "properties": {"coverage": {"enum": ["complete", "unknown"]}, "reason": _NSTR}}},
         "legacy": _OBJ,
+        "sections": {"type": "object", "additionalProperties": _ITEMS},
+        "groups": _ITEMS,
+        "settlement": _OBJ,
     },
 }
 

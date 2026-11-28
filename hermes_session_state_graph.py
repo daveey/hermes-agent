@@ -50,13 +50,29 @@ def _read(conn, tid: str) -> dict | None:
     return row
 
 
+def _presentation(conn, row: dict, *, replica) -> None:
+    from hermes_cli.kanban_session_wait_rows import _local_wait_info
+
+    tid = str(row['id'])
+    row['wait'] = _local_wait_info(conn, [tid], replica=replica).get(tid, {})
+    # Display tails do not decide episode identity: annotate/block_episodes scan
+    # the canonical lifecycle before this bounded history is used for wording.
+    row['events'] = [dict(event) for event in reversed(conn.execute(
+        'SELECT id, kind, payload, created_at FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 80',
+        (tid,)).fetchall())]
+
+
 def collect_graph(cards: list[dict], paths: dict[str, Path], gateway: str) -> dict[str, Any]:
     """Read bounded closure with owner-qualified keys and explicit partial coverage."""
     from hermes_cli.kanban_sync_client import shadow_path
+    from hermes_cli.kanban_execution_observations import board_owner_profile
+    from hermes_session_state_execution import attach_graph_execution
 
     result: dict[str, Any] = {"rows": {}, "parents": {}, "episodes": {}, "errors": {}}
     for board in sorted({str(c.get("board") or "default") for c in cards}):
         roots = [c for c in cards if str(c.get("board") or "default") == board]
+        local_path = paths.get(board)
+        profile = board_owner_profile(local_path) if local_path is not None else None
         with ExitStack() as stack:
             live = replica = None
             try:
@@ -66,6 +82,8 @@ def collect_graph(cards: list[dict], paths: dict[str, Path], gateway: str) -> di
                 if path.is_file():
                     replica = _snapshot(stack, path)
                 _board(result, roots, board, gateway, live, replica)
+                attach_graph_execution(result['rows'], board=board, path=local_path, gateway=gateway,
+                                       profile=profile, live=live, replica=replica, now=time.time())
             except (sqlite3.Error, OSError) as exc:
                 result["errors"][f"closure:{board}"] = f"closure_read_failed:{type(exc).__name__}"
                 for root in roots:
@@ -137,7 +155,11 @@ def _board(out: dict, roots: list[dict], board: str, gateway: str, live, replica
             out["rows"][key] = evidence
             out["parents"][key] = []
             continue
+        # Read presentation evidence only after proving this snapshot owns the row.
+        # Listed adapters omit waits/history on closure-only parents.
+        evidence.update(raw)
         annotate(conn, [evidence])
+        _presentation(conn, evidence, replica=replica if not remote else None)
         out["rows"][key] = evidence
         episode = block_episodes(conn, {tid}).get(tid)
         if episode is not None:

@@ -1,0 +1,4942 @@
+[
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "running"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "created",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "created",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "running",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created"
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "running"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "running",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_running"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "2dc789d3b2748684",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "created",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "created",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "running",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created"
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "running",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting"
+          }
+        ],
+        "source": "canonical",
+        "state": "running",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "running",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_running"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "2dc789d3b2748684",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "56011fed0229e96d617da8740f93ad2c8ee7c639e633ce26ccaa0ae50cef9d8e",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "status unknown (producer sent no observations) \u00b7 last known: running",
+            "details": [
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "profile": "default",
+            "title": "Fixture work"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "running_card"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "blocked"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "created",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "created",
+              "assignee": null,
+              "block_kind": "needs_input",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Tried: verified both paths. Only you can: choose the desired scope.\", \"interaction\": \"reply\", \"scope\": \"Situation: Two equally valid scopes remain.\\nOptions:\\nA) Small scope: keep the change narrow; no added cost; reversible.\\nB) Broad scope: include the optional part; no added cost; reversible.\\nRecommend: A - preserves the smallest scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"A: Small scope (recommended)\", \"value\": \"small\"}, {\"label\": \"B: Broad scope\", \"value\": \"broad\"}]}",
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "blocked",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "human",
+                "waiting_on": "you",
+                "waiting_since": null
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "items": [
+          {
+            "card_id": "t_1111111111111111",
+            "choices": [
+              {
+                "label": "A: Small scope (recommended)",
+                "value": "small"
+              },
+              {
+                "label": "B: Broad scope",
+                "value": "broad"
+              }
+            ],
+            "id": "card:t_1111111111111111",
+            "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+            "state": "open"
+          }
+        ],
+        "kind": "decision",
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "A: Small scope (recommended)",
+                  "value": "small"
+                },
+                {
+                  "label": "B: Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "1a26fbd3b0f11929",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [
+        {
+          "aliases": [],
+          "choices": [
+            {
+              "effect": "answer",
+              "id": "card-0",
+              "label": "A: Small scope (recommended)"
+            },
+            {
+              "effect": "answer",
+              "id": "card-1",
+              "label": "B: Broad scope"
+            }
+          ],
+          "exclusions": [],
+          "kind": "choice",
+          "limits": [],
+          "outcomes": {
+            "answer": "Record the selected value on the source card."
+          },
+          "owner": {
+            "gatewayId": "install:fixture-owner",
+            "profile": "default",
+            "storedSessionId": "fixture-chat"
+          },
+          "presentation": {
+            "details": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.",
+            "kind": "kanban-question",
+            "other": true,
+            "question": "Reply A or B.",
+            "recommendedChoiceId": "card-0",
+            "sourceRef": {
+              "board": "default",
+              "gatewayId": "install:fixture-owner",
+              "id": "t_1111111111111111",
+              "profile": "default",
+              "type": "kanban"
+            }
+          },
+          "requestId": "bd1c6e58-74b5-50d0-9355-54f76c559e47",
+          "revision": 1,
+          "schemaVersion": 2,
+          "scope": {
+            "complete": true,
+            "markdown": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+            "sourceRefs": [
+              {
+                "board": "default",
+                "gatewayId": "install:fixture-owner",
+                "id": "t_1111111111111111",
+                "profile": "default",
+                "type": "kanban"
+              }
+            ]
+          },
+          "state": "open",
+          "title": "Fixture work"
+        }
+      ],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "created",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "created",
+          "assignee": null,
+          "block_kind": "needs_input",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Tried: verified both paths. Only you can: choose the desired scope.\", \"interaction\": \"reply\", \"scope\": \"Situation: Two equally valid scopes remain.\\nOptions:\\nA) Small scope: keep the change narrow; no added cost; reversible.\\nB) Broad scope: include the optional part; no added cost; reversible.\\nRecommend: A - preserves the smallest scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"A: Small scope (recommended)\", \"value\": \"small\"}, {\"label\": \"B: Broad scope\", \"value\": \"broad\"}]}",
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "blocked",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "human",
+            "waiting_on": "you",
+            "waiting_since": null
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 1,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "decision",
+        "pips": [
+          {
+            "count": 1,
+            "label": "needs you",
+            "section": "needs_you"
+          }
+        ],
+        "source": "canonical",
+        "state": "decision",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "A: Small scope (recommended)",
+                  "value": "small"
+                },
+                {
+                  "label": "B: Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "1a26fbd3b0f11929",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "590d8a0df62e1fd9ff87ed1e3182e7d3bdda278d551a349b967cc81c0bcceb44",
+      "sections": {
+        "done": [],
+        "needs_you": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              },
+              {
+                "admission": {
+                  "choices": [
+                    {
+                      "effect": "answer",
+                      "id": "card-0",
+                      "label": "A: Small scope (recommended)"
+                    },
+                    {
+                      "effect": "answer",
+                      "id": "card-1",
+                      "label": "B: Broad scope"
+                    }
+                  ],
+                  "resolved": false,
+                  "scope_complete": true,
+                  "state": "open"
+                },
+                "kind": "decide",
+                "label": "Answer",
+                "owner": {
+                  "gatewayId": "install:fixture-owner",
+                  "profile": "default",
+                  "storedSessionId": "fixture-chat"
+                },
+                "request_id": "bd1c6e58-74b5-50d0-9355-54f76c559e47",
+                "revision": 1,
+                "source_owner": true
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "",
+            "details": [
+              "verified both paths.",
+              "Both fixture paths pass.",
+              "Situation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.",
+              "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+              "answer: Record the selected value on the source card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "gateway": "install:fixture-owner",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "only_you": "Only you can: choose the desired scope.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "detail": "Keep the change narrow; no added cost; reversible.",
+                "letter": "A",
+                "name": "Small scope",
+                "reason": "preserves the smallest scope.",
+                "recommended": true
+              },
+              {
+                "choice_id": "card-1",
+                "detail": "Include the optional part; no added cost; reversible.",
+                "letter": "B",
+                "name": "Broad scope",
+                "reason": "",
+                "recommended": false
+              }
+            ],
+            "parent": null,
+            "profile": "default",
+            "reason": "preserves the smallest scope.",
+            "recommend_letter": "A",
+            "request_id": "bd1c6e58-74b5-50d0-9355-54f76c559e47",
+            "request_revision": 1,
+            "situation": "Two equally valid scopes remain.",
+            "source": "card",
+            "title": "Reply A or B."
+          }
+        ],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "human_brief"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "blocked"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "created",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "created",
+              "assignee": null,
+              "block_kind": "needs_input",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Only you can choose the scope.\", \"interaction\": \"reply\", \"scope\": \"Choose small or broad scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"Small scope\", \"value\": \"small\"}, {\"label\": \"Broad scope\", \"value\": \"broad\"}]}",
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "blocked",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "human",
+                "waiting_on": "you",
+                "waiting_since": null
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "items": [
+          {
+            "card_id": "t_1111111111111111",
+            "choices": [
+              {
+                "label": "Small scope",
+                "value": "small"
+              },
+              {
+                "label": "Broad scope",
+                "value": "broad"
+              }
+            ],
+            "id": "card:t_1111111111111111",
+            "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+            "state": "open"
+          }
+        ],
+        "kind": "decision",
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "Small scope",
+                  "value": "small"
+                },
+                {
+                  "label": "Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "811ea93f9973decb",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [
+        {
+          "aliases": [],
+          "choices": [
+            {
+              "effect": "answer",
+              "id": "card-0",
+              "label": "Small scope"
+            },
+            {
+              "effect": "answer",
+              "id": "card-1",
+              "label": "Broad scope"
+            }
+          ],
+          "exclusions": [],
+          "kind": "choice",
+          "limits": [],
+          "outcomes": {
+            "answer": "Record the selected value on the source card."
+          },
+          "owner": {
+            "gatewayId": "install:fixture-owner",
+            "profile": "default",
+            "storedSessionId": "fixture-chat"
+          },
+          "presentation": {
+            "details": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nOnly you can choose the scope.\n\nChoose small or broad scope.\n\nBoth fixture paths pass.",
+            "kind": "kanban-question",
+            "other": true,
+            "question": "Reply A or B.",
+            "recommendedChoiceId": null,
+            "sourceRef": {
+              "board": "default",
+              "gatewayId": "install:fixture-owner",
+              "id": "t_1111111111111111",
+              "profile": "default",
+              "type": "kanban"
+            }
+          },
+          "requestId": "3cf54314-3a8a-58ad-9c48-2e0aa9483e0e",
+          "revision": 1,
+          "schemaVersion": 2,
+          "scope": {
+            "complete": true,
+            "markdown": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nOnly you can choose the scope.\n\nChoose small or broad scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+            "sourceRefs": [
+              {
+                "board": "default",
+                "gatewayId": "install:fixture-owner",
+                "id": "t_1111111111111111",
+                "profile": "default",
+                "type": "kanban"
+              }
+            ]
+          },
+          "state": "open",
+          "title": "Fixture work"
+        }
+      ],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "created",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "created",
+          "assignee": null,
+          "block_kind": "needs_input",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Only you can choose the scope.\", \"interaction\": \"reply\", \"scope\": \"Choose small or broad scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"Small scope\", \"value\": \"small\"}, {\"label\": \"Broad scope\", \"value\": \"broad\"}]}",
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "blocked",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "human",
+            "waiting_on": "you",
+            "waiting_since": null
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 1,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "decision",
+        "pips": [
+          {
+            "count": 1,
+            "label": "needs you",
+            "section": "needs_you"
+          }
+        ],
+        "source": "canonical",
+        "state": "decision",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "Small scope",
+                  "value": "small"
+                },
+                {
+                  "label": "Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "811ea93f9973decb",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "2a22e37afe9400baf23e3b2126bda58eba219d334c24ad68f250336c1f1c124d",
+      "sections": {
+        "done": [],
+        "needs_you": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              },
+              {
+                "admission": {
+                  "choices": [
+                    {
+                      "effect": "answer",
+                      "id": "card-0",
+                      "label": "Small scope"
+                    },
+                    {
+                      "effect": "answer",
+                      "id": "card-1",
+                      "label": "Broad scope"
+                    }
+                  ],
+                  "resolved": false,
+                  "scope_complete": true,
+                  "state": "open"
+                },
+                "kind": "decide",
+                "label": "Answer",
+                "owner": {
+                  "gatewayId": "install:fixture-owner",
+                  "profile": "default",
+                  "storedSessionId": "fixture-chat"
+                },
+                "request_id": "3cf54314-3a8a-58ad-9c48-2e0aa9483e0e",
+                "revision": 1,
+                "source_owner": true
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "",
+            "details": [
+              "Both fixture paths pass.",
+              "Choose small or broad scope.",
+              "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nOnly you can choose the scope.\n\nChoose small or broad scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+              "answer: Record the selected value on the source card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "gateway": "install:fixture-owner",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "only_you": "Only you can: choose the scope.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "detail": "",
+                "letter": "A",
+                "name": "Small scope",
+                "reason": "",
+                "recommended": false
+              },
+              {
+                "choice_id": "card-1",
+                "detail": "",
+                "letter": "B",
+                "name": "Broad scope",
+                "reason": "",
+                "recommended": false
+              }
+            ],
+            "parent": null,
+            "profile": "default",
+            "reason": "",
+            "recommend_letter": "",
+            "request_id": "3cf54314-3a8a-58ad-9c48-2e0aa9483e0e",
+            "request_revision": 1,
+            "situation": "",
+            "source": "card",
+            "title": "Reply A or B."
+          }
+        ],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "human_no_brief"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "scheduled"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "scheduled",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "scheduled",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "scheduled",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "next_actor": "card t_2222222222222222",
+                "premise": null,
+                "producer_wait": {
+                  "id": "t_2222222222222222",
+                  "since": 1799999940.0
+                },
+                "wait_state": "waiting",
+                "waiting_on": "card t_2222222222222222",
+                "waiting_since": 1799999940.0
+              }
+            }
+          }
+        },
+        "t_2222222222222222": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "scheduled"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "id": "t_2222222222222222",
+              "status": "running",
+              "title": "Fixture prerequisite"
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "producer_wait"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "producer_wait"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_card_producer_wait"
+            ],
+            "stripe": "external"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "37c12f5fa5ef6658",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "scheduled",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "scheduled",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "scheduled",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "next_actor": "card t_2222222222222222",
+            "premise": null,
+            "producer_wait": {
+              "id": "t_2222222222222222",
+              "since": 1799999940.0
+            },
+            "wait_state": "waiting",
+            "waiting_on": "card t_2222222222222222",
+            "waiting_since": 1799999940.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting"
+          }
+        ],
+        "source": "derived",
+        "state": "waiting",
+        "status": null
+      },
+      "revision": "c0b9e873a83080471caae002b4a57ba4bb001318a852615f4f1040399938f3d6",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "waiting on parent card \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999940.0
+                },
+                " on fixture-gateway"
+              ]
+            },
+            "depth": 0,
+            "detail": "waiting on parent card \u00b7  on fixture-gateway",
+            "details": [
+              "Waiting on: card t_2222222222222222",
+              "Next actor: card t_2222222222222222",
+              "Board status; no live run evidence for this card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_next_actor": "card t_2222222222222222"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "waiting_card"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "scheduled"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "scheduled",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "scheduled",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "scheduled",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "estimate_source": "no history yet",
+                "expected_s": null,
+                "external": {
+                  "adapter": "shell",
+                  "health": "watch_missing",
+                  "job": "unknown",
+                  "next_due_at": null,
+                  "observed_at": null,
+                  "reason": "nothing is watching this wait: no adapter and no probe",
+                  "service": "external probe",
+                  "url": null
+                },
+                "next_actor": "ci https://example.com/actions/runs/42",
+                "premise": null,
+                "prerequisite": "CI completes",
+                "wait_kind": "ci",
+                "wait_state": "external_down",
+                "wait_target": "",
+                "waited_since": 1799999940.0,
+                "waiting_on": "ci https://example.com/actions/runs/42",
+                "waiting_since": 1799999940.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "estimate_source": "no history yet",
+            "expected_s": null,
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "scheduled",
+            "wait_kind": "ci",
+            "waited_since": 1799999940.0
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "c79c75ce329800a6",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "scheduled",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "scheduled",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "scheduled",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "estimate_source": "no history yet",
+            "expected_s": null,
+            "external": {
+              "adapter": "shell",
+              "health": "watch_missing",
+              "job": "unknown",
+              "next_due_at": null,
+              "observed_at": null,
+              "reason": "nothing is watching this wait: no adapter and no probe",
+              "service": "external probe",
+              "url": null
+            },
+            "next_actor": "ci https://example.com/actions/runs/42",
+            "premise": null,
+            "prerequisite": "CI completes",
+            "wait_kind": "ci",
+            "wait_state": "external_down",
+            "wait_target": "",
+            "waited_since": 1799999940.0,
+            "waiting_on": "ci https://example.com/actions/runs/42",
+            "waiting_since": 1799999940.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting",
+            "wait_kind": "ci"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "c79c75ce329800a6",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        },
+        "wait_kind": "ci"
+      },
+      "revision": "efdd7d81eef4aa461b5634fbdbaa4c82a8012ca44da054421b53327b9cff74ad",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              },
+              {
+                "inline": "CI",
+                "kind": "open_url",
+                "label": "Open CI",
+                "url": "https://example.com/actions/runs/42"
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "waiting on CI \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999940.0
+                },
+                " on fixture-gateway"
+              ]
+            },
+            "depth": 0,
+            "detail": "waiting on CI \u00b7  on fixture-gateway",
+            "details": [
+              "Waiting on: ci https://example.com/actions/runs/42",
+              "Waiting reason: CI completes",
+              "Next actor: ci https://example.com/actions/runs/42",
+              "Board status; no live run evidence for this card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_eta": {
+              "estimate_source": "no history yet",
+              "expected_s": null,
+              "waited_since": 1799999940.0
+            },
+            "wait_kind": "ci",
+            "wait_next_actor": "ci https://example.com/actions/runs/42",
+            "wait_reason": "CI completes"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "waiting_ci"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "scheduled"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "scheduled",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "scheduled",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "scheduled",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "estimate_source": "no wake time",
+                "expected_s": null,
+                "next_actor": "the clock (timed check)",
+                "premise": null,
+                "prerequisite": "Fixture cooldown finishes",
+                "wait_kind": "clock",
+                "wait_state": "waiting",
+                "wait_target": "",
+                "waited_since": 1799999940.0,
+                "waiting_on": "a declared window (Fixture cooldown finishes)",
+                "waiting_since": 1799999940.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "estimate_source": "no wake time",
+            "expected_s": null,
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "scheduled",
+            "wait_kind": "clock",
+            "waited_since": 1799999940.0
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "c1e8e5f5369ce5b6",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "scheduled",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "scheduled",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "scheduled",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "estimate_source": "no wake time",
+            "expected_s": null,
+            "next_actor": "the clock (timed check)",
+            "premise": null,
+            "prerequisite": "Fixture cooldown finishes",
+            "wait_kind": "clock",
+            "wait_state": "waiting",
+            "wait_target": "",
+            "waited_since": 1799999940.0,
+            "waiting_on": "a declared window (Fixture cooldown finishes)",
+            "waiting_since": 1799999940.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "c1e8e5f5369ce5b6",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "d69b315f71494983bef011313e48787e082883aaa6f832ab1e50b725cdafcfd3",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "waiting on a declared window (Fixture cooldown finishes) \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999940.0
+                },
+                " on fixture-gateway"
+              ]
+            },
+            "depth": 0,
+            "detail": "waiting on a declared window (Fixture cooldown finishes) \u00b7  on fixture-gateway",
+            "details": [
+              "Waiting on: a declared window (Fixture cooldown finishes)",
+              "Waiting reason: Fixture cooldown finishes",
+              "Next actor: the clock (timed check)",
+              "Board status; no live run evidence for this card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_next_actor": "the clock (timed check)",
+            "wait_reason": "Fixture cooldown finishes"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "waiting_clock"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "scheduled"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 1,
+                "kind": "scheduled",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "scheduled",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "scheduled",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "estimate_source": "no history yet",
+                "expected_s": null,
+                "external": {
+                  "adapter": "shell",
+                  "health": "watch_missing",
+                  "job": "unknown",
+                  "next_due_at": null,
+                  "observed_at": null,
+                  "reason": "nothing is watching this wait: no adapter and no probe",
+                  "service": "external probe",
+                  "url": null
+                },
+                "next_actor": "deploy fixture-release",
+                "premise": null,
+                "prerequisite": "Deployment completes",
+                "wait_kind": "deploy",
+                "wait_state": "external_down",
+                "wait_target": "fixture-release",
+                "waited_since": 1799999940.0,
+                "waiting_on": "deploy fixture-release",
+                "waiting_since": 1799999940.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "estimate_source": "no history yet",
+            "expected_s": null,
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "scheduled",
+            "wait_kind": "deploy",
+            "waited_since": 1799999940.0
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "95c95ccc1dfe4bd4",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 1,
+            "kind": "scheduled",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "scheduled",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "scheduled",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "estimate_source": "no history yet",
+            "expected_s": null,
+            "external": {
+              "adapter": "shell",
+              "health": "watch_missing",
+              "job": "unknown",
+              "next_due_at": null,
+              "observed_at": null,
+              "reason": "nothing is watching this wait: no adapter and no probe",
+              "service": "external probe",
+              "url": null
+            },
+            "next_actor": "deploy fixture-release",
+            "premise": null,
+            "prerequisite": "Deployment completes",
+            "wait_kind": "deploy",
+            "wait_state": "external_down",
+            "wait_target": "fixture-release",
+            "waited_since": 1799999940.0,
+            "waiting_on": "deploy fixture-release",
+            "waiting_since": 1799999940.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting",
+            "wait_kind": "deploy"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "scheduled"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "95c95ccc1dfe4bd4",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        },
+        "wait_kind": "deploy"
+      },
+      "revision": "1438986744f8e44dbb872ac2b93e40e3688bf6b7b87d8e87ab5748d128672d57",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "waiting on deploy \u00b7 fixture-release \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999940.0
+                },
+                " on fixture-gateway"
+              ]
+            },
+            "depth": 0,
+            "detail": "waiting on deploy \u00b7 fixture-release \u00b7  on fixture-gateway",
+            "details": [
+              "Waiting on: deploy fixture-release",
+              "Waiting reason: Deployment completes",
+              "Next actor: deploy fixture-release",
+              "Board status; no live run evidence for this card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_eta": {
+              "estimate_source": "no history yet",
+              "expected_s": null,
+              "waited_since": 1799999940.0
+            },
+            "wait_kind": "deploy",
+            "wait_next_actor": "deploy fixture-release",
+            "wait_reason": "Deployment completes"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "waiting_deploy"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999401,
+                "kind": "status",
+                "payload": {
+                  "status": "triage"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999401.0,
+                "id": 1,
+                "kind": "status",
+                "run_id": null
+              },
+              "activity_at": 1799999401.0,
+              "activity_kind": "status",
+              "assignee": null,
+              "block_kind": "decision_pending",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "triage",
+              "title": "Fixture work",
+              "triage_entered_at": 1799999401.0,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "waiting",
+                "waiting_on": "triage",
+                "waiting_since": 1799999401.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "triage"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "d196251147fb3862",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999401.0,
+            "id": 1,
+            "kind": "status",
+            "run_id": null
+          },
+          "activity_at": 1799999401.0,
+          "activity_kind": "status",
+          "assignee": null,
+          "block_kind": "decision_pending",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "triage",
+          "title": "Fixture work",
+          "triage_entered_at": 1799999401.0,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "waiting",
+            "waiting_on": "triage",
+            "waiting_since": 1799999401.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting",
+            "wait_kind": "agent"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "d196251147fb3862",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        },
+        "wait_kind": "agent"
+      },
+      "revision": "f201a1229a846f935bc15dca918534f677cae37ae1fa64bc8bcb501d750d1147",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999401.0
+                }
+              ],
+              "details": [
+                [
+                  "Waiting on: triage"
+                ],
+                [
+                  "Board status; no live run evidence for this card."
+                ],
+                [
+                  "in triage \u00b7 ",
+                  {
+                    "format": "elapsed",
+                    "timestamp": 1799999401.0
+                  }
+                ],
+                [
+                  "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+                ]
+              ]
+            },
+            "depth": 0,
+            "detail": "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage",
+            "details": [
+              "Waiting on: triage",
+              "Board status; no live run evidence for this card.",
+              "in triage",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_kind": "agent"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "triage_599"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999400,
+                "kind": "status",
+                "payload": {
+                  "status": "triage"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999400.0,
+                "id": 1,
+                "kind": "status",
+                "run_id": null
+              },
+              "activity_at": 1799999400.0,
+              "activity_kind": "status",
+              "assignee": null,
+              "block_kind": "decision_pending",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "triage",
+              "title": "Fixture work",
+              "triage_entered_at": 1799999400.0,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "waiting",
+                "waiting_on": "triage",
+                "waiting_since": 1799999400.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "triage"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "d196251147fb3862",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999400.0,
+            "id": 1,
+            "kind": "status",
+            "run_id": null
+          },
+          "activity_at": 1799999400.0,
+          "activity_kind": "status",
+          "assignee": null,
+          "block_kind": "decision_pending",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "triage",
+          "title": "Fixture work",
+          "triage_entered_at": 1799999400.0,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "waiting",
+            "waiting_on": "triage",
+            "waiting_since": 1799999400.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting",
+            "wait_kind": "agent"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "d196251147fb3862",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        },
+        "wait_kind": "agent"
+      },
+      "revision": "89b3670d646d57c82d95599fdb6adf2fe7f810e9d7a7765079987236894f3364",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999400.0
+                }
+              ],
+              "details": [
+                [
+                  "Waiting on: triage"
+                ],
+                [
+                  "Board status; no live run evidence for this card."
+                ],
+                [
+                  "in triage \u00b7 ",
+                  {
+                    "format": "elapsed",
+                    "timestamp": 1799999400.0
+                  }
+                ],
+                [
+                  "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+                ]
+              ]
+            },
+            "depth": 0,
+            "detail": "blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage",
+            "details": [
+              "Waiting on: triage",
+              "Board status; no live run evidence for this card.",
+              "in triage",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_kind": "agent"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "triage_600"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999399,
+                "kind": "status",
+                "payload": {
+                  "status": "triage"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999399.0,
+                "id": 1,
+                "kind": "status",
+                "run_id": null
+              },
+              "activity_at": 1799999399.0,
+              "activity_kind": "status",
+              "assignee": null,
+              "block_kind": "decision_pending",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": null,
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "triage",
+              "title": "Fixture work",
+              "triage_entered_at": 1799999399.0,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "waiting",
+                "waiting_on": "triage",
+                "waiting_since": 1799999399.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "triage_overdue"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage_overdue"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open",
+              "triage_overdue"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "ab1e4d997901472a",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999399.0,
+            "id": 1,
+            "kind": "status",
+            "run_id": null
+          },
+          "activity_at": 1799999399.0,
+          "activity_kind": "status",
+          "assignee": null,
+          "block_kind": "decision_pending",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": null,
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "triage",
+          "title": "Fixture work",
+          "triage_entered_at": 1799999399.0,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "waiting",
+            "waiting_on": "triage",
+            "waiting_since": 1799999399.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "attention": "triage_overdue",
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 1,
+          "waiting": 0
+        },
+        "label": "overdue triage \u00b7 waiting",
+        "pips": [
+          {
+            "attention": "triage_overdue",
+            "count": 1,
+            "label": "stuck",
+            "section": "stuck"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "triage_overdue"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open",
+              "triage_overdue"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "ab1e4d997901472a",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "1e832a70b18f576d73d95cc37b896eb671785aa109c8cce68fe8d9aa5d827424",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "attention": "triage_overdue",
+            "board": "default",
+            "clock_text": {
+              "detail": [
+                "overdue triage \u00b7 blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage \u00b7 ",
+                {
+                  "format": "elapsed",
+                  "timestamp": 1799999399.0
+                }
+              ],
+              "details": [
+                [
+                  "Waiting on: triage"
+                ],
+                [
+                  "Board status; no live run evidence for this card."
+                ],
+                [
+                  "in triage \u00b7 ",
+                  {
+                    "format": "elapsed",
+                    "timestamp": 1799999399.0
+                  }
+                ],
+                [
+                  "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+                ]
+              ]
+            },
+            "depth": 0,
+            "detail": "overdue triage \u00b7 blocked \u00b7 execution reason unknown \u00b7 next actor/action not published \u00b7 in triage",
+            "details": [
+              "Waiting on: triage",
+              "Board status; no live run evidence for this card.",
+              "in triage",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "parked": true,
+            "profile": "default",
+            "queued": false,
+            "title": "Fixture work",
+            "wait_kind": "agent"
+          }
+        ],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "triage_601"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999940,
+                "kind": "status",
+                "payload": {
+                  "status": "running"
+                }
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "board": "default",
+              "gateway": "fixture-remote",
+              "id": "t_1111111111111111",
+              "key": "default/t_1111111111111111",
+              "profile": "default",
+              "remote": true,
+              "replica_synced_at": 1799999000,
+              "session": "fixture-chat",
+              "session_id": "fixture-chat",
+              "source": "replica",
+              "stale": true,
+              "status": "running",
+              "title": "Fixture work"
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "source_unknown": "card_status_unavailable",
+            "state": "source_unknown"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [
+              "cards:card_status_unavailable"
+            ],
+            "state": "unknown"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "source_unknown"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_status_unknown"
+            ],
+            "stripe": "none"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "7ea2309c08074dc5",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "board": "default",
+          "gateway": "fixture-remote",
+          "id": "t_1111111111111111",
+          "key": "default/t_1111111111111111",
+          "profile": "default",
+          "remote": true,
+          "replica_synced_at": 1799999000,
+          "session": "fixture-chat",
+          "session_id": "fixture-chat",
+          "source": "replica",
+          "stale": true,
+          "status": "running",
+          "title": "Fixture work"
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "status unknown \u00b7 couldn't read linked cards",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [
+              "cards:card_status_unavailable"
+            ],
+            "state": "unknown"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "source_unknown"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_status_unknown"
+            ],
+            "stripe": "none"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "7ea2309c08074dc5",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "891fcde3048bb8d8a26ddc8f6c91f437975414b825cab47641c8598b49ed8d5c",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-remote",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "status unknown \u00b7 last known: running; waiting for status from fixture-remote",
+            "details": [
+              "The card could not be re-read. Its owner\u2019s agent acts next; unavailable status is not a request for you.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-remote",
+            "id": "t_1111111111111111",
+            "key": "fixture-remote:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "profile": "default",
+            "title": "Fixture work"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "stale_replica"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999880,
+                "kind": "blocked",
+                "payload": {}
+              },
+              {
+                "created_at": 1799999940,
+                "kind": "unblocked",
+                "payload": {}
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 2,
+                "kind": "unblocked",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "unblocked",
+              "assignee": null,
+              "block_kind": null,
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": "null",
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "ready",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created"
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "t_1111111111111111",
+            "kind": "card",
+            "label": "Fixture work",
+            "state": "ready"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "ready"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 2,
+          "source_revisions": {
+            "cards": "f15a16969c901728",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 2,
+            "kind": "unblocked",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "unblocked",
+          "assignee": null,
+          "block_kind": null,
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": "null",
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "ready",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created"
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 1,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "ready",
+            "section": "ready"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "card:t_1111111111111111",
+              "kind": "card",
+              "state": "ready"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 2,
+          "source_revisions": {
+            "cards": "f15a16969c901728",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "b7cefae37af754070de303cf36698a07e70b5e72133cee172f760c2173748a42",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "ready \u00b7 execution reason unknown",
+            "details": [
+              "Reason freshness: unknown",
+              "Next actor: unknown",
+              "Inspect the latest authoritative dispatcher evidence",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "non_running_reason": {
+              "actor": "unknown",
+              "code": "unclassified",
+              "disposition": "unknown",
+              "family": "unknown",
+              "freshness": "unknown",
+              "next_action": "Inspect the latest authoritative dispatcher evidence",
+              "observed_at": null,
+              "summary": "Execution reason is unknown",
+              "unknown_reason": "dispatcher_evidence_missing",
+              "valid_until": null
+            },
+            "parent": null,
+            "profile": "default",
+            "reason": "reason-unknown",
+            "title": "Fixture work"
+          }
+        ],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "unblocked_after_block"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {
+        "t_1111111111111111": {
+          "board": "default",
+          "detail": {
+            "events": [
+              {
+                "created_at": 1799999820,
+                "kind": "blocked",
+                "payload": {}
+              },
+              {
+                "created_at": 1799999880,
+                "kind": "unblocked",
+                "payload": {}
+              },
+              {
+                "created_at": 1799999940,
+                "kind": "blocked",
+                "payload": {}
+              }
+            ],
+            "links": {
+              "children": [],
+              "parents": []
+            },
+            "task": {
+              "_execution_event": {
+                "created_at": 1799999940.0,
+                "id": 3,
+                "kind": "blocked",
+                "run_id": null
+              },
+              "activity_at": 1799999940.0,
+              "activity_kind": "blocked",
+              "assignee": null,
+              "block_kind": "needs_input",
+              "board": "default",
+              "created_at": 1799999100.0,
+              "current_run_id": null,
+              "current_run_started_at": null,
+              "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Tried: verified both paths. Only you can: choose the desired scope.\", \"interaction\": \"reply\", \"scope\": \"Situation: Two equally valid scopes remain.\\nOptions:\\nA) Small scope: keep the change narrow; no added cost; reversible.\\nB) Broad scope: include the optional part; no added cost; reversible.\\nRecommend: A - preserves the smallest scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"A: Small scope (recommended)\", \"value\": \"small\"}, {\"label\": \"B: Broad scope\", \"value\": \"broad\"}]}",
+              "id": "t_1111111111111111",
+              "last_heartbeat_at": null,
+              "ready_since": null,
+              "session_id": "fixture-chat",
+              "started_at": null,
+              "status": "blocked",
+              "title": "Fixture work",
+              "triage_entered_at": null,
+              "via": "created",
+              "wait": {
+                "agent_owned": false,
+                "agent_owned_certain": true,
+                "premise": null,
+                "wait_state": "human",
+                "waiting_on": "you",
+                "waiting_since": 1799999940.0
+              }
+            }
+          }
+        }
+      },
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "items": [
+          {
+            "card_id": "t_1111111111111111",
+            "choices": [
+              {
+                "label": "A: Small scope (recommended)",
+                "value": "small"
+              },
+              {
+                "label": "B: Broad scope",
+                "value": "broad"
+              }
+            ],
+            "id": "card:t_1111111111111111",
+            "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+            "state": "open"
+          }
+        ],
+        "kind": "decision",
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "A: Small scope (recommended)",
+                  "value": "small"
+                },
+                {
+                  "label": "B: Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 3,
+          "source_revisions": {
+            "cards": "1a26fbd3b0f11929",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [
+        {
+          "aliases": [],
+          "choices": [
+            {
+              "effect": "answer",
+              "id": "card-0",
+              "label": "A: Small scope (recommended)"
+            },
+            {
+              "effect": "answer",
+              "id": "card-1",
+              "label": "B: Broad scope"
+            }
+          ],
+          "exclusions": [],
+          "kind": "choice",
+          "limits": [],
+          "outcomes": {
+            "answer": "Record the selected value on the source card."
+          },
+          "owner": {
+            "gatewayId": "install:fixture-owner",
+            "profile": "default",
+            "storedSessionId": "fixture-chat"
+          },
+          "presentation": {
+            "details": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.",
+            "kind": "kanban-question",
+            "other": true,
+            "question": "Reply A or B.",
+            "recommendedChoiceId": "card-0",
+            "sourceRef": {
+              "board": "default",
+              "gatewayId": "install:fixture-owner",
+              "id": "t_1111111111111111",
+              "profile": "default",
+              "type": "kanban"
+            }
+          },
+          "requestId": "9c1b2b77-c53d-5014-ba1e-a6b5c0bca32b",
+          "revision": 1,
+          "schemaVersion": 2,
+          "scope": {
+            "complete": true,
+            "markdown": "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+            "sourceRefs": [
+              {
+                "board": "default",
+                "gatewayId": "install:fixture-owner",
+                "id": "t_1111111111111111",
+                "profile": "default",
+                "type": "kanban"
+              }
+            ]
+          },
+          "state": "open",
+          "title": "Fixture work"
+        }
+      ],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": [
+        {
+          "_execution_event": {
+            "created_at": 1799999940.0,
+            "id": 3,
+            "kind": "blocked",
+            "run_id": null
+          },
+          "activity_at": 1799999940.0,
+          "activity_kind": "blocked",
+          "assignee": null,
+          "block_kind": "needs_input",
+          "board": "default",
+          "created_at": 1799999100.0,
+          "current_run_id": null,
+          "current_run_started_at": null,
+          "human_request": "{\"action\": \"Reply A or B. Unblock = apply the pick; archive = drop this work.\", \"why_human\": \"Tried: verified both paths. Only you can: choose the desired scope.\", \"interaction\": \"reply\", \"scope\": \"Situation: Two equally valid scopes remain.\\nOptions:\\nA) Small scope: keep the change narrow; no added cost; reversible.\\nB) Broad scope: include the optional part; no added cost; reversible.\\nRecommend: A - preserves the smallest scope.\", \"evidence\": \"Both fixture paths pass.\", \"choices\": [{\"label\": \"A: Small scope (recommended)\", \"value\": \"small\"}, {\"label\": \"B: Broad scope\", \"value\": \"broad\"}]}",
+          "id": "t_1111111111111111",
+          "last_heartbeat_at": null,
+          "ready_since": null,
+          "session_id": "fixture-chat",
+          "started_at": null,
+          "status": "blocked",
+          "title": "Fixture work",
+          "triage_entered_at": null,
+          "via": "created",
+          "wait": {
+            "agent_owned": false,
+            "agent_owned_certain": true,
+            "premise": null,
+            "wait_state": "human",
+            "waiting_on": "you",
+            "waiting_since": 1799999940.0
+          }
+        }
+      ]
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 1,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "decision",
+        "pips": [
+          {
+            "count": 1,
+            "label": "needs you",
+            "section": "needs_you"
+          }
+        ],
+        "source": "canonical",
+        "state": "decision",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "items": [
+            {
+              "card_id": "t_1111111111111111",
+              "choices": [
+                {
+                  "label": "A: Small scope (recommended)",
+                  "value": "small"
+                },
+                {
+                  "label": "B: Broad scope",
+                  "value": "broad"
+                }
+              ],
+              "id": "card:t_1111111111111111",
+              "question": "Reply A or B. Unblock = apply the pick; archive = drop this work.",
+              "state": "open"
+            }
+          ],
+          "kind": "decision",
+          "presentation": {
+            "reason_codes": [
+              "human_ask"
+            ],
+            "stripe": "stuck"
+          },
+          "revision": 3,
+          "source_revisions": {
+            "cards": "1a26fbd3b0f11929",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "6a380623bdd0180e439257eb56908ff2368a72d246c2b1b18e491a24d8cb69e5",
+      "sections": {
+        "done": [],
+        "needs_you": [
+          {
+            "actionability": {
+              "evidence_state": "unknown",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              },
+              {
+                "admission": {
+                  "choices": [
+                    {
+                      "effect": "answer",
+                      "id": "card-0",
+                      "label": "A: Small scope (recommended)"
+                    },
+                    {
+                      "effect": "answer",
+                      "id": "card-1",
+                      "label": "B: Broad scope"
+                    }
+                  ],
+                  "resolved": false,
+                  "scope_complete": true,
+                  "state": "open"
+                },
+                "kind": "decide",
+                "label": "Answer",
+                "owner": {
+                  "gatewayId": "install:fixture-owner",
+                  "profile": "default",
+                  "storedSessionId": "fixture-chat"
+                },
+                "request_id": "9c1b2b77-c53d-5014-ba1e-a6b5c0bca32b",
+                "revision": 1,
+                "source_owner": true
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "",
+            "details": [
+              "verified both paths.",
+              "Both fixture paths pass.",
+              "Situation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.",
+              "Reply A or B. Unblock = apply the pick; archive = drop this work.\n\nTried: verified both paths. Only you can: choose the desired scope.\n\nSituation: Two equally valid scopes remain.\nOptions:\nA) Small scope: keep the change narrow; no added cost; reversible.\nB) Broad scope: include the optional part; no added cost; reversible.\nRecommend: A - preserves the smallest scope.\n\nBoth fixture paths pass.\n\nSelecting an option records its value on this card and resumes it.  No commands run from this panel.",
+              "answer: Record the selected value on the source card.",
+              "Actionability: unavailable \u2014 evidence unknown; owner, next action, recovery trigger and deadline unavailable"
+            ],
+            "gateway": "install:fixture-owner",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "only_you": "Only you can: choose the desired scope.",
+            "options": [
+              {
+                "choice_id": "card-0",
+                "detail": "Keep the change narrow; no added cost; reversible.",
+                "letter": "A",
+                "name": "Small scope",
+                "reason": "preserves the smallest scope.",
+                "recommended": true
+              },
+              {
+                "choice_id": "card-1",
+                "detail": "Include the optional part; no added cost; reversible.",
+                "letter": "B",
+                "name": "Broad scope",
+                "reason": "",
+                "recommended": false
+              }
+            ],
+            "parent": null,
+            "profile": "default",
+            "reason": "preserves the smallest scope.",
+            "recommend_letter": "A",
+            "request_id": "9c1b2b77-c53d-5014-ba1e-a6b5c0bca32b",
+            "request_revision": 1,
+            "situation": "Two equally valid scopes remain.",
+            "source": "card",
+            "title": "Reply A or B."
+          }
+        ],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "reblocked"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {},
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [
+        {
+          "board": "default",
+          "gateway": "fixture-gateway",
+          "id": "t_1111111111111111",
+          "key": "default/t_1111111111111111",
+          "profile": "default",
+          "session": "fixture-chat",
+          "session_id": "fixture-chat",
+          "status": "done",
+          "title": "Fixture work"
+        }
+      ],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "done",
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "done",
+          "presentation": {
+            "reason_codes": [
+              "work_settled"
+            ],
+            "stripe": "done"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        },
+        "summary": "Implemented the fixture work; verified all checks pass."
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": []
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 1,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "done",
+        "pips": [
+          {
+            "count": 1,
+            "label": "done",
+            "section": "done"
+          }
+        ],
+        "source": "canonical",
+        "state": "done",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "done",
+          "presentation": {
+            "reason_codes": [
+              "work_settled"
+            ],
+            "stripe": "done"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "08d304045c7697fc2eb96e0323e6c6138c089bc8df726eca568256b8c3071b68",
+      "sections": {
+        "done": [
+          {
+            "actionability": {
+              "action": "no_open_action",
+              "evidence_state": "not_applicable",
+              "task_id": "t_1111111111111111",
+              "version": 1
+            },
+            "actions": [
+              {
+                "kind": "open_card",
+                "label": "Open card",
+                "target": {
+                  "board": "default",
+                  "gateway": "fixture-gateway",
+                  "id": "t_1111111111111111",
+                  "profile": "default"
+                }
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "",
+            "details": [
+              "Actionability: n/a \u2014 terminal task has no open action"
+            ],
+            "gateway": "fixture-gateway",
+            "id": "t_1111111111111111",
+            "key": "fixture-gateway:default:default:t_1111111111111111",
+            "kind": "card",
+            "parent": null,
+            "profile": "default",
+            "title": "Fixture work"
+          }
+        ],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "done"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {},
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "fixture-child",
+            "kind": "subagent",
+            "label": "Fixture research",
+            "state": "running"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "subagent:fixture-child",
+              "kind": "subagent",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "4ad23c65d81978b0",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [
+        {
+          "execution_observations": [
+            {
+              "age_seconds": 0.0,
+              "evidence_refs": [
+                "subagent.activity/fixture-child"
+              ],
+              "freshness": "current",
+              "identity": {
+                "gateway": "fixture-gateway",
+                "generation": "session=fixture-child",
+                "kind": "subagent",
+                "profile": "default",
+                "session": "fixture-chat",
+                "work_id": "fixture-child"
+              },
+              "last_activity": null,
+              "last_known_state": "running",
+              "last_progress": null,
+              "last_progress_kind": null,
+              "last_progress_ref": null,
+              "observed_at": 1800000000.0,
+              "owner": {
+                "gateway": "fixture-gateway",
+                "profile": "default",
+                "session": "fixture-chat"
+              },
+              "source": "subagent.activity",
+              "source_revision": "subagent.activity/fixture-child@1800000000.0",
+              "state": "running",
+              "valid_until": 1800000180.0,
+              "version": 1,
+              "wait": null
+            }
+          ],
+          "gateway": "fixture-gateway",
+          "id": "fixture-child",
+          "profile": "default",
+          "title": "Fixture research",
+          "work_id": "fixture-child"
+        }
+      ],
+      "tasks": []
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 1,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "running",
+            "section": "running"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "subagent:fixture-child",
+              "kind": "subagent",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "4ad23c65d81978b0",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "a0e5b9af0e5f0e2b5fc46393dbc85648ebe01686719fcb1ef4df4661b161d242",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [
+          {
+            "actions": [],
+            "board": "default",
+            "depth": 0,
+            "detail": "running",
+            "details": [],
+            "evidence_state": "running",
+            "gateway": "fixture-gateway",
+            "id": "fixture-child",
+            "key": "subagent:fixture-gateway:default:default:fixture-child",
+            "kind": "subagent",
+            "parent": null,
+            "profile": "default",
+            "title": "Fixture research"
+          }
+        ],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "subagent_running"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {},
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "waiting",
+        "on": [
+          {
+            "id": "fixture-process",
+            "kind": "process",
+            "label": "Fixture command",
+            "state": "running"
+          }
+        ],
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "process:fixture-process",
+              "kind": "process",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4fecce6a4f4a2edd",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [
+        {
+          "execution_observations": [
+            {
+              "age_seconds": null,
+              "evidence_refs": [
+                "process.registry/fixture-process"
+              ],
+              "freshness": "unknown",
+              "identity": {
+                "gateway": "fixture-gateway",
+                "kind": "process",
+                "profile": "default",
+                "session": "fixture-chat",
+                "work_id": "fixture-process"
+              },
+              "last_activity": null,
+              "last_known_state": "running",
+              "last_progress": null,
+              "last_progress_kind": null,
+              "last_progress_ref": null,
+              "observed_at": 1800000000,
+              "owner": {
+                "gateway": "fixture-gateway",
+                "profile": "default",
+                "session": "fixture-chat"
+              },
+              "source": "process.registry",
+              "source_revision": "process.registry/fixture-process@1800000000",
+              "state": "unknown",
+              "unknown_reason": "missing_qualified_identity",
+              "valid_until": 1800000180,
+              "version": 1,
+              "wait": null
+            }
+          ],
+          "gateway": "fixture-gateway",
+          "id": "fixture-process",
+          "profile": "default",
+          "title": "Fixture command",
+          "work_id": "fixture-process"
+        }
+      ],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": []
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 1
+        },
+        "label": "waiting",
+        "pips": [
+          {
+            "count": 1,
+            "label": "waiting",
+            "section": "waiting"
+          }
+        ],
+        "source": "canonical",
+        "state": "waiting",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "waiting",
+          "on": [
+            {
+              "id": "process:fixture-process",
+              "kind": "process",
+              "state": "running"
+            }
+          ],
+          "presentation": {
+            "reason_codes": [
+              "linked_work_open"
+            ],
+            "stripe": "waiting"
+          },
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4fecce6a4f4a2edd",
+            "subagents": "643d5437104296e2",
+            "turn": "ed4280eccaa71ea2"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "499cdbc00956ceb56509b9924c36cf2c96736d1e0f9c7a8d3d6581ff4ce7d337",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": [
+          {
+            "actions": [
+              {
+                "kind": "open_process",
+                "label": "Open process",
+                "target": {
+                  "gateway": "fixture-gateway",
+                  "id": "fixture-process",
+                  "profile": "default",
+                  "session": "fixture-chat"
+                }
+              }
+            ],
+            "board": "default",
+            "depth": 0,
+            "detail": "unknown (no run identity)",
+            "details": [],
+            "evidence_state": "unknown",
+            "gateway": "fixture-gateway",
+            "id": "fixture-process",
+            "key": "process:fixture-gateway:default:default:fixture-process",
+            "kind": "process",
+            "parent": null,
+            "profile": "default",
+            "title": "Fixture command"
+          }
+        ]
+      },
+      "version": 1
+    },
+    "scenario": "process_running"
+  },
+  {
+    "bundle": {
+      "canonical_seq": 2,
+      "cards": {},
+      "computed_at": 1800000000,
+      "computed_seq": 1,
+      "done": [],
+      "gateway": "fixture-gateway",
+      "gateway_aliases": [
+        "install:fixture-owner"
+      ],
+      "input_errors": [],
+      "lineage": [
+        "fixture-chat"
+      ],
+      "outcome_json": {
+        "at": 1800000000,
+        "kind": "unresolved",
+        "reason": "turn_failed",
+        "source": "derived",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [
+            {
+              "generation": 1,
+              "id": "own_turn",
+              "state": "failed"
+            }
+          ],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "unresolved",
+          "presentation": {
+            "reason_codes": [
+              "turn_failed"
+            ],
+            "stripe": "attention"
+          },
+          "reason": "turn_failed",
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "cc51948f202b5794"
+          },
+          "status_version": 1
+        }
+      },
+      "processes": [],
+      "profile": "default",
+      "rentals": [],
+      "requests": [],
+      "session": "fixture-chat",
+      "subagents": [],
+      "tasks": []
+    },
+    "expected": {
+      "diagnostics": [],
+      "groups": [],
+      "header": {
+        "counts": {
+          "done": 0,
+          "needs_you": 0,
+          "ready": 0,
+          "running": 0,
+          "stuck": 0,
+          "waiting": 0
+        },
+        "label": "turn failed",
+        "pips": [],
+        "source": "canonical",
+        "state": "unresolved",
+        "status": {
+          "coverage": {
+            "reasons": [],
+            "state": "complete"
+          },
+          "failures": [
+            {
+              "generation": 1,
+              "id": "own_turn",
+              "state": "failed"
+            }
+          ],
+          "generation": 1,
+          "identity": {
+            "gateway": "fixture-gateway",
+            "owner_epoch": "lineage:fixture-chat",
+            "profile": "default",
+            "session_id": "fixture-chat"
+          },
+          "kind": "unresolved",
+          "presentation": {
+            "reason_codes": [
+              "turn_failed"
+            ],
+            "stripe": "attention"
+          },
+          "reason": "turn_failed",
+          "revision": 1,
+          "source_revisions": {
+            "cards": "643d5437104296e2",
+            "controls": "643d5437104296e2",
+            "goals": "4f53cda18c2baa0c",
+            "processes": "4f53cda18c2baa0c",
+            "subagents": "643d5437104296e2",
+            "turn": "cc51948f202b5794"
+          },
+          "status_version": 1
+        }
+      },
+      "revision": "57883c1a5ed8d579febc3cf24d1c385a077b4afc2c7de1ab4022bdb5431d1944",
+      "sections": {
+        "done": [],
+        "needs_you": [],
+        "ready": [],
+        "running": [],
+        "stuck": [],
+        "waiting": []
+      },
+      "version": 1
+    },
+    "scenario": "turn_failed"
+  }
+]

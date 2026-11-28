@@ -183,6 +183,7 @@ class SessionStateStore:
             now = self._clock()
             inputs = self._collect(self.db, tip, trigger=trigger)
             lineage = str(inputs["lineage"])
+            inputs['previous_state'] = self.get(lineage)
             state = self._reduce(inputs, now=now, resolutions=self.resolutions(lineage))
             obj = state.to_dict() if hasattr(state, "to_dict") else dict(state)
             obj["computed_at"] = now

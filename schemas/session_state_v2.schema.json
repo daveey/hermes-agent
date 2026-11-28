@@ -84,6 +84,12 @@
           "key": {
             "type": "string"
           },
+          "last_wait_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "lifecycle": {
             "type": "string"
           },
@@ -109,6 +115,16 @@
             "type": [
               "object",
               "null"
+            ]
+          },
+          "section": {
+            "enum": [
+              "needs_you",
+              "stuck",
+              "running",
+              "waiting",
+              "ready",
+              "done"
             ]
           },
           "source": {
@@ -141,6 +157,15 @@
               "string",
               "null"
             ]
+          },
+          "view": {
+            "type": "object"
+          },
+          "wait_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -168,6 +193,12 @@
     },
     "computed_at": {
       "type": "number"
+    },
+    "groups": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
     },
     "header": {
       "additionalProperties": false,
@@ -323,6 +354,15 @@
       "minimum": 0,
       "type": "integer"
     },
+    "sections": {
+      "additionalProperties": {
+        "items": {
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "type": "object"
+    },
     "session": {
       "additionalProperties": false,
       "properties": {
@@ -355,6 +395,9 @@
         "processes",
         "subagents"
       ],
+      "type": "object"
+    },
+    "settlement": {
       "type": "object"
     },
     "sources": {

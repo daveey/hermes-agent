@@ -9,6 +9,10 @@
   ],
   "groups": [
     {
+      "source": "SessionState canonical read-only request providers",
+      "entries": ["hermes_session_state_requests:register_request_provider"]
+    },
+    {
       "source": "certified read-only Kanban settlement generations (caller-owned SQLite snapshot)",
       "entries": [
         "hermes_cli.kanban_task_change:changed_since",

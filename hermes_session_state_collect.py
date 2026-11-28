@@ -17,7 +17,8 @@ from typing import Any, Iterable
 
 MAX_CLOSURE = 200  # dependency-closure cards per lineage
 MAX_DEPTH = 8
-_ROW_FIELDS = ("id", "title", "status", "assignee", "block_kind", "human_request", "current_run_id", "session_id")
+_ROW_FIELDS = ("id", "title", "status", "assignee", "block_kind", "human_request", "current_run_id", "session_id",
+               "awaiting", "created_at", "started_at", "completed_at", "ready_since", "result")
 _BLOCKING = frozenset({"blocked", "triage"})
 
 
@@ -130,7 +131,11 @@ def collect(db: Any, tip: str, *, trigger: str = "manual", concluding: frozenset
     dependency_graph = collect_graph(list(parts.get("card_rows") or ()), paths,
                                      str(parts["identity"].get("gateway") or "local"))
     errors.update(dependency_graph["errors"])
+    from hermes_session_state_requests import collect_requests
+
+    requests, request_errors = collect_requests(Path(db.db_path).parent, tip, parts['ids'], parts['identity'])
+    errors.update(request_errors)
     stored_status = (stored or {}).get("status") if isinstance(stored, dict) else None
     return {"tip": tip, "lineage": lineage_of(parts["identity"], tip), "parts": parts,
             "errors": errors, "stored_status": stored_status if isinstance(stored_status, dict) else None,
-            "trigger": trigger, "dependency_graph": dependency_graph}
+            "trigger": trigger, "dependency_graph": dependency_graph, "requests": requests}

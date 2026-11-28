@@ -76,7 +76,7 @@ def test_dependency_closure_parents_are_indexed_and_shown(store, board):
     assert obj["cards"][f"default/{child}"]["parents"] == [f"default/{parent}"]
     assert obj["cards"][f"default/{parent}"]["linked"] is False
     assert store.lineages_for_card(f"default/{parent}") == ["chat"]
-    assert obj["header"]["counts"]["waiting"] == 1  # closure-only cards are shown, not counted
+    assert obj["header"]["counts"]["waiting"] == 1, obj  # closure-only cards are shown, not counted
 
 
 def test_unknown_session_is_none_and_not_persisted(store):
