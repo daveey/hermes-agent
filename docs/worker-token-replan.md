@@ -38,6 +38,11 @@ policy are also exempt from new nonconvergence replans: each activation settles 
 not the listener's lifetime goal. This classification does not assert probe liveness or grant a
 wake/custody exemption; existing exact-command and observed-custody checks still govern those.
 Already-created replan prerequisites remain binding and their completed handoff is still applied.
+The registration must be present in the effective config on HOME and every executor that may
+claim the listener: HOME checks before creating a prerequisite, while each executor checks again
+before admission. A missing executor registration fails closed as `auto_replan_prerequisite`,
+even when HOME correctly creates no prerequisite; restore the same validated registration on
+that executor through normal config distribution, rather than bypassing admission.
 Removing the registration restores normal convergence counting without resetting run history.
 `max_retries` may raise the convergence threshold; an authenticated release's finite additional-run
 mandate also raises it rather than being discarded. Existing no-progress, spend, containment,
