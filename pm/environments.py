@@ -581,6 +581,17 @@ def activate_dependencies(project_root: Path) -> None:
     A process with no extension selection keeps its original launch contract.
     Already-running processes are never switched after a dependency install.
     """
+    from pm.activation_receipt import begin, finish
+
+    sequence = begin()
+    outcome, selected = "failed", None
+    try:
+        outcome, selected = _activate_dependencies(project_root)
+    finally:
+        finish(sequence, outcome, selected)
+
+
+def _activate_dependencies(project_root: Path) -> tuple[str, Path | None]:
     import sys
 
     state = install_state_dir(project_root)
@@ -601,17 +612,17 @@ def activate_dependencies(project_root: Path) -> None:
                     release()
                     environment, release = current, lease_generation(current)
                 if not site_packages(environment).is_dir() and not runtime_facts_path(project_root).is_file():
-                    return
+                    return "selection_without_site_packages", None
     else:
         # Sealed payloads still select once, before imports.
         # Never consult VIRTUAL_ENV: it can describe the invoking shell's Python.
         environment = payload_venv(project_root)
         if environment is not None and not site_packages(environment).is_dir():
-            return  # External/Nix interpreter owns its original sys.path.
+            return "external_environment", None  # External/Nix owns its original sys.path.
     if environment is None:
         environment = _require_own_dependencies(project_root)
         if environment is None:
-            return
+            return "original_environment", None
     selected = site_packages(environment)
     if not selected.is_dir():
         raise RuntimeError(f"dependency environment has no site-packages: {selected}")
@@ -649,6 +660,7 @@ def activate_dependencies(project_root: Path) -> None:
     prefix = [str(path) for path in directories if path.is_dir()]
     if prefix:
         os.environ["PATH"] = os.pathsep.join([*prefix, os.environ.get("PATH", "")])
+    return "activated", selected
 
 
 def activation_environment(project_root: Path) -> dict[str, str]:

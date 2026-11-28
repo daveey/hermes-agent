@@ -560,6 +560,12 @@ def should_require_dashboard_auth(
     return should_require_auth(host) or public_hosts_engage_gate(trusted_public_hosts)
 
 
+from hermes_cli.runtime_evidence import get_runtime_evidence, session_boot_middleware
+
+app.add_api_route("/api/runtime/evidence", get_runtime_evidence, methods=["GET"])
+app.middleware("http")(session_boot_middleware)
+
+
 @app.middleware("http")
 async def host_header_middleware(request: Request, call_next):
     """Reject requests whose Host header doesn't match the bound interface (DNS rebinding, GHSA-ppp5-vxwm-4cf7)."""
