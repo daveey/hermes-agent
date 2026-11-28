@@ -21,9 +21,9 @@ _trace: ContextVar[TurnTrace | None] = ContextVar('conversational_turn_trace', d
 
 def admit_trace(params):
     """Validate optional opaque IDs, preserving payload identity for exact retries."""
-    if 'latency_trace' not in params:
+    value = params.get('latency_trace')
+    if value is None:
         return {}
-    value = params['latency_trace']
     if not isinstance(value, dict) or set(value) != {'trace_id', 'root_span_id'}:
         raise ValueError('invalid latency trace')
     for key, size in (('trace_id', 32), ('root_span_id', 16)):

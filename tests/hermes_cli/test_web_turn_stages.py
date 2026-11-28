@@ -13,6 +13,7 @@ IDS = {'trace_id': 'a'*32, 'root_span_id': 'b'*16}
 
 def test_optional_trace_validation_is_closed_and_identifier_only():
     assert stages.admit_trace({}) == {}
+    assert stages.admit_trace({'latency_trace': None}) == {}
     assert stages.admit_trace({'latency_trace': IDS}) == {'latency_trace': IDS}
     for value in ({}, {**IDS, 'body': 'secret'}, {**IDS, 'trace_id': '0'*32},
                   {**IDS, 'root_span_id': 'b'*15}, {'trace_id': 'A'*32, 'root_span_id': 'b'*16}):
