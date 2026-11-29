@@ -160,6 +160,12 @@ def diagnostic_module_cut(ledger, *, deadline):
 
 def _retain_opaque(ledger, name, value, *, deadline, validated=False):
     from hermes_cli import code_attestation as ca
+    with ca.InventoryObservation(ledger, deadline=deadline, enabled=False):
+        return _retain_opaque_locked(ledger, name, value, deadline=deadline, validated=validated)
+
+
+def _retain_opaque_locked(ledger, name, value, *, deadline, validated=False):
+    from hermes_cli import code_attestation as ca
     ledger._check_opaque_state()
     if not validated:
         _validate_opaque_state(ledger, deadline=deadline)
@@ -218,15 +224,21 @@ def _validate_append(ledger, name, serial, row, bucket, deadline):
 
 
 def observe_opaque_bindings(ledger, cut, *, deadline, strict=False):
+    from hermes_cli import code_attestation as ca
+    with ca.InventoryObservation(ledger, deadline=deadline, enabled=False):
+        return _observe_opaque_bindings_locked(ledger, cut, deadline=deadline, strict=strict)
+
+
+def _observe_opaque_bindings_locked(ledger, cut, *, deadline, strict=False):
     _validate_opaque_state(ledger, deadline=deadline)
     retained = _retained_modules(ledger, deadline=deadline)
     for (name, _), (value, _) in retained.items():
         if value is not None and not issubclass(type(value), ModuleType):
-            _retain_opaque(ledger, name, value, deadline=deadline, validated=True)
+            _retain_opaque_locked(ledger, name, value, deadline=deadline, validated=True)
     for name, value in cut:
         _name_preflight(name, deadline)
         if value is not None and not issubclass(type(value), ModuleType):
-            _retain_opaque(ledger, name, value, deadline=deadline, validated=True)
+            _retain_opaque_locked(ledger, name, value, deadline=deadline, validated=True)
     _validate_opaque_state(ledger, deadline=deadline)
     if strict and ledger._opaque_modules:
         raise ValueError('opaque_module_unattested')
@@ -249,6 +261,12 @@ def _metadata_error(reason):
 
 
 def inventory_modules(ledger, *, deadline=None, progress=None):
+    from hermes_cli import code_attestation as ca
+    with ca.InventoryObservation(ledger, deadline=deadline, enabled=False):
+        return _inventory_modules_locked(ledger, deadline=deadline, progress=progress)
+
+
+def _inventory_modules_locked(ledger, *, deadline=None, progress=None):
     from hermes_cli import code_attestation as ca
     completed = 0
     if progress is not None:

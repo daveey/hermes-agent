@@ -66,8 +66,15 @@ def test_reason_retained_runtime_mutation(monkeypatch):
 
 
 @pytest.mark.parametrize('name', [None, 1, metadata.HostileString('ordinary')])
-def test_reason_snapshot_nonexact_name(name):
-    ledger = SimpleNamespace(_modules={}, _module_snapshot=lambda: [(name, None)])
+def test_reason_snapshot_nonexact_name(name, monkeypatch):
+    from tests.hermes_cli.test_code_attestation_opaque import ledger as make_ledger
+    ledger = make_ledger()
+    # Insert the original hostile key, then restore its rejecting hash before
+    # inventory: no callback is permitted during the actual operation.
+    with monkeypatch.context() as setup:
+        setup.setattr(metadata.HostileString, '__hash__', str.__hash__)
+        cut = {name: None}
+    monkeypatch.setattr(inv, 'sys', SimpleNamespace(modules=cut))
     refusal('snapshot_name', lambda: inv.inventory_modules(ledger))
 
 

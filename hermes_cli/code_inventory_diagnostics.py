@@ -55,13 +55,18 @@ def _resolve_inventory_helper(ledger):
 
 
 def _strict_cut(ledger, helper, deadline, prepared=None):
+    from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
     cut = helper.diagnostic_module_cut(ledger, deadline=deadline)
     helper.observe_opaque_bindings(ledger, cut, deadline=deadline, strict=True)
     if prepared is not None:
         if type(prepared) is not dict:
             raise ValueError('module_inventory_unavailable')
+        if len(prepared) > MAX_UNITS:
+            ledger.mark_unknown('module-inventory-limit')
+            raise ValueError('module_inventory_limit')
         history = []
         for key, item in dict.items(prepared):
+            _check_inventory_deadline(deadline)
             if (type(key) is not tuple or len(key) != 2 or type(key[0]) is not str
                     or type(key[1]) is not int or type(item) is not tuple or len(item) != 3):
                 raise ValueError('module_inventory_unavailable')
@@ -168,8 +173,15 @@ class InventoryDiagnostics:
 
 
 def inventory_modules(ledger, *, deadline=None, diagnostics=None, prepared=None):
-    from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
+    # Resolve audited code before taking the same lock used by public readers.
     helper = _resolve_inventory_helper(ledger)
+    with InventoryObservation(ledger, deadline=deadline, enabled=False):
+        return _inventory_modules_locked(ledger, helper, deadline=deadline,
+                                         diagnostics=diagnostics, prepared=prepared)
+
+
+def _inventory_modules_locked(ledger, helper, *, deadline=None, diagnostics=None, prepared=None):
+    from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
     cut = _strict_cut(ledger, helper, deadline, prepared)
 
     if diagnostics is not None:

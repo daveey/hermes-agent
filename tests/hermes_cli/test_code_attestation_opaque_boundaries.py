@@ -108,6 +108,43 @@ def test_actual_append_publication_faults_are_sticky(monkeypatch, boundary, erro
         inv.inventory_modules(a)
 
 
+@pytest.mark.parametrize('entry', ['retain', 'observe', 'diagnostic', 'ordinary'])
+def test_direct_append_holds_existing_ledger_lock(monkeypatch, entry):
+    a = ledger()
+    monkeypatch.setattr(inv, 'sys', SimpleNamespace(modules={'x': Hostile()}))
+    monkeypatch.setattr(ordinary, '_inventory_helper', inv)
+    original = a.mark_unknown
+    observed = []
+
+    def checked(reason):
+        observed.append(a._lock._is_owned())
+        return original(reason)
+
+    a.mark_unknown = checked
+    if entry == 'retain':
+        inv._retain_opaque(a, 'x', Hostile(), deadline=None)
+    elif entry == 'observe':
+        inv.observe_opaque_bindings(a, (('x', Hostile()),), deadline=None)
+    elif entry == 'diagnostic':
+        inv.inventory_modules(a)
+    else:
+        with pytest.raises(ValueError, match='opaque_module_unattested'):
+            ordinary.inventory_modules(a)
+    assert observed and all(observed)
+    assert not a._lock._is_owned()
+
+
+def test_prepared_overflow_refuses_before_iterating_history(monkeypatch):
+    a = ledger()
+    monkeypatch.setattr(inv, 'sys', SimpleNamespace(modules={}))
+    monkeypatch.setattr(ordinary, '_inventory_helper', inv)
+    # Valid first entries avoid a shape predicate hiding the missing count bound.
+    prepared = {(str(n), n): (None, None, None) for n in range(ca.MAX_UNITS + 1)}
+    with pytest.raises(ValueError, match='module_inventory_limit'):
+        ordinary.inventory_modules(a, prepared=prepared)
+    assert 'module-inventory-limit' in a._blocking_unknowns
+
+
 def test_no_opaque_id_audit_event(monkeypatch):
     import builtins
     a, value = ledger(), Hostile()

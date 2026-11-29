@@ -26,13 +26,16 @@ FIXTURE = r'''
             return namespace
 
         base = set(a.unknowns())  # what this bare fixture boot latches before any module runs
+        # The first reader audits its lazy inventory helpers. Preserve those
+        # receipts and measure only subsequent workload additions, never clear.
+        baseline_units = len(a.executed_units())
 
         def new_unknowns():
             return sorted(set(a.unknowns()) - base)
 
         def ledger():
             units = sorted((u['component'], u['source_sha256'], u['filename'], u.get('generator') or '')
-                           for u in a.executed_units())
+                           for u in a.executed_units()[baseline_units:])
             return {'units': units, 'unknowns': new_unknowns()}
 '''
 
@@ -52,7 +55,7 @@ def test_deferred_ledger_equals_the_inline_ledger(tmp_path):
         spaces.append(load(outside / 'stray.py', stray))
         assert spaces[1]['Value']().number == 7
         owed = len(a._pending)
-        early = len(a._units)
+        early = len(a._units) - baseline_units
         print(json.dumps(dict(ledger(), owed=owed, early=early, left=len(a._pending))))
     '''
     inline = _run(tmp_path, 'inline', body, defer=False)
@@ -77,7 +80,7 @@ def test_deferred_comparison_still_refuses_forged_and_changed_code(tmp_path):
         exec(compile(sources['data.py'], str(p / 'data.py'), 'exec'), {'__name__': 'fixture_data'})
         (p / 'data.py').write_bytes(sources['data.py'] + b'# changed before the comparison\n')
         print(json.dumps({'first': first, 'second': list(a.unknowns()),
-                          'units': len(a.executed_units())}))
+                          'units': len(a.executed_units()) - baseline_units}))
     ''', defer=True)
     assert any(x.startswith('executed-code-mismatch:') for x in result['first'])
     # Source that changed between execution and comparison is unknown, never trusted.
@@ -90,7 +93,7 @@ def test_identity_read_settles_only_the_owning_module(tmp_path):
         plain = load(p / 'plain.py', sources['plain.py'])
         data = load(p / 'data.py', sources['data.py'])
         ok = a.attest_code(plain['work'].__code__)
-        units = [u['filename'] for u in a._units]
+        units = [u['filename'] for u in a._units[baseline_units:]]
         generated = a.attest_code(data['Value'].__init__.__code__)
         forged = a.attest_code(plain['work'].__code__.replace(co_name='other'))
         print(json.dumps({'ok': ok, 'units': units, 'generated': generated, 'forged': forged,
@@ -146,7 +149,7 @@ def test_backlog_is_bounded(tmp_path):
         for index in range(12):
             load(p / 'plain.py', sources['plain.py'])
             peak = max(peak, len(a._pending))
-        print(json.dumps({'peak': peak, 'units': len(a.executed_units()), 'unknowns': new_unknowns()}))
+        print(json.dumps({'peak': peak, 'units': len(a.executed_units()) - baseline_units, 'unknowns': new_unknowns()}))
     ''', defer=True)
     assert result['peak'] <= 4 and result['units'] == 12 and result['unknowns'] == []
 

@@ -427,7 +427,11 @@ def cpu_microfixture(tmp_path):
         a.install_stdlib_generators()
         code = compile(source, str(f), 'exec')
         setup_cpu = time.process_time() - probe_cpu_start
+        # Keep first-reader audited helper work inside measured phase CPU while
+        # reporting the workload's receipt delta, without deleting boot receipts.
         phase_start = time.process_time()
+        a.unknowns()
+        baseline_units = len(a.executed_units())
         for index in range(300):
             exec(code, {})
             if index % 10 == 0:
@@ -450,7 +454,7 @@ def cpu_microfixture(tmp_path):
             'total_included_cpu_s': self_cpu + child.ru_utime + child.ru_stime,
             'wall_s': time.perf_counter() - probe_wall_start,
             'execs': 300, 'fresh_imports': 30, 'interpreter_checks': 300, 'snapshots': 101,
-            'units': len(units), 'unknowns': unknowns,
+            'units': len(units) - baseline_units, 'unknowns': unknowns,
             'cache_entries': len(a._source_cache), 'cache_bytes': a._cache_bytes}))
     ''')
 
@@ -489,8 +493,20 @@ def test_snapshot_inventory_is_bounded_and_invalidates_generation(tmp_path):
         a.unknowns()
         assert a.generation() == stable
         ca.MAX_UNITS = 4
-        a.unknowns()
-        assert 'module-inventory-limit' in a.unknowns()
+        try:
+            a.unknowns()
+        except ValueError as exc:
+            assert str(exc) == 'module_inventory_limit'
+        else:
+            raise AssertionError('oversized cut returned a truncated success')
+        assert 'module-inventory-limit' in a._unknown
+        assert 'module-inventory-limit' in a._blocking_unknowns
+        try:
+            a.latched_unknowns()
+        except ValueError as exc:
+            assert str(exc) == 'opaque_state_unavailable'
+        else:
+            raise AssertionError('poisoned cut became readable')
         print(json.dumps(True))
     ''')
     assert result is True

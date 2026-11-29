@@ -20,6 +20,7 @@ def test_unknown_generator_retains_refusal_with_verified_source_attribution(tmp_
     data = helpers.run(tmp_path, SOURCE + textwrap.dedent(r'''
         dist('attrs', {'emitter.py': SOURCE})
         BASE = set(a.unknowns())
+        baseline_units = a.executed_units()
         activate()
         import emitter
         assert emitter.value() == 42
@@ -29,7 +30,7 @@ def test_unknown_generator_retains_refusal_with_verified_source_attribution(tmp_
         receipts = a.dependency_receipts()
         assert a.generation() == before
         print(json.dumps({'new': new(), 'sources': receipts['unknown_producer_sources'],
-                          'gen': generated(), 'core': a.executed_units(),
+                          'gen': generated(), 'core': a.executed_units()[len(baseline_units):],
                           'source_sha256': hashlib.sha256(SOURCE).hexdigest()}))
     '''))
     reason = 'unrooted-exec:<attrs generated>'

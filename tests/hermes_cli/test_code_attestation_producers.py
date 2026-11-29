@@ -108,6 +108,7 @@ def test_typing_inspection_producers_receipted_with_dependency_origin(tmp_path):
     result = run(tmp_path, r"""
         dist('typing_inspection', PKG)
         BASE = set(a.unknowns())
+        baseline_units = a.executed_units()
         activate()
         import typing_inspection.typing_objects as t
         import typing
@@ -116,7 +117,7 @@ def test_typing_inspection_producers_receipted_with_dependency_origin(tmp_path):
             pass
         assert t.is_generic(Box()) is True and t.is_generic(object()) is False
         units = generated()
-        print(json.dumps({'new': new(), 'units': units, 'core': a.executed_units(),
+        print(json.dumps({'new': new(), 'units': units, 'core': a.executed_units()[len(baseline_units):],
                           'trust': a.dependency_receipts()['trust']}))
     """)
     assert result["new"] == []
