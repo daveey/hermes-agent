@@ -64,21 +64,32 @@ runtime user. Unprivileged processes never populate or refresh it.
 
 ## Kanban integrity schedule
 
-Cold connects run a fresh SQLite structural check. With no recent full-check
-verdict, they run `integrity_check` as before; otherwise they run
-`quick_check(1)`. The scheduling hint is `<db>.integrity-v1.json`, separate from
+Cold connects reuse a scanned snapshot only if the main database, WAL and
+rollback journal all have exactly the same device, inode, size, mtime_ns and
+ctime_ns (including sidecar absence). No file is opened for these stat probes,
+so they cannot drop SQLite's POSIX locks. mtime restoration alone cannot conceal
+a same-inode write because ctime changes. A verdict is published only if these
+stamps are identical before and after the SQLite scan; concurrent writes
+withhold unchanged-snapshot reuse. Any changed or unreadable stamp falls back
+to a scan. With no recent full-check verdict, connects run `integrity_check`
+as before; otherwise they run `quick_check(1)`. The hint is
+`<db>.integrity-v1.json`, separate from
 the retired hot-patch marker. It binds the device/inode and full-check **start**
 time; a read never extends the ten-minute deadline. Replaced files, expired or
 future timestamps, malformed or writable markers and stranded WAL views miss.
+Quick checks may refresh the snapshot stamp but never the full-check deadline.
 Concurrent cold misses may do redundant full checks, not delay each other behind
 the schema lock. A changed file identity during a probe cannot publish a verdict.
 
 `quick_check` does not check index/table correspondence or UNIQUE consistency:
 index-only corruption is checked on the next full probe (at most ten minutes of
 cold-connect traffic), not represented as freshly checked on every connect.
-Structural damage is still checked immediately, including corruption rewritten
-in-place under the same inode. The marker is a same-user scheduling hint, not a
-security trust root; it cannot suppress the fresh structural scan. Suspicions
+Structural damage in changed generations is still checked immediately,
+including corruption rewritten in-place under the same inode with restored
+mtime. The marker is a same-user scheduling hint, not a security trust root;
+it does not protect a database from its own writer deliberately forging the
+marker. It cannot make changed generation stamps match an older snapshot.
+Suspicions
 still take the original locked full-check, independent-process confirmation,
 backup-before-REINDEX and quarantine paths. Transient SQLite I/O/locking errors
 are not called corruption. Already-initialized same-process connections retain
