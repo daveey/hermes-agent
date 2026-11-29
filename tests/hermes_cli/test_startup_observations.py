@@ -111,7 +111,9 @@ def test_enabled_consumers_record_before_start_effects(registry, monkeypatch, si
         else:
             asyncio.run(run())
     rows = {row['site']: row for row in observations.snapshot()['sites']}
-    assert rows[site] == {'site': site, 'policy': True, 'eligible': True, 'decision_count': 1}
+    assert {key: rows[site][key] for key in ('site', 'policy', 'eligible', 'decision_count')} == {
+        'site': site, 'policy': True, 'eligible': True, 'decision_count': 1}
+    assert rows[site]['evaluation_count'] == 1
     assert all(row['decision_count'] == 0 for name, row in rows.items() if name != site)
 
 

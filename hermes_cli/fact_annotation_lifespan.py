@@ -12,10 +12,8 @@ async def lifespan(app):
         raise RuntimeError('annotation startup custody retained')
     # Opt in until asynchronous activation can guarantee non-blocking serve.
     # health: allow HX002 -- creator-defined rollback switch, never a credential
-    enabled = os.environ.get('HERMES_FACTS_ANNOTATION', '0').strip().lower() not in ('0', 'off', 'false', 'no')
     from hermes_cli import startup_observations
-    eligible = enabled and sys.platform.startswith('linux')
-    startup_observations.decision('annotation', enabled, eligible)
+    _enabled, eligible = startup_observations.evaluate('annotation', os.environ, platform=sys.platform)
     if not eligible:
         yield
         return

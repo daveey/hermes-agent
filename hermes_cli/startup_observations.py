@@ -8,7 +8,17 @@ import os
 import sys
 import threading
 
-SITES = ('annotation', 'board', 'links', 'tree', 'sessions_early', 'sessions_native')
+SPECS = {
+    'annotation': ('HERMES_FACTS_ANNOTATION', '0', True),
+    'board': ('HERMES_FACTS_BOARD', '1', True),
+    'links': ('HERMES_FACTS_LINKS', '1', False),
+    'tree': ('HERMES_FACTS_BOARD', '1', True),
+    'sessions_early': ('HERMES_FACTS_SESSIONS', '1', True),
+    'sessions_native': ('HERMES_FACTS_SESSIONS', '1', True),
+}
+SITES = tuple(SPECS)
+_OFF = ('0', 'off', 'false', 'no')
+_MISSING = object()
 
 
 def _supported():
@@ -31,7 +41,11 @@ class Registry:
         self._loss = False
         self._invalid = False
         self._rows = {site: {'site': site, 'policy': None, 'eligible': None,
-                             'decision_count': 0} for site in SITES}
+                             'decision_count': 0, 'evaluation_count': 0,
+                             'input_key': None, 'input_present': None,
+                             'default_used': None, 'default_policy': None,
+                             'normalized_category': None, 'linux_gate': None,
+                             'headless_gate': None} for site in SITES}
 
     def _refusal(self):
         if self._pid != os.getpid():
@@ -41,6 +55,39 @@ class Registry:
         return None
 
     def decision(self, site, policy, eligible):
+        return self._record(site, policy, eligible, None)
+
+    def evaluate(self, site, environ, *, platform=None, headless=True):
+        """Consume the branch input once; retain categories, never its value.
+
+        Observation refusal cannot change the existing startup branch. Shared
+        keys are evaluated separately at each real consumer's startup phase.
+        """
+        if type(site) is not str or site not in SPECS:
+            raise ValueError('unknown fixed startup site')
+        key, default, needs_linux = SPECS[site]
+        if needs_linux and type(platform) is not str:
+            raise TypeError('platform must be string')
+        raw = environ.get(key, _MISSING)
+        present = raw is not _MISSING
+        if not present:
+            raw = default
+        policy = raw.strip().lower() not in _OFF
+        del raw
+        linux = platform.startswith('linux') if needs_linux else None
+        headless_gate = bool(headless) if site == 'sessions_early' else None
+        eligible = policy and (not needs_linux or linux)
+        if site == 'sessions_early':
+            eligible = headless_gate and eligible
+        receipt = {'input_key': key, 'input_present': present, 'default_used': not present,
+                   'default_policy': default not in _OFF,
+                   'normalized_category': 'other_enabled' if policy else 'explicit_off',
+                   'linux_gate': linux, 'headless_gate': headless_gate,
+                   'evaluation_count': 1}
+        self._record(site, policy, eligible, receipt)
+        return policy, eligible
+
+    def _record(self, site, policy, eligible, receipt):
         if self._refusal() is not None:
             return False
         if not self._lock.acquire(blocking=False):
@@ -55,6 +102,8 @@ class Registry:
                 self._invalid = True
                 return False
             self._rows[site].update(policy=policy, eligible=eligible, decision_count=1)
+            if receipt is not None:
+                self._rows[site].update(receipt)
             return True
         finally:
             self._lock.release()
@@ -83,6 +132,10 @@ _registry = Registry()
 
 def decision(site, policy, eligible):
     return _registry.decision(site, policy, eligible)
+
+
+def evaluate(site, environ, *, platform=None, headless=True):
+    return _registry.evaluate(site, environ, platform=platform, headless=headless)
 
 
 def snapshot():

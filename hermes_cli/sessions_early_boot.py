@@ -191,10 +191,9 @@ _HANDLER_CODE = _ExitSignals.handler.__code__
 def early_sessions(*, headless, isolated):
     # Preserve legacy/embedded/non-Linux ordering and the supported rollback.
     # health: allow HX002 -- creator-defined startup switch, not a credential
-    enabled = os.environ.get('HERMES_FACTS_SESSIONS', '1').strip().lower() not in ('0', 'off', 'false', 'no')
     from hermes_cli import startup_observations
-    eligible = bool(headless) and enabled and sys.platform.startswith('linux')
-    startup_observations.decision('sessions_early', enabled, eligible)
+    _enabled, eligible = startup_observations.evaluate(
+        'sessions_early', os.environ, platform=sys.platform, headless=headless)
     if not eligible:
         yield None
         return
