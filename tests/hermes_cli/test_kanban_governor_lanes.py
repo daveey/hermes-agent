@@ -106,3 +106,44 @@ def test_observed_open_work_never_claims_empty_or_global_pass(source, monkeypatc
     assert result['idle_total'] is None and result['task_charges'] is None
     assert result['globals'] == [] and result['cards'] == {}
     assert result['observation']['rule_observations'] == {'unassigned': {'open': {'verdict': 'pass'}}}
+
+
+@pytest.mark.parametrize('field,value', [
+    ('board', 'foreign'), ('path', '/foreign/kanban.db'), ('inode', [-1, -1]),
+])
+def test_consumer_rejects_each_native_binding_field(source, monkeypatch, field, value):
+    _, path, hub = source
+    prepared = lanes.prepare(path, board='default', hub=hub, now=1000)
+    monkeypatch.setattr(obs.time, 'time', lambda: 1001)
+    qualified = deepcopy(prepared.qualified)
+    qualified['binding'][field] = value
+    corrupt = lanes.Prepared(prepared.document, qualified)
+    with view(path) as (conn, evidence):
+        with pytest.raises(ValueError, match='no longer matches'):
+            lanes.in_view(conn, evidence, corrupt, board='default')
+
+
+def test_consumer_cannot_extend_fixed_prepared_lifetime(source, monkeypatch):
+    _, path, hub = source
+    prepared = lanes.prepare(path, board='default', hub=hub, now=1000)
+    qualified = deepcopy(prepared.qualified)
+    qualified['expires_at'] = 9000
+    monkeypatch.setattr(obs.time, 'time', lambda: 1181)
+    corrupt = lanes.Prepared(prepared.document, qualified)
+    with view(path) as (conn, evidence):
+        with pytest.raises(ValueError, match='stale|malformed'):
+            lanes.in_view(conn, evidence, corrupt, board='default')
+
+
+@pytest.mark.parametrize('status', ['done', 'archived'])
+def test_terminal_rows_are_exhaustive_empty_task_work(source, monkeypatch, status):
+    db, path, hub = source
+    db.execute('INSERT INTO tasks VALUES(?,?,?,NULL)', ('closed', status, 'worker'))
+    prepared = lanes.prepare(path, board='default', hub=hub, now=1000)
+    monkeypatch.setattr(obs.time, 'time', lambda: 1001)
+    with view(path) as (conn, evidence):
+        result = lanes.in_view(conn, evidence, prepared, board='default')
+    assert result['available'] is True and result['kind'] == 'no_open_work'
+    assert result['idle_total'] == result['task_charges'] == 0
+    assert result['observation']['task_count'] == 1
+    assert result['observation']['open_count'] == 0
