@@ -86,7 +86,8 @@ def next_record(prev: Optional[dict], poll: dict, *, now: float, every: Any, ada
             "detail": str(poll.get("detail") or "")[:300], "url": poll.get("url") or None,
             "observed_at": float(now), "next_due_at": float(now) + wait, "retry_after": retry_after,
             "consecutive_failures": streak, "every": interval, "jitter": factor,
-            "failing_since": since or (float(now) if trouble else None)}
+            "failing_since": since or (float(now) if trouble else None),
+            **({"checks": poll["checks"]} if "checks" in poll else {})}
 
 
 def jitter_factor(rand: Any) -> float:
@@ -97,7 +98,8 @@ def jitter_factor(rand: Any) -> float:
 def _external(rec: Optional[dict], *, health: str, job: str, reason: str, adapter: str, service_name: str) -> dict:
     return {"service": service_name, "adapter": adapter, "job": job, "health": health, "reason": reason,
             "url": (rec or {}).get("url") or None,
-            "observed_at": (rec or {}).get("observed_at"), "next_due_at": (rec or {}).get("next_due_at")}
+            "observed_at": (rec or {}).get("observed_at"), "next_due_at": (rec or {}).get("next_due_at"),
+            **({"checks": rec["checks"]} if rec is not None and "checks" in rec else {})}
 
 
 def _out(state: str, health: str, job: str, reason: str, rec: Optional[dict], adapter: str, service_name: str,

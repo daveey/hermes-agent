@@ -98,6 +98,29 @@ def _conclusion_job(conclusion: Optional[str]) -> str:
     return "unknown"
 
 
+def _check_counts(items: list) -> dict:
+    """Optional meter from observed jobs/checks/runs, never evidence for a wait verdict.
+
+    Unknown conclusions remain outstanding rather than implying success. Empty reads publish no meter.
+    """
+    counts = {"total": 0, "passed": 0, "failed": 0, "running": 0}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        counts["total"] += 1
+        conclusion = item.get("conclusion")
+        if item.get("status") != "completed":
+            bucket = "running"
+        elif conclusion in ("success", "neutral", "skipped"):
+            bucket = "passed"
+        elif conclusion in (*_FAILED, "cancelled", "stale"):
+            bucket = "failed"
+        else:
+            bucket = "running"
+        counts[bucket] += 1
+    return {"checks": counts} if counts["total"] else {}
+
+
 def _run_job(jobs: list, repo: str, run_id: str, fetch_run: Optional[Callable],
              seen: Optional[dict] = None) -> tuple[str, str]:
     """``(job state, detail)`` of a run from its listed jobs; the run's own read decides a finished or empty one
@@ -154,10 +177,11 @@ def _poll_run(ref, hint, now, fetch, fetch_runners, fetch_run, deadline) -> Watc
     if p.state == "unknown":
         return Watched(None, p, "github_run", scope) if p.deferred else _failed(p, "github_run", scope)
     url = f"https://github.com/{p.repo}/actions/runs/{p.run_id}"
+    counts = _check_counts((seen.get("jobs") or {}).get("jobs") or [])
     if p.state in (kcp.NOT_STARTING, kcp.BUSY):
         detail = kcp.describe(p) if p.state == kcp.NOT_STARTING else p.detail
         return Watched({"job": "queued", "service": "degraded", "detail": detail[:DETAIL_MAX], "url": url,
-                        "retry_after": None}, p, "github_run", scope)
+                        "retry_after": None, **counts}, p, "github_run", scope)
     try:
         jobs = (seen.get("jobs") or {}).get("jobs") or []
         job, detail = _run_job(jobs, p.repo, p.run_id, fetch_run, seen)
@@ -169,7 +193,7 @@ def _poll_run(ref, hint, now, fetch, fetch_runners, fetch_run, deadline) -> Watc
                        "github_run", scope)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         return _failed(kcp.Progress("unknown", p.repo, p.run_id, detail=str(exc)), "github_run", scope)
-    return Watched({"job": job, "service": "ok", "detail": detail, "url": url, "retry_after": None}, p,
+    return Watched({"job": job, "service": "ok", "detail": detail, "url": url, "retry_after": None, **counts}, p,
                    "github_run", scope, head_sha=_head_sha(seen.get("run"), jobs))
 
 
@@ -231,7 +255,7 @@ def poll_commit(repo: str, sha: str, from_run: int, *, fetch: Optional[kcp.Fetch
     detail = f"commit {sha[:10]}: {len(summary)} workflow run(s){left}"
     return Watched({"job": job, "service": "ok", "detail": detail, "url": f"https://github.com/{repo}/commit/{sha}",
                     "retry_after": None, "runs": summary, "pending_runs": pending, "head_sha": sha,
-                    "from_run": int(from_run)}, p, "github_run", repo, head_sha=sha)
+                    "from_run": int(from_run), **_check_counts(summary)}, p, "github_run", repo, head_sha=sha)
 
 
 def _poll_pr(ref, hint, parked_at, now, fetch, fetch_runners, deadline, api=None) -> Watched:
@@ -258,7 +282,9 @@ def _poll_pr(ref, hint, parked_at, now, fetch, fetch_runners, deadline, api=None
         if sha and not head.startswith(sha.lower()):
             return Watched({"job": "unknown", "service": "ok", "detail": f"head moved off {sha[:10]}", "url": url,
                             "retry_after": None}, p, "github_pr_checks", repo)
-        job, detail = _pr_verdict(api, repo, head, str((pr.get("base") or {}).get("ref") or ""), now, deadline)
+        counts: dict = {}
+        job, detail = _pr_verdict(api, repo, head, str((pr.get("base") or {}).get("ref") or ""), now, deadline,
+                                  observed=counts)
     except kcp.OverBudget as exc:
         return Watched(None, kcp.Progress("unknown", repo, pr=number, detail=str(exc), deferred=True),
                        "github_pr_checks", repo)
@@ -268,7 +294,7 @@ def _poll_pr(ref, hint, parked_at, now, fetch, fetch_runners, deadline, api=None
         return _failed(kcp.Progress("unknown", repo, gh_missing=True, detail=str(exc)), "github_pr_checks", repo)
     except (OSError, RuntimeError, ValueError, AttributeError, subprocess.TimeoutExpired) as exc:
         return _failed(kcp.Progress("unknown", repo, detail=str(exc)), "github_pr_checks", repo)
-    return Watched({"job": job, "service": "ok", "detail": detail, "url": url, "retry_after": None}, p,
+    return Watched({"job": job, "service": "ok", "detail": detail, "url": url, "retry_after": None, **counts}, p,
                    "github_pr_checks", repo)
 
 
@@ -333,7 +359,7 @@ def required_checks(api: Callable[[str], dict], repo: str, base: str, deadline: 
 
 
 def _pr_verdict(api: Callable[[str], dict], repo: str, head: str, base: str, now: Optional[float],
-                deadline: Optional[float]) -> tuple[str, str]:
+                deadline: Optional[float], *, observed: Optional[dict] = None) -> tuple[str, str]:
     """``(job, detail)`` of a PR head's checks. Terminal only on evidence that nothing more is coming:
 
     * the base requires checks: every required check exists on the head and its newest attempt completed. One
@@ -357,6 +383,8 @@ def _pr_verdict(api: Callable[[str], dict], repo: str, head: str, base: str, now
     if required:
         _budget(deadline)
         checks = (api(f"repos/{repo}/commits/{head}/check-runs?per_page=100") or {}).get("check_runs") or []
+        if observed is not None:
+            observed.update(_check_counts(_newest(checks, lambda c: c.get("name"))))
         state: dict[str, Optional[str]] = {}
         for check in _newest(checks, lambda c: c.get("name")):
             if check.get("name") in required:
@@ -373,6 +401,8 @@ def _pr_verdict(api: Callable[[str], dict], repo: str, head: str, base: str, now
             return "running" if started else "queued", f"waiting on required check '{waiting[0]}'{more}"
         concl = list(state.values())
     else:
+        if observed is not None:
+            observed.update(_check_counts(runs))
         if not runs or (any(r.get("status") in _PENDING for r in runs) and not started):
             return "queued", "checks queued" if runs else "no checks started yet"
         if any(r.get("status") != "completed" for r in runs):
