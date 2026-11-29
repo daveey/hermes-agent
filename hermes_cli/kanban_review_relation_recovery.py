@@ -68,10 +68,9 @@ def _digest(data):
 def load(path, board):
     try:
         text = marker(path).read_text(encoding='utf-8-sig')
+        return _validate(json.loads(text, object_pairs_hook=_object), board)
     except FileNotFoundError:
         return None
-    try:
-        return _validate(json.loads(text, object_pairs_hook=_object), board)
     except (ValueError, RecursionError) as exc:
         raise reviews.ReviewRelationConflict('review rebuild checkpoint invalid') from exc
 

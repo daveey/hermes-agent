@@ -23,6 +23,32 @@ conn = fixtures.conn
 TABLES = fixtures.TABLES
 
 
+@pytest.mark.parametrize('payload', [b'\xff', b'{'])
+def test_corrupt_checkpoint_is_typed_and_sibling_progresses(home, monkeypatch, payload):
+    from hermes_cli import kanban_review_relation_recovery as recovery
+    from tests.hermes_cli.kanban_sync_fake_board import FakeService
+    path = client.shadow_path('bad')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recovery.marker(path).write_bytes(payload)
+    seen = []
+
+    def board(slug, dbpath, hub, gateway):
+        seen.append(slug)
+        if slug == 'bad':
+            with client._pulled_replica(slug, hub, gateway):
+                pytest.fail('corrupt checkpoint cannot yield')
+        return client.RoundResult(board=slug, mode='shadow')
+
+    monkeypatch.setattr(client, 'sync_board', board)
+    result = client.sync_all_once(FakeService().hub('home'),
+                                  boards=[('bad', path), ('healthy', home / 'healthy.db')])
+    assert seen == ['bad', 'healthy']
+    assert result[0].error.startswith('ReviewRelationConflict:')
+    assert result[1].error is None
+    assert recovery.marker(path).read_bytes() == payload
+    client.refusal.cleared('bad')
+
+
 def test_restore_serializes_cursor_with_a_real_competing_writer(conn, home, monkeypatch):
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_review_relation_recovery as recovery
@@ -331,6 +357,87 @@ def test_failed_checkpoint_publication_never_unlinks_database(home, monkeypatch)
         assert fixtures.records(db, TABLES[2])[0]['outcome'] == 'approve'
     finally:
         db.close()
+
+
+@pytest.mark.parametrize('identity', [('foreign-board', 'home'), ('default', 'foreign-gateway')])
+def test_restore_refuses_each_local_identity_component(conn, home, identity):
+    from hermes_cli import kanban_review_relation_recovery as recovery
+    from hermes_cli import kanban_review_relation_sync as reviews
+    seed(conn)
+    path = home / 'restore.db'
+    recovery.save(conn, path, 'default', stop_unfreeze=False)
+    data = recovery.load(path, 'default')
+    before = {table: fixtures.records(conn, table) for table in TABLES}
+    sync.set_identity(conn, *identity)
+    with pytest.raises(reviews.ReviewRelationConflict, match='foreign local identity'):
+        recovery.restore(conn, data)
+    assert {table: fixtures.records(conn, table) for table in TABLES} == before
+    assert sync.sync_state(conn)['cursor'] == 8
+    sync.set_identity(conn, 'default', 'home')
+    recovery.restore(conn, data)
+    assert sync.sync_state(conn)['cursor'] == 8
+
+
+@pytest.mark.parametrize('mutation', ['older', 'binding', 'seal', 'equal_version'])
+def test_coverage_observation_refuses_conflict_before_consuming_pending(conn, mutation):
+    from hermes_cli import kanban_review_relation_recovery as recovery
+    from hermes_cli import kanban_review_relation_sync as reviews
+    seed(conn)
+    coverage = recovery.Coverage(conn)
+    before = dict(coverage.pending)
+    row = fixtures.records(conn, TABLES[2])[0]
+    bad = dict(row)
+    if mutation == 'older':
+        bad['version'] -= 1
+    elif mutation == 'binding':
+        bad['run_uid'] = 'different-run'
+    elif mutation == 'seal':
+        bad['completion_event_uid'] = 'different-event'
+    else:
+        bad['hlc'] = 'different-clock'
+    # Direct coverage boundary: normal apply's independent guards would mask it.
+    with pytest.raises(reviews.ReviewRelationConflict, match='conflicts with retained evidence'):
+        coverage.observe(conn, TABLES[2], [bad])
+    assert coverage.pending == before
+    coverage.observe(conn, TABLES[2], [row])
+    assert (TABLES[2], row['uid']) not in coverage.pending
+    assert fixtures.records(conn, TABLES[2]) == [row]
+    assert sync.sync_state(conn)['cursor'] == 8
+
+
+def test_sticky_review_unfreeze_survives_an_existing_stop_done_marker(home, monkeypatch):
+    from hermes_cli import kanban_review_relation_recovery as recovery
+    from hermes_cli import kanban_sync_replica_unfreeze as unfreeze
+    from hermes_cli import kanban_sync_closure_backfill, kanban_sync_attachments
+    path = client.shadow_path('default')
+    db = client.open_shadow('default', 'home')
+    seed(db)
+    recovery.save(db, path, 'default', stop_unfreeze=True)
+    unfreeze.finish(path)
+    assert not unfreeze.needed(db, path)
+    db.close()
+    path.unlink()
+    hub, _ = canonical()
+    original = hub.snapshot_page
+    observed = []
+
+    def page(*args, **kwargs):
+        # A completed older stop marker must not mask the review checkpoint's
+        # unfinished stop recovery. Re-establish intent before snapshot I/O.
+        assert unfreeze._pending(path).exists()
+        observed.append(True)
+        return original(*args, **kwargs)
+
+    hub.snapshot_page = page
+    hub.changes = lambda *args: pytest.fail('unfinished review rebuild must snapshot')
+    monkeypatch.setattr(kanban_sync_closure_backfill, 'backfill', lambda *a: {})
+    monkeypatch.setattr(kanban_sync_attachments, 'transfer_pending', lambda *a: None)
+    with client._pulled_replica('default', hub, 'home') as (db, _, rebuilt):
+        assert rebuilt and sync.sync_state(db)['cursor'] == 20
+        assert fixtures.records(db, TABLES[2])[0]['outcome'] == 'approve'
+    assert observed
+    assert not unfreeze._pending(path).exists()
+    assert recovery.load(path, 'default') is None
 
 
 def test_real_quarantine_hold_survives_independent_checkpoint_restore(conn, home):

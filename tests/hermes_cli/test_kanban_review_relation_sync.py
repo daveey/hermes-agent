@@ -316,6 +316,97 @@ def test_rebuild_presence_survives_native_reopen(conn, home):
         reopened.close()
 
 
+@pytest.mark.parametrize('updates', [dict(artifact_kind='unknown'), dict(contract_family='other'),
+                                    dict(contract_version=2)])
+def test_each_contract_discriminator_refuses_independently(conn, updates):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    with pytest.raises(reviews.ReviewRelationConflict, match='unsupported contract'):
+        apply(conn, change(TABLES[0], **updates), cursor=12)
+    assert not records(conn, TABLES[0])
+    assert sync.sync_state(conn)['cursor'] != 12
+    assert apply(conn, change(TABLES[0]), cursor=13).applied == 1
+
+
+@pytest.mark.parametrize('skew', ['uid', 'version', 'zero'])
+def test_envelope_disagreement_is_not_repaired_or_accepted(conn, skew):
+    from dataclasses import replace
+    from hermes_cli import kanban_review_relation_sync as reviews
+    ch = change(TABLES[0], version=0 if skew == 'zero' else 1)
+    if skew == 'uid':
+        ch = replace(ch, uid='other')
+    elif skew == 'version':
+        ch = replace(ch, version=2)
+    with pytest.raises(reviews.ReviewRelationConflict, match='envelope identity'):
+        apply(conn, ch, cursor=12)
+    assert not records(conn, TABLES[0])
+    assert sync.sync_state(conn)['cursor'] != 12
+
+
+@pytest.mark.parametrize('updates', [dict(outcome='approve'), dict(completion_event_uid='done'),
+                                    dict(closed_at=3)])
+def test_partial_seal_refuses_before_materialization(conn, updates):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    with pytest.raises(reviews.ReviewRelationConflict, match='incomplete terminal seal'):
+        apply(conn, change(TABLES[2], **updates), cursor=12)
+    assert not records(conn, TABLES[2])
+    assert sync.sync_state(conn)['cursor'] != 12
+
+
+@pytest.mark.parametrize('table,updates', [(TABLES[1], dict(task_id='foreign')),
+                                         (TABLES[2], dict(task_id='foreign')),
+                                         (TABLES[2], dict(brief_digest='d' * 64))])
+def test_existing_parent_rejects_each_child_binding(conn, table, updates):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    parent = TABLES[TABLES.index(table) - 1]
+    apply(conn, change(parent), cursor=7)
+    with pytest.raises(reviews.ReviewRelationConflict, match='cross-row binding'):
+        apply(conn, change(table, **updates), cursor=12)
+    assert not records(conn, table)
+    assert sync.sync_state(conn)['cursor'] == 7
+    assert apply(conn, change(table), cursor=13).applied == 1
+
+
+def test_equal_version_envelope_conflict_cannot_be_silently_skipped(conn):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    apply(conn, change(TABLES[0]), cursor=7)
+    before = records(conn, TABLES[0])
+    with pytest.raises(reviews.ReviewRelationConflict, match='equal-version conflict'):
+        apply(conn, change(TABLES[0], hlc='changed'), cursor=12)
+    assert records(conn, TABLES[0]) == before
+    assert sync.sync_state(conn)['cursor'] == 7
+
+
+def test_newer_unsealed_row_cannot_erase_terminal_seal(conn):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    apply(conn, change(TABLES[2], outcome='approve', completion_event_uid='done', closed_at=3), cursor=7)
+    before = records(conn, TABLES[2])
+    with pytest.raises(reviews.ReviewRelationConflict, match='immutable terminal seal'):
+        apply(conn, change(TABLES[2], version=2), cursor=12)
+    assert records(conn, TABLES[2]) == before
+    assert sync.sync_state(conn)['cursor'] == 7
+
+
+@pytest.mark.parametrize('table', TABLES)
+@pytest.mark.parametrize('operation', ['binding', 'delete', 'tombstone'])
+def test_sql_guards_with_applying_enabled_cannot_be_masked_by_pull_fence(conn, table, operation):
+    apply(conn, change(table), cursor=7)
+    before = records(conn, table)
+    with kbc.write_txn(conn):
+        conn.execute('UPDATE kanban_sync_state SET applying=1')
+        # Healthy mutable envelope control proves the pull fence is not firing.
+        conn.execute(f"UPDATE {table} SET origin_gateway='new-home'")
+        with pytest.raises(sqlite3.IntegrityError, match='review relation immutable'):
+            if operation == 'delete':
+                conn.execute(f'DELETE FROM {table}')
+            elif operation == 'binding':
+                conn.execute(f"UPDATE {table} SET task_id='foreign'")
+            else:
+                conn.execute(f'UPDATE {table} SET deleted_at=10')
+        conn.execute('UPDATE kanban_sync_state SET applying=0')
+    assert records(conn, table) == [before[0] | dict(origin_gateway='new-home')]
+    assert sync.sync_state(conn)['cursor'] == 7
+
+
 def test_malformed_review_is_per_board_failure_not_watcher_failure(conn, home, monkeypatch):
     from hermes_cli.kanban_review_relation_sync import ReviewRelationConflict
     from tests.hermes_cli.kanban_sync_fake_board import FakeService
