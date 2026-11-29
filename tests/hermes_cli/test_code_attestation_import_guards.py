@@ -22,8 +22,11 @@ def cut(monkeypatch, modules):
 
 
 def base():
+    # Even a synthetic import graph has a normal loader operand. Keep the
+    # builtin metadata seam below independent of missing loader prerequisites.
     return {'hermes_cli': ModuleType('hermes_cli'),
             'hermes_cli.code_attestation': ca,
+            '_io': ModuleType('_io'),
             'target': ModuleType('target')}
 
 
@@ -191,6 +194,21 @@ def test_missing_unlisted_dependency_refuses(monkeypatch, missing):
     value = ledger()
     with pytest.raises(ValueError, match='^module_import_unavailable$'):
         ordinary.preflight_inventory_import(value, 'package.child' if missing == 'package' else 'unlisted')
+    assert_poisoned(value)
+
+
+def test_warm_graph_does_not_touch_unneeded_file_loader(monkeypatch):
+    class Opaque:
+        def __getattribute__(self, name):
+            raise AssertionError('unneeded loader callback: ' + name)
+
+    cut(monkeypatch, base() | {'_io': Opaque()})
+    monkeypatch.setattr(ordinary, '_COLD_IMPORTS', {'cold': ()})
+    value = ledger()
+    ordinary.preflight_inventory_import(value, 'target')
+    assert value._opaque_state == 0
+    with pytest.raises(ValueError, match='^module_import_unavailable$'):
+        ordinary.preflight_inventory_import(value, 'cold')
     assert_poisoned(value)
 
 
