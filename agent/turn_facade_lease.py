@@ -608,18 +608,30 @@ def admit_durable_turn_lease(
             f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."
         )
 
+    pause_result = None
+
+    def _abort_wait() -> bool:
+        nonlocal pause_result
+        if getattr(agent, "_interrupt_requested", False):
+            return True  # Stop wins; never replay a stopped admission after the update.
+        from agent.update_pause_cancel import pause_during_lease_wait
+        pause_result = pause_during_lease_wait(agent, conversation_history)
+        return pause_result is not None
+
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
     if not db.acquire_session_turn_lease(
         session_id, holder, ttl_seconds=LEASE_TTL_SECONDS,
         wait_seconds=0.0 if refuses_held_lease_at_once(agent, task_context['platform']) else LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
-        should_abort=lambda: getattr(agent, "_interrupt_requested", False),
+        should_abort=_abort_wait,
         # A busy state.db is not another writer: Desktop/TUI skip the holder wait but must not
         # turn a write-lock spike into "This chat has another active writer".
         contended_wait_seconds=BUSY_DB_WAIT_SECONDS,
     ):
-        admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
-                                                            waited=announced)
+        admission.early_result = (pause_result if pause_result is not None
+                                  and not getattr(agent, "_interrupt_requested", False)
+                                  else _lease_not_acquired_result(agent, session_id, conversation_history,
+                                                                  waited=announced))
         return admission
 
     # Assign only after admission so the finally cannot release a holder that never owned the

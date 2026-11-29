@@ -238,6 +238,29 @@ def _ask(hook: Any) -> Any:
         return None
 
 
+def pause_during_lease_wait(agent: Any, conversation_history: Any) -> dict | None:
+    """Yield an unstarted admission while another writer still holds its lease.
+
+    Only per-run installed hooks authorize this; no provider work or transcript writes.
+    The gateway requeues the exact admission, not a checkpoint of the foreign writer.
+    """
+    if user_stop_pending(agent):
+        return None
+    hooks = vars(agent)
+    reason = None
+    for key in (BEFORE_TURN_ATTR, "step_boundary_pause"):
+        hook = hooks.get(key)
+        if callable(hook):
+            reason = _ask(hook)
+            if reason:
+                break
+    if not reason:
+        return None
+    return {"final_response": "", "messages": list(conversation_history or []), "api_calls": 0,
+            "completed": False, "interrupted": True, "paused_for_update": reason,
+            "turn_exit_reason": f"paused_for_update({reason})", UNSTARTED_KEY: True}
+
+
 def pause_before_turn(agent: Any, conversation_history: Any) -> dict | None:
     """The result of a turn that yields to an already-pending pause before it starts: no request, nothing persisted,
     the transcript unchanged (the next continuation sends the same note; a re-queued admission runs as it was).

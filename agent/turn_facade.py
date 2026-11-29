@@ -85,11 +85,12 @@ class TurnFacadeMixin:
                 conversation_history=conversation_history, auto_kind=persist_user_display_kind,
             )
             if admission.early_result is not None:
-                carry_unadmitted_user_message(
-                    admission.early_result, user_message, persist_user_message,
-                    timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
-                    display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
-                )
+                if not admission.early_result.get("update_pause_unstarted"):
+                    carry_unadmitted_user_message(
+                        admission.early_result, user_message, persist_user_message,
+                        timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
+                        display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
+                    )
                 relay_outcome = (
                     "cancelled" if admission.early_result.get("interrupted") else "timed_out"
                 )
