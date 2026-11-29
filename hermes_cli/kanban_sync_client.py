@@ -825,6 +825,8 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
     budget = backlog.PullBudget(max_pages)
     from hermes_cli.kanban_sync_apply_budget import apply_page, service_pushes
     changed: dict[str, str] = {}  # status changes applied, for the parks that name those cards
+    from hermes_cli.kanban_sync_apply_receipts import recover
+    changed.update(recover(conn))
     discard_replica_writes(conn, hub, board)  # a replica's outbox is never sent: its ops would mask the feed
     from hermes_cli.kanban_home_feed import drain as drain_home_feed
     if max_pages is None or max_pages > 0:
@@ -948,6 +950,8 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             reason = 'consumed changes while stop-frozen' if repair_stop else 'cursor below the retention floor'
             _log.warning("kanban sync: %s replica %s; rebuilding from a snapshot", slug, reason)
             from hermes_cli import kanban_sync_quarantine as quarantine
+            from hermes_cli.kanban_sync_apply_receipts import before_rebuild
+            before_rebuild(replica)
             quarantine.save_rebuild(replica, path)
             stack.close()
             invalidate(path)  # must close the pooled descriptor BEFORE unlinking its database
@@ -987,6 +991,10 @@ def _pull_replica(slug: str, hub: Hub, gateway: str, live_path: Optional[Path] =
                 stack.enter_context(board_sync_lock(Path(live_path)))
         except SyncRoundBusy:
             return Pulled(busy=True)
+        if live_path is not None and not diagnostic:
+            from hermes_cli.kanban_sync_apply_receipts import delivery_target
+            target = stack.enter_context(connection(Path(live_path), lambda: _connect(Path(live_path))))
+            stack.enter_context(delivery_target(target))
         with _pulled_replica(slug, hub, gateway, max_pages, diagnostic=diagnostic) as (_, pulled, _rebuilt):
             return pulled
 
@@ -1032,7 +1040,8 @@ def _sync_board_locked(slug: str, path: Path, hub: Hub, gateway: str) -> RoundRe
         except (HubError, OSError, SyncUnavailable, ReplayFault) as exc:
             _log.info("kanban sync: %s push before the pull failed (%s); pulling anyway", slug, exc)
         from hermes_cli.kanban_sync_apply_budget import round_pushes
-        with round_pushes(live, hub, slug, gateway, mode, result, evidence), quarantine.mirroring(live), _pulled_replica(slug, hub, gateway) as (replica, pulled, rebuilt):
+        from hermes_cli.kanban_sync_apply_receipts import delivery_target
+        with delivery_target(live), round_pushes(live, hub, slug, gateway, mode, result, evidence), quarantine.mirroring(live), _pulled_replica(slug, hub, gateway) as (replica, pulled, rebuilt):
             quarantine.adopt(replica, live)
             quarantine.notify(live, slug)  # one hub card per new receipt (kanban_sync_quarantine_notice); never raises
             result.pulled = pulled

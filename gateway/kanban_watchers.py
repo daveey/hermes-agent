@@ -572,7 +572,8 @@ class GatewayKanbanWatchersMixin:
                     return False
                 return True
             try:
-                await asyncio.to_thread(_ksc.run_forever, keep_running)
+                from gateway.kanban_sync_worker import run_owned
+                await run_owned(_ksc.run_forever, keep_running, stopped)
                 yielded = self._running and lease.should_yield()
             finally:
                 stopped.set()

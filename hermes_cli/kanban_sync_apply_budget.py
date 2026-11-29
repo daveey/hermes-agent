@@ -108,12 +108,18 @@ def apply_page(conn, changes, *, new_cursor, **kwargs):
     if conn.in_transaction:
         raise RuntimeError("bounded feed apply requires its own writer reservations")
     from hermes_cli import kanban_containment_replica as containment
+    from hermes_cli.kanban_sync_apply_receipts import recover
+    recovered = recover(conn)
     # Establish conservative holds for every certified receipt before any prefix
     # can publish readiness. Releases remain held until their event is applied.
     from hermes_cli import kanban_home_feed as home_feed
     containment.prepare_apply(conn, [ch for ch in changes if not home_feed.blocked(conn, ch)]
                               if home_feed.active(conn) else changes)
-    return _apply_page(conn, changes, new_cursor=new_cursor, **kwargs)
+    from hermes_cli.kanban_sync_apply_worker import page_worker
+    with page_worker(conn):
+        result = _apply_page(conn, changes, new_cursor=new_cursor, **kwargs)
+    result.status_changed = {**recovered, **result.status_changed}
+    return result
 
 
 def _apply_page(conn, changes, *, new_cursor, **kwargs):
@@ -134,7 +140,8 @@ def _apply_page(conn, changes, *, new_cursor, **kwargs):
         token = _LIMIT.set(MAX_TRANSACTION_S)
         wall, cpu = time.monotonic(), time.thread_time()
         try:
-            applied = sync.apply_remote_changes(conn, batch, new_cursor=cursor, **kwargs)
+            from hermes_cli.kanban_sync_apply_worker import apply_prefix
+            applied = apply_prefix(conn, batch, new_cursor=cursor, **kwargs)
         except ApplyBudgetExceeded as exc:
             # Log identities/timings only, never expanded SQL, fields or attachment bytes.
             identity = (f"seq={batch[0].seq}..{batch[-1].seq} table={batch[0].table} "

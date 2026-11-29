@@ -1617,6 +1617,7 @@
   }
  },
  "incomplete_seams": {
+  "hermes_cli/kanban_sync_apply_worker.py": "multiprocessing spawn is outside this scanner; bounded prefix child joins before gateway sync tenure releases, but has no worker-drain lease",
   "gateway/session_worker_spawn.py": "acquire_process runs a caller-supplied spawn callable with no drain lease; its one caller spawns in gateway/session_managed_worker.py (pending)"
  },
  "version": 1

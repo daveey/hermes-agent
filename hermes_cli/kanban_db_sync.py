@@ -1414,6 +1414,8 @@ def apply_remote_changes(
         conn.execute("UPDATE kanban_sync_state SET cursor = ?, applying = 0 "
                      "WHERE cursor IS NOT ? OR applying IS NOT 0", (new_cursor, new_cursor))
         result.revision_after = _repair_revision(conn)
+        from hermes_cli.kanban_sync_apply_receipts import stage
+        stage(conn, result)
     if observers:
         _after_commit(conn, result, board)
         from hermes_cli.kanban_source_refusal_block import drain

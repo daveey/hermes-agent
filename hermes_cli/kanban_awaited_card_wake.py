@@ -83,13 +83,15 @@ def expedite(live: sqlite3.Connection, changed: Mapping[str, str], *, now: Optio
         return []
 
 
-def _parks(conn: sqlite3.Connection) -> list[tuple[str, str, set[str]]]:
+def _parks(conn: sqlite3.Connection, *, strict: bool = False) -> list[tuple[str, str, set[str]]]:
     """``(waiting card, probe cmd, cards it names)`` for every scheduled park's probe that names a card."""
     try:
         rows = conn.execute(
             "SELECT w.task_id, w.cmd FROM task_wake_checks w JOIN tasks t ON t.id = w.task_id "
             "WHERE t.status = 'scheduled' AND w.purpose IS NOT 'ask_resolved'").fetchall()
-    except sqlite3.OperationalError:  # a board without the probe table (older schema): nothing parks on probes
+    except sqlite3.OperationalError as exc:
+        if strict and str(exc) != 'no such table: task_wake_checks':
+            raise  # durable delivery cannot ACK an unreadable consumer as an empty one
         return []
     out = []
     for task_id, cmd in rows:
@@ -99,12 +101,12 @@ def _parks(conn: sqlite3.Connection) -> list[tuple[str, str, set[str]]]:
     return out
 
 
-def _expedite(live: sqlite3.Connection, changed: Mapping[str, str], now: float) -> list[str]:
+def _expedite(live: sqlite3.Connection, changed: Mapping[str, str], now: float, *, strict: bool = False) -> list[str]:
     from hermes_cli import kanban_db_sync as sync
     from hermes_cli.kanban_db_connect import write_txn
 
     names, hits = set(changed), []
-    for task_id, cmd, named in _parks(live):
+    for task_id, cmd, named in _parks(live, strict=strict):
         refs = sorted(named & names)
         if refs:
             hits.append((task_id, cmd, refs[0]))

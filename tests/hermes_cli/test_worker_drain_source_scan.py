@@ -40,6 +40,7 @@ FENCED_BY_THIS_CHANGE = ('agent/shell_hooks.py', 'cron/scheduler.py', 'tools/mcp
                          'tools/process_registry_survivable.py', 'tools/environments/local.py',
                          'hermes_cli/pty_bridge.py', 'tools/browser_launcher.py', 'hermes_cli/process_identity.py')
 REQUIRED_SEAMS = {
+    'gateway isolated sync prefix': 'hermes_cli/kanban_sync_apply_worker.py',
     'registry.dispatch': 'tools/registry.py',
     'gateway session worker': 'gateway/session_worker_spawn.py',
     'gateway managed worker spawn': 'gateway/session_managed_worker.py',
@@ -58,6 +59,8 @@ REQUIRED_SEAMS = {
 # either. They are INCOMPLETE, recorded in the inventory, and stay listed until the file carries the
 # fence (the test then fails so the entry is removed with a real test of the new fence).
 INCOMPLETE_SEAMS = {
+    'hermes_cli/kanban_sync_apply_worker.py': 'multiprocessing spawn is outside this scanner; bounded prefix child '
+                                            'joins before gateway sync tenure releases, but has no worker-drain lease',
     'gateway/session_worker_spawn.py': 'acquire_process runs a caller-supplied spawn callable with no drain lease; '
                                        'its one caller spawns in gateway/session_managed_worker.py (pending)',
 }

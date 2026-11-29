@@ -94,3 +94,20 @@ def reset() -> None:
     """Tests (``reset_board_watch``): forget every recorded step."""
     with _lock:
         _STEPS.clear()
+
+
+def before_isolated_apply(conn: sqlite3.Connection) -> bool:
+    """Flush earlier parent steps before a child can append its committed steps."""
+    active = id(conn) in getattr(_active, 'keys', ())
+    if active:
+        _drain(conn)
+    return active
+
+
+def adopt_isolated_steps(conn: sqlite3.Connection, steps: list[tuple[int, int]]) -> None:
+    """Only the synchronous child of this active recorder may return steps."""
+    if id(conn) not in getattr(_active, 'keys', ()):
+        raise RuntimeError('isolated apply lost parent revision-credit custody')
+    name = conn.execute('PRAGMA database_list').fetchone()[2]
+    with _lock:
+        _STEPS.setdefault(name, []).extend(steps)
