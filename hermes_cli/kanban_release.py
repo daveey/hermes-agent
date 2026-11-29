@@ -657,7 +657,9 @@ def _cache_limit(conn: sqlite3.Connection, tid: str, *, agent: bool):
     from hermes_cli import kanban_spend_budget as ksb
     prior = ksb.card_override(conn, tid) or {}
     spent = ksb.spend(conn, tid)
-    keeps = agent and ksb.override_set(prior) and ksb.cache_attribution(prior) != "agent"
+    from hermes_cli import kanban_spend_cache_origin as origin
+    # ``origin.resolve``: a limit carried as ``unknown`` whose own history shows an agent set it is an agent's.
+    keeps = agent and ksb.override_set(prior) and origin.resolve(conn, tid) != "agent"
     cache = ksb._limit_value(prior.get("cache_read_tokens"))
     limit = ksb.limits().cache_read_tokens if cache is None else cache
     used = spent.tokens["cache_read_tokens"]
