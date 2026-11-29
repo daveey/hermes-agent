@@ -168,7 +168,7 @@ def record_rows(record):
 def publish(key, value):
     import tempfile
 
-    if os.geteuid() != 0:
+    if getattr(os, 'geteuid', lambda: -1)() != 0:
         raise PermissionError('only root may publish attestation cache entries')
     CACHE_ROOT.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     CACHE_ROOT.mkdir(exist_ok=True, mode=0o755)
@@ -239,6 +239,6 @@ if __name__ == '__main__':
     parser.add_argument('root')
     parser.add_argument('--site', action='append', default=[])
     args = parser.parse_args()
-    if os.geteuid() != 0:
+    if getattr(os, 'geteuid', lambda: -1)() != 0:
         parser.error('privileged post-deploy publisher required')
     print(json.dumps({'compiled_entries': prewarm(args.root, args.site)}))

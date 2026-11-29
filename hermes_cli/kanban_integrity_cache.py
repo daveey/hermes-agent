@@ -27,7 +27,7 @@ def recent(path, identity):
     try:
         fd = os.open(_marker(path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | os.O_NONBLOCK)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != getattr(os, 'getuid', lambda: -1)() or st.st_mode & 0o022:
             return False
         with os.fdopen(fd, 'rb') as stream:
             fd = None
@@ -46,7 +46,7 @@ def remember(path, identity, started_at):
     temp = None
     try:
         fd, temp = tempfile.mkstemp(prefix='.integrity-', dir=path.parent)
-        with os.fdopen(fd, 'w') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump({'version': 1, 'identity': list(identity), 'started_at': started_at}, stream)
         os.replace(temp, _marker(path))
     except OSError:
