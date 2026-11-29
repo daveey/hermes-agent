@@ -149,7 +149,8 @@ def gc_task_scratch(conn: sqlite3.Connection, *, older_than_days: float | None =
         if budget.exhausted():
             budget.defer()
             continue
-        removed += _archive_and_remove_scratch(conn, task_id, path, completed_at, refusals)
+        removed += _archive_and_remove_scratch(conn, task_id, path, completed_at, refusals,
+                                               budget_seconds=budget.archive_seconds())
     from hermes_cli.kanban_scratch_custody import gc_custody
     removed += gc_custody(conn, days, budget=budget, refusals=refusals)
     budget.report("aged scratch tree(s) or custody receipt(s)")
@@ -277,7 +278,7 @@ def _board_slug(conn: sqlite3.Connection) -> str:
 
 
 def _archive_and_remove_scratch(conn: sqlite3.Connection, task_id: str, path: Path,
-                                completed_at: int | None, refusals=None) -> int:
+                                completed_at: int | None, refusals=None, *, budget_seconds=None) -> int:
     """Archive every git repo in an aged scratch tree, then remove it; 1 when removed.
 
     Any refusal or failure keeps the workspace and logs why; with *refusals*
@@ -325,7 +326,7 @@ def _archive_and_remove_scratch(conn: sqlite3.Connection, task_id: str, path: Pa
             return 0
     try:
         final = sa.archive_workspace(path, archive_dir, task_id=task_id, completed_at=completed_at,
-                                     owner_check=owner_unchanged)
+                                     owner_check=owner_unchanged, budget_seconds=budget_seconds)
     except (sa.ArchiveRefused, OSError, subprocess.SubprocessError, ValueError) as exc:
         log.info("Keeping aged scratch workspace for task %s: %s (%s)", task_id, path, exc)
         entry = None

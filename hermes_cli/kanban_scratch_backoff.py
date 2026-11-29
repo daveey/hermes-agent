@@ -53,6 +53,10 @@ class Budget:
     def exhausted(self) -> bool:
         return self.deadline is not None and self._clock() >= self.deadline
 
+    def archive_seconds(self) -> float | None:
+        """One archive must not outlive the remaining pass allowance."""
+        return None if self.deadline is None else max(0.0, self.deadline - self._clock())
+
     def defer(self) -> None:
         self.deferred += 1
 

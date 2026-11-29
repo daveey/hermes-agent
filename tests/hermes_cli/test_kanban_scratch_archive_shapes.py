@@ -309,7 +309,7 @@ def test_linked_worktree_with_gitdir_outside_records_diff_and_never_writes_there
     assert not [p for p in (_archive(tid) / "wt").iterdir() if p.name.startswith(".index-")]
 
 
-@pytest.mark.parametrize("shape", ["missing", "empty", "inside_file", "inside_symlink"])
+@pytest.mark.parametrize("shape", ["external_file", "empty", "inside_file", "inside_symlink"])
 def test_gitlink_it_cannot_archive_still_refuses(board, shape):
     from hermes_cli import kanban_scratch_archive as sa
 
@@ -318,7 +318,9 @@ def test_gitlink_it_cannot_archive_still_refuses(board, shape):
         (p / "target-file").write_text("not a gitdir\n")
         (p / "real").mkdir()
         (p / "via-link").symlink_to("real")
-        pointer = {"missing": f"gitdir: {p.parent / 'no-such-gitdir'}", "empty": "gitdir:   ",
+        external = p.parent / "not-a-gitdir"
+        external.write_text("not a directory")
+        pointer = {"external_file": f"gitdir: {external}", "empty": "gitdir:   ",
                    "inside_file": "gitdir: ../target-file", "inside_symlink": "gitdir: ../via-link"}[shape]
         (p / "wt" / ".git").write_text(pointer + "\n")
 

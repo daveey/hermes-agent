@@ -129,7 +129,7 @@ def test_other_warnings_of_the_pass_stay_off_stdout(remote, capsys):
     """Only the kept-tree family is printed: a wrapper reads the last stdout line as the result."""
     _task(remote=remote)
     _task(remote=remote, completed_at=OLD - 3600)
-    ticks = iter([0.0, 0.0, 5.0])  # started, first check (in budget), second check (spent)
+    ticks = iter([0.0, 0.0, 0.0, 5.0])  # start, check, archive allowance, next check
     budget = bo.Budget(1, clock=lambda: next(ticks, 9.0))
     seen = []
     watch = logging.Handler()

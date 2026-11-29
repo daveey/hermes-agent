@@ -217,9 +217,9 @@ def test_live_sharer_on_another_board_keeps_it(board, remote):
 
 
 def refuse_forever(path):
-    """Give *path* a shape the archive always refuses: a gitlink whose gitdir does not exist."""
+    """Give *path* an unsafe shape: an empty gitdir pointer (not merely a dangling one)."""
     (path / "wt").mkdir()
-    (path / "wt" / ".git").write_text("gitdir: /nonexistent/hermes-test-gitdir\n")
+    (path / "wt" / ".git").write_text("gitdir: \n")
 
 
 def test_linked_worktree_inside_is_archived(board, remote):
@@ -240,7 +240,7 @@ def test_bare_repo_inside_is_archived(board, remote):
     assert json.loads((_archive(tid) / "mirror.git" / "meta.json").read_text())["bare"] is True
 
 
-def test_dangling_gitlink_keeps_it(board, remote):
+def test_empty_gitlink_keeps_it(board, remote):
     tid, path = _task(remote=remote)
     refuse_forever(path)
     assert _gc() == 0
@@ -926,15 +926,14 @@ def test_uv_git_marker_file_is_archived_as_data_and_round_trips(board, tmp_path,
 
 @pytest.mark.parametrize("pointer", [b"gitdir: /src/repo/.git/worktrees/wt\n", b"  gitdir:/src/repo/.git/modules/m"],
                          ids=["worktree", "leading_space"])
-def test_gitdir_pointer_file_is_still_refused(board, pointer):
+def test_dangling_gitdir_pointer_file_is_preserved_as_bytes(board, pointer):
     from hermes_cli import kanban_scratch_archive as sa
 
     tid, path = _plain_task(lambda p: _uv_cache(p, pointer))
-    with pytest.raises(sa.ArchiveRefused, match="linked worktree or submodule"):
-        sa.find_repos(path)
+    assert sa.find_repos(path) == []
     assert _gc() == 0
-    assert (path / "test-home" / ".cache" / "uv" / "sdists-v10" / ".git").read_bytes() == pointer
-    assert not _archive(tid).exists()
+    assert not path.exists()
+    assert _members(tid)["test-home/.cache/uv/sdists-v10/.git"][1] == pointer
 
 
 def test_git_symlink_is_still_refused_without_reading_its_target(board):

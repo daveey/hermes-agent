@@ -254,7 +254,7 @@ def test_record_saturates_count_so_the_backoff_exponent_stays_small(tmp_path):
 def test_budget_defers_the_rest_oldest_first_and_pass_completes(remote, archives, caplog, capsys):
     _newer, newer_path = _task(remote=remote)
     _older, older_path = _task(remote=remote, completed_at=OLD - 3600)
-    ticks = iter([0.0, 0.0, 5.0])  # started, first check (in budget), second check (spent)
+    ticks = iter([0.0, 0.0, 0.0, 5.0])  # start, check, per-archive allowance, next check
     budget = bo.Budget(1, clock=lambda: next(ticks, 9.0))
     with kbc.connect_closing() as conn:
         assert gc.gc_task_scratch(conn, older_than_days=7, budget=budget) == 1

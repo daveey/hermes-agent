@@ -41,9 +41,19 @@ import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli import kanban_scratch_archive_budget as archive_budget
+
 RECORD_NAME = ".hermes-foreign-ownership-v1.json"
 _TIMEOUT = 1800
-_run = subprocess.run  # tests replace it
+def _run(argv, *, capture_output, timeout):
+    """Retire sudo/find descendants too when the workspace allowance expires."""
+    from hermes_cli._subprocess_compat import bounded_probe_run
+    result = bounded_probe_run(argv, timeout=timeout, errors="surrogateescape", raise_on_spawn_failure=True)
+    if result is None:
+        raise _refused("archive budget exhausted or ownership probe failed; deferred to retry_at")
+    return subprocess.CompletedProcess(result.args, result.returncode,
+                                       result.stdout.encode("utf-8", "surrogateescape"),
+                                       result.stderr.encode("utf-8", "surrogateescape"))
 
 
 def _refused(msg: str) -> Exception:
@@ -52,7 +62,7 @@ def _refused(msg: str) -> Exception:
 
 
 def _sudo(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = _run(["sudo", "-n", *args], capture_output=True, timeout=_TIMEOUT)
+    proc = _run(["sudo", "-n", *args], capture_output=True, timeout=archive_budget.timeout(_TIMEOUT))
     if check and proc.returncode != 0:
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()[:300]
         raise _refused(f"{args[0]} failed (rc={proc.returncode}): {err}")
@@ -187,6 +197,7 @@ def _grant_owner_access(root: str, rows: list[dict], gate: Optional[Callable[[],
     uid = os.geteuid()  # windows-footgun: ok -- only reached from adopt (Linux)
     gated = gate is None
     for row in rows:
+        archive_budget.checkpoint()
         try:
             fd = _open_entry(root, row["path"])
         except OSError:
@@ -215,7 +226,7 @@ def adopt(workspace: Path, owner_check: Optional[Callable[[], bool]] = None) -> 
     if uid == 0:
         return []
     try:
-        if _run(["sudo", "-n", "true"], capture_output=True, timeout=30).returncode != 0:
+        if _run(["sudo", "-n", "true"], capture_output=True, timeout=archive_budget.timeout(30)).returncode != 0:
             return []
     except (OSError, subprocess.SubprocessError):
         return []

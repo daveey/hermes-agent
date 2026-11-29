@@ -327,7 +327,7 @@ def _restore_detached(conn, tid, path, trash, exc):
               tid, path, receipt, exc)
 
 
-def _remove(conn, receipt, owner, days, board, refusals=None):
+def _remove(conn, receipt, owner, days, board, refusals=None, *, budget_seconds=None):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_scratch_archive as sa
     tid, path = receipt["task_id"], Path(receipt["workspace_path"])
@@ -354,7 +354,8 @@ def _remove(conn, receipt, owner, days, board, refusals=None):
                     return False  # refuse the change; the outer loop keeps going
 
             archive = sa.archive_workspace(path, kb.kanban_home() / "archive" / "scratch" / board / tid,
-                                           task_id=tid, completed_at=since, owner_check=owner_unchanged)
+                                           task_id=tid, completed_at=since, owner_check=owner_unchanged,
+                                           budget_seconds=budget_seconds)
         except (OSError, ValueError, sa.ArchiveRefused, subprocess.SubprocessError) as exc:
             if refusals is not None:
                 refusals.record(key, path, since, str(exc))
@@ -455,7 +456,8 @@ def gc_custody(conn, days, *, budget=None, refusals=None):
                                 receipt["workspace_path"], exc)
                     break
                 if owner:
-                    removed += _remove(conn, receipt, owner, days, board, refusals)
+                    removed += _remove(conn, receipt, owner, days, board, refusals,
+                                       budget_seconds=budget.archive_seconds() if budget is not None else None)
                 else:
                     log.warning("Scratch custody preserved: task=%s path=%s reason=terminal_unverified "
                                 "eligible_at=None", receipt["task_id"], receipt["workspace_path"])

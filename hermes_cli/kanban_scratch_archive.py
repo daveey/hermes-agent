@@ -65,8 +65,11 @@ summaries anywhere in that workspace. ``git-fallback.json`` records the cause.
 This preserves existing bytes; it does not repair objects already missing from the
 source. A workspace referencing an external gitdir cannot use that fallback.
 
-Anything it cannot prove safe keeps the workspace: a ``.git`` symlink, a gitlink
-whose gitdir is missing or empty, unpushed objects that are
+Pytest basetemp repositories skip optional Git inspection, but their complete
+filesystem bytes are still retained. Missing external gitdirs likewise leave
+their pointer and worktree files as plain payload; no missing objects are repaired.
+Anything it cannot prove safe keeps the workspace: a ``.git`` symlink, an empty
+gitlink, unpushed objects that are
 missing locally and vouched for by no promisor remote (reason
 ``unrecoverable_objects``), any scan error, source mutation during the archive,
 or any failed archive step. A regular ``.git`` file with no ``gitdir:`` line
@@ -86,6 +89,8 @@ import tarfile
 import time
 from pathlib import Path
 from typing import Callable, Optional
+
+from hermes_cli import kanban_scratch_archive_budget as archive_budget
 
 log = logging.getLogger(__name__)
 
@@ -173,7 +178,7 @@ def _discover(root: Path) -> _Layout:
 
     def judge(dfd: int, gitrel: str, st: os.stat_result) -> None:
         rel = gitrel.rpartition("/")[0] or "."
-        if not _in_git_metadata(rel):
+        if not _in_git_metadata(rel) and not archive_budget.pytest_output(rel):
             verdicts[gitrel] = _is_gitlink(dfd, root if rel == "." else root / rel, st)
 
     found = _scan(root, on_git_file=judge)
@@ -193,7 +198,7 @@ def _discover(root: Path) -> _Layout:
         return any((b == "." and rel != ".") or rel.startswith(b + "/") for b in bare)
 
     for rel, names in kids.items():
-        if _in_git_metadata(rel) or in_bare(rel):
+        if _in_git_metadata(rel) or in_bare(rel) or archive_budget.pytest_output(rel):
             continue  # never descend into repository metadata (a bare repo's included)
         directory = root if rel == "." else root / rel
         if rel in bare:
@@ -212,7 +217,9 @@ def _discover(root: Path) -> _Layout:
                                      "(not a gitlink file the scan read)")
             layout.markers[gitrel] = _signature(gst)
             if verdict:  # a gitdir pointer: archived by its own shape
-                layout.linked[directory] = parse_gitlink(root, rel, verdict, found)
+                link = parse_gitlink(root, rel, verdict, found)
+                if link is not None:
+                    layout.linked[directory] = link
             # else plain data (e.g. uv's empty cache marker)
     layout.repos.sort()
     layout.bare.sort()
@@ -228,7 +235,7 @@ def _env(repo: Path) -> dict[str, str]:
     every transport on older git (2.43 on the pool workers) before it connects.
     """
     from hermes_cli._subprocess_compat import NO_LAZY_FETCH_ENV, noninteractive_repo_git_env
-    env = noninteractive_repo_git_env(repo)
+    env = noninteractive_repo_git_env(repo, budget=archive_budget.timeout)
     if env is None:
         raise ArchiveRefused(f"cannot harden git for {repo} (filter discovery failed)")
     count = int(env.get("GIT_CONFIG_COUNT") or 0)
@@ -242,7 +249,7 @@ def _git(repo: Path, env: dict[str, str], *args: str, ok=(0,), stdin: Optional[b
          ) -> subprocess.CompletedProcess:
     feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, timeout=_GIT_TIMEOUT,
+        ["git", "-C", str(repo), *args], capture_output=True, timeout=archive_budget.timeout(_GIT_TIMEOUT),
         check=False, env=env, **feed,
     )
     if proc.returncode not in ok:
@@ -557,6 +564,7 @@ class _HashingReader:
         self.fh, self.digest, self.count = fh, hashlib.sha256(), 0
 
     def read(self, n=-1):
+        archive_budget.checkpoint()
         data = self.fh.read(n)
         self.digest.update(data)
         self.count += len(data)
@@ -584,6 +592,7 @@ def _scan(root: Path, tar: Optional[tarfile.TarFile] = None,
 
     def visit(dfd: int, rel: str) -> None:
         for name in sorted(os.listdir(dfd)):
+            archive_budget.checkpoint()
             erel = name if rel == "." else f"{rel}/{name}"
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
             kind = _kind(st.st_mode)
@@ -725,6 +734,7 @@ def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
+            archive_budget.checkpoint()
             digest.update(block)
     return digest.hexdigest()
 
@@ -744,6 +754,7 @@ def verify_complete_archive(archive: Path) -> dict:
         want, seen = manifest["entries"], set()
         with tarfile.open(base / _TREE, "r:gz") as tar:
             for m in tar:
+                archive_budget.checkpoint()
                 rec = want.get(m.name)
                 if rec is None or m.name in seen:
                     raise ArchiveRefused(f"unexpected payload member {m.name!r}")
@@ -758,6 +769,7 @@ def verify_complete_archive(archive: Path) -> dict:
                     digest = hashlib.sha256()
                     fh = tar.extractfile(m)
                     for block in iter(lambda: fh.read(1 << 20), b""):
+                        archive_budget.checkpoint()
                         digest.update(block)
                     if digest.hexdigest() != rec["sha256"] or m.size != rec["size"]:
                         raise ArchiveRefused(f"payload content mismatch for {m.name!r}")
@@ -781,6 +793,7 @@ def _fsync_tree(root: Path) -> None:
     """Flush every file, then every directory, bottom-up; any failure propagates (fail closed)."""
     for current, dirs, files in os.walk(root, topdown=False, followlinks=False):
         for name in files:
+            archive_budget.checkpoint()
             full = Path(current) / name
             if not full.is_symlink():
                 _fsync_path(full, directory=False)
@@ -892,6 +905,7 @@ def _omission_plans(workspace: Path, repos: list[Path], payload: Path) -> tuple[
     from hermes_cli import kanban_scratch_archive_omit as om
     plans, records = [], {}
     for repo in repos:
+        archive_budget.checkpoint()
         env = _env(repo)
         plan = om.plan_repo(repo, workspace, env, _git, partial=_is_partial_clone(repo, env))
         if plan is None:
@@ -901,6 +915,7 @@ def _omission_plans(workspace: Path, repos: list[Path], payload: Path) -> tuple[
     return plans, records
 
 
+@archive_budget.bounded
 def archive_workspace(workspace: Path, archive_dir: Path, *, task_id: str,
                       completed_at: Optional[int],
                       owner_check: Optional[Callable[[], bool]] = None) -> ArchivedPath:
@@ -946,6 +961,7 @@ def archive_workspace(workspace: Path, archive_dir: Path, *, task_id: str,
             check_files_unchanged(plans, snapshot)
         verify_complete_archive(partial)
         _fsync_tree(partial)  # payload, manifest, repo bundles and all directories, before publication
+        archive_budget.checkpoint()
         final = archive_dir
         if final.exists():
             final = archive_dir.with_name(f"{archive_dir.name}-{int(time.time())}")

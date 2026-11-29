@@ -20,8 +20,8 @@ let those shapes archive, while anything still unsafe keeps refusing:
 * :func:`parse_gitlink` reads a ``.git`` gitlink file (linked worktree or
   submodule). A gitdir inside the scanned tree is archived as a nested repo; a
   gitdir outside it gets the worktree diff plus HEAD/branch, read through
-  :func:`private_index` so git never writes there. A gitdir that is missing,
-  empty, or inside the tree but not a real directory there still refuses.
+  :func:`private_index` so git never writes there. A missing external gitdir is
+  plain payload. Empty pointers and unsafe inside-tree targets still refuse.
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def _refused(message: str) -> Exception:
     return ArchiveRefused(message)
 
 
-def parse_gitlink(root: Path, rel: str, head: bytes, found: dict[str, os.stat_result]) -> tuple[str, bool]:
+def parse_gitlink(root: Path, rel: str, head: bytes, found: dict[str, os.stat_result]) -> tuple[str, bool] | None:
     """(gitdir as written, inside *root*) for the gitlink at ``<rel>/.git`` whose first bytes are *head*.
 
     Git resolves a relative pointer against the directory holding the ``.git``
@@ -66,7 +66,11 @@ def parse_gitlink(root: Path, rel: str, head: bytes, found: dict[str, os.stat_re
             if st is None or not stat.S_ISDIR(st.st_mode):
                 raise _refused(f"{where}: gitdir {pointer} is not a directory in the workspace")
         return pointer, True
-    if not os.path.isdir(target):  # reads outside the tree only to look; never writes there
+    try:
+        target_stat = os.stat(target)  # read-only; absence alone permits retaining the pointer as plain bytes
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(target_stat.st_mode):
         raise _refused(f"{where}: gitdir {pointer} is missing")
     return pointer, False
 

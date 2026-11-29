@@ -50,6 +50,8 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from hermes_cli import kanban_scratch_archive_budget as archive_budget
+
 OMITTED_REASON = "remote"
 _HEX40 = re.compile(rb"[0-9a-f]{40}")
 _KEEP_OBJECT_FILES = ("info/alternates", "info/http-alternates")
@@ -134,7 +136,7 @@ def _probe(cwd: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
     """Run git in *cwd*: a neutral temp dir or the probe's own clone, never the (untrusted) scratch repo."""
     try:
         proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, env=env,
-                              timeout=_PROBE_TIMEOUT, check=False, stdin=subprocess.DEVNULL)
+                              timeout=archive_budget.timeout(_PROBE_TIMEOUT), check=False, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
         raise _Refused(f"git {args[0]} probe failed: {exc!r}") from exc
     return proc
@@ -224,7 +226,7 @@ def _local_objects(repo: Path, env: dict, git, objects: Path) -> set:
     for idx in sorted(pack.glob("*.idx")) if pack.is_dir() else ():
         with open(idx, "rb") as fh:
             out = subprocess.run(["git", "-C", str(repo), "show-index"], stdin=fh, capture_output=True,
-                                 env=env, timeout=600, check=False)
+                                 env=env, timeout=archive_budget.timeout(600), check=False)
         if out.returncode:
             raise _Refused(f"show-index failed for {idx.name}")
         ids = {line.split()[1] for line in out.stdout.splitlines() if line.strip()}
@@ -244,7 +246,7 @@ def _reachable(repo: Path, env: dict, tips: dict[str, str], *, partial: bool) ->
         ["git", "-C", str(repo), "rev-list", "--objects", "--missing=allow-any",
          *(["--filter=blob:none"] if partial else []), "--stdin"],
         input="".join(f"{oid}\n" for oid in sorted(set(tips.values()))).encode(),
-        capture_output=True, env=env, timeout=1800, check=False)
+        capture_output=True, env=env, timeout=archive_budget.timeout(1800), check=False)
     if proc.returncode:
         raise _Refused(f"rev-list of remote tips failed: {proc.stderr[:300]!r}")
     return {line[:40] for line in proc.stdout.splitlines() if _HEX40.match(line[:40])}
@@ -263,7 +265,7 @@ def _pushed_blobs(repo: Path, env: dict, git, tips: dict[str, str]) -> set:
     proc = subprocess.run(
         ["git", "-C", str(repo), "rev-list", "--boundary", "HEAD", "--stdin"],
         input="".join(f"^{oid}\n" for oid in sorted(set(tips.values()))).encode(),
-        capture_output=True, env=env, timeout=600, check=False)
+        capture_output=True, env=env, timeout=archive_budget.timeout(600), check=False)
     if proc.returncode:
         raise _Refused("rev-list --boundary HEAD failed")
     lines = proc.stdout.split()
@@ -346,7 +348,7 @@ def write_supplement(repo: Path, env: dict, plan: dict, payload: Path, index: in
     with open(pack, "wb") as fh:
         proc = subprocess.run(["git", "-C", str(repo), "pack-objects", "--stdout", "-q"],
                               input="".join(f"{o}\n" for o in plan["unique"]).encode(),
-                              stdout=fh, stderr=subprocess.PIPE, env=env, timeout=1800, check=False)
+                              stdout=fh, stderr=subprocess.PIPE, env=env, timeout=archive_budget.timeout(1800), check=False)
     if proc.returncode:
         raise ArchiveRefused(f"pack-objects failed in {repo}: {proc.stderr[:300]!r}")
     with tempfile.TemporaryDirectory(dir=payload) as tmp:
@@ -354,7 +356,7 @@ def write_supplement(repo: Path, env: dict, plan: dict, payload: Path, index: in
         _run_git(repo, env, "index-pack", "-o", str(idx), str(pack))
         with open(idx, "rb") as fh:
             shown = subprocess.run(["git", "-C", str(repo), "show-index"], stdin=fh, capture_output=True,
-                                   env=env, timeout=600, check=False)
+                                   env=env, timeout=archive_budget.timeout(600), check=False)
     got = sorted(line.split()[1].decode() for line in shown.stdout.splitlines() if line.strip())
     if shown.returncode or got != plan["unique"]:
         raise ArchiveRefused(f"supplement pack for {repo} does not hold exactly the local-only objects")
@@ -364,7 +366,7 @@ def write_supplement(repo: Path, env: dict, plan: dict, payload: Path, index: in
 
 def _run_git(repo: Path, env: Optional[dict], *args: str) -> bytes:
     from hermes_cli.kanban_scratch_archive import ArchiveRefused
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=1800,
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=archive_budget.timeout(1800),
                           check=False, stdin=subprocess.DEVNULL)
     if proc.returncode:
         raise ArchiveRefused(f"git {' '.join(args[:2])} failed in {repo}: "
@@ -501,7 +503,7 @@ def _fetch_remote_objects(repo: Path, record: dict, env: dict) -> set[str]:
             # A recorded tip the clone already holds (an ancestor of a moved branch) needs no fetch.
             have = subprocess.run(["git", "-C", str(bare), "cat-file", "--batch-check"],
                                   input="".join(f"{o}\n" for o in oids).encode(), capture_output=True,
-                                  env=dict(env, GIT_NO_LAZY_FETCH="1"), timeout=600, check=False)
+                                  env=dict(env, GIT_NO_LAZY_FETCH="1"), timeout=archive_budget.timeout(600), check=False)
             present = {line.split()[0].decode() for line in have.stdout.splitlines()
                        if not have.returncode and not line.endswith(b" missing")}
             oids = [o for o in oids if o not in present]
@@ -584,7 +586,7 @@ def restore(archive: Path, target: Path, *, url_map: Optional[dict[str, str]] = 
         if record["pack"] is not None:
             with open(base / record["pack"], "rb") as fh:
                 proc = subprocess.run(["git", "-C", str(repo), "index-pack", "--stdin"], stdin=fh,
-                                      capture_output=True, env=env, timeout=1800, check=False)
+                                      capture_output=True, env=env, timeout=archive_budget.timeout(1800), check=False)
             if proc.returncode:
                 raise RuntimeError(f"index-pack of {record['pack']} failed: {proc.stderr[:300]!r}")
     _write_omitted(target, manifest, env)
@@ -619,7 +621,7 @@ def _check_refs(repo: Path, env: dict, gone: frozenset[str] | set[str] = frozens
         return {}
     proc = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-check"],
                           input="".join(f"{oid}\n" for oid, _ in refs).encode(),
-                          capture_output=True, env=dict(env, GIT_NO_LAZY_FETCH="1"), timeout=600, check=False)
+                          capture_output=True, env=dict(env, GIT_NO_LAZY_FETCH="1"), timeout=archive_budget.timeout(600), check=False)
     lines = proc.stdout.splitlines()
     if proc.returncode or len(lines) != len(refs):
         raise ArchiveRefused(f"restored refs in {repo} could not be checked")
