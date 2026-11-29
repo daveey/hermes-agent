@@ -38,14 +38,11 @@ def _payload(raw):
 
 
 def _schema(conn):
-    schema = {name: {r[1] for r in conn.execute(f'PRAGMA table_info({name})')}
-              for name in ('tasks', 'task_runs', 'task_events', 'task_links', 'kanban_sync_remote_parents')}
-    # Nullable accounting columns alone are not transport evidence. Retained sync
-    # state, UID values and even malformed causal markers must remain fail-closed.
-    from hermes_cli.kanban_recovery_history import synced
-    if 'uid' in schema['task_events'] and 'uid' not in schema['task_runs'] and not synced(conn):
-        schema['task_events'] = schema['task_events'] - {'uid'}
-    return schema
+    # Keep physical schema separate from captured transport evidence. Accounting
+    # adds nullable event UIDs locally; schema alone cannot make them causal IDs.
+    return {name: {r[1] for r in conn.execute(f'PRAGMA table_info({name})')}
+            for name in ('tasks', 'task_runs', 'task_events', 'task_links',
+                         'kanban_sync_remote_parents', 'kanban_sync_state')}
 
 
 @contextmanager
@@ -125,9 +122,8 @@ def assemble(conn, ids, *, board, gateway, profile, observed_at):
     if not ids:
         return {}
     schema = _schema(conn)
-    from hermes_cli.kanban_recovery_history import synced
-    transported = ('uid' in schema['task_events'] or 'uid' in schema['task_runs']
-                   or bool(schema['task_events']) and synced(conn))
+    from hermes_cli.kanban_execution_identity import sync_state, transported
+    state = sync_state(conn, schema['kanban_sync_state'])
     from hermes_cli.kanban_nonrunning_reason import snapshot
     dispatch_observation = snapshot(conn)
     remote_reasons = {}
@@ -168,7 +164,8 @@ def assemble(conn, ids, *, board, gateway, profile, observed_at):
                         'event_watermark': events[tid][0]['_event_watermark'] if events.get(tid) else None,
                         'activity_at': events[tid][0]['_activity_at'] if events.get(tid) else None,
                         'activity_kind': events[tid][0]['_activity_kind'] if events.get(tid) else None,
-                        'parents': parents.get(tid, []), 'synced': transported,
+                        'parents': parents.get(tid, []),
+                        'synced': transported(events.get(tid, []), run_uid_column='uid' in schema['task_runs'], state=state),
                         'observed_at': observed_at, 'gateway': gateway, 'profile': profile, 'board': board}
     return out
 

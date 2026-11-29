@@ -14,7 +14,7 @@ def _phase(conn, tid):
     return captured, source._phase_raw({'id': tid}, captured)
 
 
-@pytest.mark.parametrize('evidence', ['causal', 'null', 'list', 'malformed', 'state', 'event_uid', 'run_uid'])
+@pytest.mark.parametrize('evidence', ['causal', 'null', 'list', 'malformed', 'state', 'event_uid', 'empty_event_uid', 'run_uid'])
 def test_retained_sync_evidence_never_becomes_local_phase(board, evidence):
     tid = kb.create_task(board, title='retained causal history', assignee='default')
     value = {'status': 'blocked'}
@@ -28,8 +28,8 @@ def test_retained_sync_evidence_never_becomes_local_phase(board, evidence):
         board.execute("UPDATE task_events SET kind='blocked',payload=? WHERE task_id=? AND kind='created'", (payload, tid))
         if evidence == 'state':
             board.execute('CREATE TABLE kanban_sync_state (id INTEGER)')
-        elif evidence == 'event_uid':
-            board.execute("UPDATE task_events SET uid='foreign-event' WHERE task_id=?", (tid,))
+        elif evidence in ('event_uid', 'empty_event_uid'):
+            board.execute('UPDATE task_events SET uid=? WHERE task_id=?', ('foreign-event' if evidence == 'event_uid' else '', tid))
         elif evidence == 'run_uid':
             board.execute('ALTER TABLE task_runs ADD COLUMN uid TEXT')
     captured, phase = _phase(board, tid)
@@ -50,6 +50,18 @@ def test_copied_history_without_event_uid_column_is_still_synced(marker):
         captured, phase = _phase(conn, 't')
         assert captured['synced'] is True
         assert phase['state'] == 'unknown'
+
+
+@pytest.mark.parametrize('mode', ['empty', None, 'primary', 'replica', 'invalid', 'off', 'shadow'])
+def test_sync_state_mode_preserves_retained_unknown_and_local_authority(board, mode):
+    tid = kb.create_task(board, title='mode evidence', assignee='default')
+    with kb.write_txn(board):
+        board.execute('CREATE TABLE kanban_sync_state (mode TEXT)')
+        if mode != 'empty':
+            board.execute('INSERT INTO kanban_sync_state VALUES (?)', (mode,))
+    captured, phase = _phase(board, tid)
+    assert captured['synced'] is (mode not in ('off', 'shadow'))
+    assert phase['state'] == ('queued' if mode in ('off', 'shadow') else 'unknown')
 
 
 def test_ordinary_local_claim_with_projected_null_uid_stays_running(board):
