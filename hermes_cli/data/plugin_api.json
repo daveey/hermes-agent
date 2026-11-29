@@ -9,6 +9,10 @@
   ],
   "groups": [
     {
+      "source": "bounded dashboard synchronous reads (lane name must exist; queue overflow raises HTTP 503 with Retry-After)",
+      "entries": ["hermes_cli.web_thread_lanes:lane_runner"]
+    },
+    {
       "source": "SessionState canonical read-only request providers",
       "entries": ["hermes_session_state_requests:register_request_provider"]
     },

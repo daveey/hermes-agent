@@ -24,6 +24,21 @@ def _private_warnings(report) -> list[str]:
     return [w for w in report.warnings if w.startswith("private core imports")]
 
 
+def test_dashboard_lane_runner_only_is_public(tmp_path):
+    plugin = _plugin(tmp_path / "bounded", {"__init__.py": (
+        "from hermes_cli.web_thread_lanes import lane_runner\n"
+        "def register(ctx):\n    return lane_runner\n"
+    )})
+    assert not _private_warnings(validate_plugin_dir(plugin))
+    for index, statement in enumerate((
+        "import hermes_cli.web_thread_lanes",
+        "from hermes_cli.web_thread_lanes import configure",
+        "from hermes_cli.web_thread_lanes import _Lane",
+    )):
+        private = _plugin(tmp_path / f"private{index}", {"__init__.py": statement + "\n"})
+        assert _private_warnings(validate_plugin_dir(private)), statement
+
+
 def test_private_core_import_warns_with_file_and_line_but_validate_passes(tmp_path):
     plugin = _plugin(tmp_path / "router", {"lib/agent_runner.py": (
         "import json\n"
