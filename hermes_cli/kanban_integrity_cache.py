@@ -39,7 +39,8 @@ def snapshot(path):
             continue
         except OSError:
             return None
-        if not stat.S_ISREG(st.st_mode) or st.st_ctime_ns <= 0:
+        if (not stat.S_ISREG(st.st_mode) or not isinstance(st.st_ctime_ns, int)
+                or st.st_ctime_ns <= 0):
             return None
         stamps.append([st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
     return stamps
