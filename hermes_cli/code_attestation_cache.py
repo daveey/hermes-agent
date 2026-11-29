@@ -36,29 +36,39 @@ def same(actual, expected):
             tuple(c.co_filename for c in codes(expected)))
 
 
-def _digest(value):
-    """Reference-free, hash-seed-independent encoding of every code field.
+def _digest(value, memo=None):
+    """The same canonical encoding, reusing identities only within this call.
 
-    marshal is used only for primitive values, never to deserialize code. Its
-    version-zero encoding avoids process-specific intern/reference flags.
+    Retain each identity object with its digest: temporary CodeType field tuples
+    must not die and let later temporaries reuse their ids. No value or verdict
+    survives the top-level call; executed code and fresh source are still hashed.
     """
+    if memo is None:
+        memo = {}
+    identity = id(value)
+    cached = memo.get(identity)
+    if cached is not None:
+        return cached[1]
     if isinstance(value, CodeType):
-        value = ('code', value.co_argcount, value.co_posonlyargcount,
-                 value.co_kwonlyargcount, value.co_nlocals, value.co_stacksize,
-                 value.co_flags, value.co_code, value.co_consts, value.co_names,
-                 value.co_varnames, value.co_filename, value.co_name,
-                 value.co_qualname, value.co_firstlineno, value.co_linetable,
-                 value.co_exceptiontable, value.co_freevars, value.co_cellvars)
-        return hashlib.sha256(b'code' + _digest(value)).digest()
-    if isinstance(value, slice):
-        return hashlib.sha256(b'slice' + _digest((value.start, value.stop, value.step))).digest()
-    if isinstance(value, tuple):
-        return hashlib.sha256(b'tuple' + b''.join(_digest(v) for v in value)).digest()
-    if isinstance(value, frozenset):
-        return hashlib.sha256(b'frozenset' + b''.join(sorted(_digest(v) for v in value))).digest()
-    if type(value) not in (str, bytes, int, float, complex, bool, type(None), type(Ellipsis)):
+        fields = ('code', value.co_argcount, value.co_posonlyargcount,
+                  value.co_kwonlyargcount, value.co_nlocals, value.co_stacksize,
+                  value.co_flags, value.co_code, value.co_consts, value.co_names,
+                  value.co_varnames, value.co_filename, value.co_name,
+                  value.co_qualname, value.co_firstlineno, value.co_linetable,
+                  value.co_exceptiontable, value.co_freevars, value.co_cellvars)
+        digest = hashlib.sha256(b'code' + _digest(fields, memo)).digest()
+    elif isinstance(value, slice):
+        digest = hashlib.sha256(b'slice' + _digest((value.start, value.stop, value.step), memo)).digest()
+    elif isinstance(value, tuple):
+        digest = hashlib.sha256(b'tuple' + b''.join(_digest(v, memo) for v in value)).digest()
+    elif isinstance(value, frozenset):
+        digest = hashlib.sha256(b'frozenset' + b''.join(sorted(_digest(v, memo) for v in value))).digest()
+    elif type(value) in (str, bytes, int, float, complex, bool, type(None), type(Ellipsis)):
+        digest = hashlib.sha256(type(value).__name__.encode() + b':' + marshal.dumps(value, 0)).digest()
+    else:
         raise ValueError('uncacheable constant')
-    return hashlib.sha256(type(value).__name__.encode() + b':' + marshal.dumps(value, 0)).digest()
+    memo[identity] = (value, digest)
+    return digest
 
 
 def code_digest(code):
