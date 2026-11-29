@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 get_hermes_home = late("get_hermes_home", "hermes_cli.config")
 load_config = late("load_config", "hermes_cli.config")
 load_env = late("load_env", "hermes_cli.config")
@@ -1207,7 +1208,7 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
     # The agent's own write denylist (SSH keys, cloud credential dirs, the runtime's venv) applies here too,
     # under the requested profile's scope so its own state.db / sessions/ count as protected. A save has
     # no approval channel, so a path the file tools gate on approval (~/.ssh/config) fails closed.
-    with _config_profile_scope(profile):
+    async with config_profile_scope_async(profile):
         denied = get_write_denied_error(str(target)) or is_write_approval_required(str(target))
     if denied:
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")

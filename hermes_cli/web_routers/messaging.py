@@ -48,6 +48,7 @@ router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
 _resolve_profile_dir = late("_resolve_profile_dir", "hermes_cli.web_server_profiles")
 _restart_gateway_after_whatsapp_onboarding = late("_restart_gateway_after_whatsapp_onboarding", "hermes_cli.web_server_messaging")
@@ -705,38 +706,39 @@ async def start_whatsapp_onboarding(body: WhatsAppOnboardingStart, profile: Opti
     allowed_users = _normalize_whatsapp_allowed_users(body.allowed_users)
 
     target_profile = body.profile or profile
-    with _config_profile_scope(target_profile), _whatsapp_onboarding_lock:
-        _prune_whatsapp_onboarding_sessions()
-        session_path = _whatsapp_session_path()
-        if any(r.session_path == str(session_path) and r.session_reserved for r in _whatsapp_onboarding_sessions.values()):
-            raise HTTPException(status_code=409, detail="Another WhatsApp QR setup is still active. Cancel it or wait for it to stop before re-pairing.")
-        expires_at_ts = time.time() + _WHATSAPP_ONBOARDING_TTL_SECONDS
-        fields: dict[str, Any] = dict(
-            proc=None, mode=mode, allowed_users=allowed_users, session_path=str(session_path),
-            expires_at=datetime.fromtimestamp(expires_at_ts, UTC).isoformat().replace("+00:00", "Z"),
-            expires_at_ts=expires_at_ts, profile=target_profile,
-        )
-        already_linked = not body.reset_session and (session_path / "creds.json").exists()
-        if already_linked:  # creds on disk: report connected without pairing
-            account_id, account_name, account_phone = _whatsapp_linked_account_from_session(session_path)
-            fields.update(status="connected", account_id=account_id, account_name=account_name, account_phone=account_phone)
+    async with config_profile_scope_async(target_profile):
+        with _whatsapp_onboarding_lock:
+            _prune_whatsapp_onboarding_sessions()
+            session_path = _whatsapp_session_path()
+            if any(r.session_path == str(session_path) and r.session_reserved for r in _whatsapp_onboarding_sessions.values()):
+                raise HTTPException(status_code=409, detail="Another WhatsApp QR setup is still active. Cancel it or wait for it to stop before re-pairing.")
+            expires_at_ts = time.time() + _WHATSAPP_ONBOARDING_TTL_SECONDS
+            fields: dict[str, Any] = dict(
+                proc=None, mode=mode, allowed_users=allowed_users, session_path=str(session_path),
+                expires_at=datetime.fromtimestamp(expires_at_ts, UTC).isoformat().replace("+00:00", "Z"),
+                expires_at_ts=expires_at_ts, profile=target_profile,
+            )
+            already_linked = not body.reset_session and (session_path / "creds.json").exists()
+            if already_linked:  # creds on disk: report connected without pairing
+                account_id, account_name, account_phone = _whatsapp_linked_account_from_session(session_path)
+                fields.update(status="connected", account_id=account_id, account_name=account_name, account_phone=account_phone)
 
-        record = _WhatsAppOnboardingSession(**fields)
-        if already_linked:
-            pairing_id = _register_whatsapp_session(session_path, record)
-        else:
-            _reserve_whatsapp_session(record)
-            launched = False
-            try:
-                if body.reset_session:
-                    _backup_whatsapp_session(session_path)
+            record = _WhatsAppOnboardingSession(**fields)
+            if already_linked:
                 pairing_id = _register_whatsapp_session(session_path, record)
-                _launch_whatsapp_pairing(pairing_id, record, session_path)
-                launched = True
-            finally:
-                if not launched:
-                    record.status = "error"
-                    _release_whatsapp_reservation(record)
+            else:
+                _reserve_whatsapp_session(record)
+                launched = False
+                try:
+                    if body.reset_session:
+                        _backup_whatsapp_session(session_path)
+                    pairing_id = _register_whatsapp_session(session_path, record)
+                    _launch_whatsapp_pairing(pairing_id, record, session_path)
+                    launched = True
+                finally:
+                    if not launched:
+                        record.status = "error"
+                        _release_whatsapp_reservation(record)
     return _whatsapp_onboarding_payload(pairing_id, record)
 
 
@@ -773,7 +775,7 @@ async def apply_whatsapp_onboarding(pairing_id: str, body: WhatsAppOnboardingApp
 
     effective_profile = body.profile or profile or record_profile
     with _onboarding_save_errors("WhatsApp onboarding apply failed", "Failed to save WhatsApp setup."):
-        with _config_profile_scope(effective_profile):
+        async with config_profile_scope_async(effective_profile):
             save_env_value("WHATSAPP_MODE", mode)
             save_env_value("WHATSAPP_DM_POLICY", "pairing")
             # Blank means "keep the existing allowlist"; explicit clearing

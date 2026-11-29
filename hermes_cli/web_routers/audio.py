@@ -41,6 +41,7 @@ router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 _voice_list_error_logged_once = late("_voice_list_error_logged_once")
 load_env = late("load_env", "hermes_cli.config")
 
@@ -276,7 +277,7 @@ async def get_elevenlabs_voices(profile: Optional[str] = None):
     """
     # Config-only scope (await-safe): the key lookup reads the requested
     # profile's .env, matching the profile the settings UI writes to.
-    with _config_profile_scope(profile):
+    async with config_profile_scope_async(profile):
         api_key = (load_env().get("ELEVENLABS_API_KEY") or "").strip()
     if not api_key:
         # Fallback for env-only deployments — scope-aware: under multiplex

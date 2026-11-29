@@ -52,6 +52,7 @@ logs_router = APIRouter()
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _collect_profile_gateway_topology_cached = late("_collect_profile_gateway_topology_cached", "hermes_cli.web_server_gateway")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
 _load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
 _probe_gateway_health = late("_probe_gateway_health", "hermes_cli.web_server_gateway")
@@ -631,8 +632,8 @@ async def get_status(profile: Optional[str] = None,
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
         profile_dir = _resolve_profile_dir(requested_profile)
-        status_scope = _config_profile_scope(requested_profile)
-        status_scope.__enter__()
+        status_scope = config_profile_scope_async(requested_profile)
+        await status_scope.__aenter__()
 
     try:
         local = await _control(_status_local_reads)
@@ -723,7 +724,7 @@ async def get_status(profile: Optional[str] = None,
         return status
     finally:
         if status_scope is not None:
-            status_scope.__exit__(*sys.exc_info())
+            await status_scope.__aexit__(*sys.exc_info())
 
 
 @router.get("/api/system/stats")
@@ -996,7 +997,7 @@ async def get_logs(
     log_name = LOG_FILES.get(file)
     if not log_name:
         raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
-    with _config_profile_scope(profile):
+    async with config_profile_scope_async(profile):
         log_path = get_hermes_home() / "logs" / log_name
     if not log_path.exists():
         return {"file": file, "lines": []}
