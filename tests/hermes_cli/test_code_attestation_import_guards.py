@@ -201,7 +201,7 @@ def test_graph_traverses_only_cold_edges_and_terminates_cycle(monkeypatch):
     monkeypatch.setattr(ordinary, '_COLD_IMPORTS', {'cold': ('cycle', 'builtin'), 'cycle': ('cold',),
                                                 'target': ('unlisted',)})
     value = ledger()
-    ordinary.preflight_inventory_import(value, 'cold')
+    ordinary.preflight_inventory_import(value, 'cold', deadline=ordinary.monotonic() + 2)
     ordinary.preflight_inventory_import(value, 'target')
     assert value._opaque_state == 0
     assert value.latched_unknowns() == ()
