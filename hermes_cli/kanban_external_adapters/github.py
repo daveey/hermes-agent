@@ -388,9 +388,15 @@ def _pr_verdict(api: Callable[[str], dict], repo: str, head: str, base: str, now
         checks = check_data.get("check_runs") or []
         if observed is not None and not (
                 isinstance(check_data.get("total_count"), int) and check_data["total_count"] > len(checks)):
-            # Check suites distinguish same-named jobs in different workflows. Keep verdict identity unchanged.
-            observed.update(_check_counts(_newest(checks, lambda c: (
-                (c.get("check_suite") or {}).get("id"), c.get("name")))))
+            # A suite is one workflow RUN: map it to its workflow so a superseded run of the same workflow is
+            # dropped while same-named jobs of different workflows stay distinct. Verdict identity unchanged.
+            flow = {r.get("check_suite_id"): _workflow(r) for r in listed
+                    if isinstance(r, dict) and r.get("check_suite_id") is not None}
+
+            def _meter_key(c: dict) -> tuple:
+                suite = (c.get("check_suite") or {}).get("id")
+                return flow.get(suite, ("suite", suite)), c.get("name")
+            observed.update(_check_counts(_newest(checks, _meter_key)))
         state: dict[str, Optional[str]] = {}
         for check in _newest(checks, lambda c: c.get("name")):
             if check.get("name") in required:

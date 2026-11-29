@@ -152,6 +152,29 @@ def test_required_meter_preserves_suites_and_omits_partial_pages(total):
     _assert_counts(observed, {'total': 2, 'passed': 1, 'failed': 1, 'running': 0} if total == 3 else None)
 
 
+def test_required_meter_drops_superseded_run_of_same_workflow():
+    github._REQUIRED.clear()
+    items = _items([('completed', 'failure'), ('completed', 'success'), ('completed', 'success')])
+    for item, suite in zip(items, [10, 11, 20]):
+        item.update(name='shared', check_suite={'id': suite}, app={'id': 1})
+    items[0]['id'], items[1]['id'], items[2]['id'] = 1, 2, 3
+    runs = _items([('completed', 'failure'), ('completed', 'success'), ('completed', 'success')])
+    for run, suite, wf in zip(runs, [10, 11, 20], [7, 7, 8]):
+        run.update(check_suite_id=suite, workflow_id=wf)
+    api = adapters._api({
+        f'repos/{adapters.REPO}/actions/runs?': {'workflow_runs': runs},
+        f'repos/{adapters.REPO}/branches/': {
+            'protection': {'required_status_checks': {'contexts': ['shared']}}},
+        f'repos/{adapters.REPO}/rules/': [],
+        f'repos/{adapters.REPO}/commits/{adapters.HEAD}/check-runs': {
+            'check_runs': items, 'total_count': 3},
+    })
+    observed = {}
+    assert github._pr_verdict(api, adapters.REPO, adapters.HEAD, 'main', adapters.NOW, None,
+                              observed=observed) == ('succeeded', 'checks succeeded')
+    _assert_counts(observed, {'total': 2, 'passed': 2, 'failed': 0, 'running': 0})
+
+
 def test_counts_survive_sweep_record_and_session_wait_overlay(kanban_home, clock):
     gh = watch.FakeGitHub()
     expected = {'total': 1, 'passed': 0, 'failed': 0, 'running': 1}
