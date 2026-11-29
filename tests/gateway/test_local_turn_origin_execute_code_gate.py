@@ -16,7 +16,9 @@ pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile
 
 
 @pytest.mark.asyncio
-async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, monkeypatch):
+@pytest.mark.parametrize('trace', [{}, {'latency_trace': {'trace_id': 'a'*32, 'root_span_id': 'b'*16}}],
+                         ids=['untraced', 'desktop-traced'])
+async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, monkeypatch, trace):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.session_authority import initialize_session_authority
@@ -82,7 +84,7 @@ async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, m
         entry = runner.session_store.lookup_by_session_key(live.route)
         adapter = runner._adapter_for_source(live.source)
 
-        await authority.submit(viewer, Submission("typed", ref, {"text": "typed by the viewer"}, "queue"))
+        await authority.submit(viewer, Submission("typed", ref, {"text": "typed by the viewer", **trace}, "queue"))
         await async_wait_until(lambda: "typed by the viewer" in gates, timeout=10, what="the viewer's turn")
         assert await runner._admit_plugin_injection(
             adapter, live.source, session_key=live.route, session_id=entry.session_id,
@@ -92,7 +94,7 @@ async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, m
         await async_wait_until(lambda: "loop tick" in gates, timeout=10, what="the /loop tick")
         # The viewer detaches: its queued turn still runs, with nobody attached who can answer.
         await authority.detach(viewer, subscription)
-        await authority.submit(viewer, Submission("queued", ref, {"text": "typed, then detached"}, "queue"))
+        await authority.submit(viewer, Submission("queued", ref, {"text": "typed, then detached", **trace}, "queue"))
         await async_wait_until(lambda: "typed, then detached" in gates, timeout=10, what="the detached turn")
     finally:
         db.close()
@@ -106,10 +108,12 @@ async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, m
 @pytest.mark.parametrize("request_id,payload,viewer", [
     ("typed", {"text": "hi", "cli_turn_v1": {"api_text": "[voice] hi"}, "finite": True}, True),
     ("typed", {"text": "hi", "local_operator_v1": {"principal_id": "op"}}, True),
+    ("traced", {"text": "hi", "latency_trace": {"trace_id": 'a'*32, "root_span_id": 'b'*16}}, True),
+    ("unknown", {"text": "hi", "latency_trace": {}, "unexpected": True}, False),
     ('["plugin","desk","route","x"]', {"text": "hi", "local_automation_v1": {"identity": "x"}}, False),
     ('hosted:[{"task":1},0]', {"text": "room task"}, False),
     ("native", {"text": "hi", "native_text_v1": {"source": {}}}, False),
-], ids=["cli-submit", "operator-submit", "automation", "hosted-room-task", "messaging"])
+], ids=["cli-submit", "operator-submit", "traced-submit", "unknown-field", "automation", "hosted-room-task", "messaging"])
 def test_viewer_input_is_only_a_session_submit_row(request_id, payload, viewer):
     from gateway.session_operator import is_viewer_input
     assert is_viewer_input({"request_id": request_id, "payload": payload}) is viewer
