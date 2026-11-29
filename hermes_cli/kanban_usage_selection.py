@@ -6,13 +6,13 @@ The issuer separately validates native authority and closed original-source rows
 from __future__ import annotations
 
 import hashlib
-import math
 from pathlib import Path
 import re
 from typing import NamedTuple
 
 from hermes_cli.kanban_selfwork_exception import Refused, TARGET, _strict
 from hermes_cli.kanban_selfwork_local_source import digest
+from hermes_cli.kanban_usage_journal import finite_number
 
 REQUEST = TARGET.request_id
 DECISION = '3c2067cb-b5b7-41f6-af69-bf1aa8dc7e70'
@@ -58,7 +58,7 @@ def lower_bound(value):
         if key in _COUNTERS:
             valid = type(number) is int and number >= 0
         else:
-            valid = type(number) in (int, float) and math.isfinite(number) and number >= 0
+            valid = finite_number(number) and number >= 0
         if not valid:
             raise Refused('selection_lower_bound_invalid')
     return dict(value)

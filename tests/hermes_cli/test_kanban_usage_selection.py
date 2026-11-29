@@ -1,6 +1,9 @@
 """Non-authoritative selections cannot grow an approved historical candidate. [daveey]"""
 import copy
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -110,3 +113,41 @@ def test_file_integrity_not_json_reinterpretation(tmp_path, monkeypatch):
     monkeypatch.setattr(selection, '_DATA', tmp_path)
     with pytest.raises(Refused, match='candidate_integrity'):
         selection.candidate('historical_native_choice_v1')
+
+
+@pytest.mark.parametrize('case', ['ordinary-invalid', 'overflow', 'negative-overflow', 'deep'])
+def test_selection_cli_refuses_malformed_input(tmp_path, case):
+    value = manifest('amendment_native_choice_v1')
+    task = next(iter(value['tasks']))
+    costs = {'ordinary-invalid': 'invalid', 'overflow': 10**400,
+             'negative-overflow': -(10**400), 'deep': 0}
+    value['tasks'][task][0]['lower_bound']['cost_usd'] = costs[case]
+    raw = json.dumps(value) if case != 'deep' else '{"nested":' * 20000 + '0' + '}' * 20000
+    path = tmp_path / 'selection.json'
+    path.write_text(raw)
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), HERMES_HOME=str(home),
+               HERMES_RUNTIME_DIR=str(home / 'runtime'))
+    proc = subprocess.run(
+        [sys.executable, '-m', 'hermes_cli.kanban_usage_disposition',
+         'ratify-amendment', str(path)],
+        env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert 'Traceback' not in proc.stderr, proc.stderr
+    reply = json.loads(proc.stdout)
+    assert proc.returncode != 0
+    assert reply.get('ok') is False, reply
+    if case != 'deep':
+        assert reply['reason'] == 'selection_lower_bound_invalid'
+
+
+@pytest.mark.parametrize('value', [0, 0.25, 17])
+def test_lower_bound_preserves_finite_nonnegative_cost(value):
+    assert selection.lower_bound({'cost_usd': value}) == {'cost_usd': value}
+
+
+@pytest.mark.parametrize('value', [True, '0', -0.25, float('nan'), float('inf'), -float('inf')])
+def test_lower_bound_refuses_invalid_cost(value):
+    with pytest.raises(Refused, match='selection_lower_bound_invalid'):
+        selection.lower_bound({'cost_usd': value})
