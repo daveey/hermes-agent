@@ -1,4 +1,4 @@
-"""Per-connect full probes stay mandatory; repair remains under the init turn."""
+"""Full probes stay outside the init turn; fresh quick probes cover cache hits."""
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -54,7 +54,7 @@ def test_full_check_outside_init_turn_then_schema_inside(tmp_path, monkeypatch):
     kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
     with kbc.connect_closing(db):
         pass
-    assert calls == [False, False], "new process must never trust a durable health stamp"
+    assert calls == [False], "the fresh quick-check path shares the bounded full verdict"
 
 
 def test_cold_threads_share_one_full_probe(tmp_path, monkeypatch):

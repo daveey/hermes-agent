@@ -7,7 +7,7 @@ inputs, not permission to declare arbitrary code passive. No third-party imports
 import ast
 import atexit
 import base64
-import csv
+
 import dis
 import _imp
 import hashlib
@@ -23,6 +23,8 @@ import threading
 import time
 from types import CodeType, FunctionType
 from typing import TYPE_CHECKING
+from hermes_cli import code_attestation_cache as _persistent_cache
+from hermes_cli.code_attestation_cache import codes as _codes, same as _same
 
 # Load the stdlib-only observer before an audit ledger can be activated. A lazy
 # import inside its first inventory would itself change the observed code graph.
@@ -41,6 +43,7 @@ SEED_COMMON = {
     "hermes_cli._early_recovery": "hermes_cli/_early_recovery.py",
     "hermes_cli.git_fingerprint": "hermes_cli/git_fingerprint.py",
     "hermes_cli.code_attestation": "hermes_cli/code_attestation.py",
+    "hermes_cli.code_attestation_cache": "hermes_cli/code_attestation_cache.py",
     "hermes_cli.code_inventory_diagnostics": "hermes_cli/code_inventory_diagnostics.py",
     "hermes_cli.local_work": "hermes_cli/local_work.py",
     "hermes_cli._launch_template": "hermes_cli/_launch_template.py",
@@ -150,17 +153,8 @@ class _DependencyIndex:
 
     def _parse(self, root, info, text):
         dist = info.name[:-len(".dist-info")]
-        for row in csv.reader(text.splitlines()):
-            if len(row) < 3 or not row[1].startswith("sha256="):
-                continue
-            relative = Path(row[0])
-            if relative.is_absolute() or ".." in relative.parts:
-                continue
-            try:
-                digest = base64.urlsafe_b64decode(row[1][7:] + "=" * (-len(row[1][7:]) % 4)).hex()
-                size = int(row[2])
-            except ValueError:
-                continue
+        record = text.encode('utf-8') if isinstance(text, str) else text
+        for relative, digest, size in _persistent_cache.record_rows(record):
             path = root / relative
             if path in self.rows:
                 self._ambiguous.add(path)
@@ -192,7 +186,7 @@ class _DependencyIndex:
                 self.dists[(root, info.name[:-len(".dist-info")])] = {
                     "dir": str(root), "record_sha256": _sha(record),
                     "installer_sha256": installer, "used": False}
-                self._parse(root, info, record.decode("utf-8", "replace"))
+                self._parse(root, info, record)
 
     def indexed(self, path):
         return any(path.is_relative_to(root) for root in self.roots)
@@ -275,12 +269,6 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _codes(code):
-    yield code
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            yield from _codes(value)
-
 
 def _resolves_under(filename, root, parents=None):
     """``Path(filename).resolve().is_relative_to(root)`` for a ``Path.resolve()``d root, without Paths."""
@@ -294,13 +282,6 @@ def _resolves_under(filename, root, parents=None):
         resolved = os.path.realpath(resolved) if os.path.islink(resolved) else resolved
     return (resolved + "/").startswith(os.path.join(str(root), ""))
 
-
-def _same(actual, expected):
-    # CodeType equality includes bytecode, constants, exception/line tables and
-    # signature but omits filename; require that recursively as well.
-    return (actual == expected and
-            tuple(c.co_filename for c in _codes(actual)) ==
-            tuple(c.co_filename for c in _codes(expected)))
 
 
 def _compile(source, filename, mode="exec"):
@@ -845,16 +826,24 @@ class Attestation:
                         filename is None or Path(filename).resolve() != path):
                     self.mark_unknown("seed-source-skew:" + name)
                     continue
-                expected = tuple(_codes(_compile(source, str(path))))
+                expected = None
+                cached_seed = _persistent_cache.expected_digests(source, str(path))
+                def matches_seed(code):
+                    nonlocal expected
+                    if cached_seed is not None:
+                        return _persistent_cache.code_digest(code) in cached_seed
+                    if expected is None:
+                        expected = tuple(_codes(_compile(source, str(path))))
+                    return any(_same(code, item) for item in expected)
                 for value in self._seed_functions(vars(module), name):
-                    if any(_same(value.__code__, code) for code in expected):
+                    if matches_seed(value.__code__):
                         self._remember(value.__code__, "core")
                     elif not self._interpreter_code(value.__code__):
                         self.mark_unknown("seed-code-skew:" + name)
                 frame = sys._getframe()
                 while frame:
                     if frame.f_code.co_filename == str(path):
-                        if not any(_same(frame.f_code, code) for code in expected):
+                        if not matches_seed(frame.f_code):
                             self.mark_unknown("seed-frame-skew:" + name)
                         else:
                             self._remember(frame.f_code, "core")
@@ -1381,7 +1370,7 @@ class Attestation:
             self.mark_unknown(("dependency-skew:" if path in self._deps.rows
                                else "dependency-unreceipted:") + filename)
             return
-        if not _same(code, self._module_compilation(source, code)):
+        if not self._module_matches(source, code):
             self.mark_unknown("executed-code-mismatch:" + filename)
             return
         component = "dependency:" + receipt[0]
@@ -1601,6 +1590,10 @@ class Attestation:
             return self._compiled(source, code.co_filename)
         return _compile(source, code.co_filename)
 
+    def _module_matches(self, source, code):
+        cached = _persistent_cache.matches(source, code)
+        return cached if cached is not None else _same(code, self._module_compilation(source, code))
+
     def _compiled(self, source, filename, mode="exec"):
         # Every caller supplies freshly bounded bytes; no stat/mtime trust. Only
         # compilation is cached. Filename/mode/optimization remain in the key.
@@ -1638,6 +1631,10 @@ class Attestation:
             source = _read_bounded(Path(filename), MAX_SOURCE)
             if len(source) > MAX_SOURCE:
                 return False
+            if module:
+                cached = _persistent_cache.matches(source, code)
+                if cached is not None:
+                    return cached
             expected = self._compiled(source, filename)
         else:
             return False
@@ -1817,7 +1814,7 @@ class Attestation:
                 (kind != "core" and digests.get(relative) != digest)):
             self.mark_unknown("source-skew:" + str(path))
             return
-        if not _same(code, self._module_compilation(source, code)):
+        if not self._module_matches(source, code):
             self.mark_unknown("executed-code-mismatch:" + str(path))
             return
         self._record(code, component, digest, filename=code.co_filename)

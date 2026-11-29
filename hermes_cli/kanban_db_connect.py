@@ -930,17 +930,38 @@ def _db_file_identity(path: Path) -> Optional[tuple[int, int]]:
 
 
 def _healthy_preprobe_identity(path: Path) -> Optional[tuple[int, int]]:
-    """Full SQLite snapshot check without owning the schema/init turn.
+    """Fresh structural probe plus a bounded shared full-index verdict.
 
-    No repair/quarantine here. Suspicion is rechecked by the existing guard under
-    the init lock; replacement is rechecked there too. No result survives this
-    connect call, so every fresh CLI still pays its own full integrity check.
+    No repair/quarantine here. Any suspicion returns to the existing locked,
+    independently confirmed guard. The old hot-patch marker is never consumed.
     """
+    from hermes_cli import kanban_integrity_cache as cache
+
     identity = _db_file_identity(path)
     if identity is None:
         return None
-    _messages, reason = _probe_for_corruption(path.resolve())
-    return identity if reason is None else None
+    resolved = path.resolve()
+    if _stranded_sidecars(resolved):
+        return None
+    started = time.time()
+    if cache.recent(resolved, identity):
+        # Even a forged/stale scheduling hint cannot suppress a fresh structural
+        # scan. This marker does not claim the current snapshot is fully checked.
+        probe = _sqlite_connect(path)
+        try:
+            messages = [str(row[0]) for row in probe.execute('PRAGMA quick_check(1)').fetchall()]
+        except sqlite3.DatabaseError as exc:
+            if _is_transient_sqlite_error(exc):
+                raise
+            return None
+        finally:
+            probe.close()
+        return identity if _integrity_messages_ok(messages) and _db_file_identity(path) == identity else None
+    _messages, reason = _probe_for_corruption(resolved)
+    if reason is None and _db_file_identity(path) == identity:
+        cache.remember(resolved, identity, started)
+        return identity
+    return None
 
 
 def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
