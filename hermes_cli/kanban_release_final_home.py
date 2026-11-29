@@ -36,9 +36,15 @@ def process(conn, hub, row, own, board):
         if proof is None:
             raise ValueError('HOME final application lacks winning private consumption')
         from hermes_cli import kanban_release_scope
+        from hermes_cli import kanban_release_comment_provenance as provenance
+        observed = None if proposal is not None else provenance.collect(conn, hub, proof, row['delivery_uid'])
         with kanban_release_scope.observe(conn, hub, proof):
-            wire = (final.freeze(conn, proof, delivery_uid=row['delivery_uid'], application_version=2)
-                    if v2 else final.freeze(conn, proof, delivery_uid=row['delivery_uid']))
+            if observed is None:
+                wire = (final.freeze(conn, proof, delivery_uid=row['delivery_uid'], application_version=2)
+                        if v2 else final.freeze(conn, proof, delivery_uid=row['delivery_uid']))
+            else:
+                wire = final.freeze(conn, proof, delivery_uid=row['delivery_uid'], application_version=2 if v2 else 1,
+                                    comment_observation=observed)
     # Historical GET of the exact frozen wire needs no present-day capability.
     try:
         value = hub.owner_release_application(board, row['intent_uid'])

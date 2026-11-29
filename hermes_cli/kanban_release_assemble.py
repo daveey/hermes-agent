@@ -35,7 +35,7 @@ def _comments(conn, proof):
     return max((r['id'] for r in rows), default=None)
 
 
-def _validate(conn, proof, delivery_uid):
+def _validate(conn, proof, delivery_uid, *, comment_observation=None):
     from hermes_cli import kanban_db as kb, kanban_spend_decision as decision
     from hermes_cli.kanban_containment_guard import pending as contained
     from hermes_cli.kanban_continuation import HUMAN_BLOCK_KINDS
@@ -80,7 +80,11 @@ def _validate(conn, proof, delivery_uid):
         raise ValueError('HOME winning canonical renewal is missing')
     if any(st not in ('done', 'archived') for _, st in kb.parent_states(conn, tid)):
         raise ValueError('HOME dependencies remain unsatisfied; no edge is removed')
-    seen = _comments(conn, proof)
+    if comment_observation is None:
+        seen = _comments(conn, proof)
+    else:
+        from hermes_cli import kanban_release_comment_provenance as provenance
+        seen = provenance.seen(conn, proof, delivery_uid, comment_observation)
     anchor = capability.anchor(stop, selected)
     people, missing = release._human_after(conn, tid, anchor, seen)
     if people or missing:
@@ -99,13 +103,14 @@ class _Admission:
     covered: frozenset
     seen: int | None
 
-    def __init__(self, conn, proof, delivery):
+    def __init__(self, conn, proof, delivery, *, comment_observation=None):
         if app._PERMIT.get() is not conn or app._INVOCATION.get() is None or not conn.in_transaction:
             raise ValueError('HOME admission requires its unique application writer')
         stored = replica.verified_consumption(conn, proof['consume']['client_op_id'])
         if stored is None or cert.encode(stored) != cert.encode(proof):
             raise ValueError('HOME admission requires exact private consumption')
-        covered, seen = _validate(conn, stored, delivery)
+        covered, seen = (_validate(conn, stored, delivery) if comment_observation is None else
+                         _validate(conn, stored, delivery, comment_observation=comment_observation))
         values = dict(conn=conn, invocation=app._INVOCATION.get(), task=stored['intent']['task_id'],
                       proof_bytes=cert.encode(stored), delivery=delivery, covered=covered, seen=seen)
         for key, value in values.items():
@@ -189,7 +194,7 @@ def apply(conn, proof, *, delivery_uid):
     return app.verified_application(conn, body['intent_uid'])
 
 
-def _compose(conn, proof, delivery_uid):
+def _compose(conn, proof, delivery_uid, *, comment_observation=None):
     """Actual assembly body, requiring the caller's unique application writer.
 
     The proposal producer executes this unchanged body under a rollback savepoint;
@@ -197,7 +202,8 @@ def _compose(conn, proof, delivery_uid):
     """
     from hermes_cli import kanban_db as kb, kanban_db_promote as promote, kanban_spend_budget as budget
     body = proof['intent']
-    admission = _Admission(conn, proof, delivery_uid)
+    admission = (_Admission(conn, proof, delivery_uid) if comment_observation is None else
+                 _Admission(conn, proof, delivery_uid, comment_observation=comment_observation))
     tid, actor = body['task_id'], body['actor']
     before = conn.execute('SELECT COALESCE(MAX(id),0) FROM task_events WHERE task_id=?', (tid,)).fetchone()[0]
     mandate = _budget(conn, body, admission.seen)

@@ -125,7 +125,7 @@ class _Trial:
     raw: str
 
 
-def _observe(conn, proof, delivery, *, application_version=1):
+def _observe(conn, proof, delivery, *, application_version=1, comment_observation=None):
     from hermes_cli import kanban_release_assemble as assemble
     if app._PERMIT.get() is not conn or app._INVOCATION.get() is None or not conn.in_transaction:
         raise ValueError('proposal trial requires its unique application writer')
@@ -137,7 +137,10 @@ def _observe(conn, proof, delivery, *, application_version=1):
     observed = []
     token = assemble._BUDGET_OBSERVATION.set(observed if application_version == 2 else None)
     try:
-        assemble._compose(conn, proof, delivery)
+        if comment_observation is None:
+            assemble._compose(conn, proof, delivery)
+        else:
+            assemble._compose(conn, proof, delivery, comment_observation=comment_observation)
         application = app.verified_application(conn, proof['intent']['intent_uid'])
         if application is None:
             raise ValueError('trial failed to produce actual application proof')
@@ -182,7 +185,7 @@ def _replay(conn, proof, delivery):
     return None
 
 
-def prepare(conn, proof, *, delivery_uid, application_version=1):
+def prepare(conn, proof, *, delivery_uid, application_version=1, comment_observation=None):
     """Retain only an immutable proposal; real trial effects never survive commit."""
     if type(application_version) is not int or application_version not in (1, 2):
         raise ValueError('unsupported application version')
@@ -197,7 +200,12 @@ def prepare(conn, proof, *, delivery_uid, application_version=1):
             return prior
         if app.verified_application(conn, proof['intent']['intent_uid']) is not None:
             raise ValueError('existing application cannot be converted into a proposal')
-        trial = (_observe(conn, proof, delivery_uid) if application_version == 1 else
-                 _observe(conn, proof, delivery_uid, application_version=application_version))
+        if comment_observation is None:
+            trial = (_observe(conn, proof, delivery_uid) if application_version == 1 else
+                     _observe(conn, proof, delivery_uid, application_version=application_version))
+        else:
+            from hermes_cli import kanban_release_comment_provenance as provenance
+            bound = provenance.bind(conn, proof, delivery_uid, comment_observation)
+            trial = _observe(conn, proof, delivery_uid, application_version=application_version, comment_observation=bound)
         _store(conn, trial)
     return verified_prepared(conn, proof['intent']['intent_uid'])

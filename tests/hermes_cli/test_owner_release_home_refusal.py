@@ -25,6 +25,16 @@ queued = helpers.queued
 FINAL_TABLES = ("owner_release_applied_receipts", "owner_release_applications")
 
 
+@pytest.fixture
+def acknowledged_comments(home):
+    # This queue/freeze-isolation fixture predates the synced comment UID
+    # column. Keep the real new observation preflight (empty acknowledged
+    # inventory), not a collect stub that could hide queue-order regressions.
+    with kb.write_txn(home.f.h):
+        home.f.h.execute('ALTER TABLE task_comments ADD COLUMN uid TEXT')
+    return home
+
+
 def _final_effects(h):
     c = h.f.h
     names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -60,8 +70,8 @@ def _pending_apply(h):
     assert queued(h)["stage"] == "consumed_pending_apply"
 
 
-def test_typed_refusal_in_final_freeze_holds_row_and_sibling_progresses(home, monkeypatch):
-    h = home
+def test_typed_refusal_in_final_freeze_holds_row_and_sibling_progresses(acknowledged_comments, monkeypatch):
+    h = acknowledged_comments
     _pending_apply(h)
     _sibling(h)
     h.hub.state = "authorized"
@@ -82,8 +92,8 @@ def test_typed_refusal_in_final_freeze_holds_row_and_sibling_progresses(home, mo
     assert len(h.hub.calls) == 2  # original consume + sibling consume; no final POST
 
 
-def test_unexpected_runtime_error_in_final_freeze_escapes_and_closes_hub(home, monkeypatch):
-    h = home
+def test_unexpected_runtime_error_in_final_freeze_escapes_and_closes_hub(acknowledged_comments, monkeypatch):
+    h = acknowledged_comments
     _pending_apply(h)
     closed = []
     h.hub.close = lambda: closed.append(True)

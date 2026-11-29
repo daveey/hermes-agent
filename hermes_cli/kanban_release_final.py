@@ -102,7 +102,7 @@ def saved(conn, intent_uid):
     return op
 
 
-def freeze(conn, proof, *, delivery_uid, application_version=1):
+def freeze(conn, proof, *, delivery_uid, application_version=1, comment_observation=None):
     if type(application_version) is not int or application_version not in (1, 2):
         raise ValueError('unsupported application version')
     from hermes_cli import kanban_db as kb
@@ -113,8 +113,12 @@ def freeze(conn, proof, *, delivery_uid, application_version=1):
         if prior['proposal']['delivery_uid'] != delivery_uid or cert.encode(prior['proposal']['consumption']) != cert.encode(proof):
             raise ValueError('final application replay differs')
         return prior
-    proposal = (prepared.prepare(conn, proof, delivery_uid=delivery_uid) if application_version == 1 else
-                prepared.prepare(conn, proof, delivery_uid=delivery_uid, application_version=application_version))
+    if comment_observation is None:
+        proposal = (prepared.prepare(conn, proof, delivery_uid=delivery_uid) if application_version == 1 else
+                    prepared.prepare(conn, proof, delivery_uid=delivery_uid, application_version=application_version))
+    else:
+        proposal = prepared.prepare(conn, proof, delivery_uid=delivery_uid, application_version=application_version,
+                                    comment_observation=comment_observation)
     with kb.write_txn(conn):
         prior = saved(conn, proof['intent']['intent_uid'])
         if prior is not None:
