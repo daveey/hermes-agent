@@ -84,7 +84,9 @@ afterEach(() => {
 describe('traced send through real assistant prose render', () => {
   it('requires matching stream text in a visible pane, then emits the original send identity', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
-    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 100, 20)] as unknown as DOMRectList)
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([
+      new DOMRect(0, 0, 100, 20)
+    ] as unknown as DOMRectList)
     $activeSessionId.set('runtime-1')
     const turns: Array<Record<string, unknown>> = []
     const stop = onGatewayEvent('desktop.turn_latency', event => turns.push({ ...event.payload }))
@@ -105,7 +107,10 @@ describe('traced send through real assistant prose render', () => {
       expect(turns).toEqual([])
       await waitFor(() => expect(turns).toHaveLength(1))
       expect(turns[0]).toMatchObject({ ...ids, session_id: 'stored-1', name: 'turn.send' })
-    } finally { stop(); $activeSessionId.set(null) }
+    } finally {
+      stop()
+      $activeSessionId.set(null)
+    }
   })
 })
 

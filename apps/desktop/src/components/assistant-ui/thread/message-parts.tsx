@@ -218,7 +218,9 @@ const TimelineMarkdownText: FC<TimelineTextPartProps> = ({ completedAt, timestam
   visibleRef.current = paneVisible
   const hasText = !!text.trim()
   useEffect(() => {
-    if (!paneVisible) { return }
+    if (!paneVisible) {
+      return
+    }
 
     return finishTurnLatencyPaint(sessionId, turnId, ref.current, () => visibleRef.current)
   }, [sessionId, turnId, hasText, paneVisible])
@@ -232,7 +234,9 @@ const TimelineMarkdownText: FC<TimelineTextPartProps> = ({ completedAt, timestam
   return (
     <>
       <TimelineTimestamp className="mb-0.5 block" completedAt={completedAt} timestamp={timestamp} />
-      <div ref={ref}><MarkdownText /></div>
+      <div ref={ref}>
+        <MarkdownText />
+      </div>
     </>
   )
 }

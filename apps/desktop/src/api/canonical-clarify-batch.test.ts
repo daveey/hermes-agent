@@ -6,7 +6,11 @@ import { HermesGateway } from './client'
 // The owner asks a multi-question clarify as ONE request (the card's single form) only for a turn
 // whose submit declared `clarify_batch`; an older owner's closed submit params refuse the key, so the
 // Desktop declares it only where `client.capabilities` advertised `canonical_clarify_batch`.
-async function submitThrough(capabilities: Record<string, unknown> | null, dial = 'native_dial=fixture&ticket=t', extra: Record<string, unknown> = {}) {
+async function submitThrough(
+  capabilities: Record<string, unknown> | null,
+  dial = 'native_dial=fixture&ticket=t',
+  extra: Record<string, unknown> = {}
+) {
   const wsPackage = 'ws'
   const { WebSocketServer } = await import(wsPackage)
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -21,21 +25,41 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
       const reply = (result: unknown) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result }))
 
       if (frame.method === 'client.capabilities') {
-        if (frame.params.server_requests) { advertised++ }
+        if (frame.params.server_requests) {
+          advertised++
+        }
 
         return capabilities
           ? reply({ server_requests: ['clarify'], ...capabilities })
-          : socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: 'unknown method' } }))
+          : socket.send(
+              JSON.stringify({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: 'unknown method' } })
+            )
       }
 
       if (frame.method === 'session.resume') {
-        return reply({ session_id: 's', revision: 1, execution_generation: 1, replay_epoch: 'e', last_sequence: 0, prompts: [] })
+        return reply({
+          session_id: 's',
+          revision: 1,
+          execution_generation: 1,
+          replay_epoch: 'e',
+          last_sequence: 0,
+          prompts: []
+        })
       }
 
-      if (frame.method === 'prompt.submit') { submits.push(frame.params) }
+      if (frame.method === 'prompt.submit') {
+        submits.push(frame.params)
+      }
 
-      reply({ admission_id: `a${submits.length}`, ref: { session_id: 's' }, sequence: 1, status: 'queued', outcome: null,
-        authority_epoch: 1, execution_generation: 1 })
+      reply({
+        admission_id: `a${submits.length}`,
+        ref: { session_id: 's' },
+        sequence: 1,
+        status: 'queued',
+        outcome: null,
+        authority_epoch: 1,
+        execution_generation: 1
+      })
     })
   })
   const client = new HermesGateway()
@@ -52,7 +76,9 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
   } finally {
     client.close()
 
-    for (const socket of server.clients) { socket.terminate() }
+    for (const socket of server.clients) {
+      socket.terminate()
+    }
 
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
@@ -79,7 +105,13 @@ test('legacy connections retain traces only with an advertised turn capability',
   }
 
   // Previous legacy backends advertise canonical-only support but reject the trace param.
-  for (const caps of [{}, null, { canonical_turn_latency: true }, { turn_latency: false, canonical_turn_latency: true }, { turn_latency: 'true' }]) {
+  for (const caps of [
+    {},
+    null,
+    { canonical_turn_latency: true },
+    { turn_latency: false, canonical_turn_latency: true },
+    { turn_latency: 'true' }
+  ]) {
     const submits = await submitThrough(caps, '', { latency_trace: ids })
     expect(submits).toHaveLength(2)
     expect(submits.every(p => !('latency_trace' in p))).toBe(true)

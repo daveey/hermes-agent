@@ -129,8 +129,9 @@ describe('exhausted recovery', () => {
       const walled = { ...failure, reset_at: now / 1000 + 60 }
       const later = { ...failure, reset_at: now / 1000 + 660 }
 
-      const requestGateway = vi.fn(async (method: string) =>
-        (method === 'setup.status' ? { provider_configured: true } : { ok: false, ...later }) as never
+      const requestGateway = vi.fn(
+        async (method: string) =>
+          (method === 'setup.status' ? { provider_configured: true } : { ok: false, ...later }) as never
       )
 
       const live = { scope, requestGateway }

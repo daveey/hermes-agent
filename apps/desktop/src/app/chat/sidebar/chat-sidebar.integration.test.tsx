@@ -886,6 +886,7 @@ describe('ChatSidebar tree-only pins', () => {
     if (projectsButton.getAttribute('aria-expanded') === 'false') {
       fireEvent.click(projectsButton)
     }
+
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
     act(() => $pinnedSessionIds.set(['old-root']))
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)

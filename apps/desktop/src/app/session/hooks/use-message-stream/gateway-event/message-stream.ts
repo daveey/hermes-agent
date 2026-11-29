@@ -267,7 +267,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
 
   if (event.type === 'message.delta') {
     if (sessionId) {
-      noteTurnLatencyDelta(sessionId, payload?.latency_trace as TurnTraceIds | undefined, segmentStamp(payload)?.turnId, coerceGatewayText(payload?.text))
+      noteTurnLatencyDelta(
+        sessionId,
+        payload?.latency_trace as TurnTraceIds | undefined,
+        segmentStamp(payload)?.turnId,
+        coerceGatewayText(payload?.text)
+      )
       appendAssistantDelta(sessionId, coerceGatewayText(payload?.text), occurredAt, segmentStamp(payload))
     }
 
