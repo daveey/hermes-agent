@@ -322,6 +322,16 @@ def _inventory_modules_locked(ledger, *, deadline=None, progress=None):
 
 
 def _retained_modules(ledger, *, deadline):
+    try:
+        return _validated_retained_modules(ledger, deadline=deadline)
+    except ValueError:
+        # Invalid retained history is not a transient failed diagnostic. Cached
+        # consumers must refuse even if allocation of the raw reason fails.
+        _poison(ledger)
+        raise
+
+
+def _validated_retained_modules(ledger, *, deadline):
     from hermes_cli import code_attestation as ca
     retained = ledger._modules
     if type(retained) is not dict or len(retained) > ca.MAX_UNITS:
