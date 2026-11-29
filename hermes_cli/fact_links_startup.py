@@ -82,7 +82,10 @@ async def lifespan(app):
     from hermes_cli import kanban_session_activity as activity
     origin = activity._origin_scope()
     # health: allow HX002 -- task-defined startup-only emergency rollback switch; never stored as a credential
-    if os.environ.get('HERMES_FACTS_LINKS', '1').strip().lower() in ('0', 'off', 'false', 'no'):
+    enabled = os.environ.get('HERMES_FACTS_LINKS', '1').strip().lower() not in ('0', 'off', 'false', 'no')
+    from hermes_cli import startup_observations
+    startup_observations.decision('links', enabled, enabled)
+    if not enabled:
         with _lock:
             retained = _runtimes.get(origin)
         if retained is not None:

@@ -192,7 +192,10 @@ def early_sessions(*, headless, isolated):
     # Preserve legacy/embedded/non-Linux ordering and the supported rollback.
     # health: allow HX002 -- creator-defined startup switch, not a credential
     enabled = os.environ.get('HERMES_FACTS_SESSIONS', '1').strip().lower() not in ('0', 'off', 'false', 'no')
-    if not headless or not enabled or not sys.platform.startswith('linux'):
+    from hermes_cli import startup_observations
+    eligible = bool(headless) and enabled and sys.platform.startswith('linux')
+    startup_observations.decision('sessions_early', enabled, eligible)
+    if not eligible:
         yield None
         return
     from hermes_cli.proof_home import assert_backend_home

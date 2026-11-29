@@ -103,8 +103,11 @@ class TreeRuntime:
 @asynccontextmanager
 async def lifespan(app):
     # health: allow HX002 -- shared board/projects startup-only emergency rollback switch
-    if (os.environ.get('HERMES_FACTS_BOARD', '1').strip().lower() in ('0', 'off', 'false', 'no')
-            or not sys.platform.startswith('linux')):
+    enabled = os.environ.get('HERMES_FACTS_BOARD', '1').strip().lower() not in ('0', 'off', 'false', 'no')
+    from hermes_cli import startup_observations
+    eligible = enabled and sys.platform.startswith('linux')
+    startup_observations.decision('tree', enabled, eligible)
+    if not eligible:
         yield
         return
     runtime = TreeRuntime()

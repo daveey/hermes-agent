@@ -194,7 +194,10 @@ async def lifespan(app):
     # health: allow HX002 -- creator-defined startup rollback switch, never a credential
     enabled = os.environ.get('HERMES_FACTS_SESSIONS', '1').strip().lower() not in ('0', 'off', 'false', 'no')
     # NativeSourceWatch currently supports Linux only; keep other hosts legacy.
-    if not enabled or not sys.platform.startswith('linux'):
+    from hermes_cli import startup_observations
+    eligible = enabled and sys.platform.startswith('linux')
+    startup_observations.decision('sessions_native', enabled, eligible)
+    if not eligible:
         yield
         return
     owner = getattr(app.state, 'early_sessions_owner', None)

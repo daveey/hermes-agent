@@ -147,8 +147,11 @@ class BoardRuntime:
 
 def start(api):
     # health: allow HX002 -- task-defined startup-only rollback switch; not a credential
-    if (os.environ.get('HERMES_FACTS_BOARD', '1').strip().lower() in ('0', 'off', 'false', 'no')
-            or not sys.platform.startswith('linux')):
+    enabled = os.environ.get('HERMES_FACTS_BOARD', '1').strip().lower() not in ('0', 'off', 'false', 'no')
+    from hermes_cli import startup_observations
+    eligible = enabled and sys.platform.startswith('linux')
+    startup_observations.decision('board', enabled, eligible)
+    if not eligible:
         from hermes_cli import kanban_db
         boards = {kanban_db.get_current_board(), *(b['slug'] for b in kanban_db.list_boards())}
         api.board_legacy.resume(str(kanban_db.kanban_db_path(board=board)) for board in boards)
