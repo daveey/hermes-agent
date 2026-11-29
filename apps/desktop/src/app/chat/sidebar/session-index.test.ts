@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { SessionInfo } from '@/types/hermes'
 
-import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
+import { buildSessionByAnyId, resolvePinnedSessions, sessionPinIndex } from './session-index'
 
 const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
@@ -11,6 +11,47 @@ const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
 const settled: ReadonlySet<string> = new Set()
 
 describe('buildSessionByAnyId', () => {
+  it('does not hide unresolved stored pins from project rows', () => {
+    // The project renderer may carry a row absent from every indexed slice.
+    const projectRow = row('missing')
+    const pins = resolvePinnedSessions(['missing'], new Map(), [], settled)
+    const hidden = sessionPinIndex.identities(pins)
+    expect([projectRow].filter(session => !hidden.has(session.id))).toEqual([projectRow])
+    expect(hidden.has('missing')).toBe(false)
+  })
+
+  it('indexes tree previews and nested lanes below fresh recents', () => {
+    const old = row('old-tip', { _lineage_root_id: 'old-root' })
+    const recent = row('same', { title: 'fresh', _lineage_root_id: 'shared-root' })
+
+    const tree = [
+      {
+        id: 'p',
+        label: 'P',
+        path: null,
+        sessionCount: 3,
+        previewSessions: [row('preview'), row('same', { title: 'stale', _lineage_root_id: 'shared-root' })],
+        repos: [
+          {
+            id: 'r',
+            label: 'R',
+            path: null,
+            sessionCount: 1,
+            groups: [{ id: 'g', label: 'G', path: null, sessions: [old] }]
+          }
+        ]
+      }
+    ]
+
+    const index = buildSessionByAnyId([recent], [], [], tree)
+    expect(index.get('same')).toBe(recent)
+    expect(index.get('shared-root')).toBe(recent)
+    expect(index.get('preview')?.id).toBe('preview')
+    const pins = resolvePinnedSessions(['old-root'], index, [], settled)
+    expect(pins).toEqual([old])
+    expect([...sessionPinIndex.identities(pins)]).toEqual(['old-tip', 'old-root'])
+  })
+
   it('resolves a pin from every slice the sidebar fetches', () => {
     // The contract that matters: a pin is looked up in this map no matter
     // which slice owns the row. Messaging is the one that regressed — a
@@ -160,7 +201,10 @@ describe('owner-qualified pins', () => {
   const owned = (gateway: string, extra: Partial<SessionInfo> = {}) =>
     row('kanban_owner_terminal', {
       connection_id: gateway,
-      outcome: { kind: 'done', status: { identity: { gateway, owner_epoch: 'e', profile: 'default', session_id: 'kanban_owner_terminal' } } },
+      outcome: {
+        kind: 'done',
+        status: { identity: { gateway, owner_epoch: 'e', profile: 'default', session_id: 'kanban_owner_terminal' } }
+      },
       ...extra
     } as Partial<SessionInfo>)
 

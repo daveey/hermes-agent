@@ -820,6 +820,71 @@ describe('ChatSidebar Archived view paging', () => {
   })
 })
 
+describe('ChatSidebar tree-only pins', () => {
+  beforeEach(() => {
+    resetSidebarView()
+    setSidebarAgentsGrouped(true)
+    $projectScope.set(ALL_PROJECTS)
+    $sessions.set(sessionRows)
+    $pinnedSessionIds.set([])
+    $removedSessionIds.set(new Set())
+
+    const session = makeSessionInfo({
+      id: 'old-tip',
+      _lineage_root_id: 'old-root',
+      title: 'Old tree chat',
+      profile: 'default',
+      cwd: '/repos/old',
+      message_count: 3,
+      source: 'cli',
+      started_at: 5
+    })
+
+    $projectTree.set([
+      {
+        id: '/repos/old',
+        isAuto: true,
+        label: 'Old project',
+        path: '/repos/old',
+        repos: [
+          {
+            id: '/repos/old',
+            label: 'old',
+            path: '/repos/old',
+            sessionCount: 1,
+            groups: [{ id: 'lane', label: 'main', path: '/repos/old', sessions: [session] }]
+          }
+        ],
+        sessionCount: 1,
+        sessionIds: ['old-tip'],
+        previewSessions: [session]
+      }
+    ])
+  })
+
+  afterEach(() => {
+    cleanup()
+    $projectTree.set([])
+    $pinnedSessionIds.set([])
+    resetSidebarView()
+  })
+
+  it('moves an older project-only chat into Pinned instead of losing it', () => {
+    renderSidebar('/', 'chat')
+    const projectsButton = screen.getByRole('button', { name: 'Projects' })
+
+    if (projectsButton.getAttribute('aria-expanded') === 'false') {fireEvent.click(projectsButton)}
+    expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
+    act(() => $pinnedSessionIds.set(['old-root']))
+    expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
+    const pinned = screen.getByText('Pinned')
+    const row = screen.getByText('Old tree chat')
+    const project = screen.getByText('Old project')
+    expect(pinned.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(row.compareDocumentPosition(project) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+})
+
 // Entering a project is a scope switch: the conversation main is showing keeps
 // its workspace, so Files/Review and the composer's Git context can't drift to
 // the project while the transcript stays on the old chat (#72772).

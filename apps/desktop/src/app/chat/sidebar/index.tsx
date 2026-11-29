@@ -170,7 +170,7 @@ import {
   SidebarStorageCorruptNotice
 } from './section-states'
 import { GlobalSessionRenameDialog } from './session-actions-menu'
-import { buildSessionByAnyId, resolvePinnedSessions, useOfflineFallback } from './session-index'
+import { resolvePinnedSessions, sessionPinIndex, useOfflineFallback } from './session-index'
 import { SessionSearchField } from './session-search-field'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
 import {
@@ -485,11 +485,10 @@ export function ChatSidebar({
     [messagingSessions, profileScope, showAutomated, dotStates, pinnedSessionIds, executionNow]
   )
 
-  // Index sessions by every id a pin might be stored under — recents, cron,
-  // AND messaging, since all three can be pinned (see session-index.ts).
+  // Every loaded slice can supply a pinned row; tree snapshots have lowest priority.
   const sessionByAnyId = useMemo(
-    () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
-    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
+    () => sessionPinIndex.build(visibleSessions, visibleCronSessions, visibleMessagingSessions, projectTree),
+    [visibleSessions, visibleCronSessions, visibleMessagingSessions, projectTree]
   )
 
   // Local pin ids first (hand-picked order), then server-flagged pins the
@@ -507,26 +506,8 @@ export function ChatSidebar({
     [pinnedSessionIds, sessionByAnyId, visibleSessions, cronSessions, messagingSessions, unconfirmedPinWrites]
   )
 
-  // Every id a pin is reachable under: the raw stored ids, plus BOTH identities
-  // of each session we resolved one to. A pin is stored on the durable lineage
-  // root, but the lists that must filter it out are fed from three independent
-  // fetches (recents, the messaging slice, the backend project tree) and each
-  // can surface the same conversation under either its live tip or its root.
-  // Comparing one identity against the other is how a pinned session ended up
-  // rendered twice — once in Pinned, once in its project group.
-  const pinnedIdentitySet = useMemo(() => {
-    const ids = new Set(pinnedSessionIds)
-
-    for (const session of pinnedSessions) {
-      ids.add(session.id)
-
-      if (session._lineage_root_id) {
-        ids.add(session._lineage_root_id)
-      }
-    }
-
-    return ids
-  }, [pinnedSessionIds, pinnedSessions])
+  // Unresolved stored ids must not hide a row that Pinned cannot render.
+  const pinnedIdentitySet = useMemo(() => sessionPinIndex.identities(pinnedSessions), [pinnedSessions])
 
   // A pinned session belongs to the Pinned section and nowhere else, so every
   // other list filters it out. Match on either identity the row carries — a

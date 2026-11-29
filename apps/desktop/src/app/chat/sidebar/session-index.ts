@@ -1,12 +1,14 @@
 import { canonicalGatewayOf, SessionOwnerSet } from '@/lib/session-owner-identity'
+import { projectTreeSessionRows } from '@/store/project-tree'
 import type { SessionInfo } from '@/types/hermes'
+
+import type { SidebarProjectTree } from './projects/workspace-groups'
 
 /**
  * Index sessions by every id a pin might be stored under.
  *
- * The sidebar fetches three independent slices — recents, cron, and messaging
- * — and renders the latter two in self-managed sections. Any of them can be
- * pinned, so all three must be indexed here or the Pinned section can't
+ * The sidebar fetches recents, cron, messaging, and a structural project tree.
+ * Any loaded row can be pinned, so all must be indexed or Pinned can't
  * resolve the pin to a row. A pinned session is also filtered out of its own
  * section, so failing to index it doesn't merely misplace the row: it removes
  * the session from the sidebar entirely.
@@ -18,11 +20,14 @@ import type { SessionInfo } from '@/types/hermes'
 export function buildSessionByAnyId(
   visibleSessions: SessionInfo[],
   cronSessions: SessionInfo[],
-  messagingSessions: SessionInfo[]
+  messagingSessions: SessionInfo[],
+  projectTree: readonly SidebarProjectTree[] = []
 ): Map<string, SessionInfo> {
   const map = new Map<string, SessionInfo>()
 
-  for (const session of [...cronSessions, ...messagingSessions, ...visibleSessions]) {
+  const rows = [...projectTreeSessionRows(projectTree), ...cronSessions, ...messagingSessions, ...visibleSessions]
+
+  for (const session of rows) {
     map.set(session.id, session)
 
     // Reserved exact-owner lookup (`<canonical gateway>\0<id>`); no current pin writer emits it.
@@ -32,7 +37,10 @@ export function buildSessionByAnyId(
     if (owner) {
       map.set(`${owner}\0${session.id}`, session)
     }
+  }
 
+  // Exact ids win over aliases; among aliases fresher slices outrank the tree.
+  for (const session of rows.toReversed()) {
     if (session._lineage_root_id && !map.has(session._lineage_root_id)) {
       map.set(session._lineage_root_id, session)
     }
@@ -107,3 +115,20 @@ export function resolvePinnedSessions(
 }
 
 export { useOfflineFallback } from './use-offline-fallback'
+
+/** Hide only conversations actually reachable in Pinned, under either identity. */
+function pinnedIdentities(sessions: readonly SessionInfo[]): Set<string> {
+  const ids = new Set<string>()
+
+  for (const session of sessions) {
+    ids.add(session.id)
+
+    if (session._lineage_root_id) {
+      ids.add(session._lineage_root_id)
+    }
+  }
+
+  return ids
+}
+
+export const sessionPinIndex = { build: buildSessionByAnyId, identities: pinnedIdentities }

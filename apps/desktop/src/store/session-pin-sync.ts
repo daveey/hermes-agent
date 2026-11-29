@@ -29,6 +29,7 @@ import { onConnectionScopeChange } from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
+import { $projectTree, projectTreeSessionRows } from '@/store/project-tree'
 import {
   $connection,
   $cronSessions,
@@ -140,7 +141,10 @@ function loadedSessionRows(): SessionInfo[] {
  * profile and the next page re-adopts the pin.
  */
 function loadedRowFor(pinId: string): SessionInfo | undefined {
-  const rows = loadedSessionRows().filter(row => sessionMatchesStoredId(row, pinId))
+  const match = (row: SessionInfo) => sessionMatchesStoredId(row, pinId)
+  const loaded = loadedSessionRows().filter(match)
+  // Push-only fallback: tree flags are structural snapshots, never remote pin truth.
+  const rows = loaded.length ? loaded : projectTreeSessionRows($projectTree.get()).filter(ownedByPinScope).filter(match)
   const gateway = normalizeProfileKey($activeGatewayProfile.get())
 
   return rows.find(row => normalizeProfileKey(row.profile) === gateway) ?? rows[0]
@@ -412,6 +416,7 @@ export function watchSessionPins(): void {
   $sessions.listen(reconcile)
   $cronSessions.listen(reconcile)
   $messagingSessions.listen(reconcile)
+  $projectTree.listen(reconcile)
 }
 
 /**

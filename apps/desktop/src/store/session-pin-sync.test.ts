@@ -15,6 +15,7 @@ vi.mock('@/hermes', () => ({
 
 import { $pinnedSessionIds } from '@/store/layout'
 import { $activeGatewayProfile } from '@/store/profile'
+import { $projectTree } from '@/store/project-tree'
 import { $cronSessions, $messagingSessions, $sessions, applySessionTitle, touchSessionActivity } from '@/store/session'
 
 import { $unconfirmedPinWrites, forgetPinSyncState, resetSessionPinMirror, watchSessionPins } from './session-pin-sync'
@@ -35,6 +36,7 @@ beforeEach(() => {
   $sessions.set([])
   $cronSessions.set([])
   $messagingSessions.set([])
+  $projectTree.set([])
   $pinnedSessionIds.set([])
   // The mirror/pending/unconfirmed maps are module-global, so one test's
   // bookkeeping would otherwise suppress the next test's PATCH (or fence out
@@ -47,10 +49,95 @@ afterEach(() => {
   $sessions.set([])
   $cronSessions.set([])
   $messagingSessions.set([])
+  $projectTree.set([])
   $pinnedSessionIds.set([])
 })
 
 describe('watchSessionPins', () => {
+  const tree = (session: SessionInfo) => [
+    {
+      id: 'project',
+      label: 'Project',
+      path: '/project',
+      sessionCount: 1,
+      repos: [
+        {
+          id: 'repo',
+          label: 'Repo',
+          path: '/project',
+          sessionCount: 1,
+          groups: [{ id: 'lane', label: 'Lane', path: '/project', sessions: [session] }]
+        }
+      ]
+    }
+  ]
+
+  it('pushes a project-tree-only pin with its profile, including a later tree arrival', async () => {
+    $pinnedSessionIds.set(['old-root'])
+    await flush()
+    expect(patch).not.toHaveBeenCalled()
+    $projectTree.set(tree(row('old-tip', { _lineage_root_id: 'old-root', profile: 'work', pinned: false })))
+    await flush()
+    expect(patch).toHaveBeenCalledExactlyOnceWith('old-root', true, 'work')
+
+    patch.mockClear()
+    $pinnedSessionIds.set([])
+    await flush()
+    expect(patch).toHaveBeenCalledExactlyOnceWith('old-root', false, 'work')
+  })
+
+  it('keeps tree fallback push-only, owner-scoped, and below loaded slices', async () => {
+    $projectTree.set(tree(row('foreign', { connection_id: 'another-gateway', profile: 'work' })))
+    $pinnedSessionIds.set(['foreign'])
+    await flush()
+    expect(patch).not.toHaveBeenCalled()
+
+    $projectTree.set([
+      {
+        id: 'preview',
+        label: 'Preview',
+        path: null,
+        repos: [],
+        sessionCount: 1,
+        previewSessions: [row('preview-only', { profile: 'preview-owner' })]
+      }
+    ])
+    $pinnedSessionIds.set(['preview-only'])
+    await flush()
+    expect(patch).toHaveBeenCalledWith('preview-only', true, 'preview-owner')
+
+    $sessions.set([row('same', { profile: 'fresh-owner' })])
+    $projectTree.set(tree(row('same', { profile: 'stale-owner' })))
+    $pinnedSessionIds.set(['same'])
+    await flush()
+    expect(patch).toHaveBeenCalledWith('same', true, 'fresh-owner')
+    expect(patch).not.toHaveBeenCalledWith('same', true, 'stale-owner')
+  })
+
+  it('never pulls stale tree flags after the write guard expires', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+
+    try {
+      $projectTree.set(tree(row('old', { profile: 'work', pinned: false })))
+      $pinnedSessionIds.set(['old'])
+      await flush()
+      expect(patch).toHaveBeenCalledWith('old', true, 'work')
+      patch.mockClear()
+      now.mockReturnValue(12_000)
+      $projectTree.set(tree(row('old', { profile: 'work', pinned: false })))
+      $sessions.set([row('unrelated')])
+      await flush()
+      expect($pinnedSessionIds.get()).toEqual(['old'])
+      expect(patch).not.toHaveBeenCalled()
+
+      // Nor may a stale positive tree flag resurrect an unpinned conversation.
+      $projectTree.set(tree(row('other', { pinned: true })))
+      expect($pinnedSessionIds.get()).toEqual(['old'])
+    } finally {
+      now.mockRestore()
+    }
+  })
+
   it('mirrors a new pin as pinned=true with the row profile', async () => {
     $sessions.set([row('a', { profile: 'work' })])
     $pinnedSessionIds.set(['a'])

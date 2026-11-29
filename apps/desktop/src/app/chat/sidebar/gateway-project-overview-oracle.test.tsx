@@ -158,6 +158,13 @@ describe('unfolded overview base oracle', () => {
         }
       })
       const result = { before, after: snapshot() }
+
+      // R5 exists only in the expanded component's local tree, not the pin
+      // index. An unresolved stored pin must leave that row in its project.
+      if (key === 'gw-preview-pinned-complete') {
+        expect(screen.getByText('ROW R5').closest('[data-session-pin-drop]')).toBeNull()
+      }
+
       expect(result).toEqual(oracle[key as keyof typeof oracle])
     })
   }

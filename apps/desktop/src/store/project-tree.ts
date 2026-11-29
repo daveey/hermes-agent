@@ -2,6 +2,15 @@ import { atom } from 'nanostores'
 
 import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import { rememberRowTimers } from '@/app/chat/sidebar/session-row-timer-memory'
+import type { SessionInfo } from '@/types/hermes'
+
+/** Loaded previews and drill-in lanes, not complete id-only membership. */
+export function projectTreeSessionRows(tree: readonly SidebarProjectTree[]): SessionInfo[] {
+  return tree.flatMap(project => [
+    ...(project.previewSessions ?? []),
+    ...(project.repos ?? []).flatMap(repo => repo.groups.flatMap(group => group.sessions))
+  ])
+}
 
 // The project tree atom lives in this leaf so store/session-states.ts can
 // read it (a focused tile's session is often older than the paginated recents
