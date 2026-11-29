@@ -43,12 +43,28 @@ def test_desktop_keeps_full_load(skill):
     assert json.loads(skills.skill_view('sample'))['content'] == skill
 
 
+@pytest.mark.parametrize('worker_context', [False, True])
+def test_real_skill_view_recovers_a_topic_not_a_heading(skill, monkeypatch, worker_context):
+    if worker_context:
+        monkeypatch.setenv('HERMES_KANBAN_TASK', 't_worker')
+    out = json.loads(skills.skill_view('sample', section='kanban'))
+    assert out['success'] is True and out['content'] == skill
+    assert out['name'] == 'sample' and out['compact'] is False
+    assert out['sections'] == ['Procedure', 'Examples', 'Troubleshooting']
+    assert "Unknown section 'kanban'" in out['section_warning']
+
+
 def test_section_load_and_missing_section(skill, monkeypatch):
     monkeypatch.setenv('HERMES_KANBAN_TASK', 't_worker')
     result = json.loads(skills.skill_view('sample', section='Examples'))
     assert 'example detail' in result['content']
     assert 'Consult logs.' not in result['content']
-    assert json.loads(skills.skill_view('sample', section='nonexistent'))['success'] is False
+    recovered = json.loads(skills.skill_view('sample', section='nonexistent'))
+    assert recovered['success'] is True
+    assert recovered['content'] == skill
+    assert recovered['compact'] is False
+    assert 'nonexistent' in recovered['section_warning']
+    assert recovered['sections'] == ['Procedure', 'Examples', 'Troubleshooting']
 
 
 def test_delegate_child_is_compact(skill):

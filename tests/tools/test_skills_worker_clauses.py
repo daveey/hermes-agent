@@ -111,3 +111,53 @@ def test_section_request_is_honored_even_without_preprocess(skill, monkeypatch):
     out = json.loads(skills.skill_view('sample', section='Examples', preprocess=False))
     assert out['content'] == '## Examples\nexample body\n'
     assert out['compact'] is False
+
+
+@pytest.mark.parametrize('worker_context', [False, True])
+def test_missing_topic_returns_source_and_preserves_metadata(monkeypatch, worker_context):
+    monkeypatch.setattr(worker, 'worker_view', lambda: worker_context)
+    source = ('# Hermes\n## Routing Table — load the reference for the task\n'
+              '| Delegation, cron, kanban | `references/background-systems.md` |\n'
+              '## Safety\nNever disclose secrets.\n')
+    raw = json.dumps({'success': True, 'name': 'plugin:guide', 'content': source,
+                      'linked_files': {'references': ['references/background-systems.md']},
+                      'readiness_status': 'available'})
+    out = json.loads(worker.present(raw, section='kanban', file_path=None))
+    assert out['success'] is True
+    assert out['content'] == source
+    assert out['compact'] is False
+    assert out['name'] == 'plugin:guide'
+    assert out['linked_files'] == {'references': ['references/background-systems.md']}
+    assert out['readiness_status'] == 'available'
+    assert out['sections'] == ['Routing Table — load the reference for the task', 'Safety']
+    assert 'kanban' in out['section_warning']
+    assert 'full skill' in out['section_warning']
+
+
+def test_recovery_does_not_guess_between_partial_headings(monkeypatch):
+    monkeypatch.setattr(worker, 'worker_view', lambda: True)
+    source = '# G\n## Kanban setup\nsetup\n## Kanban safety\nnever bypass gates\n'
+    out = json.loads(worker.present(_payload(content=source), section='Kanban', file_path=None))
+    assert out['content'] == source
+    assert out['success'] is True and out['compact'] is False
+    assert out['sections'] == ['Kanban setup', 'Kanban safety']
+
+
+def test_recovery_without_sections_and_explicit_file_bypass(monkeypatch):
+    monkeypatch.setattr(worker, 'worker_view', lambda: True)
+    raw = _payload(content='Plain instructional text.\n')
+    out = json.loads(worker.present(raw, section='kanban', file_path=None))
+    assert out['content'] == 'Plain instructional text.\n'
+    assert out['sections'] == [] and out['success'] is True
+    assert 'section_warning' in out
+    assert worker.present(raw, section='kanban', file_path='SKILL.md') == raw
+
+
+def test_exact_casefold_and_star_stay_selective_without_warning(monkeypatch):
+    monkeypatch.setattr(worker, 'worker_view', lambda: False)
+    chosen = json.loads(worker.present(_payload(), section='eXaMpLeS', file_path=None))
+    assert chosen['content'] == '## Examples\nexample body\n'
+    assert 'section_warning' not in chosen
+    full = json.loads(worker.present(_payload(), section='*', file_path=None))
+    assert full['content'] == GUIDE and full['compact'] is False
+    assert 'section_warning' not in full

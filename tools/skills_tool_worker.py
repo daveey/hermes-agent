@@ -73,7 +73,11 @@ def present(result: str, *, section: str | None, file_path: str | None) -> str:
     try:
         content, titles = select_content(payload['content'], section)
     except ValueError as exc:
-        return json.dumps({'success': False, 'error': str(exc)})
+        # Section names are a read optimization, not a prerequisite for guidance.
+        # A topic from a routing-table row (or an old heading) must not discard
+        # the loaded skill. Return the source rather than guess a partial match.
+        content, titles = select_content(payload['content'], '*')
+        payload['section_warning'] = f'{exc}. Returning the full skill; no section was selected.'
     payload.update(content=content, sections=titles, compact=not bool(section))
     payload['usage_hint'] = ('Read omitted sections with skill_view(name, section="Heading"); '
                              'section="*" or file_path="SKILL.md" reads the full skill. '
