@@ -11,6 +11,7 @@ from tests.hermes_cli import test_home_notice_poll_custody as notice_poll
 release_board = release_landing.release_board
 consumer_board = consumer_cases.consumer_board
 board = support.board
+fresh_poll = notice_poll.fresh_poll
 live = contracts.live
 conn = daily.conn
 configured = daily.configured

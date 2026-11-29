@@ -14,6 +14,15 @@ from tests.hermes_cli import test_home_probe_writer_custody as custody
 board = sup.board
 
 
+@pytest.fixture
+def fresh_poll(monkeypatch):
+    # This suite isolates home-transfer custody, not Board publication. Its
+    # synthetic synced cards have no remote ACK. The real two-store freshness
+    # contract is exercised in test_kanban_external_wake_freshness.py.
+    from hermes_cli import kanban_external_wake_freshness as freshness
+    monkeypatch.setattr(freshness, 'current', lambda conn, task_id: True)
+
+
 def _snapshot(conn, tid):
     # Lazy empty tables have no task custody bytes; retain every nonempty row.
     return {table: rows for table, rows in custody.snapshot(conn, tid).items() if rows}
@@ -60,7 +69,7 @@ def test_hold_notice_dispatch_is_quiet_and_recovers(board, caplog, phase):
 
 @pytest.mark.parametrize('phase', ['prepared', 'pending', 'malformed', 'aborted', 'ordinary'])
 @pytest.mark.parametrize('job', ['running', 'succeeded'])
-def test_ci_returned_poll_skips_frozen_before_io(board, monkeypatch, caplog, phase, job):
+def test_ci_returned_poll_skips_frozen_before_io(board, monkeypatch, caplog, phase, job, fresh_poll):
     first = cisup._ci_parked(board, 'first', 'o/r/pull/1')
     neighbour = cisup._ci_parked(board, 'neighbour', 'o/r/pull/2')
     _freeze(board, first, phase)
@@ -90,7 +99,7 @@ def test_ci_returned_poll_skips_frozen_before_io(board, monkeypatch, caplog, pha
 
 @pytest.mark.parametrize('phase', ['prepared', 'pending', 'malformed', 'aborted'])
 @pytest.mark.parametrize('lane', ['notice', 'poll'])
-def test_notice_poll_writer_entry_rechecks_custody(board, monkeypatch, caplog, phase, lane):
+def test_notice_poll_writer_entry_rechecks_custody(board, monkeypatch, caplog, phase, lane, fresh_poll):
     first = _held(board, 'first') if lane == 'notice' else cisup._ci_parked(board, 'first', 'o/r/pull/1')
     neighbour = _held(board, 'neighbour') if lane == 'notice' else cisup._ci_parked(board, 'peer', 'o/r/pull/2')
     original = kb.write_txn
@@ -134,7 +143,7 @@ def _release(conn, tid, phase):
 
 @pytest.mark.parametrize('phase', ['prepared', 'pending'])
 @pytest.mark.parametrize('job', ['running', 'succeeded'])
-def test_ci_callback_freeze_then_release_eventual_progress(board, monkeypatch, caplog, phase, job):
+def test_ci_callback_freeze_then_release_eventual_progress(board, monkeypatch, caplog, phase, job, fresh_poll):
     first = cisup._ci_parked(board, 'first', 'o/r/pull/1')
     neighbour = cisup._ci_parked(board, 'peer', 'o/r/pull/2')
     snapshots = []
@@ -175,7 +184,7 @@ def test_hold_exact_release_repairs_notice_once(board, phase):
 
 
 @pytest.mark.parametrize('phase', ['prepared', 'pending'])
-def test_ci_selection_race_does_not_consume_healthy_budget(board, monkeypatch, phase):
+def test_ci_selection_race_does_not_consume_healthy_budget(board, monkeypatch, phase, fresh_poll):
     first = cisup._ci_parked(board, 'first', 'o/r/pull/1')
     neighbour = cisup._ci_parked(board, 'peer', 'o/r/pull/2')
     original = ci._due
