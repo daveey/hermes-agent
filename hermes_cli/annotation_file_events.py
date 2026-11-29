@@ -44,6 +44,7 @@ class FileEvents:
             raise
         self._names: dict[int, set[str]] = {}
         self._directories: set[int] = set()
+        self._members: set[int] = set()
         self._controls: dict[int, set[str]] = {}
         self.control_only = False
         self.coverage_lost = False
@@ -65,15 +66,18 @@ class FileEvents:
             raise OSError(code, os.strerror(code), str(directory))
         return wd
 
-    def replace(self, files, *, directories=(), controls=()):
+    def replace(self, files, *, directories=(), controls=(), members=()):
         """Atomically replace coverage; failure preserves the previous watches.
 
         A successful call requires a new snapshot, even if paths are unchanged:
         events queued on the previous descriptor are intentionally discarded.
         SQLite sidecars are watched even when absent at installation time.
+        ``members`` are directories watched for membership only: a child created,
+        removed or renamed is a hint, a write to an unnamed child is not.
         """
         names: dict[int, set[str]] = {}
         directory_wds: set[int] = set()
+        member_wds: set[int] = set()
         # Keep lexical coverage for retargeting and resolved coverage for direct
         # writes/creation outside the alias tree, including dangling targets.
         def expanded(values):
@@ -90,9 +94,10 @@ class FileEvents:
         control_paths = expanded(controls)
         control_names: dict[int, set[str]] = {}
         dirs = expanded(directories)
+        member_dirs = expanded(members)
         fd = self._open()
         try:
-            for path in [*paths, *dirs, *control_paths]:
+            for path in [*paths, *dirs, *member_dirs, *control_paths]:
                 for child in reversed([path, *path.parents[:-1]]):
                     wd = self._install(fd, child.parent)
                     if wd is None:
@@ -105,11 +110,16 @@ class FileEvents:
                 wd = self._install(fd, directory)
                 if wd is not None:
                     directory_wds.add(wd)
+            for directory in member_dirs:
+                wd = self._install(fd, directory)
+                if wd is not None:
+                    member_wds.add(wd)
         except BaseException:
             os.close(fd)
             raise
         old, self._fd = self._fd, fd
         self._names, self._directories, self._controls = names, directory_wds, control_names
+        self._members = member_wds - directory_wds
         self.coverage_lost = False
         os.close(old)
 
@@ -158,12 +168,13 @@ class FileEvents:
                 offset += length
                 lost = bool(mask & (_OVERFLOW | _LOST))
                 self.coverage_lost |= lost
+                structural = bool(mask & (0x40 | 0x80 | 0x100 | 0x200))
                 source = lost or wd in self._directories or (
                     name in self._names.get(wd, ())
-                )
+                ) or (structural and wd in self._members)
                 # Ancestor creation/retargeting can expose a previously absent
                 # directory. Refresh coverage for structural changes, not writes.
-                self.coverage_lost |= source and bool(mask & (0x40 | 0x80 | 0x100 | 0x200))
+                self.coverage_lost |= source and structural
                 control = name in self._controls.get(wd, ())
                 changed |= source or control
                 self.control_only &= not source

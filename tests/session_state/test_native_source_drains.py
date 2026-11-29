@@ -89,6 +89,7 @@ def test_local_commit_does_not_reread_remote_listing(store, tmp_path, monkeypatc
                           remote_cards=lambda: listings.append(1) or [])
     source._listing_sources = lambda: [ledger]
     source._local = lambda slug, task_id, conn: None
+    source.set_invalidator(lambda delay=0: None)  # under a native lease
     source()
     assert len(listings) == 1
     with sqlite3.connect(board) as conn:

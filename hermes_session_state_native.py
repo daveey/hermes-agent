@@ -1,9 +1,12 @@
 """Native leases enqueue session-state reads; no database I/O on watch threads. [daveey]"""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from hermes_cli.fact_source_watch import NativeSourceWatch
+
+_log = logging.getLogger(__name__)
 
 
 class SourceLease:
@@ -12,6 +15,9 @@ class SourceLease:
     # A busy board commits many times a second. Hints inside this window share one
     # trailing capture, so a write storm costs no more than the tick it replaced.
     MIN_CAPTURE_GAP_S = 0.1
+    # Without coverage (inotify watch or instance limit) nothing hints: the source is
+    # captured on this deadline until a watch can be armed again.
+    UNCOVERED_RETRY_S = 1.0
 
     def __init__(self, store, source, coverage):
         self.store, self.source, self.coverage = store, source, coverage
@@ -19,6 +25,7 @@ class SourceLease:
         self._key = None
         self._closed = False
         self._captured_at = None
+        self._uncovered = False
         # Retry work must run through the lease, so coverage is checked first.
         source_invalidate = getattr(source, 'set_invalidator', None)
         if source_invalidate is not None:
@@ -30,17 +37,15 @@ class SourceLease:
             return
         captured = self._captured_at
         if captured is not None:
-            delay = max(delay, captured + self.MIN_CAPTURE_GAP_S - self.store._clock())
+            # Elapsed time, never the wall clock: a clock step must not defer a hint.
+            delay = max(delay, captured + self.MIN_CAPTURE_GAP_S - self.store._elapsed())
         self.store.invalidate_source(self, delay=delay)
 
-    def __call__(self):
-        if self._closed:
-            return
-        self._captured_at = self.store._clock()
+    def _arm(self):
         paths, directories = self.coverage()
         key = (tuple(sorted(set(map(Path, paths)))), tuple(sorted(set(map(Path, directories)))))
         if key != self._key:
-            replacement = NativeSourceWatch(key[0], self.invalidate, directories=key[1])
+            replacement = NativeSourceWatch(key[0], self.invalidate, members=key[1])
             previous = self._watch
             # A failed close must retain custody of both leases for retry/stop.
             try:
@@ -51,6 +56,24 @@ class SourceLease:
                 raise
             self._watch, self._key = replacement, key
         self._watch.check()
+
+    def __call__(self):
+        if self._closed:
+            return
+        self._captured_at = self.store._elapsed()
+        try:
+            self._arm()
+        except OSError:
+            # The read below does not depend on hints; only its timing does.
+            if not self._uncovered:
+                _log.warning('session state source has no native coverage; capturing every %.0f s',
+                             self.UNCOVERED_RETRY_S, exc_info=True)
+            self._uncovered = True
+            self.store.invalidate_source(self, delay=self.UNCOVERED_RETRY_S)
+        else:
+            if self._uncovered:
+                _log.info('session state source native coverage restored')
+            self._uncovered = False
         self.source()
 
     def close(self):
@@ -61,11 +84,16 @@ class SourceLease:
 
 
 def lease(store, source, coverage, *, native=None):
-    """Native lease on Linux. Elsewhere (a macOS desktop serve) there is no native
-    adapter, so the source keeps its previous worker-tick capture."""
+    """Native lease on Linux. Elsewhere (a macOS desktop serve), or where the kernel
+    lock table cannot be read, a stat is no change key: the source keeps its
+    worker-tick capture and the ``data_version`` key."""
     import sys
 
-    if sys.platform.startswith('linux') if native is None else native:
+    from hermes_cli import sqlite_commit_probe
+
+    if native is None:
+        native = sys.platform.startswith('linux') and sqlite_commit_probe.available()
+    if native:
         return SourceLease(store, source, coverage)
     store.add_tick(source)
     return source

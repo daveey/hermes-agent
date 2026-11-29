@@ -71,7 +71,7 @@ class _NativeOwner:
             raise _OwnerStopped('native owner drained before source admission')
         events = FileEvents()
         try:
-            events.replace(watch._paths, directories=watch._directories)
+            events.replace(watch._paths, directories=watch._directories, members=watch._members)
         except BaseException:
             # Failed cleanup still has a process-owned retry path.
             self._retained.append(events)
@@ -116,7 +116,7 @@ class _NativeOwner:
             # Ordinary writes keep the installed watches. Reinstall only after
             # overflow, unmount, or a watch that inotify dropped.
             if repair or watch._events.coverage_lost:
-                watch._events.replace(watch._paths, directories=watch._directories)
+                watch._events.replace(watch._paths, directories=watch._directories, members=watch._members)
             with watch._lock:
                 watch._error = None
             watch._retry_at = None
@@ -163,13 +163,14 @@ class _NativeOwner:
 
 
 class NativeSourceWatch:
-    def __init__(self, paths, wake, *, directories=()):
+    def __init__(self, paths, wake, *, directories=(), members=()):
         global _shared
         if _shared is not None and threading.current_thread() is _shared._thread:
             raise RuntimeError('native watch callbacks cannot synchronously change leases')
         paths = tuple(paths)
         self._paths = paths + tuple(cue_path(path) for path in paths)
         self._directories = tuple(directories)
+        self._members = tuple(members)  # directories hinting on membership changes only
         self._wake = wake
         self._context = contextvars.copy_context()
         self._lock = threading.Lock()

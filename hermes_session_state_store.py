@@ -96,6 +96,9 @@ class SessionStateStore:
         self._collect = collect or default_collect
         self._reduce = reduce or default_reduce
         self._clock = clock
+        # Source retry deadlines count elapsed time: a wall-clock step must not defer a capture.
+        # An injected clock (tests) drives both.
+        self._elapsed = time.monotonic if clock is time.time else clock
         self._divergence_path = divergence_path
         self._reconcile_s = reconcile_s
         self._reconcile_batch = max(1, int(reconcile_batch))
@@ -351,7 +354,7 @@ class SessionStateStore:
             if self._stopping:
                 return
             if delay > 0:
-                at = self._clock() + delay
+                at = self._elapsed() + delay
                 self._source_retries[source] = min(at, self._source_retries.get(source, at))
             else:
                 self._dirty_sources.add(source)
@@ -360,7 +363,7 @@ class SessionStateStore:
 
     def _capture_sources(self) -> None:
         with self._cv:
-            now = self._clock()
+            now = self._elapsed()
             for source, at in list(self._source_retries.items()):
                 if at <= now:
                     self._dirty_sources.add(source)
@@ -498,12 +501,15 @@ class SessionStateStore:
 
     def _wait_s(self) -> Optional[float]:
         now = self._clock()
-        deadlines = [*self._timers.values(), *self._source_retries.values()]
+        deadlines = list(self._timers.values())
         if self._reconcile_s > 0:
             deadlines.append(self._next_reconcile)
         if self._ticks:
             deadlines.append(now + self._tick_s)
-        return max(0.0, min(deadlines) - now) if deadlines else None
+        waits = [at - now for at in deadlines]
+        elapsed = self._elapsed()
+        waits += [at - elapsed for at in self._source_retries.values()]
+        return max(0.0, min(waits)) if waits else None
 
     def _run(self) -> None:
         while True:

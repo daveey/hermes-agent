@@ -86,7 +86,7 @@ def test_native_binding_coalesces_and_closes(store, clock, tmp_path, monkeypatch
     leases, calls = [], []
 
     class Watch:
-        def __init__(self, paths, wake, *, directories=()):
+        def __init__(self, paths, wake, *, members=()):
             self.wake, self.closed = wake, False
             leases.append(self)
         def check(self):

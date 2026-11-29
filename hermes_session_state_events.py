@@ -45,15 +45,30 @@ def emit_session(session_id: Optional[str], trigger: str = "manual") -> None:
         logger.debug("session state emit failed", exc_info=True)
 
 
-# A stamp younger than this can equal the stamp of a later commit: SQLite makes a
-# WAL commit visible through the memory-mapped index (no file event), and the
-# post-commit cue can land in the same filesystem timestamp tick.
+# A stamp younger than this can equal the stamp of a later write: file timestamps
+# advance in clock ticks, and a restarted WAL is overwritten at an unchanged size.
 _RACY_NS = 50_000_000
+# A writer inside its commit is asked again this soon. Only while one holds the write lock.
+_IN_FLIGHT_S = 0.05
+
+
+def _observed(path: Path) -> Any:
+    """The polled key (no native hints): ``data_version`` moves exactly when a commit becomes readable."""
+    from tui_gateway.kanban_replica_observer import fingerprint
+
+    stamp = fingerprint(path)
+    return None if stamp is None else (stamp.path, stamp.ident, stamp.generation, stamp.data_version)
+
+
+def _commit_in_flight(path: Path) -> bool:
+    from hermes_cli.sqlite_commit_probe import commit_in_flight
+
+    return commit_in_flight(path)
 
 
 def _fingerprint(path: Path) -> Any:
     # Metadata only, after a native hint. Ignore reader-generated shm/atime churn.
-    # The post-commit cue is the only member written after the commit is visible.
+    # A stat cannot see a WAL commit become visible; _Watched._moved asks the lock table.
     stamps = []
     for suffix in ('', '-wal', '-journal', '.facts-commit'):
         try:
@@ -75,7 +90,12 @@ def _digest(value: Any) -> str:
 
 
 class _Watched:
-    """Filter content-free native hints without retaining database connections."""
+    """Decide whether a database must be read again.
+
+    Under a native lease (``set_invalidator``): file stats, trusted only once no
+    writer is inside a commit, and no retained connection. Polled by the store's
+    tick (no native adapter): the retained ``data_version`` observer.
+    """
 
     def __init__(self) -> None:
         self._stamps: dict[str, Any] = {}
@@ -90,9 +110,26 @@ class _Watched:
             self._invalidate(delay=delay)
 
     def _moved(self, path: Path) -> bool:
-        stamp = _fingerprint(path)
         key = str(path)
-        unchanged = self._stamps.get(key) == stamp and key not in self._racy
+        if self._invalidate is None:
+            stamp = _observed(path)
+            if stamp is None and not Path(path).exists():
+                stamp = ()  # absent is a known state, not an unreadable one
+            if stamp is not None and self._stamps.get(key) == stamp:
+                return False
+            self._stamps[key] = stamp
+            return True
+        stamp = _fingerprint(path)
+        if self._stamps.get(key) == stamp and key not in self._racy:
+            return False  # nothing was written since a stamp taken with no commit in flight
+        # Stat first, then the lock table, then the caller's read: with the write lock
+        # free here, every write the stamp covers was published before that read.
+        if _commit_in_flight(path):
+            # Its frames are in the stamp and not yet readable. Keep no stamp, so the
+            # read is repeated after the writer leaves, whatever its sync takes.
+            self._stamps.pop(key, None)
+            self._retry(_IN_FLIGHT_S)
+            return True
         self._stamps[key] = stamp
         newest = max((max(part[3], part[4]) for part in stamp if part is not None), default=0)
         if time.time_ns() - newest < _RACY_NS:
@@ -102,7 +139,7 @@ class _Watched:
             self._retry(_RACY_NS / 1e9)
         else:
             self._racy.discard(key)
-        return not unchanged
+        return True
 
 
 class BoardWatcher(_Watched):
