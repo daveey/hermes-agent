@@ -55,7 +55,13 @@ class Registry:
         return None
 
     def decision(self, site, policy, eligible):
-        return self._record(site, policy, eligible, None)
+        try:
+            return self._record(site, policy, eligible, None)
+        except BaseException:  # health: allow BLE001 -- telemetry-only boundary must preserve product flow without logging private exceptions
+            # Diagnostics must not replace product control flow, even when an
+            # observer allocation fails. Never log/format the private exception.
+            self._loss = True
+            return False
 
     def evaluate(self, site, environ, *, platform=None, headless=True):
         """Consume the branch input once; retain categories, never its value.
@@ -79,12 +85,18 @@ class Registry:
         eligible = policy and (not needs_linux or linux)
         if site == 'sessions_early':
             eligible = headless_gate and eligible
-        receipt = {'input_key': key, 'input_present': present, 'default_used': not present,
-                   'default_policy': default not in _OFF,
-                   'normalized_category': 'other_enabled' if policy else 'explicit_off',
-                   'linux_gate': linux, 'headless_gate': headless_gate,
-                   'evaluation_count': 1}
-        self._record(site, policy, eligible, receipt)
+        try:
+            receipt = {'input_key': key, 'input_present': present, 'default_used': not present,
+                       'default_policy': default not in _OFF,
+                       'normalized_category': 'other_enabled' if policy else 'explicit_off',
+                       'linux_gate': linux, 'headless_gate': headless_gate,
+                       'evaluation_count': 1}
+            self._record(site, policy, eligible, receipt)
+        except BaseException:  # health: allow BLE001 -- telemetry-only boundary must preserve product flow without logging private exceptions
+            # Only observation is fail-open; consumption/parsing/gate errors
+            # above remain the original caller's failures. Partial rows are not
+            # usable evidence once this sticky loss latch is set.
+            self._loss = True
         return policy, eligible
 
     def _record(self, site, policy, eligible, receipt):

@@ -34,6 +34,15 @@ acquiring an inherited lock. The primitive latch implementation is supported onl
 on CPython with the GIL; other runtimes return unavailable without changing startup
 behavior. No hard real-time latency guarantee is made. A writer already underway
 may return true concurrently with a lost event; only a snapshot reports health.
+Observer receipt-construction and writer failures (including allocation failures)
+are contained after policy consumption: the original branch still receives its
+consumed decision, while a sticky `event_loss` makes the retained observation
+invalid. Legacy decision writers return false on these failures. Exception objects
+are neither retained nor formatted. Partially written rows must never be consumed
+as certified evidence. Input reads, normalization, and product eligibility gates
+remain outside that containment boundary and propagate their original failures.
+This is not an assurance of execution under process-wide resource exhaustion or
+external termination, and it adds no source/config/loaded or lifetime coverage.
 
 Separately, annotation startup/shutdown owns and joins its executor worker across
 repeated lifespan cancellation. A late creation callback cannot escape its finally

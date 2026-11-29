@@ -302,8 +302,9 @@ def test_real_early_consumer_headless_gate_records_enabled_but_ineligible(
                    headless=False)
 
 
+@pytest.mark.parametrize('observation_fault', [False, True])
 def test_authenticated_http_exposes_retained_consumption_without_rereading(
-        registry, monkeypatch):
+        registry, monkeypatch, observation_fault):
     from fastapi.testclient import TestClient
     from hermes_cli import runtime_evidence, web_server
     # First web_server import legitimately consumes early startup policy. This
@@ -311,8 +312,14 @@ def test_authenticated_http_exposes_retained_consumption_without_rereading(
     registry = observations.Registry()
     monkeypatch.setattr(observations, '_registry', registry)
     secret = 'private-fixture-consumed-input'
+    if observation_fault:
+        def broken_record(*args):
+            raise MemoryError(secret)
+        monkeypatch.setattr(registry, '_record', broken_record)
     registry.evaluate('links', {KEYS['links']: secret}, platform='linux')
     retained = registry.snapshot()
+    assert retained['state'] == ('invalid' if observation_fault else 'observed')
+    assert retained['reason'] == ('event_loss' if observation_fault else None)
     monkeypatch.setattr(runtime_evidence, 'ledger_metadata', lambda: {'state': 'unavailable'})
     # No lifespan context: this executes HTTP/auth only, never boots real services.
     client = TestClient(web_server.app)
@@ -354,6 +361,28 @@ def test_bad_context_refuses_before_read_and_input_failure_keeps_unknown(registr
     with pytest.raises(LookupError, match='fixture read failed'):
         registry.evaluate('board', Unreadable(), platform='linux')
     assert all(row['evaluation_count'] == row['decision_count'] == 0
+               for row in rows(registry).values())
+
+
+@pytest.mark.platforms('linux')
+@pytest.mark.parametrize('site', KEYS)
+@pytest.mark.parametrize('value', ['0', '1'])
+def test_observer_failure_does_not_prevent_real_consumer_effect(
+        registry, consumers, monkeypatch, site, value):
+    monkeypatch.setenv(KEYS[site], value)
+    failure = MemoryError('private observer failure')
+    def broken_record(*args):
+        raise failure
+    monkeypatch.setattr(registry, '_record', broken_record)
+    if value == '1' or site in ('board', 'links'):
+        with pytest.raises(BranchSelected):
+            consumers.invoke(site)
+    else:
+        consumers.invoke(site)
+    assert registry.snapshot()['reason'] == 'event_loss'
+    assert consumers.selected.call_count == int(value == '1')
+    assert consumers.legacy.call_count == int(value == '0' and site in ('board', 'links'))
+    assert all(row['decision_count'] == row['evaluation_count'] == 0
                for row in rows(registry).values())
 
 

@@ -8,8 +8,14 @@ from tests.hermes_cli import test_code_attestation_route as routes
 
 
 PROBE = '''import json, os, threading
-from hermes_cli import code_attestation as ca, runtime_evidence as evidence
+from hermes_cli import code_attestation as ca, runtime_evidence as evidence, startup_observations
 ledger = ca._installed
+# Fail an actual observer writer before the retained read. This remains a
+# disposable managed-stub process, not a serving production generation.
+def broken_record(*args):
+    raise MemoryError('DO_NOT_DISCLOSE_OBSERVER_FAILURE')
+startup_observations._registry._record = broken_record
+assert startup_observations.evaluate('links', {}) == (True, True)
 # This import itself is audited and retained before its body executes.
 before = (ledger._generation, len(ledger._unknown), len(ledger._pending))
 def forbidden(*args, **kwargs):
@@ -57,6 +63,9 @@ def test_observation_under_real_supported_audit_hook(evidence_core, tmp_path):
     from hermes_cli import runtime_evidence as evidence
     result = routes.run_stub(tmp_path, Path(sys.executable), routes.current_script(evidence_core))
     assert result['unchanged'] and result['joined']
+    assert result['first']['startup']['state'] == 'invalid'
+    assert result['first']['startup']['reason'] == 'event_loss'
+    assert result['first']['startup']['loaded_closure'] == 'unobserved'
     first = result['first']['ledger']
     assert first['boot']['route'] == 'managed-stub'
     assert first['boot']['boot_sha'] == routes._git(evidence_core, 'rev-parse', 'HEAD').strip()

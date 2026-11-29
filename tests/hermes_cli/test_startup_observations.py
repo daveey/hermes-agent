@@ -69,6 +69,64 @@ def test_arbitrary_objects_not_compared_or_stringified(registry):
     assert observations.snapshot()['reason'] == 'invalid_event'
 
 
+@pytest.mark.parametrize('api', ['decision', 'evaluate'])
+@pytest.mark.parametrize('failure_type', [MemoryError, RuntimeError, SystemExit])
+def test_observer_exception_is_private_sticky_loss(registry, monkeypatch, capsys, api, failure_type):
+    class PrivateFailure(failure_type):
+        def __str__(self):
+            raise AssertionError('observer exception must not be formatted')
+    def broken_record(*args):
+        raise PrivateFailure()
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, '_record', broken_record)
+        if api == 'decision':
+            assert observations.decision('links', True, True) is False
+        else:
+            assert observations.evaluate('links', {}) == (True, True)
+    assert observations.snapshot()['reason'] == 'event_loss'
+    assert not observations.decision('tree', True, True)
+    assert observations.evaluate('board', {}, platform='linux') == (True, True)
+    assert observations.snapshot()['reason'] == 'event_loss'
+    assert all(row['decision_count'] == 0 for row in observations.snapshot()['sites'])
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
+
+
+@pytest.mark.parametrize('api', ['decision', 'evaluate'])
+def test_partial_row_failure_releases_lock_but_cannot_certify(registry, api):
+    class PartialRow(dict):
+        def update(self, *args, **kwargs):
+            super().update(*args, **kwargs)
+            raise MemoryError('private partial observation')
+    registry._rows['links'] = PartialRow(registry._rows['links'])
+    if api == 'decision':
+        assert observations.decision('links', True, True) is False
+    else:
+        assert observations.evaluate('links', {}) == (True, True)
+    snapshot = observations.snapshot()
+    assert snapshot['state'] == 'invalid'
+    assert snapshot['reason'] == 'event_loss'
+    assert snapshot['full_provenance'] is False
+    assert snapshot['binding_coverage'] == snapshot['loaded_closure'] == 'unobserved'
+    assert not observations.decision('tree', True, True)
+
+
+def test_product_read_and_parse_failures_still_propagate_unchanged(registry):
+    failure = MemoryError('product input failure')
+    class BadValue:
+        def strip(self):
+            raise failure
+    class BadInput:
+        def get(self, *args):
+            raise failure
+    for mapping in (BadInput(), {'HERMES_FACTS_LINKS': BadValue()}):
+        with pytest.raises(MemoryError) as raised:
+            observations.evaluate('links', mapping)
+        assert raised.value is failure
+        assert observations.snapshot()['state'] == 'observed'
+        assert all(row['decision_count'] == 0 for row in observations.snapshot()['sites'])
+
+
 def test_runtime_evidence_includes_retained_snapshot_without_new_selection(registry, monkeypatch):
     from hermes_cli import runtime_evidence
     observations.decision('annotation', False, False)
