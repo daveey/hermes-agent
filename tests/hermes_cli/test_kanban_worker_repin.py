@@ -491,7 +491,8 @@ def test_manual_and_running_cards_keep_the_generic_path(conn):
     manual = kb.create_task(conn, title="manual", assignee="default")
     assert not repin.applies(conn, manual)
     res = km.move_queued(conn, manual, runs_on=["machine:hub"], reason="x", machines={}, hub=NoCallHub())
-    assert res["reason_code"] == "no_machine"  # unchanged: the generic move never targets this machine
+    assert res["reason_code"] == "machine_retired"  # generic move diagnoses the absent destination
+    assert "hub" in res["error"] and "machine absent" in res["error"]
     for status in ("running", "done", "archived"):
         assert not repin.applies(conn, _acknowledged(conn, status=status))
 
