@@ -224,6 +224,7 @@ def check(conn: sqlite3.Connection, task_id: str, runs_on: Any, *, force: bool =
             raise MoveRefused("no_machine", f"no active, unheld machine{other} can claim a card of {home}: "
                               + kc.message(labels, pool, home))
         raise MoveRefused("no_machine", f"no active, unheld machine{other} has every label in {labels}")
+    _refuse_reenrolled_target(conn, task_id, labels, pool)
     try:
         wn.check_machine_pins(conn, labels, machines=pool, me=me)
     except wn.MachinePinRefused as exc:
@@ -274,6 +275,34 @@ def _refuse_retired_target(labels: list[str], machines: Mapping[str, Mapping[str
     raise MoveRefused("machine_retired", f"machine {name} is retired (registry state={state}, "
                       f"hold_reason={hold_reason!r}); {name} will not run this card again. Files that existed "
                       "only on its disk are gone unless they were archived off-box: move to the pool or to "
+                      "another machine and recover from other copies.")
+
+
+def _refuse_reenrolled_target(conn: sqlite3.Connection, task_id: str, labels: list[str],
+                              machines: Mapping[str, Mapping[str, Any]]) -> None:
+    """Slot names survive disks; registry enrollment is milliseconds, run starts are seconds."""
+    names = [label.removeprefix("machine:") for label in labels if label.startswith("machine:")]
+    if len(names) != 1:
+        return
+    name = names[0]
+    entry = machines.get(name, {})
+    enrolled = entry.get("enrolled_at")
+    if (entry.get("state") != "active" or not isinstance(enrolled, (int, float))
+            or isinstance(enrolled, bool) or not 0 < enrolled < float("inf")):
+        return
+    runs = conn.execute(
+        "SELECT DISTINCT r.id, r.started_at FROM task_runs r JOIN task_events e "
+        "ON e.task_id=r.task_id AND e.run_id=r.id WHERE r.task_id=? "
+        "AND e.kind IN ('claimed', 'worker_bound') AND json_valid(e.payload) "
+        "AND json_extract(e.payload, '$.holder')=?", (task_id, name)).fetchall()
+    if not runs or any(row["started_at"] is None for row in runs):
+        return
+    newest = max(row["started_at"] for row in runs)
+    if newest * 1000 >= enrolled:
+        return
+    raise MoveRefused("machine_reenrolled", f"machine {name} was re-enrolled (enrolled_at={enrolled}); "
+                      f"this card's newest run on {name} started_at={newest}. Files from that run are not "
+                      "on the current disk unless they were archived off-box: move to the pool or to "
                       "another machine and recover from other copies.")
 
 

@@ -572,6 +572,8 @@ KANBAN_MOVE_SCHEMA = _schema(
         "the next run (the Board enforces it). A single machine:<x> target that is revoked or absent from "
         "the fresh registry is refused with machine_retired: it will not run this card again; recover any "
         "disk-only files from off-box archives or other copies and move to the pool or another machine. "
+        "An active single-machine target is refused with machine_reenrolled when all of this card's "
+        "runs on it predate its current enrollment: the reused name does not restore the old disk. "
         "Refused when no other active machine matches, after "
         "kanban.move.max_moves moves, when moving back to a machine the card already left (pass force), and "
         "for dir/worktree cards. After it returns, end your turn with a one-line reply; do not call more tools. "
