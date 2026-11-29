@@ -139,7 +139,10 @@ def _open_store(path: str):
 
 
 def ensure(producer: str, *, force: bool = False) -> str:
-    """The producer's live owner chat in this profile's state.db (created, pinned and un-archived as needed).
+    """The producer's owner chat in this profile's state.db, preserving a user's archive.
+
+    New and visible chats are pinned. Only the human-ask surface (Needs you, any generation) is restored
+    after archive; producer chats retain ownership without needing sidebar visibility.
 
     Within ``RECHECK_S`` of the last check the cached id is returned without touching state.db, so a create
     holding the kanban write lock pays for state.db once per producer per process, not per card. ``force``
@@ -184,9 +187,11 @@ def ensure(producer: str, *, force: bool = False) -> str:
                     db.set_session_title(sid, title(producer))
                 except ValueError:  # a title clash costs only the label
                     log.warning("kanban owner chat %s: title %r refused", sid, title(producer))
-            if row.get("archived"):
+            from hermes_cli.kanban_human_chat import is_needs_you_session
+            restore = is_needs_you_session(sid)
+            if row.get("archived") and restore:
                 db.set_session_archived(sid, False, notify=False)
-            if not row.get("pinned"):
+            if not row.get("pinned") and (not row.get("archived") or restore):
                 db.set_session_pinned(sid, True)  # pins are exempt from the draft and idle archive sweeps
         finally:
             db.close()
@@ -328,7 +333,7 @@ def _needs_owner(conn, task_id: str, links: bool, live, *, check_release: bool =
     if other:
         return None  # a real creating chat (possibly another gateway's) owns it: never put an owner chat beside it
     if mine and not any(live(ref) for ref in mine):
-        return mine  # owned only by owner chats the user deleted or archived: delivery would go nowhere
+        return mine  # deleted producer chats, or an archived Needs-you surface that must be restored
     if kca.has_authority(conn, task_id, None, durable=True):
         return None
     if _creator_chain_pending(conn, task_id):
@@ -363,13 +368,15 @@ def _creator_chain_pending(conn, task_id: str) -> bool:
 
 def _liveness():
     from hermes_constants import get_hermes_home
+    from hermes_cli.kanban_human_chat import is_needs_you_session
     db = _open_store(str(get_hermes_home() / "state.db"))
     seen: dict[str, bool] = {}
 
     def live(sid: str) -> bool:
         if sid not in seen:
             row = db.get_session(sid)
-            seen[sid] = bool(row) and not row.get("archived")
+            # Archive hides a producer chat; it does not revoke its ownership. Needs you must stay visible.
+            seen[sid] = bool(row) and (not row.get("archived") or not is_needs_you_session(sid))
         return seen[sid]
     return db, live
 
@@ -398,9 +405,9 @@ def ownerless(conn, live=None) -> list[tuple[str, str]]:
 
 def backfill(conn, *, apply: bool, limit: Optional[int] = None) -> dict:
     """Give each ownerless open card (up to ``limit``) its producer's live owner chat (``apply``), re-checked under
-    the write lock. A card left on a deleted or archived owner chat is re-validated first (``ensure(force=True)``
-    restores an archived chat; a deleted one rotates). On a synced board its dead link stays: creating-chat links
-    are never released on their own gateway (``kanban_chat_links._local_links``), and the live link beside it
+    the write lock. Archived producer chats still own their cards. A deleted owner chat is re-validated first
+    (``ensure(force=True)`` rotates it); an archived Needs-you chat is restored. On a synced board its dead link
+    stays: creating-chat links are never released on their own gateway (``kanban_chat_links._local_links``), and the live link beside it
     owns the card; subscriptions to the dead chat are dropped. A producer whose owner chat cannot be made is
     skipped for the rest of the pass (``failed``); a card that stays ownerless after linking is not retried by
     this process, so it cannot hold a batch slot forever."""
@@ -460,7 +467,7 @@ def _relink(conn, task_id: str, producer: str, sid: str, links: bool, live) -> b
         return False
     here = f"{_gateway(conn)}/{get_active_profile_name()}/"
     for ref in dead:
-        if ref != sid:  # a notice to a deleted/archived owner chat is dropped: stop binding the card to it
+        if ref != sid:  # a notice to a deleted owner chat is dropped: stop binding the card to it
             conn.execute("DELETE FROM kanban_notify_subs WHERE task_id=? AND chat_id IN (?, ?)",
                          (task_id, ref, here + ref))
     return _attach_ensured(conn, task_id, producer, sid) or sid in dead
@@ -468,8 +475,8 @@ def _relink(conn, task_id: str, producer: str, sid: str, links: bool, live) -> b
 
 def maybe_backfill(conn, *, now: float) -> Optional[dict]:
     """Dispatcher maintenance: own whatever is still ownerless (a create that found state.db unavailable, an owner
-    chat the user deleted or archived, cards from before owner chats). It runs in the dispatch tick, so each pass
-    links at most ``BACKFILL_BATCH`` cards; while a batch was full the next pass comes ``BACKFILL_CATCHUP_S`` later,
+    chat the user deleted, an archived Needs-you chat, cards from before owner chats). It runs in the dispatch
+    tick, so each pass links at most ``BACKFILL_BATCH`` cards; while a batch was full the next pass comes ``BACKFILL_CATCHUP_S`` later,
     else an hour later."""
     path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
     if not enabled() or now < _NEXT_BACKFILL.get(path, float("-inf")):

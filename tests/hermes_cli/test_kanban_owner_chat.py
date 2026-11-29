@@ -332,7 +332,61 @@ def test_the_owner_chat_is_pinned_seeded_and_never_an_empty_draft(kanban_home):
         db.close()
 
 
-def test_an_archived_owner_chat_is_restored_and_keeps_its_cards(kanban_home, monkeypatch):
+@pytest.mark.parametrize("force", [False, True])
+def test_ensure_preserves_an_archived_producer_after_cache_reset(kanban_home, force):
+    from hermes_state import SessionDB
+    sid = owner.ensure("ci-main-watch")
+    db = SessionDB(db_path=kanban_home / "state.db")
+    try:
+        db.set_session_archived(sid, True)
+        db.set_session_pinned(sid, False)
+        owner._ENSURED.clear()  # a restart loses the process-local cache
+        assert owner.ensure("ci-main-watch", force=force) == sid
+        row = db.get_session(sid)
+        assert row["archived"] and not row["pinned"]
+        assert db.get_session(owner.session_id("ci-main-watch", 2)) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("generation", [1, 2, owner._GENERATIONS])
+def test_ensure_restores_archived_needs_you_generations(kanban_home, generation):
+    from hermes_cli.kanban_human_chat import NEEDS_YOU
+    from hermes_state import SessionDB
+    db = SessionDB(db_path=kanban_home / "state.db")
+    try:
+        for g in range(1, generation):
+            sid = owner.ensure(NEEDS_YOU, force=True)
+            db.delete_session(sid)
+        sid = owner.ensure(NEEDS_YOU, force=True)
+        assert sid == owner.session_id(NEEDS_YOU, generation)
+        db.set_session_archived(sid, True)
+        db.set_session_pinned(sid, False)
+        owner._ENSURED.clear()
+        assert owner.ensure(NEEDS_YOU) == sid
+        row = db.get_session(sid)
+        assert not row["archived"] and row["pinned"]
+    finally:
+        db.close()
+
+
+def test_backfill_restores_archived_needs_you_even_with_fresh_cache(kanban_home):
+    from hermes_cli.kanban_human_chat import NEEDS_YOU
+    from hermes_state import SessionDB
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="Human surface", assignee="default", created_by=NEEDS_YOU)
+        sid = owner.session_id(NEEDS_YOU)
+        db = SessionDB(db_path=kanban_home / "state.db")
+        try:
+            db.set_session_archived(sid, True)
+            assert owner.backfill(conn, apply=True)["linked"] == 1
+            assert not db.get_session(sid)["archived"]
+            assert _links(conn, tid) == [{"chat_session": sid, "kind": "created", "released": 0}]
+        finally:
+            db.close()
+
+
+def test_an_archived_owner_chat_stays_archived_and_keeps_its_cards(kanban_home, monkeypatch):
     from hermes_state import SessionDB
     with kbc.connect_closing() as conn:
         kb.create_task(conn, title="a", assignee="default", created_by="ci-main-watch")
@@ -345,12 +399,12 @@ def test_an_archived_owner_chat_is_restored_and_keeps_its_cards(kanban_home, mon
     monkeypatch.setattr(owner, "_ENSURED", {})  # past RECHECK_S, or a new process
     with kbc.connect_closing() as conn:
         first = conn.execute("SELECT id FROM tasks WHERE title='a'").fetchone()[0]
-        assert owner.backfill(conn, apply=True)["linked"] == 1  # the hourly pass finds the archived owner
+        assert owner.backfill(conn, apply=True)["ownerless"] == 0  # archive is not loss of ownership
         assert _links(conn, first) == [{"chat_session": sid, "kind": "created", "released": 0}]
         kb.create_task(conn, title="b", assignee="default", created_by="ci-main-watch")
     db = SessionDB(db_path=kanban_home / "state.db")
     try:
-        assert not db.get_session(sid)["archived"]
+        assert db.get_session(sid)["archived"]
     finally:
         db.close()
 
@@ -509,7 +563,8 @@ def test_every_card_of_a_terminal_swarm_is_owned(kanban_home, monkeypatch):
         assert all(kca.has_authority(conn, t, None, durable=True) for t in ids)
 
 
-def test_backfill_restores_an_archived_owner_chat_even_while_it_is_cached(synced):
+@pytest.mark.parametrize("clear_cache", [False, True])
+def test_backfill_preserves_an_archived_owner_chat(synced, clear_cache):
     from hermes_constants import get_hermes_home
     from hermes_state import SessionDB
     tid = kb.create_task(synced, title="Watcher card", assignee="default", created_by="ci-main-watch")
@@ -519,14 +574,18 @@ def test_backfill_restores_an_archived_owner_chat_even_while_it_is_cached(synced
         db.set_session_archived(sid, True)
     finally:
         db.close()
-    assert owner.backfill(synced, apply=True)["linked"] == 1  # the cache is fresh: the backfill must still recheck
+    if clear_cache:
+        owner._ENSURED.clear()
+    assert owner.backfill(synced, apply=True)["linked"] == 0
     db = SessionDB(db_path=get_hermes_home() / "state.db")
     try:
-        assert not db.get_session(sid)["archived"]
+        assert db.get_session(sid)["archived"]
     finally:
         db.close()
     assert owner.backfill(synced, apply=True) == {"ownerless": 0, "linked": 0, "by_producer": {}, "failed": [], "eligible": 0}
     assert sum(e.kind == owner.EVENT for e in kb.list_events(synced, tid)) == 1
+    assert _links(synced, tid) == [{"chat_session": sid, "kind": "created", "released": 0}]
+    assert _session(get_hermes_home(), owner.session_id("ci-main-watch", 2))[0] is None
 
 
 def test_an_owner_chat_of_another_gateway_is_not_judged_dead_here(synced, monkeypatch):
