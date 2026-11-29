@@ -19,7 +19,10 @@ def _read(path, deadline):
     _check(deadline)
     if len(data) > MAX_METADATA:
         raise ValueError('git_metadata_too_large')
-    return data.decode('utf-8-sig').strip()
+    # utf-8-sig can import an opaque encodings.utf_8_sig before the inventory
+    # cut. CPython's builtin UTF-8 fast path needs no codec-registry lookup;
+    # removing exactly one leading BOM preserves utf-8-sig's strict semantics.
+    return data.removeprefix(b'\xef\xbb\xbf').decode('utf-8').strip()
 
 
 def _head(root, deadline):

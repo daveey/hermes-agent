@@ -1,5 +1,9 @@
 """Bounded fresh disk metadata, including real worktree and packed-ref layouts."""
+import subprocess
+import sys
+import textwrap
 import time
+from pathlib import Path
 
 import pytest
 
@@ -106,3 +110,111 @@ def test_packed_ref_guards_without_generic_error_mask(tmp_path, monkeypatch, mod
     else:
         packed.write_text('#comment\n' + valid)
         assert disk._head(tmp_path, time.monotonic() + 2) == 'a' * 40
+
+
+@pytest.mark.parametrize('mode', ['healthy', 'cold', 'warm'])
+@pytest.mark.parametrize('entry', ['public', 'direct'])
+@pytest.mark.parametrize('bom', [False, True])
+def test_snapshot_disk_decode_never_dispatches_opaque_codec(tmp_path, mode, entry, bom):
+    # -S is essential: site startup can warm utf_8_sig. Never clear codec caches
+    # to manufacture coldness. Only unrelated normal file classification is stubbed.
+    result = subprocess.run(
+        [sys.executable, '-I', '-S', '-c', textwrap.dedent(r'''
+            import sys, threading, time, encodings
+            from pathlib import Path
+            from types import SimpleNamespace
+            sys.path.insert(0, sys.argv[1])
+            from hermes_cli import code_attestation as ca
+            from hermes_cli import code_inventory_diagnostics as ordinary
+            from hermes_cli import code_attestation_inventory as inventory
+            from hermes_cli.code_attestation_snapshot import snapshot
+            root, mode, entry, bom = Path(sys.argv[2]), *sys.argv[3:]
+            (root / '.git').mkdir()
+            (root / '.git' / 'HEAD').write_bytes(
+                (b'\xef\xbb\xbf' if bom == 'True' else b'') + b'a' * 40 + b'\n')
+            a = object.__new__(ca.Attestation)
+            a._lock = threading.RLock()
+            a.core_root, a.boot_sha, a.route, a.stub_head_digest = root, 'a' * 40, None, None
+            a._modules, a._components, a._blobs = {}, {}, {}
+            a._unknown, a._blocking_unknowns, a._extension_unknowns = set(), set(), set()
+            a._generation = 0
+            a._deps = SimpleNamespace(roots=(), dists={}, limit=False)
+            a._units, a._native_loads, a._seed = [], [], []
+            a._dep_units, a._unknown_sources, a._unknown_detail, a._generators = {}, {}, {}, {}
+            a._launcher = None
+            a.interpreter_identity = {}
+            a._module_file = lambda *args: None
+            ordinary.initialize_opaque_state(a)
+            ordinary._inventory_helper = inventory
+            ca._installed = a
+            assert 'utf_8_sig' not in encodings._cache
+            assert 'encodings.utf_8_sig' not in sys.modules
+            if mode == 'warm':
+                assert b'hello'.decode('utf-8-sig') == 'hello'
+            calls = []
+            class Opaque:
+                def __getattribute__(self, name):
+                    calls.append(name)
+                    raise AssertionError('opaque codec callback: ' + name)
+            name = 'encodings.utf_8_sig'
+            saved = sys.modules.get(name)
+            if mode != 'healthy':
+                sys.modules[name] = Opaque()
+            result = failure = None
+            try:
+                if entry == 'public':
+                    result = ca.diagnostic_snapshot(deadline=time.monotonic() + 2)
+                else:
+                    result = snapshot(a, deadline=time.monotonic() + 2)
+            except BaseException as exc:
+                failure = exc
+            finally:
+                if saved is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = saved
+            assert calls == [], calls
+            assert failure is None, failure
+            assert result.disk == {'sha': 'a' * 40, 'error': None}, result.disk
+            assert a._opaque_state == 0
+            if mode == 'healthy':
+                assert result.inventory.retained_opaque_bindings == 0
+                assert a.latched_unknowns() == ()
+            else:
+                assert result.inventory.retained_opaque_bindings == 1
+                assert a.latched_unknowns() == ('opaque-module:1',)
+                assert 'opaque-module:1' in a._blocking_unknowns
+                assert not a._extension_unknowns
+                try:
+                    a.integrity_observation()
+                except ValueError as exc:
+                    assert str(exc) == 'opaque_module_unattested', exc
+                else:
+                    raise AssertionError('removed opaque binding became trusted')
+            print('codec snapshot controls passed', mode, entry, bom)
+        '''), str(Path(__file__).resolve().parents[2]), str(tmp_path), mode, entry, str(bom)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('data,expected', [
+    (b'abc', 'abc'), (b'\xef\xbb\xbfabc', 'abc'),
+    (b'\xef\xbb\xbf', ''), (b'', ''),
+    (b'\xef\xbb\xbf\xef\xbb\xbfabc', '\ufeffabc'),
+    (b' \xef\xbb\xbfabc ', '\ufeffabc'),
+    ('\ufeff\u00e9\n'.encode('utf-8'), '\u00e9'),
+])
+def test_disk_metadata_preserves_single_leading_bom_semantics(tmp_path, data, expected):
+    path = tmp_path / 'HEAD'
+    path.write_bytes(data)
+    assert disk._read(path, time.monotonic() + 2) == expected
+
+
+@pytest.mark.parametrize('data', [b'\xef', b'\xef\xbb', b'\xff', b'\xef\xbb\xbf\xff'])
+def test_disk_metadata_invalid_utf8_remains_unavailable(tmp_path, data):
+    git = tmp_path / '.git'
+    git.mkdir()
+    (git / 'HEAD').write_bytes(data)
+    assert disk.disk_identity(tmp_path, time.monotonic() + 2) == {
+        'sha': None, 'error': 'UnicodeDecodeError'}
