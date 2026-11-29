@@ -46,6 +46,25 @@ def test_fresh_stamp_is_reread_once_it_ages(tmp_path, monkeypatch):
     assert retries == [0.05, 0.05], 'an aged stamp schedules nothing'
 
 
+def test_no_native_adapter_keeps_worker_tick(store, tmp_path, monkeypatch):
+    """A macOS serve has no inotify: its sources must keep capturing, not fail every retry."""
+    import sys
+
+    from hermes_session_state_native import lease
+
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    calls = []
+
+    def source():
+        calls.append(1)
+
+    assert lease(store, source, lambda: ((tmp_path / 'db',), ())) is source
+    assert store._ticks == [source]
+    store.run_once()
+    assert calls == [1]
+    store.stop()
+
+
 def test_process_hint_queues_source(monkeypatch):
     import tools.process_registry_events as events
     callbacks, queued = [], []

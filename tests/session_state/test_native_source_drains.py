@@ -70,3 +70,35 @@ def test_remote_listing_failure_retries_unchanged_files(store, clock):
     store._capture_sources()
     assert len(calls) == 2
     assert source not in store._source_retries
+
+
+def test_local_commit_does_not_reread_remote_listing(store, tmp_path, monkeypatch):
+    """The cross-gateway listing follows replicas and the origin ledger, not every local commit."""
+    import time
+
+    import hermes_session_state_events as events
+
+    real = time.time_ns
+    monkeypatch.setattr(events.time, 'time_ns', lambda: real() + 10 * events._RACY_NS)  # every stamp has aged
+    board, replica, ledger = tmp_path / 'board.db', tmp_path / 'replica.db', tmp_path / 'origin-ledger.db'
+    for path in (board, replica):
+        with sqlite3.connect(path) as conn:
+            conn.execute('CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT)')
+    listings = []
+    source = BoardWatcher(store, boards=lambda: {'test': board}, replicas=lambda: [replica],
+                          remote_cards=lambda: listings.append(1) or [])
+    source._listing_sources = lambda: [ledger]
+    source._local = lambda slug, task_id, conn: None
+    source()
+    assert len(listings) == 1
+    with sqlite3.connect(board) as conn:
+        conn.execute("INSERT INTO task_events(task_id) VALUES ('a')")
+    source()
+    assert len(listings) == 1
+    ledger.write_bytes(b'link')
+    source()
+    assert len(listings) == 2
+    with sqlite3.connect(replica) as conn:
+        conn.execute("INSERT INTO task_events(task_id) VALUES ('b')")
+    source()
+    assert len(listings) == 3

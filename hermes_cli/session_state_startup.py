@@ -43,10 +43,18 @@ def start(home: Any = None, *, tick_s: float = 0.1) -> Optional[Any]:
         return None
     db = SessionDB(db_path=state_path)
     store = SessionStateStore(db, home=home, divergence_path=home / "logs" / "session-state-divergence.jsonl")
-    install_watchers(store, state_path=state_path, user_steps_path=home / "user-steps" / "actions.sqlite3")
-    # Arm and establish source cursors before seeding: a commit after the seed
-    # must not be swallowed as a watcher's first baseline.
-    store._capture_sources()
+    try:
+        install_watchers(store, state_path=state_path, user_steps_path=home / "user-steps" / "actions.sqlite3")
+        # Arm and establish source cursors before seeding: a commit after the seed
+        # must not be swallowed as a watcher's first baseline.
+        store._capture_sources()
+    except BaseException:
+        # A store that never starts must not keep native leases or its connection.
+        try:
+            store.stop()
+        finally:
+            db.close()
+        raise
     rows = db._read_all("SELECT id FROM sessions WHERE outcome_at > ? ORDER BY outcome_at DESC LIMIT ?",
                         (time.time() - SEED_WINDOW_S, SEED_LIMIT))
     for row in rows:

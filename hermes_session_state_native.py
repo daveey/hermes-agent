@@ -50,6 +50,17 @@ class SourceLease:
             self._watch = None
 
 
+def lease(store, source, coverage):
+    """Native lease on Linux. Elsewhere (a macOS desktop serve) there is no native
+    adapter, so the source keeps its previous worker-tick capture."""
+    import sys
+
+    if sys.platform.startswith('linux'):
+        return SourceLease(store, source, coverage)
+    store.add_tick(source)
+    return source
+
+
 def board_coverage(watcher):
     """Directory membership is a discovery hint; file hints gate semantic reads."""
     from hermes_cli.kanban_db import kanban_home

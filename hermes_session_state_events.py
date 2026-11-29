@@ -122,12 +122,21 @@ class BoardWatcher(_Watched):
         self._remote: Optional[dict[str, str]] = None
         self._identities: dict[str, Any] = {}
         self._known_paths: Optional[set[str]] = None
+        self._listing_stale = False  # the last listing read failed
+
+    @staticmethod
+    def _listing_sources() -> list[Path]:
+        from hermes_cli.kanban_db import kanban_home
+
+        return [Path(kanban_home()) / "origin-ledger.db"]
 
     def __call__(self) -> None:
         boards, replicas = self._boards(), self._replicas()
         paths = {str(p) for p in [*boards.values(), *replicas]}
+        listing = self._remote is None or self._listing_stale
         if self._known_paths is not None and paths != self._known_paths:
             self._invalidate_lineages()
+            listing = True  # a deleted replica drops its cards from the listing
         self._known_paths = paths
         for key in set(self._cursors) - paths:
             self._cursors.pop(key, None)
@@ -139,10 +148,14 @@ class BoardWatcher(_Watched):
                 self._drain(path, lambda tid, conn, slug=slug: self._local(slug, tid, conn))
         for path in replicas:
             if self._moved(path):
+                listing = True
                 self._drain(path, lambda tid, conn, slug=path.stem: self.store.emit_card(
                     slug, tid, (), key=None, trigger="replica_sync", by_id=True))
-        # Origin-ledger hints and replica deletion also affect the listing.
-        self._remote_listing()
+        for path in self._listing_sources():
+            listing = self._moved(path) or listing
+        # Local board commits alone never re-read the cross-gateway listing.
+        if listing:
+            self._remote_listing()
 
     def _invalidate_lineages(self) -> None:
         with self.store.db._read_ctx() as conn:
@@ -195,9 +208,11 @@ class BoardWatcher(_Watched):
         try:
             cards = self._remote_cards()
         except Exception:  # health: allow BLE001 -- an unreadable listing retries on the next replica change
+            self._listing_stale = True
             self._retry()
             logger.debug("session state: remote card listing unreadable", exc_info=True)
             return
+        self._listing_stale = False
         by_session: dict[str, list] = {}
         for card in cards:
             sid = card.get("session") or card.get("session_id")
@@ -345,19 +360,25 @@ class UserStepsWatcher(_Watched):
 
 def install_watchers(store: Any, *, state_path: Path, user_steps_path: Optional[Path],
                      registry: Any = None) -> list[Any]:
-    from hermes_session_state_native import SourceLease, board_coverage
+    from hermes_session_state_native import board_coverage, lease
+
+    watchers: list[Any] = []
+    def own(source: Any, coverage: Callable[[], Any]) -> None:
+        # Owned as each is armed: a later failure leaves every earlier lease to store.stop().
+        owner = lease(store, source, coverage)
+        watchers.append(owner)
+        store._source_owners.append(owner)
 
     board = BoardWatcher(store)
-    watchers: list[Any] = [SourceLease(store, board, lambda: board_coverage(board)),
-                           SourceLease(store, StateWatcher(store, state_path), lambda: ((state_path,), ()))]
+    own(board, lambda: board_coverage(board))
+    own(StateWatcher(store, state_path), lambda: ((state_path,), ()))
     try:
         process = ProcessWatcher(store, registry)
         watchers.append(process)
+        store._source_owners.append(process)
         store.invalidate_source(process)
     except ImportError:
         logger.debug("session state: process registry unavailable", exc_info=True)
     if user_steps_path is not None:
-        watchers.append(SourceLease(store, UserStepsWatcher(store, user_steps_path),
-                                    lambda: ((user_steps_path,), ())))
-    store._source_owners.extend(watchers)
+        own(UserStepsWatcher(store, user_steps_path), lambda: ((user_steps_path,), ()))
     return watchers

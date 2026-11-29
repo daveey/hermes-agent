@@ -394,7 +394,9 @@ class SessionStateStore:
                 raise TimeoutError("session-state worker did not stop; sources retained")
             self._thread = None
         for source in list(self._source_owners):
-            source.close()
+            close = getattr(source, "close", None)
+            if close is not None:
+                close()
             self._source_owners.remove(source)
 
     def _due(self, now: float) -> list[str]:
