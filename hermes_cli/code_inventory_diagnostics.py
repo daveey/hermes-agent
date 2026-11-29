@@ -64,11 +64,21 @@ _COLD_IMPORTS = {
                 'sys', 'tokenize', 'token', 'types', 'functools', 'builtins',
                 'keyword', 'operator', 'collections', 'weakref'),
     'annotationlib': ('ast', 'builtins', 'enum', 'keyword', 'sys', 'types'),
+    'ast': ('_ast',),
+    'dis': ('sys', 'types', 'collections', 'io', 'opcode', '_opcode'),
+    'opcode': ('builtins', '_opcode', '_opcode_metadata'),
+    '_opcode_metadata': (),
+    '_opcode': (),
+    '_json': (),
+    '_tokenize': (),
+    'copyreg': (),
+    '_weakrefset': ('_weakref', 'types'),
     'weakref': ('_weakref', '_weakrefset', '_collections_abc', 'sys', 'itertools'),
     'linecache': (),
     '__future__': (),
     'token': (),
-    'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external'),
+    'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external',
+                  'importlib._bootstrap'),
     'importlib.machinery': ('importlib', 'importlib._bootstrap', 'importlib._bootstrap_external'),
     'importlib._bootstrap': ('_frozen_importlib',),
     'importlib._bootstrap_external': ('_frozen_importlib_external',),
@@ -79,6 +89,48 @@ _COLD_IMPORTS = {
     'json.encoder': ('re', '_json'),
     'json.scanner': ('re', '_json'),
 }
+# CPython's import-time stdlib closure differs across supported 3.11–3.14.
+# In particular, traversing annotationlib on 3.12 invents a prerequisite that
+# does not exist; omitting ast/opcode on 3.14 refuses healthy cold helpers.
+# These edges protect import operands only, never certify imported code.
+_LEGACY_INSPECT = ('abc', 'ast', 'dis', 'collections.abc', 'enum',
+                   'importlib.machinery', 'itertools', 'linecache', 'os', 're',
+                   'sys', 'tokenize', 'token', 'types', 'functools', 'builtins',
+                   'keyword', 'operator', 'collections')
+_LEGACY_DATACLASSES = ('re', 'sys', 'copy', 'types', 'inspect', 'keyword',
+                       'functools', 'itertools', 'abc', '_thread')
+_LEGACY_AST = ('sys', '_ast', 'contextlib', 'enum')
+_LEGACY_DIS = ('sys', 'types', 'collections', 'io', 'opcode')
+_LEGACY_LINECACHE = ('functools', 'sys', 'os', 'tokenize')
+_COLD_IMPORTS.update({
+    (3, 11): {
+        'dataclasses': _LEGACY_DATACLASSES + ('builtins',),
+        'inspect': _LEGACY_INSPECT, 'ast': _LEGACY_AST,
+        'dis': _LEGACY_DIS, 'opcode': ('_opcode',),
+        'linecache': _LEGACY_LINECACHE,
+        'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external',
+                      'importlib._bootstrap', 'warnings'),
+        'tokenize': ('builtins', 'codecs', 'collections', 'functools', 'io',
+                     'itertools', 're', 'sys', 'token'),
+    },
+    (3, 12): {
+        'dataclasses': _LEGACY_DATACLASSES,
+        'inspect': _LEGACY_INSPECT, 'ast': _LEGACY_AST + ('re',),
+        'dis': _LEGACY_DIS, 'opcode': ('_opcode',),
+        'linecache': _LEGACY_LINECACHE,
+        'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external',
+                      'importlib._bootstrap', 'warnings'),
+    },
+    (3, 13): {
+        'dataclasses': ('re', 'sys', 'copy', 'types', 'inspect', 'keyword',
+                        'itertools', 'abc', 'reprlib'),
+        'inspect': _LEGACY_INSPECT + ('weakref',),
+        'ast': _LEGACY_AST + ('re',),
+        'opcode': ('_opcode', '_opcode_metadata'),
+    },
+}.get(sys.version_info[:2], {}))
+_COLD_IMPORTS['contextlib'] = ('abc', 'os', 'sys', '_collections_abc', 'collections',
+                              'functools', 'types')
 _MODULE_TYPE = type(sys)
 _ABSENT_IMPORT = object()
 

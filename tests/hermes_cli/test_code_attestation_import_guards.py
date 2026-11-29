@@ -118,6 +118,63 @@ def test_namespace_shape_bounds_precede_hashing(monkeypatch, shape, parent):
     assert_poisoned(value)
 
 
+def test_namespace_overflow_refuses_before_copy(monkeypatch):
+    def forbidden_copy(*args):
+        raise AssertionError('oversized namespace was copied')
+
+    monkeypatch.setattr(ordinary, 'islice', forbidden_copy)
+    with pytest.raises(ValueError, match='^module_import_unavailable$'):
+        ordinary._import_namespace({'a': None, 'b': None}, 1, None)
+
+
+@pytest.mark.parametrize('invalid', [False, True])
+def test_preflight_releases_lock_on_success_and_refusal(monkeypatch, invalid):
+    value = ledger()
+    cut(monkeypatch, base() | ({'target': object()} if invalid else {}))
+    if invalid:
+        with pytest.raises(ValueError, match='^module_import_unavailable$'):
+            ordinary.preflight_inventory_import(value, 'target')
+    else:
+        ordinary.preflight_inventory_import(value, 'target')
+    assert not value._lock._is_owned()
+    acquired = []
+
+    def contender():
+        held = value._lock.acquire(timeout=1)
+        acquired.append(held)
+        if held:
+            value._lock.release()
+
+    thread = threading.Thread(target=contender)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert acquired == [True]
+
+
+def test_preflight_lock_timeout_does_not_scan_or_release_foreign_lock(monkeypatch):
+    class Unavailable:
+        def acquire(self, *, timeout):
+            assert timeout == 0.25
+            return False
+
+        def release(self):
+            raise AssertionError('released unowned lock')
+
+    class NoModules:
+        @property
+        def modules(self):
+            raise AssertionError('scan after lock timeout')
+
+    value = ledger()
+    value._lock = Unavailable()
+    monkeypatch.setattr(ordinary, 'monotonic', lambda: 10.0)
+    monkeypatch.setattr(ordinary, 'sys', NoModules())
+    with pytest.raises(TimeoutError, match='inventory budget exhausted'):
+        ordinary.preflight_inventory_import(value, 'target', deadline=10.25)
+    assert value._opaque_state == 0
+
+
 def test_namespace_second_bound_handles_growth_during_copy(monkeypatch):
     # Controlled iterator boundary: a changing exact dict may outgrow the first
     # len check. Do not replace the actual second bound with a fake refusal.
