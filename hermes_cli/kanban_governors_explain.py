@@ -167,9 +167,9 @@ def _placement(card: Card) -> Answer:
 
 
 def _unassigned(card: Card) -> Answer:
-    if card.assignee:
-        return None
-    return _stop(detail={"reason": "no assignee" + ("" if card.lane == "ready" else " (review lane takes no default)")})
+    from hermes_cli.kanban_governor_rules import unassigned
+
+    return unassigned(card.assignee, card.lane)
 
 
 def _needs_assignee(step: Callable[[Card], Answer]) -> Callable[[Card], Answer]:

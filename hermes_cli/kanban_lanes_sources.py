@@ -18,19 +18,30 @@ _CHILDREN = frozenset(('task_events', 'task_runs'))  # direct classifier/held ev
 
 
 @contextmanager
-def read_view(conn, *, local=False):
+def read_view(conn, *, local=False, native_reader=False):
     """One request's short reader snapshots; close only the replica we opened."""
     from hermes_cli import kanban_lanes_cli as cli
 
     with ExitStack() as scope:
         replica = cli._fleet(conn, local)
+        if replica is not None and native_reader:
+            # Discovery chooses the normal lanes source; qualification requires
+            # a lifecycle-bound handle, not just PRAGMA's pathname.
+            from hermes_cli.kanban_dispatch_owner import connection_db_path
+            from hermes_cli.kanban_governor_observation import open_reader
+            try:
+                path = connection_db_path(replica, validate=False)
+            finally:
+                replica.close()
+            replica = open_reader(path)
+            replica.row_factory = sqlite3.Row
         if replica is not None:
             scope.callback(replica.close)
         for db in (conn, replica):
             if db is not None and not db.in_transaction:
                 db.execute('BEGIN')
                 scope.callback(db.rollback)
-        yield presentation(conn, replica)
+        yield Evidence(conn, rows=[]) if native_reader and replica is None else presentation(conn, replica)
 
 
 def presentation(local, fleet=None):

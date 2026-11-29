@@ -166,6 +166,12 @@ _ORDER = {g.id: index for index, g in enumerate(_REGISTRY)}
 _BUDGET_ORDER = ("max_spawn", "host_slots", "board_share", "memory_pressure")
 
 
+def observe_scope(path, *, board, hub=None, now=None):
+    """Read-only evidence for a non-serving exact-owner scope, never a tick."""
+    from hermes_cli.kanban_governor_lanes import prepare
+    return prepare(path, board=board, hub=hub, now=now)
+
+
 def registry() -> list[dict[str, str]]:
     """Every governor, in dispatcher order."""
     return [{"id": g.id, "label": g.label, "scope": g.scope, "source": g.source, "threshold": g.threshold,

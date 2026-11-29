@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 
 
-def connect_with_identity(path, *, existing_only=False, generation_only=False, **kwargs):
+def connect_with_identity(path, *, existing_only=False, generation_only=False, read_only=False, **kwargs):
     """Capture the opened inode while native archive/delete cannot relocate it.
 
     Ordinary clients may still connect during a tick. Such handles cannot later
@@ -36,10 +36,14 @@ def connect_with_identity(path, *, existing_only=False, generation_only=False, *
                                     "acq.lifecycle") as held:
             if generation_only and not held:
                 raise sqlite3.OperationalError('database is locked: board generation busy')
-            _sync_cpu.mark("acq.recover", recover, str(canonical))
-            # Observer opens must never resurrect an archived/deleted board.
-            database = canonical.as_uri() + '?mode=rw' if existing_only else str(canonical)
-            options = {**kwargs, 'uri': True} if existing_only else kwargs
+            if not read_only:
+                _sync_cpu.mark("acq.recover", recover, str(canonical))
+            # Observer opens must never resurrect an archived/deleted board or
+            # repair someone else's WAL generation.
+            mode = 'ro' if read_only else 'rw'
+            must_exist = existing_only or read_only
+            database = canonical.as_uri() + '?mode=' + mode if must_exist else str(canonical)
+            options = {**kwargs, 'uri': True} if must_exist else kwargs
             conn = _sync_cpu.mark("acq.connect_tracked", connect_tracked, database, wait_for_tracking=False, **options)
             conn._hermes_lifecycle_lock = lock
             try:
@@ -171,6 +175,20 @@ def _tick_work(conn, tick, dry_run):
     return tick()
 
 
+def owner_binding(db_path: Path) -> dict:
+    """Exact native owner plus its monotonic setter generation, under caller's fence.
+
+    Legacy metadata starts at generation zero; every supported setter advances
+    it, including explicit clear and A→B→A. This is coordination, not permission.
+    """
+    raw = read_metadata(metadata_path(db_path))
+    generation = raw.get('owner_generation', 0)
+    if type(generation) is not int or generation < 0:
+        raise ValueError('invalid dispatch owner generation')
+    owner = validate_owner(raw['dispatch_owner']) if 'dispatch_owner' in raw else None
+    return dict(dispatch_owner=owner, owner_generation=generation)
+
+
 def set_dispatch_owner(db_path: Path, owner: str | None) -> str | None:
     """Operator API: set exact slug, or explicitly clear with None.
 
@@ -188,6 +206,10 @@ def set_dispatch_owner(db_path: Path, owner: str | None) -> str | None:
             raise RuntimeError("board dispatcher is busy; retry owner change")
         target = metadata_path(path)
         raw = read_metadata(target)
+        generation = raw.get('owner_generation', 0)
+        if type(generation) is not int or generation < 0:
+            raise ValueError('invalid dispatch owner generation')
+        raw['owner_generation'] = generation + 1
         if owner is None:
             raw.pop("dispatch_owner", None)
         else:

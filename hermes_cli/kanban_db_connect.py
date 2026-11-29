@@ -900,6 +900,11 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
 def _ensure_activity_revision(conn: sqlite3.Connection, resolved: str) -> None:
     """Content revision for the session-list annotation's caches (``kanban_activity_revision``). Display-only: a
     failure leaves the readers on their stat fallback and never fails the open. [daveey]"""
+    from hermes_cli import kanban_governor_revision as governor_rev
+    try:
+        governor_rev.install(conn)
+    except sqlite3.Error as exc:
+        _kb._log.warning('kanban governor generation unavailable on %s (%s); coverage stays unknown', resolved, exc)
     from hermes_cli import kanban_activity_revision as rev
     try:
         rev.ensure_revision(conn, rev.tables_for(resolved))
