@@ -17,9 +17,9 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, AsyncIterator, Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urlencode
 
 from fastapi.responses import JSONResponse, Response
@@ -215,6 +215,23 @@ def plugin_request_scope(scope) -> Iterator[None]:
         if not _is_current_profile(profile):
             try:
                 stack.enter_context(_config_profile_scope(profile))
+            except HTTPException as exc:
+                _log.debug("Plugin request for profile %r left unscoped: %s", profile, exc.detail)
+        yield
+
+
+@asynccontextmanager
+async def plugin_request_scope_async(scope) -> AsyncIterator[None]:
+    """:func:`plugin_request_scope` for the event loop: the profile resolution and secret-scope
+    preparation (``YAML_ENV_LOCK`` waits included) run on a worker thread, while the home/secret
+    scope is bound and reset in the calling task."""
+    from fastapi import HTTPException
+    from hermes_cli.web_server_profiles import _is_current_profile, config_profile_scope_async
+    profile = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("profile")
+    async with AsyncExitStack() as stack:
+        if not _is_current_profile(profile):
+            try:
+                await stack.enter_async_context(config_profile_scope_async(profile))
             except HTTPException as exc:
                 _log.debug("Plugin request for profile %r left unscoped: %s", profile, exc.detail)
         yield

@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hermes_yaml as yaml
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -962,7 +962,7 @@ class PluginApiWebSocketGate:
     answer whether the plugin is disabled, unknown, or the credential was refused.
 
     A Desktop's native grant is the exception: it names the profile the socket acts for, so it is
-    redeemed here, once (:func:`_native_ws_scope`), and consent is checked in that profile. A
+    redeemed here, once (:func:`_native_ws_scope_async`), and consent is checked in that profile. A
     secondary profile's socket to a plugin its own host serves is answered here too (PLG-3).
 
     First it runs the core sockets' Host/Origin/peer gate (``_ws_request_is_allowed``, 4403), which
@@ -975,7 +975,7 @@ class PluginApiWebSocketGate:
 
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.web_server_chat import _ws_request_is_allowed
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope, refuse_secondary_plugin_socket
+        from hermes_cli.web_server_plugin_profiles import plugin_request_scope_async, refuse_secondary_plugin_socket
         name = _plugin_api_name(scope) if scope["type"] == "websocket" else ""
         if not name:
             await self.app(scope, receive, send)
@@ -983,7 +983,7 @@ class PluginApiWebSocketGate:
         if not _ws_request_is_allowed(WebSocket(scope, receive, send)):
             await send({"type": "websocket.close", "code": 4403})
             return
-        with _native_ws_scope(scope) as admitted, plugin_request_scope(scope):
+        async with _native_ws_scope_async(scope) as admitted, plugin_request_scope_async(scope):
             if admitted and not await _plugin_api_request_refused(name):
                 if not await refuse_secondary_plugin_socket(scope, receive, send, name):
                     await self.app(scope, receive, send)
@@ -991,8 +991,8 @@ class PluginApiWebSocketGate:
         await send({"type": "websocket.close", "code": status.WS_1008_POLICY_VIOLATION})
 
 
-@contextmanager
-def _native_ws_scope(scope):
+@asynccontextmanager
+async def _native_ws_scope_async(scope):
     """Yield whether a plugin socket's native grant (``X-Hermes-Gateway-Ticket``) was admitted,
     with that grant's home and secret scope bound for the rest of the connection; without the
     header, True and the ambient scope. The grant is redeemed here only: the route's credential
@@ -1001,7 +1001,7 @@ def _native_ws_scope(scope):
     (``native_profile_scope``).
     """
     from hermes_cli.dashboard_auth.native_http import HEADER, native_profile_scope, redeem_native_ws
-    from hermes_cli.web_server_profiles import _config_profile_scope
+    from hermes_cli.web_server_profiles import config_profile_scope_async
     conn = HTTPConnection(scope)
     if HEADER not in conn.headers:
         yield True
@@ -1011,8 +1011,9 @@ def _native_ws_scope(scope):
         yield False
         return
     conn.state.native_http_principal = grant
-    with native_profile_scope(conn), _config_profile_scope(None):
-        yield True
+    with native_profile_scope(conn):
+        async with config_profile_scope_async(None):
+            yield True
 
 
 # Serializes plugin API mounts: concurrent first requests for a freshly enabled plugin must import
@@ -1030,9 +1031,11 @@ async def _plugin_route_secret_scope(conn: HTTPConnection, profile: Optional[str
     scope token would be reset in a foreign context; sync handlers still see the scope because
     ``run_in_threadpool`` copies the request context into the worker."""
     from hermes_cli.web_server_plugin_profiles import in_process_router_refused
-    from hermes_cli.web_server_profiles import _config_profile_scope, _is_current_profile
+    from hermes_cli.web_server_profiles import _is_current_profile, config_profile_scope_async
     name = _plugin_api_name(conn.scope)
-    with _config_profile_scope(profile):
+    # The scope's preparation (``YAML_ENV_LOCK`` waits included) runs off the loop; its tokens are
+    # bound and reset in this dependency's own task.
+    async with config_profile_scope_async(profile):
         # The plugin must not run on a profile that disabled it (#134889), and this router is the
         # launch profile's copy: a secondary profile reaches it only for bundled plugins (PLG-3).
         if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or in_process_router_refused(name):
@@ -1190,9 +1193,9 @@ class _PluginApiHotMount:
 
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.web_server import app
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope
+        from hermes_cli.web_server_plugin_profiles import plugin_request_scope_async
         name = str(scope.get("path_params", {}).get("name", ""))
-        with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
+        async with plugin_request_scope_async(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
             mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
         if mounted:
             _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)

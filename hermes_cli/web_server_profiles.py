@@ -2,13 +2,15 @@
 the profile/config scope context managers, skills-hub and tools/analytics catalog helpers.
 """
 
+import asyncio
 import logging
 import hashlib
 import os
 import re
 import sys
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -259,7 +261,32 @@ def _config_profile_scope(profile: Optional[str]):
     profile's native ticket, ``native_profile_scope``) is that profile, so it gets that profile's
     secret scope rather than the launch profile's.
     """
-    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+    prepared = _prepare_config_profile_scope(profile)
+    with _install_config_profile_scope(prepared):
+        yield prepared.scoped
+
+
+@dataclass(frozen=True)
+class _PreparedProfileScope:
+    """What ``_config_profile_scope`` decides BEFORE binding any context: the requested home (None =
+    no override), the secondary profile's dir (None = the process's own) and the secret mapping."""
+
+    profile_dir: Optional[Path]
+    scoped: Optional[Path]
+    secrets: Any
+    process_home: Path
+
+
+def _prepare_config_profile_scope(profile: Optional[str]) -> _PreparedProfileScope:
+    """Stage 1 of ``_config_profile_scope``: resolve the profile and build its secret mapping.
+
+    BLOCKING (profile lookup on disk, a secret source's first fetch, ``follow_bridged_env`` waiting
+    on ``YAML_ENV_LOCK`` while a config load publishes its bridge) and it binds NO context, so async
+    ingress runs it on a worker thread (:func:`config_profile_scope_async`). It only READS the
+    caller's context (the effective-home override for None/"current"), which ``asyncio.to_thread``
+    copies into the worker.
+    """
+    from agent.secret_scope import build_profile_secret_scope
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from hermes_constants import get_hermes_home, get_hermes_home_override, hermes_home_key
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting, launch_secret_scope
@@ -269,9 +296,8 @@ def _config_profile_scope(profile: Optional[str]):
         profile_dir = get_hermes_home() if get_hermes_home_override() else None
     else:
         profile_dir = _resolve_profile_dir(profile.strip())
-    # ``hermes_home_key`` memoizes each home's realpath: this runs on the event loop for every
-    # scoped request (plugin routes, ``?profile=``), and a per-request realpath stalled it under
-    # FS pressure.
+    # ``hermes_home_key`` memoizes each home's realpath: a per-request realpath stalled the loop
+    # under FS pressure.
     scoped = (None if profile_dir is None or hermes_home_key(profile_dir) == hermes_home_key(process_home)
               else profile_dir)
     if scoped is not None:
@@ -285,12 +311,36 @@ def _config_profile_scope(profile: Optional[str]):
         # concurrent first ``?profile=B`` request flips ``get_secret`` to fail closed mid-request,
         # and an unscoped launch request would then raise ``UnscopedSecretError`` on its next read.
         secrets = launch_secret_scope(process_home)
+    return _PreparedProfileScope(profile_dir, scoped, secrets, process_home)
+
+
+@contextmanager
+def _install_config_profile_scope(prepared: _PreparedProfileScope):
+    """Stage 2: bind the prepared home override and secret scope for the block. Non-blocking. It
+    must be entered AND exited in the task that owns the scope (ContextVar tokens are only valid in
+    the context that set them), so it never runs in a worker."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    profile_dir = prepared.profile_dir
     with (_hermes_home_scope(profile_dir) if profile_dir is not None else nullcontext()):
-        token = set_secret_scope(secrets, profile_home=str(profile_dir or process_home))
+        token = set_secret_scope(  # health: allow HX016 -- moved verbatim from _config_profile_scope; binding home+secrets only, as before
+            prepared.secrets, profile_home=str(profile_dir or prepared.process_home))
         try:
-            yield scoped
+            yield
         finally:
             reset_secret_scope(token)
+
+
+@asynccontextmanager
+async def config_profile_scope_async(profile: Optional[str]):
+    """:func:`_config_profile_scope` for code on the event loop. Preparation runs on a worker thread
+    (context copied in); the home/secret scope is installed and reset HERE, in the caller's task, so
+    success, error and cancellation unwind in the context that bound it. A cancellation while
+    preparing installs nothing. ``YAML_ENV_LOCK`` still publishes bridges all-or-nothing: the request
+    waits for it without holding the loop."""
+    prepared = await asyncio.to_thread(_prepare_config_profile_scope, profile)
+    with _install_config_profile_scope(prepared):
+        yield prepared.scoped
 
 
 # Terminal backend picker rows — GUI counterpart of terminal.backend. Keep in sync with

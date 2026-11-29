@@ -593,7 +593,9 @@ async def host_header_middleware(request: Request, call_next):
 from hermes_cli.web_server_dashboard import (
     PluginApiWebSocketGate, _plugin_api_name, _plugin_api_request_refused,
 )
-from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
+from hermes_cli.web_server_plugin_profiles import (
+    forward_secondary_plugin_request, plugin_request_scope_async,
+)
 
 
 @app.middleware("http")
@@ -617,7 +619,7 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
         or _has_valid_session_token(request)
         or _has_valid_query_token(request, path)
     ):
-        with plugin_request_scope(request.scope):  # a secondary profile's plugins run in its host
+        async with plugin_request_scope_async(request.scope):  # a secondary profile's plugins run in its host
             if await _plugin_api_request_refused(plugin_name):
                 return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
             hosted = await forward_secondary_plugin_request(request, plugin_name)
@@ -625,8 +627,9 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
             return hosted
     if plugin_name == 'kanban':
         from hermes_cli.kanban_annotation_mutation import request_context
-        with plugin_request_scope(request.scope), request_context(plugin_name, request.method, path):
-            return await call_next(request)
+        async with plugin_request_scope_async(request.scope):
+            with request_context(plugin_name, request.method, path):
+                return await call_next(request)
     return await call_next(request)
 
 
