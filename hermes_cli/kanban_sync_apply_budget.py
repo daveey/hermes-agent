@@ -3,12 +3,15 @@
 The atomic apply API remains available for repair callers. Feed callers commit
 ordered prefixes, each with its cursor. No cursor is advanced past an uncommitted
 row. SQLite VM deadlines abort oversized batches; retry halves them, and a single
-oversized row fails closed rather than monopolizing the writer indefinitely.
+oversized row gets one fresh reservation after yielding: a deadline also counts
+GIL contention/descheduling, so a singleton interrupt need not mean a poison row.
+Persistent singleton exhaustion still fails closed with its exact feed identity.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import sqlite3
 import threading
 import time
@@ -121,6 +124,7 @@ def _apply_page(conn, changes, *, new_cursor, **kwargs):
     ordered = all(a.seq < b.seq for a, b in pairwise(changes))
     result = sync.ApplyResult(cursor=new_cursor)
     offset, size = 0, 1 if kwargs.get('home_replay_id') is not None else MAX_ROWS
+    singleton_retried = False
     while offset < len(changes) or (not changes and offset == 0):
         service_pushes()
         batch = changes[offset:offset + size]
@@ -128,12 +132,23 @@ def _apply_page(conn, changes, *, new_cursor, **kwargs):
             raise ValueError("feed prefix requires ordered sequence cursors below page next")
         cursor = new_cursor if offset + len(batch) == len(changes) else batch[-1].seq
         token = _LIMIT.set(MAX_TRANSACTION_S)
+        wall, cpu = time.monotonic(), time.thread_time()
         try:
             applied = sync.apply_remote_changes(conn, batch, new_cursor=cursor, **kwargs)
-        except ApplyBudgetExceeded:
-            if size == 1:
-                raise
-            size = max(1, size // 2)
+        except ApplyBudgetExceeded as exc:
+            # Log identities/timings only, never expanded SQL, fields or attachment bytes.
+            identity = (f"seq={batch[0].seq}..{batch[-1].seq} table={batch[0].table} "
+                        f"uid={batch[0].uid!r:.128}" if batch else f"replay={kwargs.get('home_replay_id')}")
+            detail = (f"rows={len(batch)} {identity} cursor={cursor} "
+                      f"wall_s={time.monotonic() - wall:.3f} cpu_s={time.thread_time() - cpu:.3f}")
+            if len(batch) <= 1:
+                if singleton_retried:
+                    raise ApplyBudgetExceeded(f"{exc}; {detail}") from exc
+                singleton_retried = True
+                size = 1
+            else:
+                size = max(1, len(batch) // 2)
+            logging.getLogger(__name__).info("feed budget retry %s next_rows=%s", detail, size)
             _YIELD.wait(WRITER_YIELD_S)
             continue
         finally:
@@ -144,6 +159,7 @@ def _apply_page(conn, changes, *, new_cursor, **kwargs):
         result.skipped_echo += applied.skipped_echo
         result.status_changed.update(applied.status_changed)
         offset += len(batch)
+        singleton_retried = False
         if not batch:
             break
         # SQLite does not promise FIFO writer admission. Give an already-waiting

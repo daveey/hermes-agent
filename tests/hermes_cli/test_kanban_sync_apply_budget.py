@@ -118,7 +118,7 @@ def test_sql_deadline_rolls_back_single_row(conn, monkeypatch):
                    "SELECT sum(x) FROM n").fetchone()
     monkeypatch.setattr(sync, "_apply_one", expensive)
     start = time.monotonic()
-    with pytest.raises(budget.ApplyBudgetExceeded):
+    with pytest.raises(budget.ApplyBudgetExceeded, match="rows=1 seq=1..1 table=tasks"):
         budget.apply_page(conn, [_ch(1, "tasks", "t_deadline00000001", _task_fields())],
                           new_cursor=1, observers=False)
     assert time.monotonic() - start < 2
@@ -126,6 +126,32 @@ def test_sql_deadline_rolls_back_single_row(conn, monkeypatch):
     assert sync.sync_state(conn)["cursor"] == 0
     assert sync.sync_state(conn)["applying"] == 0
     assert conn.execute("SELECT 42").fetchone()[0] == 42
+
+
+def test_singleton_vm_interrupt_retries_after_yield_and_commits(conn, monkeypatch, caplog):
+    """Descheduling can expire even the final singleton, not only a large batch."""
+    monkeypatch.setattr(budget, "MAX_ROWS", 1)
+    clock = [0.0]
+    monkeypatch.setattr(budget.time, "monotonic", lambda: clock[0])
+    original = sync._apply_one
+    attempts = []
+    def apply(db, change, own, result):
+        attempts.append(change.seq)
+        if attempts.count(change.seq) == 1:
+            # Real SQLite progress callback interruption, not a fabricated exception.
+            clock[0] += 1
+            db.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000) "
+                       "SELECT sum(x) FROM n").fetchone()
+        original(db, change, own, result)
+    monkeypatch.setattr(sync, "_apply_one", apply)
+    page = [_ch(i, "tasks", f"t_retry{i:016x}", _task_fields()) for i in (1, 2)]
+    with caplog.at_level("INFO", logger=budget.__name__):
+        result = budget.apply_page(conn, page, new_cursor=3, observers=False)
+    assert attempts == [1, 1, 2, 2]  # a committed row resets the one-retry allowance
+    assert result.applied == 2 and sync.sync_state(conn)["cursor"] == 3
+    assert not conn.in_transaction
+    assert "seq=1" in caplog.text and "table=tasks" in caplog.text
+    assert "t_retry0000000000000001" in caplog.text
 
 
 def test_slow_batch_retries_smaller_without_reordering(conn, monkeypatch):

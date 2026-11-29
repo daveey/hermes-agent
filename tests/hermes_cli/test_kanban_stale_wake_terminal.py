@@ -185,6 +185,78 @@ def test_a_wake_pushed_after_a_remote_completion_does_not_reopen_the_board_card(
     assert any(n["source"] in ("push", "apply") for n in _ignored(live, tid))
 
 
+@pytest.mark.parametrize("remote_status", ["running", "done"])
+def test_external_poll_cannot_wake_a_park_superseded_on_board(
+        live, kanban_home, svc, monkeypatch, remote_status):
+    """Hub has not pulled the successor claim/completion when its GitHub poll finishes."""
+    from hermes_cli import kanban_external_watch as external
+    tid = kb.create_task(live, title="remote completion race", assignee="worker")
+    kb.claim_task(live, tid)
+    kb.schedule_task(live, tid, reason="CI", wake_check="false",
+                     awaiting={"kind": "ci", "ref": "https://github.com/o/r/actions/runs/1", "why": "fixture"})
+    _round(kanban_home, svc)
+    _round(kanban_home, svc)
+    # The claimant's row is already authoritative; withhold its entire feed from this gateway.
+    svc.hub(OTHER).ops(BOARD, [
+        {"client_op_id": "remote-successor", "op": "upsert", "table": "tasks", "uid": tid,
+         "hlc": _hlc(1, OTHER), "fields": {"status": remote_status}},
+    ])
+    monkeypatch.setattr(ksc, "load_identity", lambda: svc.hub(ME).ident)
+    monkeypatch.setattr(ksc, "Hub", lambda ident: svc.hub(ME))
+    assert _status(live, tid) == "scheduled"
+    before = list(_kinds(live, tid))
+    got = external.apply_poll(live, tid, {"terminal": True, "job": "succeeded", "service": "ok"},
+                              now=time.time(), adapter="github_run", scope="o/r")
+    assert got is None
+    assert _status(live, tid) == "scheduled" and _kinds(live, tid) == before
+    assert svc.board(BOARD)["rows"]["tasks"][tid]["status"] == remote_status
+    if remote_status == "done":
+        # No stale ready was captured: once the feed resumes the card converges to done.
+        _round(kanban_home, svc)
+        _round(kanban_home, svc)
+        assert _status(live, tid) == "done"
+        assert svc.board(BOARD)["rows"]["tasks"][tid]["status"] == "done"
+
+
+@pytest.mark.parametrize("evidence", ["current", "new_park", "unavailable", "malformed", "deleted", "bad_reply"])
+def test_external_wake_freshness_controls(live, kanban_home, svc, monkeypatch, evidence):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_external_wake_freshness as freshness
+    from hermes_cli import kanban_external_watch as external
+    tid = kb.create_task(live, title="fresh park", assignee="worker")
+    kb.claim_task(live, tid)
+    kb.schedule_task(live, tid, reason="CI", wake_check="false",
+                     awaiting={"kind": "ci", "ref": "https://github.com/o/r/actions/runs/1", "why": "fixture"})
+    _round(kanban_home, svc)
+    _round(kanban_home, svc)
+    def read(board, table, uid):
+        assert not live.in_transaction
+        reply = svc.hub(ME).row_evidence(board, table, uid)
+        assert reply["row"]["status"] == "scheduled"
+        if evidence == "unavailable":
+            raise OSError("offline")
+        reply["row"] = {
+            "new_park": {**reply["row"], "version": reply["row"]["version"] + 1},
+            "malformed": {**reply["row"], "version": True},
+            "deleted": None,
+        }.get(evidence, reply["row"])
+        return reply if evidence != "bad_reply" else None
+    monkeypatch.setattr(ksc, "load_identity", lambda: svc.hub(ME).ident)
+    monkeypatch.setattr(ksc, "Hub", lambda ident: SimpleNamespace(row_evidence=read))
+    if evidence == "malformed":
+        # bool compares equal to version 1: equality alone must not admit malformed evidence.
+        live.execute("UPDATE tasks SET sync_version=1 WHERE id=?", (tid,))
+    if evidence == "current":
+        assert freshness.current(live, tid)
+        got = external.apply_poll(live, tid, {"terminal": True, "job": "succeeded", "service": "ok"},
+                                  now=time.time(), adapter="github_run", scope="o/r")
+        assert got == "condition_met" and _status(live, tid) == "ready"
+    else:
+        assert not freshness.current(live, tid)
+    with kbc.write_txn(live):
+        assert not freshness.current(live, tid)  # no HTTP under a writer, even for a fresh park
+
+
 def kb_uuid() -> str:
     return sync.uuid7()
 

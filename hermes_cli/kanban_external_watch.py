@@ -366,6 +366,9 @@ def apply_poll(conn: sqlite3.Connection, task_id: str, poll: dict, *, now: float
     from hermes_cli.kanban_home_transfer import frozen
     if frozen(conn, task_id):
         return None
+    from hermes_cli.kanban_external_wake_freshness import current
+    if not current(conn, task_id):
+        return None
     with kb.write_txn(conn):
         if frozen(conn, task_id):
             return None
