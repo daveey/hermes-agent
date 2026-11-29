@@ -1756,6 +1756,10 @@ class GatewayShutdownMixin(GatewayRestartWaitMixin, GatewaySessionEndMixin, Gate
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # [daveey] Pending automation timers belong to this process, not its
+        # active-agent census. A planned restart must transfer them before exit.
+        from tui_gateway.automation_replay_shutdown import handoff_for_shutdown
+        await handoff_for_shutdown(max(0.0, min(2.0, _effective_watchdog_leash(self) - ctx.elapsed() - 1.0)))
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
         self._mark_api_runs_shutdown_requested()
@@ -2140,6 +2144,8 @@ class GatewayShutdownMixin(GatewayRestartWaitMixin, GatewaySessionEndMixin, Gate
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
             await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
+            from tui_gateway.automation_replay_shutdown import handoff_for_shutdown
+            await handoff_for_shutdown(max(0.0, min(2.0, _effective_watchdog_leash(self) - ctx.elapsed() - 1.0)))
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             await GatewayRunner._stop_persist_exit_state(self, ctx)

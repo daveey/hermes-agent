@@ -307,6 +307,137 @@ def test_schedule_while_already_retired_hands_off_at_once(wired, monkeypatch):
     assert not ar.pending(KEY) and wired.owners() == [KEY]
 
 
+@pytest.mark.asyncio
+async def test_gateway_stop_hands_off_future_replay_before_first_drain(wired, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from hermes_cli import host_loop_lease as hl
+
+    monkeypatch.setattr(hl, "_RETIRED", {})
+    monkeypatch.setattr(hl, "_publish_retiring", lambda *_: None)
+    monkeypatch.setattr(hl, "_LEASES", [])
+    monkeypatch.setattr("gateway.run_runtime.drain_gateway_runtime", AsyncMock())
+    monkeypatch.setattr("gateway.run_shutdown.settle_home_online_notice_debt", Mock())
+    monkeypatch.setattr("gateway.run_shutdown._effective_watchdog_leash", lambda _: 60.0)
+    runner = types.SimpleNamespace(
+        _restart_requested=True, _clear_plugin_message_injector=Mock(),
+        _mark_api_runs_shutdown_requested=Mock(),
+        _cancel_secondary_profile_reconnect_tasks=AsyncMock(),
+        _notify_active_sessions_of_shutdown=AsyncMock())
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
+    _arm_mixed(wired.path.parent)
+    await GatewayShutdownMixin._stop_begin_teardown(runner, ctx)
+    assert not ar.pending(KEY)
+    assert wired.owners() == [KEY]
+    assert wired.claim(KEY, 1059, "successor", lambda _: False) is None
+    batch = wired.claim(KEY, 1060, "successor", lambda _: False)
+    assert sorted(i["text"] for i in json.loads(batch["payload"])) == ["card done", "report"]
+    assert all(i["attempt"] == 0 and i["due"] == 1060 for i in json.loads(batch["payload"]))
+
+
+@pytest.mark.asyncio
+async def test_gateway_stop_final_barrier_transfers_delivery_from_agent_drain(wired, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from gateway.run import GatewayRunner
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from hermes_cli import host_loop_lease as hl
+
+    monkeypatch.setattr(hl, "_RETIRED", {})
+    monkeypatch.setattr(hl, "_publish_retiring", lambda *_: None)
+    monkeypatch.setattr(hl, "_LEASES", [])
+    monkeypatch.setattr("gateway.run_shutdown._effective_watchdog_leash", lambda _: 60.0)
+    monkeypatch.setattr("gateway.run_shutdown.effective_stop_drain_timeout", lambda _: 1.0)
+    monkeypatch.setattr("gateway.run_shutdown.exit_deadline.arm_for_stop", Mock())
+    monkeypatch.setattr("gateway.run_shutdown.exit_deadline.mark_phase", Mock())
+    monkeypatch.setattr("gateway.run_runtime.settle_gateway_runtime", AsyncMock())
+    runner = types.SimpleNamespace(_restart_drain_timeout=1.0)
+
+    async def begin(self, ctx):
+        ctx.started_at = ar.time.monotonic()
+
+    async def finalize(self, ctx):
+        # Model a worker finishing after the early barrier, including a concurrent
+        # publication: the final barrier must not close DBs before custody moves.
+        _arm_mixed(wired.path.parent)
+
+    def close(self, timeout, ctx):
+        assert not ar.pending(KEY) and wired.owners() == [KEY]
+
+    monkeypatch.setattr(GatewayRunner, "_stop_begin_teardown", begin)
+    monkeypatch.setattr(GatewayRunner, "_stop_drain_active_work", AsyncMock())
+    monkeypatch.setattr(GatewayRunner, "_shutdown_interrupt_reason", lambda _: "restart")
+    monkeypatch.setattr(GatewayRunner, "_stop_finalize_agents_and_adapters", finalize)
+    monkeypatch.setattr(GatewayRunner, "_stop_release_runtime_state", AsyncMock())
+    monkeypatch.setattr(GatewayRunner, "_stop_quiesce_and_close_session_dbs", close)
+    monkeypatch.setattr(GatewayRunner, "_stop_persist_exit_state", AsyncMock())
+    await GatewayShutdownMixin._stop_impl(runner)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_an_existing_publication_and_keeps_late_schedule(wired, monkeypatch):
+    import asyncio
+    from hermes_cli import host_loop_lease as hl
+    from tui_gateway.automation_replay_shutdown import handoff_for_shutdown
+
+    monkeypatch.setattr(hl, "_RETIRED", {})
+    monkeypatch.setattr(hl, "_publish_retiring", lambda *_: None)
+    monkeypatch.setattr(hl, "_LEASES", [])
+    monkeypatch.setattr(hl, "_handoff_replays", lambda: None)
+    entered, release, second_pass = threading.Event(), threading.Event(), threading.Event()
+    real_publish, real_handoff = Journal.publish, ar.handoff_all
+
+    def blocked(self, *args):
+        entered.set()
+        assert release.wait(5)
+        return real_publish(self, *args)
+
+    def observed_handoff():
+        second_pass.set()
+        return real_handoff()
+
+    _arm_mixed(wired.path.parent)
+    monkeypatch.setattr(Journal, "publish", blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        publishing = pool.submit(real_handoff)
+        task = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            monkeypatch.setattr(ar, "handoff_all", observed_handoff)
+            task = asyncio.create_task(handoff_for_shutdown())
+            assert await asyncio.to_thread(second_pass.wait, 5)
+            await asyncio.sleep(0)
+            assert not task.done() and wired.owners() == []
+        finally:
+            release.set()
+            if task is not None:
+                assert await task
+            assert publishing.result(timeout=5) == 1
+    assert not ar.pending(KEY) and wired.owners() == [KEY]
+    # A worker failing during the remaining drain transfers immediately too.
+    ar.schedule(KEY, text="late", display_kind="process_complete", display_metadata={},
+                due=2000, cause="quota", persisted=False, profile_home=wired.path.parent)
+    assert not ar.pending(KEY)
+    batch = wired.claim(KEY, 2000, "successor", lambda _: False)
+    assert sorted(i["text"] for i in json.loads(batch["payload"])) == ["card done", "late", "report"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_storage_failure_is_bounded_and_retains_custody(wired, monkeypatch, caplog):
+    import asyncio
+    from hermes_cli import host_loop_lease as hl
+    from tui_gateway.automation_replay_shutdown import handoff_for_shutdown
+
+    monkeypatch.setattr(hl, "_RETIRED", {})
+    monkeypatch.setattr(hl, "_publish_retiring", lambda *_: None)
+    monkeypatch.setattr(hl, "_LEASES", [])
+    monkeypatch.setattr(hl, "_handoff_replays", lambda: None)
+    _arm_mixed(wired.path.parent)
+    monkeypatch.setattr(Journal, "publish", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    assert not await asyncio.wait_for(handoff_for_shutdown(timeout=0.05), timeout=1)
+    assert ar.pending(KEY) and wired.owners() == []
+    assert "shutdown handoff incomplete" in caplog.text
+
+
 def test_retirement_hook_hands_off_pending(wired, monkeypatch):
     _arm_mixed(wired.path.parent)
     monkeypatch.setattr(ar, "stale_code_reason", lambda: "superseded")
