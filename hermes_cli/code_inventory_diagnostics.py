@@ -10,7 +10,7 @@ import sys
 import threading
 from itertools import islice
 from pathlib import Path
-from time import monotonic, monotonic_ns, thread_time_ns
+from time import monotonic, monotonic_ns, thread_time_ns, perf_counter, sleep
 
 # Never import logging from an audited inventory: its first import may execute
 # stdlib generators after their provenance boundary. Gate optional timing on the
@@ -276,6 +276,59 @@ def _strict_cut(ledger, helper, deadline, prepared=None):
             history.append((key[0], item[0]))
         helper.observe_opaque_bindings(ledger, history, deadline=deadline, strict=True)
     return cut
+
+
+def settlement_preflight(ledger, *, deadline=None):
+    # A queued comparison can implicitly acquire codecs or unicodedata. Classify
+    # at actual consumption, not merely at queue creation/reader preparation.
+    # Never resolve a cold helper under the audit/ledger lock.
+    check_opaque_state(ledger)
+    if _inventory_helper is None:
+        raise ValueError('module_inventory_unavailable')
+    _strict_cut(ledger, _inventory_helper, deadline)
+
+
+def latched_unknowns(self):
+    """Cached readers never run comparisons, imports or a module census."""
+    with self._lock:
+        self._check_opaque_state()
+        if self.__dict__.get('_pending'):
+            raise ValueError('pending_comparisons_unavailable')
+        return tuple(sorted(self._unknown))
+
+
+def settle_next(ledger, *, deadline=None):
+    entry = ledger._pending[0]
+    try:
+        ledger._settle_entry(entry, deadline=deadline)
+    finally:
+        # A preflight refusal retains payload and queue custody. An interrupted
+        # real comparison is settled/unknown. Recursive readers may drain it.
+        if entry[2] and ledger._pending and ledger._pending[0] is entry:
+            ledger._pending.popleft()
+
+
+def settle_slowly(ledger, pid, *, delay, duty):
+    # One comparison per lock hold; refusal leaves the backlog owed without a
+    # busy retry loop or an exception payload emitted by the daemon thread.
+    demand = ledger._demand
+    try:
+        demand.wait(delay)
+        while os.getpid() == pid and ledger._pid == pid:
+            began = perf_counter()
+            with ledger._lock:
+                if not ledger._pending or ledger._stopping:
+                    return
+                try:
+                    settle_next(ledger)
+                except Exception:  # health: allow BLE001 -- preflight refusal retains work; no private daemon exception payload
+                    return
+            if not demand.is_set():
+                sleep(max(0.001, (perf_counter() - began) * (1 / duty - 1)))
+    finally:
+        with ledger._lock:
+            ledger._settler = None
+            demand.clear()
 
 
 def classify_module_file(self, name, filename, path, owner):

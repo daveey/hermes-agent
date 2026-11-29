@@ -30,7 +30,8 @@ from hermes_cli.code_attestation_cache import codes as _codes, same as _same
 from hermes_cli.code_inventory_diagnostics import (
     InventoryObservation, classify_module_file, inventory_modules,
     check_opaque_state, initialize_opaque_state, module_snapshot,
-    capture_snapshot, preflight_inventory_import,
+    capture_snapshot, preflight_inventory_import, _resolve_inventory_helper,
+    settlement_preflight, latched_unknowns, settle_next, settle_slowly,
 )
 
 if TYPE_CHECKING:
@@ -1643,6 +1644,7 @@ class Attestation:
 
     def defer_comparisons(self):
         """Let this process compare executed module code after it executes (see ``_defer``)."""
+        _resolve_inventory_helper(self)
         with self._lock:
             self._deferring = True
 
@@ -1651,7 +1653,7 @@ class Attestation:
 
         Only the time of the comparison moves. The entry keeps the executed code
         object itself, the comparison still reads fresh source bytes, and every
-        ledger read settles the queue first: nothing unsettled is ever reported.
+        fresh read settles first; cached reads refuse while work is pending.
         """
         if not isinstance(code, CodeType) or os.getpid() != self._pid:
             self._observe(code, producer)
@@ -1719,9 +1721,10 @@ class Attestation:
             if entry[3].startswith(below):
                 self._settle_entry(entry)
 
-    def _settle_entry(self, entry):
+    def _settle_entry(self, entry, *, deadline=None):
         if entry[2]:
             return
+        settlement_preflight(self, deadline=deadline)
         entry[2] = True
         kind, payload = entry[0], entry[1]
         entry[1] = None
@@ -1738,7 +1741,7 @@ class Attestation:
             elif kind == "origin":
                 entry[3] = self._settled_origin(*payload)
             else:
-                self._settle_entry(payload[6])
+                self._settle_entry(payload[6], deadline=deadline)
                 self._generated_unit(*payload[:6], payload[6][3])
         except Exception as exc:  # health: allow BLE001 -- diagnostic boundary latches unknown; must never alter observed execution
             self.mark_unknown("audit-error:" + type(exc).__name__)
@@ -1772,22 +1775,10 @@ class Attestation:
             self._demand.set()  # a bounded reader waits on the backlog: stop pacing it
         while pending:
             _check_inventory_deadline(deadline)
-            self._settle_entry(pending.popleft())
+            settle_next(self, deadline=deadline)
 
     def _settle_slowly(self, pid):
-        # Background only: bounded share of the interpreter, one comparison per lock hold.
-        demand = self._demand
-        demand.wait(SETTLE_DELAY)
-        while os.getpid() == pid and self._pid == pid:
-            began = time.perf_counter()
-            with self._lock:
-                if not self._pending or self._stopping:
-                    self._settler = None
-                    demand.clear()  # the next backlog is paced again
-                    return
-                self._settle_entry(self._pending.popleft())
-            if not demand.is_set():
-                time.sleep(max(0.001, (time.perf_counter() - began) * (1 / SETTLE_DUTY - 1)))
+        settle_slowly(self, pid, delay=SETTLE_DELAY, duty=SETTLE_DUTY)
 
     def _observe(self, code, producer=None):
         producer = getattr(producer, "f_code", producer)
@@ -1896,12 +1887,7 @@ class Attestation:
 
     _check_opaque_state = check_opaque_state
 
-    def latched_unknowns(self):
-        """The latched unknowns without a module inventory (cheap: polled while measuring)."""
-        with self._lock:
-            self._check_opaque_state()
-            self._settle()
-            return tuple(sorted(self._unknown))
+    latched_unknowns = latched_unknowns
 
     def generation(self):
         with self._lock:
