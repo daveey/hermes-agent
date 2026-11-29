@@ -13,6 +13,14 @@ event which set that value itself and reads ``agent`` on its own. Anything else 
 changed value under a carry, a malformed or pre-attribution event, a release written before releases recorded
 the field, a chain longer than :data:`MAX_CHAIN`) keeps the newest event's reading, so a limit a person may have
 set is never made liftable. History is read, never rewritten.
+
+Only a positive carried value is walked. A carried ``unknown`` over ``None`` (the board limit) or ``0`` (no limit)
+keeps its ``unknown`` reading even when an agent first chose it, deliberately: deferring to the board limit or to
+none is the default many writers restate, so matching it proves no single origin, and an agent release still keeps
+such a limit once it is reached.
+
+The local release (``kanban_release._budget_plan``) uses this walk. The native owner-release proposal does not
+(``kanban_release._cache_limit`` ``walk=False``): the Board validates it against the newest override alone.
 """
 
 from __future__ import annotations

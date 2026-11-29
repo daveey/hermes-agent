@@ -133,7 +133,10 @@ def _admission_refusal(conn, tid, admission):
 def _budget(conn, body, seen):
     from hermes_cli import kanban_release as release, kanban_spend_budget as budget
     actor = body['actor']
-    state = SimpleNamespace(tid=body['task_id'], writer=('agent', actor['session'], 'native-owner'), runs=body['runs'])
+    # ``board_validated``: the Board's owner_release_apply checks this budget against the newest override alone,
+    # so the plan reads a carried ``unknown`` cache-read limit as one event does (kanban_release._cache_limit).
+    state = SimpleNamespace(tid=body['task_id'], writer=('agent', actor['session'], 'native-owner'), runs=body['runs'],
+                            board_validated=True)
     runs, cache, _spent, text = release._budget_plan(conn, state)
     capture = _BUDGET_OBSERVATION.get()
     if capture is not None:

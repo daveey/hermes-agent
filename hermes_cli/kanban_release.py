@@ -650,16 +650,22 @@ def _board_allowance(conn: sqlite3.Connection, s) -> None:
     s.keep_allowance = True
 
 
-def _cache_limit(conn: sqlite3.Connection, tid: str, *, agent: bool):
+def _cache_limit(conn: sqlite3.Connection, tid: str, *, agent: bool, walk: bool = True):
     """``(prior override, spend, keeps_limit, card cache limit, effective limit, used, reached)``: the cache-read
     reading ``_budget_plan`` decides on. ``keeps_limit``: an agent writer must keep a limit it cannot attribute to an
-    agent; ``reached``: that limit is already used up in the window the card runs in."""
+    agent; ``reached``: that limit is already used up in the window the card runs in.
+
+    ``walk``: a limit carried as ``unknown`` whose own history shows an agent set it reads as an agent's
+    (``kanban_spend_cache_origin.resolve``). ``walk=False`` reads the newest override alone: the native owner-release
+    proposal (``kanban_release_assemble._budget``) is validated by the Board's ``owner_release_apply``, which reads
+    only the newest override and refuses a proposal that lifts or re-attributes a carried ``unknown`` limit
+    (``owner_release_budget``), so that path keeps the one-event reading until the Board does the same walk."""
     from hermes_cli import kanban_spend_budget as ksb
     prior = ksb.card_override(conn, tid) or {}
     spent = ksb.spend(conn, tid)
     from hermes_cli import kanban_spend_cache_origin as origin
-    # ``origin.resolve``: a limit carried as ``unknown`` whose own history shows an agent set it is an agent's.
-    keeps = agent and ksb.override_set(prior) and origin.resolve(conn, tid) != "agent"
+    found = origin.resolve(conn, tid) if walk else ksb.cache_attribution(prior)
+    keeps = agent and ksb.override_set(prior) and found != "agent"
     cache = ksb._limit_value(prior.get("cache_read_tokens"))
     limit = ksb.limits().cache_read_tokens if cache is None else cache
     used = spent.tokens["cache_read_tokens"]
@@ -701,7 +707,8 @@ def _budget_plan(conn: sqlite3.Connection, s) -> tuple[Optional[int], Optional[i
     A human (or an agent replacing an agent's limit) lifts it; an agent that must keep it is refused before
     anything is written (``budget_limit_in_force``). That holds for a card with no run limit as well."""
     from hermes_cli import kanban_spend_budget as ksb
-    prior, spent, s.keeps_limit, cache, limit, used, reached = _cache_limit(conn, s.tid, agent=s.writer[0] != "human")
+    prior, spent, s.keeps_limit, cache, limit, used, reached = _cache_limit(
+        conn, s.tid, agent=s.writer[0] != "human", walk=not getattr(s, "board_validated", False))
     s.prior = prior
     if reached and s.keeps_limit:
         raise _Refusal("budget_limit_in_force", f"{s.tid} has reached its cache-read limit ({used} of {limit}) and an "

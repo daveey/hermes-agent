@@ -80,6 +80,25 @@ def test_anything_short_of_a_proven_agent_origin_stays_unknown(board, chain):
 def test_a_chain_longer_than_the_bound_stays_unknown(board):
     assert origin.resolve(board, card(board, [FIRST, ORIGIN] + [GRANT] * origin.MAX_CHAIN)) == 'agent'
     assert origin.resolve(board, card(board, [FIRST, ORIGIN] + [GRANT] * (origin.MAX_CHAIN + 1))) == 'unknown'
+    # the origin sits at the bound with a person's same value under it: never read as the card's first override
+    human = {**ORIGIN, 'by': 'david', 'writer_kind': 'human'}
+    assert origin.resolve(board, card(board, [human, ORIGIN] + [GRANT] * origin.MAX_CHAIN)) == 'unknown'
+    assert origin.resolve(board, card(board, [FIRST, human, ORIGIN] + [GRANT] * origin.MAX_CHAIN)) == 'unknown'
+
+
+@pytest.mark.parametrize('value', [None, 0])
+def test_a_carry_of_the_board_limit_or_none_is_not_walked(board, value):
+    """An agent that deferred to the board limit (None) or set none (0), carried as ``unknown``, stays unknown."""
+    chain = [ORIGIN, {**ORIGIN, 'cache_read_tokens': value}, {**GRANT, 'cache_read_tokens': value}]
+    assert origin.resolve(board, card(board, chain)) == 'unknown'
+
+
+def test_a_carry_over_an_agent_attributed_repair_stays_unknown(board):
+    """The Board's spend_review_cache_repair records a kept value as ``cache_read_writer_kind: agent``. A later
+    ``unknown`` carry over it is not walked past it: the repair is a carry, not the event that set the value."""
+    repair = {**GRANT, 'cache_read_writer_kind': 'agent'}
+    assert origin.resolve(board, card(board, [FIRST, repair, GRANT])) == 'unknown'
+    assert origin.resolve(board, card(board, [FIRST, ORIGIN, repair, GRANT])) == 'unknown'
 
 
 @pytest.mark.parametrize('newest', [
@@ -154,3 +173,33 @@ def test_an_agent_release_still_refuses_a_reached_limit_a_person_may_have_set(bo
     assert out['refusal'] == 'budget_limit_in_force' and rel.status(board, tid) == 'triage'
     assert events(board, tid)[-1]['cache_read_tokens'] == CAP
     assert rel.run(board, tid)['outcome'] == 'released'  # a person still lifts it
+
+
+def native(board, tid):
+    """The native owner-release budget effect (``kanban_release_assemble._budget``) inside its writer txn."""
+    from hermes_cli import kanban_release_assemble as assemble
+    body = {'task_id': tid, 'runs': 6, 'note': '', 'intent_uid': 'intent-1', 'board': 'default',
+            'actor': {'gateway': 'origin', 'profile': 'default', 'session': 'chat-1'}}
+    with kb.write_txn(board):
+        return assemble._budget(board, body, None)
+
+
+def test_native_owner_release_keeps_a_carried_unknown_limit_the_board_validates(board, monkeypatch):
+    """The Board's owner_release_apply reads only the newest override: it refuses a proposal that lifts a carried
+    ``unknown`` cap (0) or re-attributes it (``agent``) with ``owner_release_budget``. The native path keeps it."""
+    tid = card(board, PANEL)
+    rel.over_cache(monkeypatch, 1_000_000)  # far below the limit
+    native(board, tid)
+    newest = events(board, tid)[-1]
+    assert newest['cache_read_tokens'] == CAP and newest['cache_read_writer_kind'] == 'unknown'
+    assert newest['writer_kind'] == 'agent' and len(events(board, tid)) == len(PANEL) + 1
+
+
+def test_native_owner_release_still_refuses_a_reached_carried_unknown_limit(board, monkeypatch):
+    from hermes_cli import kanban_release as release
+    tid = card(board, PANEL)
+    rel.over_cache(monkeypatch, 169_229_856)
+    with pytest.raises(release._Refusal) as refused:
+        native(board, tid)
+    assert refused.value.code == 'budget_limit_in_force'
+    assert len(events(board, tid)) == len(PANEL)  # nothing written
