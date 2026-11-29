@@ -31,6 +31,14 @@ def _identity(task, run_uid, kind, payload, origin):
     return digest([task, run_uid, kind, _payload(payload), origin])
 
 
+def _has_seal(raw):
+    try:
+        return 'usage_seal' in _payload(raw)
+    except (ValueError, TypeError, RecursionError):
+        # Legacy rows are opaque to this projection, even on redelivery.
+        return False
+
+
 def _candidate(conn, change):
     if change.table != 'task_events':
         return False
@@ -47,17 +55,14 @@ def _candidate(conn, change):
             "AND (e.kind='usage_run_sealed' OR (e.kind='worker_result' AND json_valid(e.payload) "
             "AND json_type(e.payload,'$.usage_seal')='object')) LIMIT 1", (change.fields.get('run_uid'),)).fetchone():
         return True
-    try:
-        if change.fields.get('kind') == 'worker_result' and 'usage_seal' in _payload(change.fields.get('payload')):
-            return True
-    except (ValueError, TypeError):
-        pass
+    if change.fields.get('kind') == 'worker_result' and _has_seal(change.fields.get('payload')):
+        return True
     old = conn.execute('SELECT kind,payload,run_id FROM task_events WHERE uid=?', (change.uid,)).fetchone()
     if old and old[0] in ('worker_bound', 'owner_admitted') and conn.execute(
             "SELECT 1 FROM task_events WHERE run_id=? AND (kind='usage_run_sealed' OR "
             "(kind='worker_result' AND json_valid(payload) AND json_type(payload,'$.usage_seal')='object')) LIMIT 1", (old[2],)).fetchone():
         return True
-    return bool(old and (old[0] in KINDS_V2 or (old[0] == 'worker_result' and 'usage_seal' in _payload(old[1]))))
+    return bool(old and (old[0] in KINDS_V2 or (old[0] == 'worker_result' and _has_seal(old[1]))))
 
 
 def _existing(conn, change, value):
@@ -68,7 +73,7 @@ def _existing(conn, change, value):
     try:
         expected = _identity(change.fields.get('task_id'), change.fields.get('run_uid'), change.fields.get('kind'), value, change.origin_gateway)
         return 'duplicate' if _identity(*old) == expected else 'conflict'
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return 'conflict'
 
 
@@ -139,7 +144,7 @@ def classify(conn, change, *, check_existing=True):
         else:
             reason = _detail_check(conn, change, value, run[0])
         return reason, run[0]
-    except (ValueError, TypeError, KeyError, IndexError, RuntimeStoreError):
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError, RuntimeStoreError):
         return 'invalid', None
 
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import math
 
+from hermes_cli.kanban_usage_journal import finite_number
+
 
 def valid_counter(value):
     return type(value) is int and value >= 0
@@ -40,7 +42,7 @@ def receipts(conn, task_id, run_ids):
         known = {k: v for k, v in usage.items() if k in (
             'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens') and valid_counter(v)}
         cost = usage.get('cost_usd')
-        if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+        if finite_number(cost) and cost >= 0:
             known['cost_usd'] = cost
         if known:
             dest = result.setdefault(int(run_id), {})

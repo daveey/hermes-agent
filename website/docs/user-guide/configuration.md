@@ -111,6 +111,13 @@ backfill historical receipts, clear debt or independent holds, or authorize a
 workload. Enabling v2 in a live installation is a separate rollout decision;
 shipping the implementation does not enable it.
 
+The packaged historical-disposition selections are fixed to their original native
+engineering decision and expire at Unix time `1795912700`. They intentionally ship
+inert after that deadline: ratification, activation and certificate consumption
+refuse expired authority. This repair does not renew that window, activate a
+selection, clear historical UNKNOWN, or grant workload permission. Tests using a
+pre-expiry fixture clock verify the historical mechanism, not current authority.
+
 A missing `config.yaml` is unreadable policy, not evidence of protocol 1: native
 Kanban policy creation refuses rather than guessing that a deleted configuration
 had no v2 opt-in. This applies even to otherwise legacy profiles; restore a valid

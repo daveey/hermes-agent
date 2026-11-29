@@ -253,6 +253,29 @@ def test_idle_feed_replays_persisted_dependency_after_startup(delivered, monkeyp
         assert pending(conn, task) == []
 
 
+@pytest.mark.parametrize('delivered', [True], indirect=True)
+def test_idle_unresolved_dependency_does_not_open_write_transaction(delivered, monkeypatch):
+    from hermes_cli import kanban_sync_client as client
+    path, _, summary, _ = delivered
+    apply(path, [summary])
+    class IdleFeed:
+        def changes(self, board, cursor, **kwargs):
+            return dict(changes=[], next=cursor, more=False, head=cursor)
+    with connect_closing(path) as conn:
+        calls = []
+        from hermes_cli import kanban_sync_apply_budget as budget
+        original = budget.apply_page
+        def observed(*args, **kwargs):
+            calls.append(True)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(budget, 'apply_page', observed)
+        writes = conn.total_changes
+        for _ in range(3):
+            client.pull(conn, IdleFeed(), 'default', observers=False)
+        assert calls == []
+        assert conn.total_changes == writes
+
+
 @pytest.mark.parametrize('lane', ['ready', 'review'])
 def test_modern_missing_result_holds_real_admission_even_observe(delivered, lane):
     from hermes_cli.kanban_usage_accounting import enforced

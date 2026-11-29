@@ -143,8 +143,13 @@ def save_shadow(conn, path):
 
 
 def replay_dependencies(conn, cursor, board, observers, apply_page):
-    from hermes_cli.kanban_usage_ingress_schema import has_dependencies
-    if has_dependencies(conn):
+    from hermes_cli.kanban_db_sync import RemoteChange
+    from hermes_cli.kanban_usage_ingress import classify
+    from hermes_cli.kanban_usage_ingress_schema import unresolved
+    # Idle polls need no writer until canonical evidence permits progress (or
+    # a restrictive diagnosis). The writer rechecks everything transactionally.
+    if any(reason == 'dependency' and classify(conn, RemoteChange(**json.loads(wire)))[0] != 'dependency'
+           for _, _, _, wire, reason in unresolved(conn)):
         apply_page(conn, [], new_cursor=cursor, board=board, observers=observers, local_pending_wins=True)
 
 
