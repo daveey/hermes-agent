@@ -104,6 +104,11 @@ _LEGACY_DIS = ('sys', 'types', 'collections', 'io', 'opcode')
 _LEGACY_LINECACHE = ('functools', 'sys', 'os', 'tokenize')
 _COLD_IMPORTS.update({
     (3, 11): {
+        # copy attempts this optional Jython import even on CPython. Absence
+        # still raises ImportError in copy; existing operands must be checked
+        # before import machinery can ask an opaque package for __path__.
+        'copy': ('types', 'weakref', 'copyreg', 'org.python.core'),
+        'org': (), 'org.python': (), 'org.python.core': (),
         'dataclasses': _LEGACY_DATACLASSES + ('builtins',),
         'inspect': _LEGACY_INSPECT, 'ast': _LEGACY_AST,
         'dis': _LEGACY_DIS, 'opcode': ('_opcode',),

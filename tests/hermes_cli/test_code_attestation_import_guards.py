@@ -197,6 +197,8 @@ def test_missing_unlisted_dependency_refuses(monkeypatch, missing):
 def test_graph_traverses_only_cold_edges_and_terminates_cycle(monkeypatch):
     modules = base()
     modules['unrelated'] = object()
+    # A top-level import has no parent, even if the empty key is occupied.
+    modules[''] = object()
     cut(monkeypatch, modules)
     monkeypatch.setattr(ordinary, '_COLD_IMPORTS', {'cold': ('cycle', 'builtin'), 'cycle': ('cold',),
                                                 'target': ('unlisted',)})

@@ -9,7 +9,7 @@ import pytest
 
 @pytest.mark.parametrize('entry', ['dataclasses', 'inventory', 'snapshot'])
 @pytest.mark.parametrize('target', ['', 'ast', 'dis', 'opcode', '_opcode', 'copyreg',
-                                    'annotationlib', '_opcode_metadata', '_tokenize', 'contextlib', 'warnings'])
+                                    'annotationlib', '_opcode_metadata', '_tokenize', 'contextlib', 'warnings', 'org'])
 def test_cold_stdlib_closure_preserves_healthy_imports(entry, target, tmp_path):
     result = subprocess.run(
         [sys.executable, '-I', '-c', textwrap.dedent('''
@@ -70,6 +70,7 @@ def test_cold_stdlib_closure_preserves_healthy_imports(entry, target, tmp_path):
                 '_tokenize': sys.version_info >= (3, 12),
                 'contextlib': sys.version_info < (3, 14),
                 'warnings': sys.version_info < (3, 13),
+                'org': sys.version_info < (3, 12),
             }.get(target, True)
             if used:
                 assert isinstance(failure, ValueError), (entry, target, failure)
