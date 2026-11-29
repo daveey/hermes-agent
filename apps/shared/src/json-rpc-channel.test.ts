@@ -10,6 +10,25 @@ const spyTransport = () => {
 }
 
 describe('JsonRpcRequestChannel', () => {
+  it('keeps latency capabilities distinct and resets both on reconnect', async () => {
+    const channel = new JsonRpcRequestChannel()
+    const { transport, last } = spyTransport()
+    const ready = JSON.stringify({ method: 'event', params: { type: 'gateway.ready', payload: {} } })
+
+    for (const caps of [{ canonical_turn_latency: true }, { turn_latency: true }, { canonical_turn_latency: true, turn_latency: true }]) {
+      channel.attach(transport)
+      expect(channel.canonicalTurnLatency).toBe(false)
+      expect(channel.turnLatency).toBe(false)
+      channel.handleFrame(ready)
+      channel.handleFrame(JSON.stringify({ id: last().id, result: caps }))
+      await Promise.resolve()
+      expect(channel.canonicalTurnLatency).toBe(caps.canonical_turn_latency === true)
+      expect(channel.turnLatency).toBe(caps.turn_latency === true)
+    }
+
+    channel.detach(new Error('done'))
+  })
+
   it('routes responses to the pending call and keeps JSON-RPC code/data on errors', async () => {
     const events: string[] = []
     const channel = new JsonRpcRequestChannel({ onEvent: ev => void events.push(ev.type), requestIdPrefix: 'x' })

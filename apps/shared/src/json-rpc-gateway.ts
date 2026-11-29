@@ -225,6 +225,10 @@ export class JsonRpcGatewayClient {
     return this.channel.clarifyBatch
   }
 
+  protected get backendCanonicalTurnLatency(): boolean {
+    return this.channel.canonicalTurnLatency
+  }
+
   protected get backendTurnLatency(): boolean {
     return this.channel.turnLatency
   }

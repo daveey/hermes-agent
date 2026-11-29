@@ -225,6 +225,7 @@ export class JsonRpcRequestChannel {
   /** The bound generation's canonical owner admits `clarify_batch` on `prompt.submit` (`client.capabilities`). */
   private backendClarifyBatch = false
   private backendTurnLatency = false
+  private backendCanonicalTurnLatency = false
   private readonly requestHandlers: ServerRequestHandler[] = []
   private readonly options: Required<
     Omit<JsonRpcRequestChannelOptions, 'onEvent' | 'onHeartbeatFailure' | 'onRequestHandlerError' | 'onUncorrelatedError' | 'onUnhandledRequest'>
@@ -258,6 +259,10 @@ export class JsonRpcRequestChannel {
     return this.backendClarifyBatch
   }
 
+  get canonicalTurnLatency(): boolean {
+    return this.backendCanonicalTurnLatency
+  }
+
   get turnLatency(): boolean {
     return this.backendTurnLatency
   }
@@ -274,6 +279,7 @@ export class JsonRpcRequestChannel {
     this.backendCountsDeclines = false
     this.backendClarifyBatch = false
     this.backendTurnLatency = false
+    this.backendCanonicalTurnLatency = false
 
     // First on the socket, before the owner's own requests: the backend reads frames in order, and its
     // answer to the boot's first onboarding.state already depends on this. A call of its own, so a
@@ -576,7 +582,8 @@ export class JsonRpcRequestChannel {
         if (this.transport === transport) {
           this.backendCountsDeclines = result?.declines_not_shown === true
           this.backendClarifyBatch = result?.canonical_clarify_batch === true
-          this.backendTurnLatency = result?.canonical_turn_latency === true || result?.turn_latency === true
+          this.backendTurnLatency = result?.turn_latency === true
+          this.backendCanonicalTurnLatency = result?.canonical_turn_latency === true
         }
       })
       .catch(() => undefined)
