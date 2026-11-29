@@ -1,5 +1,7 @@
 {
   "module_to_core": {
+    "plugins/kanban/dashboard/board_event_history.py hermes_cli.kanban_db_values._lossy_text": 1,
+    "plugins/kanban/dashboard/task_detail_history.py hermes_cli.kanban_db": 1,
     "plugins/kanban/dashboard/board_event_history.py hermes_cli.kanban_diagnostic_history.EventHistory": 1,
     "plugins/kanban/dashboard/board_fact_capture.py hermes_cli.kanban_db": 1,
     "plugins/kanban/dashboard/board_fact_views.py hermes_cli.kanban_db": 1,
