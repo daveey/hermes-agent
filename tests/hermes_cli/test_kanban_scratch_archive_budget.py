@@ -77,7 +77,24 @@ def test_pytest_repos_are_preserved_without_git_inspection(board, remote, monkey
         assert archive.getmember(f"{name}/nested/.git").isdir()
 
 
-@pytest.mark.parametrize("seconds, expected", [(None, 60), (5, 5), (120, 60), (0, 0)])
+def test_unlimited_pass_places_no_cap_on_a_long_archive(monkeypatch):
+    """A tree that needs more than any fixed cap must still archive when the pass has no allowance."""
+    from hermes_cli import kanban_scratch_archive_budget as budget
+    from hermes_cli.git_budget import deadline_budget
+    clock = [0.0]
+    monkeypatch.setattr(budget, "deadline_budget", lambda value: deadline_budget(value, lambda: clock[0]))
+
+    @budget.bounded
+    def probe():
+        clock[0] = 100000.0
+        budget.checkpoint()
+        return budget.timeout(600)
+
+    assert probe() == 600 and probe(budget_seconds=None) == 600
+    assert budget.timeout(600) == 600
+
+
+@pytest.mark.parametrize("seconds, expected", [(5, 5), (120, 120), (0, 0)])
 def test_archive_allowance_is_bounded_and_context_is_restored(monkeypatch, seconds, expected):
     from hermes_cli import kanban_scratch_archive_budget as budget
     from hermes_cli.git_budget import deadline_budget
@@ -121,7 +138,7 @@ def test_deadline_during_payload_work_keeps_source_and_removes_partial(board, mo
 
     monkeypatch.setattr(sa, phase, expire)
     with pytest.raises(sa.ArchiveRefused, match="archive budget exhausted"):
-        sa.archive_workspace(path, base._archive(tid), task_id=tid, completed_at=base.OLD)
+        sa.archive_workspace(path, base._archive(tid), task_id=tid, completed_at=base.OLD, budget_seconds=60)
     assert (path / "notes.txt").read_text() == "scratch"
     assert not base._archive(tid).exists()
     assert not list(base._archive(tid).parent.glob(tid + ".partial-*"))
@@ -136,15 +153,52 @@ def test_pytest_component_matching_is_narrow(rel, expected):
     assert bool(budget.pytest_output(rel)) is expected
 
 
-def test_ownership_probe_preserves_bytes_and_refuses_timeout():
+@pytest.mark.parametrize("payload", [b"\xff", b"a\rb", b"a\r\nb", b"a\nb\0c"])
+def test_ownership_probe_preserves_bytes_exactly(payload):
     import sys
     from hermes_cli import kanban_scratch_archive_ownership as ownership
-    result = ownership._run([sys.executable, "-c", "import os; os.write(1, b'\\xff')"],
-                            capture_output=True, timeout=10)
-    assert result.returncode == 0 and result.stdout == b"\xff"
-    with pytest.raises(sa.ArchiveRefused, match="archive budget exhausted"):
+    code = f"import os; os.write(1, {payload!r}); os.write(2, {payload!r})"
+    result = ownership._run([sys.executable, "-c", code], capture_output=True, timeout=10)
+    assert result.returncode == 0 and result.stdout == payload and result.stderr == payload
+
+
+def test_ownership_probe_timeout_raises_like_subprocess_run():
+    import subprocess
+    import sys
+    from hermes_cli import kanban_scratch_archive_ownership as ownership
+    with pytest.raises(subprocess.TimeoutExpired):
         ownership._run([sys.executable, "-c", "import threading; threading.Event().wait(60)"],
                        capture_output=True, timeout=0.1)
+
+
+def test_sudo_true_timeout_stays_unadopted_but_spent_allowance_refuses(monkeypatch, tmp_path):
+    import subprocess
+    from hermes_cli import kanban_scratch_archive_budget as budget
+    from hermes_cli import kanban_scratch_archive_ownership as ownership
+    monkeypatch.setattr(ownership.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(ownership.os, "getegid", lambda: 1000)
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+
+    def hang(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(ownership, "_run", hang)
+    assert ownership.adopt(tmp_path) == []  # the probe's own timeout: continue unadopted, as before
+
+    clock = [0.0]
+    from hermes_cli.git_budget import deadline_budget
+    monkeypatch.setattr(budget, "deadline_budget", lambda value: deadline_budget(value, lambda: clock[0]))
+
+    @budget.bounded
+    def spent():
+        def expire(argv, **kwargs):
+            clock[0] = 5.0
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        monkeypatch.setattr(ownership, "_run", expire)
+        return ownership.adopt(tmp_path)
+
+    with pytest.raises(sa.ArchiveRefused, match="archive budget exhausted"):
+        spent(budget_seconds=1)
 
 
 def test_dangling_gitlink_archives_all_existing_bytes(board):

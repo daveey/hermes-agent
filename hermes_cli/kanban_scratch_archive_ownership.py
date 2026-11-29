@@ -46,14 +46,21 @@ from hermes_cli import kanban_scratch_archive_budget as archive_budget
 RECORD_NAME = ".hermes-foreign-ownership-v1.json"
 _TIMEOUT = 1800
 def _run(argv, *, capture_output, timeout):
-    """Retire sudo/find descendants too when the workspace allowance expires."""
-    from hermes_cli._subprocess_compat import bounded_probe_run
-    result = bounded_probe_run(argv, timeout=timeout, errors="surrogateescape", raise_on_spawn_failure=True)
-    if result is None:
-        raise _refused("archive budget exhausted or ownership probe failed; deferred to retry_at")
-    return subprocess.CompletedProcess(result.args, result.returncode,
-                                       result.stdout.encode("utf-8", "surrogateescape"),
-                                       result.stderr.encode("utf-8", "surrogateescape"))
+    """``subprocess.run`` with byte-exact capture that tree-kills the child on timeout.
+
+    The kill reaches the unprivileged sudo process group; a root child of ``sudo`` may outlive it
+    (we cannot signal it), exactly as with ``subprocess.run``: only the wait is bounded.
+    Raises ``TimeoutExpired`` like ``subprocess.run`` did.
+    """
+    from hermes_cli._subprocess_compat import kill_and_drain
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, process_group=0)  # detached-spawn: ok — awaited; failure tree-kills
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        kill_and_drain(proc, 1)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def _refused(msg: str) -> Exception:
@@ -62,7 +69,11 @@ def _refused(msg: str) -> Exception:
 
 
 def _sudo(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = _run(["sudo", "-n", *args], capture_output=True, timeout=archive_budget.timeout(_TIMEOUT))
+    try:
+        proc = _run(["sudo", "-n", *args], capture_output=True, timeout=archive_budget.timeout(_TIMEOUT))
+    except subprocess.TimeoutExpired:
+        archive_budget.checkpoint()  # allowance ended: refuse to retry_at rather than a bare keep
+        raise
     if check and proc.returncode != 0:
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()[:300]
         raise _refused(f"{args[0]} failed (rc={proc.returncode}): {err}")
@@ -229,6 +240,7 @@ def adopt(workspace: Path, owner_check: Optional[Callable[[], bool]] = None) -> 
         if _run(["sudo", "-n", "true"], capture_output=True, timeout=archive_budget.timeout(30)).returncode != 0:
             return []
     except (OSError, subprocess.SubprocessError):
+        archive_budget.checkpoint()  # a spent allowance refuses; the probe's own timeout stays "unadopted"
         return []
     root = os.path.realpath(workspace)
     _sweep_temp_records(root)

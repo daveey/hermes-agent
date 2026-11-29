@@ -11,7 +11,6 @@ from typing import Callable
 
 from hermes_cli.git_budget import GitUnchecked, deadline_budget
 
-WORKSPACE_SECONDS = 60.0
 _current: ContextVar[Callable[[float], float] | None] = ContextVar("scratch_archive_budget", default=None)
 
 
@@ -32,8 +31,8 @@ def bounded(function):
     """Consume an optional per-call allowance without changing legacy callers."""
     @wraps(function)
     def run(*args, budget_seconds=None, **kwargs):
-        seconds = WORKSPACE_SECONDS if budget_seconds is None else min(WORKSPACE_SECONDS, budget_seconds)
-        token = _current.set(deadline_budget(seconds))
+        # None = the pass has no allowance (unlimited): no per-archive cap either.
+        token = _current.set(None if budget_seconds is None else deadline_budget(budget_seconds))
         try:
             checkpoint()
             return function(*args, **kwargs)
