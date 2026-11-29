@@ -542,6 +542,36 @@ def test_hooks_take_the_pm_composed_environment_minus_its_checkout(tmp_path, whe
     assert not record.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX dependency interpreter fixture")
+def test_hooks_keep_dependencies_in_isolated_children(tmp_path):
+    repo = _engine_repo(tmp_path)
+    assert _check(repo, "--install-hook", "pre-commit").returncode == 0
+    environment = tmp_path / "managed environment"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True)
+    site = next((environment / "lib").glob("python*/site-packages"))
+    (site / "hook_dependency.py").write_text("VALUE = 73\n", encoding="utf-8")
+    env = _env()
+    env["HERMES_HOME"] = str(tmp_path / "hermes-home")
+    _write(repo, {"pm/environments.py": (
+        "import json, os\nfrom pathlib import Path\n"
+        f"def committed_venv(root): return Path({str(environment)!r})\n"
+        "def venv_python(environment): return environment / 'bin/python'\n"
+        "if __name__ == '__main__':\n"
+        f"    print(json.dumps({{'PATH': {env['PATH']!r}, 'PYTHONPATH': os.pathsep.join([os.getcwd(), {str(site)!r}])}}))\n"
+    )})
+    # Judge through the real installed hook; the checker launches a cold child whose
+    # isolated flag ignores the composed PYTHONPATH just like the nonhub contract.
+    checker = (
+        "import subprocess, sys\n"
+        "subprocess.run([sys.executable, '-I', '-c', "
+        "'from hook_dependency import VALUE; assert VALUE == 73'], check=True)\n"
+    )
+    _write(repo, {"scripts/check": checker})
+    _git(repo, "add", "--", "scripts/check")
+    proc = _sh(repo, "git", "commit", "-q", "-m", "isolated dependency", env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 @pytest.mark.parametrize("output", ["", "not json\n", "[1, 2]\n"])
 def test_hooks_skip_a_pm_environment_that_yields_no_json_without_a_traceback(tmp_path, output):
     """An interpreter that cannot run pm.environments (the mini's CLT python3.9 in a checkout

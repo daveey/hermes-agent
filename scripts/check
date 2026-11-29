@@ -112,8 +112,24 @@ if env.get("PATH") and pp:
     print("export PYTHONPATH=" + shlex.quote(os.pathsep.join(pp)))
 ' "$pm_root")" || continue
   [ -n "$pm_env" ] || continue
+  # Use the committed dependency interpreter, not just its injected PYTHONPATH:
+  # isolated children ignore PYTHONPATH and otherwise inherit the bare store Python.
+  # Older composing checkouts without this API retain the composed-PATH fallback.
+  pm_py="$(cd "$pm_root" && PYTHONHOME= PYTHONPATH="$pm_root" "$py" -c '
+import sys
+from pathlib import Path
+from pm.environments import committed_venv, venv_python
+environment = committed_venv(Path.cwd())
+if environment is None:
+    sys.exit(1)
+print(venv_python(environment))
+' 2>/dev/null)" || pm_py=
   eval "$pm_env"
-  py="$(command -v python3 || command -v python || echo "$py")"
+  if ok311 "$pm_py"; then
+    py="$pm_py"
+  else
+    py="$(command -v python3 || command -v python || echo "$py")"
+  fi
   break
 done
 candidate_admitted() {  # TREE-ISH HOST: classify committed bytes, never the checkout or ref name
