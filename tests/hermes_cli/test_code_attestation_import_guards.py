@@ -220,6 +220,28 @@ def test_deadline_is_shared_and_does_not_poison_healthy_state(monkeypatch):
     assert value.latched_unknowns() == ()
 
 
+@pytest.mark.parametrize('with_progress', [False, True])
+def test_capture_snapshot_preserves_optional_progress_call_shape(monkeypatch, with_progress):
+    from hermes_cli import code_attestation_snapshot as snapshots
+
+    value = ledger()
+    progress = object() if with_progress else None
+    deadline = ordinary.monotonic() + 2
+    calls = []
+    result = object()
+
+    def capture(target, **kwargs):
+        calls.append((target, kwargs))
+        return result
+
+    monkeypatch.setattr(snapshots, 'snapshot', capture)
+    assert ordinary.capture_snapshot(value, deadline=deadline, progress=progress) is result
+    expected = {'deadline': deadline}
+    if with_progress:
+        expected['progress'] = progress
+    assert calls == [(value, expected)]
+
+
 def test_cached_helper_and_cached_readers_do_not_enumerate(monkeypatch):
     sentinel = object()
     monkeypatch.setattr(ordinary, '_inventory_helper', sentinel)
