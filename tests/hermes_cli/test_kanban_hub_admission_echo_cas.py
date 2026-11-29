@@ -91,9 +91,9 @@ def test_two_simultaneous_claimers_at_six_admit_at_most_one(rig, tmp_path):
     admitted = [t for t, v in results.items() if v is not None]
     assert len(admitted) <= 1
     rig.round()  # the refused claimer's release echo
-    locked = rig.conn.execute("SELECT count(*) FROM tasks WHERE status='running' AND claim_lock IS NOT NULL"
-                              ).fetchone()[0]
-    assert locked <= 7
+    locked_count = rig.conn.execute("SELECT count(*) FROM tasks WHERE status='running' AND claim_lock IS NOT NULL"
+                                    ).fetchone()[0]
+    assert locked_count <= 7
 
 
 def test_unreadable_other_board_still_refuses(rig, monkeypatch):
