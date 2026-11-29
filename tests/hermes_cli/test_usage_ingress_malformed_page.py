@@ -51,6 +51,22 @@ def _retained_page(path, task, change):
         assert kb.claim_task(conn, healthy) is not None
 
 
+@pytest.mark.parametrize('bad', [10**400, -(10**400)])
+def test_huge_cost_partial_retained(delivered, bad):
+    path, task, summary, _ = delivered
+    _retained_page(path, task, ingress.partial(summary, cost_usd=bad))
+
+
+@pytest.mark.parametrize('bad', [10**400, -(10**400)])
+def test_huge_birth_detail_retained(delivered, bad):
+    path, task, _, changes = delivered
+    detail = next(c for c in changes if c.fields.get('kind') == 'usage_request_observed')
+    value = json.loads(detail.fields['payload'])
+    value['execution']['birth'] = bad
+    change = replace(detail, uid='malformed-new-detail', fields=dict(detail.fields, payload=json.dumps(value)))
+    _retained_page(path, task, change)
+
+
 @pytest.mark.parametrize('epoch_lost', [False, True])
 def test_required_prebegin_result_retains_and_advances_healthy_page(running, epoch_lost):
     path, original, execution = running

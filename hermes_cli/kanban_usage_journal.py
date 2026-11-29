@@ -27,6 +27,16 @@ def _text(value):
     return isinstance(value, str) and 0 < len(value) <= 2048
 
 
+def finite_number(value):
+    """JSON integers may overflow the float conversion used by math.isfinite."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _payload(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get('action'), str) or payload['action'] not in _FIELDS:
         _refuse('invalid_params')
@@ -44,7 +54,7 @@ def _payload(payload):
                 or not isinstance(usage, dict) or set(usage) - {*COUNTERS, 'cost_usd'}):
             _refuse('invalid_params')
         for key, value in usage.items():
-            valid = (type(value) in (int, float) and math.isfinite(value) and value >= 0) if key == 'cost_usd' else (type(value) is int and value >= 0)
+            valid = (finite_number(value) and value >= 0) if key == 'cost_usd' else (type(value) is int and value >= 0)
             if not valid:
                 _refuse('invalid_params')
         if payload['complete'] and (not payload['terminal'] or not set(COUNTERS) <= set(usage)):
@@ -83,7 +93,7 @@ def validate_execution(execution):
             or not _text(execution['execution_id']) or not _text(execution['session_id'])
             or type(execution['generation']) is not int or execution['generation'] < 0
             or type(execution['pid']) is not int or execution['pid'] < 1
-            or type(execution['birth']) not in (int, float) or not math.isfinite(execution['birth'])):
+            or not finite_number(execution['birth'])):
         _refuse('invalid_params')
 
 

@@ -3,11 +3,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 import json
-import math
 import time
 
 from hermes_cli.kanban_selfwork_local_source import encoded, digest
-from hermes_cli.kanban_usage_journal import KINDS
+from hermes_cli.kanban_usage_journal import KINDS, finite_number
 from hermes_cli.kanban_usage_seal import validate
 
 from hermes_state_runtime import RuntimeStoreError
@@ -149,7 +148,7 @@ def _known_usage(usage):
     from hermes_cli.kanban_usage_journal import COUNTERS
     if not isinstance(usage, dict) or set(usage) - {*COUNTERS, 'cost_usd'}:
         return False
-    return all((type(v) in (int, float) and math.isfinite(v) and v >= 0) if k == 'cost_usd'
+    return all((finite_number(v) and v >= 0) if k == 'cost_usd'
                else valid_counter(v) for k, v in usage.items())
 
 

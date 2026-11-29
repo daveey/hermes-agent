@@ -37,6 +37,32 @@ def records(running):
         return [json.loads(r[0]) for r in conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind LIKE 'usage_%' ORDER BY id", (binding['task_id'],))]
 
 
+@pytest.mark.parametrize('bad', [10**400, -(10**400), float('inf'), float('-inf'), float('nan'), True, '1'])
+def test_invalid_numeric_observation_is_typed_and_atomic(running, bad):
+    apply(running, 1, 'begin_execution')
+    apply(running, 2, 'begin_request', adapter='fixture/single-attempt', logical_id=None, coverage='single_attempt')
+    before = records(running)
+    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        apply(running, 3, 'observe_request', request_ordinal=1,
+              usage={'cost_usd': bad}, terminal=False, complete=False)
+    assert records(running) == before
+    observed = apply(running, 3, 'observe_request', request_ordinal=1,
+                     usage={'cost_usd': 0.125}, terminal=False, complete=False)
+    assert observed['protocol'] == 2
+    assert records(running)[-1]['payload']['usage'] == {'cost_usd': 0.125}
+
+
+@pytest.mark.parametrize('bad', [10**400, -(10**400), float('inf'), float('-inf'), float('nan'), True, '1'])
+def test_invalid_execution_birth_is_typed_and_atomic(running, bad):
+    path, binding, execution = running
+    with connect_closing(path) as conn, kb.write_txn(conn):
+        with pytest.raises(RuntimeStoreError, match='invalid_params'):
+            journal.apply(conn, binding=binding, execution=dict(execution, birth=bad),
+                          sequence=1, payload=dict(action='begin_execution'))
+    assert records(running) == []
+    assert apply(running, 1, 'begin_execution')['protocol'] == 2
+
+
 def test_board_commit_is_replayed_exactly_after_reopen(running):
     first = apply(running, 1, 'begin_execution')
     assert first['protocol'] == 2
