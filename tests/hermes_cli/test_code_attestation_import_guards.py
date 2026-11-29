@@ -236,7 +236,7 @@ def test_capture_snapshot_preserves_optional_progress_call_shape(monkeypatch, wi
 
     monkeypatch.setattr(snapshots, 'snapshot', capture)
     assert ordinary.capture_snapshot(value, deadline=deadline, progress=progress) is result
-    expected = {'deadline': deadline}
+    expected: dict[str, object] = {'deadline': deadline}
     if with_progress:
         expected['progress'] = progress
     assert calls == [(value, expected)]
