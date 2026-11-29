@@ -39,10 +39,11 @@ def page_writer(conn, tables, *, cache, allow_nested=False):
     This shortens a writer transaction; it is not a page wall-clock deadline.
     """
     from hermes_cli.kanban_db_connect import write_txn
+    from hermes_cli.kanban_delivery_snapshot import page_snapshot
     prepared = _prepare(conn, tables) if cache else None
     token = _SCHEMA.set(prepared)
     try:
-        with write_txn(conn, allow_nested=allow_nested):
+        with page_snapshot(conn, enabled=cache and not conn.in_transaction), write_txn(conn, allow_nested=allow_nested):
             if prepared is not None and conn.execute('PRAGMA schema_version').fetchone()[0] != prepared.version:
                 prepared = _prepare(conn, tables)
                 _SCHEMA.set(prepared)

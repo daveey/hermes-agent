@@ -12,6 +12,15 @@ def pending(conn: sqlite3.Connection, task: str, known_stops: set[str]) -> bool:
     state = sync_state(conn)
     if state is None:
         return False
+    from hermes_cli.kanban_delivery_snapshot import operations
+    cached = operations(conn)
+    if cached is not None:
+        for op in cached:
+            if op is None:
+                return True
+            if op.get("task") == task and op.get("event_uid") not in known_stops:
+                return True
+        return False
     rows = conn.execute("SELECT op_json FROM containment_delivery WHERE board=? AND gateway=? AND confirmed>=0",
                         (state["board_id"], state["gateway_id"]))
     for (raw,) in rows:
