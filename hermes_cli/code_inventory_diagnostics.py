@@ -214,6 +214,12 @@ def _preflight_inventory_import_locked(ledger, name, deadline):
                 pending.append(parent)
             value = _import_module_binding(modules, current, deadline)
             if value is _ABSENT_IMPORT:
+                # FileLoader's retained _io.open_code calls PyFile_OpenCodeObject,
+                # which resolves sys.modules['_io'].open again (3.11–3.14).
+                # This edge exists for source AND bytecode reads even when
+                # importlib itself is warm; source-level imports do not show it.
+                # Walk it through the same exact-type fence before any import.
+                pending.append('_io')
                 dependencies = _COLD_IMPORTS.get(current)
                 if dependencies is None:
                     if current not in sys.builtin_module_names:

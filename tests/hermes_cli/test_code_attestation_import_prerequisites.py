@@ -34,6 +34,9 @@ CASES = [
     ('public', 'json.decoder', 'json'),
     ('public', 'json.scanner', 'json,json.decoder'),
     ('public', '_json', 'json,json.decoder,json.scanner,json.encoder'),
+    ('strict', '_io', ''),
+    ('diagnostic', '_io', ''),
+    ('public', '_io', ''),
 ]
 
 
