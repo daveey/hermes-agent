@@ -134,6 +134,36 @@ def test_task_detail_burst_uses_bounded_lane_and_overflow_deadline(api, monkeypa
     asyncio.run(exercise())
 
 
+def test_drawer_shares_history_with_receipt_but_rereads_next_request(api, monkeypatch):
+    from dataclasses import asdict
+    from plugins.kanban.dashboard import task_detail_history
+
+    module, task_id = api
+    original = kb.list_events
+    reader = task_detail_history.events
+    reads = []
+
+    def events(conn, tid):
+        rows = reader(conn, tid)
+        reads.append(tid)
+        return rows
+
+    monkeypatch.setattr(task_detail_history, "events", events)
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, task_id)
+        for receipt in ([], [{"machine": "fixture", "path": "/artifact"}], []):
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, "completed", {"artifact_receipt": receipt})
+            # Direct committed writes emit no application notification. The next
+            # drawer request must still see both the receipt and complete history.
+            expected = [asdict(event) for event in original(conn, task_id)]
+            reads.clear()
+            payload = module._task_detail(conn, task, None, None)
+            assert payload["events"] == expected
+            assert payload["artifact_receipt"] == receipt
+            assert reads == [task_id], "receipt and history must share one full event read"
+
+
 def test_overlapping_http_polls_read_history_once(api, monkeypatch):
     module, task_id = api
     entered, release, ready = threading.Event(), threading.Event(), threading.Event()
