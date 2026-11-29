@@ -157,9 +157,15 @@ def test_snapshot_disk_decode_never_dispatches_opaque_codec(tmp_path, mode, entr
                     calls.append(name)
                     raise AssertionError('opaque codec callback: ' + name)
             name = 'encodings.utf_8_sig'
+            # CPython 3.11/3.12 expose typing.io and typing.re as nonmodule
+            # bindings. Keep them observable: expected raw history is the exact
+            # preexisting opaque cut plus our injected codec, not a guessed zero.
+            expected_names = {key for key, value in sys.modules.copy().items()
+                              if value is not None and not issubclass(type(value), type(sys))}
             saved = sys.modules.get(name)
             if mode != 'healthy':
                 sys.modules[name] = Opaque()
+                expected_names.add(name)
             result = failure = None
             try:
                 if entry == 'public':
@@ -177,14 +183,14 @@ def test_snapshot_disk_decode_never_dispatches_opaque_codec(tmp_path, mode, entr
             assert failure is None, failure
             assert result.disk == {'sha': 'a' * 40, 'error': None}, result.disk
             assert a._opaque_state == 0
-            if mode == 'healthy':
-                assert result.inventory.retained_opaque_bindings == 0
-                assert a.latched_unknowns() == ()
-            else:
-                assert result.inventory.retained_opaque_bindings == 1
-                assert a.latched_unknowns() == ('opaque-module:1',)
-                assert 'opaque-module:1' in a._blocking_unknowns
-                assert not a._extension_unknowns
+            assert result.inventory.retained_opaque_bindings == len(expected_names)
+            assert {row[2] for row in a._opaque_modules.values()} == expected_names
+            expected_reasons = {'opaque-module:' + str(i)
+                                for i in range(1, len(expected_names) + 1)}
+            assert set(a.latched_unknowns()) == expected_reasons
+            assert a._blocking_unknowns == expected_reasons
+            assert not a._extension_unknowns
+            if expected_names:
                 try:
                     a.integrity_observation()
                 except ValueError as exc:
