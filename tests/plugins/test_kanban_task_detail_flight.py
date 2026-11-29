@@ -30,6 +30,56 @@ def api(tmp_path, monkeypatch):
     return module, task_id
 
 
+def test_task_detail_burst_uses_bounded_lane_and_overflow_deadline(api, monkeypatch):
+    from hermes_cli import web_thread_lanes as lanes
+
+    module, task_id = api
+    with kbc.connect_closing() as conn:
+        others = [kb.create_task(conn, title=f"burst {i}", assignee="worker") for i in range(8)]
+    monkeypatch.setattr(lanes, "_lanes", dict(lanes._lanes))
+    monkeypatch.setattr(lanes, "_deadline_s", lanes._deadline_s)
+    lanes.configure({**lanes.DEFAULT_SIZES, "kanban": 4}, queue_deadline_s=0.2)
+    entered, release = threading.Event(), threading.Event()
+    readers, lock = [], threading.Lock()
+    original = module._task_detail
+
+    def detail(conn, task, *args):
+        with lock:
+            readers.append(task.id)
+            if len(readers) >= 4:
+                entered.set()
+        assert release.wait(10), "test did not release history readers"
+        return original(conn, task, *args)
+
+    monkeypatch.setattr(module, "_task_detail", detail)
+
+    async def exercise():
+        app = FastAPI()
+        app.include_router(module.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+            calls = [asyncio.create_task(client.get(f"/tasks/{tid}")) for tid in [task_id, *others]]
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                done, _pending = await asyncio.wait(calls, timeout=2)
+                assert len(done) == 5, "overflow must retain the runner's bounded queue deadline"
+                assert len(readers) == 4, "distinct task histories must not fill the shared pool"
+                import anyio.to_thread
+                assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
+                assert await asyncio.wait_for(anyio.to_thread.run_sync(lambda: "control"), 1) == "control"
+                for call in done:
+                    response = call.result()
+                    assert response.status_code == 503
+                    assert response.json()["detail"]["error"] == "lane_busy"
+                    assert response.headers["Retry-After"] == "2"
+            finally:
+                release.set()
+                responses = await asyncio.gather(*calls)
+            assert sum(response.status_code == 200 for response in responses) == 4
+            assert sum(response.status_code == 503 for response in responses) == 5
+
+    asyncio.run(exercise())
+
+
 def test_overlapping_http_polls_read_history_once(api, monkeypatch):
     module, task_id = api
     entered, release, ready = threading.Event(), threading.Event(), threading.Event()
@@ -133,6 +183,13 @@ def test_cancelled_http_waiter_retains_running_read(api, monkeypatch):
 
 
 def test_slow_task_does_not_queue_other_tasks_or_run_filters(api, monkeypatch):
+    from hermes_cli import web_thread_lanes as lanes
+
+    # Exercise key independence with spare runner capacity; a full lane is
+    # intentionally bounded and its overflow deadline is covered above.
+    monkeypatch.setattr(lanes, "_lanes", dict(lanes._lanes))
+    monkeypatch.setattr(lanes, "_deadline_s", lanes._deadline_s)
+    lanes.configure({**lanes.DEFAULT_SIZES, "kanban": 8}, queue_deadline_s=5)
     module, task_id = api
     with kbc.connect_closing() as conn:
         others = [kb.create_task(conn, title=f"other {i}", assignee="worker") for i in range(5)]

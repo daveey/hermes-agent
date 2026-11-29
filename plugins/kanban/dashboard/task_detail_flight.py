@@ -3,11 +3,16 @@ from typing import Optional
 
 from fastapi import Query
 
+from hermes_cli.web_thread_lanes import lane_runner
+
+
 def mount(router, get_task, coalesced_read, current_board):
-    # Four tracked flights, not a new threadpool cap. Excess distinct resources
-    # keep their original runner admission; identical tracked polls share work.
+    # Track four shared flights; excess keys retain the lane's queue deadline.
+    # All histories, including overflow, use the bounded kanban lane rather
+    # than filling AnyIO's default pool with independent SQLite readers.
     read = coalesced_read(get_task, admission_key=lambda a: tuple(a.values()),
-                          max_concurrent=4, overflow_to_runner=True)
+                          max_concurrent=4, overflow_to_runner=True,
+                          thread_runner=lane_runner("kanban"))
 
     @router.get("/tasks/{task_id}")
     async def get_task_endpoint(
