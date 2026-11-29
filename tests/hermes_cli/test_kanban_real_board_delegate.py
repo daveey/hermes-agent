@@ -25,19 +25,6 @@ AGENT = ('agent', TRIAGE, '4242:HERMES_SESSION_ID')
 HUMAN = ('human', None, 'clean-ancestry')
 
 
-class SharedHub:
-    """The fixture's one authenticated client, handed to code that opens (and closes) its own."""
-
-    def __init__(self, hub):
-        self._hub = hub
-
-    def __getattr__(self, name):
-        return getattr(self._hub, name)
-
-    def close(self):
-        pass
-
-
 def refused(code, fn, *a, **kw):
     with pytest.raises(RenewalRefused) as caught:
         fn(*a, **kw)
@@ -55,8 +42,8 @@ def test_grant_delegate_renewal_and_revoke_through_the_real_board(tmp_path, monk
     client.ensure_identity(conn, 'default', GATEWAY)
     sync.set_mode(conn, 'primary')
     previous = sync.set_lease_client(client.HubLeaseClient(hub))
-    monkeypatch.setattr(client, 'Hub', lambda identity: SharedHub(hub))
-    monkeypatch.setattr(client, 'load_identity', lambda: None)
+    # Keep real, independently closed transports (including exposure's pinned client).
+    monkeypatch.setattr(client, 'load_identity', lambda: hub.ident)
     for name in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_WORKER_TASK', 'HERMES_SESSION_ID'):
         monkeypatch.delenv(name, raising=False)
 
