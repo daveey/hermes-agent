@@ -74,6 +74,12 @@ def test_unsuccessful_conclusions_count_as_failed(conclusion):
     assert gh.poll().poll['checks'] == {'total': 1, 'passed': 0, 'failed': 1, 'running': 0}
 
 
+@pytest.mark.parametrize('conclusion', ['success', 'failure'])
+def test_unfinished_check_conclusion_is_not_terminal_evidence(conclusion):
+    assert github._check_counts(_items([('in_progress', conclusion)])) == {
+        'checks': {'total': 1, 'passed': 0, 'failed': 0, 'running': 1}}
+
+
 def test_non_check_entries_do_not_create_a_meter():
     assert github._check_counts([None, 'invalid', 1]) == {}
     assert github._check_counts([None, *_items([('completed', 'success')])]) == {
