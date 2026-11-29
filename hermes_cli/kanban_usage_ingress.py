@@ -39,7 +39,9 @@ def _candidate(conn, change):
         return True
     if change.fields.get('kind') == 'worker_result' and conn.execute(
             "SELECT 1 FROM task_events e JOIN task_runs r ON r.id=e.run_id WHERE r.uid=? "
-            "AND e.kind IN ('usage_execution_started','usage_run_sealed') LIMIT 1", (change.fields.get('run_uid'),)).fetchone():
+            "AND (e.kind IN ('usage_execution_started','usage_run_sealed','usage_execution_unknown') "
+            "OR (e.kind='usage_worker_reserved' AND json_valid(e.payload) "
+            "AND json_extract(e.payload,'$.required_protocol')=2)) LIMIT 1", (change.fields.get('run_uid'),)).fetchone():
         return True
     if change.fields.get('kind') in ('worker_bound', 'owner_admitted') and conn.execute(
             "SELECT 1 FROM task_events e JOIN task_runs r ON r.id=e.run_id WHERE r.uid=? "

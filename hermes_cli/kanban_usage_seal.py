@@ -77,6 +77,9 @@ def _reduce(seal):
     pids = {r['execution']['pid'] for r in reserved.values()}
     kinds = set()
     for evidence in seal['bindings']:
+        if (not isinstance(evidence, dict) or set(evidence) != {'uid', 'kind', 'payload'}
+                or not isinstance(evidence['payload'], dict)):
+            journal._refuse('usage_seal_binding_invalid')
         kinds.add(evidence['kind'])
         if not journal._text(evidence['uid']):
             journal._refuse('usage_seal_binding_invalid')
