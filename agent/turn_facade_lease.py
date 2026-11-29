@@ -614,6 +614,10 @@ def admit_durable_turn_lease(
         nonlocal pause_result
         if getattr(agent, "_interrupt_requested", False):
             return True  # Stop wins; never replay a stopped admission after the update.
+        # Only the uncovered wait needs this boundary. An uncontended first
+        # acquisition must retain the existing before-turn / mid-tool semantics.
+        if not reload_needed:
+            return False
         from agent.update_pause_cancel import pause_during_lease_wait
         pause_result = pause_during_lease_wait(agent, conversation_history)
         return pause_result is not None

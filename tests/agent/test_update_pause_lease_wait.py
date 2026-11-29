@@ -25,7 +25,8 @@ def test_update_arriving_during_live_foreign_lease_wait(tmp_path, gate_kind):
                             _emit_status=lambda *_: None, session_id=sid, platform='local')
     setattr(agent, BEFORE_TURN_ATTR if gate_kind == 'claim' else 'step_boundary_pause', gate)
     try:
-        with patch('agent.turn_facade_lease.LEASE_WAIT_SECONDS', 0.3):
+        # The gate changes after the first contended poll (default cadence 1s).
+        with patch('agent.turn_facade_lease.LEASE_WAIT_SECONDS', 3.0):
             admission = admit_durable_turn_lease(
                 agent, session_id=sid, relay_turn_id='test-turn',
                 task_context={'platform': 'local', 'session_id': sid}, conversation_history=[])
