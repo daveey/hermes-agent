@@ -1013,7 +1013,9 @@ def _connect_cold(path: Path, *, check_same_thread: bool) -> sqlite3.Connection:
     # Imports/attestation and full scans must not convoy unrelated fresh CLIs
     # behind the exclusive schema turn. SQLite protects the probe's snapshot;
     # all application repair/quarantine and schema changes remain below the lock.
-    from hermes_state import preflight_db_writability
+    # The guard lives in the repair sibling; the SessionDB facade also loads
+    # transcript/model clients, none of which participate in a board open.
+    from hermes_state_repair import preflight_db_writability
     preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
     _validate_sqlite_header(path)
     checked_identity = _healthy_preprobe_identity(path)
