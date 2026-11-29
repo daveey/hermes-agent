@@ -4675,6 +4675,7 @@
                 "kanban_list",
                 "kanban_offer_release",
                 "kanban_protect_stopped",
+                "kanban_release",
                 "kanban_request_changes",
                 "kanban_request_review",
                 "kanban_resume_contained",

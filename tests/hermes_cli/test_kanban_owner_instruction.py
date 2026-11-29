@@ -206,12 +206,14 @@ def test_successor_episode_cannot_reuse_message_even_inside_one_clock_second(liv
     conn, _, _, tid, _ = live
     out = tool.apply({"task_id": tid})
     assert out["ok"], out
-    original = legacy._newest_stop(conn, tid)
+    # Tie the successor to the release second, not the initial stop second:
+    # fixture setup/release can legitimately cross a wall-clock boundary.
+    release_second = conn.execute("SELECT MAX(created_at) FROM task_events WHERE task_id=?", (tid,)).fetchone()[0]
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (tid,))
         kb._append_event(conn, tid, "spend_budget_triaged", {"reason": "new stop"})
         conn.execute("UPDATE task_events SET created_at=? WHERE id=(SELECT MAX(id) FROM task_events WHERE task_id=?)",
-                     (original["created_at"], tid))
+                     (release_second, tid))
     again = tool.apply({"task_id": tid})
     assert not again["ok"] and "owner_instruction_replayed" in again["message"], again
     assert kb.get_task(conn, tid).status == "triage"

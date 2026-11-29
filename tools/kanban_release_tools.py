@@ -2,7 +2,8 @@
 import json
 
 SCHEMA = {"name": "kanban_release", "description": (
-    "Release one ordinary stopped card on the live owning chat's authenticated explicit user instruction. "
+    "Release an ordinary stopped card on its owner's live instruction. "
+    "Requires the owning chat's authenticated explicit user instruction. "
     "Newest user message must say 'release <task>' (10 more runs) or 'release <task> with N more runs'. "
     "Workers cannot self-authorize. Safety, containment, human-action holds and unrelated explicit caps stay; "
     "dependencies are preserved and release never completes work."),
