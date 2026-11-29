@@ -101,6 +101,8 @@ def _conclusion_job(conclusion: Optional[str]) -> str:
 def _check_counts(items: list) -> dict:
     """Optional meter from observed jobs/checks/runs, never evidence for a wait verdict.
 
+    The unit is the current observation: jobs for a single run, check runs for a PR with required
+    checks, otherwise deciding workflow runs (also when a run wait widens to its commit).
     Unknown conclusions remain outstanding rather than implying success. Empty reads publish no meter.
     """
     counts = {"total": 0, "passed": 0, "failed": 0, "running": 0}
@@ -382,9 +384,13 @@ def _pr_verdict(api: Callable[[str], dict], repo: str, head: str, base: str, now
     required = required_checks(api, repo, base, deadline)
     if required:
         _budget(deadline)
-        checks = (api(f"repos/{repo}/commits/{head}/check-runs?per_page=100") or {}).get("check_runs") or []
-        if observed is not None:
-            observed.update(_check_counts(_newest(checks, lambda c: c.get("name"))))
+        check_data = api(f"repos/{repo}/commits/{head}/check-runs?per_page=100") or {}
+        checks = check_data.get("check_runs") or []
+        if observed is not None and not (
+                isinstance(check_data.get("total_count"), int) and check_data["total_count"] > len(checks)):
+            # Check suites distinguish same-named jobs in different workflows. Keep verdict identity unchanged.
+            observed.update(_check_counts(_newest(checks, lambda c: (
+                (c.get("check_suite") or {}).get("id"), c.get("name")))))
         state: dict[str, Optional[str]] = {}
         for check in _newest(checks, lambda c: c.get("name")):
             if check.get("name") in required:

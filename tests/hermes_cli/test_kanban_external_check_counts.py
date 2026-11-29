@@ -129,6 +129,29 @@ def test_required_check_meter_includes_optional_checks_without_superseded_attemp
     assert got.poll['checks'] == {'total': 2, 'passed': 1, 'failed': 0, 'running': 1}
 
 
+@pytest.mark.parametrize('total', [3, 101], ids=['complete', 'truncated'])
+def test_required_meter_preserves_suites_and_omits_partial_pages(total):
+    github._REQUIRED.clear()
+    items = _items([('completed', 'success'), ('completed', 'failure'), ('completed', 'success')])
+    # Different suites may use the same job name; an older attempt in one suite is superseded.
+    for item, suite in zip(items, [10, 20, 20]):
+        item.update(name='shared', check_suite={'id': suite}, app={'id': 1})
+    items[1]['id'] = 0
+    items[2]['conclusion'] = 'failure'
+    api = adapters._api({
+        f'repos/{adapters.REPO}/actions/runs?': {'workflow_runs': _items([('completed', 'success')])},
+        f'repos/{adapters.REPO}/branches/': {
+            'protection': {'required_status_checks': {'contexts': ['shared']}}},
+        f'repos/{adapters.REPO}/rules/': [],
+        f'repos/{adapters.REPO}/commits/{adapters.HEAD}/check-runs': {
+            'check_runs': items, 'total_count': total},
+    })
+    observed = {}
+    assert github._pr_verdict(api, adapters.REPO, adapters.HEAD, 'main', adapters.NOW, None,
+                              observed=observed) == ('failed', 'checks failed')
+    _assert_counts(observed, {'total': 2, 'passed': 1, 'failed': 1, 'running': 0} if total == 3 else None)
+
+
 def test_counts_survive_sweep_record_and_session_wait_overlay(kanban_home, clock):
     gh = watch.FakeGitHub()
     expected = {'total': 1, 'passed': 0, 'failed': 0, 'running': 1}
