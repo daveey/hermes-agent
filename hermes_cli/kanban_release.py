@@ -636,7 +636,7 @@ def _board_allowance(conn: sqlite3.Connection, s) -> None:
     if seen["state"] != "active":
         raise _Refusal("allowance_invalidated", f"the Board invalidated {s.tid}'s reviewer allowance (the card "
                        "was re-homed or deleted) and holds it; a release cannot replace it. Nothing was changed")
-    if s.writer[0] == "human" and s.authority == "human":
+    if (s.writer[0] == "human" and s.authority == "human") or getattr(s, "instruction", None) is not None:
         s.supersede = True
         return
     route = f"a human operator runs `hermes kanban release {s.tid}`"
@@ -755,8 +755,12 @@ def _mandate_and_budget(conn: sqlite3.Connection, out: dict, s) -> None:
         try:
             # ``supersede``: the same validated human renewal also retires the Board's reviewer allowance, and is
             # the only thing that does. It grants nothing; the budget below is the release's own.
-            renewal_cli.renew(conn, s.tid, episode=s.episode, comment_id=comment, reason=s.reason, board=s.board,
-                              writer=s.writer, env=s.env, ancestry=s.ancestry, allowance_only=s.supersede)
+            if s.instruction is not None:
+                from hermes_cli.kanban_owner_instruction import renew_instruction
+                renew_instruction(conn, s.instruction, comment, s.reason, s.board, s.supersede)
+            else:
+                renewal_cli.renew(conn, s.tid, episode=s.episode, comment_id=comment, reason=s.reason, board=s.board,
+                                  writer=s.writer, env=s.env, ancestry=s.ancestry, allowance_only=s.supersede)
         except renewal.RenewalRefused as exc:
             raise _Refusal(exc.code, str(exc) + s.kept)
         out["scope_renewed"] = bool(s.scope)
@@ -799,6 +803,8 @@ def _decide(conn: sqlite3.Connection, s) -> str:
               "actor_session": session if kind == "agent" else None, "runs": s.runs, "budget_runs": s.budget,
               "mandate_comment_id": s.comment, "mandate_comment_uid": renewal.comment_ref(dict(row)),
               "note": s.note.strip() if s.note and s.note.strip() else None}
+    if s.instruction is not None:
+        record["owner_message"] = s.instruction.proof
     stale: list[str] = []  # the caller's own fence refused inside the deciding transaction
 
     def decided(c: sqlite3.Connection) -> Optional[str]:
@@ -857,7 +863,7 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
             seen: Optional[int] = None, capability_episodes: Sequence[str] = (),
             precondition: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
             env: Optional[Mapping[str, str]] = None,
-            ancestry: Optional[Sequence[Mapping[str, str]]] = None) -> dict:
+            ancestry: Optional[Sequence[Mapping[str, str]]] = None, instruction=None) -> dict:
     """Release one card; the result's ``outcome`` is ``released``, ``waiting_on_parents``, ``already_released``
     or ``refused`` (with ``refusal``: a code, and ``message``). Never raises for a refusal.
 
@@ -876,7 +882,7 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
         return _release(conn, out, SimpleNamespace(
             tid=tid, runs=default_runs() if runs is None else runs, note=note, writer=writer, author=author,
             board=board, seen=seen, precondition=precondition, env=os.environ if env is None else env,
-            ancestry=ancestry, capability_episodes=capability_episodes))
+            ancestry=ancestry, capability_episodes=capability_episodes, instruction=instruction))
     except _Refusal as exc:
         from hermes_cli.kanban_stop_recovery import refusal_context
         try:
@@ -914,8 +920,16 @@ def _release(conn: sqlite3.Connection, out: dict, s) -> dict:
     if recorded is not None and s.status in _RELEASED:
         return {**out, "ok": True, "outcome": "already_released",
                 "message": f"{tid} is {s.status}: already released, nothing written"}
-    s.writer = s.writer or cli_comment_writer(env=s.env)
-    s.authority, s.ancestry = _authority(conn, tid, s.writer, s.env, s.ancestry, s.board)
+    if s.instruction is not None:
+        from hermes_cli.kanban_owner_instruction import Instruction
+        if type(s.instruction) is not Instruction or s.writer is not None:
+            raise _Refusal("owner_instruction_invalid", "instruction cannot override a writer")
+        q = s.instruction.checked(conn, tid, s.instruction.proof["episode"], s.runs)
+        s.writer = ("agent", q["session"], "native-owner-instruction")
+        s.authority, s.ancestry = "chat", ()
+    else:
+        s.writer = s.writer or cli_comment_writer(env=s.env)
+        s.authority, s.ancestry = _authority(conn, tid, s.writer, s.env, s.ancestry, s.board)
     s.parents = _open_parents(conn, tid)
     s.by = (s.author or current_profile_name("user") or "user").strip()
     if resume:

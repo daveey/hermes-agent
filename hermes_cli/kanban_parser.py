@@ -705,6 +705,8 @@ _SPECS = [
         _arg("--runs", type=int, default=None,
              help="More runs the card gets (default: kanban.release_runs, 10), on top of the runs already counted"),
         _arg("--note", default=None, help="Text appended to the mandate comment as its own paragraph"),
+        _arg("--owner-message", action="store_true",
+             help="Use the live owning chat's explicit user instruction (agent actor, default 10 more runs)"),
         _arg("--seen-release", default=None, metavar="NONCE",
              help="Acknowledge the complete native release comment inventory emitted on an earlier invocation"),
         _arg("--fresh-after-expiry", default=None, metavar="EXPIRED_INTENT_UID",

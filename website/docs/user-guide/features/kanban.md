@@ -789,6 +789,10 @@ and, with `--apply`, links each one to its producer's owner chat. A card whose
 chat deliberately released it is left alone. `kanban.owner_chats: false`
 restores the old behaviour.
 
+### Explicit instruction from the owning chat
+
+The agent tool and CLI `--owner-message` path can release an ordinary stop, including an exhausted reviewer allowance, on the live owner's explicit typed directive without claiming a human actor. See [Owner-directed release](./kanban-owner-release.md) for syntax, preserved restrictions, receipts and read acknowledgements.
+
 `hermes kanban release <id> [--ids <id>...] [--runs N] [--note TEXT] [--seen ID]` is the one-step release
 of a spend or scope stop. Per card it writes one goal-level mandate comment (finish the card's
 acceptance; stop only on a provider safety refusal, a step that needs David physically, the same

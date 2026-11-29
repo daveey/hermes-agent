@@ -219,7 +219,7 @@ def _mandate_comment(conn: sqlite3.Connection, task_id: str, ref: str | int) -> 
 
 
 def prepare(conn: sqlite3.Connection, task_id: str, *, episode: str, comment_id: str | int, reason: str,
-            actor: Actor, allowance_only: bool = False) -> dict:
+            actor: Actor, allowance_only: bool = False, owner_message=None) -> dict:
     """The ``scope_renewed`` payload, or :class:`RenewalRefused`. Call inside the write transaction that appends it.
 
     ``allowance_only``: the caller read an active Board reviewer allowance for this card. A human operator's
@@ -245,7 +245,16 @@ def prepare(conn: sqlite3.Connection, task_id: str, *, episode: str, comment_id:
                              "reread the card")
     done = covered(conn, task_id)
     evidence = [e for e in scope_evidence(conn, task_id, episode) if key(e) not in done]
-    supersedes = allowance_only and actor.authority == "human" and actor.kind == "human"
+    if owner_message is not None:
+        from hermes_cli.kanban_owner_instruction import validate
+        if actor.kind != "agent" or actor.authority != "chat":
+            raise RenewalRefused("owner_instruction_invalid", "only the authenticated owning chat relays an owner instruction")
+        try:
+            validate(owner_message, task=task_id, episode=episode, runs=owner_message.get("runs"),
+                     session=actor.session, stopped_at=stop["created_at"])
+        except ValueError as exc:
+            raise RenewalRefused("owner_instruction_invalid", str(exc)) from exc
+    supersedes = allowance_only and ((actor.authority == "human" and actor.kind == "human") or owner_message is not None)
     if not evidence and not supersedes:
         raise RenewalRefused("not_scope_stopped", f"stop {episode} on {task_id} carries no unrenewed scope restriction")
     comment = _mandate_comment(conn, task_id, comment_id)
@@ -271,7 +280,7 @@ def prepare(conn: sqlite3.Connection, task_id: str, *, episode: str, comment_id:
             "covered_restriction_uids": sorted(key(e) for e in evidence),
             "actor_kind": actor.kind, "actor_session": actor.session, "actor_gateway": actor.gateway,
             "actor_profile": actor.profile, "authority_kind": actor.authority, "authority_ref": actor.ref,
-            "reason": reason}
+            "reason": reason, **({"owner_message": owner_message} if owner_message is not None else {})}
 
 
 def renew_local(conn: sqlite3.Connection, task_id: str, *, episode: str, comment_id: str | int, reason: str,

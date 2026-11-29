@@ -167,6 +167,8 @@ def _canonical(conn: sqlite3.Connection, board: str, task_id: str, payload: dict
         event_uid = sync.uuid7()
         audit = {k: payload[k] for k in ("actor_kind", "actor_session", "actor_profile", "authority_kind",
                                          "authority_ref", "reason")}
+        if "owner_message" in payload:
+            audit["owner_message"] = payload["owner_message"]
         wire = {"client_op_id": event_uid, "op": "renew_scope", "task": task_id, "event_uid": event_uid,
                 "episode": payload["episode"], "mandate_comment_uid": payload["mandate_comment_uid"],
                 "mandate_body": body, "payload": {"version": 1, **audit}}

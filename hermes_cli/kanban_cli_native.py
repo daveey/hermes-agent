@@ -88,6 +88,18 @@ def offered_create(args):
 
 def offered_release(args):
     """An explicit episode opts into foreign native release; legacy local stays unchanged."""
+    if getattr(args, "owner_message", False):
+        from hermes_cli import kanban as cli
+        from tools.origin_cli_bridge import request
+        if (ENV_KEY not in os.environ or getattr(args, "ids", None) or getattr(args, "episode", None)
+                or getattr(args, "capability_episodes", None) or getattr(args, "note", None)
+                or getattr(args, "seen_release", None) or getattr(args, "fresh_after_expiry", None)):
+            return cli._err("kanban: --owner-message needs the live chat bridge and one ordinary local card; no overrides", 2)
+        result = request(os.environ[ENV_KEY], {
+            "owner_message": True, "task_id": args.task_id, "runs": args.runs, "board": args.board,
+            "seen": getattr(args, "seen_comment_id", None)}, operation="release")
+        print(json.dumps(result, ensure_ascii=True))
+        return 0 if result.get("ok") else 2
     if getattr(args, "episode", None) is None:
         if getattr(args, "seen_release", None) is not None:
             from hermes_cli import kanban as cli
@@ -101,7 +113,7 @@ def offered_release(args):
 
     values = vars(args)
     allowed = _GLOBAL | {"command", "kanban_action", "_kanban_parser", "json", "board", "task_id", "ids",
-                         "runs", "note", "episode", "capability_episodes", "seen_comment_id", "skills", "fresh_after_expiry", "seen_release"}
+                         "runs", "note", "episode", "capability_episodes", "seen_comment_id", "skills", "fresh_after_expiry", "seen_release", "owner_message"}
     if set(values) - allowed:
         return cli._err("kanban: native release has unsupported options: " + ", ".join(sorted(set(values) - allowed)), 2)
     if values.get("ids") or values.get("seen_comment_id") is not None:
