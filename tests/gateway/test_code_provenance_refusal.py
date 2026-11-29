@@ -251,3 +251,56 @@ def test_identity_changed_success_has_no_previous_reason(capture, monkeypatch):
         return result
     monkeypatch.setattr(ca, 'diagnostic_snapshot', changed)
     assert without_reason(capture.control.handle(capture.params, 'peer')) == pc._error('identity_changed')
+
+
+class CollidingKey(str):
+    calls = []
+    result = True
+
+    def __hash__(self):
+        return hash('_metadata_refusal_reason')
+
+    def __eq__(self, other):
+        type(self).calls.append(other)
+        return type(self).result
+
+
+def colliding_error():
+    CollidingKey.calls = []
+    error = ValueError('module_metadata_unavailable')
+    error.__dict__ = {CollidingKey('unrelated'): 'namespace_dynamic'}
+    return error
+
+
+def test_stored_key_collision_direct_extraction_is_callback_free():
+    error = colliding_error()
+    assert pc._metadata_reason(error, 'module_metadata_unavailable') is None
+    assert CollidingKey.calls == []
+
+
+def test_stored_key_collision_completed_capture_omits_reason(capture):
+    error = colliding_error()
+    assert without_reason(capture.invoke(error)) == pc._error('module_metadata_unavailable')
+    assert CollidingKey.calls == []
+
+
+def test_exact_key_still_found_beside_colliding_key(monkeypatch):
+    monkeypatch.setattr(CollidingKey, 'result', False)
+    error = carrier('namespace_dynamic')
+    error.__dict__[CollidingKey('other')] = 'x'
+    CollidingKey.calls = []
+    assert pc._metadata_reason(error, 'module_metadata_unavailable') == 'namespace_dynamic'
+    assert CollidingKey.calls == []
+
+
+def test_attribute_dict_cap_boundary():
+    at_cap = carrier('namespace_dynamic')
+    for i in range(63):
+        at_cap.__dict__[f'k{i}'] = i
+    assert len(at_cap.__dict__) == 64
+    assert pc._metadata_reason(at_cap, 'module_metadata_unavailable') == 'namespace_dynamic'
+    over = carrier('namespace_dynamic')
+    for i in range(64):
+        over.__dict__[f'k{i}'] = i
+    assert len(over.__dict__) == 65
+    assert pc._metadata_reason(over, 'module_metadata_unavailable') is None

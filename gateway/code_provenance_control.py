@@ -21,6 +21,7 @@ TTL_SECONDS = 30.0
 MAX_PAGE_BYTES = 256 * 1024
 MAX_PAGE_ENTRIES = 128
 _FLIGHT = threading.Lock()
+_MAX_ERROR_ATTRIBUTES = 64
 _METADATA_REASONS = frozenset({
     'retained_shape', 'retained_scan_runtime', 'snapshot_name', 'module_type',
     'namespace_shape', 'namespace_module_limit', 'namespace_total_limit', 'namespace_key',
@@ -35,7 +36,15 @@ def _metadata_reason(error, sanitized):
     raw = object.__getattribute__(error, '__dict__')
     if type(raw) is not dict:
         return None
-    reason = dict.get(raw, '_metadata_refusal_reason')
+    # dict.get would run a stored nonexact key's __eq__ on a hash collision. Scan
+    # the bounded raw items and compare only exact-str keys, which never dispatch.
+    if len(raw) > _MAX_ERROR_ATTRIBUTES:
+        return None
+    reason = None
+    for key, value in dict.items(raw):
+        if type(key) is str and key == '_metadata_refusal_reason':
+            reason = value
+            break
     if type(reason) is str and reason in _METADATA_REASONS:
         return reason
     return None
