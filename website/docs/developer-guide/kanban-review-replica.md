@@ -19,7 +19,9 @@ These tables never join the gateway capture/upload/import/reconcile inventories.
 `kanban_review_relation_snapshot.py` discovers the exact ordered
 `review_relations_v1` list on ordinary snapshot pages (Board PR265). Missing
 advertisement means legacy transport only, UNKNOWN review coverage, not empty or
-approved review inventory. A mid-pass inventory change refuses completion.
+approved review inventory. UNKNOWN is a coverage description here, not a new status
+field or log message. No consumer may treat absent advertisement as completeness.
+A mid-pass inventory change refuses completion.
 Relations use UID pagination; task_events keeps its opaque ord cursor. Snapshot
 success advances to the first page's head, then native feed replay catches writes
 made while paging. Version checks tolerate ordinary stale echoes without rewriting

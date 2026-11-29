@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 
 
 class ReviewRelationConflict(ValueError):
@@ -201,14 +202,19 @@ def apply(conn, ch):
             if any(not _same(old[key], fields[key]) for key in SEAL):
                 raise ReviewRelationConflict('review relation immutable terminal seal')
     _bindings(conn, ch.table, fields)
-    if old:
-        updates = [key for key in columns(ch.table) if key not in BINDINGS[ch.table]]
-        conn.execute(f"UPDATE {ch.table} SET {','.join(k+'=?' for k in updates)} WHERE uid=?",
-                     [fields[k] for k in updates] + [ch.uid])
-    else:
-        names = columns(ch.table)
-        conn.execute(f"INSERT INTO {ch.table} ({','.join(names)}) VALUES ({','.join('?' for _ in names)})",
-                     [fields[k] for k in names])
+    try:
+        if old:
+            updates = [key for key in columns(ch.table) if key not in BINDINGS[ch.table]]
+            conn.execute(f"UPDATE {ch.table} SET {','.join(k+'=?' for k in updates)} WHERE uid=?",
+                         [fields[k] for k in updates] + [ch.uid])
+        else:
+            names = columns(ch.table)
+            conn.execute(f"INSERT INTO {ch.table} ({','.join(names)}) VALUES ({','.join('?' for _ in names)})",
+                         [fields[k] for k in names])
+    except sqlite3.IntegrityError as exc:
+        # Alternate unique keys and SQL immutable guards share the same typed
+        # page refusal/backoff as the explicit Python binding checks above.
+        raise ReviewRelationConflict('review relation unique/immutable SQL conflict') from exc
     return True
 
 

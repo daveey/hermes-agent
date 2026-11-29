@@ -80,14 +80,19 @@ def restore(conn, data):
     if data is None:
         return
     from hermes_cli import kanban_db_sync as sync
-    state = sync.sync_state(conn) or {}
-    if (state.get('board_id') != data['board'] or state.get('gateway_id') != data['gateway']):
-        raise reviews.ReviewRelationConflict('review rebuild checkpoint foreign local identity')
-    # Ordinary atomic apply supplies the pull-only context; no capture or synthetic
-    # task/run writes. Immutable binding/seal checks apply to pooled handles too.
-    changes = [_change(table, row) for table in reviews.TABLES for row in data['rows'][table]]
-    cursor = int((sync.sync_state(conn) or {}).get('cursor') or 0)
-    sync.apply_remote_changes(conn, changes, new_cursor=cursor, board=data['board'], observers=False)
+    from hermes_cli.kanban_db_connect import write_txn
+    # The cursor belongs to the same serialized writer as restoration. A pooled
+    # reader must not overwrite a newer puller's cursor with a pre-lock value.
+    with write_txn(conn):
+        state = sync.sync_state(conn) or {}
+        if state.get('board_id') != data['board'] or state.get('gateway_id') != data['gateway']:
+            raise reviews.ReviewRelationConflict('review rebuild checkpoint foreign local identity')
+        # Native nested apply retains its savepoint/rollback and pull-only guards;
+        # only this outer transaction makes both the evidence and cursor durable.
+        changes = [_change(table, row) for table in reviews.TABLES for row in data['rows'][table]]
+        cursor = int(state.get('cursor') or 0)
+        sync.apply_remote_changes(conn, changes, new_cursor=cursor, board=data['board'],
+                                  observers=False, allow_nested=True)
 
 
 def _fsync_directory(path):

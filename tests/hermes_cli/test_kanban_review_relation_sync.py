@@ -66,6 +66,26 @@ def records(conn, table):
     return [dict(r) for r in conn.execute(f'SELECT * FROM {table} ORDER BY uid')]
 
 
+@pytest.mark.parametrize('table', TABLES)
+def test_alternate_unique_collision_is_typed_and_atomic(conn, table):
+    from hermes_cli import kanban_review_relation_sync as reviews
+    apply(conn, change(table), cursor=8)
+    before = records(conn, table)
+    # A distinct UID retains an alternate unique key from the canonical row.
+    with pytest.raises(reviews.ReviewRelationConflict, match='unique'):
+        apply(conn, change(table, uid='other'), cursor=500)
+    assert records(conn, table) == before
+    assert sync.sync_state(conn)['cursor'] == 8
+    # The valid distinct-key control can still advance this board.
+    updates = {'uid': 'other', 'task_id': 'other-task', 'canonical_artifact_id': 'repo-node#2'}
+    if table == TABLES[1]:
+        updates = dict(uid='other', receipt_uid='other-receipt', creation_event_uid='other-created',
+                       revision_digest='d' * 40)
+    elif table == TABLES[2]:
+        updates = dict(uid='other', run_uid='other-run')
+    assert apply(conn, change(table, **updates), cursor=9).applied == 1
+
+
 def test_schema_enabled_reopen_off_and_no_upload_inventory(conn, home):
     for table in TABLES:
         assert records(conn, table) == []

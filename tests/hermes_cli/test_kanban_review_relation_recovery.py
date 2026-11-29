@@ -23,6 +23,45 @@ conn = fixtures.conn
 TABLES = fixtures.TABLES
 
 
+def test_restore_serializes_cursor_with_a_real_competing_writer(conn, home, monkeypatch):
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_review_relation_recovery as recovery
+    import sqlite3
+
+    seed(conn)
+    path = home / 'checkpoint.db'
+    recovery.save(conn, path, 'default', stop_unfreeze=False)
+    data = recovery.load(path, 'default')
+    other = kbc.connect(home / 'kanban.db')
+    other.execute('PRAGMA busy_timeout=1')
+    apply_remote = sync.apply_remote_changes
+    blocked = []
+
+    def contender(db, changes, **kwargs):
+        try:
+            other.execute('UPDATE kanban_sync_state SET cursor=500')
+            other.commit()
+            blocked.append(False)
+        except sqlite3.OperationalError as exc:
+            other.rollback()
+            assert 'locked' in str(exc)
+            blocked.append(True)
+        return apply_remote(db, changes, **kwargs)
+
+    try:
+        monkeypatch.setattr(sync, 'apply_remote_changes', contender)
+        recovery.restore(conn, data)
+        assert blocked == [True]
+        assert sync.sync_state(conn)['cursor'] == 8
+        # The writer is delayed, not lost; after restore it advances normally.
+        other.execute('UPDATE kanban_sync_state SET cursor=500')
+        other.commit()
+        assert sync.sync_state(conn)['cursor'] == 500
+        assert fixtures.records(conn, TABLES[2])[0]['outcome'] == 'approve'
+    finally:
+        other.close()
+
+
 def seed(conn):
     fixtures.apply(conn, *(fixtures.change(table) for table in TABLES), cursor=7)
     fixtures.apply(conn, fixtures.change(TABLES[2], version=2, outcome='approve',
