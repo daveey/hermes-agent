@@ -165,6 +165,12 @@ def ordinary(conn, task, episode):
             and payload["reason"].startswith("Spend budget: ")):
         raise ValueError(f"nonadministrative_stop: stop cause {cause!r} is not an ordinary budget or scope stop; "
                          "credentials, physical action and unclassified decisions stay held")
+    # Retaining an existing budget episode need not append another stop or
+    # restriction row. Its terminal disposition still binds this exact episode.
+    for event in conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='decision_retained'", (task,)):
+        retained = legacy._payload(event[0])
+        if retained.get("episode_uid") == episode and retained.get("disposition", {}).get("reason") != "scope_stopped":
+            raise ValueError("nonadministrative_stop: retained capability, decision or unclassified disposition stays held")
     covered = renewal.covered(conn, task)
     for event in renewal.scope_evidence(conn, task, episode):
         if renewal.key(event) in covered:

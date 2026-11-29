@@ -188,6 +188,79 @@ def test_nonbudget_cause_is_not_an_ordinary_stop(live, cause):
     assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before
 
 
+@pytest.mark.parametrize("entry", ["tool", "cli"])
+@pytest.mark.parametrize("cause,stop_on,allowed", [
+    ("capability_unavailable", "needs_david_physically", False),
+    ("decision_pending", "needs_david_physically", False),
+    ("scope_stopped", "needs_david_physically", False),
+    ("scope_stopped", "run_budget", True),
+    ("scope_stopped", "owner_instruction", True),
+])
+def test_existing_episode_retention_uses_real_producer(live, monkeypatch, cause, stop_on, allowed, entry):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_retain as retain
+    from hermes_cli.kanban_db_sync import uuid7, apply_sync_schema_steps
+    conn, _, _, tid, submit = live
+    apply_sync_schema_steps(conn)
+    uid = uuid7()
+    with kb.write_txn(conn):
+        rid = conn.execute("INSERT INTO task_runs(uid,task_id,status,started_at) VALUES (?,?,'running',1)",
+                           (uid, tid)).lastrowid
+        conn.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (rid, tid))
+    actor = SimpleNamespace(task=tid, run_uid=uid)
+    monkeypatch.setattr(retain.actors, "current_actor", lambda c: actor)
+    monkeypatch.setattr(retain.decision, "safe_ensure_producer", lambda *a: None)
+    result = retain._local(conn, actor, {
+        "summary": f"[stop_on={stop_on}] retained executor scope",
+        "reason": cause, "next_step": "Owner resolves the retained condition",
+        "release_condition": "Condition resolved", "evidence": ["fixture"]})
+    assert result["terminal_for_run"]
+    submit(f"release {tid}")
+    before = fixtures.written(conn, tid)
+    if entry == "tool":
+        out = tool.apply({"task_id": tid})
+    else:
+        from tests.hermes_cli import test_native_owner_release_cli as bridge_helpers
+        from tools import origin_cli_bridge as bridge
+        from tools.environments.local import build_subprocess_env
+        launch = bridge_helpers.launch(monkeypatch)
+        try:
+            env = build_subprocess_env(scrub_secrets=True)
+            env["PYTHONPATH"] = os.getcwd()
+            env[bridge.ENV_KEY] = launch.locator
+            reply = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "release", tid,
+                "--owner-message", "--json"], env=env, pass_fds=(launch.child_fd,), capture_output=True,
+                text=True, timeout=30, check=False)
+            out = json.loads(reply.stdout)
+            assert reply.returncode == (0 if allowed else 2), (reply.stdout, reply.stderr)
+        finally:
+            bridge_helpers.close(launch)
+    assert out["ok"] == allowed, out
+    if not allowed:
+        assert "nonadministrative_stop" in out["message"], out
+        assert kb.get_task(conn, tid).status == "triage"
+        assert fixtures.written(conn, tid) == before
+    else:
+        assert kb.get_task(conn, tid).status == "ready" and out["runs"] == 10
+
+
+@pytest.mark.parametrize("cause", ["unknown", None, 7, "capability_unavailable"])
+@pytest.mark.parametrize("current", [True, False])
+def test_retained_disposition_is_bound_to_exact_episode(live, cause, current):
+    conn, _, _, tid, submit = live
+    episode = renewal.key(legacy._newest_stop(conn, tid))
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "decision_retained", {
+            "episode_uid": episode,
+            "disposition": {"reason": cause, "summary": "[stop_on=run_budget] not authority"}})
+        if not current:
+            kb._append_event(conn, tid, "spend_budget_triaged", {"reason": "Spend budget: later episode"})
+    submit(f"release {tid}")
+    out = tool.apply({"task_id": tid})
+    assert out["ok"] == (not current), out
+    assert kb.get_task(conn, tid).status == ("triage" if current else "ready")
+
+
 def test_captured_instruction_revoked_by_new_user_input(live):
     conn, _, _, tid, submit = live
     stop = legacy._newest_stop(conn, tid)
@@ -245,8 +318,13 @@ def test_new_physical_request_fences_the_deciding_transaction(live, monkeypatch)
     assert kb.get_task(conn, tid).status == "triage"
 
 
-def test_successor_episode_cannot_reuse_message_even_inside_one_clock_second(live):
-    conn, _, _, tid, _ = live
+def test_successor_episode_cannot_reuse_message_even_inside_one_clock_second(live, monkeypatch):
+    conn, _, _, tid, submit = live
+    # Both deciding transactions and the human input share a fixed clock second;
+    # otherwise a slow run can cross a second and hit the earlier timestamp guard.
+    now = int(time.time()) + 0.25
+    monkeypatch.setattr(time, "time", lambda: now)
+    submit(f"release {tid}", at=now)
     out = tool.apply({"task_id": tid})
     assert out["ok"], out
     # Tie the successor to the release second, not the initial stop second:
