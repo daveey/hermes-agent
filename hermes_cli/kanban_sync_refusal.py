@@ -41,7 +41,7 @@ def refused(slug: str, exc: BaseException, *, now: Optional[Callable[[], float]]
     """Record a refusal for ``slug`` and return the round error text. Logs ERROR only when the refusal text is new
     for this board; a retry that hits the same refusal logs at DEBUG."""
     clock = now or time.monotonic
-    text = f"ContainmentRefused: {exc}"
+    text = f"{type(exc).__name__}: {exc}"
     with _lock:
         prior = _state.get(slug)
         backoff = FIRST_BACKOFF_S if prior is None else min(prior[1] * 2, MAX_BACKOFF_S)

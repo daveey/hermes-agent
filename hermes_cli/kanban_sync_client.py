@@ -42,6 +42,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from hermes_cli import kanban_awaited_card_wake as acw  # parks naming a card a pull or rebuild moved re-probe now
 from hermes_cli import kanban_db_sync as sync, kanban_sync_wire as wire_ops
+from hermes_cli.kanban_review_relation_sync import ReviewRelationConflict
 from hermes_cli import kanban_replica_lag as lag  # pushed rows the replica holds only after its next pull
 from hermes_cli import kanban_sync_backlog as backlog  # page budget per pull; boards the loop reruns at once
 from hermes_cli import kanban_sync_outbox_age as outbox_age  # oldest pending op: status, WARNING, defect card
@@ -757,6 +758,9 @@ def _push_legacy(conn: sqlite3.Connection, hub: Hub, board: str, gateway: str, *
 # --- pull -----------------------------------------------------------------------------------------
 
 def _row_change(table: str, row: dict, *, seq: int = 0, client_op_id: Optional[str] = None) -> sync.RemoteChange:
+    from hermes_cli import kanban_review_relation_sync as reviews
+    if table in reviews.TABLES:
+        return reviews.remote(dict(table=table, fields=row, uid=row.get('uid'), op='upsert', seq=seq))
     return sync.RemoteChange(seq=seq, table=table, uid=str(row["uid"]), op="upsert", fields=row,
                              version=int(row.get("version") or 0), hlc=str(row.get("hlc") or ""),
                              origin_gateway=str(row.get("origin_gateway") or ""), client_op_id=client_op_id)
@@ -765,7 +769,11 @@ def _row_change(table: str, row: dict, *, seq: int = 0, client_op_id: Optional[s
 def adapt(change: dict) -> Optional[sync.RemoteChange]:
     """A feed change -> RemoteChange. Lease rows are dropped: the task's full row carries its lease mirror."""
     table = change.get("table")
-    if table not in sync.SYNCED_COLUMNS:
+    from hermes_cli.kanban_review_relation_sync import TABLES as REVIEW_TABLES
+    if table in REVIEW_TABLES:
+        from hermes_cli.kanban_review_relation_sync import remote
+        return remote(change)
+    if table not in sync.SYNCED_COLUMNS and table not in REVIEW_TABLES:
         return None
     fields = change.get("fields") or {}
     return sync.RemoteChange(
@@ -796,6 +804,12 @@ def own_partition(conn: sqlite3.Connection, changes: list[sync.RemoteChange], ga
         return conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is not None
 
     for ch in changes:
+        from hermes_cli.kanban_review_relation_sync import TABLES as REVIEW_TABLES
+        if ch.table in REVIEW_TABLES:
+            # Evidence may precede its task on another page. It never imports a
+            # foreign task or grants dispatch/approval authority in the live file.
+            kept.append(ch)
+            continue
         if ch.table == "tasks":
             if ch.op == "upsert" and ch.fields.get("created_on") in (None, gateway):
                 mine.add(ch.uid)
@@ -867,32 +881,8 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
 def resync(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool, partition: Optional[str] = None) -> int:
     """Rebuild from the service snapshot (every live row, paged per table), then resume the feed at its head.
     ``partition`` keeps only that gateway's cards (a primary board's live file)."""
-    from hermes_cli.kanban_sync_stop import checkpoint
-    head: Optional[int] = None
-    count = 0
-    for table in IMPORT_ORDER:
-        after = ""
-        while True:
-            checkpoint()
-            page = hub.snapshot_page(board, table, after)
-            checkpoint()
-            head = page["head"] if head is None else head
-            rows = page.get("rows", [])
-            changes = [_row_change(table, r) for r in rows]
-            if partition is not None:
-                changes = own_partition(conn, changes, partition)
-            cursor = int((sync.sync_state(conn) or {}).get("cursor") or 0)
-            from hermes_cli.kanban_sync_quarantine import certified_page
-            changes = certified_page(conn, hub, board, changes)
-            sync.apply_remote_changes(conn, changes, new_cursor=cursor, board=board, observers=observers,
-                                      local_pending_wins=True)  # [daveey] an unpushed local edit outlives a rebuild
-            count += len(rows)
-            if not page.get("more"):
-                break
-            after = str(page["next"])
-    from hermes_cli.kanban_sync_snapshot_tasks import finish_rebuild  # the history replay can reopen a done card
-    finish_rebuild(conn, hub, board, int(head or 0), partition=partition)
-    return count
+    from hermes_cli.kanban_review_relation_snapshot import resync as snapshot_resync
+    return snapshot_resync(conn, hub, board, observers=observers, partition=partition)
 
 
 # --- one board ------------------------------------------------------------------------------------
@@ -938,8 +928,11 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
         generation = lag.pull_started(path)  # done only below: a failed pull leaves this gateway's pushes lagging
         from hermes_cli import kanban_sync_replica_unfreeze as unfreeze
         repair_stop = not diagnostic and unfreeze.needed(replica, path)
+        from hermes_cli.kanban_review_relation_sync import retained as retained_review_relations
         try:
             if repair_stop:
+                if retained_review_relations(replica):
+                    raise SyncUnavailable('review relations retained: destructive replica rebuild requires compatible recovery')
                 unfreeze.begin(path)
                 raise Resync('replica consumed changes while stop-frozen')
             pulled = pull(replica, hub, slug, observers=False, max_pages=max_pages)
@@ -952,6 +945,8 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             from hermes_cli import kanban_sync_quarantine as quarantine
             from hermes_cli.kanban_sync_apply_receipts import before_rebuild
             before_rebuild(replica)
+            if retained_review_relations(replica):
+                raise SyncUnavailable('review relations retained: destructive replica rebuild requires compatible recovery')
             quarantine.save_rebuild(replica, path)
             stack.close()
             invalidate(path)  # must close the pooled descriptor BEFORE unlinking its database
@@ -1144,7 +1139,7 @@ def sync_all_once(hub: Optional[Hub] = None, *,
         try:
             results.append(sync_board(slug, path, hub, ident.gateway))
             refusal.cleared(slug)
-        except ContainmentRefused as exc:
+        except (ContainmentRefused, ReviewRelationConflict) as exc:
             # One board's refused page must not stop every board's sync (2026-11-20, kanban_sync_refusal).
             results.append(RoundResult(board=slug, mode="?", error=refusal.refused(slug, exc)))
         except SchemaAhead as exc:

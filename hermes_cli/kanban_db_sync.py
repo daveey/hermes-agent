@@ -483,6 +483,8 @@ def apply_sync_schema_steps(conn: sqlite3.Connection) -> None:
     """Every sync table/column/index step of :func:`install_or_remove`. ``kanban_schema_owner`` replays it on an
     in-memory DB to judge a synced board "at par", so a sync column added here is never missed there. [daveey]"""
     conn.executescript(SYNC_SCHEMA_SQL)
+    from hermes_cli.kanban_review_relation_sync import install as install_review_relations
+    install_review_relations(conn)
     for table, column, ddl in _SYNC_COLUMN_DDL:
         _add_column_if_missing(conn, table, column, ddl)
     from hermes_cli.kanban_sync_capture_storage import install as install_capture_storage
@@ -1424,6 +1426,13 @@ def apply_remote_changes(
 
 
 def _apply_one(conn: sqlite3.Connection, ch: RemoteChange, own: str, result: ApplyResult) -> None:
+    from hermes_cli import kanban_review_relation_sync as reviews
+    if ch.table in reviews.TABLES:
+        if reviews.apply(conn, ch):
+            result.applied += 1
+        else:
+            result.skipped += 1
+        return
     if ch.table not in SYNCED_COLUMNS:
         raise ValueError(f"apply_remote_changes: unknown table {ch.table!r}")
     from hermes_cli.kanban_home_generation import mirror_change
