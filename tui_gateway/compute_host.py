@@ -281,7 +281,8 @@ class ComputeHost:
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 display_metadata=(frame.get("display_metadata")
                                   if isinstance(frame.get("display_metadata"), dict) else None),
-                input_origin=str(frame.get("input_origin") or ""))  # [daveey] the parent prompt.submit's origin
+                input_origin=str(frame.get("input_origin") or ""),  # [daveey] the parent prompt.submit's origin
+                latency_ids=_frame_latency_ids(frame))
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 while run_thread.is_alive():
@@ -531,6 +532,15 @@ class ComputeHost:
                 self.emit({"type": "orphan", "old_ppid": self._parent_pid, "ppid": ppid})
                 self.shutdown(reason="orphan")
                 os._exit(0)
+
+
+def _frame_latency_ids(frame: dict) -> dict | None:
+    """[daveey] The parent's validated trace; a malformed one is observation only and never fails the turn."""
+    from hermes_cli.web_turn_stages import admit_trace
+    try:
+        return admit_trace(frame).get("latency_trace")
+    except ValueError:
+        return None
 
 
 def _history_meta(session: dict) -> dict[str, Any]:

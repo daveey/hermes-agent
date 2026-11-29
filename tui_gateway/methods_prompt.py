@@ -1114,6 +1114,12 @@ def _(rid, params: dict) -> dict:
             display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images, latency_ids)
 
 
+def _accept_turn_latency(latency_ids, sid, session):
+    from hermes_cli.web_turn_stages import accepted
+    profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
+    accepted(latency_ids, session.get("session_key") or sid, profile)
+
+
 def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_author,
         display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images=None, latency_ids=None):
     if turn_isolation:
@@ -1130,9 +1136,11 @@ def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_auth
         # [daveey] The remote turn consumes this submit's origin (prompt.submit's stash); a failed dispatch hands it
         # back for the inline fallback's _run_after_agent_ready.
         input_origin = session.pop("_submit_input_origin", "")
+        # Before the dispatch: the child's stages must not precede the hub's; the inline fallback keeps this mark.
+        _accept_turn_latency(latency_ids, sid, session)
         isolated_response = _submit_prompt_to_compute_host(
             rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-            input_origin=input_origin)
+            input_origin=input_origin, latency_ids=latency_ids)
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
@@ -1158,11 +1166,8 @@ def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_auth
     # A completed FAILED build must not wedge the session: rebuild, don't replay it.
     if not _restart_completed_failed_agent_build(sid, session, session.get("agent_ready")):
         _start_agent_build(sid, session)
-    from hermes_cli.web_turn_stages import accepted
-    key = session.get("session_key") or sid
-    profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
-    accepted(latency_ids, key, profile)
-
+    if not turn_isolation:
+        _accept_turn_latency(latency_ids, sid, session)
     _start_session_work(
         lambda: _run_after_agent_ready(
             rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
