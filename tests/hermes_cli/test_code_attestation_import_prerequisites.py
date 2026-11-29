@@ -138,3 +138,141 @@ def test_opaque_import_prerequisite_is_sticky_before_callback(entry, target, col
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == 'sticky-no-callback'
+
+
+@pytest.mark.parametrize('entry', ['strict', 'diagnostic', 'cached', 'poisoned_cached'])
+@pytest.mark.parametrize('warm', [False, True])
+@pytest.mark.parametrize('bounded', [False, True])
+def test_observation_uses_retained_clock_before_classification(entry, warm, bounded):
+    result = subprocess.run(
+        [sys.executable, '-I', '-c', textwrap.dedent('''
+            import sys, threading, time
+            sys.path.insert(0, '.')
+            from hermes_cli import code_attestation as ca
+            from hermes_cli import code_inventory_diagnostics as ordinary
+            from hermes_cli import code_attestation_snapshot
+            entry, warm, bounded = sys.argv[1:]
+            if warm == 'True':
+                from hermes_cli import code_attestation_inventory
+                ordinary._inventory_helper = code_attestation_inventory
+            else:
+                assert 'hermes_cli.code_attestation_inventory' not in sys.modules
+                assert ordinary._inventory_helper is None
+            a = object.__new__(ca.Attestation)
+            a._lock = threading.RLock()
+            a._modules = {}
+            a._unknown, a._blocking_unknowns, a._extension_unknowns = set(), set(), set()
+            a._generation = 0
+            a._settle = lambda **kw: None
+            # File provenance is orthogonal; retain actual cut, observer,
+            # opaque retention and reader logic, including all normal metadata.
+            a._module_file = lambda *args: None
+            ordinary.initialize_opaque_state(a)
+            if entry == 'poisoned_cached':
+                a._opaque_state = 2
+            deadline = time.monotonic() + 2 if bounded == 'True' else None
+            calls = []
+            class Opaque:
+                def __getattribute__(self, name):
+                    calls.append(name)
+                    raise AssertionError('opaque clock callback: ' + name)
+            original = sys.modules['time']
+            before = tuple(sys.modules)
+            sys.modules['time'] = Opaque()
+            error = None
+            try:
+                try:
+                    if entry == 'strict':
+                        a.integrity_observation(deadline=deadline)
+                    elif entry == 'diagnostic':
+                        a._inventory_modules_diagnostic(deadline=deadline)
+                    else:
+                        # Cached API has no deadline; also exercise the bounded
+                        # observer directly without adding enumeration/imports.
+                        with ordinary.InventoryObservation(a, enabled=False, deadline=deadline):
+                            assert a._lock._is_owned()
+                        a.quiet_unknown_partition(inventory=False)
+                except BaseException as exc:
+                    error = exc
+                if entry.endswith('cached'):
+                    assert tuple(sys.modules) == before
+            finally:
+                sys.modules['time'] = original
+            assert calls == [], (entry, calls, error)
+            assert not a._lock._is_owned()
+            if entry == 'cached':
+                assert error is None
+                assert a.latched_unknowns() == ()
+                assert a.quiet_unknown_partition(inventory=False) == ([], [])
+            elif entry == 'poisoned_cached':
+                assert isinstance(error, ValueError) and str(error) == 'opaque_state_unavailable'
+                assert a._opaque_state == 2 and not a._unknown
+            else:
+                if entry == 'strict':
+                    assert isinstance(error, ValueError) and str(error) == 'opaque_module_unattested'
+                else:
+                    assert error is None, error
+                assert a._opaque_modules and 'opaque-module:1' in a._blocking_unknowns
+                assert 'opaque-module:1' in a.latched_unknowns()
+                blocking, extensions = a.quiet_unknown_partition(inventory=False)
+                assert 'opaque-module:1' in blocking and not extensions
+            print('retained-clock-ok')
+        '''), entry, str(warm), str(bounded)],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+        timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == 'retained-clock-ok'
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_retained_clock_preserves_lock_body_exception(nested, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from hermes_cli import code_inventory_diagnostics as ordinary
+
+    lock = threading.RLock()
+    ledger = SimpleNamespace(_lock=lock)
+    clock_reads = []
+    def clock():
+        clock_reads.append(True)
+        return 100.0
+    monkeypatch.setattr(ordinary, 'monotonic', clock)
+    if nested:
+        lock.acquire()
+    try:
+        with pytest.raises(LookupError, match='body sentinel'):
+            with ordinary.InventoryObservation(ledger, enabled=False, deadline=101.0):
+                assert lock._is_owned()
+                raise LookupError('body sentinel')
+        assert lock._is_owned() == nested
+        assert clock_reads == [True]
+    finally:
+        if nested:
+            lock.release()
+
+
+def test_retained_clock_preserves_expired_acquisition(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from hermes_cli import code_inventory_diagnostics as ordinary
+
+    lock = threading.RLock()
+    ready, release = threading.Event(), threading.Event()
+    def hold():
+        with lock:
+            ready.set()
+            assert release.wait(10)
+    owner = threading.Thread(target=hold)
+    owner.start()
+    try:
+        assert ready.wait(5)
+        monkeypatch.setattr(ordinary, 'monotonic', lambda: 100.0)
+        with pytest.raises(TimeoutError, match='inventory budget exhausted'):
+            with ordinary.InventoryObservation(SimpleNamespace(_lock=lock), enabled=False, deadline=99.0):
+                pytest.fail('acquired foreign-held lock')
+        assert not lock._is_owned()
+    finally:
+        release.set()
+        owner.join(5)
+    assert not owner.is_alive()

@@ -462,9 +462,8 @@ class InventoryObservation:
         return self.diagnostics
 
     def _acquire(self):
-        # Keep the existing shared-deadline acquisition semantics.
-        from time import monotonic
-
+        # Use the clock retained before ledger activation. Reimporting time here
+        # can dispatch opaque module callbacks before either fresh or cached guards.
         acquired = (self.lock.acquire() if self.deadline is None else
                     self.lock.acquire(timeout=max(0.0, self.deadline - monotonic())))
         if not acquired:
