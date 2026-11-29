@@ -542,12 +542,15 @@ def _ac_inflight_original(session: dict) -> str:
 
 
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
-                    turn_author: dict | None = None) -> dict | None:
+                    turn_author: dict | None = None, input_origin: str = "") -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
     consecutive-user merge in ``repair_message_sequence``); image-bearing and authored ones stay separate
     envelopes so attachment chronology and the sender survive. ``transport`` is pinned so the drained turn
     streams to its sender. Returns the envelope dict the text landed in (the merged head on a merge)
     so the caller can attach durable state to it; None when the text was dropped as a duplicate."""
+    # [daveey] ``input_origin`` ("human"/"agent"/"") is prompt.submit's classification of THIS arrival; the drain
+    # replays it. Text merges only within one origin so a typed message never absorbs (or is absorbed by) an
+    # unknown/agent one; injected notices pass "" and are never inferred human.
     image_paths = list(image_paths or [])
     # Scrub live-turn self-duplicates first so the text merge below can't glue "{original}\n\n{later}" and re-fire the
     # original after a correction settles.
@@ -558,10 +561,12 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     if text_only and not turn_author and text.strip() == _ac_inflight_original(session) != "":
         return None
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
-              **({"turn_author": turn_author} if turn_author else {})}
+              **({"turn_author": turn_author} if turn_author else {}),
+              **({"input_origin": input_origin} if input_origin else {})}
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
+            and (existing.get("input_origin") or "") == (input_origin or "")
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
@@ -832,7 +837,8 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
 
 
 def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False,
-                        turn_author: dict | None = None, display_kind: str | None = None) -> dict | None:
+                        turn_author: dict | None = None, display_kind: str | None = None,
+                        input_origin: str = "") -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
     ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
@@ -870,7 +876,8 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             if image_paths:
                 session["attached_images"] = image_paths + list(session.get("attached_images", []))
             return None
-        envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author)
+        envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author,
+                                   input_origin=input_origin)
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
@@ -890,7 +897,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
 
 def _queue_submit_behind_update_hold(rid, sid: str, session: dict, text: Any, transport: Any,
                                      turn_author: dict | None = None, display_kind: str | None = None,
-                                     ownership_cause: str | None = None) -> dict | None:
+                                     ownership_cause: str | None = None, input_origin: str = "") -> dict | None:
     """An idle ``prompt.submit`` refused ONLY by the core-update admission hold is queued, not bounced.
 
     The update drainer holds admission for a bounded drain window while the turns in flight finish
@@ -917,7 +924,8 @@ def _queue_submit_behind_update_hold(rid, sid: str, session: dict, text: Any, tr
         image_paths = list(session.get("attached_images", []))
         if image_paths:
             session["attached_images"] = []
-        envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author)
+        envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author,
+                                   input_origin=input_origin)
         if envelope is not None and held_by_update:
             # On the envelope (a merge lands in the head, which then carries it): the live-session snapshot
             # and an idle Stop (``_interrupt_session_turn``) read it from there.
@@ -1024,11 +1032,13 @@ def _dispatch_claimed_queue(rid, sid, session, queued, queue_generation):
             session.pop("_submit_user_row", None)
     # The compute-host frame has no author field, so only the inline runner receives it.
     author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
+    origin_kwargs = {"input_origin": queued["input_origin"]} if queued.get("input_origin") else {}
     dispatch_failed = False
     try:
         if not use_compute_host:
-            _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs)
-        elif (resp := _submit_prompt_to_compute_host(rid, sid, session, queued["text"], **kwargs)).get("error"):
+            _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs, **origin_kwargs)
+        elif (resp := _submit_prompt_to_compute_host(
+                rid, sid, session, queued["text"], **kwargs, **origin_kwargs)).get("error"):
             with session["history_lock"]:
                 session["running"] = False
                 _clear_inflight_turn(session)

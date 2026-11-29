@@ -26150,6 +26150,35 @@
         "title": "ModelSaveKeyResult",
         "type": "object"
       },
+      "NativeOwnerInput": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "title": "Message Id",
+            "type": "integer"
+          },
+          "at": {
+            "title": "At",
+            "type": "number"
+          },
+          "message_uid": {
+            "title": "Message Uid",
+            "type": "string"
+          },
+          "directive": {
+            "title": "Directive",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "at",
+          "message_uid",
+          "directive"
+        ],
+        "title": "NativeOwnerInput",
+        "type": "object"
+      },
       "NoticePayload": {
         "additionalProperties": false,
         "description": "``tui_gateway/model_switch.py`` capability-refresh notice.",
@@ -51297,6 +51326,17 @@
             },
             "title": "Assignment Lineage",
             "type": "array"
+          },
+          "owner_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NativeOwnerInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [

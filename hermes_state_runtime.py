@@ -834,6 +834,12 @@ def worker_turn_lease(db, *, epoch, execution_id, session_id, generation, holder
                 current_source = session_creation_source(dict(_session(conn, session_id)))
                 result.update(source=current_source if current_source == root_source else None,
                               assignment_lineage=lineage)
+                if row['kind'] == 'compute' and lease is not None:
+                    from hermes_state_owner_input import observe
+                    admission = _linked_worker_admission(conn, session_id, generation, epoch, ('started',))
+                    owner_input = observe(conn, session_id, admission)
+                    if owner_input is not None:
+                        result['owner_input'] = owner_input
             return result
         finally:
             if began and conn.in_transaction:

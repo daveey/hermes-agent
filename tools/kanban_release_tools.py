@@ -14,7 +14,7 @@ SCHEMA = {"name": "kanban_release", "description": (
         "required": ["task_id"], "additionalProperties": False}}
 
 
-def apply(args):
+def apply(args, *, gate=None):
     from tools import kanban_tools as kt
     from hermes_cli import kanban_owner_instruction as owner
     from hermes_cli.kanban_release import _Refusal
@@ -22,7 +22,7 @@ def apply(args):
         return {"ok": False, "refusal": "invalid", "message": "release accepts only task, runs, board and read acknowledgement"}
     try:
         with kt._board(args.get("board")) as (_, conn):
-            return owner.release(conn, args["task_id"], runs=args.get("runs"), board=args.get("board"), seen=args.get("seen"))
+            return owner.release(conn, args["task_id"], runs=args.get("runs"), board=args.get("board"), seen=args.get("seen"), gate=gate)
     except _Refusal as exc:
         return {"ok": False, "refusal": exc.code, "message": str(exc)}
     except ValueError as exc:

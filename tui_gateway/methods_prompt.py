@@ -803,7 +803,7 @@ SESSION_OWNER_BUSY = "SESSION_OWNER_BUSY"
 SESSION_OWNER_UNCONFIRMED = "SESSION_OWNER_UNCONFIRMED"
 
 
-def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_submit) -> dict:
+def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_submit, input_origin: str = "") -> dict:
     """The answer to a refused slot: a ledger refusal of a client submit goes to the owner's FIFO."""
     if getattr(refusal, "ledger_status", None) is not None and not internal_hosted_submit:
         return _submit_to_ledger_owner(rid, sid, session, text, params, refusal)
@@ -813,7 +813,8 @@ def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_subm
         if (queued := _queue_submit_behind_update_hold(
                 rid, sid, session, text, current_transport() or session.get("transport"),
                 turn_author=params.get("turn_author"), display_kind=params.get("display_kind"),
-                ownership_cause=refusal.ownership_cause)) is not None:
+                ownership_cause=refusal.ownership_cause,
+                input_origin=input_origin)) is not None:
             return queued
     reason = getattr(refusal, "reason", None)
     data = {"reason": reason} if reason else None
@@ -959,13 +960,13 @@ def _lock_in_submit_turn(
 
 def _claim_submit_turn(
     rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-    internal_hosted_submit):
+    internal_hosted_submit, input_origin: str = ""):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
-        return _slot_refusal(rid, sid, session, text, params, err, internal_hosted_submit), {}
+        return _slot_refusal(rid, sid, session, text, params, err, internal_hosted_submit, input_origin), {}
     return err, fields
 
 
@@ -1039,7 +1040,7 @@ def _(rid, params: dict) -> dict:
     if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
         # Refused HERE — before the busy queue, db row and agent build — so a refusal
         # leaves the session untouched.  The reason travels as machine-readable data.
-        return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit)
+        return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit, input_origin)
     # Rewritten every submit: a session alternates app window / HUD / live voice; a stale value misinforms.
     session["client_surface"] = params.get("surface") if params.get("surface") in _CLIENT_SURFACES else ""
     # Live-voice delegations carry the recent spoken transcript for the MODEL INPUT only (the persisted
@@ -1080,7 +1081,7 @@ def _(rid, params: dict) -> dict:
         if not busy:
             err, survivor_fields = _claim_submit_turn(
                 rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-                internal_hosted_submit)
+                internal_hosted_submit, input_origin)
             if err is None:
                 break
             if (err.get("error", {}).get("data") or {}).get("reason") == "turn_claim_busy":
@@ -1088,7 +1089,7 @@ def _(rid, params: dict) -> dict:
             if (err.get("error", {}).get("code") == 5035 and not has_truncation and not internal_hosted_submit
                     and (held := _queue_submit_behind_update_hold(
                         rid, sid, session, text, busy_transport, turn_author=turn_author,
-                        display_kind=display_kind)) is not None):
+                        display_kind=display_kind, input_origin=input_origin)) is not None):
                 return held
             return err
         if internal_hosted_submit:
@@ -1103,7 +1104,7 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4009, "session busy")
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind)
+            display_kind=display_kind, input_origin=input_origin)
         if busy_response is not None:
             return busy_response
     from tui_gateway.turn_admission import stage

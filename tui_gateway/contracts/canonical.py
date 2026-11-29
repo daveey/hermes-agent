@@ -575,9 +575,17 @@ class WorkerNativeOriginParams(WorkerTurnLeaseParams):
     pass
 
 
+class NativeOwnerInput(Result):
+    message_id: int
+    at: float
+    message_uid: str
+    directive: str
+
+
 class WorkerNativeOriginResult(WorkerTurnLeaseResult):
     source: str | None
     assignment_lineage: list[str]
+    owner_input: NativeOwnerInput | None = None
 
 
 canonical_method("worker.nativeOrigin", params=WorkerNativeOriginParams, result=WorkerNativeOriginResult,

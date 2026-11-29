@@ -62,7 +62,7 @@ class _Policy:
         from hermes_cli.kanban_release_native import dispatch
         if isinstance(args, dict) and args.get("owner_message") is True:
             from tools.kanban_release_tools import apply
-            return apply({k: v for k, v in args.items() if k != "owner_message"})
+            return apply({k: v for k, v in args.items() if k != "owner_message"}, gate=gate)
         return dispatch(args, gate=gate)
 
     def create(self, args):

@@ -141,8 +141,51 @@ def test_actual_cli_socket_release_and_duplicate(live, monkeypatch):
         assert again.returncode == 0, (again.stdout, again.stderr)
         assert json.loads(again.stdout)["release_receipt"] == receipt
         assert kb.get_task(conn, tid).status == "ready"
+        reports = launch.retire()
+        assert len(reports) == 2
+        assert all(r["outcome"] == "applied" and r["task_id"] == tid and r["intent_uid"] for r in reports)
     finally:
         bridge_helpers.close(launch)
+
+
+def test_cli_post_commit_failure_is_unknown_not_no_commit(live, monkeypatch):
+    from tests.hermes_cli import test_native_owner_release_cli as bridge_helpers
+    from tools import origin_cli_bridge as bridge
+    from tools.environments.local import build_subprocess_env
+    conn, _, _, tid, _ = live
+
+    def fail_after_commit(*args):
+        raise RuntimeError("injected after deciding transaction")
+
+    monkeypatch.setattr(legacy, "_close_decisions", fail_after_commit)
+    launch = bridge_helpers.launch(monkeypatch)
+    try:
+        env = build_subprocess_env(scrub_secrets=True)
+        env["PYTHONPATH"] = os.getcwd()
+        env[bridge.ENV_KEY] = launch.locator
+        result = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "release", tid,
+            "--owner-message", "--json"], env=env, pass_fds=(launch.child_fd,), capture_output=True,
+            text=True, timeout=30, check=False)
+        assert kb.get_task(conn, tid).status == "ready"
+        assert legacy._release_event(conn, tid)
+        assert json.loads(result.stdout)["outcome"] == "outcome_unknown"
+        report, = launch.retire()
+        assert report["outcome"] == "outcome_unknown" and report["task_id"] == tid and report["intent_uid"]
+    finally:
+        bridge_helpers.close(launch)
+
+
+@pytest.mark.parametrize("cause", ["capability_unavailable", "decision_pending", "unknown", 7])
+def test_nonbudget_cause_is_not_an_ordinary_stop(live, cause):
+    conn, _, _, tid, submit = live
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "spend_budget_triaged", {"cause": cause,
+            "reason": "needs credential and physical security key", "accounting_boundary": False})
+    submit(f"release {tid}")
+    before = fixtures.written(conn, tid)
+    out = tool.apply({"task_id": tid})
+    assert not out["ok"] and "nonadministrative_stop" in out["message"], out
+    assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before
 
 
 def test_captured_instruction_revoked_by_new_user_input(live):

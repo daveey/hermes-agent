@@ -5289,6 +5289,13 @@ export interface WorkerNativeOriginResult {
   expires_at: number | null
   source: string | null
   assignment_lineage: string[]
+  owner_input?: NativeOwnerInput | null
+}
+export interface NativeOwnerInput {
+  message_id: number
+  at: number
+  message_uid: string
+  directive: string
 }
 export interface WorkerPersistParams {
   profile_id: string

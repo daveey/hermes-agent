@@ -80,11 +80,30 @@ def _live_user():
     agent = get_active_subagent_parent()
     scope = current_spawn_scope()
     qualified = origin()
-    if (qualified is None or scope is None or getattr(agent, "_input_origin", "") != "human"
+    if (qualified is None or scope is None
             or (getattr(agent, "_turn_author", None) or {}).get("is_bot")
             or scope.session_id != qualified["session"]):
         raise ValueError("owner_instruction_required: only a live interactive owning chat can release on user instruction")
 
+    from agent.runtime_session_store import RuntimeSessionStore
+    store = getattr(agent, '_session_db', None)
+    if type(store) is RuntimeSessionStore:
+        # Native Desktop execution owns no SQLite reader. Revalidate the actual
+        # admitted viewer input over the authenticated owner link, never a
+        # worker-provided human flag or a journaled persistence reply.
+        observed = store.native_origin_observation(qualified['session'], agent._active_session_turn_lease_holder)
+        proof = observed.get('owner_input')
+        if (not isinstance(proof, dict) or proof.get('message_uid') != scope.message_uid
+                or proof.get('directive') != scope.content):
+            raise ValueError('owner_instruction_required: no current authenticated native owner input')
+        return qualified, (proof['message_id'], proof['at']), proof['directive']
+    from gateway.session_ingress import owner_input_admission
+    if owner_input_admission.get() is not None or getattr(agent, '_input_origin', '') != 'human':
+        from hermes_state_owner_input import current
+        proof = current(qualified['session'])
+        if (not isinstance(proof, dict) or proof.get('message_uid') != scope.message_uid
+                or proof.get('directive') != scope.content):
+            raise ValueError('owner_instruction_required: no live human input')
     path = get_hermes_home() / "state.db"
     newest = _latest_user_message(qualified["session"], str(path))
     if newest is None:
@@ -136,6 +155,16 @@ def ordinary(conn, task, episode):
     row = conn.execute("SELECT human_request, block_kind FROM tasks WHERE id=?", (task,)).fetchone()
     if row[0] or row[1] in {"needs_input", "capability"}:
         raise ValueError("human_action_required: release does not answer a human ask or supply credentials/physical action")
+    # scope_evidence deliberately excludes capability/decision/unknown causes.
+    # An empty scope set is therefore NOT evidence of an ordinary budget stop.
+    stop = legacy._newest_stop(conn, task)
+    payload = legacy._payload(stop["payload"]) if stop else {}
+    cause = payload.get("cause")
+    if cause != "scope_stopped" and not (
+            cause is None and isinstance(payload.get("reason"), str)
+            and payload["reason"].startswith("Spend budget: ")):
+        raise ValueError(f"nonadministrative_stop: stop cause {cause!r} is not an ordinary budget or scope stop; "
+                         "credentials, physical action and unclassified decisions stay held")
     covered = renewal.covered(conn, task)
     for event in renewal.scope_evidence(conn, task, episode):
         if renewal.key(event) in covered:
@@ -158,7 +187,7 @@ def ordinary(conn, task, episode):
             raise ValueError("nonadministrative_stop: safety, physical action and unclassified scope restrictions stay held")
 
 
-def release(conn, task, *, runs=None, board=None, seen=None):
+def release(conn, task, *, runs=None, board=None, seen=None, gate=None):
     """Shared tool/CLI entry. No caller-supplied writer or authorization payload."""
     from hermes_cli import kanban_release as legacy, kanban_scope_renewal as renewal
     legacy._eligible(conn, task)  # safety and containment keep their precise reasons
@@ -175,9 +204,18 @@ def release(conn, task, *, runs=None, board=None, seen=None):
             return str(exc)
         return None
 
+    # Parent-only admission precedes every possible write. A failure after this
+    # point is unknown, never evidence that the deciding transaction rolled back.
+    intent_uid = None
+    if gate is not None:
+        from hermes_cli.kanban_db_sync import uuid7
+        intent_uid = uuid7()
+        gate.admit(task, intent_uid=intent_uid)
     out = legacy.release(conn, task, runs=amount, board=board, seen=seen, instruction=instruction, precondition=fence)
     if out.get("ok"):
         receipt = legacy._release_event(conn, task)
         out["release_receipt"] = receipt
         out["execution_started"] = False
+        if gate is not None:
+            out.update(intent_uid=intent_uid, release_stage="applied")
     return out
