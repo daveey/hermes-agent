@@ -67,7 +67,7 @@ def _digest(data):
 
 def load(path, board):
     try:
-        text = marker(path).read_text(encoding='utf-8')
+        text = marker(path).read_text(encoding='utf-8-sig')
     except FileNotFoundError:
         return None
     try:
