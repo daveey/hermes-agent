@@ -145,6 +145,70 @@ def test_prepared_overflow_refuses_before_iterating_history(monkeypatch):
     assert 'module-inventory-limit' in a._blocking_unknowns
 
 
+@pytest.mark.parametrize('entry', ['retain', 'observe', 'diagnostic', 'ordinary'])
+def test_direct_append_cannot_outlive_shared_lock_deadline(monkeypatch, entry):
+    import threading
+    a = ledger()
+    monkeypatch.setattr(inv, 'sys', SimpleNamespace(modules={'x': Hostile()}))
+    monkeypatch.setattr(ordinary, '_inventory_helper', inv)
+    entered, release = threading.Event(), threading.Event()
+
+    def owner():
+        with a._lock:
+            entered.set()
+            assert release.wait(10)
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        deadline = time.monotonic() - 1
+        with pytest.raises(TimeoutError):
+            if entry == 'retain':
+                inv._retain_opaque(a, 'x', Hostile(), deadline=deadline)
+            elif entry == 'observe':
+                inv.observe_opaque_bindings(a, (('x', Hostile()),), deadline=deadline)
+            elif entry == 'diagnostic':
+                inv.inventory_modules(a, deadline=deadline)
+            else:
+                ordinary.inventory_modules(a, deadline=deadline)
+        assert a._opaque_state == 0 and not a._unknown and not a._opaque_modules
+    finally:
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def test_real_cold_nested_reader_refuses_then_outer_import_is_audited(tmp_path):
+    from tests.hermes_cli.test_code_attestation import run_probe
+    result = run_probe(tmp_path, r'''
+        from hermes_cli import code_inventory_diagnostics as ordinary
+        assert ordinary._inventory_helper is None
+        assert 'hermes_cli.code_attestation_inventory' not in sys.modules
+        with a._lock:
+            try:
+                a.unknowns()
+            except ValueError as exc:
+                assert str(exc) == 'module_inventory_unavailable'
+            else:
+                raise AssertionError('cold nested reader imported under lock')
+        assert ordinary._inventory_helper is None
+        assert 'hermes_cli.code_attestation_inventory' not in sys.modules
+        a.unknowns()
+        receipts = a.executed_units()
+        matched = [u for u in receipts if u['filename'].endswith('/code_attestation_inventory.py')]
+        assert len(matched) == 1 and matched[0]['component'] == 'core'
+        path = pathlib.Path(matched[0]['filename'])
+        assert matched[0]['source_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+        before = a.generation()
+        with a._lock:
+            a.unknowns()
+        assert a.generation() == before
+        print(json.dumps(True))
+    ''')
+    assert result is True
+
+
 def test_no_opaque_id_audit_event(monkeypatch):
     import builtins
     a, value = ledger(), Hostile()
