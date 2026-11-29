@@ -84,15 +84,20 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
 
   // Historical elapsed clocks remain useful, but cannot renew an answered ask.
   const unknown = Boolean(
-    session.kanban_unknown ||
-    (session.kanban_observed_at !== undefined && !hasFreshKanbanObservation(session))
+    session.kanban_unknown || (session.kanban_observed_at !== undefined && !hasFreshKanbanObservation(session))
   )
 
+  const uncertain = (c: TimedCard) =>
+    unknown || Boolean(timers.confirmedAt && c.state === 'waiting' && c.wait_kind === 'deploy')
+
+  const uncertainCount = cards.filter(uncertain).length
+  const allUncertain = uncertainCount === cards.length
+
   const label =
-    (unknown ? `${t.sidebar.row.kanbanUnknown(cards.length)}\n` : '') +
+    (uncertainCount ? `${t.sidebar.row.kanbanUnknown(uncertainCount)}\n` : '') +
     cards
       .map(c =>
-        unknown && c.state !== 'waiting'
+        uncertain(c) && c.state === 'blocked'
           ? `${c.title} · ${text(c)}`
           : `${c.title} · ${c.state === 'waiting' ? (c.wait_kind === 'deploy' ? t.sidebar.row.cardColours.deploy : t.sidebar.row.outcomeWaiting) : t.sidebar.row.cardColours[c.state === 'running' ? 'blue' : 'red']} · ${text(c)}`
       )
@@ -108,8 +113,10 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
 
   const more = cards.length - visible.length + timers.more
 
-  const confirmation = timers.confirmedAt
-    ? `\n${t.sidebar.row.timersLastConfirmed(Math.max(0, Math.floor((now * 1000 - timers.confirmedAt) / 60_000)))}`
+  const confirmedAt = timers.confirmedAt || (uncertainCount ? (session.kanban_observed_at ?? 0) * 1000 : 0)
+
+  const confirmation = confirmedAt
+    ? `\n${t.sidebar.row.timersLastConfirmed(Math.max(0, Math.floor((now * 1000 - confirmedAt) / 60_000)))}`
     : ''
 
   const title = label + (timers.more ? `\n… +${timers.more}` : '') + confirmation
@@ -118,13 +125,13 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
     <Tip label={<span className="whitespace-pre-line">{title}</span>} side="top">
       <span
         aria-label={title}
-        className={`pointer-events-auto ml-1 inline-flex items-baseline gap-1 align-middle tabular-nums${timers.confirmedAt ? ' opacity-60' : ''}`}
+        className={`pointer-events-auto ml-1 inline-flex items-baseline gap-1 align-middle tabular-nums${allUncertain ? ' opacity-60' : ''}`}
         data-testid="session-row-card-timers"
         ref={ref}
       >
         {visible.map(c => (
           <span
-            className={unknown && c.state !== 'waiting' ? 'text-muted-foreground' : timerColour(session, c, now)}
+            className={`${uncertain(c) && c.state === 'blocked' ? 'text-muted-foreground' : timerColour(session, c, now)}${!allUncertain && uncertain(c) ? ' opacity-60' : ''}`}
             data-card-timer={c.state}
             data-wait-kind={c.state === 'waiting' ? c.wait_kind : undefined}
             key={c.id}
