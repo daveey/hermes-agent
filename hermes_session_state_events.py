@@ -5,8 +5,8 @@ Every source becomes ``store.emit_session``/``store.emit_card``; the store recom
 * :func:`emit_session` -- in-process facade (never raises) called by ``hermes_state_outcome.refresh_outcome``, which
   every turn start/end, subagent reap, notice and mute already funnels through.
 * :class:`BoardWatcher` -- every committed ``task_events`` row of every local board and every Board replica
-  (``kanban/sync-shadow/*.db``), whichever process wrote it: a retained read-only ``PRAGMA data_version`` observer
-  per file, then a per-file event-id cursor. Replica rows also refresh the per-session remote-card listing (cards on
+  (``kanban/sync-shadow/*.db``), whichever process wrote it: native change hints,
+  short-lived reads and a per-file event-id cursor. Replica rows also refresh the per-session remote-card listing (cards on
   other gateways linked to this host's chats), so a newly synced link reaches its chat without a prior index row.
 * :class:`StateWatcher` -- state.db commits by other processes: new transcript rows (turns, subagent children,
   whose parent is emitted too) and stored-outcome changes.
@@ -14,7 +14,8 @@ Every source becomes ``store.emit_session``/``store.emit_card``; the store recom
   finished jobs decides which chats changed.
 * :class:`UserStepsWatcher` -- user-steps ``actions.sqlite3`` request create/resolve, per-session digest.
 
-Watchers only poll on the store's worker thread (``store.add_tick``); a poll is a few ``data_version`` pragmas.
+Native callbacks only enqueue sources. Captures run on the store worker, with
+explicit retry deadlines for unreadable sources and unfinished event pages.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -43,11 +45,23 @@ def emit_session(session_id: Optional[str], trigger: str = "manual") -> None:
         logger.debug("session state emit failed", exc_info=True)
 
 
-def _fingerprint(path: Path) -> Any:
-    from tui_gateway.kanban_replica_observer import fingerprint
+# A stamp younger than this can equal the stamp of a later commit: SQLite makes a
+# WAL commit visible through the memory-mapped index (no file event), and the
+# post-commit cue can land in the same filesystem timestamp tick.
+_RACY_NS = 50_000_000
 
-    stamp = fingerprint(path)
-    return None if stamp is None else (stamp.path, stamp.ident, stamp.generation, stamp.data_version)
+
+def _fingerprint(path: Path) -> Any:
+    # Metadata only, after a native hint. Ignore reader-generated shm/atime churn.
+    # The post-commit cue is the only member written after the commit is visible.
+    stamps = []
+    for suffix in ('', '-wal', '-journal', '.facts-commit'):
+        try:
+            st = Path(str(path) + suffix).stat()
+            stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        except FileNotFoundError:
+            stamps.append(None)
+    return tuple(stamps)
 
 
 def _open_ro(path: Path) -> sqlite3.Connection:
@@ -61,18 +75,34 @@ def _digest(value: Any) -> str:
 
 
 class _Watched:
-    """Change-gated poll of a set of SQLite files: ``changed(path)`` runs only when its data_version moved."""
+    """Filter content-free native hints without retaining database connections."""
 
     def __init__(self) -> None:
         self._stamps: dict[str, Any] = {}
+        self._racy: set[str] = set()
+        self._invalidate = None
+
+    def set_invalidator(self, callback) -> None:
+        self._invalidate = callback
+
+    def _retry(self, delay=1.0) -> None:
+        if self._invalidate is not None:
+            self._invalidate(delay=delay)
 
     def _moved(self, path: Path) -> bool:
         stamp = _fingerprint(path)
         key = str(path)
-        if stamp is not None and self._stamps.get(key) == stamp:
-            return False
+        unchanged = self._stamps.get(key) == stamp and key not in self._racy
         self._stamps[key] = stamp
-        return True
+        newest = max((max(part[3], part[4]) for part in stamp if part is not None), default=0)
+        if time.time_ns() - newest < _RACY_NS:
+            # Equality cannot be trusted yet: read now, and once more when the
+            # stamp has aged. One bounded recheck per write burst, never a cadence.
+            self._racy.add(key)
+            self._retry(_RACY_NS / 1e9)
+        else:
+            self._racy.discard(key)
+        return not unchanged
 
 
 class BoardWatcher(_Watched):
@@ -90,19 +120,35 @@ class BoardWatcher(_Watched):
         self._remote_cards = remote_cards or _remote_cards
         self._cursors: dict[str, int] = {}
         self._remote: Optional[dict[str, str]] = None
+        self._identities: dict[str, Any] = {}
+        self._known_paths: Optional[set[str]] = None
 
     def __call__(self) -> None:
-        for slug, path in sorted(self._boards().items()):
+        boards, replicas = self._boards(), self._replicas()
+        paths = {str(p) for p in [*boards.values(), *replicas]}
+        if self._known_paths is not None and paths != self._known_paths:
+            self._invalidate_lineages()
+        self._known_paths = paths
+        for key in set(self._cursors) - paths:
+            self._cursors.pop(key, None)
+            self._stamps.pop(key, None)
+            self._racy.discard(key)
+            self._identities.pop(key, None)
+        for slug, path in sorted(boards.items()):
             if self._moved(path):
                 self._drain(path, lambda tid, conn, slug=slug: self._local(slug, tid, conn))
-        replica_moved = False
-        for path in self._replicas():
+        for path in replicas:
             if self._moved(path):
-                replica_moved = True
                 self._drain(path, lambda tid, conn, slug=path.stem: self.store.emit_card(
                     slug, tid, (), key=None, trigger="replica_sync", by_id=True))
-        if replica_moved or self._remote is None:
-            self._remote_listing()
+        # Origin-ledger hints and replica deletion also affect the listing.
+        self._remote_listing()
+
+    def _invalidate_lineages(self) -> None:
+        with self.store.db._read_ctx() as conn:
+            rows = conn.execute("SELECT lineage FROM session_state").fetchall()
+        for row in rows:
+            self.store.emit_session(str(row[0]), "board_inventory")
 
     def _local(self, slug: str, task_id: str, conn: sqlite3.Connection) -> None:
         from hermes_cli.kanban_outcome_refresh import linked_chats
@@ -120,6 +166,12 @@ class BoardWatcher(_Watched):
     def _drain(self, path: Path, emit: Callable[[str, sqlite3.Connection], None]) -> None:
         key = str(path)
         try:
+            st = path.stat()
+            identity = (st.st_dev, st.st_ino)
+            if key in self._identities and self._identities[key] != identity:
+                self._cursors.pop(key, None)
+                self._invalidate_lineages()
+            self._identities[key] = identity
             with closing(_open_ro(path)) as conn:
                 if key not in self._cursors:  # first sight: start at the head; the first recompute reads it all
                     row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()
@@ -130,17 +182,20 @@ class BoardWatcher(_Watched):
                 if rows:
                     self._cursors[key] = int(rows[-1][0])
                     if len(rows) == MAX_EVENTS_PER_POLL:
-                        self._stamps.pop(key, None)  # more to read: poll this file again next tick
+                        self._stamps.pop(key, None)
+                        self._retry(0)  # finish the drain without another commit
                 for tid in dict.fromkeys(str(r[1]) for r in rows):
                     emit(tid, conn)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             self._stamps.pop(key, None)
+            self._retry()
             logger.debug("session state: board %s unreadable", path, exc_info=True)
 
     def _remote_listing(self) -> None:
         try:
             cards = self._remote_cards()
         except Exception:  # health: allow BLE001 -- an unreadable listing retries on the next replica change
+            self._retry()
             logger.debug("session state: remote card listing unreadable", exc_info=True)
             return
         by_session: dict[str, list] = {}
@@ -199,6 +254,7 @@ class StateWatcher(_Watched):
                 self._message, self._outcome_at = int(head), max(self._outcome_at, float(outcome or 0))
         except sqlite3.Error:
             self._stamps.pop(str(self.path), None)
+            self._retry()
             logger.debug("session state: state.db unreadable", exc_info=True)
             return
         for sid, parent in touched:
@@ -222,6 +278,7 @@ class ProcessWatcher:
 
     def _wake(self) -> None:
         self._dirty = True
+        self.store.invalidate_source(self)
 
     def _snapshot(self) -> dict[str, str]:
         rows: dict[str, list] = {}
@@ -258,7 +315,9 @@ class UserStepsWatcher(_Watched):
         if not self.path.is_file():
             # Absent means known-empty: when the store first appears, every request in it is new and is emitted
             # (a None baseline would swallow the first requests until an unrelated event or reconciliation).
-            self._digests = {}
+            previous, self._digests = self._digests, {}
+            for sid in previous or {}:
+                self.store.emit_session(sid, "user_steps")
             return
         if not self._moved(self.path):
             return
@@ -268,6 +327,7 @@ class UserStepsWatcher(_Watched):
                                     ).fetchall()
         except sqlite3.Error:
             self._stamps.pop(str(self.path), None)
+            self._retry()
             logger.debug("session state: user-steps store unreadable", exc_info=True)
             return
         grouped: dict[str, list] = {}
@@ -285,13 +345,19 @@ class UserStepsWatcher(_Watched):
 
 def install_watchers(store: Any, *, state_path: Path, user_steps_path: Optional[Path],
                      registry: Any = None) -> list[Any]:
-    watchers: list[Any] = [BoardWatcher(store), StateWatcher(store, state_path)]
+    from hermes_session_state_native import SourceLease, board_coverage
+
+    board = BoardWatcher(store)
+    watchers: list[Any] = [SourceLease(store, board, lambda: board_coverage(board)),
+                           SourceLease(store, StateWatcher(store, state_path), lambda: ((state_path,), ()))]
     try:
-        watchers.append(ProcessWatcher(store, registry))
+        process = ProcessWatcher(store, registry)
+        watchers.append(process)
+        store.invalidate_source(process)
     except ImportError:
         logger.debug("session state: process registry unavailable", exc_info=True)
     if user_steps_path is not None:
-        watchers.append(UserStepsWatcher(store, user_steps_path))
-    for watcher in watchers:
-        store.add_tick(watcher)
+        watchers.append(SourceLease(store, UserStepsWatcher(store, user_steps_path),
+                                    lambda: ((user_steps_path,), ())))
+    store._source_owners.extend(watchers)
     return watchers

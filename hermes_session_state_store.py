@@ -106,7 +106,10 @@ class SessionStateStore:
         self._pending: dict[str, str] = {}  # session id -> trigger
         self._timers: dict[str, float] = {}  # lineage -> next_change_at
         self._subscribers: list[Callable[[dict], None]] = []
-        self._ticks: list[Callable[[], None]] = []  # watcher polls run on the worker thread
+        self._ticks: list[Callable[[], None]] = []  # legacy watcher polls
+        self._dirty_sources: set[Callable[[], None]] = set()
+        self._source_retries: dict[Callable[[], None], float] = {}
+        self._source_owners: list[Any] = []
         self._tick_s = 0.1
         self._thread: Optional[threading.Thread] = None
         self._stopping = False
@@ -338,6 +341,38 @@ class SessionStateStore:
     def add_tick(self, fn: Callable[[], None]) -> None:
         self._ticks.append(fn)
 
+    def invalidate_source(self, source: Callable[[], None], *, delay: float = 0) -> None:
+        """Queue a source once, preserving invalidations arriving during its read.
+
+        Only failed or incomplete captures request a retry deadline. Native hints
+        call this without a delay; they never read a database on the watch owner.
+        """
+        with self._cv:
+            if self._stopping:
+                return
+            if delay > 0:
+                at = self._clock() + delay
+                self._source_retries[source] = min(at, self._source_retries.get(source, at))
+            else:
+                self._dirty_sources.add(source)
+                self._source_retries.pop(source, None)
+            self._cv.notify_all()
+
+    def _capture_sources(self) -> None:
+        with self._cv:
+            now = self._clock()
+            for source, at in list(self._source_retries.items()):
+                if at <= now:
+                    self._dirty_sources.add(source)
+                    del self._source_retries[source]
+            sources, self._dirty_sources = self._dirty_sources, set()
+        for source in sources:
+            try:
+                source()
+            except Exception:  # health: allow BLE001 -- failed captures retain a bounded retry, not empty success
+                logger.warning("session state source failed", exc_info=True)
+                self.invalidate_source(source, delay=1.0)
+
     def metrics(self) -> dict[str, int]:
         return dict(self._metrics)
 
@@ -355,7 +390,12 @@ class SessionStateStore:
             self._cv.notify_all()
         if self._thread is not None:
             self._thread.join(timeout)
+            if self._thread.is_alive():
+                raise TimeoutError("session-state worker did not stop; sources retained")
             self._thread = None
+        for source in list(self._source_owners):
+            source.close()
+            self._source_owners.remove(source)
 
     def _due(self, now: float) -> list[str]:
         with self._cv:
@@ -367,6 +407,7 @@ class SessionStateStore:
     def run_once(self) -> int:
         """One worker pass: watcher ticks, due timers, the reconciliation sweep when due, then every pending
         recompute. Returns how many lineages it recomputed (tests drive this directly)."""
+        self._capture_sources()
         for tick in list(self._ticks):
             try:
                 tick()
@@ -377,7 +418,7 @@ class SessionStateStore:
             self._metrics["timer_fires"] += 1
             self.emit_session(lineage, "timer")
         done = self._serve_pending()
-        if now >= self._next_reconcile:
+        if self._reconcile_s > 0 and now >= self._next_reconcile:
             self._next_reconcile = now + self._reconcile_s
             self.reconcile()
         return done + self._serve_pending()
@@ -453,17 +494,21 @@ class SessionStateStore:
         self._metrics["reconcile_diffs"] += diffs
         return diffs
 
-    def _wait_s(self) -> float:
+    def _wait_s(self) -> Optional[float]:
         now = self._clock()
-        deadline = min([self._next_reconcile, *self._timers.values()]) if self._timers else self._next_reconcile
-        return max(0.0, min(self._tick_s, deadline - now))
+        deadlines = [*self._timers.values(), *self._source_retries.values()]
+        if self._reconcile_s > 0:
+            deadlines.append(self._next_reconcile)
+        if self._ticks:
+            deadlines.append(now + self._tick_s)
+        return max(0.0, min(deadlines) - now) if deadlines else None
 
     def _run(self) -> None:
         while True:
             with self._cv:
                 if self._stopping:
                     return
-                if not self._pending:
+                if not self._pending and not self._dirty_sources:
                     self._cv.wait(self._wait_s())
                 if self._stopping:
                     return
