@@ -7,10 +7,12 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
 from hermes_cli import loop_accounting as la
+from tests.waiting import wait_until
 
 linux_procfs = pytest.mark.platforms("linux")  # per-thread CPU via procfs
 
@@ -107,6 +109,10 @@ def test_exited_thread_lands_in_exited_bucket_never_negative():
     th = threading.Thread(target=short, name="gone_1")
     th.start()
     th.join()
+    # Python join can return before the Linux task finishes native teardown.
+    # The sampler's live set is procfs, so establish that boundary explicitly.
+    task = Path("/proc/self/task") / str(th.native_id)
+    wait_until(lambda: not task.exists(), what="joined thread's kernel task exit")
     snap = la.snapshot()
     res = snap["residual"]
     assert "gone" not in res["families"]
