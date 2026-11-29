@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import json
 import sqlite3
 import threading
@@ -78,6 +79,19 @@ def test_retained_deliveries_do_not_starve_single_legal_row(tmp_path, monkeypatc
     try:
         _seed(conn)
         before = _ledger(conn)
+        reservations = []
+        original = budget.transaction_budget
+
+        @contextlib.contextmanager
+        def measured(db):
+            with original(db):
+                started = time.monotonic()
+                try:
+                    yield
+                finally:
+                    reservations.append(time.monotonic() - started)
+
+        monkeypatch.setattr(budget, 'transaction_budget', measured)
         if contended:
             workers = [threading.Thread(target=_compete, args=(stop, ready, errors)) for _ in range(4)]
             for worker in workers:
@@ -100,6 +114,7 @@ def test_retained_deliveries_do_not_starve_single_legal_row(tmp_path, monkeypatc
         assert sync.sync_state(conn)['cursor'] == 1001
         assert conn.execute('SELECT status FROM tasks WHERE id=?', (change.uid,)).fetchone()[0] == 'todo'
         assert budget.MAX_TRANSACTION_S == 0.25
+        print(dict(contended=contended, whole_page_seconds=timings, reservation_seconds=reservations))
     finally:
         stop.set()
         for worker in workers:
