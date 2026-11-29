@@ -150,9 +150,9 @@ def test_all_real_boundaries_and_none_preserve_canonical_snapshot(ledger, monkey
 def test_complete_is_not_sampled_if_final_deadline_fails(ledger, monkeypatch):
     progress = pp.CaptureProgress()
     original = projection._Builder.finish
-    def expired(builder, *args):
+    def expired(builder, *args, inventory=None):
         builder.deadline = 0
-        return original(builder, *args)
+        return original(builder, *args, inventory=inventory)
     monkeypatch.setattr(projection._Builder, 'finish', expired)
     with pytest.raises(TimeoutError):
         ca.diagnostic_snapshot(deadline=time.monotonic() + 2, progress=progress)

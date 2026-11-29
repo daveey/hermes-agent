@@ -1,13 +1,16 @@
 """Fresh per-module path custody without repeatedly traversing the same path."""
 import threading
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from hermes_cli import code_attestation as ca
+from hermes_cli import code_attestation_inventory as inventory
+from hermes_cli import code_inventory_diagnostics as ordinary
 
 
 def ledger(tmp_path):
     a = object.__new__(ca.Attestation)
+    ordinary.initialize_opaque_state(a)
     a._lock = threading.RLock()
     a._unknown = set()
     a._blocking_unknowns = set()
@@ -25,8 +28,9 @@ def ledger(tmp_path):
 def test_module_classification_resolves_filename_once(tmp_path, monkeypatch):
     a = ledger(tmp_path)
     path = tmp_path / 'outside' / 'module.py'
-    module = SimpleNamespace(__file__=str(path))
-    monkeypatch.setattr(a, '_module_snapshot', lambda: [('fixture', module)])
+    module = ModuleType('fixture')
+    module.__file__ = str(path)
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules={'fixture': module}))
     original = Path.resolve
     calls = []
 
@@ -48,8 +52,9 @@ def test_inventory_rechecks_symlink_even_for_same_module(tmp_path, monkeypatch):
     outside.mkdir()
     link = tmp_path / 'module.py'
     link.symlink_to(a.core_root / 'module.py')
-    module = SimpleNamespace(__file__=str(link))
-    monkeypatch.setattr(a, '_module_snapshot', lambda: [('fixture', module)])
+    module = ModuleType('fixture')
+    module.__file__ = str(link)
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules={'fixture': module}))
     a._inventory_modules()
     assert a.latched_unknowns() == ()
     link.unlink()
@@ -60,8 +65,9 @@ def test_inventory_rechecks_symlink_even_for_same_module(tmp_path, monkeypatch):
 
 def test_inventory_rechecks_changed_module_filename(tmp_path, monkeypatch):
     a = ledger(tmp_path)
-    module = SimpleNamespace(__file__=str(a.core_root / 'module.py'))
-    monkeypatch.setattr(a, '_module_snapshot', lambda: [('fixture', module)])
+    module = ModuleType('fixture')
+    module.__file__ = str(a.core_root / 'module.py')
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules={'fixture': module}))
     a._inventory_modules()
     assert a.latched_unknowns() == ()
     module.__file__ = str(tmp_path / 'outside' / 'module.py')

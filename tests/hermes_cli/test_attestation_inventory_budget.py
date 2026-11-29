@@ -1,14 +1,17 @@
 """Advisory inventory expiry releases the audit lock without approving partial work."""
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from hermes_cli import code_attestation as ca
+from hermes_cli import code_attestation_inventory as inventory
+from hermes_cli import code_inventory_diagnostics as ordinary
 
 
 def ledger():
     result = object.__new__(ca.Attestation)
+    ordinary.initialize_opaque_state(result)
     result._lock = threading.RLock()
     result._modules = {}
     result._generation = 0
@@ -19,13 +22,18 @@ def ledger():
     return result
 
 
+def module(filename):
+    value = ModuleType('fixture')
+    value.__file__ = filename
+    return value
+
+
 def test_inventory_expiry_stops_scan_releases_lock_and_never_returns_positive(monkeypatch):
     a = ledger()
     clock = [10.0]
     monkeypatch.setattr(ca.time, 'monotonic', lambda: clock[0])
-    modules = [('first', SimpleNamespace(__file__='one.py')),
-               ('second', SimpleNamespace(__file__='two.py'))]
-    monkeypatch.setattr(a, '_module_snapshot', lambda: modules)
+    modules = {'first': module('one.py'), 'second': module('two.py')}
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules=modules))
     seen = []
     def inspect(name, filename, path, *, diagnostics=None):
         seen.append((name, filename))
@@ -69,8 +77,8 @@ def test_inventory_expiry_after_final_item_refuses_partial_positive(monkeypatch)
                         lambda current: pytest.fail('plugin scan started after inventory expiry'))
     clock = [10.0]
     monkeypatch.setattr(ca.time, 'monotonic', lambda: clock[0])
-    modules = [('only', SimpleNamespace(__file__='one.py'))]
-    monkeypatch.setattr(a, '_module_snapshot', lambda: modules)
+    modules = {'only': module('one.py')}
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules=modules))
     monkeypatch.setattr(a, '_resolved_module_file', lambda *args, **kwargs: clock.__setitem__(0, 12.0))
     with pytest.raises(TimeoutError):
         a.integrity_observation(deadline=11.0)
@@ -126,7 +134,7 @@ def test_plugin_verification_expiry_never_returns_positive(monkeypatch):
     a._reviewed_plugins = {'fixture': object()}
     clock = [10.0]
     monkeypatch.setattr(ca.time, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(a, '_module_snapshot', list)
+    monkeypatch.setattr(inventory, 'sys', SimpleNamespace(modules={}))
     verified = []
     def verify(current):
         assert current is a
