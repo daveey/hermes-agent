@@ -45,11 +45,11 @@ def test_after_fork_preserves_poison_and_retained_history(state):
 @pytest.mark.parametrize('reader', ['partition', 'unknowns', 'integrity'])
 def test_nested_fresh_reader_refuses_before_settlement(reader, monkeypatch):
     a = empty_ledger()
-    a._opaque_state = 1
     settled = []
     monkeypatch.setattr(a, '_settle', lambda **kw: settled.append(True))
     from hermes_cli import code_inventory_diagnostics as ordinary
     ordinary._resolve_inventory_helper(a)
+    a._opaque_state = 1
     # Real nested observer with a warm helper: no cold-import refusal or outer
     # preparation may mask the early reader's no-settlement contract.
     with a._lock:

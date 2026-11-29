@@ -49,9 +49,9 @@ def module_snapshot(self):
 _COLD_IMPORTS = {
     'hermes_cli.code_attestation_inventory': (
         'dataclasses', 'itertools', 'sys', 'types', 'typing',
-        'hermes_cli.code_attestation_snapshot'),
+        'hermes_cli.code_attestation_snapshot', 'hermes_cli.code_inventory_diagnostics'),
     'hermes_cli.code_attestation_snapshot': (
-        'dataclasses', 'hashlib', 'importlib', 'json', 'time', 'types', 'typing',
+        '__future__', 'dataclasses', 'hashlib', 'importlib', 'json', 'time', 'types', 'typing',
         'hermes_cli.plugin_review_records', 'hermes_cli.code_provenance_disk',
         'hermes_cli.code_inventory_diagnostics'),
     'hermes_cli.plugin_review_records': ('hashlib', 'json', 're', 'pathlib'),
@@ -66,6 +66,7 @@ _COLD_IMPORTS = {
     'annotationlib': ('ast', 'builtins', 'enum', 'keyword', 'sys', 'types'),
     'weakref': ('_weakref', '_weakrefset', '_collections_abc', 'sys', 'itertools'),
     'linecache': (),
+    '__future__': (),
     'token': (),
     'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external'),
     'importlib.machinery': ('importlib', 'importlib._bootstrap', 'importlib._bootstrap_external'),
@@ -127,6 +128,20 @@ def preflight_inventory_import(ledger, name, *, deadline=None):
     It is a bounded reference cut, not atomicity against arbitrary concurrent
     sys.modules replacement, nor certification of normal module attributes.
     """
+    # Serialize validation/poison with append's final settled-state store. Only
+    # the import-free reference scan owns this lock; actual imports stay outside.
+    lock = ledger._lock
+    acquired = (lock.acquire() if deadline is None else
+                lock.acquire(timeout=max(0.0, deadline - monotonic())))
+    if not acquired:
+        raise TimeoutError('code attestation inventory budget exhausted')
+    try:
+        _preflight_inventory_import_locked(ledger, name, deadline)
+    finally:
+        lock.release()
+
+
+def _preflight_inventory_import_locked(ledger, name, deadline):
     check_opaque_state(ledger)
     try:
         modules = _import_namespace(sys.modules, 16384, deadline)

@@ -5,6 +5,7 @@ import sys
 from types import ModuleType
 
 from hermes_cli.code_attestation_snapshot import ENCODER, MAX_ENTRY_BYTES, MAX_SNAPSHOT_BYTES, _preflight
+from hermes_cli.code_inventory_diagnostics import preflight_inventory_import
 
 
 @dataclass(frozen=True)
@@ -261,6 +262,7 @@ def _metadata_error(reason):
 
 
 def inventory_modules(ledger, *, deadline=None, progress=None):
+    preflight_inventory_import(ledger, 'hermes_cli.code_attestation', deadline=deadline)
     from hermes_cli import code_attestation as ca
     with ca.InventoryObservation(ledger, deadline=deadline, enabled=False):
         return _inventory_modules_locked(ledger, deadline=deadline, progress=progress)

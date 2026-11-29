@@ -9,6 +9,11 @@ from hermes_cli import code_attestation_inventory as inventory
 from hermes_cli import code_inventory_diagnostics as ordinary
 
 
+@pytest.fixture(autouse=True)
+def shared_inventory_clock(monkeypatch):
+    monkeypatch.setattr(ordinary, 'monotonic', lambda: ca.time.monotonic())
+
+
 def ledger():
     result = object.__new__(ca.Attestation)
     ordinary.initialize_opaque_state(result)

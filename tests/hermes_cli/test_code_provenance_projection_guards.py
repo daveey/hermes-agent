@@ -72,7 +72,9 @@ def test_finish_counts_boot_and_final_deadline_separately(monkeypatch):
 
 
 def test_post_inventory_deadline_prevents_later_projection(ledger, monkeypatch):
+    from hermes_cli import code_inventory_diagnostics as ordinary
     ticks = [0]
+    monkeypatch.setattr(ordinary, 'monotonic', lambda: ticks[0])
     monkeypatch.setattr(projection, 'disk_identity', lambda *args: {})
     monkeypatch.setattr(projection.time, 'monotonic', lambda: ticks[0])
     original = ledger._inventory_modules_diagnostic

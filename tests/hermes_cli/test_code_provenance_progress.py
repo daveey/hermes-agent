@@ -110,6 +110,8 @@ def test_snapshot_is_nonblocking_and_never_reads_clocks_under_lock(monkeypatch):
 
 
 def test_facade_preserves_old_replacement_signature_and_forwards_optional(ledger, monkeypatch):
+    from hermes_cli import code_inventory_diagnostics as ordinary
+    monkeypatch.setattr(ordinary, 'monotonic', lambda: 10.0)
     sentinel = object()
     def old(ledger_arg, *, deadline):
         assert ledger_arg is ledger and deadline == 12

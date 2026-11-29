@@ -193,6 +193,10 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
     if begin >= deadline:
         raise TimeoutError('snapshot_deadline')
     preflight_inventory_import(ledger, 'hermes_cli.code_attestation_inventory', deadline=deadline)
+    # Resolve the registry verifier off-lock too. A warm snapshot module can
+    # outlive replacement of this prerequisite in sys.modules.
+    preflight_inventory_import(ledger, 'hermes_cli.plugin_review_records', deadline=deadline)
+    from hermes_cli.plugin_review_records import verify_registered
     if progress is not None:
         progress.set_phase('disk')
     disk = disk_identity(ledger.core_root, deadline)
@@ -214,7 +218,6 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
         if time.monotonic() >= deadline:
             raise TimeoutError('snapshot_deadline')
         if getattr(ledger, '_reviewed_plugins', None):
-            from hermes_cli.plugin_review_records import verify_registered
             if progress is not None:
                 progress.set_phase('registry')
             verify_registered(ledger)

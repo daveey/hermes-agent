@@ -61,7 +61,8 @@ def test_sink_lookup_enablement_and_emit_are_outside_ledger_lock(tmp_path, monke
     fake_logging = ModuleType('logging')
     fake_logging.getLogger = getter
     fake_sys = ModuleType('observer_sys')
-    fake_sys.modules = {'logging': fake_logging}
+    fake_sys.modules = {**sys.modules, 'logging': fake_logging}
+    fake_sys.builtin_module_names = sys.builtin_module_names
     monkeypatch.setattr(diagnostics, 'sys', fake_sys)
     if entry == 'partition':
         ledger.quiet_unknown_partition(inventory=True)

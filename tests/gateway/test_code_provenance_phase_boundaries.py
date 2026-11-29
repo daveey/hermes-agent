@@ -43,18 +43,20 @@ def test_real_boundary_timeout_old_pages_busy_join_and_recovery(runtime, monkeyp
                         return disk(*args)
                     patch.setattr(projection, 'disk_identity', disk_gate)
                 elif phase == 'ledger_lock':
+                    held = threading.Event()
                     def hold():
                         with runtime[2]._lock:
-                            entered.set()
+                            held.set()
                             assert release.wait(8)
                     holder = threading.Thread(target=hold)
                     holders.append(holder)
-                    holder.start()
-                    assert await asyncio.to_thread(entered.wait, 2)
-                    entered.clear()
                     disk = projection.disk_identity
                     def signal_disk(*args):
                         result = disk(*args)
+                        # Contend only the final snapshot acquisition, after
+                        # the earlier import-free prerequisite validation.
+                        holder.start()
+                        assert held.wait(2)
                         workers.append(threading.current_thread())
                         entered.set()
                         return result

@@ -17,6 +17,8 @@ CASES = [
     ('diagnostic', 'hermes_cli.code_attestation_inventory', ''),
     ('public', 'hermes_cli.code_attestation_snapshot', ''),
     ('snapshot', 'hermes_cli.code_attestation_inventory', ''),
+    ('direct', 'hermes_cli.code_attestation', ''),
+    ('warm_snapshot', 'hermes_cli.plugin_review_records', ''),
     ('strict', 'hermes_cli.code_attestation', ''),
     ('diagnostic', 'hermes_cli.code_attestation', ''),
     ('strict', 'hermes_cli.code_attestation_snapshot', ''),
@@ -25,6 +27,7 @@ CASES = [
     ('public', 'hermes_cli.code_provenance_disk', ''),
     ('strict', 'dataclasses', ''),
     ('public', 'json', ''),
+    ('public', '__future__', ''),
     ('strict', 'copy', 'dataclasses'),
     ('strict', 'inspect', 'dataclasses'),
     ('strict', 'tokenize', 'dataclasses,inspect'),
@@ -47,8 +50,16 @@ def test_opaque_import_prerequisite_is_sticky_before_callback(entry, target, col
             from hermes_cli import code_inventory_diagnostics as ordinary
             entry, target, cold, reason_fails, root = sys.argv[1:]
             snapshot = None
-            if entry == 'snapshot':
+            if entry in ('snapshot', 'warm_snapshot'):
                 from hermes_cli.code_attestation_snapshot import snapshot
+            if entry in ('direct', 'warm_snapshot'):
+                from hermes_cli import code_attestation_inventory as inventory
+            if entry == 'warm_snapshot':
+                from hermes_cli import code_attestation_snapshot as snapshot_module
+                snapshot_module.disk_identity = lambda *args: {}
+                # Preserve actual inventory/retention; avoid unrelated filesystem
+                # classification while reaching the later registry import.
+                inventory.diagnostic_module_cut = lambda *args, **kw: ()
             a = object.__new__(ca.Attestation)
             a._lock = threading.RLock()
             a._modules = {}
@@ -57,6 +68,8 @@ def test_opaque_import_prerequisite_is_sticky_before_callback(entry, target, col
             a._settle = lambda **kw: None
             a.core_root = Path(root)
             ordinary.initialize_opaque_state(a)
+            if entry == 'warm_snapshot':
+                a._reviewed_plugins = {'test': {}}
             ca._installed = a
             ordinary._inventory_helper = None
             calls = []
@@ -68,8 +81,8 @@ def test_opaque_import_prerequisite_is_sticky_before_callback(entry, target, col
                 raise MemoryError('reason allocation')
             if reason_fails == 'True':
                 a.mark_unknown = fail_reason
-            removals = ['hermes_cli.code_attestation_inventory']
-            if entry != 'snapshot':
+            removals = [] if entry in ('direct', 'warm_snapshot') else ['hermes_cli.code_attestation_inventory']
+            if entry not in ('snapshot', 'direct', 'warm_snapshot'):
                 removals.append('hermes_cli.code_attestation_snapshot')
             removals.extend(filter(None, cold.split(',')))
             saved_modules = sys.modules.copy()
@@ -91,6 +104,8 @@ def test_opaque_import_prerequisite_is_sticky_before_callback(entry, target, col
                     a._inventory_modules_diagnostic()
                 elif entry == 'public':
                     ca.diagnostic_snapshot(deadline=time.monotonic() + 2)
+                elif entry == 'direct':
+                    inventory.inventory_modules(a, deadline=time.monotonic() + 2)
                 else:
                     snapshot(a, deadline=time.monotonic() + 2)
             except BaseException as exc:
