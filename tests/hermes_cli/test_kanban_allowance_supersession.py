@@ -441,6 +441,28 @@ def test_allowance_only_renewal_is_a_human_path_that_covers_nothing(primary):
         assert caught.value.code == "not_scope_stopped", (actor, kw)
 
 
+def test_allowance_only_release_then_promote_has_no_private_hold(primary):
+    from hermes_cli.kanban_actionability_private import held
+    from hermes_cli.kanban_actionability_restrictions import _context
+
+    tid = kb.create_task(primary, title="exhausted reviewer allowance", assignee="worker")
+    episode = _stopped(primary, tid)
+    payload = _prepare(primary, tid, episode, _mandate(primary, tid), allowance_only=True)
+    assert payload["covered_restriction_uids"] == []
+    with fixtures.kbc.write_txn(primary):
+        kb._append_event(primary, tid, renewal.EVENT, payload)
+    assert renewal.covered(primary, tid) == frozenset()
+    events = [{**dict(row), 'ord': row['id']} for row in primary.execute(
+        "SELECT * FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
+    assert held('ready', events) == 'stop_undecided'
+    with fixtures.kbc.write_txn(primary):
+        kb._append_event(primary, tid, 'promoted_manual', {})
+    events = [{**dict(row), 'ord': row['id']} for row in primary.execute(
+        "SELECT * FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
+    assert held('ready', events) is None
+    assert all(e['kind'] != renewal.EVENT for e in _context(events, episode))
+
+
 def test_allowance_only_renewal_keeps_the_mandate_fences(primary):
     tid, _ = fixtures._released(primary)
     early = _mandate(primary, tid)

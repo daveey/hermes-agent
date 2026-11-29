@@ -57,7 +57,7 @@ def test_verified_scope_cover_resolves_only_after_renewal_and_decision():
     ('ready', [ev('odd', 2, 'spend_budget_triaged', cause='decision_pending'),
                ev('go', 3, 'promoted_manual')], 'restriction_unattributable'),
     ('ready', [SCOPE, ev('renew', 3, 'scope_renewed', covered_restriction_uids=[]),
-               ev('go', 4, 'promoted_manual')], 'renewal_unverifiable'),
+               ev('go', 4, 'promoted_manual')], 'scope_stop_not_renewed'),
     ('ready', [ev('renew', 3, 'scope_renewed', covered_restriction_uids=['elsewhere'])], 'mandate_unverifiable'),
     ('ready', [STOP, ev('go', 3, 'promoted_manual'),
                ev('renew', 4, 'scope_renewed', covered_restriction_uids=['elsewhere'])], 'mandate_unverifiable'),
@@ -66,6 +66,24 @@ def test_verified_scope_cover_resolves_only_after_renewal_and_decision():
 ])
 def test_history_in_force_names_its_hold(status, events, reason):
     assert held(status, events) == reason
+
+
+@pytest.mark.parametrize('covered', [None, '', 'scope', {}, 0, False, [''], [None], [7], ['scope', '']])
+def test_malformed_renewal_cover_still_fails_closed(covered):
+    events = [STOP, ev('renew', 3, 'scope_renewed', covered_restriction_uids=covered),
+              ev('go', 4, 'promoted_manual')]
+    assert held('ready', events) == 'renewal_unverifiable'
+
+
+def test_empty_cover_never_releases_independent_restrictions():
+    empty = ev('renew', 3, 'scope_renewed', covered_restriction_uids=[])
+    go = ev('go', 4, 'promoted_manual')
+    assert held('ready', [empty]) is None
+    assert held('ready', [SCOPE, empty, go]) == 'scope_stop_not_renewed'
+    assert held('ready', [ev('safe', 2, 'spend_budget_triaged', cause='safety_refusal'),
+                          empty, go]) == 'safety_restriction'
+    assert held('ready', [ev('cap', 2, 'spend_budget_triaged', cause='capability_unavailable'),
+                          empty, go]) == 'restriction_unattributable'
 
 
 def test_observation_records_resolved_and_refuses_held_card_and_parent():

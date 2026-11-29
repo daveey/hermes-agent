@@ -64,8 +64,9 @@ def held(status, events, *, verified_cover=frozenset(), verified_releases=frozen
         if event['kind'] != RENEWAL:
             continue
         covered = payloads[event['uid']].get('covered_restriction_uids')
-        if not isinstance(covered, list) or not covered or not all(isinstance(u, str) and u for u in covered):
+        if not isinstance(covered, list) or not all(isinstance(u, str) and u for u in covered):
             return 'renewal_unverifiable'
+        # Human allowance-only releases cover nothing; the empty set releases no stop or mandate.
         renewals.append((event['ord'], frozenset(covered)))
     cover = verified_cover if isinstance(verified_cover, frozenset) else frozenset(verified_cover)
     for event in private:
