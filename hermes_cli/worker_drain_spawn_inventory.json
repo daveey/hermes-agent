@@ -580,6 +580,16 @@
    "routed": 0,
    "status": "pending"
   },
+  "hermes_cli/kanban_scratch_archive_ownership.py": {
+   "direct": 1,
+   "routed": 0,
+   "status": "pending"
+  },
+  "hermes_cli/kanban_scratch_archive_ownership.py": {
+   "direct": 1,
+   "routed": 0,
+   "status": "pending"
+  },
   "hermes_cli/kanban_selfwork_outbound.py": {
    "direct": 1,
    "routed": 0,
@@ -980,17 +990,17 @@
    "routed": 0,
    "status": "pending"
   },
-  "hermes_cli/update_precommit.py": {
-   "direct": 1,
-   "routed": 0,
-   "status": "pending"
-  },
   "hermes_cli/update_owning_install.py": {
    "direct": 1,
    "routed": 0,
    "status": "pending"
   },
   "hermes_cli/update_pause_deferrals.py": {
+   "direct": 1,
+   "routed": 0,
+   "status": "pending"
+  },
+  "hermes_cli/update_precommit.py": {
    "direct": 1,
    "routed": 0,
    "status": "pending"
