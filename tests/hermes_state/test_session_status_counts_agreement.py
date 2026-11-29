@@ -129,7 +129,10 @@ def withdrawn(path):
     return None if is_ask(status) else status
 
 
-def test_withdrawn_ask_leaves_the_envelope_while_counts_and_links_are_held(state_db, board):
+def test_withdrawn_ask_leaves_the_envelope_while_counts_and_links_are_held(state_db, board, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="hermes_state_session_status_snapshot")
     controls = Controls()
     so.register_outcome_provider("user-steps", controls)
     assert controls_refresh(state_db) == 1
@@ -147,6 +150,9 @@ def test_withdrawn_ask_leaves_the_envelope_while_counts_and_links_are_held(state
         assert status["coverage"]["state"] == "unknown"
         worker.join(BOUND_S)
         assert not worker.is_alive(), "the controls worker stayed parked on the held count flight"
+        records = [r for r in caplog.records if r.name == "hermes_state_session_status_snapshot"]
+        assert any("cards pending count agreement" in r.getMessage() for r in records)
+        assert not any(r.levelno >= logging.WARNING for r in records)
     # No further trigger: the settled recompute re-runs this chat's refresh.
     assert wait_for(lambda: is_done(stored_status(state_db)), 10), stored_status(state_db)
 

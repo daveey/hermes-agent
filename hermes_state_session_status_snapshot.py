@@ -237,6 +237,8 @@ def collect_parts(db: Any, tip: str, stored: Optional[dict], *, trigger: str,
     """I/O half of :func:`canonical_status`: every qualified reading for ``tip`` (a raising reader is an
     ``errors`` entry, never empty evidence). ``card_rows`` keeps the raw listed card rows instead of their
     reduced items, so a pure caller (SessionState v2) decides clock-derived card state at its own ``now``."""
+    from hermes_cli.kanban_counts_agreement import CountsPending
+
     so = _so()
     prior = stored.get("status") if isinstance(stored, dict) else None
     prior = prior if isinstance(prior, dict) and prior.get("status_version") == STATUS_VERSION else None
@@ -246,7 +248,11 @@ def collect_parts(db: Any, tip: str, stored: Optional[dict], *, trigger: str,
         try:
             return fn()
         except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
-            logger.warning("session status: %s unreadable for %s", name, tip, exc_info=True)
+            if name == "cards" and isinstance(exc, CountsPending):
+                # Bounded agreement deliberately defers; retain unknown coverage below.
+                logger.info("session status: cards pending count agreement for %s", tip)
+            else:
+                logger.warning("session status: %s unreadable for %s", name, tip, exc_info=True)
             errors[name] = f"{_SINGULAR.get(name, name)}_read_failed:{type(exc).__name__}"
             return empty
 

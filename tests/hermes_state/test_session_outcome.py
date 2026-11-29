@@ -62,6 +62,34 @@ def turn(db, reply=SUMMARY):
     say(db, "assistant", reply)
 
 
+@pytest.mark.parametrize("source", ["cards", "controls"])
+@pytest.mark.parametrize("card_rows", [False, True])
+@pytest.mark.parametrize("pending", [False, True])
+def test_pending_count_observation_stays_unknown_without_failure_warning(db, monkeypatch, caplog, source, card_rows, pending):
+    import logging
+
+    import hermes_state_session_status_snapshot as snapshot
+    from hermes_cli.kanban_counts_agreement import CountsPending
+
+    error = CountsPending("kanban counts are recomputing") if pending else RuntimeError("kanban counts are recomputing")
+
+    def unavailable(*args):
+        raise error
+
+    if source == "cards":
+        monkeypatch.setattr(so, "_read_card_rows" if card_rows else "_card_items", unavailable)
+    else:
+        monkeypatch.setattr(snapshot, "_control_items", unavailable)
+    with caplog.at_level(logging.INFO, logger=snapshot.__name__):
+        parts = snapshot.collect_parts(db, "chat", None, trigger="manual", card_rows=card_rows)
+    assert parts["errors"][source] == f"{source[:-1]}_read_failed:{type(error).__name__}"
+    records = [r for r in caplog.records if r.name == snapshot.__name__ and source in r.getMessage()]
+    assert len(records) == 1
+    expected_pending = pending and source == "cards"
+    assert records[0].levelno == (logging.INFO if expected_pending else logging.WARNING)
+    assert bool(records[0].exc_info) is not expected_pending
+
+
 # ── precedence branches 1-8 ────────────────────────────────────────────────
 
 
