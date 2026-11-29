@@ -81,7 +81,7 @@ def test_user_steps_removal_notifies_prior_sessions(tmp_path):
     assert emitted == [('session', 'user_steps')]
 
 
-def test_native_binding_coalesces_and_closes(store, tmp_path, monkeypatch):
+def test_native_binding_coalesces_and_closes(store, clock, tmp_path, monkeypatch):
     from hermes_session_state_native import SourceLease
     leases, calls = [], []
 
@@ -102,16 +102,22 @@ def test_native_binding_coalesces_and_closes(store, tmp_path, monkeypatch):
     leases[0].wake()
     leases[0].wake()
     store._capture_sources()
+    assert calls == [1], 'a write storm shares one trailing capture'
+    clock.now += SourceLease.MIN_CAPTURE_GAP_S
+    store._capture_sources()
     assert calls == [1, 1]
+    store._capture_sources()
+    assert calls == [1, 1], 'no hint, no capture'
     assert len(leases) == 1
     lease.close()
     assert leases[0].closed
+    clock.now += 1
     leases[0].wake()
     store._capture_sources()
     assert calls == [1, 1]
 
 
-def test_real_native_commit_wakes_without_tick(store, tmp_path):
+def test_real_native_commit_wakes_without_tick(store, clock, tmp_path):
     import sqlite3
     import sys
     import threading
@@ -142,6 +148,7 @@ def test_real_native_commit_wakes_without_tick(store, tmp_path):
         writer.execute('INSERT INTO items VALUES (1)')
         writer.commit()
         assert notified.wait(2), 'a real commit must queue the source'
+        clock.now += 1  # past the shared-capture window
         store._capture_sources()
         assert len(calls) == 2
     finally:

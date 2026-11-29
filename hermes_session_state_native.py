@@ -9,11 +9,16 @@ from hermes_cli.fact_source_watch import NativeSourceWatch
 class SourceLease:
     """Arm before capture, and preserve hints received during a capture/rearm."""
 
+    # A busy board commits many times a second. Hints inside this window share one
+    # trailing capture, so a write storm costs no more than the tick it replaced.
+    MIN_CAPTURE_GAP_S = 0.1
+
     def __init__(self, store, source, coverage):
         self.store, self.source, self.coverage = store, source, coverage
         self._watch = None
         self._key = None
         self._closed = False
+        self._captured_at = None
         # Retry work must run through the lease, so coverage is checked first.
         source_invalidate = getattr(source, 'set_invalidator', None)
         if source_invalidate is not None:
@@ -21,12 +26,17 @@ class SourceLease:
         self.invalidate()
 
     def invalidate(self, *, delay=0):
-        if not self._closed:
-            self.store.invalidate_source(self, delay=delay)
+        if self._closed:
+            return
+        captured = self._captured_at
+        if captured is not None:
+            delay = max(delay, captured + self.MIN_CAPTURE_GAP_S - self.store._clock())
+        self.store.invalidate_source(self, delay=delay)
 
     def __call__(self):
         if self._closed:
             return
+        self._captured_at = self.store._clock()
         paths, directories = self.coverage()
         key = (tuple(sorted(set(map(Path, paths)))), tuple(sorted(set(map(Path, directories)))))
         if key != self._key:
