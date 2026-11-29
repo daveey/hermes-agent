@@ -38,8 +38,14 @@ def _payload(raw):
 
 
 def _schema(conn):
-    return {name: {r[1] for r in conn.execute(f'PRAGMA table_info({name})')}
-            for name in ('tasks', 'task_runs', 'task_events', 'task_links', 'kanban_sync_remote_parents')}
+    schema = {name: {r[1] for r in conn.execute(f'PRAGMA table_info({name})')}
+              for name in ('tasks', 'task_runs', 'task_events', 'task_links', 'kanban_sync_remote_parents')}
+    # The usage-protocol migration adds task_events.uid to boards that never synced. A bare column is not
+    # sync identity: require run identity, or at least one event that actually carries one.
+    if 'uid' in schema['task_events'] and 'uid' not in schema['task_runs'] and not conn.execute(
+            'SELECT 1 FROM task_events WHERE uid IS NOT NULL LIMIT 1').fetchone():
+        schema['task_events'] = schema['task_events'] - {'uid'}
+    return schema
 
 
 @contextmanager
@@ -339,7 +345,7 @@ def _phase_raw(row, source):
         if current is None or current.get('status') != 'running' or current.get('ended_at') is not None:
             return result
         uid = current.get('uid')
-        if source['synced'] and not uid:
+        if source['synced'] and 'uid' in current and not uid:  # run identity column absent on a board only the usage migration added task_events.uid to
             return result
         identity['run_id'] = uid if uid else current['id']
         heartbeat = current.get('last_heartbeat_at')
