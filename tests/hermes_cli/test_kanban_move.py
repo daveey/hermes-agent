@@ -107,7 +107,8 @@ def test_move_refuses_unknown_held_and_self_only_targets(gws):
     tid, run_id = _running_hub_card(hub)
     for runs_on in (["machine:nowhere"], ["machine:hub"], ["gpu"]):
         res = km.move_task(hub.conn, tid, runs_on=runs_on, reason="r", checkpoint="c", expected_run_id=run_id)
-        assert not res["ok"] and res["reason_code"] == "no_machine", (runs_on, res)
+        expected = "machine_retired" if runs_on == ["machine:nowhere"] else "no_machine"
+        assert not res["ok"] and res["reason_code"] == expected, (runs_on, res)
     held = {**MACHINES, WORKER: {**MACHINES[WORKER], "hold": True}}
     res = km.move_task(hub.conn, tid, runs_on=["machine:worker-1"], host_reason=HR, reason="r", checkpoint="c",
                        expected_run_id=run_id, machines=held)
@@ -322,7 +323,7 @@ def test_cli_move_relabels_a_queued_card(gws):
     assert out["ok"] and out["runs_on"] == ["machine:worker-1"], out
     assert _events(hub.conn, tid)[0]["queued"] is True
     out = json.loads(_cli(f'move {tid} --runs-on machine:nowhere --host-reason worktree --reason x --json'))
-    assert out["reason_code"] == "no_machine"
+    assert out["reason_code"] == "machine_retired"
 
 
 def test_cli_move_of_a_running_card_needs_reclaim(gws, monkeypatch):

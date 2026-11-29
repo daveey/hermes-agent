@@ -217,6 +217,7 @@ def check(conn: sqlite3.Connection, task_id: str, runs_on: Any, *, force: bool =
     home = conn.execute("SELECT created_on FROM tasks WHERE id = ?", (task_id,)).fetchone()[0] or me
     matches = matching_machines(labels, pool, me=me, exclude_me=exclude_me, home=home)
     if not matches:
+        _refuse_retired_target(labels, pool)
         other = f" other than {me}" if exclude_me else ""
         from hermes_cli import kanban_claimants as kc
         if kc.refusals(labels, pool, home, pins=False):
@@ -257,6 +258,23 @@ def check(conn: sqlite3.Connection, task_id: str, runs_on: Any, *, force: bool =
         host = {**host, "capacity_wait_overridden": capacity_wait[:500]}
     return {"runs_on": labels, "previous": wn._parse(row["runs_on"]), "matches": matches, "move_no": len(past) + 1,
             "forced": bool(back and force), "me": me, "host": host}
+
+
+def _refuse_retired_target(labels: list[str], machines: Mapping[str, Mapping[str, Any]]) -> None:
+    """A successful registry read distinguishes a retired destination from temporary unavailability."""
+    names = [label.removeprefix("machine:") for label in labels if label.startswith("machine:")]
+    if len(names) != 1:
+        return
+    name = names[0]
+    entry = machines.get(name)
+    if entry is not None and entry.get("state") != "revoked":
+        return
+    state = entry.get("state") if entry is not None else "absent"
+    hold_reason = entry.get("hold_reason") if entry is not None else "unavailable (machine absent)"
+    raise MoveRefused("machine_retired", f"machine {name} is retired (registry state={state}, "
+                      f"hold_reason={hold_reason!r}); {name} will not run this card again. Files that existed "
+                      "only on its disk are gone unless they were archived off-box: move to the pool or to "
+                      "another machine and recover from other copies.")
 
 
 def _spend_budget(conn: sqlite3.Connection, task_id: str, row: Any, pool: Mapping[str, Mapping[str, Any]], *,
