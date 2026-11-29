@@ -18,7 +18,7 @@ import pytest
 from gateway.session_results import execution_result
 
 
-def _turn_start(agent_history, event, agent=None):
+def _turn_start(agent_history, event, agent=None, *, lease_wait=None):
     """What TurnRunner does for the agent run: install the hook for the bound scope, then the agent's own
     turn-start check (``conversation_loop`` runs it after acquiring the session turn lease)."""
     from agent.update_pause_cancel import pause_before_turn
@@ -26,14 +26,25 @@ def _turn_start(agent_history, event, agent=None):
     from gateway.session_update_pause_hook import installed
     agent = SimpleNamespace() if agent is None else agent
     with installed(agent, message_id=event.message_id):
-        paused = pause_before_turn(agent, agent_history)
+        if lease_wait is None:
+            paused = pause_before_turn(agent, agent_history)
+        else:
+            from agent.turn_facade_lease import admit_durable_turn_lease
+            db, sid = lease_wait
+            agent._session_db = db
+            agent._interrupt_requested = False
+            agent._emit_status = lambda *_: None
+            paused = admit_durable_turn_lease(agent, session_id=sid, relay_turn_id='waiter',
+                task_context={'platform': 'local', 'session_id': sid},
+                conversation_history=agent_history).early_result
     return None if paused is None else project_paused_result(paused, {})
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('foreign_lease', [False, True], ids=['released-writer', 'writer-still-running'])
 @pytest.mark.parametrize('checkpointable', [True, False], ids=['supported-scope', 'unsupported-scope'])
 async def test_wake_claimed_before_the_hold_goes_back_to_its_fifo_until_the_hold_lifts(tmp_path, monkeypatch,
-                                                                                         checkpointable):
+                                                                                         checkpointable, foreign_lease):
     """[daveey] t_01a1d4d4c30c7e43 (unsupported-scope): a wake whose scope cannot checkpoint (``supported`` False:
     a detached route's wake) re-queues the same way. Its turn would otherwise run unpausable inside the window,
     and the reclaim preflight refuses such a chat unit as ``unmatched gateway work``."""
@@ -67,7 +78,10 @@ async def test_wake_claimed_before_the_hold_goes_back_to_its_fifo_until_the_hold
         # The turn waited on the session turn lease (another backend's turn held it) across the start
         # of the hold: the hold is on by the time this turn would begin.
         held[0] = True
-        projected = _turn_start([], event)
+        sid = event.metadata['gateway_session_id']
+        if foreign_lease:
+            assert db.acquire_session_turn_lease(sid, 'foreign-writer')
+        projected = _turn_start([], event, lease_wait=(db, sid) if foreign_lease else None)
         if projected is not None:
             execution_result.get()['result'] = projected
             return None
@@ -96,6 +110,8 @@ async def test_wake_claimed_before_the_hold_goes_back_to_its_fifo_until_the_hold
         assert ran == [], 'the wake began its turn inside the update hold'
         assert requeued() and not authority.update_parked
         assert not authority.executing
+        if foreign_lease:
+            assert db.session_turn_lease_owner(ref.session_id)['holder'] == 'foreign-writer'
 
         # The drain keeps it queued behind the held claim (several claim polls), never re-claiming it.
         polls = len(asked)
@@ -111,6 +127,8 @@ async def test_wake_claimed_before_the_hold_goes_back_to_its_fifo_until_the_hold
             execution_result.get()['result'] = {'final_response': 'done', 'messages': []}
             return 'done'
         monkeypatch.setattr(runner, '_handle_message_with_agent', later)
+        if foreign_lease:
+            db.release_session_turn_lease(ref.session_id, 'foreign-writer')
         held[0] = False  # the hold lifts
         authority._schedule(ref)
         await async_wait_until(lambda: ran == [wake], timeout=10, what='the wake ran after the hold lifted')
