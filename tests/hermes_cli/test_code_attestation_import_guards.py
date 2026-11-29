@@ -209,6 +209,21 @@ def test_graph_traverses_only_cold_edges_and_terminates_cycle(monkeypatch):
     assert value.latched_unknowns() == ()
 
 
+@pytest.mark.parametrize('leaf', ['_opcode', '_tokenize'])
+def test_native_leaf_can_be_cold_without_builtin_registration(monkeypatch, leaf):
+    # Build-metadata seam: these extensions can be built in or dynamically
+    # linked. The local interpreters build both in, masking missing graph leaves
+    # behind builtin_module_names. Keep real graph traversal and refusal logic.
+    cut(monkeypatch, base())
+    value = ledger()
+    ordinary.preflight_inventory_import(value, leaf)
+    assert value._opaque_state == 0
+    assert value.latched_unknowns() == ()
+    with pytest.raises(ValueError, match='^module_import_unavailable$'):
+        ordinary.preflight_inventory_import(value, 'unlisted_native_extension')
+    assert_poisoned(value)
+
+
 def test_deadline_is_shared_and_does_not_poison_healthy_state(monkeypatch):
     cut(monkeypatch, base())
     value = ledger()
