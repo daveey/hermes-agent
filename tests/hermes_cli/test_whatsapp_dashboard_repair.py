@@ -63,8 +63,13 @@ def pairing(tmp_path, monkeypatch):
             starts.append(self.args)
             workers.append(self)
 
-    monkeypatch.setattr(messaging.threading, "Thread", Thread)
-    monkeypatch.setattr(messaging.threading, "Timer", Timer)
+    # Patch only onboarding's thread consumers, not the process-wide threading
+    # module: async profile preparation needs real executor/shutdown threads.
+    from agent import memory_provider
+
+    onboarding_threads = SimpleNamespace(Thread=Thread, Timer=Timer)
+    monkeypatch.setattr(messaging, "threading", onboarding_threads)
+    monkeypatch.setattr(memory_provider, "threading", onboarding_threads)
 
     def start(**kwargs):
         return asyncio.run(messaging.start_whatsapp_onboarding(web_models.WhatsAppOnboardingStart(**kwargs)))
