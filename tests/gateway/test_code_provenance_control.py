@@ -350,7 +350,8 @@ def test_blocked_inventory_default_deadline_single_flight_and_responsive_pages(r
             await asyncio.to_thread(workers[0].join, 2)
             assert not workers[0].is_alive()
             assert next(iter(control._snapshots.values()))['token'] == summary['snapshot_id']
-            monkeypatch.setattr(runtime[2], '_inventory_modules_diagnostic', lambda **kw: None)
+            from tests.hermes_cli.opaque_inventory_fixtures import empty_result
+            monkeypatch.setattr(runtime[2], '_inventory_modules_diagnostic', lambda **kw: empty_result())
             fresh = (await ask(runtime, params))['result']
             assert fresh['complete'] and fresh['snapshot_id'] != summary['snapshot_id']
         finally:

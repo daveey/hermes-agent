@@ -19,6 +19,8 @@ from hermes_cli.code_provenance_client import query
 
 def run(ledger, root, sentinel, receipt):
     assert ca._ledger() is ca._installed is ledger
+    inventory = importlib.import_module('hermes_cli.code_attestation_inventory')
+    original_cut = inventory.diagnostic_module_cut
     webapp_listener.register_control_verbs = lambda *a, **kw: None
     quiet_control.register_quiet_control = lambda *a: None
     home = Path(os.environ['HERMES_HOME'])
@@ -53,11 +55,12 @@ def run(ledger, root, sentinel, receipt):
         assert audit_wait.wait(5)
         importlib.import_module('inventory_fixture_blocked')
     module.__getattr__ = dynamic
-    def modules():
+    def modules(observed, *, deadline):
         entered.set()  # Called only after the real capture owns the ledger lock.
         assert audit_wait.wait(5)
-        return (('inventory_fixture_lazy', module),)
-    ledger._module_snapshot = modules
+        return original_cut(observed, deadline=deadline)
+    inventory.sys = SimpleNamespace(modules={'inventory_fixture_lazy': module})
+    inventory.diagnostic_module_cut = modules
     def importer():
         try:
             import_lock.acquire()
@@ -98,7 +101,8 @@ def run(ledger, root, sentinel, receipt):
             assert pc._FLIGHT.acquire(timeout=5)
             pc._FLIGHT.release()
             assert not control._snapshots
-            ledger._module_snapshot = lambda: ()
+            inventory.sys.modules.clear()
+            inventory.diagnostic_module_cut = original_cut
             recovered = await asyncio.to_thread(query, home, params, timeout=5)
             result.update(importer_done=True, flight_recovered=True, recovered=recovered)
             return result

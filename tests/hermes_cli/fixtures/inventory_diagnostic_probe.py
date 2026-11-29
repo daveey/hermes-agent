@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 from hermes_cli import code_attestation as ca
 
@@ -33,11 +33,11 @@ if mode in ('socket', 'cold', 'cold_timeout'):
     with open(os.environ['ATTEST_PROBE_OUT'], 'w') as stream:
         json.dump(result, stream)
     raise SystemExit(0)
-importlib.import_module('hermes_cli.code_attestation_inventory')
+inventory = importlib.import_module('hermes_cli.code_attestation_inventory')
 module = ModuleType('ordinary')
 module.__file__ = str(root / 'hermes_cli/code_attestation_snapshot.py')
 modules = (('ordinary', module), ('placeholder', None))
-ledger._module_snapshot = lambda: modules
+inventory.sys = SimpleNamespace(modules=dict(modules))
 retained = ledger._modules
 before = ledger._generation
 with ledger._lock:

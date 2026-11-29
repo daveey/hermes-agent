@@ -73,9 +73,9 @@ def test_real_boundary_timeout_old_pages_busy_join_and_recovery(runtime, monkeyp
                     patch.setattr(projection, '_metadata', metadata_gate)
                 elif phase == 'finalize':
                     finish = projection._Builder.finish
-                    def finish_gate(*args):
+                    def finish_gate(*args, **kwargs):
                         gate()
-                        return finish(*args)
+                        return finish(*args, **kwargs)
                     patch.setattr(projection._Builder, 'finish', finish_gate)
                 else:
                     sample = pp.CaptureProgress.set_phase

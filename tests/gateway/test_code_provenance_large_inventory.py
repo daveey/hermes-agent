@@ -8,6 +8,7 @@ import pytest
 from gateway import code_provenance_control as pc
 from hermes_cli import code_attestation as ca
 from tests.gateway import test_code_provenance_control as helpers
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 ledger = helpers.ledger
 runtime = helpers.runtime
@@ -24,6 +25,7 @@ def test_large_real_inventory_is_not_masked_by_large_projection(runtime, monkeyp
         modules.append((module.__name__, module))
     monkeypatch.setattr(a, '_inventory_modules_diagnostic', ca.Attestation._inventory_modules_diagnostic.__get__(a))
     monkeypatch.setattr(a, '_module_snapshot', lambda: modules)
+    opaque_fixtures.snapshot_source(monkeypatch, a)
     original = a._module_file
     entered = threading.Event()
     seen, workers = [], []
