@@ -25,7 +25,7 @@ from agent.i18n import t
 from gateway.config import Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
-    effective_stop_drain_timeout, effective_stop_watchdog_delay, stop_cron_drain_budget
+    effective_stop_drain_timeout, stop_cron_drain_budget
 )
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
@@ -37,7 +37,7 @@ from gateway.run_shutdown_home_notice import (
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway import exit_deadline
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, resolve_shutdown_watchdog_delay
+from gateway.shutdown_watchdog import arm_shutdown_watchdog, resolve_shutdown_watchdog_delay, _effective_watchdog_leash
 from gateway.run_shutdown_restart_wait import RESTART_CANCELLED, GatewayRestartWaitMixin
 
 # Log-record parity with the origin module.
@@ -182,12 +182,6 @@ def _delivery_target_key(platform_value: str, chat_id, thread_id, *, profile: Op
             and looks_like_telegram_private_chat_id(chat_id)):
         platform_value = f"{profile}:{platform_value}"
     return _notice_target_key(platform_value, chat_id, thread_id)
-
-
-def _effective_watchdog_leash(runner: object) -> float:
-    """Thread-watchdog leash for the stop in progress: drain + grace, clamped under launchd's live
-    ``ExitTimeOut`` minus the dump margin (here: restart.py can't import shutdown_watchdog)."""
-    return effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(runner)))
 
 
 class GatewayShutdownMixin(GatewayRestartWaitMixin, GatewaySessionEndMixin, GatewayShutdownNoticeGateMixin,

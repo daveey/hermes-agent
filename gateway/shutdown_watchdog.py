@@ -23,7 +23,7 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE, effective_stop_drain_timeout, effective_stop_watchdog_delay
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 
@@ -50,6 +50,12 @@ DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
 _STATUS_STAMP_WAIT_S = 10.0
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
+
+
+def _effective_watchdog_leash(runner: object) -> float:
+    """Thread-watchdog leash for the stop in progress: drain + grace, clamped under launchd's live
+    ``ExitTimeOut`` minus the dump margin (here: restart.py can't import shutdown_watchdog)."""
+    return effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(runner)))
 
 
 def _coerce_float(value: Any, default: float, floor: float = 0.0) -> float:
