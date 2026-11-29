@@ -18,7 +18,19 @@ _SHELLS = frozenset({'bash', 'sh', 'zsh', 'dash', 'ksh', 'source', '.'})
 
 def scan_variable_payloads(command, *, cwd, executed, budget, recurse, source, variable_source):
     if executed and variable_source:
+        # Reserve this level's siblings before recursing: a lazy consumer lets
+        # each child drain the parent's remaining sinks as falsely nested work.
+        # Bound buffering by the existing walk allowance; actual scans still
+        # charge their text normally, including newly discovered child inputs.
+        pending = []
+        remaining = budget.bytes_remaining
         for payload, payload_cwd in budget.variable_candidates.payloads(command, cwd):
+            remaining -= len(payload.encode('utf-8', errors='replace'))
+            if remaining < 0:
+                budget.refusal = 'the scan budget was exhausted (variable payload batch)'
+                return True
+            pending.append((payload, payload_cwd))
+        for payload, payload_cwd in pending:
             if recurse(payload, payload_cwd, True, source):
                 return True
     return False
