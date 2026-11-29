@@ -209,6 +209,55 @@ def test_real_cold_nested_reader_refuses_then_outer_import_is_audited(tmp_path):
     assert result is True
 
 
+def test_concurrent_cold_helper_import_keeps_lock_and_audit_custody(tmp_path):
+    from tests.hermes_cli.test_code_attestation import run_probe
+    result = run_probe(tmp_path, r'''
+        import threading
+        from hermes_cli import code_inventory_diagnostics as ordinary
+        assert ordinary._inventory_helper is None
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+        def hold_import(event, args):
+            if event == 'exec' and args[0].co_filename.endswith('/code_attestation_inventory.py'):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('import release timed out')
+        sys.addaudithook(hold_import)
+        def reader():
+            try:
+                a.unknowns()
+            except BaseException as exc:
+                errors.append(type(exc).__name__ + ':' + str(exc))
+        thread = threading.Thread(target=reader)
+        thread.start()
+        try:
+            assert entered.wait(5)
+            assert a._lock.acquire(timeout=2), 'cold helper import held ledger lock'
+            try:
+                try:
+                    a.unknowns()
+                except ValueError as exc:
+                    assert str(exc) == 'module_inventory_unavailable'
+                else:
+                    raise AssertionError('nested cold import admitted')
+            finally:
+                a._lock.release()
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive() and errors == [], errors
+        units = [u for u in a.executed_units()
+                 if u['filename'].endswith('/code_attestation_inventory.py')]
+        assert len(units) == 1 and units[0]['component'] == 'core'
+        assert units[0]['source_sha256'] == hashlib.sha256(
+            pathlib.Path(units[0]['filename']).read_bytes()).hexdigest()
+        assert not any(u.get('filename', '').endswith('/code_attestation_inventory.py')
+                       for u in a.trusted_bootstrap_seed())
+        print(json.dumps(True))
+    ''')
+    assert result is True
+
+
 def test_no_opaque_id_audit_event(monkeypatch):
     import builtins
     a, value = ledger(), Hostile()

@@ -87,6 +87,7 @@ def test_failed_poisoned_b_preserves_a_pages(opaque_runtime, monkeypatch):
             first = await helpers.ask(runtime, params)
             assert first['ok'], first
             summary = first['result']
+            assert summary['incomplete'] == ['historical_unretained_provenance']
             before = await helpers.ask(runtime, helpers.page_params(summary, section='metadata'))
             cut['x'] = Hostile()
             def fail(*args):
