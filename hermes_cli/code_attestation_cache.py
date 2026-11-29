@@ -49,6 +49,9 @@ def _digest(value):
                  value.co_varnames, value.co_filename, value.co_name,
                  value.co_qualname, value.co_firstlineno, value.co_linetable,
                  value.co_exceptiontable, value.co_freevars, value.co_cellvars)
+        return hashlib.sha256(b'code' + _digest(value)).digest()
+    if isinstance(value, slice):
+        return hashlib.sha256(b'slice' + _digest((value.start, value.stop, value.step))).digest()
     if isinstance(value, tuple):
         return hashlib.sha256(b'tuple' + b''.join(_digest(v) for v in value)).digest()
     if isinstance(value, frozenset):
@@ -66,7 +69,7 @@ def compiler_key(source, filename, optimize=None):
     blob = hashlib.sha1(b'blob ' + str(len(source)).encode() + b'\0' + source).hexdigest()
     return ['code', VERSION, blob, hashlib.sha256(source).hexdigest(), filename,
             sys.flags.optimize if optimize is None else optimize, sys.version,
-            sys.implementation.name, sys.implementation.cache_tag, 'exec:flags=0:dont_inherit']
+            sys.implementation.name, sys.implementation.cache_tag, 'exec:flags=0:dont_inherit:digest-v2']
 
 
 def _name(key):

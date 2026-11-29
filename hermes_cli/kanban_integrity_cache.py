@@ -108,17 +108,22 @@ def healthy_preprobe_identity(path):
     if previous is not None:
         if before is not None and before == previous.get('snapshot'):
             return identity
-        probe = None
-        try:
-            probe = db._sqlite_connect(path)
-            messages = [str(row[0]) for row in probe.execute('PRAGMA quick_check(1)').fetchall()]
-        except sqlite3.DatabaseError as exc:
-            if db._is_transient_sqlite_error(exc):
-                raise
-            return None
-        finally:
-            if probe is not None:
-                probe.close()
+        for attempt in range(db._PROBE_TRANSIENT_RETRIES):
+            probe = None
+            try:
+                probe = db._sqlite_connect(path)
+                messages = [str(row[0]) for row in probe.execute('PRAGMA quick_check(1)').fetchall()]
+                break
+            except sqlite3.Error as exc:
+                if not db._is_transient_sqlite_error(exc):
+                    return None
+                if attempt == db._PROBE_TRANSIENT_RETRIES - 1:
+                    raise
+                time.sleep(db._PROBE_TRANSIENT_BACKOFF_SECONDS[
+                    min(attempt, len(db._PROBE_TRANSIENT_BACKOFF_SECONDS) - 1)])
+            finally:
+                if probe is not None:
+                    probe.close()
         if not db._integrity_messages_ok(messages) or db._db_file_identity(path) != identity:
             return None
         full_started = previous['started_at']

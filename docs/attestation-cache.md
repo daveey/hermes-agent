@@ -22,6 +22,8 @@ implementation/cache tag and explicit compile flags. Code digests recursively
 include all code fields (including nested filenames, constants, line and
 exception tables). Primitive marshal version-zero encoding is used only as a
 canonical encoder; no marshal data is loaded. Frozensets are order-independent.
+Code objects, tuples and Python 3.14 slice constants have distinct type tags;
+compiler keys carry `digest-v2` so older digest encodings cannot be reused.
 RECORD keys contain the SHA-256 of the original bytes and parser format version;
 accepted duplicate rows survive so ambiguous ownership remains rejected.
 
