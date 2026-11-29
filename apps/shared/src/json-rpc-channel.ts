@@ -576,7 +576,7 @@ export class JsonRpcRequestChannel {
         if (this.transport === transport) {
           this.backendCountsDeclines = result?.declines_not_shown === true
           this.backendClarifyBatch = result?.canonical_clarify_batch === true
-          this.backendTurnLatency = result?.canonical_turn_latency === true
+          this.backendTurnLatency = result?.canonical_turn_latency === true || result?.turn_latency === true
         }
       })
       .catch(() => undefined)

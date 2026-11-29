@@ -465,7 +465,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
       this.requireConnectionGeneration(generation)
     }
 
-    if (method === 'prompt.submit' && (!this.canonical || !this.backendTurnLatency) && 'latency_trace' in params) {
+    if (method === 'prompt.submit' && !this.backendTurnLatency && 'latency_trace' in params) {
       const { latency_trace: _trace, ...withoutTrace } = params
       params = withoutTrace
     }

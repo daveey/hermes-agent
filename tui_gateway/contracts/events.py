@@ -196,6 +196,7 @@ class MessageDeltaPayload(StreamDeltaPayload):
     turn_id: str | None = None
     segment: int | None = None
     offset: int | None = None
+    latency_trace: dict[str, str] | None = None
 
 
 event("message.delta", MessageDeltaPayload, doc="One streamed chunk of the assistant reply (null text: segment boundary).")

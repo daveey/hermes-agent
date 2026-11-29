@@ -52,6 +52,7 @@ class ClientCapabilitiesResult(Result):
     #: this is true. (The legacy sidecar always asks the batch at once and is never sent the key.)
     canonical_clarify_batch: bool = False
     canonical_turn_latency: bool = False
+    turn_latency: bool = False
 
 
 method("client.capabilities", params=ClientCapabilitiesParams, result=ClientCapabilitiesResult,

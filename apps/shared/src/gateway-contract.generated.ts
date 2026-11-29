@@ -2045,6 +2045,7 @@ export interface ClientCapabilitiesResult {
   declines_not_shown?: boolean
   canonical_clarify_batch?: boolean
   canonical_turn_latency?: boolean
+  turn_latency?: boolean
 }
 /** Client→server method params / server→client request params. Unknown keys are rejected. */
 export type Params = Record<string, never>
@@ -2900,6 +2901,7 @@ export interface PetScaleResult {
 export interface PromptSubmitParams {
   session_id: string
   profile?: string | null
+  latency_trace?: TurnLatencyTrace | null
   text?: unknown
   display_kind?: string | null
   interrupted?: boolean | null
@@ -2915,6 +2917,11 @@ export interface PromptSubmitParams {
   confirm_empty_truncate?: boolean | null
   confirm_deep_truncate?: boolean | null
   rebind_survivor_row_ids?: number[] | null
+}
+/** Opaque observation IDs, never routing or authorization. */
+export interface TurnLatencyTrace {
+  trace_id: string
+  root_span_id: string
 }
 /** ``status`` is absent only on the typed-stop-phrase reply (``voice_stopped``). After a truncation the survivor row ids let the client rebind its cached ``rowId``s (``None`` map entries: drop the cached id). ``turn_isolation`` marks a compute-host dispatch. */
 export interface PromptSubmitResult {
@@ -5595,11 +5602,6 @@ export interface CanonicalModelOverride {
   provider?: string | null
   reasoning?: string | null
 }
-/** Opaque observation IDs, never routing or authorization. */
-export interface TurnLatencyTrace {
-  trace_id: string
-  root_span_id: string
-}
 /** ``prompt.submit``: the admission receipt, or ``{voice_stopped: true}``. */
 export type CanonicalSubmitResult = AdmissionStatus | CanonicalVoiceStopped
 export interface CanonicalApprovalParams {
@@ -6160,6 +6162,7 @@ export interface MessageDeltaPayload {
   turn_id?: string | null
   segment?: number | null
   offset?: number | null
+  latency_trace?: Record<string, string> | null
 }
 /** ``prompt_turn._invoke_agent._stream`` (message.delta: ``text`` + optional ``rendered``), ``agent_callbacks._agent_cbs`` (reasoning.delta / thinking.delta), ``tool_progress._progress_reasoning`` (reasoning.available). ``verbose`` rides only when the session's verbose reasoning mode is on. */
 export interface StreamDeltaPayload {

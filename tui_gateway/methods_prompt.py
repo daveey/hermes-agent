@@ -736,7 +736,7 @@ def _close_agent_init_failed_turn(
 
 def _run_after_agent_ready(
     rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None,
-    hosted_images=None, *, auto_continue=True
+    hosted_images=None, latency_ids=None, *, auto_continue=True
 ):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
@@ -789,7 +789,7 @@ def _run_after_agent_ready(
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author,
-        auto_continue=auto_continue, input_origin=input_origin)
+        auto_continue=auto_continue, input_origin=input_origin, latency_ids=latency_ids)
 
 
 _TRUNCATION_PARAMS = (
@@ -996,6 +996,11 @@ def _(rid, params: dict) -> dict:
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
+    from hermes_cli.web_turn_stages import admit_trace
+    try:
+        latency_ids = admit_trace(params).get("latency_trace")
+    except ValueError as exc:
+        return _err(rid, 4000, str(exc))
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
     # Off-screen sends (widget intents) type the row so no client renders a bubble;
     # whitelisted to "hidden" — this RPC must not mint kinds.
@@ -1106,11 +1111,11 @@ def _(rid, params: dict) -> dict:
     session["_submit_input_origin"] = input_origin
     with stage(session):
         return _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_author,
-            display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images)
+            display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images, latency_ids)
 
 
 def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_author,
-        display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images=None):
+        display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images=None, latency_ids=None):
     if turn_isolation:
         if turn_author:
             logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
@@ -1153,10 +1158,15 @@ def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_auth
     # A completed FAILED build must not wedge the session: rebuild, don't replay it.
     if not _restart_completed_failed_agent_build(sid, session, session.get("agent_ready")):
         _start_agent_build(sid, session)
+    from hermes_cli.web_turn_stages import accepted
+    key = session.get("session_key") or sid
+    profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
+    accepted(latency_ids, key, profile)
+
     _start_session_work(
         lambda: _run_after_agent_ready(
             rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
-            hosted_images),
+            hosted_images, latency_ids),
         name=f"prompt-wait-{sid}", session=session)
     return _ok(rid, {"status": "streaming", **survivor_fields})
 

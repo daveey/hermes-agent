@@ -13,6 +13,7 @@ from .sessions import InflightTurn, OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
 from .registry import canonical_method
+from .turn_latency import TurnLatencyTrace
 
 
 class CanonicalSessionParams(ProfileParams):
@@ -250,13 +251,6 @@ class CanonicalModelOverride(Params):
     # ``/model B --once --reasoning X``: this admission alone runs level X. The owner refuses a level
     # ``parse_reasoning_effort`` cannot read (``gateway/session_cli_turn.py``).
     reasoning: str | None = None
-
-
-class TurnLatencyTrace(Params):
-    """Opaque observation IDs, never routing or authorization."""
-
-    trace_id: str
-    root_span_id: str
 
 
 class CanonicalSubmitParams(CanonicalSessionParams):

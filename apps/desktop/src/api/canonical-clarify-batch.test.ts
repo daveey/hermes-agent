@@ -70,6 +70,21 @@ test('optional trace identifiers reach only a capable canonical owner', async ()
   }
 })
 
+test('legacy connections retain traces only with an advertised turn capability', async () => {
+  const ids = { trace_id: 'a'.repeat(32), root_span_id: 'b'.repeat(16) }
+
+  for (const caps of [{ turn_latency: true }, { canonical_turn_latency: true }]) {
+    const submits = await submitThrough(caps, '', { latency_trace: ids })
+    expect(submits.map(p => p.latency_trace)).toEqual([ids, ids])
+  }
+
+  for (const caps of [{}, null, { turn_latency: false }, { turn_latency: 'true' }]) {
+    const submits = await submitThrough(caps, '', { latency_trace: ids })
+    expect(submits).toHaveLength(2)
+    expect(submits.every(p => !('latency_trace' in p))).toBe(true)
+  }
+})
+
 test('every turn declares clarify_batch to an owner advertising canonical_clarify_batch', async () => {
   const submits = await submitThrough({ declines_not_shown: true, canonical_clarify_batch: true })
   expect(submits.map(params => params.clarify_batch)).toEqual([true, true])

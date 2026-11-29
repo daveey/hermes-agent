@@ -1010,10 +1010,17 @@ def _invoke_agent(
                 return
         _emit_delta(delta)
 
+    from hermes_cli.web_turn_stages import current
+    trace = current()  # Capture this turn, including callbacks on provider-owned threads.
+
     def _emit_delta(delta):
         with session["history_lock"]:
             _append_inflight_delta(session, delta)
         payload = {"text": delta}
+        if trace is not None:
+            payload["latency_trace"] = trace.wire()
+            if isinstance(delta, str) and delta.strip():
+                trace.mark("first_token")
         if streamer and (r := streamer.feed(delta)) is not None:
             payload["rendered"] = r
         if st.tts_queue is not None and isinstance(delta, str):
@@ -1431,7 +1438,7 @@ def _run_admitted_prompt(
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
     turn_author: dict | None = None, auto_continue: bool = True,
-    report_ownership_refusal: bool = True, input_origin: str = "", replay_delivery=None) -> bool:
+    report_ownership_refusal: bool = True, input_origin: str = "", replay_delivery=None, latency_ids=None) -> bool:
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1513,9 +1520,12 @@ def _run_admitted_prompt(
                     st.receipt_committed = True
                 return
             prompt, run_message, cols, streamer = prepared
-            _invoke_agent(
-                sid, session, st, prompt, run_message, streamer, images, display_kind,
-                display_metadata, turn_author, text)
+            from hermes_cli.web_turn_stages import turn_scope
+            profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
+            with turn_scope(latency_ids, session.get("session_key") or sid, profile):
+                _invoke_agent(
+                    sid, session, st, prompt, run_message, streamer, images, display_kind,
+                    display_metadata, turn_author, text)
             status_note = _absorb_turn_result(
                 sid, session, st, text, display_kind, display_metadata)
             from tui_gateway import update_pause  # [daveey] before the marker is retired: a user Stop beats the pause
