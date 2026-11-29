@@ -20,6 +20,27 @@ from typing import Any, Iterable
 
 _log = logging.getLogger(__name__)
 PULL_PAGE_BUDGET = 20  # 20 pages x 500 changes = 10k changes per database per round
+PULL_TIME_BUDGET_S = 5.0  # yield between complete pages; never interrupt an apply or skip a feed prefix
+_pull_clock = time.monotonic
+
+
+class PullBudget:
+    """Page count alone allowed slow default pulls to starve sibling boards for 26 minutes.
+
+    Always allow the first page for progress. This is a cooperative boundary,
+    not a hard deadline on network IO, one page, snapshot rebuilds or repairs.
+    Explicit unbounded callers retain their to-head contract.
+    """
+
+    def __init__(self, max_pages: int | None):
+        self.max_pages = max_pages
+        self.started = _pull_clock()
+
+    def exhausted(self, pages: int) -> bool:
+        return self.max_pages is not None and (
+            pages >= self.max_pages or (pages > 0 and _pull_clock() - self.started >= PULL_TIME_BUDGET_S))
+
+
 BUSY_RETRY_S = 0.5  # a round skipped because a dispatcher tick held the board (half of wait_for_work's tick)
 RECONCILE_BUSY_WAIT_S = 600.0  # a reconcile waits this long in all for rounds holding the board between its chunks
 _sleep = time.sleep  # tests

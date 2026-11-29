@@ -822,6 +822,7 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
     """Bound feed pages (None: to head), preserving local pending fields and optional gateway partition. [daveey]"""
     from hermes_cli.kanban_sync_stop import checkpoint
     total = pages = 0
+    budget = backlog.PullBudget(max_pages)
     from hermes_cli.kanban_sync_apply_budget import apply_page, service_pushes
     changed: dict[str, str] = {}  # status changes applied, for the parks that name those cards
     discard_replica_writes(conn, hub, board)  # a replica's outbox is never sent: its ops would mask the feed
@@ -830,7 +831,7 @@ def pull(conn: sqlite3.Connection, hub: Hub, board: str, *, observers: bool,
         changed.update(drain_home_feed(conn, board=board, observers=observers))
     cursor = int((sync.sync_state(conn) or {}).get("cursor") or 0)
     while True:
-        if max_pages is not None and pages >= max_pages:
+        if budget.exhausted(pages):
             return Pulled(total, more=True, status_changed=changed)  # unbounded, a backlog starved the round's push for hours
         pages += 1
         checkpoint()
