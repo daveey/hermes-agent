@@ -50,12 +50,12 @@ class SourceLease:
             self._watch = None
 
 
-def lease(store, source, coverage):
+def lease(store, source, coverage, *, native=None):
     """Native lease on Linux. Elsewhere (a macOS desktop serve) there is no native
     adapter, so the source keeps its previous worker-tick capture."""
     import sys
 
-    if sys.platform.startswith('linux'):
+    if sys.platform.startswith('linux') if native is None else native:
         return SourceLease(store, source, coverage)
     store.add_tick(source)
     return source
