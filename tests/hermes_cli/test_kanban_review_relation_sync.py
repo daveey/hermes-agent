@@ -351,8 +351,8 @@ def test_bad_integer_and_non_json_constants_fail_as_typed_conflict(conn, updates
     assert sync.sync_state(conn)['cursor'] != 20
 
 
-def test_real_replica_rebuild_refuses_before_checkpoint_or_unlink(home, monkeypatch):
-    from hermes_cli import kanban_sync_quarantine as quarantine
+def test_real_replica_rebuild_preserves_checkpoint_when_old_board_cannot_recover(home, monkeypatch):
+    from hermes_cli import kanban_review_relation_recovery as recovery
     support.write_sync_config(home, True)
     db = client.open_shadow('default', 'home')
     path = client.shadow_path('default')
@@ -364,17 +364,15 @@ def test_real_replica_rebuild_refuses_before_checkpoint_or_unlink(home, monkeypa
     def below_floor(*args, **kwargs):
         raise client.Resync('test floor')
 
-    def no_save(*args, **kwargs):
-        pytest.fail('refused rebuild must not publish a checkpoint')
-
     monkeypatch.setattr(client, 'pull', below_floor)
-    monkeypatch.setattr(quarantine, 'save_rebuild', no_save)
+    hub, _ = snapshot_hub(advertised=False)
     with pytest.raises(client.SyncUnavailable, match='retained'):
-        with client._pulled_replica('default', SimpleNamespace(), 'home'):
+        with client._pulled_replica('default', hub, 'home'):
             pytest.fail('no successful rebuild')
-    assert path.exists()
-    reopened = kbc.connect(path)
+    assert recovery.load(path, 'default') is not None
+    reopened = client.open_shadow('default', 'home')
     try:
         assert records(reopened, TABLES[1])[0] == row(TABLES[1])
+        assert sync.sync_state(reopened)['cursor'] == 0
     finally:
         reopened.close()

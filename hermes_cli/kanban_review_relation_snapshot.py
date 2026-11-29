@@ -45,6 +45,8 @@ def resync(conn, hub, board, *, observers, partition=None):
     from hermes_cli.kanban_sync_quarantine import certified_page
     from hermes_cli.kanban_sync_snapshot_tasks import finish_rebuild
     from hermes_cli.kanban_sync_stop import checkpoint
+    from hermes_cli.kanban_review_relation_recovery import Coverage
+    coverage = Coverage(conn)
     order = list(client.IMPORT_ORDER)
     head, count = None, 0
     has_reviews = None
@@ -66,6 +68,7 @@ def resync(conn, hub, board, *, observers, partition=None):
                 validate(page, table, after)
             head = page['head'] if head is None else head
             rows = page.get('rows', [])
+
             changes = [client._row_change(table, row) for row in rows]
             if partition is not None:
                 changes = client.own_partition(conn, changes, partition)
@@ -73,9 +76,12 @@ def resync(conn, hub, board, *, observers, partition=None):
             changes = certified_page(conn, hub, board, changes)
             sync.apply_remote_changes(conn, changes, new_cursor=cursor, board=board, observers=observers,
                                       local_pending_wins=True)
+            if table in TABLES:
+                coverage.observe(conn, table, rows)
             count += len(rows)
             if not page.get('more'):
                 break
             after = str(page['next'])
+    coverage.require_complete()
     finish_rebuild(conn, hub, board, int(head or 0), partition=partition)
     return count

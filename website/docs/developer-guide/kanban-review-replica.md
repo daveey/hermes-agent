@@ -37,11 +37,28 @@ request-aware context/landing/dependency consumer, or completeness certificate i
 this slice. Keep the canonical tables empty outside isolated tests until the whole
 compatible integration is reviewed and installed.
 
-**Destructive automatic shadow rebuild currently refuses if any canonical review
-row is retained.** It does so before quarantine checkpoint publication, unfreeze
-start or file unlink. This preserves obligations but does not recover sync: a
-compatible evidence-preserving replacement/rebuild must be completed before pilot
-population/activation. No caller may bypass this refusal by deleting the mirror.
+**Destructive shadow rebuild preserves known review obligations.** Before unlink,
+`kanban_review_relation_recovery.py` publishes and fsyncs a typed board/gateway-bound
+checkpoint (`<replica>.review-rebuild.json`) independently of containment quarantine.
+Open restores inert evidence through ordinary atomic apply without advancing the
+cursor, importing tasks/runs or producing upload operations. The checksum detects
+corruption, not forged local state: the file has the same trusted local-state
+boundary as the replica DB and is never an authenticated approval.
+A pending checkpoint forces a complete snapshot even at a zero-page pull budget;
+diagnostics refuse rebuilding rather than certifying incomplete evidence.
+Stop-unfreeze intent remains sticky through retries. The checkpoint survives until
+the snapshot supplies every retained UID, immutable binding and sealed outcome at
+the same or a newer version, and the matching row materializes. Equal-version
+conflicts, omitted rows, withheld newer rows and unadvertised Boards retain evidence
+and refuse cursor certification. Cleanup follows final cursor commit and successful
+stop recovery; a crash before cleanup safely repeats.
+
+Malformed/foreign checkpoints and irreconcilable canonical coverage remain typed
+per-board refusals under normal sync backoff, never automatic erasure or approval.
+The existing owner must recover the matching canonical source or obtain explicit
+reviewed disposition of conflicting evidence before retrying. Preserve DB and
+checkpoint bytes for investigation; deleting the marker is not recovery. No new
+operator clear/release API is introduced by this slice.
 New-reader discovery alone cannot prove a pre-existing populated Board was fully
 backfilled; registration needs an explicit verified inventory boundary. Native
 archive/restore and corruption salvage retain bytes where possible, not fresh
@@ -58,12 +75,14 @@ reset, or safety-release exemption is introduced here.
 Run `scripts/run_tests.sh` with:
 
 - `tests/hermes_cli/test_kanban_review_relation_sync.py`
+- `tests/hermes_cli/test_kanban_review_relation_recovery.py`
 - `test_kanban_sync_client.py`, `test_kanban_sync_live_resync_sweep.py`,
   `test_kanban_stop_sync.py`, `test_kanban_sync_refusal.py` in that same directory
 - `test_kanban_schema_owner.py`, `test_kanban_sync_schema_guard.py`,
   `test_kanban_sync_apply_schema_cache.py`, `test_kanban_sync_apply_schema_reads.py`
 
-These exercise real native SQLite migration/apply/pull/resync and rebuild refusal,
+These exercise native SQLite migration/apply/pull/resync, typed checkpoint refusal,
+interrupted rebuild/restart, canonical coverage, immutable seals and no-upload controls,
 with fake transport pages. Board workerd fixtures separately exercise real
 snapshot/feed rows. Neither alone is authenticated Board-to-Core execution proof;
 that composed request/claim/completion proof remains required before activation.

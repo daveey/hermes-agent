@@ -912,6 +912,8 @@ def open_shadow(slug: str, gateway: str) -> sqlite3.Connection:
         guard_replica(conn)  # only the pull writes a replica (kanban_sync_pending.guard_replica)
         from hermes_cli import kanban_sync_quarantine as quarantine
         quarantine.restore(conn, quarantine.load_rebuild(path), path)
+        from hermes_cli import kanban_review_relation_recovery as reviews
+        reviews.restore(conn, reviews.load(path, slug))
         cleanup.pop_all()
         return conn
 
@@ -927,14 +929,18 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
         rebuilt = False
         generation = lag.pull_started(path)  # done only below: a failed pull leaves this gateway's pushes lagging
         from hermes_cli import kanban_sync_replica_unfreeze as unfreeze
-        repair_stop = not diagnostic and unfreeze.needed(replica, path)
-        from hermes_cli.kanban_review_relation_sync import retained as retained_review_relations
+        from hermes_cli import kanban_review_relation_recovery as reviews
+        pending_review = reviews.load(path, slug)
+        reviews.restore(replica, pending_review)
+        repair_stop = not diagnostic and (unfreeze.needed(replica, path)
+                                         or bool(pending_review and pending_review['stop_unfreeze']))
         try:
             if repair_stop:
-                if retained_review_relations(replica):
-                    raise SyncUnavailable('review relations retained: destructive replica rebuild requires compatible recovery')
+                reviews.save(replica, path, slug, stop_unfreeze=True)
                 unfreeze.begin(path)
                 raise Resync('replica consumed changes while stop-frozen')
+            if pending_review:
+                raise Resync('unfinished review evidence snapshot rebuild')
             pulled = pull(replica, hub, slug, observers=False, max_pages=max_pages)
         except Resync as exc:
             if diagnostic:
@@ -945,8 +951,7 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             from hermes_cli import kanban_sync_quarantine as quarantine
             from hermes_cli.kanban_sync_apply_receipts import before_rebuild
             before_rebuild(replica)
-            if retained_review_relations(replica):
-                raise SyncUnavailable('review relations retained: destructive replica rebuild requires compatible recovery')
+            reviews.save(replica, path, slug, stop_unfreeze=repair_stop)
             quarantine.save_rebuild(replica, path)
             stack.close()
             invalidate(path)  # must close the pooled descriptor BEFORE unlinking its database
@@ -956,6 +961,7 @@ def _pulled_replica(slug: str, hub: Hub, gateway: str, max_pages: Optional[int] 
             pulled = Pulled(resync(replica, hub, slug, observers=False), status_changed=acw.rebuilt(before, replica))
             if repair_stop:
                 unfreeze.finish(path)  # only a complete fresh snapshot certifies recovery
+            reviews.finish(path)  # after cursor certification AND stop recovery, never merely after restore
         if not diagnostic:
             from hermes_cli.kanban_sync_closure_backfill import backfill
             pulled.status_changed.update(backfill(replica, hub, slug))
