@@ -40,7 +40,7 @@ def in_view(local, evidence, prepared, *, board):
 
     if not isinstance(prepared, Prepared):
         raise ValueError('no qualified observational source')
-    prepared = prepared.qualified
+    prepared = {**prepared.qualified, 'age_s': observation.observation_age(prepared.qualified)}
     binding = prepared['binding']
     path = observation._path(board, connection_db_path(local))
     with _dispatch_tick_lock(path, create_parent=False) as held:

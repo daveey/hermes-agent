@@ -150,12 +150,8 @@ def sample(path, *, board, hub=None, now=None):
         return _capture(path, board, transport, lambda binding, counts, rows: _document(binding, counts, rows, stamp))
 
 
-def consume(path, doc, *, board, hub=None, now=None):
-    """Revalidate the current source, not a filesystem sidecar or a cached digest.
-
-    Re-evaluating the small pure rule set also prevents an input document from
-    claiming an unobserved pass. Returned timestamps are the original sample's.
-    """
+def observation_age(doc, *, now=None):
+    """Check the fixed source lifetime without I/O or renewing timestamps."""
     now = time.time() if now is None else now
     if not isinstance(doc, dict) or type(doc.get('version')) is not int or doc['version'] != VERSION:
         raise ValueError('missing or incompatible governor observation')
@@ -164,13 +160,24 @@ def consume(path, doc, *, board, hub=None, now=None):
             not math.isfinite(stamp) or not math.isfinite(expires) or
             expires != stamp + TTL_SECONDS or not stamp <= now <= expires):
         raise ValueError('stale, future or malformed governor observation')
+    return now - stamp
+
+
+def consume(path, doc, *, board, hub=None, now=None):
+    """Revalidate the current source, not a filesystem sidecar or a cached digest.
+
+    Re-evaluating the small pure rule set also prevents an input document from
+    claiming an unobserved pass. Returned timestamps are the original sample's.
+    """
+    age = observation_age(doc, now=now)
+    stamp = doc['sampled_at']
     def validate(binding, counts, rows):
         expected = _document(binding, counts, rows, stamp)
         # JSON type semantics matter: bool==int must not qualify a forged cut.
         import json
         if json.dumps(doc, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
             raise ValueError('governor observation custody or canonical cut changed')
-        return {**expected, 'available': True, 'age_s': now - stamp}
+        return {**expected, 'available': True, 'age_s': age}
 
     with _transport(hub) as transport:
         return _capture(path, board, transport, validate)
