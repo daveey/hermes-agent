@@ -20,7 +20,6 @@ from hermes_cli.kanban_usage_inventory import reserve
 from tests.agent import test_usage_anthropic as native, test_usage_anthropic_socket as sockets
 from tests.gateway import test_worker_usage_receipts as worker_receipts
 from tests.hermes_cli import kanban_sync_support as support
-from tests.hermes_cli.test_kanban_real_board_delegate import SharedHub
 from tests.hermes_cli import test_kanban_usage_real_board as board_support
 
 board_peer = board_support.board_peer
@@ -39,7 +38,7 @@ def running(tmp_path, monkeypatch, board_peer, request):
     client.ensure_identity(conn, 'default', GATEWAY)
     sync.set_mode(conn, 'primary')
     previous = sync.set_lease_client(client.HubLeaseClient(hub))
-    monkeypatch.setattr(client, 'Hub', lambda identity, timeout=None, deadline=None: SharedHub(hub))
+    # Pin identity, not transport lifetime: each production Hub closes independently.
     monkeypatch.setattr(client, 'load_identity', lambda: hub.ident)
     try:
         tid = kb.create_task(conn, title='actual Board native socket accounting', assignee='worker', runs_on=[])

@@ -11,7 +11,6 @@ from hermes_cli.kanban_usage_accounting import pending
 from hermes_cli.kanban_spend_budget import spend
 from tests.hermes_cli import kanban_sync_support as support
 from tests.hermes_cli import test_kanban_real_board_failure as bridge_support
-from tests.hermes_cli.test_kanban_real_board_delegate import SharedHub
 
 board_peer = bridge_support.board_peer
 GATEWAY = 'failure-fixture'
@@ -27,7 +26,7 @@ def test_captured_release_actual_board_lease_refuses_until_receipt(tmp_path, mon
     client.ensure_identity(conn, 'default', GATEWAY)
     sync.set_mode(conn, 'primary')
     previous = sync.set_lease_client(client.HubLeaseClient(hub))
-    monkeypatch.setattr(client, 'Hub', lambda identity, timeout=None, deadline=None: SharedHub(hub))
+    # Pin identity, not transport lifetime: each production Hub closes independently.
     monkeypatch.setattr(client, 'load_identity', lambda: hub.ident)
     try:
         tid = kb.create_task(conn, title='isolated captured missing-result accounting', assignee='worker', runs_on=[])
