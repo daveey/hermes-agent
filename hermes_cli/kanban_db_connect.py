@@ -900,11 +900,6 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
 def _ensure_activity_revision(conn: sqlite3.Connection, resolved: str) -> None:
     """Content revision for the session-list annotation's caches (``kanban_activity_revision``). Display-only: a
     failure leaves the readers on their stat fallback and never fails the open. [daveey]"""
-    from hermes_cli import kanban_governor_revision as governor_rev
-    try:
-        governor_rev.install(conn)
-    except sqlite3.Error as exc:
-        _kb._log.warning('kanban governor generation unavailable on %s (%s); coverage stays unknown', resolved, exc)
     from hermes_cli import kanban_activity_revision as rev
     try:
         rev.ensure_revision(conn, rev.tables_for(resolved))
@@ -1065,6 +1060,10 @@ def apply_schema_steps(conn: sqlite3.Connection) -> None:
     ensure_schema(conn)
     from hermes_cli import kanban_source_receipt
     kanban_source_receipt.ensure_schema(conn)  # before the capture triggers that read it
+    from hermes_cli import kanban_governor_revision
+    # A native source-generation primitive, not an optional display-cache table:
+    # replay it in the schema-owner reference too, so foreign cores cannot migrate it.
+    kanban_governor_revision.install(conn)
 
 
 @contextlib.contextmanager

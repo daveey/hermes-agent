@@ -63,6 +63,35 @@ def test_replacement_has_distinct_incarnation(board):
         assert revisions.read(other)['incarnation'] != first['incarnation']
 
 
+def test_generation_is_owned_by_installed_core_schema(tmp_path, monkeypatch):
+    import json
+    from hermes_cli import kanban_db_connect as kbc, kanban_schema_owner as schema_owner
+    from tests.hermes_cli.kanban_sync_support import kanban_home
+    home = kanban_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(schema_owner, '_DECISIONS', {})
+    monkeypatch.setattr(schema_owner, 'READ_ONLY', {})
+    path = home / 'kanban.db'
+    from contextlib import closing
+    with closing(kbc.connect(path)) as db:
+        assert revisions.read(db)
+        assert 'kanban_governor_revision' in schema_owner._reference_schema()
+        for name in revisions._TRIGGERS:
+            db.execute(f'DROP TRIGGER {name}')
+        db.execute('DROP TABLE kanban_governor_revision')
+    kbc._INITIALIZED_PATHS.discard(str(path.resolve()))
+    installed = home / 'hermes-agent'
+    (installed / 'hermes_cli').mkdir(parents=True)
+    (installed / 'install-stamp.json').write_text(json.dumps({'commit': '2cc7101849' + '0' * 30}))
+    db = kbc.connect(path)
+    try:
+        with pytest.raises(schema_owner.BoardSchemaNotOwned):
+            db.execute("UPDATE tasks SET title='foreign mutation'")
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='kanban_governor_revision'").fetchone()
+    finally:
+        db.close()
+        kbc._INITIALIZED_PATHS.discard(str(path.resolve()))
+
+
 def test_owner_setter_advances_generation_on_aba(board, monkeypatch):
     _, path = board
     from hermes_cli import kanban_db as kb
