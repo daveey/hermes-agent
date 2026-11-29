@@ -10,7 +10,8 @@ from hermes_cli.serve_producer_protocol import ResourceExhausted
 from hermes_cli.serve_producer_runtime import ProjectionRelay
 from tests.hermes_cli.test_serve_producer_lifecycle import Harness
 
-pytestmark = pytest.mark.platforms('posix')
+# Only the real production-start transition needs Linux kernel lock evidence;
+# direct relay revocation and idle mode watching remain portable POSIX coverage.
 
 
 def _relay(tmp_path):
@@ -23,6 +24,7 @@ def _relay(tmp_path):
     return ProjectionRelay(spec, home=tmp_path, runtime=tmp_path / 'runtime', generation='g', initial={'ok': True})
 
 
+@pytest.mark.platforms('posix')
 def test_withdraw_closes_admission_outputs_and_event_sink_attach(tmp_path):
     relay = _relay(tmp_path)
     assert relay.retired is False
@@ -41,6 +43,7 @@ def test_withdraw_closes_admission_outputs_and_event_sink_attach(tmp_path):
     relay.set_event_sink(None)  # detaching stays allowed
 
 
+@pytest.mark.platforms('posix')
 def test_a_closed_relay_is_as_dead_as_a_withdrawn_one(tmp_path):
     relay = _relay(tmp_path)
     key = relay.submit({'value': 1})
@@ -57,6 +60,7 @@ def test_a_closed_relay_is_as_dead_as_a_withdrawn_one(tmp_path):
     relay.set_event_sink(None)
 
 
+@pytest.mark.platforms('posix')
 def test_withdrawn_alone_retires_without_a_stop(tmp_path):
     relay = _relay(tmp_path)
     key = relay.submit({'value': 1})
@@ -68,6 +72,7 @@ def test_withdrawn_alone_retires_without_a_stop(tmp_path):
     assert relay.read(key) is None and relay.acknowledged(key) is False
 
 
+@pytest.mark.platforms('posix')
 def test_acknowledged_needs_a_published_output_and_no_pending_work(tmp_path):
     relay = _relay(tmp_path)
     key = relay.submit({'value': 1})
@@ -80,6 +85,7 @@ def test_acknowledged_needs_a_published_output_and_no_pending_work(tmp_path):
     relay.set_event_sink(lambda payload: None)  # a live relay accepts a sink
 
 
+@pytest.mark.platforms('posix')
 def test_revoke_generation_alone_keeps_the_relay_usable(tmp_path):
     relay = _relay(tmp_path)
     relay.revoke_generation()  # a flush of one generation (roster change), not a retirement
@@ -88,6 +94,7 @@ def test_revoke_generation_alone_keeps_the_relay_usable(tmp_path):
     relay.set_event_sink(lambda payload: None)
 
 
+@pytest.mark.platforms('linux')
 def test_to_off_withdraws_before_detach_and_drain(tmp_path):
     h = Harness(tmp_path)
     seen = []
@@ -105,6 +112,7 @@ def test_to_off_withdraws_before_detach_and_drain(tmp_path):
     assert seen == [True], 'admission is closed before detach and before the legacy owner returns'
 
 
+@pytest.mark.platforms('posix')
 def test_idle_watch_does_not_reread_an_unchanged_mode_file(tmp_path, monkeypatch):
     reads = []
     real = lifecycle_mod.read_mode

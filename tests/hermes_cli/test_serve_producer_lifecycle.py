@@ -18,7 +18,8 @@ from hermes_cli.serve_producer_mode import MASTER_ENV, PANEL_ENV, initialize_mod
 from hermes_cli.serve_producer_runtime import ProjectionRelay
 from tests.waiting import wait_until
 
-pytestmark = pytest.mark.platforms('posix')
+# Successful production relay startup authenticates an inherited FLOCK through
+# Linux fdinfo. Keep portable mode/refusal coverage on POSIX hosts separately.
 
 
 def _cut(gate, installation, errors=()):
@@ -74,6 +75,7 @@ class Harness:
         return True
 
 
+@pytest.mark.platforms('linux')
 def test_both_directions_same_pid_with_ordered_drain(tmp_path):
     h = Harness(tmp_path)
     pid = os.getpid()
@@ -99,6 +101,7 @@ def test_both_directions_same_pid_with_ordered_drain(tmp_path):
     assert os.getpid() == pid
 
 
+@pytest.mark.platforms('posix')
 def test_incomplete_admission_never_retires_legacy_or_starts_child(tmp_path):
     h = Harness(tmp_path, errors=('raw_ledger:missing',))
     write_mode(tmp_path, external=True)
@@ -106,6 +109,7 @@ def test_incomplete_admission_never_retires_legacy_or_starts_child(tmp_path):
     assert 'retire' not in h.log and h.relays == [] and 'admission incomplete' in h.lifecycle.reason
 
 
+@pytest.mark.platforms('posix')
 def test_unretired_legacy_blocks_child_and_there_is_no_fallback(tmp_path):
     h = Harness(tmp_path, retire=False)
     write_mode(tmp_path, external=True)
@@ -116,6 +120,7 @@ def test_unretired_legacy_blocks_child_and_there_is_no_fallback(tmp_path):
     assert h.lifecycle.poll_once() == UNAVAILABLE, 'fenced until a supervised restart'
 
 
+@pytest.mark.platforms('linux')
 def test_failed_initial_publication_closes_child_and_never_attaches(tmp_path):
     h = Harness(tmp_path, publish=False)
     write_mode(tmp_path, external=True)
@@ -124,6 +129,7 @@ def test_failed_initial_publication_closes_child_and_never_attaches(tmp_path):
     assert not h.relays[0].is_alive()
 
 
+@pytest.mark.platforms('linux')
 def test_surviving_descendant_keeps_unavailable_and_fenced(tmp_path):
     h = Harness(tmp_path)
     write_mode(tmp_path, external=True)
@@ -141,6 +147,7 @@ def test_surviving_descendant_keeps_unavailable_and_fenced(tmp_path):
     assert relay.retire(timeout=10)
 
 
+@pytest.mark.platforms('linux')
 def test_superseded_transition_never_attaches(tmp_path):
     h = Harness(tmp_path)
     original = h.publish_initial
@@ -155,6 +162,7 @@ def test_superseded_transition_never_attaches(tmp_path):
     assert 'attach' not in h.log and not h.relays[0].is_alive()
 
 
+@pytest.mark.platforms('posix')
 def test_master_off_overrides_stored_external_mode(tmp_path):
     h = Harness(tmp_path, environ={MASTER_ENV: '0'})
     write_mode(tmp_path, external=True)
@@ -162,6 +170,7 @@ def test_master_off_overrides_stored_external_mode(tmp_path):
     assert h.log == [] and h.relays == []
 
 
+@pytest.mark.platforms('linux')
 def test_master_off_start_publishes_off_so_external_peers_drain(tmp_path):
     peer = Harness(tmp_path)
     write_mode(tmp_path, external=True)
@@ -171,6 +180,7 @@ def test_master_off_start_publishes_off_so_external_peers_drain(tmp_path):
     assert peer.lifecycle.poll_once() == OFF
 
 
+@pytest.mark.platforms('posix')
 def test_unset_env_never_overrides_stored_setter_and_panel_env_initializes(tmp_path):
     write_mode(tmp_path, external=True)
     assert initialize_mode(tmp_path, {}) == {'external': True, 'revision': 1}
@@ -178,6 +188,7 @@ def test_unset_env_never_overrides_stored_setter_and_panel_env_initializes(tmp_p
     assert initialize_mode(tmp_path, {PANEL_ENV: 'false'}) == {'external': False, 'revision': 2}
 
 
+@pytest.mark.platforms('linux')
 def test_watch_thread_follows_the_real_cli_setter_without_restart(tmp_path):
     h = Harness(tmp_path)
     h.lifecycle.start_watching(interval=0.1)
@@ -193,6 +204,7 @@ def test_watch_thread_follows_the_real_cli_setter_without_restart(tmp_path):
     assert read_mode(tmp_path)['revision'] == 2
 
 
+@pytest.mark.platforms('linux')
 @pytest.mark.parametrize('refusal', ['false', 'exception'])
 def test_failed_legacy_successor_never_claims_off_or_reopens_admission(tmp_path, refusal):
     h = Harness(tmp_path)
@@ -218,6 +230,7 @@ def test_failed_legacy_successor_never_claims_off_or_reopens_admission(tmp_path,
 
 
 
+@pytest.mark.platforms('linux')
 def test_roster_descriptor_is_resolved_under_the_held_launch_gate(tmp_path):
     """B02: the relay (home/roster binding) is built only while the admission gate is held and closes after."""
     h = Harness(tmp_path)
@@ -247,3 +260,32 @@ def test_roster_descriptor_is_resolved_under_the_held_launch_gate(tmp_path):
     h.lifecycle.poll_once()
     wait_until(lambda: h.lifecycle.state in (OFF, UNAVAILABLE), timeout=60)
     assert h.lifecycle.state == OFF
+
+
+@pytest.mark.platforms('macos')
+def test_native_macos_default_admission_refuses_without_a_census_adapter(tmp_path):
+    from hermes_cli.serve_producer_lifecycle import default_admit
+
+    with pytest.raises(AdmissionUnavailable, match='^no linux census adapter$'):
+        default_admit(tmp_path / 'runtime', tmp_path, root=tmp_path)
+    assert not (tmp_path / 'runtime').exists()
+
+
+@pytest.mark.platforms('macos')
+def test_native_macos_external_transition_stays_fenced_before_legacy_retirement(tmp_path):
+    from hermes_cli.serve_producer_lifecycle import default_admit
+
+    h = Harness(tmp_path)
+    h.lifecycle._admit = lambda: default_admit(tmp_path / 'runtime', tmp_path, root=tmp_path)
+    write_mode(tmp_path, external=True)
+    assert h.lifecycle.poll_once() == UNAVAILABLE
+    reason = 'AdmissionUnavailable: no linux census adapter'
+    assert h.lifecycle.reason == reason
+    assert h.log == [] and h.relays == []
+    assert h.lifecycle._legacy_running is True
+    assert not (tmp_path / 'runtime').exists()
+    for external in (False, True):
+        write_mode(tmp_path, external=external)
+        assert h.lifecycle.poll_once() == UNAVAILABLE
+        assert h.lifecycle.reason == reason
+        assert h.log == [] and h.relays == []
