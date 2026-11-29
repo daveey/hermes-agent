@@ -211,17 +211,25 @@ class CodeProvenanceControl:
             _FLIGHT.release()
 
     def _publish(self, peer, identity, snapshot, disk, ledger):
+        from hermes_cli.code_attestation_inventory import validate_inventory_result
+        validate_inventory_result(snapshot.inventory)
         token = secrets.token_hex(32)
         with self._state:
             now = time.monotonic()
             self._snapshots = {p: s for p, s in self._snapshots.items() if now < s['expires']}
             stored = {'token': token, 'expires': now + TTL_SECONDS,
                 'identity': identity, 'snapshot': snapshot, 'disk': disk, 'ledger': ledger}
+            summary = self._summary(stored)
             self._snapshots[peer] = stored
-        return self._summary(stored)
+        return summary
 
     def _summary(self, stored):
+        from hermes_cli.code_attestation_inventory import validate_inventory_result
         snapshot = stored['snapshot']
+        inventory = validate_inventory_result(snapshot.inventory)
+        incomplete = ['historical_unretained_provenance']
+        if inventory.retained_opaque_bindings:
+            incomplete.append('opaque_module_provenance')
         return {'purpose': 'diagnostic_only', 'complete': True, 'full_provenance': False,
             'snapshot_id': stored['token'], 'ttl_seconds': TTL_SECONDS,
             'captured': {'identity': stored['identity'], 'generation': snapshot.generation,
@@ -229,7 +237,7 @@ class CodeProvenanceControl:
             'current': self.current(), 'disk': stored['disk'], 'ledger': dict(snapshot.boot),
             'sections': {key: dict(value) for key, value in snapshot.manifest.items()},
             'raw': dict(snapshot.manifest['unknowns']),
-            'incomplete': ['historical_unretained_provenance'],
+            'incomplete': incomplete,
             'canonical_json': 'ASCII escaped; sorted keys; compact separators; no NaN; array SHA256'}
 
     def page(self, params, peer):

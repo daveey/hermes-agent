@@ -18,7 +18,6 @@ import subprocess
 import sys
 import sysconfig
 from collections import Counter, OrderedDict, deque
-from itertools import islice
 import threading
 import time
 from types import CodeType, FunctionType
@@ -30,6 +29,7 @@ from hermes_cli.code_attestation_cache import codes as _codes, same as _same
 # import inside its first inventory would itself change the observed code graph.
 from hermes_cli.code_inventory_diagnostics import (
     InventoryObservation, classify_module_file, inventory_modules,
+    check_opaque_state, initialize_opaque_state, module_snapshot,
 )
 
 if TYPE_CHECKING:
@@ -640,6 +640,7 @@ class Attestation:
         self._source_cache = OrderedDict()
         self._cache_bytes = 0
         self._modules = {}  # bounded strong identity inventory, including replacements
+        initialize_opaque_state(self)
         self._stdlib = Path(sysconfig.get_path("stdlib")).resolve()
         self._blobs = {}
         # Route detection runs first: a refused route latches unsupported-route without paying for
@@ -759,6 +760,7 @@ class Attestation:
         """Blocking and informational unknowns, from one locked ledger observation."""
         observation = InventoryObservation(self, enabled=inventory, prepare=inventory)
         with observation as diagnostics:
+            self._check_opaque_state()
             if inventory:
                 self._settle()
                 self._inventory_modules(diagnostics=diagnostics, prepared=observation.prepared)
@@ -790,11 +792,7 @@ class Attestation:
                 return
             self._known[id(nested)] = (nested, component)
 
-    def _module_snapshot(self):
-        modules = tuple(islice(sys.modules.items(), MAX_UNITS + 1))
-        if len(modules) > MAX_UNITS:
-            self.mark_unknown("module-inventory-limit")
-        return modules[:MAX_UNITS]
+    _module_snapshot = module_snapshot
 
     def _inventory_preexisting(self, required=SEED):
         for name, module in self._module_snapshot():
@@ -1865,6 +1863,7 @@ class Attestation:
     def unknowns(self):
         observation = InventoryObservation(self, prepare=True)
         with observation as diagnostics:
+            self._check_opaque_state()
             self._settle()
             self._inventory_modules(diagnostics=diagnostics, prepared=observation.prepared)
             return tuple(sorted(self._unknown))
@@ -1880,6 +1879,7 @@ class Attestation:
         _check_inventory_deadline(deadline)
         observation = InventoryObservation(self, deadline=deadline, prepare=True)
         with observation as diagnostics:
+            self._check_opaque_state()
             self._settle(deadline=deadline)
             _check_inventory_deadline(deadline)
             self._inventory_modules(deadline=deadline, diagnostics=diagnostics, prepared=observation.prepared)
@@ -1892,9 +1892,12 @@ class Attestation:
                     "route": self.route, "generation": self._generation,
                     "unknowns": tuple(sorted(self._unknown))}
 
+    _check_opaque_state = check_opaque_state
+
     def latched_unknowns(self):
         """The latched unknowns without a module inventory (cheap: polled while measuring)."""
         with self._lock:
+            self._check_opaque_state()
             self._settle()
             return tuple(sorted(self._unknown))
 

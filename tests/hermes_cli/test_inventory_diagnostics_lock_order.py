@@ -12,9 +12,10 @@ import pytest
 
 from hermes_cli import code_attestation as ca
 from hermes_cli import code_inventory_diagnostics as diagnostics
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 
-def ledger_fixture(tmp_path):
+def ledger_fixture(tmp_path, monkeypatch):
     ledger = object.__new__(ca.Attestation)
     ledger._lock = threading.RLock()
     ledger._tls = threading.local()
@@ -31,12 +32,14 @@ def ledger_fixture(tmp_path):
     ledger.route = None
     ledger._module_snapshot = lambda: ()
     ledger._settle = lambda **_kwargs: None
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     return ledger
 
 
 @pytest.mark.parametrize('entry', ['integrity_observation', 'unknowns', 'partition'])
 def test_sink_lookup_enablement_and_emit_are_outside_ledger_lock(tmp_path, monkeypatch, entry):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     events = []
 
     class Sink:
@@ -64,11 +67,11 @@ def test_sink_lookup_enablement_and_emit_are_outside_ledger_lock(tmp_path, monke
         ledger.quiet_unknown_partition(inventory=True)
     else:
         getattr(ledger, entry)()
-    assert events == ['lookup', 'enabled', 'emit']
+    assert events == []  # D2: no optional logging setup on an inventory read.
 
 
 def test_nested_public_read_never_logs_under_outer_ledger_lock(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
 
     def forbidden(*_args):
         raise AssertionError('nested reader consulted logging')
@@ -81,7 +84,7 @@ def test_nested_public_read_never_logs_under_outer_ledger_lock(tmp_path, monkeyp
 
 
 def test_completed_row_excludes_time_after_scan_and_before_emit(tmp_path, monkeypatch, caplog):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     clocks = [100, 10]
     monkeypatch.setattr(diagnostics, 'monotonic_ns', lambda: clocks[0])
     monkeypatch.setattr(diagnostics, 'thread_time_ns', lambda: clocks[1])
@@ -90,13 +93,12 @@ def test_completed_row_excludes_time_after_scan_and_before_emit(tmp_path, monkey
             ledger._inventory_modules(diagnostics=timer)
             clocks[0] += 20_000_000
             clocks[1] += 10_000_000
-    row = next(r for r in caplog.records if r.name == diagnostics.__name__)
-    assert 'outcome=completed' in row.getMessage()
-    assert row.args[4:6] == (0.0, 0.0)
+    assert timer is None
+    assert not [r for r in caplog.records if r.name == diagnostics.__name__]
 
 
 def test_no_inventory_partition_does_not_consult_logging(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
 
     def forbidden(*_args):
         raise AssertionError('cheap partition consulted logging')
@@ -106,7 +108,7 @@ def test_no_inventory_partition_does_not_consult_logging(tmp_path, monkeypatch):
 
 
 def test_deadline_aborted_inventory_emits_one_partial_row_and_preserves_exception(tmp_path, monkeypatch, caplog):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     module = ModuleType('first')
     ledger._module_snapshot = lambda: (('first', module), ('second', module))
     original = TimeoutError('original inventory deadline')
@@ -124,9 +126,8 @@ def test_deadline_aborted_inventory_emits_one_partial_row_and_preserves_exceptio
             ledger.integrity_observation(deadline=time.monotonic() + 60)
     assert raised.value is original
     rows = [r for r in caplog.records if r.name == diagnostics.__name__]
-    assert len(rows) == 1
-    assert 'outcome=aborted' in rows[0].getMessage()
-    assert 'modules=1' in rows[0].getMessage()
+    assert rows == []
+    assert not ledger._lock._is_owned()
 
 
 @pytest.mark.parametrize('mode', ['module_lock', 'handler_lock'])
@@ -139,7 +140,7 @@ def test_logging_holder_can_enter_real_audit_during_inventory(tmp_path, monkeypa
             capture_output=True, text=True, timeout=25, check=False)
         assert result.returncode == 0, result.stdout + result.stderr
         return
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     holding_log = threading.Event()
     in_inventory = threading.Event()
     audit_entered = threading.Event()
@@ -160,7 +161,7 @@ def test_logging_holder_can_enter_real_audit_during_inventory(tmp_path, monkeypa
 
     ledger._settle = settle
     monkeypatch.setattr(diagnostics, 'logger', None if mode == 'module_lock' else diagnostics.logger)
-    sink = diagnostics.logger
+    sink = logging.getLogger(diagnostics.__name__)
     if mode == 'handler_lock':
         monkeypatch.setattr(sink, 'isEnabledFor', lambda _level: True)
         monkeypatch.setattr(sink, 'info', lambda *_args: handler.acquire() or handler.release())

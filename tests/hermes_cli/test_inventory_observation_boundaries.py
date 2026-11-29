@@ -29,8 +29,8 @@ def test_extracted_observer_is_declared_and_checked_by_updater(tmp_path):
     assert refused is not None and refused[0] == relative
 
 
-def test_inventory_partition_settles_pending_evidence_before_scan_and_read(tmp_path):
-    ledger = ledger_fixture(tmp_path)
+def test_inventory_partition_settles_pending_evidence_before_scan_and_read(tmp_path, monkeypatch):
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     events = []
 
     def settle():
@@ -52,7 +52,7 @@ def test_inventory_partition_settles_pending_evidence_before_scan_and_read(tmp_p
 
 @pytest.mark.parametrize('entry', ['integrity_observation', 'unknowns', 'partition'])
 def test_scan_clock_excludes_settlement_and_lock_acquisition(tmp_path, monkeypatch, caplog, entry):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     clocks = [100, 10]
     monkeypatch.setattr(diagnostics, 'monotonic_ns', lambda: clocks[0])
     monkeypatch.setattr(diagnostics, 'thread_time_ns', lambda: clocks[1])
@@ -74,15 +74,13 @@ def test_scan_clock_excludes_settlement_and_lock_acquisition(tmp_path, monkeypat
         else:
             getattr(ledger, entry)()
     rows = [r for r in caplog.records if r.name == diagnostics.__name__]
-    assert len(rows) == 1
-    # Preparation and classification take independent snapshots; both are timed.
-    assert rows[0].args[4:6] == (8.0, 2.0)
-    assert rows[0].args[-1]['modules'] == (0, 8.0, 2.0)
+    assert rows == []  # D2 removes optional timing, not either inventory cut.
+    assert clocks == [18_008_000_100, 4_002_000_010]
 
 
 @pytest.mark.parametrize('failure', ['settle', 'pre_scan_deadline'])
 def test_reader_failure_before_scan_emits_no_inventory_row(tmp_path, monkeypatch, caplog, failure):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     original = TimeoutError('before inventory')
     checks = []
 
@@ -121,7 +119,7 @@ def test_late_sink_is_cached_after_first_lookup(monkeypatch):
 
 @pytest.mark.parametrize('cached_sink', [False, True])
 def test_busy_logging_setup_does_not_delay_bounded_integrity_reader(tmp_path, monkeypatch, cached_sink):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     scans = []
     ledger._module_snapshot = lambda: scans.append('scanned') or ()
     held = threading.Event()

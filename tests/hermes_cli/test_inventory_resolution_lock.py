@@ -11,7 +11,7 @@ from tests.hermes_cli.test_inventory_diagnostics_lock_order import ledger_fixtur
 
 
 def test_import_audit_progresses_while_inventory_resolves(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     source = tmp_path / 'module.py'
     source.write_text('value = 1\n')
     module = ModuleType('inventory_fixture')
@@ -61,7 +61,7 @@ def test_import_audit_progresses_while_inventory_resolves(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize('change', ['filename', 'replacement', 'addition', 'removal'])
 def test_changed_snapshot_never_uses_stale_prepared_path(tmp_path, monkeypatch, change):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     first, second = tmp_path / 'first.py', tmp_path / 'second.py'
     first.write_text('first = 1\n')
     second.write_text('second = 2\n')
@@ -102,7 +102,7 @@ def test_changed_snapshot_never_uses_stale_prepared_path(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize('entry', ['integrity_observation', 'unknowns', 'partition'])
 def test_every_observation_freshly_resolves_symlinks(tmp_path, monkeypatch, entry):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     one, two, link = tmp_path / 'one.py', tmp_path / 'two.py', tmp_path / 'link.py'
     one.write_text('one = 1\n')
     two.write_text('two = 2\n')
@@ -126,7 +126,7 @@ def test_every_observation_freshly_resolves_symlinks(tmp_path, monkeypatch, entr
 
 
 def test_nested_reader_retains_held_lock_and_fresh_resolution(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     module = ModuleType('nested')
     module.__file__ = str(tmp_path / 'nested.py')
     monkeypatch.setattr(ledger, '_module_snapshot', lambda: (('nested', module),))
@@ -145,7 +145,7 @@ def test_nested_reader_retains_held_lock_and_fresh_resolution(tmp_path, monkeypa
 
 
 def test_failed_preparation_never_returns_observation_and_releases_lock(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     module = ModuleType('broken')
     module.__file__ = str(tmp_path / 'broken.py')
     monkeypatch.setattr(ledger, '_module_snapshot', lambda: (('broken', module),))
@@ -168,7 +168,7 @@ def test_native_ticket_socket_progresses_during_fresh_resolution(tmp_path, monke
     from gateway.runtime_bootstrap import TicketStore
     from gateway import runtime_bootstrap
 
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     module = ModuleType('slow_inventory_module')
     source = tmp_path / 'slow.py'
     source.write_text('value = 1\n')
@@ -242,7 +242,7 @@ def test_native_ticket_socket_progresses_during_fresh_resolution(tmp_path, monke
 
 
 def test_removed_unrooted_module_still_latches_observed_unknown(tmp_path, monkeypatch):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     module = ModuleType('initial_unrooted')
     source = tmp_path / 'untrusted' / 'source.py'
     source.parent.mkdir()

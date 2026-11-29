@@ -8,14 +8,66 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from itertools import islice
 from pathlib import Path
 from time import monotonic_ns, thread_time_ns
 
 # Never import logging from an audited inventory: its first import may execute
 # stdlib generators after their provenance boundary. Gate optional timing on the
 # service's already-initialized sink instead of changing the observed import graph.
-_logging = sys.modules.get('logging')
-logger = _logging.getLogger(__name__) if _logging is not None else None
+logger = None
+_inventory_helper = None
+
+
+def initialize_opaque_state(ledger):
+    # Only initial construction, never fork or recovery of an existing ledger.
+    ledger._opaque_state = 0
+    ledger._opaque_modules = {}
+    ledger._opaque_by_name = {}
+    ledger._opaque_bytes = 0
+    ledger._opaque_next = 1
+
+
+def check_opaque_state(self):
+    # Cached readers must neither import siblings nor enumerate modules.
+    state = self.__dict__.get('_opaque_state')
+    if type(state) is not int or state != 0:
+        raise ValueError('opaque_state_unavailable')
+
+
+def module_snapshot(self):
+    from hermes_cli.code_attestation import MAX_UNITS
+    modules = tuple(islice(sys.modules.items(), MAX_UNITS + 1))
+    if len(modules) > MAX_UNITS:
+        self.mark_unknown('module-inventory-limit')
+    return modules[:MAX_UNITS]
+
+
+def _resolve_inventory_helper(ledger):
+    global _inventory_helper
+    if _inventory_helper is None:
+        owned = getattr(ledger._lock, '_is_owned', None)
+        if not callable(owned) or owned():
+            raise ValueError('module_inventory_unavailable')
+        from hermes_cli import code_attestation_inventory
+        _inventory_helper = code_attestation_inventory
+    return _inventory_helper
+
+
+def _strict_cut(ledger, helper, deadline, prepared=None):
+    cut = helper.diagnostic_module_cut(ledger, deadline=deadline)
+    helper.observe_opaque_bindings(ledger, cut, deadline=deadline, strict=True)
+    if prepared is not None:
+        if type(prepared) is not dict:
+            raise ValueError('module_inventory_unavailable')
+        history = []
+        for key, item in dict.items(prepared):
+            if (type(key) is not tuple or len(key) != 2 or type(key[0]) is not str
+                    or type(key[1]) is not int or type(item) is not tuple or len(item) != 3):
+                raise ValueError('module_inventory_unavailable')
+            history.append((key[0], item[0]))
+        helper.observe_opaque_bindings(ledger, history, deadline=deadline, strict=True)
+    return cut
 
 
 def classify_module_file(self, name, filename, path, owner):
@@ -117,6 +169,8 @@ class InventoryDiagnostics:
 
 def inventory_modules(ledger, *, deadline=None, diagnostics=None, prepared=None):
     from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
+    helper = _resolve_inventory_helper(ledger)
+    cut = _strict_cut(ledger, helper, deadline, prepared)
 
     if diagnostics is not None:
         diagnostics.scanned = True
@@ -132,7 +186,7 @@ def inventory_modules(ledger, *, deadline=None, diagnostics=None, prepared=None)
         # Retain the initial observations too: a removed/replaced module or an
         # overwritten filename must not erase evidence seen during preparation.
         entries = [(name, item[0], item[1], item) for (name, _), item in (prepared or {}).items()]
-        for name, module in ledger._module_snapshot():
+        for name, module in cut:
             filename = getattr(module, '__file__', None)
             item = prepared.get((name, id(module))) if prepared is not None else None
             if item is None or item[0] is not module or item[1] != filename:
@@ -174,9 +228,11 @@ class InventoryObservation:
         self.deadline = deadline
         owned = getattr(self.lock, '_is_owned', None)
         outer = callable(owned) and not owned()
-        self.diagnostics = InventoryDiagnostics() if enabled and outer else None
+        self.diagnostics = None
         self.prepare = prepare and outer
         self.prepared = None
+        if enabled and outer:
+            _resolve_inventory_helper(ledger)
 
     def __enter__(self):
         try:
@@ -201,6 +257,7 @@ class InventoryObservation:
 
     def _prepare(self):
         from hermes_cli.code_attestation import _check_inventory_deadline
+        helper = _resolve_inventory_helper(self.ledger)
 
         # Only collect module identities under the ledger lock. Filesystem work
         # is fresh on EVERY call, never cached across observations or retries.
@@ -224,8 +281,9 @@ class InventoryObservation:
             except Exception:  # health: allow BLE001 -- optional clocks cannot alter verification
                 timer.enabled = False
         try:
+            cut = _strict_cut(self.ledger, helper, self.deadline)
             snapshot = tuple((name, module, getattr(module, '__file__', None))
-                             for name, module in self.ledger._module_snapshot())
+                             for name, module in cut)
         finally:
             self.lock.release()
         prepared = {}

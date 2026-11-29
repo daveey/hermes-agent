@@ -10,6 +10,7 @@ import subprocess
 from tests.waiting import wait_until
 
 from tests.hermes_cli import test_code_attestation_route as route_helpers
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 import pytest
 
@@ -94,7 +95,7 @@ def test_supported_socket_refuses_dynamic_metadata_and_recovers_flight(diagnosti
     assert result['recovered']['complete'] is True
 
 
-def test_inventory_sequence_and_completed_count_include_unchanged_and_placeholder():
+def test_inventory_sequence_and_completed_count_include_unchanged_and_placeholder(monkeypatch):
     from hermes_cli import code_attestation_inventory as inv
     from hermes_cli.code_provenance_progress import CaptureProgress
     module = ModuleType('ordinary')
@@ -108,6 +109,8 @@ def test_inventory_sequence_and_completed_count_include_unchanged_and_placeholde
     ledger = SimpleNamespace(_modules={('ordinary', id(module)): (module, None)}, _generation=7,
         _module_snapshot=lambda: (('ordinary', module), ('placeholder', None)),
         _module_file=lambda name, filename: None)
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     inv.inventory_modules(ledger, progress=progress)
     assert observations == [('module_snapshot', 0), ('module_metadata', 0), ('module_file', 0),
         ('module_file', 1), ('module_metadata', 1), ('module_file', 1), ('module_file', 2), ('finished', 2)]
@@ -115,18 +118,21 @@ def test_inventory_sequence_and_completed_count_include_unchanged_and_placeholde
 
 
 @pytest.mark.parametrize('name', [object(), 1, None])
-def test_inventory_refuses_nonexact_name_before_file_or_retention(name):
+def test_inventory_refuses_nonexact_name_before_file_or_retention(name, monkeypatch):
     from hermes_cli import code_attestation_inventory as inv
     calls = []
     ledger = SimpleNamespace(_modules={}, _generation=7,
         _module_snapshot=lambda: ((name, None),),
         _module_file=lambda *args: calls.append(args))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     with pytest.raises(ValueError, match='^module_metadata_unavailable$'):
         inv.inventory_modules(ledger)
-    assert not calls and ledger._modules == {} and ledger._generation == 7
+    assert not calls and ledger._modules == {} and ledger._generation == 8
+    assert ledger._blocking_unknowns == {'opaque-state-unavailable'}
 
 
-def test_inventory_accepts_module_subclass_with_concrete_metadata():
+def test_inventory_accepts_module_subclass_with_concrete_metadata(monkeypatch):
     from hermes_cli import code_attestation_inventory as inv
     class LexerModule(ModuleType):
         pass
@@ -136,6 +142,8 @@ def test_inventory_accepts_module_subclass_with_concrete_metadata():
     ledger = SimpleNamespace(_modules={}, _generation=0,
         _module_snapshot=lambda: (('benign_lexers', module),),
         _module_file=lambda *args: calls.append(args))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     inv.inventory_modules(ledger)
     assert calls == [('benign_lexers', 'lexers.py')]
     assert ledger._modules[('benign_lexers', id(module))] == (module, 'lexers.py')

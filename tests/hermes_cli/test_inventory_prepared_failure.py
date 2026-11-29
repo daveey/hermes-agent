@@ -15,7 +15,7 @@ from tests.hermes_cli.test_inventory_diagnostics_lock_order import ledger_fixtur
 ] + [('integrity_observation', 'deadline')])
 def test_prepared_failure_is_aborted_and_excludes_settlement(
         tmp_path, monkeypatch, caplog, entry, failure):
-    ledger = ledger_fixture(tmp_path)
+    ledger = ledger_fixture(tmp_path, monkeypatch)
     clocks = [100, 10]
     monkeypatch.setattr(diagnostics, 'monotonic_ns', lambda: clocks[0])
     monkeypatch.setattr(diagnostics, 'thread_time_ns', lambda: clocks[1])
@@ -64,7 +64,4 @@ def test_prepared_failure_is_aborted_and_excludes_settlement(
     assert not ledger._lock._is_owned()
     assert events == ['prepare', 'reacquire' if failure == 'reacquire' else 'settle']
     rows = [r for r in caplog.records if r.name == diagnostics.__name__]
-    assert len(rows) == 1
-    assert rows[0].args[6] == 'aborted'
-    assert rows[0].args[4:6] == (4.0, 1.0)
-    assert rows[0].args[-1]['modules'] == (0, 4.0, 1.0)
+    assert rows == []  # D2 disables only logging; exception/lock assertions stay.

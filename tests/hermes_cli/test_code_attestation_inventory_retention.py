@@ -3,15 +3,18 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from hermes_cli import code_attestation as ca
 from hermes_cli import code_attestation_inventory as inv
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 
 @pytest.mark.parametrize('empty', [False, True])
-def test_whole_inventory_without_optional_progress(empty):
+def test_whole_inventory_without_optional_progress(monkeypatch, empty):
     module = ModuleType('ordinary')
     calls = []
     ledger = SimpleNamespace(_modules={}, _generation=0,
         _module_snapshot=lambda: () if empty else (('ordinary', module),),
         _module_file=lambda *args: calls.append(args))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     retained = ledger._modules
     inv.inventory_modules(ledger)
     assert ledger._modules is retained
@@ -21,7 +24,7 @@ def test_whole_inventory_without_optional_progress(empty):
 
 @pytest.mark.parametrize('change', ['object', 'filename', 'new_identity', 'saturated'])
 def test_whole_inventory_retains_old_references_and_accounts_changes(monkeypatch, change):
-    module, old = ModuleType('ordinary'), object()
+    module, old = ModuleType('ordinary'), ModuleType('old')
     module.__file__ = 'current.py'
     key = ('ordinary', id(old) if change == 'new_identity' else id(module))
     previous = (old if change in ('object', 'new_identity') else module,
@@ -31,10 +34,16 @@ def test_whole_inventory_retains_old_references_and_accounts_changes(monkeypatch
     ledger = SimpleNamespace(_modules=retained, _generation=7,
         _module_snapshot=lambda: (('ordinary', module),),
         _module_file=lambda *args: calls.append(args), mark_unknown=unknowns.add)
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     if change == 'saturated':
         monkeypatch.setattr(ca, 'MAX_UNITS', 1)
         ledger._module_snapshot = lambda: (('new', ModuleType('new')),)
-    inv.inventory_modules(ledger)
+    if change == 'saturated':
+        with pytest.raises(ValueError, match='module_inventory_limit'):
+            inv.inventory_modules(ledger)
+    else:
+        inv.inventory_modules(ledger)
     assert calls == ([('new', None)] if change == 'saturated' else [('ordinary', 'current.py')])
     assert ledger._modules is retained
     if change == 'saturated':
@@ -47,7 +56,7 @@ def test_whole_inventory_retains_old_references_and_accounts_changes(monkeypatch
             assert retained[key] is previous and len(retained) == 2
 
 
-def test_file_refusal_preserves_current_identity_and_generation():
+def test_file_refusal_preserves_current_identity_and_generation(monkeypatch):
     calls = []
     def refuse(*args):
         calls.append(args)
@@ -55,6 +64,8 @@ def test_file_refusal_preserves_current_identity_and_generation():
     module = ModuleType('ordinary')
     ledger = SimpleNamespace(_modules={}, _generation=7,
         _module_snapshot=lambda: (('ordinary', module),), _module_file=refuse)
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     retained = ledger._modules
     with pytest.raises(OSError, match='^ordinary_file_failure$'):
         inv.inventory_modules(ledger)

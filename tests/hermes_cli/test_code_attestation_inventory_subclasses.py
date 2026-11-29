@@ -4,6 +4,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from hermes_cli import code_attestation_inventory as inv
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 
 def _callback(*args):
@@ -32,7 +33,7 @@ def _module(kind, *, mixin_after=False):
     if not (after and kind == 'slot')
 ])
 @pytest.mark.parametrize('explicit_none', [False, True])
-def test_class_metadata_without_concrete_file_refuses_before_classification(kind, mixin_after, explicit_none):
+def test_class_metadata_without_concrete_file_refuses_before_classification(kind, mixin_after, explicit_none, monkeypatch):
     module = _module(kind, mixin_after=mixin_after)
     namespace = ModuleType.__dict__['__dict__'].__get__(module)
     if explicit_none:
@@ -41,9 +42,12 @@ def test_class_metadata_without_concrete_file_refuses_before_classification(kind
     ledger = SimpleNamespace(_modules={}, _generation=7,
         _module_snapshot=lambda: (('opaque', module),),
         _module_file=lambda *args: calls.append(args))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     with pytest.raises(ValueError, match='^module_metadata_unavailable$'):
         inv.inventory_modules(ledger)
-    assert calls == [] and ledger._modules == {} and ledger._generation == 7
+    assert calls == [] and ledger._modules == {} and ledger._generation == 8
+    assert ledger._blocking_unknowns == {'module-metadata-unavailable'}
 
 
 @pytest.mark.parametrize('kind', ['attribute', 'property', 'getattr', 'getattribute', 'slot'])

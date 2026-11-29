@@ -13,6 +13,10 @@ import json
 import time
 from types import MappingProxyType
 from typing import Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from hermes_cli.code_attestation_inventory import ModuleInventoryResult
 
 from hermes_cli.plugin_review_records import REGISTRY
 from hermes_cli.code_provenance_disk import disk_identity
@@ -39,6 +43,7 @@ class DiagnosticSnapshot:
     disk: Mapping[str, str | None]
     boot: Mapping[str, str | None]
     full_provenance: bool = False
+    inventory: ModuleInventoryResult | None = None
 
 
 def scalars(row, keys):
@@ -90,7 +95,7 @@ class _Builder:
         self.total += size + 1
         self.rows[section].append(b''.join(chunks))
 
-    def finish(self, generation, begin, disk, boot):
+    def finish(self, generation, begin, disk, boot, *, inventory=None):
         end = time.monotonic()
         self.add('metadata', {'kind': 'capture', 'generation': generation,
                              'begin_mono': begin, 'end_mono': end})
@@ -110,7 +115,8 @@ class _Builder:
         if time.monotonic() >= self.deadline:
             raise TimeoutError('snapshot_deadline')
         return DiagnosticSnapshot(MappingProxyType(sections), MappingProxyType(manifest),
-                                  generation, begin, end, MappingProxyType(disk), MappingProxyType(boot))
+                                  generation, begin, end, MappingProxyType(disk), MappingProxyType(boot),
+                                  inventory=inventory)
 
 
 def _metadata(ledger, builder):
@@ -189,7 +195,7 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
         progress.set_phase('disk')
     disk = disk_identity(ledger.core_root, deadline)
     # Resolve audited sibling execution before taking the ledger's locked view.
-    importlib.import_module('hermes_cli.code_attestation_inventory')
+    inventory_helper = importlib.import_module('hermes_cli.code_attestation_inventory')
     if time.monotonic() >= deadline:
         raise TimeoutError('snapshot_deadline')
     if progress is not None:
@@ -200,7 +206,9 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
         if progress is not None:
             progress.set_phase('inventory')
         ledger._settle(deadline=deadline)
-        ledger._inventory_modules_diagnostic(deadline=deadline, progress=progress)
+        ledger._check_opaque_state()
+        inventory = ledger._inventory_modules_diagnostic(deadline=deadline, progress=progress)
+        inventory_helper.validate_inventory_result(inventory)
         if time.monotonic() >= deadline:
             raise TimeoutError('snapshot_deadline')
         if getattr(ledger, '_reviewed_plugins', None):
@@ -211,6 +219,13 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
         if progress is not None:
             progress.set_phase('projection')
         builder = _Builder(deadline)
+        ledger._check_opaque_state()
+        for row in inventory_helper.opaque_metadata_rows(ledger, deadline=deadline):
+            builder.add('metadata', row)
+        builder.add('metadata', {'kind': 'module_inventory', 'schema': 1,
+            'snapshot_entries': inventory.snapshot_entries, 'normal_modules': inventory.normal_modules,
+            'none_sentinels': inventory.none_sentinels, 'opaque_bindings': inventory.opaque_bindings,
+            'retained_opaque_bindings': inventory.retained_opaque_bindings, 'scope': inventory.scope})
         for reason in ledger._unknown:
             builder.add('unknowns', reason)
             extension = reason in ledger._extension_unknowns and reason not in ledger._blocking_unknowns
@@ -221,7 +236,10 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
         _execution(ledger, builder)
         if progress is not None:
             progress.set_phase('finalize')
-        result = builder.finish(ledger._generation, begin, disk, boot)
+        ledger._check_opaque_state()
+        if inventory.retained_opaque_bindings != len(ledger._opaque_modules):
+            raise ValueError('module_inventory_unavailable')
+        result = builder.finish(ledger._generation, begin, disk, boot, inventory=inventory)
         if progress is not None:
             progress.set_phase('complete')
         return result

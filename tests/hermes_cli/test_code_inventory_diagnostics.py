@@ -10,6 +10,12 @@ import pytest
 
 from hermes_cli import code_attestation as ca
 from hermes_cli import code_inventory_diagnostics as diagnostics
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
+
+
+@pytest.fixture(autouse=True)
+def controlled_direct_sink(monkeypatch):
+    monkeypatch.setattr(diagnostics, 'logger', logging.getLogger(diagnostics.__name__))
 
 
 def test_cold_attestation_import_loads_observer_before_ledger_activation(tmp_path):
@@ -28,7 +34,7 @@ assert 'logging' not in sys.modules, 'observer must not initialize logging'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_actual_inventory_reports_stages_without_changing_module_observation(tmp_path, caplog):
+def test_actual_inventory_reports_stages_without_changing_module_observation(tmp_path, caplog, monkeypatch):
     ledger = object.__new__(ca.Attestation)
     ledger._components = {}
     ledger._stdlib = tmp_path
@@ -37,6 +43,8 @@ def test_actual_inventory_reports_stages_without_changing_module_observation(tmp
     module = ModuleType('not-secret-in-log')
     module.__file__ = str(tmp_path / 'not-secret-in-log.py')
     ledger._module_snapshot = lambda: (('not-secret-in-log', module),)
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     with caplog.at_level(logging.INFO, logger='hermes_cli.code_inventory_diagnostics'):
         ledger._lock = threading.RLock()
         with diagnostics.InventoryObservation(ledger) as timer:
@@ -44,9 +52,8 @@ def test_actual_inventory_reports_stages_without_changing_module_observation(tmp
     assert ledger._modules == {('not-secret-in-log', id(module)): (module, module.__file__)}
     assert ledger._generation == 1
     rows = [r for r in caplog.records if r.name == 'hermes_cli.code_inventory_diagnostics']
-    assert len(rows) == 1
-    assert 'not-secret-in-log' not in rows[0].getMessage()
-    assert set(rows[0].args[-1]) == {'resolve', 'owner', 'classify', 'modules'}
+    assert timer is None
+    assert rows == []
 
 
 def test_actual_operations_have_distinct_wall_cpu_totals(tmp_path, monkeypatch, caplog):
@@ -58,6 +65,8 @@ def test_actual_operations_have_distinct_wall_cpu_totals(tmp_path, monkeypatch, 
     module = ModuleType('observed')
     module.__file__ = str(tmp_path / 'observed.py')
     monkeypatch.setattr(ledger, '_module_snapshot', lambda: (('observed', module),))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     clocks = [10_000_000_000, 1_000_000_000]
     monkeypatch.setattr(diagnostics, 'monotonic_ns', lambda: clocks[0])
     monkeypatch.setattr(diagnostics, 'thread_time_ns', lambda: clocks[1])
@@ -77,10 +86,10 @@ def test_actual_operations_have_distinct_wall_cpu_totals(tmp_path, monkeypatch, 
         ledger._lock = threading.RLock()
         with diagnostics.InventoryObservation(ledger) as timer:
             ledger._inventory_modules(diagnostics=timer)
-    row = next(r for r in caplog.records if r.name == diagnostics.__name__)
-    assert row.args[2:6] == (10_000_000_000, 1, 12000.0, 600.0)
-    assert row.args[-1] == {'resolve': (1, 3000.0, 100.0), 'owner': (1, 4000.0, 200.0),
-                            'classify': (1, 5000.0, 300.0), 'modules': (1, 0.0, 0.0)}
+    assert timer is None
+    assert clocks == [22_000_000_000, 1_600_000_000]
+    assert ledger._modules == {('observed', id(module)): (module, module.__file__)}
+    assert not [r for r in caplog.records if r.name == diagnostics.__name__]
 
 
 @pytest.mark.parametrize('operation_raises', [False, True])
@@ -159,6 +168,8 @@ def test_fresh_resolve_detects_retargeted_symlink_for_unchanged_module(tmp_path,
     monkeypatch.setattr(ledger, '_dependency_module_path', lambda *_args: False)
     unknowns = []
     monkeypatch.setattr(ledger, '_extension_unknown', lambda *args: unknowns.append(args))
+    opaque_fixtures.initialize(ledger)
+    opaque_fixtures.snapshot_source(monkeypatch, ledger)
     ledger._inventory_modules()
     assert unknowns == []
     alias.unlink()

@@ -9,11 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import code_attestation as ca
+from tests.hermes_cli import opaque_inventory_fixtures as opaque_fixtures
 
 
 @pytest.fixture
 def ledger(monkeypatch, tmp_path):
     a = object.__new__(ca.Attestation)
+    opaque_fixtures.initialize(a)
     a.core_root, a.boot_sha = tmp_path, 'a' * 40
     a.route, a.stub_head_digest = None, None
     a._pid, a._lock = __import__('os').getpid(), threading.RLock()
@@ -34,7 +36,8 @@ def ledger(monkeypatch, tmp_path):
     a.interpreter_identity = {'executable': '/python', 'version': 'test', 'secret': 'SECRET_SENTINEL'}
     a._modules = {}
     monkeypatch.setattr(a, '_inventory_modules', lambda **kw: None)
-    monkeypatch.setattr(a, '_inventory_modules_diagnostic', lambda *, deadline=None, progress=None: None)
+    monkeypatch.setattr(a, '_inventory_modules_diagnostic',
+                        lambda *, deadline=None, progress=None: opaque_fixtures.empty_result())
     monkeypatch.setattr(ca, '_installed', a)
     return a
 
