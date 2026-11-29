@@ -30,6 +30,7 @@ from hermes_cli.code_attestation_cache import codes as _codes, same as _same
 from hermes_cli.code_inventory_diagnostics import (
     InventoryObservation, classify_module_file, inventory_modules,
     check_opaque_state, initialize_opaque_state, module_snapshot,
+    capture_snapshot, preflight_inventory_import,
 )
 
 if TYPE_CHECKING:
@@ -1166,6 +1167,7 @@ class Attestation:
     _classify_module_file = classify_module_file
 
     def _inventory_modules_diagnostic(self, *, deadline=None, progress=None):
+        preflight_inventory_import(self, 'hermes_cli.code_attestation_inventory', deadline=deadline)
         from hermes_cli.code_attestation_inventory import inventory_modules
         return inventory_modules(self, deadline=deadline, progress=progress)
 
@@ -1981,10 +1983,7 @@ def _check_inventory_deadline(deadline):
 
 def diagnostic_snapshot(*, deadline: float, progress=None) -> 'DiagnosticSnapshot':
     """Bounded metadata-only read of the already installed ledger; never authorizes code."""
-    from hermes_cli.code_attestation_snapshot import snapshot
-    if progress is None:
-        return snapshot(_ledger(), deadline=deadline)
-    return snapshot(_ledger(), deadline=deadline, progress=progress)
+    return capture_snapshot(_ledger(), deadline=deadline, progress=progress)
 
 
 def integrity_observation(*, deadline=None):

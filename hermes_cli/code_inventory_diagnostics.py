@@ -10,7 +10,7 @@ import sys
 import threading
 from itertools import islice
 from pathlib import Path
-from time import monotonic_ns, thread_time_ns
+from time import monotonic, monotonic_ns, thread_time_ns
 
 # Never import logging from an audited inventory: its first import may execute
 # stdlib generators after their provenance boundary. Gate optional timing on the
@@ -43,18 +43,143 @@ def module_snapshot(self):
     return modules[:MAX_UNITS]
 
 
-def _resolve_inventory_helper(ledger):
+# Only cold-import edges are traversed. Missing unlisted prerequisites refuse,
+# rather than guessing their transitive imports or rejecting unrelated opaque
+# bindings (notably logging). This is import safety, never provenance authority.
+_COLD_IMPORTS = {
+    'hermes_cli.code_attestation_inventory': (
+        'dataclasses', 'itertools', 'sys', 'types', 'typing',
+        'hermes_cli.code_attestation_snapshot'),
+    'hermes_cli.code_attestation_snapshot': (
+        'dataclasses', 'hashlib', 'importlib', 'json', 'time', 'types', 'typing',
+        'hermes_cli.plugin_review_records', 'hermes_cli.code_provenance_disk',
+        'hermes_cli.code_inventory_diagnostics'),
+    'hermes_cli.plugin_review_records': ('hashlib', 'json', 're', 'pathlib'),
+    'hermes_cli.code_provenance_disk': ('pathlib', 're', 'time'),
+    'dataclasses': ('re', 'sys', 'copy', 'types', 'inspect', 'keyword',
+                    'itertools', 'annotationlib', 'abc', 'reprlib'),
+    'copy': ('types', 'weakref', 'copyreg'),
+    'inspect': ('abc', 'annotationlib', 'ast', 'dis', 'collections.abc', 'enum',
+                'importlib.machinery', 'itertools', 'linecache', 'os', 're',
+                'sys', 'tokenize', 'token', 'types', 'functools', 'builtins',
+                'keyword', 'operator', 'collections', 'weakref'),
+    'annotationlib': ('ast', 'builtins', 'enum', 'keyword', 'sys', 'types'),
+    'weakref': ('_weakref', '_weakrefset', '_collections_abc', 'sys', 'itertools'),
+    'linecache': (),
+    'token': (),
+    'importlib': ('_imp', 'sys', '_frozen_importlib', '_frozen_importlib_external'),
+    'importlib.machinery': ('importlib', 'importlib._bootstrap', 'importlib._bootstrap_external'),
+    'importlib._bootstrap': ('_frozen_importlib',),
+    'importlib._bootstrap_external': ('_frozen_importlib_external',),
+    'tokenize': ('builtins', 'codecs', 'collections', 'functools', 'io',
+                 'itertools', 're', 'sys', 'token', '_tokenize'),
+    'json': ('json.decoder', 'json.encoder', 'codecs'),
+    'json.decoder': ('re', 'json.scanner', '_json'),
+    'json.encoder': ('re', '_json'),
+    'json.scanner': ('re', '_json'),
+}
+_MODULE_TYPE = type(sys)
+_ABSENT_IMPORT = object()
+
+
+def _import_deadline(deadline):
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError('code attestation inventory budget exhausted')
+
+
+def _import_namespace(namespace, limit, deadline):
+    _import_deadline(deadline)
+    if type(namespace) is not dict or len(namespace) > limit:
+        raise ValueError('module_import_unavailable')
+    entries = tuple(islice(dict.items(namespace), limit + 1))
+    if len(entries) > limit:
+        raise ValueError('module_import_unavailable')
+    # Do not hash or compare a possibly hostile str subclass/colliding key.
+    for key, _ in entries:
+        _import_deadline(deadline)
+        if type(key) is not str or len(key) > 240 * 1024:
+            raise ValueError('module_import_unavailable')
+    return dict(entries)
+
+
+def _import_module_binding(modules, name, deadline):
+    value = modules.get(name, _ABSENT_IMPORT)
+    if value is not _ABSENT_IMPORT and type(value) is not _MODULE_TYPE:
+        raise ValueError('module_import_unavailable')
+    parent, _, child = name.rpartition('.')
+    if parent:
+        package = modules.get(parent, _ABSENT_IMPORT)
+        if package is not _ABSENT_IMPORT:
+            if type(package) is not _MODULE_TYPE:
+                raise ValueError('module_import_unavailable')
+            namespace = _import_namespace(
+                _MODULE_TYPE.__dict__['__dict__'].__get__(package), 1048576, deadline)
+            attribute = namespace.get(child, _ABSENT_IMPORT)
+            if attribute is not _ABSENT_IMPORT and type(attribute) is not _MODULE_TYPE:
+                raise ValueError('module_import_unavailable')
+    return value
+
+
+def preflight_inventory_import(ledger, name, *, deadline=None):
+    """Refuse opaque import operands before Python can read their __spec__.
+
+    The already-loaded observer owns this fence, so refusal imports nothing.
+    It is a bounded reference cut, not atomicity against arbitrary concurrent
+    sys.modules replacement, nor certification of normal module attributes.
+    """
+    check_opaque_state(ledger)
+    try:
+        modules = _import_namespace(sys.modules, 16384, deadline)
+        pending, seen = [name, 'hermes_cli.code_attestation'], set()
+        while pending:
+            _import_deadline(deadline)
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            parent = current.rpartition('.')[0]
+            if parent:
+                pending.append(parent)
+            value = _import_module_binding(modules, current, deadline)
+            if value is _ABSENT_IMPORT:
+                dependencies = _COLD_IMPORTS.get(current)
+                if dependencies is None:
+                    if current not in sys.builtin_module_names:
+                        raise ValueError('module_import_unavailable')
+                else:
+                    pending.extend(dependencies)
+    except (ValueError, RuntimeError):
+        # Existing scalar store comes before best-effort reason allocation.
+        ledger._opaque_state = 2
+        try:
+            ledger.mark_unknown('opaque-state-unavailable')
+        except Exception:  # health: allow BLE001 S110 -- scalar poison, not optional reporting, is the reader fence
+            pass
+        raise ValueError('module_import_unavailable') from None
+
+
+def capture_snapshot(ledger, *, deadline, progress=None):
+    preflight_inventory_import(ledger, 'hermes_cli.code_attestation_snapshot', deadline=deadline)
+    from hermes_cli.code_attestation_snapshot import snapshot
+    if progress is None:
+        return snapshot(ledger, deadline=deadline)
+    return snapshot(ledger, deadline=deadline, progress=progress)
+
+
+def _resolve_inventory_helper(ledger, *, deadline=None):
     global _inventory_helper
     if _inventory_helper is None:
         owned = getattr(ledger._lock, '_is_owned', None)
         if not callable(owned) or owned():
             raise ValueError('module_inventory_unavailable')
+        preflight_inventory_import(ledger, 'hermes_cli.code_attestation_inventory', deadline=deadline)
         from hermes_cli import code_attestation_inventory
         _inventory_helper = code_attestation_inventory
     return _inventory_helper
 
 
 def _strict_cut(ledger, helper, deadline, prepared=None):
+    preflight_inventory_import(ledger, 'hermes_cli.code_attestation', deadline=deadline)
     from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
     cut = helper.diagnostic_module_cut(ledger, deadline=deadline)
     helper.observe_opaque_bindings(ledger, cut, deadline=deadline, strict=True)
@@ -174,15 +299,15 @@ class InventoryDiagnostics:
 
 def inventory_modules(ledger, *, deadline=None, diagnostics=None, prepared=None):
     # Resolve audited code before taking the same lock used by public readers.
-    helper = _resolve_inventory_helper(ledger)
+    helper = _resolve_inventory_helper(ledger, deadline=deadline)
     with InventoryObservation(ledger, deadline=deadline, enabled=False):
         return _inventory_modules_locked(ledger, helper, deadline=deadline,
                                          diagnostics=diagnostics, prepared=prepared)
 
 
 def _inventory_modules_locked(ledger, helper, *, deadline=None, diagnostics=None, prepared=None):
-    from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
     cut = _strict_cut(ledger, helper, deadline, prepared)
+    from hermes_cli.code_attestation import MAX_UNITS, _check_inventory_deadline
 
     if diagnostics is not None:
         diagnostics.scanned = True
@@ -244,7 +369,7 @@ class InventoryObservation:
         self.prepare = prepare and outer
         self.prepared = None
         if enabled and outer:
-            _resolve_inventory_helper(ledger)
+            _resolve_inventory_helper(ledger, deadline=deadline)
 
     def __enter__(self):
         try:
@@ -268,8 +393,9 @@ class InventoryObservation:
             raise TimeoutError('code attestation inventory budget exhausted')
 
     def _prepare(self):
+        helper = _resolve_inventory_helper(self.ledger, deadline=self.deadline)
+        preflight_inventory_import(self.ledger, 'hermes_cli.code_attestation', deadline=self.deadline)
         from hermes_cli.code_attestation import _check_inventory_deadline
-        helper = _resolve_inventory_helper(self.ledger)
 
         # Only collect module identities under the ledger lock. Filesystem work
         # is fresh on EVERY call, never cached across observations or retries.

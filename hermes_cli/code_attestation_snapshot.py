@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from hermes_cli.plugin_review_records import REGISTRY
 from hermes_cli.code_provenance_disk import disk_identity
+from hermes_cli.code_inventory_diagnostics import preflight_inventory_import
 
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_ENTRY_BYTES = 240 * 1024  # room for page/envelope metadata under 256 KiB
@@ -191,6 +192,7 @@ def snapshot(ledger, *, deadline: float, progress=None) -> DiagnosticSnapshot:
     begin = time.monotonic()
     if begin >= deadline:
         raise TimeoutError('snapshot_deadline')
+    preflight_inventory_import(ledger, 'hermes_cli.code_attestation_inventory', deadline=deadline)
     if progress is not None:
         progress.set_phase('disk')
     disk = disk_identity(ledger.core_root, deadline)

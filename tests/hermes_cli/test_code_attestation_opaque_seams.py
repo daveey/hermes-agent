@@ -144,7 +144,8 @@ def test_cold_helper_refuses_unknown_or_owned_lock(monkeypatch, lock):
 def test_only_enabled_outer_observer_resolves_helper(monkeypatch, enabled, held):
     a = ledger()
     calls = []
-    monkeypatch.setattr(ordinary, '_resolve_inventory_helper', lambda value: calls.append(value))
+    monkeypatch.setattr(ordinary, '_resolve_inventory_helper',
+                        lambda value, *, deadline=None: calls.append(value))
     if held:
         a._lock.acquire()
     try:
