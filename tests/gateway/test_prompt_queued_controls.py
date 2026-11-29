@@ -12,7 +12,15 @@ from hermes_state_runtime import (
     begin_runtime_epoch, claim_session_input, find_session_admission, list_session_admissions,
     recover_session_inputs,
 )
-from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
+from gateway.session_contract import Submission
+from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+
+def _queued_submit(authority, request_id, traced):
+    payload = {'text': request_id}
+    if traced:
+        payload['latency_trace'] = {'trace_id': 'a'*32, 'root_span_id': 'b'*16}
+    return authority.submit(ACTOR, Submission(request_id=request_id, ref=REF, payload=payload, intent='queue'))
 
 
 class Agent:
@@ -74,7 +82,8 @@ def _completions(frames):
 
 
 @pytest.mark.asyncio
-async def test_steer_queued_delivers_the_queued_text_into_the_running_turn_exactly_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize('traced', [False, True])
+async def test_steer_queued_delivers_the_queued_text_into_the_running_turn_exactly_once(tmp_path, monkeypatch, traced):
     db, authority = _authority(tmp_path, monkeypatch)
     interactive(db)
     turn, frames = Turn(monkeypatch), []
@@ -82,7 +91,7 @@ async def test_steer_queued_delivers_the_queued_text_into_the_running_turn_exact
     with db:
         await _submit(authority, 'running')
         await asyncio.wait_for(turn.claimed.wait(), 30)
-        queued = await _submit(authority, 'follow-up')
+        queued = await _queued_submit(authority, 'follow-up', traced)
         conn = _connection(authority)
 
         reply = await _call(conn, 'prompt.steer_queued', admission_id=queued.admission_id)
@@ -160,14 +169,15 @@ def test_the_steer_transaction_fences_on_the_queued_row_and_the_running_generati
 
 
 @pytest.mark.asyncio
-async def test_replace_queued_retires_the_old_admission_and_admits_the_edit_at_the_back(tmp_path, monkeypatch):
+@pytest.mark.parametrize('traced', [False, True])
+async def test_replace_queued_retires_the_old_admission_and_admits_the_edit_at_the_back(tmp_path, monkeypatch, traced):
     db, authority = _authority(tmp_path, monkeypatch)
     interactive(db)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     frames = []
     authority.sessions['s'].event_stream.observers.add(frames.append)
     with db:
-        first = await _submit(authority, 'first')
+        first = await _queued_submit(authority, 'first', traced)
         await _submit(authority, 'second')
         conn = _connection(authority)
         edit = {'admission_id': first.admission_id, 'submission_id': 'first-edited', 'text': 'first, edited'}
