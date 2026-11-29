@@ -1,7 +1,10 @@
+import { useMemo } from 'react'
+
 import { canonicalGatewayOf, SessionOwnerSet } from '@/lib/session-owner-identity'
 import { projectTreeSessionRows } from '@/store/project-tree'
 import type { SessionInfo } from '@/types/hermes'
 
+import { filterSessionsByProfileScope } from './profile-scope'
 import type { SidebarProjectTree } from './projects/workspace-groups'
 
 /**
@@ -21,11 +24,18 @@ export function buildSessionByAnyId(
   visibleSessions: SessionInfo[],
   cronSessions: SessionInfo[],
   messagingSessions: SessionInfo[],
-  projectTree: readonly SidebarProjectTree[] = []
+  projectTree: readonly SidebarProjectTree[] = [],
+  treeVisibility?: { profileScope: string; matches: (session: SessionInfo) => boolean }
 ): Map<string, SessionInfo> {
   const map = new Map<string, SessionInfo>()
 
-  const rows = [...projectTreeSessionRows(projectTree), ...cronSessions, ...messagingSessions, ...visibleSessions]
+  const treeRows = projectTreeSessionRows(projectTree)
+
+  const visibleTreeRows = treeVisibility
+    ? filterSessionsByProfileScope(treeRows, treeVisibility.profileScope).filter(treeVisibility.matches)
+    : treeRows
+
+  const rows = [...visibleTreeRows, ...cronSessions, ...messagingSessions, ...visibleSessions]
 
   for (const session of rows) {
     map.set(session.id, session)
@@ -131,4 +141,23 @@ function pinnedIdentities(sessions: readonly SessionInfo[]): Set<string> {
   return ids
 }
 
-export const sessionPinIndex = { build: buildSessionByAnyId, identities: pinnedIdentities }
+/** Tree fallback obeys the same scope and visibility policy as the recents slice. */
+function useSessionPinIndex(
+  sessions: SessionInfo[],
+  cron: SessionInfo[],
+  messaging: SessionInfo[],
+  tree: readonly SidebarProjectTree[],
+  profileScope: string,
+  matches: (session: SessionInfo) => boolean
+) {
+  return useMemo(
+    () => buildSessionByAnyId(sessions, cron, messaging, tree, { profileScope, matches }),
+    [sessions, cron, messaging, tree, profileScope, matches]
+  )
+}
+
+export const sessionPinIndex = {
+  build: buildSessionByAnyId,
+  identities: pinnedIdentities,
+  useIndex: useSessionPinIndex
+}

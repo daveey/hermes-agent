@@ -52,6 +52,22 @@ describe('buildSessionByAnyId', () => {
     expect([...sessionPinIndex.identities(pins)]).toEqual(['old-tip', 'old-root'])
   })
 
+  it('limits tree fallback to the active profile scope and shared visibility predicate', () => {
+    const visible = row('visible', { profile: 'default' })
+    const excluded = row('excluded', { profile: 'default' })
+    const foreign = row('foreign', { profile: 'other' })
+
+    const tree = [
+      { id: 'p', label: 'P', path: null, sessionCount: 3, repos: [], previewSessions: [visible, excluded, foreign] }
+    ]
+
+    const matches = (session: SessionInfo) => session.id !== 'excluded'
+    const scoped = buildSessionByAnyId([], [], [], tree, { profileScope: 'default', matches })
+    expect(resolvePinnedSessions(['visible', 'excluded', 'foreign'], scoped, [], settled)).toEqual([visible])
+    const all = buildSessionByAnyId([], [], [], tree, { profileScope: '__all__', matches })
+    expect(resolvePinnedSessions(['visible', 'excluded', 'foreign'], all, [], settled)).toEqual([visible, foreign])
+  })
+
   it('resolves a pin from every slice the sidebar fetches', () => {
     // The contract that matters: a pin is looked up in this map no matter
     // which slice owns the row. Messaging is the one that regressed — a

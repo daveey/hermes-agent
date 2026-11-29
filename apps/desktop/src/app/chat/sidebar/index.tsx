@@ -485,10 +485,13 @@ export function ChatSidebar({
     [messagingSessions, profileScope, showAutomated, dotStates, pinnedSessionIds, executionNow]
   )
 
-  // Every loaded slice can supply a pinned row; tree snapshots have lowest priority.
-  const sessionByAnyId = useMemo(
-    () => sessionPinIndex.build(visibleSessions, visibleCronSessions, visibleMessagingSessions, projectTree),
-    [visibleSessions, visibleCronSessions, visibleMessagingSessions, projectTree]
+  const sessionByAnyId = sessionPinIndex.useIndex(
+    visibleSessions,
+    visibleCronSessions,
+    visibleMessagingSessions,
+    projectTree,
+    profileScope,
+    sessionMatchesFilters
   )
 
   // Local pin ids first (hand-picked order), then server-flagged pins the

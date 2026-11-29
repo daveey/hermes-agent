@@ -677,10 +677,17 @@ describe('ChatSidebar pinned empty state under filters', () => {
     $sessionsLoading.set(true)
   })
 
-  it('names the filter when it hides every pin', () => {
-    $sessions.set([
-      { ...sessionRows[0], kanban_observed_at: Date.now() / 1000, pinned: true },
-      { ...sessionRows[1], kanban_observed_at: Date.now() / 1000 }
+  it('names the filter when it hides every pin, including tree-only pins', async () => {
+    $sessions.set([{ ...sessionRows[1], kanban_observed_at: Date.now() / 1000 }])
+    $projectTree.set([
+      {
+        id: 'review-project',
+        label: 'Review project',
+        path: null,
+        repos: [],
+        sessionCount: 1,
+        previewSessions: [{ ...sessionRows[0], pinned: true }]
+      }
     ])
     $pinnedSessionIds.set(['tile-one'])
     $sidebarStatusFilter.set(['working'])
@@ -691,6 +698,9 @@ describe('ChatSidebar pinned empty state under filters', () => {
     expect(screen.queryByText('Shift-click a chat to pin')).toBeNull()
     // Pinned and Sessions both report the filter.
     expect(screen.getAllByText('No sessions match these filters')).toHaveLength(2)
+
+    await act(async () => $sidebarStatusFilter.set([]))
+    expect(screen.getByText('Tile one')).toBeTruthy()
   })
 
   it('keeps the pin hint when nothing is pinned and no filter is on', () => {
@@ -873,7 +883,9 @@ describe('ChatSidebar tree-only pins', () => {
     renderSidebar('/', 'chat')
     const projectsButton = screen.getByRole('button', { name: 'Projects' })
 
-    if (projectsButton.getAttribute('aria-expanded') === 'false') {fireEvent.click(projectsButton)}
+    if (projectsButton.getAttribute('aria-expanded') === 'false') {
+      fireEvent.click(projectsButton)
+    }
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
     act(() => $pinnedSessionIds.set(['old-root']))
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
