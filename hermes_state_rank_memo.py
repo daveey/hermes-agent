@@ -22,11 +22,12 @@ SQLite's order) no lower than before, the new page is the top of ``R``. Proof: a
 on the previous page, so it was not admitted or ranked strictly below the previous boundary, and none of
 its inputs moved (its own row, its parent, its chain's rows and messages); the previous page rows alone
 still fill the page at or above that boundary. Otherwise (a page row removed or lowered) the exact query
-runs. A params change is a different key, so a fresh entry from the exact query. SQLite ranks only dirty's current relatives and its previous descendant-map roots. The bounded map
-walks all parent edges (even currently ineligible ones) in the page's read snapshot, so deletes,
-re-parenting and marker transitions cannot hide old ancestry. Overflow keeps the conservative set of
-all page rows with children; no partial map is trusted. Untouched retained roots reuse their map.
-Other page rows moved none of their inputs, so their memo sort keys remain exact.
+runs. A params change is a different key, so a fresh entry from the exact query. SQLite ranks only
+dirty's current relatives and its previous descendant-map roots. The bounded map walks all parent edges
+(even currently ineligible ones) in the page's read snapshot, so deletes, re-parenting and marker
+transitions cannot hide old ancestry. Overflow keeps the conservative set of all page rows with children;
+no partial map is trusted. Untouched retained roots reuse their map. Other page rows moved none of their
+inputs, so their memo sort keys remain exact.
 
 Previews. ``_preview_raw`` (the first eligible user message, ~95% of the page projection on the hub) is
 cached per store as ``{session_id: (transcript_revision, raw)}`` and used in SQL only when the row's

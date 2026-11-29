@@ -182,3 +182,24 @@ def test_rollback_and_cursor_gap_do_not_certify_missing_edges(db, monkeypatch):
     rows, outcome = support._outcome(lambda: support._page(db, project_compression_tips=False))
     assert 'fallback/untrusted' in outcome
     assert rows == support._exact(db, monkeypatch, project_compression_tips=False)
+
+
+@pytest.mark.parametrize('bound, certified', [(3, False), (4, True)])
+def test_retained_root_pairs_count_against_the_bound(db, monkeypatch, bound, certified):
+    """An untouched retained root's pairs spend the page bound: a joining root is read with what is left."""
+    import threading
+    support._seed(db, 2)
+    for parent, kids in (('s0000', 'ab'), ('s0001', 'cd')):
+        for kid in kids:
+            support._write(db, "INSERT INTO sessions (id, source, started_at, message_count, parent_session_id) VALUES (?, 'cli', ?, 1, ?)", (kid, support._BASE, parent))
+    monkeypatch.setattr(memo, '_MAX_DEPENDENCIES', bound)
+    rank = memo.RankMemo(threading.Lock())
+    with db._read_ctx() as conn:
+        first = rank.put(conn, ('bound',), [('s0000', 1, 1, 1)])
+        assert first.descendants == {'s0000': {'a', 'b'}}
+        entry = rank.put(conn, ('bound',), [('s0000', 1, 1, 1), ('s0001', 1, 1, 1)], first, {'s0001'})
+    if certified:
+        assert entry.descendants == {'s0000': {'a', 'b'}, 's0001': {'c', 'd'}}
+        assert entry.dependencies == {'a': {'s0000'}, 'b': {'s0000'}, 'c': {'s0001'}, 'd': {'s0001'}}
+    else:
+        assert entry.dependencies is None and entry.descendants == {}
