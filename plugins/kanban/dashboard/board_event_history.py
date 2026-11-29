@@ -141,8 +141,8 @@ def extend(conn, wanted: dict) -> tuple[dict, dict]:
     return keep, seals
 
 
-def load_rows(conn, table: str, ids) -> tuple[tuple, dict]:
-    """``(columns, {task id: value tuples in id order})`` of ``table``'s rows for ``ids``, read as
+def load_rows(conn, table: str, ids, *, order: tuple[str, ...] = ("id",)) -> tuple[tuple, dict]:
+    """``(columns, {task id: value tuples in SQL ``order``})`` of ``table``'s rows for ``ids``, read as
     ONE SQLite row per task.
 
     Why not wide rows: the ``sqlite3`` module drops the GIL around every step, and in a hub
@@ -152,12 +152,16 @@ def load_rows(conn, table: str, ids) -> tuple[tuple, dict]:
     ``row_text`` is built in C, so the GIL hand-offs scale with tasks, not rows.
 
     Only tasks it can decode exactly are returned; the caller reads the rest (and everything on
-    SQLite < 3.44 or with a non-str ``text_factory``) as wide rows. Integers, text and NULL decode
+    SQLite < 3.44 or with an unknown ``text_factory``) as wide rows. The canonical ``_lossy_text``
+    factory equals ``str`` for strict UTF-8; invalid UTF-8 is still left to its literal reader.
+    Integers, text and NULL decode
     natively (JSON escapes every newline and NUL); a task holding a tagged blob/real value, or
     text that is not valid UTF-8, is left out. A task without rows maps to ``()``.
     """
+    from hermes_cli.kanban_db_values import _lossy_text
+
     ids = tuple(dict.fromkeys(ids))
-    if not ids or not ORDERED_AGGREGATES or getattr(conn, "text_factory", None) is not str:
+    if not ids or not ORDERED_AGGREGATES or getattr(conn, "text_factory", None) not in (str, _lossy_text):
         return (), {}
     import json
 
@@ -166,8 +170,9 @@ def load_rows(conn, table: str, ids) -> tuple[tuple, dict]:
     cur.row_factory = None
     try:
         columns = tuple(d[0] for d in cur.execute(f"SELECT * FROM {quoted} LIMIT 0").description)
+        ordering = ",".join('"' + name.replace('"', '""') + '"' for name in order)
         texts = dict(cur.execute(
-            f"SELECT task_id, CAST(group_concat({row_text(columns)}, char(10) ORDER BY id) AS BLOB) FROM {quoted} "
+            f"SELECT task_id, CAST(group_concat({row_text(columns)}, char(10) ORDER BY {ordering}) AS BLOB) FROM {quoted} "
             f"WHERE task_id IN ({_ph(len(ids))}) GROUP BY task_id", ids).fetchall())
     except sqlite3.DataError:  # a history beyond SQLITE_MAX_LENGTH: read them all as wide rows
         return (), {}

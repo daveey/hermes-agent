@@ -30,6 +30,60 @@ def api(tmp_path, monkeypatch):
     return module, task_id
 
 
+def test_task_detail_reads_history_once(api, monkeypatch):
+    module, task_id = api
+    from plugins.kanban.dashboard import task_detail_history
+
+    with kbc.connect_closing() as conn:
+        receipt = [{"machine": "worker", "path": "/report", "attachment_uid": "proof"}]
+        kb._append_event(conn, task_id, "completed", {"artifact_receipt": receipt})
+        expected = kb.list_events(conn, task_id)
+        calls = []
+        original = task_detail_history.events
+
+        def read(conn, tid):
+            calls.append(tid)
+            return original(conn, tid)
+
+        monkeypatch.setattr(task_detail_history, "events", read)
+        value = module._task_detail(conn, kb.get_task(conn, task_id), None, None)
+    from dataclasses import asdict
+    assert value["events"] == [asdict(event) for event in expected]
+    assert value["artifact_receipt"] == receipt
+    assert calls == [task_id]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_task_detail_history_matches_literal_order(api, monkeypatch, fallback):
+    from plugins.kanban.dashboard import task_detail_history, board_event_history
+    _module, task_id = api
+    if fallback:
+        monkeypatch.setattr(board_event_history, "ORDERED_AGGREGATES", False)
+    with kbc.connect_closing() as conn:
+        # Arrival and timestamp order differ, with ties and payload encodings.
+        for stamp, payload in [(20, '{"x":"a\\\\nb"}'), (10, '{"x":null}'), (10, 'bad json')]:
+            conn.execute("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)",
+                         (task_id, "probe", payload, stamp))
+        expected = kb.list_events(conn, task_id)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        assert task_detail_history.events(conn, task_id) == expected
+        conn.set_trace_callback(None)
+        if not fallback and board_event_history.ORDERED_AGGREGATES:
+            assert any("group_concat" in sql for sql in statements)
+            assert not any("SELECT * FROM task_events WHERE" in sql for sql in statements)
+        assert task_detail_history.events(conn, "missing") == []
+        # Non-str factories and tagged BLOB scalars must keep the literal path.
+        conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind='probe'",
+                     (b'{"blob":1}', task_id))
+        assert task_detail_history.events(conn, task_id) == kb.list_events(conn, task_id)
+        conn.execute("UPDATE task_events SET payload=CAST(X'80FF' AS TEXT) WHERE task_id=? AND kind='probe'",
+                     (task_id,))
+        assert task_detail_history.events(conn, task_id) == kb.list_events(conn, task_id)
+        conn.text_factory = bytes
+        assert task_detail_history.events(conn, task_id) == kb.list_events(conn, task_id)
+
+
 def test_task_detail_burst_uses_bounded_lane_and_overflow_deadline(api, monkeypatch):
     from hermes_cli import web_thread_lanes as lanes
 

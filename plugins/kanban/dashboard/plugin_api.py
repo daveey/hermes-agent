@@ -43,7 +43,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from plugins.kanban.dashboard.board_diagnostics import _attach_diagnostics, _warnings_summary_from_diagnostics
-from plugins.kanban.dashboard import board_catalog_projection, board_read, board_shadow, task_detail_flight
+from plugins.kanban.dashboard import board_catalog_projection, board_read, board_shadow, task_detail_flight, task_detail_history
 from plugins.kanban.dashboard.board_read import (  # BOARD_COLUMNS: the documented column list
     BOARD_COLUMNS, _placeholders, diagnostic_inputs as _diagnostic_inputs, diagnostics_from_inputs as _diagnostics_from_inputs)
 from plugins.kanban.dashboard.plugin_api_human_request import ask_filing_refusal, classify_request
@@ -432,12 +432,13 @@ def _task_detail(conn: sqlite3.Connection, task: kanban_db.Task, run_state_type:
     from hermes_cli import kanban_wait_episode
     task_d["wait_episode"] = kanban_wait_episode.read(conn, task_id) if task.status == "scheduled" else None
     from hermes_cli.kanban_artifact_receipt import latest_receipt
+    events = task_detail_history.events(conn, task_id)
     return {
         "task": task_d,
         **kqp.fields(kqp.recorded_pacing(conn, task)),
-        **latest_receipt(kanban_db.list_events(conn, task_id)),
+        **latest_receipt(events),
         "comments": [asdict(c) for c in kanban_db.list_comments(conn, task_id)],
-        "events": [asdict(e) for e in kanban_db.list_events(conn, task_id)],
+        "events": [asdict(e) for e in events],
         "attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)],
         "links": links,
         "link_tasks": _link_tasks(conn, links),
