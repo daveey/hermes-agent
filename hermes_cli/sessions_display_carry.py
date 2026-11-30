@@ -50,9 +50,24 @@ def carry_path(display_home) -> Path:
     return Path(display_home) / 'state' / FILENAME
 
 
+def _checkout_root() -> str:
+    from hermes_cli._startup_fast import project_root_str
+    return project_root_str()
+
+
 def _generation():
-    from hermes_cli.sessions_capture_process import _generation as checkout_generation
-    return checkout_generation()
+    """The checkout revision this process BOOTED on (``hermes_bootstrap`` records it before the tree
+    imports), and only while the checkout on disk still is that revision.
+
+    Never the disk revision alone: a process booted on A whose checkout is pulled to B before its
+    first write would label A-shaped bodies as B, and a B successor would seed them. No boot record,
+    an unresolved ref, or a checkout that moved since boot = None = no carry (read or write)."""
+    from hermes_cli.git_fingerprint import process_boot_fingerprint, read_git_revision_fingerprint
+    root = _checkout_root()
+    boot = process_boot_fingerprint(root)
+    if not boot or boot.endswith(':unresolved'):
+        return None
+    return boot if read_git_revision_fingerprint(Path(root)) == boot else None
 
 
 def _scope_token(scope) -> list:
@@ -77,9 +92,9 @@ class DisplayCarry:
         self._lock = threading.Lock()
 
     def generation(self):
-        if self._generation is None:
-            self._generation = _generation()
-        return self._generation
+        # Re-evaluated on every load/write (two small .git reads, at most once per interval): a
+        # checkout that moves after boot stops this owner's writes from then on.
+        return self._generation if self._generation is not None else _generation()
 
     def _keys(self):
         from hermes_cli.fact_store import view_key

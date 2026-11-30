@@ -313,3 +313,80 @@ async def test_legacy_lifespan_installs_and_removes_writer(profiles_on_disk, mon
     monkeypatch.setenv('HERMES_SESSIONS_DISPLAY_CARRY', '0')
     async with lifespan(app):
         assert carry_mod._legacy_writer is None
+
+
+# The real generation, captured before the autouse fixture stands in a fixed one.
+_REAL_GENERATION = carry_mod._generation
+A_SHA, B_SHA = 'a' * 40, 'b' * 40
+
+
+def _checkout(tmp_path, monkeypatch, sha):
+    """A checkout at ``sha`` that both the carry and the capture watchdog read as this tree's."""
+    from hermes_cli import sessions_capture_process
+    repo = tmp_path / 'repo'
+    (repo / '.git' / 'refs' / 'heads').mkdir(parents=True, exist_ok=True)
+    (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    _move(repo, sha)
+    monkeypatch.setattr(carry_mod, '_generation', _REAL_GENERATION)
+    monkeypatch.setattr(carry_mod, '_checkout_root', lambda: str(repo), raising=False)
+    monkeypatch.setattr(sessions_capture_process, 'project_root_str', lambda: str(repo))
+    return repo
+
+
+def _move(repo, sha):
+    (repo / '.git' / 'refs' / 'heads' / 'main').write_text(sha + '\n')
+
+
+def _boot(monkeypatch, repo, fingerprint):
+    """What hermes_bootstrap records for a process that started on ``fingerprint``."""
+    import os
+    from hermes_cli import git_fingerprint
+    monkeypatch.setitem(git_fingerprint._process_boot, os.path.realpath(str(repo)), fingerprint)
+
+
+def _rev(sha):
+    return f'git:refs/heads/main:{sha}'
+
+
+def test_checkout_pulled_before_first_write_never_labels_old_bodies_new(tmp_path, monkeypatch):
+    """Review of 0acb7515: a writer booted on A whose checkout is pulled to B before its first write
+    must not stamp its A-shaped bodies as B, so a successor booted on B never seeds them."""
+    repo = _checkout(tmp_path, monkeypatch, A_SHA)
+    _boot(monkeypatch, repo, _rev(A_SHA))
+    clock = Clock()
+    store = FactStore()
+    store.publish([captured(*VIEWS[0], body(['old-shape']))])
+    writer = DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock)  # no generation resolved yet
+    _move(repo, B_SHA)  # hot pull before the first write
+    writer.save(store)
+    _boot(monkeypatch, repo, _rev(B_SHA))  # the successor starts on B
+    assert DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).seed(FactStore()) == 0
+
+
+def test_carry_is_bound_to_the_boot_revision(tmp_path, monkeypatch):
+    repo = _checkout(tmp_path, monkeypatch, A_SHA)
+    clock = Clock()
+    store = FactStore()
+    store.publish([captured(*VIEWS[0], body(['x']))])
+    # No boot record (a process that did not start through hermes_bootstrap): no carry either way.
+    assert carry_mod._generation() is None
+    assert not DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).save(store)
+    _boot(monkeypatch, repo, _rev(A_SHA))
+    assert carry_mod._generation() == _rev(A_SHA)
+    assert DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).save(store)  # booted on A, still A: stamped A
+    assert json.loads(carry_mod.carry_path(tmp_path).read_text())['generation'] == _rev(A_SHA)
+    assert DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).seed(FactStore()) == 1  # an A successor seeds it
+    # Checkout pulled to B: this A process neither seeds nor writes any more.
+    _move(repo, B_SHA)
+    assert carry_mod._generation() is None
+    assert DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).seed(FactStore()) == 0
+    clock.now += 30
+    store.publish([captured(*VIEWS[0], body(['y']), observed=1030.0, serial=2)])
+    assert not DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).save(store, force=True)
+    # A B successor never seeds the A-stamped file.
+    _boot(monkeypatch, repo, _rev(B_SHA))
+    assert DisplayCarry(tmp_path, SCOPE, VIEWS, clock=clock).seed(FactStore()) == 0
+    # An unresolved ref is no identity.
+    (repo / '.git' / 'refs' / 'heads' / 'main').unlink()
+    _boot(monkeypatch, repo, 'git:refs/heads/main:unresolved')
+    assert carry_mod._generation() is None
