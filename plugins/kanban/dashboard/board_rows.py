@@ -42,6 +42,7 @@ from collections import OrderedDict
 from pathlib import Path
 from plugins.kanban.dashboard import board_legacy
 from typing import Callable, Optional, TypeVar
+from hermes_cli.web_read_stages import read_refresh
 
 log = logging.getLogger(__name__)
 
@@ -285,7 +286,7 @@ def content_version(path: str) -> Optional[tuple]:
 
 
 @board_legacy.reader()
-def incremental(key: tuple, path: str, build: Callable, fallback: Callable) -> dict:
+def incremental(key: tuple, path: str, build: Callable, fallback: Callable, *, trace_scope='live') -> dict:
     """Read cursor, delta and volatile overlay in ONE short-lived guarded snapshot.
 
     Serialize a board's refreshes through its observer's ``refresh`` lock, so concurrent readers
@@ -302,7 +303,7 @@ def incremental(key: tuple, path: str, build: Callable, fallback: Callable) -> d
     if obs is None:
         return fallback()
     cache_key = (*key, "p2")
-    with obs.refresh:
+    with read_refresh(obs.refresh, trace_scope):
         with _lock:
             current = _observers.get(str(path)) is obs
             hit = _entries.get(cache_key)

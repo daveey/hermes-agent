@@ -19,6 +19,8 @@ with a name allows that one name only.
 
 | Module | Name | Listed from |
 |---|---|---|
+| `hermes_cli.web_read_stages` | `read_phase` | bounded synchronous coalesced-read diagnostic phases (fixed vocabulary, no arguments) |
+| `hermes_cli.web_read_stages` | `read_refresh` | bounded synchronous coalesced-read diagnostic phases (fixed vocabulary, no arguments) |
 | `hermes_cli.web_thread_lanes` | `lane_runner` | bounded dashboard synchronous reads (lane name must exist; queue overflow raises HTTP 503 with Retry-After) |
 | `hermes_session_state_requests` | `register_request_provider` | SessionState canonical read-only request providers |
 | `hermes_cli.kanban_task_change` | `changed_since` | certified read-only Kanban settlement generations (caller-owned SQLite snapshot) |

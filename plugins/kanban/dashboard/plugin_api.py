@@ -245,6 +245,7 @@ def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[d
 # --- GET /board -------------------------------------------------------------
 
 from plugins.kanban.dashboard import board_fact_views
+from plugins.kanban.dashboard import board_live
 
 
 @board_fact_views.route("board", decoded=True)
@@ -267,36 +268,9 @@ def get_board(
 
 
 def _get_board_uncached(tenant, include_archived, board, workflow_template_id, current_step_key, done_limit=_BOARD_DONE_LIMIT):
-    """Board payload: retained SQL rows (re-read only after a commit, see board_rows) projected
-    with the current clock, config, profiles on disk and hub replica."""
-    board = _resolve_board(board)
-    done_limit = int(done_limit or 0)
-
-    def build(conn, prev=None, changed=None):
-        with _la.pass_("kanban.board.rows") as span:
-            rows = board_read.materialize(conn, tenant, include_archived, workflow_template_id, current_step_key,
-                                          done_limit, diagnostic_inputs=_diagnostic_inputs, prev=prev, changed=changed)
-            span.fallback(not rows["_memo"].get("delta", False))
-            span.change(bool(changed))
-            span.rows(len(changed) if isinstance(changed, (set, frozenset)) else len(rows["cards"]))
-            return rows
-
-    def fallback():
-        with closing(_conn(board=board)) as conn:
-            return build(conn)
-
-    try:
-        path = str(kanban_db.kanban_db_path(board=board))
-    except Exception:  # health: allow BLE001 -- no path to observe: read uncached, as before
-        rows = fallback()
-    else:
-        rows = board_rows.incremental(
-            (path, tenant, bool(include_archived), workflow_template_id, current_step_key, done_limit),
-            path, build, fallback)
-    payload = board_read.project(rows, include_archived, _diagnostics_from_inputs)
-    return board_shadow.for_board(  # [daveey] a shadow-mode board's other gateways' cards, read-only
-        payload, lambda: _conn(board=board), (tenant, include_archived, workflow_template_id, current_step_key, done_limit),
-        _diagnostic_inputs, _diagnostics_from_inputs)
+    """Retained SQL rows with fresh clock/config/profile/shadow projection."""
+    return board_live.read(sys.modules[__name__], tenant, include_archived, board,
+                           workflow_template_id, current_step_key, done_limit)
 
 
 _read_board = coalesced_read(get_board, admission_key=lambda a: (a.get("board") or "").strip().lower(), max_concurrent=2)  # one read per board, at most 2 boards: hub A/B, a cap of 4 made the default board's cold read time out

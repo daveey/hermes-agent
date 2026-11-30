@@ -9,6 +9,10 @@
   ],
   "groups": [
     {
+      "source": "bounded synchronous coalesced-read diagnostic phases (fixed vocabulary, no arguments)",
+      "entries": ["hermes_cli.web_read_stages:read_phase", "hermes_cli.web_read_stages:read_refresh"]
+    },
+    {
       "source": "bounded dashboard synchronous reads (lane name must exist; queue overflow raises HTTP 503 with Retry-After)",
       "entries": ["hermes_cli.web_thread_lanes:lane_runner"]
     },

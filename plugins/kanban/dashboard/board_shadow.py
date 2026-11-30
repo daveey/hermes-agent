@@ -6,6 +6,7 @@ from contextlib import closing
 from typing import Callable
 
 from hermes_cli import kanban_db
+from hermes_cli.web_read_stages import read_phase
 from hermes_cli import kanban_shadow_view as shadow_view
 from plugins.kanban.dashboard import board_read, board_rows
 from plugins.kanban.dashboard.board_incremental import rank_key
@@ -61,6 +62,7 @@ def merge(payload: dict, live, tenant, include_archived, workflow_template_id, c
         key = (replica_file, 'shadow', live_file, tenant, bool(include_archived),
                workflow_template_id, current_step_key, cap, live_ids, live_done)
 
+        @read_phase('shadow_build')
         def build(conn, prev=None, changed=None):
             ids, total = _selection(conn, filters, live_ids, live_done, cap)
             # Without trusted content marks, count/max cannot detect same-ID history edits.
@@ -83,12 +85,13 @@ def merge(payload: dict, live, tenant, include_archived, workflow_template_id, c
                 replica.rollback()
 
         try:
-            rows = board_rows.incremental(key, replica_file, build, fallback)
+            rows = board_rows.incremental(key, replica_file, build, fallback, trace_scope='shadow')
         except Exception:  # health: allow BLE001 -- an unreadable replica must not take the live board down
             shadow_view._log.warning('kanban: shadow replica board read failed', exc_info=True)
             return payload
     # Never retain projections: clock/config/profile diagnostics are current on every poll.
-    remote = board_read.project(rows, include_archived, diagnostics_from_inputs)
+    with read_phase('shadow_project'):
+        remote = board_read.project(rows, include_archived, diagnostics_from_inputs)
     return merge_fields(payload, remote, rows['homes'], rows['done_total'], cap)
 
 
