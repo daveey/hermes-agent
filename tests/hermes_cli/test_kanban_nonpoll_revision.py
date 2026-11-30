@@ -192,13 +192,15 @@ def test_replace_poll_cannot_silently_remove_old_event(board, kind, new_task):
     assert board.execute('SELECT payload FROM task_events').fetchone()[0] == 'new'
 
 
-@pytest.mark.parametrize('index', [
-    'CREATE UNIQUE INDEX event_key ON task_events(payload)',
-    'CREATE UNIQUE INDEX event_key ON task_events(payload COLLATE NOCASE)',
-    "CREATE UNIQUE INDEX event_key ON task_events(payload) WHERE kind='external_watch'",
-    'CREATE UNIQUE INDEX event_key ON task_events(lower(payload))',
+@pytest.mark.parametrize('index,payload', [
+    ('CREATE UNIQUE INDEX event_key ON task_events(payload)', 'old'),
+    # Case-differing payloads conflict only under the index's own collation: a guard comparing
+    # with the column's BINARY collation would miss this replacement.
+    ('CREATE UNIQUE INDEX event_key ON task_events(payload COLLATE NOCASE)', 'OLD'),
+    ("CREATE UNIQUE INDEX event_key ON task_events(payload) WHERE kind='external_watch'", 'old'),
+    ('CREATE UNIQUE INDEX event_key ON task_events(lower(payload))', 'OLD'),
 ])
-def test_unique_conflict_and_changed_index_refuse_narrow_reuse(board, index):
+def test_unique_conflict_and_changed_index_refuse_narrow_reuse(board, index, payload):
     board.execute(index)
     board.commit()
     board.execute('BEGIN')
@@ -209,7 +211,7 @@ def test_unique_conflict_and_changed_index_refuse_narrow_reuse(board, index):
     board.execute("INSERT INTO task_events VALUES(1,'a','external_watch','old')")
     board.commit()
     _, cursor = tc.changed_since(board, None)
-    board.execute("INSERT OR REPLACE INTO task_events VALUES(2,'b','external_watch','old')")
+    board.execute("INSERT OR REPLACE INTO task_events VALUES(2,'b','external_watch',?)", (payload,))
     board.commit()
     changed, _ = tc.changed_since(board, cursor)
     assert changed is tc.FULL
