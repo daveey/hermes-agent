@@ -44,6 +44,18 @@ def _request(args):
 
 def command(args):
     """No lifecycle init/refresh, automatic deadline policy or implicit application."""
+    from hermes_cli import kanban_actionability_aurora as aurora
+    try:
+        aurora_board = aurora.client_if_enabled() is not None
+    except aurora.AuroraCensusError as exc:
+        aurora_board, reason = True, str(exc)
+    else:
+        reason = 'Aurora is the canonical board'
+    if aurora_board:
+        # Obligations recorded into the legacy board would describe non-canonical cards. [daveey]
+        print(f'kanban record-actionability: refused: {reason}; the legacy SQLite board is not canonical and '
+              'Aurora has no recorded-obligation endpoint. Nothing was written.', file=sys.stderr)
+        return 2
     from hermes_cli import kanban_db_sync as sync
     from hermes_cli.kanban_sync_client import HubError, Resync, SyncUnavailable
     try:

@@ -60,17 +60,39 @@ def report(conn: sqlite3.Connection, *, limit: int = 100, after: str = '', now: 
             'read_only': True, 'admission_authority': False}
 
 
+def _aurora(args) -> dict | None:
+    """Aurora's canonical census, or None when legacy SQLite is the board. Raises rather than fall back."""
+    from hermes_cli import kanban_actionability_aurora as aurora
+    client = aurora.client_if_enabled()
+    if client is None:
+        return None
+    lane = getattr(args, 'board', None)
+    return aurora.report(client, limit=args.limit, after=args.after or '',
+                         lane=None if lane in (None, '', 'default') else lane)
+
+
 def command(args) -> int:
-    from hermes_cli import kanban_db as kb
-    path = kb.kanban_db_path()
+    from hermes_cli import kanban_actionability_aurora as aurora
     try:
-        with closing(connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute('PRAGMA query_only=ON')
-            result = report(conn, limit=args.limit, after=args.after or '')
-    except (sqlite3.Error, ValueError) as exc:
+        result = _aurora(args)
+    except ValueError as exc:
         print(f'kanban stranded: {exc}', file=sys.stderr)
         return 1
+    except aurora.AuroraCensusError as exc:  # never fall back to SQLite once Aurora is the board
+        print(f'kanban stranded: Aurora is the canonical board and its census failed; refusing to report the '
+              f'non-canonical SQLite board ({exc})', file=sys.stderr)
+        return 2
+    if result is None:
+        from hermes_cli import kanban_db as kb
+        path = kb.kanban_db_path()
+        try:
+            with closing(connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute('PRAGMA query_only=ON')
+                result = report(conn, limit=args.limit, after=args.after or '')
+        except (sqlite3.Error, ValueError) as exc:
+            print(f'kanban stranded: {exc}', file=sys.stderr)
+            return 1
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
