@@ -32,6 +32,10 @@ reviewed publisher is updated and a privileged prewarm fills the new keys.
 RECORD keys contain the SHA-256 of the original bytes and parser format version;
 accepted duplicate rows survive so ambiguous ownership remains rejected.
 
+Generator-origin checks of nested stdlib code (namedtuple/dataclass callers) also accept a positive
+match against the nested digests in the protected entry for the same fresh source and exact filename;
+any miss or negative answer recompiles as before. No format change: existing entries serve it.
+
 ## Privileged post-deploy prewarm
 
 This is an administrator/deployment operation, never a privilege request during

@@ -1632,10 +1632,12 @@ class Attestation:
             source = _read_bounded(Path(filename), MAX_SOURCE)
             if len(source) > MAX_SOURCE:
                 return False
-            if module:
-                cached = _persistent_cache.matches(source, code)
-                if cached is not None:
-                    return cached
+            # Nested codes (generator origins) accept any digest the protected
+            # entry lists for this exact fresh source+filename. Only a positive
+            # match short-circuits; a miss or absent entry recompiles as before.
+            cached = _persistent_cache.matches(source, code, nested=not module)
+            if cached is not None and (module or cached):
+                return cached
             expected = self._compiled(source, filename)
         else:
             return False
