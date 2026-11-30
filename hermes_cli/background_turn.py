@@ -17,16 +17,18 @@ pass in :func:`turn`.
 
 The turn is a scheduling hint, never a correctness lock, and it fails open:
 
-* **Round robin.** :func:`checkpoint` (every nested pass boundary, or an explicit call in a long row loop)
-  hands the turn over once the holder has had it for ``QUANTUM_S`` and somebody waits, then queues again.
+* **Round robin, only where called.** :func:`checkpoint` (an explicit call in a long row loop that holds no
+  lock a request takes) hands the turn over once the holder has had it for ``QUANTUM_S`` and somebody waits,
+  then queues again. Nested accounted passes never yield: a caller may hold a lock a request needs.
 * **Blocked holder.** A waiter at the head of the queue that sees the holder neither run nor wait for a
   core for ``STALL_S`` (per-thread ``schedstat``; Linux) takes the turn. The former holder notices at its
   next checkpoint and queues again; until then it runs beside the new holder. A holder waiting on a lock,
   a subprocess or the network therefore never stops the other producers for longer than about two
   ``STALL_S``. A holder kept off the GIL by request threads can look blocked too; the cost is one more
   producer running beside it, which is today's behaviour.
-* **Bounded wait.** A pass never waits longer than ``MAX_WAIT_S`` in all; it then runs the rest of the pass
-  without the turn (today's behaviour). This is also the only release where thread CPU is not readable (macOS).
+* **Bounded wait.** After one ``MAX_WAIT_S`` timeout the rest of the pass runs without the turn (today's
+  behaviour); successful re-queues at explicit checkpoints each wait afresh. This is also the only release
+  where thread CPU is not readable (macOS). A holder thread that ended without :func:`leave` is taken from.
 * **Requests are never gated**, nor is anything on an event-loop thread.
 
 Off until :func:`configure` enables it (``loop_accounting.start`` does, for the gateway, ``serve`` and the
@@ -121,6 +123,14 @@ class _Turn:
                 if self.queue[0] is not entry:
                     continue
                 holder, holder_tid, since = self.owner, self.owner_tid, self.since
+            if not _alive(holder):  # the holder ended without leave(): nobody else can release it
+                with self.mu:
+                    if self.owner == holder and self.since == since and self.queue and self.queue[0] is entry:
+                        self.queue.popleft()
+                        self._grant(me, tid)
+                        self.stats["steals"] += 1
+                        return True
+                continue
             cpu = _thread_cpu(holder_tid)
             if cpu is None:
                 continue
@@ -171,6 +181,10 @@ class _Turn:
                 self.stats["yields"] += 1
                 self._handoff()
         return self.acquire()
+
+
+def _alive(ident: int) -> bool:
+    return any(t.ident == ident for t in threading.enumerate())
 
 
 def _thread_cpu(tid: int) -> Optional[float]:

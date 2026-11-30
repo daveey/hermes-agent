@@ -72,7 +72,7 @@ uncontended lock rounds: a few microseconds (``tests/hermes_cli/test_loop_accoun
 
 **Turns.** In a process that called :func:`start`, the outermost pass of a thread that serves no request
 (no residual scope open, no running event loop) holds the process's background turn while it runs, and a
-nested pass boundary is where it may hand the turn on (``hermes_cli.background_turn``: why, the fail-open
+nested pass never hands it on, since its caller may hold a lock a request takes (``hermes_cli.background_turn``: why, the fail-open
 rules and the counters written here as ``background_turn``). ``loop_accounting.background_turn: false``
 (config.yaml) switches it off. The outermost pass's ``wall_s`` excludes its wait for the turn.
 """
@@ -255,12 +255,10 @@ class Pass:
     def __enter__(self) -> Pass:
         depth = getattr(_local, "depth", 0)
         # Background passes take turns (``background_turn``): the outermost pass of a thread that serves no
-        # request holds the process's turn, and a nested pass boundary is where it may hand the turn on.
+        # request holds the process's turn; nested passes never hand it on (the caller may hold a lock a request takes).
         # The wait comes before ``_w0``, so the outermost pass's wall time excludes it.
         self._turn = False
-        if depth:
-            background_turn.checkpoint()
-        elif not self._request and background_turn.enabled() and _background_thread():
+        if not depth and not self._request and background_turn.enabled() and _background_thread():
             self._turn = background_turn.enter()
         _local.depth = depth + 1
         self._outer = depth == 0
@@ -281,8 +279,6 @@ class Pass:
         finally:
             if self._turn:
                 background_turn.leave()
-            elif not self._outer:
-                background_turn.checkpoint()
 
     def _close(self, exc_type) -> None:
         if self._gen == _fork["gen"]:

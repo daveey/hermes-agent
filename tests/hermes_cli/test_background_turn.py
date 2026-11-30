@@ -148,8 +148,7 @@ def test_blocked_holder_loses_the_turn_and_requeues_at_its_next_checkpoint():
         with la.pass_("holder"):
             blocked.set()
             resume.wait(10)  # a lock, a subprocess, the network
-            with la.pass_("holder.nested"):  # the checkpoint: queue again
-                pass
+            bt.checkpoint()  # queue again
 
     def waiter():
         t0 = time.monotonic()
@@ -196,7 +195,7 @@ def test_bounded_wait_fails_open(monkeypatch):
     assert snap["held"] is False and snap["queued"] == 0  # the timed-out waiter's exit released nothing it did not own
 
 
-def test_long_pass_yields_at_nested_pass_boundaries(monkeypatch):
+def test_long_pass_yields_at_explicit_checkpoints(monkeypatch):
     monkeypatch.setattr(bt, "QUANTUM_S", 0.01)
     first, order = threading.Event(), []
 
@@ -208,6 +207,7 @@ def test_long_pass_yields_at_nested_pass_boundaries(monkeypatch):
                     t0 = time.monotonic()
                     while time.monotonic() - t0 < 0.005:
                         pass
+                bt.checkpoint()
             order.append("long")
 
     def short():
@@ -333,6 +333,7 @@ def test_timeout_bounds_the_whole_pass_not_each_nested_boundary(monkeypatch):
             for _ in range(3):
                 with la.pass_("inner"):
                     pass
+                bt.checkpoint()
         took["s"] = time.monotonic() - t0
         done.set()
 
@@ -415,3 +416,71 @@ def test_turns_cut_context_switches_of_row_iterating_threads(tmp_path):
 
     ungated, gated = measure(False), measure(True)
     assert gated * 3 < ungated, (ungated, gated)
+
+
+def test_nested_passes_never_yield_the_turn_while_a_caller_holds_a_lock(monkeypatch):
+    """kanban-remote-links: a pass under a lock a request takes must not re-queue at a nested boundary."""
+    monkeypatch.setattr(bt, "QUANTUM_S", 0.0)
+    inside, queued = threading.Event(), threading.Event()
+    seen = {}
+
+    def refresher():
+        with la.pass_("refresh"):
+            inside.set()
+            assert queued.wait(5)
+            deadline = time.monotonic() + 0.3
+            while bt.snapshot()["queued"] == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)  # the other producer is now waiting; a nested boundary used to hand it the turn
+            with la.pass_("projection"):
+                pass
+            seen["yields"] = bt.snapshot()["yields"]
+
+    def other():
+        assert inside.wait(5)
+        queued.set()
+        with la.pass_("other"):
+            pass
+
+    _join(_spawn(refresher, other))
+    assert seen["yields"] == 0
+
+
+def test_interrupt_after_the_turn_was_handed_over_passes_it_on(monkeypatch):
+    done, held = threading.Event(), threading.Event()
+    threads = _spawn(lambda: _hold(done, held))
+    assert held.wait(5)
+    me = threading.get_ident()
+    real_wait = threading.Event.wait
+
+    class Boom(BaseException):
+        pass
+
+    def handed_then_boom(self, timeout=None):
+        with bt._turn.mu:  # the holder released and granted us the turn just before the interrupt
+            bt._turn.queue.clear()
+            bt._turn._grant(me, threading.get_native_id())
+        raise Boom
+
+    monkeypatch.setattr(threading.Event, "wait", handed_then_boom)
+    with pytest.raises(Boom):
+        bt.enter()
+    monkeypatch.setattr(threading.Event, "wait", real_wait)
+    assert bt.snapshot()["held"] is False and bt.snapshot()["queued"] == 0  # not stranded on a dead waiter
+    done.set()
+    _join(threads)
+
+
+def test_holder_thread_that_ended_without_leave_is_taken_from(monkeypatch):
+    monkeypatch.setattr(bt, "MAX_WAIT_S", 5.0)
+    monkeypatch.setattr(bt, "_thread_cpu", lambda tid: None)  # as on macOS: only the bounded wait would release
+
+    def leaker():
+        bt.enter()  # thread ends holding the turn
+
+    _join(_spawn(leaker))
+    assert bt.snapshot()["held"] is True
+    t0 = time.monotonic()
+    with la.pass_("next"):
+        pass
+    assert time.monotonic() - t0 < 1.0
+    assert bt.snapshot()["steals"] == 1 and bt.snapshot()["timeouts"] == 0
