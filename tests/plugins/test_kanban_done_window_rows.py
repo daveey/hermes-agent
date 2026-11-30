@@ -116,6 +116,7 @@ def test_empty_inventory_and_old_engine_fallback(monkeypatch):
         assert board_read._done_state(conn, _filters(), 1) == _oracle(conn, _filters(), 1)
         conn.execute("INSERT INTO tasks VALUES ('a','done',20,'a','w','s')")
         monkeypatch.setattr(history, 'ORDERED_AGGREGATES', False)
+        monkeypatch.setattr(history, 'row_text', lambda *args: pytest.fail('old engine cannot aggregate'))
         assert board_read._done_state(conn, _filters(), 1) == _oracle(conn, _filters(), 1)
 
 
