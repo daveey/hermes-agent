@@ -283,9 +283,64 @@ def settlement_preflight(ledger, *, deadline=None):
     # at actual consumption, not merely at queue creation/reader preparation.
     # Never resolve a cold helper under the audit/ledger lock.
     check_opaque_state(ledger)
-    if _inventory_helper is None:
+    helper = _inventory_helper
+    if helper is None:
         raise ValueError('module_inventory_unavailable')
-    _strict_cut(ledger, _inventory_helper, deadline)
+    if _settlement_cut_current(ledger, helper, deadline):
+        return
+    ledger._settlement_cut = None
+    cut = _strict_cut(ledger, helper, deadline)
+    history = ledger._modules
+    ledger._settlement_cut = (cut, history, tuple(dict.items(history)))
+
+
+def _settlement_cut_current(ledger, helper, deadline):
+    """Admit a fresh reference cut the last strict census already classified.
+
+    Every consumption still reads every live binding and every retained row.
+    A read is admitted only by object identity with the censused cut plus fully
+    classified appended bindings, so a backlog pays one census, not one per
+    comparison. Identity is sufficient for an admitted entry: names are exact
+    immutable str, and CPython refuses to reassign a module instance's class to
+    a non-module type. Anything else (removal, replacement, reordering, a
+    concurrent resize, changed retained history, any sidecar row) falls back to
+    the strict census, which alone refuses.
+
+    The walk reads the exact dicts in place and allocates nothing per binding:
+    a private copy per comparison is thousands of tracked containers, and the
+    collections it triggers cost more than the walk. Like the census cut it is
+    a reference read, not atomicity against concurrent rebinding.
+    """
+    memo = ledger.__dict__.get('_settlement_cut')
+    if type(memo) is not tuple:
+        return False
+    cut, history, retained = memo
+    modules, live = sys.modules, ledger.__dict__.get('_modules')
+    if type(modules) is not dict or live is not history:
+        return False
+    try:
+        # A strict zip refuses a shorter or longer read without a second count.
+        bindings = iter(dict.items(modules))
+        for (seen_name, seen_value), (name, value) in zip(cut, islice(bindings, len(cut)), strict=True):
+            if name is not seen_name or value is not seen_value:
+                return False
+        appended = tuple(islice(bindings, 16384 + 1 - len(cut)))
+        if len(cut) + len(appended) > 16384:
+            return False
+        for name, value in appended:
+            helper._name_preflight(name, deadline)
+            if value is not None and not issubclass(type(value), _MODULE_TYPE):
+                return False
+        for (seen_key, seen_item), (key, item) in zip(retained, dict.items(live), strict=True):
+            if key is not seen_key or item is not seen_item:
+                return False
+    except (RuntimeError, ValueError):
+        return False
+    helper._validate_opaque_state(ledger, deadline=deadline)
+    if ledger._opaque_modules:
+        return False
+    ledger._settlement_cut = (cut + appended, history, retained)
+    return True
 
 
 def latched_unknowns(self):
@@ -306,29 +361,39 @@ def settle_next(ledger, *, deadline=None):
         # real comparison is settled/unknown. Recursive readers may drain it.
         if entry[2] and ledger._pending and ledger._pending[0] is entry:
             ledger._pending.popleft()
+        if not ledger._pending:
+            # The admitted cut is retained only while comparisons are owed.
+            ledger._settlement_cut = None
 
 
 def settle_slowly(ledger, pid, *, delay, duty):
     # One comparison per lock hold; refusal leaves the backlog owed without a
     # busy retry loop or an exception payload emitted by the daemon thread.
     demand = ledger._demand
-    try:
-        demand.wait(delay)
-        while os.getpid() == pid and ledger._pid == pid:
-            began = perf_counter()
-            with ledger._lock:
-                if not ledger._pending or ledger._stopping:
-                    return
-                try:
-                    settle_next(ledger)
-                except Exception:  # health: allow BLE001 -- preflight refusal retains work; no private daemon exception payload
-                    return
-            if not demand.is_set():
-                sleep(max(0.001, (perf_counter() - began) * (1 / duty - 1)))
-    finally:
+    demand.wait(delay)
+    while True:
+        began = perf_counter()
         with ledger._lock:
-            ledger._settler = None
-            demand.clear()
+            retire = True
+            try:
+                if (os.getpid() == pid and ledger._pid == pid
+                        and ledger._pending and not ledger._stopping):
+                    settle_next(ledger)
+                    retire = False
+            except Exception:  # health: allow BLE001 S110 -- preflight refusal retains work; no private daemon exception payload
+                pass
+            finally:
+                if retire:
+                    # Deregister in the lock hold that observed the end of
+                    # this settler's work. An enqueue after this release must
+                    # see no owner and start one; a reader's later demand is
+                    # never cleared by an exiting settler.
+                    ledger._settler = None
+                    demand.clear()
+            if retire:
+                return
+        if not demand.is_set():
+            sleep(max(0.001, (perf_counter() - began) * (1 / duty - 1)))
 
 
 def classify_module_file(self, name, filename, path, owner):
