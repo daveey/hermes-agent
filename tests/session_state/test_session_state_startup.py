@@ -55,7 +55,7 @@ class _FakeStore:
     pass
 
 
-def _gated_start(monkeypatch, *, fail=False):
+def _gated_start(monkeypatch, *, fail: object = False):
     """Replace ``start``/``stop`` with a start that blocks until released; returns the controls."""
     import threading
     from types import SimpleNamespace
@@ -68,7 +68,7 @@ def _gated_start(monkeypatch, *, fail=False):
         control.entered.set()
         assert control.release.wait(10)
         if fail:
-            raise RuntimeError("state.db unreadable")
+            raise fail if isinstance(fail, BaseException) else RuntimeError("state.db unreadable")
         return control.store
 
     close = startup._Startup.close
@@ -163,6 +163,48 @@ async def test_failed_start_is_logged_and_stops_nothing(monkeypatch, caplog):
             pass
     assert control.started == 1 and control.stopped == []
     assert "session state store unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_config_backend_loss_during_start_is_logged_not_dropped(monkeypatch, caplog):
+    """``ConfigBackendUnavailable`` is a SystemExit: a thread that lets it out ends silently (no log, no hook)."""
+    import threading
+
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    hooked = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: hooked.append(args.exc_type))
+    control = _gated_start(monkeypatch, fail=ConfigBackendUnavailable("backend down"))
+    control.release.set()
+    with caplog.at_level("WARNING", logger=startup.__name__):
+        async with startup.lifespan(None):
+            pass
+    assert control.started == 1 and control.stopped == [] and hooked == []
+    assert "session state store unavailable" in caplog.text and "ConfigBackendUnavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stop_failure_after_a_cancelled_shutdown_is_not_lost(monkeypatch):
+    control = _gated_start(monkeypatch)
+
+    def failing_stop(store):
+        control.stopped.append(store)
+        raise TimeoutError("session-state worker did not stop; sources retained")
+
+    monkeypatch.setattr(startup, "stop", failing_stop)
+    manager = startup.lifespan(None)
+    await manager.__aenter__()
+    assert await asyncio.to_thread(control.entered.wait, 5)
+    leaving = asyncio.ensure_future(manager.__aexit__(None, None, None))
+    await _reached(control.closing)
+    (closing,) = [task for task in asyncio.all_tasks() if getattr(task.get_coro(), "__name__", "") == "to_thread"]
+    # The cancellation lands as the stop fails: shutdown wakes cancelled with the close already done, so only
+    # reading its result brings the stop error out.
+    closing.add_done_callback(lambda _: leaving.cancel())
+    control.release.set()
+    with pytest.raises(TimeoutError, match="did not stop"):
+        await asyncio.wait_for(leaving, 5)
+    assert control.stopped == [control.store]
 
 
 @pytest.mark.asyncio

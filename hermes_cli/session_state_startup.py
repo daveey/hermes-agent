@@ -87,7 +87,9 @@ class _Startup:
     def _run(self) -> None:
         try:
             self.store = start()
-        except Exception:  # health: allow BLE001 -- shadow mode never blocks the server's startup
+        except BaseException:  # health: allow BLE001 -- shadow mode never blocks the server's startup
+            # BaseException: ``ConfigBackendUnavailable`` is a SystemExit, which a thread drops without a word.
+            # Nothing is served from defaults in its place: no store is installed, so the routes stay at 503.
             logger.warning("session state store unavailable", exc_info=True)
 
     def close(self) -> None:
