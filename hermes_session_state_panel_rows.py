@@ -80,13 +80,34 @@ class CardClassifier:
     def classify(self):
         if self.prepare():
             return
-        if self.resolved():
+        if self.resolved() or self.current_release_offer():
             return
         self.dependencies()
         self.wait_presentation()
         if self.historical() or self.human_request() or self.producer() or self.admission():
             return
         self.execution()
+
+    def current_release_offer(self):
+        """Request custody and board execution freshness are independent.
+
+        The read-only provider has rechecked this exact canonical binding against
+        its home board. Preserve its original owner/revision and executor even
+        when the execution snapshot is unavailable; raw human_request is never
+        enough. Submission still revalidates the bound offer on its home.
+        """
+        if self.state not in ('blocked', 'triage') and not (
+                self.row.get('stale') or self.row.get('partial_source_unknown')):
+            return False
+        current = next(((i, r) for i, r in enumerate(self.requests)
+                        if r.get('release_binding_current') is True
+                        and r.get('state') == 'open' and not r.get('resolution')
+                        and any(_matches(self.row, a, self.same_gateway) for a in _aliases(r))), None)
+        if current is None:
+            return False
+        self.used.add(current[0])
+        self.sections['needs_you'].append(ask(self.row, current[1]))
+        return True
 
     def resolved(self):
         resolution = self.row.get('resolution')
