@@ -23,7 +23,7 @@ if __name__ == "__main__":
 
 from pm.environments import owning_home_root, payload_command_dir, store_root
 
-from hermes_cli import _launch_template
+from hermes_cli import _launch_template, selection_observations
 from hermes_cli._launch_template import PIN_DEFAULT_HOME_FLAG
 
 
@@ -68,7 +68,9 @@ def runtime_command(repo_root: Path, args=(), *, module: str = "hermes_cli.main"
         + settle
         + entry
     )
-    return [str(python), "-I", "-c", bootstrap, *args]
+    command = [str(python), "-I", "-c", bootstrap, *args]
+    selection_observations.record('launch_command', 'constructed')
+    return command
 
 
 def print_runtime_command(repo_root: Path, argv: list[str]) -> None:

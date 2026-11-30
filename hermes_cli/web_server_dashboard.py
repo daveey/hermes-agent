@@ -18,6 +18,7 @@ from starlette.requests import HTTPConnection
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from hermes_cli import selection_observations
 from hermes_cli.config import cfg_get, get_process_hermes_home
 from utils import env_var_enabled
 
@@ -1242,6 +1243,7 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
         from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
         if isolation_mode() == ISOLATION_HOST:
             _mount_hosted_plugin_api(app, plugin, api_file_name)
+            selection_observations.record('plugin_api', 'host_forward_returned')
             return True
     if plugin.get("source") == "project":
         _log.warning(
@@ -1273,6 +1275,7 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
         mod = import_user_code(api_path, f"hermes_dashboard_plugin_{plugin['name']}")
         if mod is None:
             return False
+        selection_observations.record('plugin_api', 'import_returned')
         router = getattr(mod, "router", None)
         if router is None:
             _log.warning("Plugin %s api file has no 'router' attribute", plugin["name"])
@@ -1283,6 +1286,8 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
             prefix=f"/api/plugins/{plugin['name']}",
             dependencies=[Depends(_plugin_route_secret_scope)],
         )
+        selection_observations.record(
+            'plugin_api', 'routes_staged' if deferred_routes is not None else 'route_helper_returned')
         _log.info("Mounted plugin API routes: /api/plugins/%s/", plugin["name"])
         return True
     except Exception as exc:  # health: allow BLE001 -- executes third-party plugin code; any failure must skip that plugin, not crash the server

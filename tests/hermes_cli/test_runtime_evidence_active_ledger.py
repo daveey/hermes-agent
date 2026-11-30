@@ -9,12 +9,20 @@ from tests.hermes_cli import test_code_attestation_route as routes
 
 PROBE = '''import json, os, threading
 from hermes_cli import code_attestation as ca, runtime_evidence as evidence, startup_observations
+from hermes_cli import config_backend, selection_observations
 ledger = ca._installed
+# The genuine consumer records its actual frame under the installed audit hook.
+# Skip deployment acquisition only inside this disposable fixture process.
+config_backend._ensure_bootstrap_env = lambda: None
+assert config_backend.get_config_backend() is config_backend._FILE_BACKEND
+selected_before_loss = selection_observations.snapshot()
 # Fail an actual observer writer before the retained read. This remains a
 # disposable managed-stub process, not a serving production generation.
 def broken_record(*args):
     raise MemoryError('DO_NOT_DISCLOSE_OBSERVER_FAILURE')
 startup_observations._registry._record = broken_record
+selection_observations._registry._record = broken_record
+assert config_backend.get_config_backend() is config_backend._FILE_BACKEND
 assert startup_observations.evaluate('links', {}) == (True, True)
 # This import itself is audited and retained before its body executes.
 before = (ledger._generation, len(ledger._unknown), len(ledger._pending))
@@ -42,7 +50,8 @@ finally:
 ledger._units.extend([{'filename': '/private/secret', 'source_sha256': 'a' * 64,
                        'token': 'DO_NOT_DISCLOSE'}] * (evidence.MAX_ROWS + 1))
 large = evidence.ledger_metadata()
-json.dump({'first': first, 'unchanged': before == after, 'busy': busy,
+json.dump({'first': first, 'selected_before_loss': selected_before_loss,
+           'unchanged': before == after, 'busy': busy,
            'large': large, 'joined': not thread.is_alive()},
           open(os.environ['ATTEST_PROBE_OUT'], 'w'))
 '''
@@ -66,6 +75,14 @@ def test_observation_under_real_supported_audit_hook(evidence_core, tmp_path):
     assert result['first']['startup']['state'] == 'invalid'
     assert result['first']['startup']['reason'] == 'event_loss'
     assert result['first']['startup']['loaded_closure'] == 'unobserved'
+    selected = result['selected_before_loss']
+    assert selected['state'] == 'observed'
+    backend = next(row for row in selected['sites'] if row['site'] == 'config_backend')
+    assert backend['outcomes']['file_selected'] > 0
+    assert len(backend['caller_code_sha256']) == 64
+    assert result['first']['selection']['reason'] == 'event_loss'
+    assert result['first']['selection']['pid'] == result['first']['process']['pid']
+    assert result['first']['selection']['source_bytes_coverage'] == 'unobserved'
     first = result['first']['ledger']
     assert first['boot']['route'] == 'managed-stub'
     assert first['boot']['boot_sha'] == routes._git(evidence_core, 'rev-parse', 'HEAD').strip()

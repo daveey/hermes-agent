@@ -58,3 +58,42 @@ read/auth behavior, a real supported audit-hook process, and actual executor
 threads under repeated cancellation. These fixtures are not a natural production
 roll or a CPU acceptance measurement. Installation/activation and the separate
 600-second OFF/enabled-fact CPU gates require their own evidence.
+
+## Selected-source consumer returns
+
+The same authenticated no-store response also retains `selection`, scoped to the
+enclosing process/app boot identity. Its fixed sites record **successful returns**
+from the actual core consumers, not a replay of environment or source files:
+
+| Site / contract | Retained outcome | Does not establish |
+| --- | --- | --- |
+| `launch_command` / `runtime_command_constructed:v1` | Command constructed | Child execution or its selected runtime |
+| `config_backend` / `config_backend_selection_return:v1` | File vs other backend selected after the single existing input read | Backend name, contents, profile, effective config, successful config read |
+| `plugin_api` / `plugin_api_helper_return:v1` | Host-forward helper returned, import returned, routes staged, or route helper returned | Plugin identity/content, complete imports, eventual FastAPI publication/lifespan success |
+
+No names, arguments, config values, paths, source files or exception text are
+retained. Missing/failed calls are explicitly unobserved. Outcomes accumulate in
+fixed bounded counters; zero is not OFF or evidence of absence. Counts are not
+paired transactions or an exhaustive inventory. In particular a successful import
+may be followed by failed route registration; only the import count advances.
+
+Each row includes its fixed contract ID and a cached fingerprint of the actual
+calling core frame's code object (`caller_code_sha256`, SHA256 of CPython marshal
+v2, with `code_runtime`). The frame must match the currently registered core
+consumer, without importing or inspecting disk. Reference-count-sensitive newer
+marshal formats are deliberately not used. This is executable-object identity,
+**not** a source-file content digest, independently authenticated producer,
+attestation of unmodified core code, or complete loaded-code closure. Correlating
+it with retained attestation metadata does not close those gaps. Producer
+integrity remains unverified, and all source-bytes/effective-config/loaded/
+publication/OS-lifetime coverage fields remain unobserved.
+
+Telemetry runs after the original effect; exceptions in input acquisition and the
+original effect retain their existing behavior. Observation failures are contained
+without formatting exceptions, and loss is latched before releasing the writer
+lock. Busy writers, overflowing counters, changed consumer code or digest failures
+invalidate the retained section; favorable retries never reset it. Busy snapshots
+are unavailable, forked inheritors refuse before acquiring a lock, and non-GIL
+runtimes are unsupported. These observations are diagnostic only and must never
+be used as a production admission or CPU certification by themselves. They add
+no configuration, collector activation, lifecycle changes or runtime measurement.

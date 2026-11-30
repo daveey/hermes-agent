@@ -11,7 +11,7 @@ import os
 import sys
 import threading
 import uuid
-from hermes_cli import startup_observations
+from hermes_cli import selection_observations, startup_observations
 
 _identity = None
 _identity_lock = threading.Lock()
@@ -133,7 +133,8 @@ def runtime_evidence():
                   {"state": "unknown", "completed": False})
     return {"schema_version": 1, "process": process_identity(),
             "activation": activation, "ledger": ledger_metadata(),
-            "startup": startup_observations.snapshot(), "full_provenance": False}
+            "startup": startup_observations.snapshot(),
+            "selection": selection_observations.snapshot(), "full_provenance": False}
 
 
 async def session_boot_middleware(request, call_next):
