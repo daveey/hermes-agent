@@ -180,6 +180,33 @@ def _done_trim(conn, filters: dict, done_limit) -> tuple[str, list, int]:
     return _done_state(conn, filters, done_limit)[:3]
 
 
+def _done_rows(conn, filters: dict) -> list:
+    """Transfer the hidden done inventory in one step, without changing its values.
+
+    The cold window can contain tens of thousands of narrow rows. sqlite3 drops
+    the GIL per step; under Python contention even this cheap read took 42 s.
+    Reuse the history encoder's exact subset, falling back for tagged values,
+    invalid text, custom text factories and older SQLite libraries.
+    """
+    import json
+    from plugins.kanban.dashboard import board_event_history as history
+
+    if history.ORDERED_AGGREGATES and conn.text_factory in (str, kanban_db._lossy_text):
+        expression = history.row_text(("rowid", "id", "completed_at"))
+        try:
+            packed = kanban_db.list_task_rows(
+                conn, status="done", columns=(f"CAST(json_group_array({expression} "
+                    "ORDER BY completed_at DESC NULLS LAST, id DESC) AS BLOB)"),
+                order_by="completed-desc", **filters)[0][0]
+            if b'{"' not in packed:  # tagged real/blob values retain the literal reader
+                values = json.loads(packed.decode("utf-8"))
+                return [dict(zip(("_rowid", "id", "completed_at"), row)) for row in values]
+        except (sqlite3.DataError, ValueError):  # SQLite length bound or non-UTF-8 text
+            pass
+    return kanban_db.list_task_rows(conn, status="done", columns="rowid AS _rowid, id, completed_at",
+                                   order_by="completed-desc", **filters)
+
+
 def _done_state(conn, filters: dict, done_limit) -> tuple[str, list, int, frozenset, tuple]:
     """``(extra_where, params, done total)`` for list_tasks. Done cards past ``done_limit`` never reach
     the payload, so they are ranked on a narrow read and never fetched whole (4.2k of the hub's 4.4k
@@ -187,8 +214,7 @@ def _done_state(conn, filters: dict, done_limit) -> tuple[str, list, int, frozen
     completed_at DESC NULLS LAST, id DESC, on the values Task.from_row parses."""
     # This prepass re-ranks by normalized completion below; dispatcher priority
     # order only adds recursive dependency walks over the entire done history.
-    done = kanban_db.list_task_rows(conn, status="done", columns="rowid AS _rowid, id, completed_at",
-                                   order_by="completed-desc", **filters)
+    done = _done_rows(conn, filters)
     done_cap = int(done_limit or 0)
     done_ids = frozenset(kanban_db._lossy_text(r["id"]) for r in done)
     if not 0 < done_cap < len(done):
