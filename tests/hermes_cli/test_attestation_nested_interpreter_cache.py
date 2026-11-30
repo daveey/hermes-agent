@@ -35,6 +35,15 @@ def test_nested_hit_skips_compiler(ledger, monkeypatch):
     assert obj._interpreter_code(module, module=True)
 
 
+@pytest.mark.parametrize('nested_index', [3, 4], ids=['outer', 'inner'])
+def test_module_query_rejects_nested_only_digest(ledger, monkeypatch, nested_index):
+    obj, path, *_ = ledger
+    nested = ledger[nested_index]
+    monkeypatch.setattr(cache, 'read', lambda key: entry(path))
+    monkeypatch.setattr(obj, '_compiled', lambda *a: pytest.fail('module cache answer compiled'))
+    assert obj._interpreter_code(nested, module=True) is False
+
+
 def test_nested_forgeries_are_never_accepted_from_cache(ledger, monkeypatch):
     obj, path, _module, _outer, inner = ledger
     monkeypatch.setattr(cache, 'read', lambda key: entry(path))
