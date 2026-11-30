@@ -133,6 +133,13 @@ class ApplyWorker:
         databases = list(conn.execute('PRAGMA database_list'))
         if any(row[1] not in {'main', 'temp'} for row in databases) or not databases[0][2]:
             raise ValueError('isolated apply requires only the native main database')
+        # A connection reopened on an initialized file has no TEMP recorders.
+        # Receipt recovery uses write_txn after the first prefix; install its
+        # native recorders now so that acknowledgement cannot change the frozen
+        # schema before prefix two. Keep unknown TEMP guards fail-closed.
+        from hermes_cli.kanban_db_connect import write_txn
+        with write_txn(conn):
+            pass
         self.temp_schema = _temp_schema(conn)
         self.path = connection_db_path(conn, validate=False)
         stat = self.path.stat()
