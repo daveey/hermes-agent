@@ -23,6 +23,7 @@ import {
   type SessionStatusStripe,
   setStripeReasonReporter
 } from '@/store/session-dot-state'
+import { useRenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 
 import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
 import { externalClockOnly, sessionExternalStripeTip, unknownExternalCloud } from './session-row-stripe-external'
@@ -134,6 +135,7 @@ function stripeGlyphs(
 /** [daveey] The stripe itself, with the stored outcome's explanation on hover: the summary, the open questions, what
  *  it waits on, or why it is unresolved. */
 export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }: SessionRowStatusStripeProps) {
+  useRenderedSidebarSession(session, statusStripe)
   const { t } = useI18n()
   const pausedIds = useStore($pausedQueueSessionIds)
   const nowSeconds = useExecutionObservationClock(session)
