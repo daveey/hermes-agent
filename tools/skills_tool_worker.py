@@ -12,13 +12,10 @@ def worker_view() -> bool:
             bool(os.environ.get('HERMES_KANBAN_TASK') and is_dispatcher_owned_worker_context()))
 
 
-def _sections(content: str) -> tuple[str, list[tuple[str, str]]]:
-    """Split at peer sections, ignoring Markdown headings inside fenced examples."""
-    lines = content.splitlines(keepends=True)
-    starts = []
+def _visible_lines(lines: list[str]):
+    """Share example/frontmatter exclusions across heading and run-in lookup."""
     fence = ''
     frontmatter = bool(lines and lines[0].strip() == '---')
-    headings = []
     for index, line in enumerate(lines):
         if frontmatter:
             if index and line.strip() == '---':
@@ -32,7 +29,16 @@ def _sections(content: str) -> tuple[str, list[tuple[str, str]]]:
             elif marker[0] == fence[0] and len(marker) >= len(fence):
                 fence = ''
             continue
-        if not fence and (match := re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line)):
+        if not fence:
+            yield index, line
+
+
+def _sections(content: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split at peer sections, ignoring Markdown headings inside fenced examples."""
+    lines = content.splitlines(keepends=True)
+    headings = []
+    for index, line in _visible_lines(lines):
+        if match := re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line):
             headings.append((index, len(match[1]), match[2]))
     # H1 is normally a title. Some skills start with H3 topics before their first H2;
     # those are sections too, not an unbounded introductory summary.
@@ -47,6 +53,27 @@ def _sections(content: str) -> tuple[str, list[tuple[str, str]]]:
     return ''.join(lines[:starts[0][0]]), sections
 
 
+def _run_in_content(content: str, section: str) -> list[str]:
+    """Resolve bold paragraph labels only for explicit requests, never compact reads."""
+    lines = content.splitlines(keepends=True)
+    boundaries = []
+    labels = []
+    for index, line in _visible_lines(lines):
+        match = re.match(r'^\*\*([^*\n]+)\*\*(?:[.:](?:\s|$)|\s*$)', line)
+        if match:
+            labels.append((index, match[1]))
+        if match or re.match(r'^#{1,6}\s+', line):
+            boundaries.append(index)
+    key = section.casefold()
+    matches = [(index, title) for index, title in labels if title.casefold() == key]
+    if not matches:
+        matches = [(index, title) for index, title in labels if title.casefold().startswith(key + ' ')]
+    if len(matches) > 1:
+        raise ValueError(f'Ambiguous section {section!r}; matching labels: {[title for _, title in matches]}')
+    return [''.join(lines[index:next((end for end in boundaries if end > index), len(lines))])
+            for index, _ in matches]
+
+
 def select_content(content: str, section: str | None = None) -> tuple[str, list[str]]:
     intro, parts = _sections(content)
     titles = [title for title, _ in parts]
@@ -54,6 +81,8 @@ def select_content(content: str, section: str | None = None) -> tuple[str, list[
         if section == '*':
             return content, titles
         selected = [text for title, text in parts if title.casefold() == section.casefold()]
+        if not selected:
+            selected = _run_in_content(content, section)
         if not selected:
             raise ValueError(f'Unknown section {section!r}; available sections: {titles}')
         return '\n'.join(selected), titles
