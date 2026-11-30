@@ -1,8 +1,8 @@
 """SessionState v2 shadow-mode startup for ``hermes serve``. [daveey]
 
 ``session_state.enabled: false`` in config.yaml turns it off. It never creates a state.db: a home without one has no
-sessions to track. Startup and shutdown run off the event loop; a failure to start is logged and leaves the GET/WS
-routes answering 503.
+sessions to track. Startup runs on its own thread beside the server and shutdown off the event loop: the GET/WS
+routes answer 503 until the store is installed, and stay there when it fails to start (logged).
 """
 from __future__ import annotations
 
@@ -73,16 +73,46 @@ def stop(store: Any) -> None:
     store.db.close()
 
 
-@asynccontextmanager
-async def lifespan(app: Any):
-    store = None
-    if enabled():
+class _Startup:
+    """The store's start on its own thread. A thread cannot be cancelled, so whoever shuts down joins it and stops
+    what it installed: an abandoned start would leave a store with native leases and nobody to stop it."""
+
+    def __init__(self) -> None:
+        from agent.memory_provider import spawn_context_thread
+
+        self.store: Optional[Any] = None
+        self._thread = spawn_context_thread(self._run, name="session-state-startup", daemon=True, passive=True)
+        self._thread.start()
+
+    def _run(self) -> None:
         try:
-            store = await asyncio.to_thread(start)
+            self.store = start()
         except Exception:  # health: allow BLE001 -- shadow mode never blocks the server's startup
             logger.warning("session state store unavailable", exc_info=True)
+
+    def close(self) -> None:
+        self._thread.join()
+        if self.store is not None:
+            stop(self.store)
+
+
+@asynccontextmanager
+async def lifespan(app: Any):
+    """Start the store beside the server, not before it: ``start`` baselines the remote card listing, a strict
+    links projection that takes ~10 s on a busy hub and held the listener hand-off behind it. The routes answer
+    503 until the store is installed, as they do when it fails to start."""
+    startup = _Startup() if enabled() else None
     try:
         yield
     finally:
-        if store is not None:
-            await asyncio.to_thread(stop, store)
+        if startup is not None:
+            closing = asyncio.ensure_future(asyncio.to_thread(startup.close))
+            cancelled = False
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    cancelled = True  # the join and stop still finish: see ``_Startup``
+            closing.result()
+            if cancelled:
+                raise asyncio.CancelledError
