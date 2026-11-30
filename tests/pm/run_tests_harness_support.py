@@ -48,6 +48,8 @@ RUNNER_FILES = (
     # worker_enabled() is called by the runner's -j parser and the slot code.
     "hermes_cli/worker_compute_capacity.py",
     "hermes_cli/config_backend.py",
+    "hermes_cli/selection_observations.py",
+    "hermes_cli/startup_observations.py",
     "utils.py",
     "hermes_yaml.py",
     "hermes_constants_scratch.py",
