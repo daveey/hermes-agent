@@ -266,7 +266,7 @@ def human_only_stop(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
       (``budget_limit_in_force`` from ``kanban_release._budget_plan``), and any Board allowance reads active.
     A live owner then owns nothing a release could act on, so it must not suppress the human release offer.
     At most one authenticated Board read, outside any transaction; an unknown, unreadable or invalidated Board
-    answer is never human-only (a human release refuses those too)."""
+    answer is not classified here: unreadable refuses; invalidated needs a verified owner instruction or human."""
     from hermes_cli import kanban_allowance_observation as observation
     from hermes_cli import kanban_release
     from hermes_cli import kanban_spend_allowance as allowance

@@ -99,12 +99,14 @@ def test_live_owner_and_exhausted_allowance_gets_a_stamped_release_offer(kanban_
                             "AND released=0", (tid,)).fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("allowance_state", ["active", "invalidated"])
 def test_the_desktop_click_is_the_human_release_with_its_receipt_and_home_effects(kanban_home, own_gateway,
-                                                                                 monkeypatch):
+                                                                                 monkeypatch, allowance_state):
     for conn in (own_gateway,):
         tid = _allowance_stop_with_live_owner(conn, kanban_home)
-        _board(monkeypatch, EXHAUSTED)
-        assert park._sweep(conn, now=park._later(3), cfg={}) == [tid]
+        _board(monkeypatch, {**EXHAUSTED, "state": allowance_state})
+        from hermes_cli import kanban_release_offer as offers
+        assert offers.offer_release(conn, tid)["outcome"] == "offered"
         from hermes_cli import kanban_scope_renewal_cli as renewal_cli
         renewals = []
 
@@ -134,7 +136,7 @@ def test_the_desktop_click_is_the_human_release_with_its_receipt_and_home_effect
     {**EXHAUSTED, "remaining": 3, "used": 7},  # agent-renewable: the owner's own release keeps the Board's leases
     None,                                       # unreadable Board: never proof of exhaustion
     {},                                         # the Board holds no allowance
-    {**EXHAUSTED, "state": "invalidated"},      # re-homed/deleted: a release cannot replace it at all
+    {**EXHAUSTED, "state": "invalidated"},      # the owning chat can supersede with a verified instruction
 ])
 def test_a_live_owner_still_owns_every_stop_that_is_not_human_only(kanban_home, own_gateway, monkeypatch, seen):
     for conn in (own_gateway,):
@@ -143,6 +145,18 @@ def test_a_live_owner_still_owns_every_stop_that_is_not_human_only(kanban_home, 
         assert not stranded.human_only_stop(conn, tid)
         assert park._sweep(conn, now=park._later(3), cfg={}) == []
         assert park._row(conn, tid)[2] is None
+
+
+def test_explicit_offer_never_files_an_unreadable_allowance_release(kanban_home, own_gateway, monkeypatch):
+    from hermes_cli import kanban_release_offer as offers
+    conn = own_gateway
+    tid = _allowance_stop_with_live_owner(conn, kanban_home)
+    _board(monkeypatch, None)
+    with pytest.raises(offers.OfferRefused) as caught:
+        offers.offer_release(conn, tid)
+    assert caught.value.code == "allowance_unreadable"
+    assert park._row(conn, tid)[2] is None
+    assert park._events(conn, tid, stranded.EVENT) == []
 
 
 def test_an_ordinary_live_owned_park_never_reads_the_board(kanban_home, own_gateway, monkeypatch):
@@ -281,7 +295,7 @@ def test_a_cache_limit_an_agent_may_not_raise_is_human_only_too(kanban_home, own
 @pytest.mark.parametrize("seen", [None, {**EXHAUSTED, "state": "invalidated"}])
 def test_a_cache_limit_with_an_unreadable_or_invalidated_board_is_not_offered(kanban_home, own_gateway,
                                                                               monkeypatch, seen):
-    """A human release refuses those too (allowance_unreadable / allowance_invalidated): no offer that cannot work."""
+    """Unknown state is not offered; invalidated recovery stays with the live owner unless explicitly offered."""
     for conn in (own_gateway,):
         tid = _allowance_stop_with_live_owner(conn, kanban_home)
         _board(monkeypatch, seen)

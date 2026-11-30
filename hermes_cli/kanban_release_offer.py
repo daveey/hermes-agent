@@ -181,7 +181,17 @@ def _bind_chats(conn: sqlite3.Connection, task_id: str, chats, gateway: str, now
 
 
 def file(conn: sqlite3.Connection, task_id: str, **kwargs) -> dict:
-    """Commit reserved-approval cleanup before reporting a filing refusal."""
+    """Commit reserved-approval cleanup before reporting a filing refusal.
+
+    Do not offer a human release whose allowance cannot be authenticated. Invalidated allowances
+    are readable and a human release can supersede them; unavailable Board state cannot be replaced.
+    """
+    from hermes_cli import kanban_allowance_observation as observation
+    from hermes_cli import kanban_release
+    from hermes_cli import kanban_spend_allowance as allowance
+    target = kanban_release.held(conn, task_id)
+    if target is not None and allowance.history(conn, target) and observation.board_state(conn, target) is None:
+        raise OfferRefused("allowance_unreadable", "Cannot read the Board reviewer allowance; no release offer filed")
     result = _file(conn, task_id, **kwargs)
     if isinstance(result, OfferRefused):
         raise result

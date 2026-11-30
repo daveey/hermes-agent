@@ -633,12 +633,15 @@ def _board_allowance(conn: sqlite3.Connection, s) -> None:
                        "nothing was changed. Rerun when the Board is reachable")
     if not seen:
         return
-    if seen["state"] != "active":
-        raise _Refusal("allowance_invalidated", f"the Board invalidated {s.tid}'s reviewer allowance (the card "
-                       "was re-homed or deleted) and holds it; a release cannot replace it. Nothing was changed")
+    # A verified human decision renews the scope and retires even a rehome-invalidated allowance.
+    # Unknown Board reads above still fail closed; ordinary agent authority below cannot replace it.
     if (s.writer[0] == "human" and s.authority == "human") or getattr(s, "instruction", None) is not None:
         s.supersede = True
         return
+    if seen["state"] != "active":
+        raise _Refusal("allowance_invalidated", f"the Board invalidated {s.tid}'s reviewer allowance (the card "
+                       "was re-homed or deleted); a human or verified owner instruction must supersede it. "
+                       "Nothing was changed")
     route = f"a human operator runs `hermes kanban release {s.tid}`"
     code = agent_allowance_refusal(conn, s.tid, seen)
     if code == "allowance_in_force":

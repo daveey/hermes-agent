@@ -365,13 +365,32 @@ def test_release_without_allowance_history_never_asks_the_board(primary, monkeyp
     assert (s.supersede, s.keep_allowance, calls) == (False, False, [])
 
 
-def test_release_with_an_unreadable_or_invalidated_allowance_is_refused_for_everyone(primary, monkeypatch):
-    tid, uid = fixtures._released(primary)
+def test_release_with_an_unreadable_allowance_is_refused_for_everyone(primary, monkeypatch):
+    tid, _uid = fixtures._released(primary)
     for writer, authority in ((HUMAN, "human"), (AGENT, "chat")):
         reads._hub(monkeypatch, primary, client.HubError(503, "down"))
         assert _refusal(primary, _state(tid, writer, authority)) == "allowance_unreadable"
-        reads._hub(monkeypatch, primary, reads._reply(primary, tid, uid, state="invalidated"))
-        assert _refusal(primary, _state(tid, writer, authority)) == "allowance_invalidated"
+
+
+@pytest.mark.parametrize("writer,authority,instruction,allowed", [
+    (HUMAN, "human", None, True),
+    (AGENT, "chat", object(), True),
+    (AGENT, "chat", None, False),
+    (AGENT, "human", None, False),
+    (HUMAN, "chat", None, False),
+])
+def test_invalidated_allowance_requires_human_or_verified_instruction(primary, monkeypatch,
+                                                                     writer, authority, instruction, allowed):
+    tid, uid = fixtures._released(primary)
+    reads._hub(monkeypatch, primary, reads._reply(primary, tid, uid, state="invalidated"))
+    state = _state(tid, writer, authority)
+    state.instruction = instruction  # verified upstream by the owner-message custody gate
+    if allowed:
+        release._board_allowance(primary, state)
+        assert (state.supersede, state.keep_allowance) == (True, False)
+    else:
+        assert _refusal(primary, state) == "allowance_invalidated"
+        assert not state.supersede and not state.keep_allowance
 
 
 def test_release_after_the_board_retired_it_is_an_ordinary_release(primary, monkeypatch):

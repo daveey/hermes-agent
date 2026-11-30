@@ -75,21 +75,37 @@ def test_captured_stop_cannot_name_a_successor_inside_same_second(live):
         instruction.checked(conn, tid, episode, 10)
 
 
-def test_owner_instruction_supersedes_exhausted_allowance_but_ambient_agent_does_not(live, monkeypatch):
+@pytest.mark.parametrize("allowance_state", ["active", "invalidated"])
+def test_owner_instruction_supersedes_exhausted_allowance_but_ambient_agent_does_not(live, monkeypatch, allowance_state):
     from hermes_cli import kanban_allowance_observation as observation, kanban_spend_allowance as allowance
     conn, _, _, tid, _ = live
     _, instruction = captured(conn, tid)
     monkeypatch.setattr(allowance, "history", lambda *args: ["existing reviewer allowance"])
-    monkeypatch.setattr(observation, "board_state", lambda *args: {"state": "active", "remaining": 0})
+    monkeypatch.setattr(observation, "board_state", lambda *args: {"state": allowance_state, "remaining": 0})
     monkeypatch.setattr(release, "agent_allowance_refusal", lambda *args: "allowance_exhausted")
     state = SimpleNamespace(tid=tid, writer=("agent", "chat-1", "native-owner-instruction"),
                             authority="chat", instruction=instruction)
     release._board_allowance(conn, state)
     assert state.supersede and not state.keep_allowance
     state.instruction = None
-    with pytest.raises(release._Refusal, match="ten fresh-lease reviewer allowance is exhausted"):
+    with pytest.raises(release._Refusal) as caught:
         release._board_allowance(conn, state)
+    assert caught.value.code == ("allowance_invalidated" if allowance_state == "invalidated" else "allowance_exhausted")
     assert not state.supersede and not state.keep_allowance
+
+
+def test_actual_owner_tool_releases_invalidated_allowance(live, monkeypatch):
+    import json
+    from hermes_cli import kanban_allowance_observation as observation, kanban_spend_allowance as allowance
+    from tools import kanban_release_tools as tool
+    conn, _, _, tid, _ = live
+    monkeypatch.setattr(allowance, "history", lambda *args: True)
+    monkeypatch.setattr(observation, "board_state", lambda *args: {"state": "invalidated"})
+    result = json.loads(tool.handle({"task_id": tid}))
+    assert result["ok"] and result["allowance_superseded"], result
+    assert result["release_receipt"]["actor_kind"] == "agent"
+    assert kb.get_task(conn, tid).status == "ready"
+    assert release._release_event(conn, tid) is not None
 
 
 def test_unsynced_renewal_rechecks_new_physical_hold_before_appending(live, monkeypatch):
