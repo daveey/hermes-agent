@@ -161,6 +161,22 @@ def test_upgrade_is_idempotent_and_does_not_reset_existing_marks(tmp_path):
         assert mark(conn) == before
 
 
+@pytest.mark.parametrize('id_column', ['id INTEGER PRIMARY KEY DESC', 'id TEXT PRIMARY KEY', 'id INTEGER'])
+def test_nonstandard_primary_keys_cannot_hide_rowid_replacement(tmp_path, id_column):
+    with sqlite3.connect(tmp_path / 'odd.db') as conn:
+        conn.execute(f'CREATE TABLE task_events({id_column}, task_id TEXT, kind TEXT)')
+        rev.ensure_revision(conn, rev.LOCAL_TABLES)
+        conn.execute("INSERT INTO task_events(rowid,id,task_id,kind) VALUES(1,11,'a','completed')")
+        conn.commit()
+        _, cursor = tc.changed_since(conn, None)
+        conn.execute("INSERT OR REPLACE INTO task_events(rowid,id,task_id,kind) "
+                     "VALUES(1,22,'b','external_watch')")
+        conn.commit()
+        changed, _ = tc.changed_since(conn, cursor)
+        assert changed is tc.FULL
+        assert conn.execute('SELECT task_id FROM task_events').fetchall() == [('b',)]
+
+
 @pytest.mark.parametrize('kind', ['completed', 'external_watch'])
 @pytest.mark.parametrize('new_task', ['a', 'b'])
 def test_replace_poll_cannot_silently_remove_old_event(board, kind, new_task):

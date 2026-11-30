@@ -260,6 +260,8 @@ def _poll_conflict_trigger(conn: sqlite3.Connection, name: str) -> str:
     for row in conn.execute('PRAGMA index_list(task_events)'):
         if not row[2]:
             continue
+        if row[3] == 'pk':
+            opaque = True  # e.g. INTEGER PRIMARY KEY DESC is not the hidden-rowid alias
         index = [r for r in conn.execute(f'PRAGMA index_xinfo({_quote(row[1])})') if r[5]]
         columns = tuple(r[2] for r in index)
         if row[4] or not columns or any(r[2] is None or r[4] != 'BINARY' for r in index):
