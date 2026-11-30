@@ -195,8 +195,8 @@ def _done_rows(conn, filters: dict) -> list:
         expression = history.row_text(("rowid", "id", "completed_at"))
         try:
             packed = kanban_db.list_task_rows(
-                conn, status="done", columns=(f"CAST(json_group_array({expression} "
-                    "ORDER BY completed_at DESC NULLS LAST, id DESC) AS BLOB)"),
+                conn, status="done", columns=(f"CAST('[' || coalesce(group_concat({expression}, ',' "
+                    "ORDER BY completed_at DESC NULLS LAST, id DESC), '') || ']' AS BLOB)"),
                 order_by="completed-desc", **filters)[0][0]
             if b'{"' not in packed:  # tagged real/blob values retain the literal reader
                 values = json.loads(packed.decode("utf-8"))
