@@ -231,8 +231,52 @@ class DisplayCarry:
 _legacy_writer = None
 
 
-def install_legacy_writer(display_home, scope):
-    """Legacy (HERMES_FACTS_SESSIONS=0) serving owner: its fresh boot-view bodies feed the carry."""
+class _DeferredCarry:
+    """A legacy writer whose display home is resolved on its first offer (a request worker
+    thread), so installing it adds no profile enumeration or other effect to legacy startup."""
+
+    def __init__(self, resolve_home, views):
+        self.views = [(name, dict(selector)) for name, selector in views]
+        self._resolve_home = resolve_home
+        self._carry = None
+        self._resolved = False
+        self._lock = threading.Lock()
+
+    def carry(self):
+        with self._lock:
+            if not self._resolved:
+                try:
+                    home = self._resolve_home()
+                    self._carry = DisplayCarry(home, _display_scope(home), self.views)
+                except Exception:  # health: allow BLE001 -- unresolvable home = no carry (honest 503)
+                    logger.debug('sessions display carry home unresolved', exc_info=True)
+                    self._carry = None
+                self._resolved = True
+            return self._carry
+
+    @property
+    def path(self):
+        carry = self.carry()
+        return None if carry is None else carry.path
+
+    def due(self, force=False):
+        carry = self.carry()
+        return carry is not None and carry.due(force)
+
+    def offer(self, name, selector, encoded, observed_at, *, force=False):
+        carry = self.carry()
+        return carry is not None and carry.offer(name, selector, encoded, observed_at, force=force)
+
+
+def _display_scope(display_home):
+    """The scope ``SessionsRuntime`` uses for the same display home."""
+    from hermes_cli.fact_contract import Scope
+    return Scope(str(display_home), 'sessions-display')
+
+
+def install_legacy_writer(display_home=None, scope=None, *, resolve_home=None):
+    """Legacy (HERMES_FACTS_SESSIONS=0) serving owner: its fresh boot-view bodies feed the carry.
+    ``resolve_home`` defers finding the display home to the first offer."""
     global _legacy_writer
     if not enabled():
         return None
@@ -241,7 +285,11 @@ def install_legacy_writer(display_home, scope):
     from hermes_cli.web_routers import profiles
     default = selector_for(inspect.signature(profiles.get_profiles_sessions), (), {})
     sidebar = selector_for(inspect.signature(profiles.get_profiles_sessions_sidebar), (), {})
-    _legacy_writer = DisplayCarry(display_home, scope, boot_views(default, sidebar))
+    views = boot_views(default, sidebar)
+    if resolve_home is not None:
+        _legacy_writer = _DeferredCarry(resolve_home, views)
+    else:
+        _legacy_writer = DisplayCarry(display_home, scope if scope is not None else _display_scope(display_home), views)
     return _legacy_writer
 
 

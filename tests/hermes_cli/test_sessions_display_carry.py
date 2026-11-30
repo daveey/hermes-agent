@@ -240,7 +240,8 @@ def _boot_selectors():
     return carry_mod.boot_views(default, sidebar)
 
 
-def test_legacy_owner_feeds_successor_batch_views(profiles_on_disk, monkeypatch):
+@pytest.mark.parametrize('deferred', [False, True])
+def test_legacy_owner_feeds_successor_batch_views(profiles_on_disk, monkeypatch, deferred):
     """The hub shape: a legacy (HERMES_FACTS_SESSIONS=0) predecessor, a native successor."""
     monkeypatch.setattr(profiles, '_SIDEBAR_CACHE_TTL_SECONDS', 0)
     _seed(profiles_on_disk)
@@ -251,12 +252,13 @@ def test_legacy_owner_feeds_successor_batch_views(profiles_on_disk, monkeypatch)
     path = carry_mod.carry_path(home)
     profiles.get_profiles_sessions(**listed[1])
     assert not path.exists()  # no installed writer (a capture child, a CLI caller): never written
-    writer = carry_mod.install_legacy_writer(home, scope)
+    writer = (carry_mod.install_legacy_writer(resolve_home=lambda: home) if deferred
+              else carry_mod.install_legacy_writer(home, scope))
     try:
         assert profiles.get_profiles_sessions(**{**listed[1], 'limit': 7}) and not path.exists()  # not a boot view
         legacy_list = profiles.get_profiles_sessions(**listed[1])
         assert path.exists()
-        monkeypatch.setattr(writer, '_last_write', None)  # the next write is due at once
+        monkeypatch.setattr(writer.carry() if deferred else writer, '_last_write', None)  # the next write is due at once
         legacy_sidebar = profiles.get_profiles_sessions_sidebar(**sidebar[1])
     finally:
         carry_mod.uninstall_legacy_writer(writer)
@@ -296,10 +298,17 @@ async def test_legacy_lifespan_installs_and_removes_writer(profiles_on_disk, mon
     monkeypatch.setenv('HERMES_FACTS_SESSIONS', '0')
     monkeypatch.setattr('sys.platform', 'linux')
     app = FastAPI()
+    resolved = []
+    real_targets = profiles._profile_targets
+    monkeypatch.setattr(profiles, '_profile_targets', lambda label: resolved.append(label) or real_targets(label))
     async with lifespan(app):
         writer = carry_mod._legacy_writer
         assert writer is not None
+        assert resolved == []  # legacy startup itself enumerates no profiles (deferred to the first offer)
         assert writer.path == carry_mod.carry_path(next(iter(profiles_on_disk.values())))
+        assert resolved == ['sessions display carry']
+        writer.path
+        assert len(resolved) == 1  # resolved once
     assert carry_mod._legacy_writer is None
     monkeypatch.setenv('HERMES_SESSIONS_DISPLAY_CARRY', '0')
     async with lifespan(app):

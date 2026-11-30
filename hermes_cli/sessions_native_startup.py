@@ -220,9 +220,10 @@ async def lifespan(app):
         from hermes_cli import sessions_display_carry
         try:
             if sys.platform.startswith('linux') and sessions_display_carry.enabled():
-                targets = await asyncio.to_thread(profiles._profile_targets, 'sessions display carry')
+                # The display home resolves on the first offer (a request worker thread): the
+                # legacy branch itself runs no profile enumeration or other native effect.
                 writer = sessions_display_carry.install_legacy_writer(
-                    targets[0][1], Scope(str(targets[0][1]), 'sessions-display'))
+                    resolve_home=lambda: profiles._profile_targets('sessions display carry')[0][1])
         except Exception:  # health: allow BLE001 -- the carry is an optimization; legacy startup must not fail
             logging.getLogger(__name__).debug('sessions display carry writer unavailable', exc_info=True)
         try:
