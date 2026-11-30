@@ -96,6 +96,11 @@ class CardClassifier:
         when the execution snapshot is unavailable; raw human_request is never
         enough. Submission still revalidates the bound offer on its home.
         """
+        # Closure-only rows are hidden after classification. Do not consume an
+        # offer there: the unlinked-question path must retain its decision action.
+        if not any(key(serving_row(root, self.bundle)) == self.k
+                   for root in self.bundle.get('tasks') or []):
+            return False
         if self.state not in ('blocked', 'triage') and not (
                 self.row.get('stale') or self.row.get('partial_source_unknown')):
             return False

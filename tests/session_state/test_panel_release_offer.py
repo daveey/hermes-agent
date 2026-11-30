@@ -57,3 +57,45 @@ def test_unverified_or_obsolete_release_binding_cannot_override_board(invalid):
         row.update(status=invalid, stale=False)
     model = reduce_panel({**bundle(row), 'requests': [request]}, now=NOW, wire=True)
     assert not any(r.get('id') == 't_abc' for r in model['sections']['needs_you'])
+
+
+@pytest.mark.parametrize('status', ['blocked', 'triage'])
+def test_fresh_offer_precedes_plain_request_without_duplicate(status):
+    row = card(status=status, block_kind='needs_input', human_request={
+        'action': 'Release?', 'why_human': 'Only you can release.', 'interaction': 'approval',
+        'evidence': 'allowance exhausted', 'scope': 'Release = ten more runs.'})
+    plain = {**offer(), 'requestId': 'plain-request', 'release_binding_current': False}
+    model = reduce_panel({**bundle(row), 'requests': [plain, offer()]}, now=NOW, wire=True)
+    asks = model['sections']['needs_you']
+    bound = [v for v in asks if v.get('request_id') == 'release-request']
+    assert len(bound) == 1
+    assert bound[0]['id'] == 't_abc'
+    assert not any(v.get('id') == 't_abc' and v.get('request_id') == 'plain-request' for v in asks)
+
+
+@pytest.mark.parametrize('flag', [1, 'true'])
+def test_binding_flag_requires_boolean_true(flag):
+    model = reduce_panel({**bundle(card(status='triage', stale=True)),
+                          'requests': [{**offer(), 'release_binding_current': flag}]}, now=NOW, wire=True)
+    assert not model['sections']['needs_you']
+    assert 'status unknown' in model['sections']['waiting'][0]['detail']
+
+
+def test_committed_row_resolution_precedes_current_offer():
+    row = card(status='triage', stale=True, resolution={
+        'request_id': 'release-request', 'label': 'Release', 'at': NOW - 5})
+    model = reduce_panel({**bundle(row), 'requests': [offer()]}, now=NOW, wire=True)
+    assert not model['sections']['needs_you']
+    assert 'unblocked by you' in model['sections']['waiting'][0]['detail']
+
+
+def test_stale_closure_offer_remains_visible_as_unlinked_question():
+    row = card(status='triage', stale=True, gateway='fixture-gateway', profile='default')
+    model = reduce_panel({**bundle(card(id='t_top')), 'closure': [row],
+                          'requests': [offer()]}, now=NOW, wire=True)
+    asks = model['sections']['needs_you']
+    assert len(asks) == 1
+    assert asks[0]['request_id'] == 'release-request'
+    assert asks[0]['source'] == 'question'
+    assert any(a['kind'] == 'decide' for a in asks[0]['actions'])
+    assert model['header']['state'] == 'needs-you'
