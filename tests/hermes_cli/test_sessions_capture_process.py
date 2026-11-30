@@ -384,3 +384,43 @@ def test_cold_twelve_profile_capture_under_parent_gil_contention(tmp_path, monke
         stop.set()
         spinner.join(3)
         capture.close()
+
+
+@pytest.mark.parametrize('custom', [False, True])
+def test_worker_spawn_skips_the_launch_currency_probe_only_for_the_real_worker(monkeypatch, custom):
+    """The serving parent already settled launch currency; the one-request worker must not re-probe it
+    (a subprocess per spawn) or run an update tail. A caller-supplied command keeps its own environment."""
+    import os
+    from hermes_cli import sessions_capture_process as module
+    seen = []
+    monkeypatch.delenv(module.LAZY_INSTALLS_ENV, raising=False)
+    monkeypatch.setattr(module, 'spawn_owned', lambda command, **kwargs: seen.append((command, kwargs['env'])))
+    monkeypatch.setattr(module, 'runtime_command', lambda *a, **k: ['worker'])
+    CaptureProcess(command=['custom'] if custom else None)._spawn()
+    command, env = seen[0]
+    assert command == (['custom'] if custom else ['worker'])
+    assert (env.get(module.LAZY_INSTALLS_ENV) == '1') is (not custom)
+    assert module.LAZY_INSTALLS_ENV not in os.environ  # only the child's environment carries it
+
+
+def test_worker_bootstrap_with_the_opt_out_does_not_start_the_launch_probe(monkeypatch):
+    """The flag's real effect in the child: ``prepare_launch`` returns before ``_launch_currency``,
+    which (control) it does reach for a self-updating install without the flag."""
+    from pathlib import Path
+    from hermes_cli import steward, venv_sync
+    from hermes_cli._startup_fast import project_root_str
+
+    class Probed(Exception):
+        pass
+
+    def probe(*_args):
+        raise Probed
+
+    monkeypatch.setattr(steward, 'read_install_stamp', lambda root: {'updateMechanism': 'self'})
+    monkeypatch.setattr(venv_sync, '_launch_currency', probe)
+    root = Path(project_root_str())
+    monkeypatch.delenv('HERMES_DISABLE_LAZY_INSTALLS', raising=False)
+    with pytest.raises(Probed):
+        venv_sync.prepare_launch(root, [])
+    monkeypatch.setenv('HERMES_DISABLE_LAZY_INSTALLS', '1')
+    assert venv_sync.prepare_launch(root, []) is None

@@ -27,6 +27,8 @@ STANDBY_MAX_AGE_S = 30
 # request, when its environment carries READY_ENV=1 (set or removed by the reader at every spawn).
 READY = b'R'
 READY_ENV = 'HERMES_SESSIONS_CAPTURE_READY'
+# Set on every worker spawn: the child skips the launch-currency probe/update tail (venv_sync).
+LAZY_INSTALLS_ENV = 'HERMES_DISABLE_LAZY_INSTALLS'
 
 
 def ready_gate_enabled():
@@ -121,6 +123,11 @@ class CaptureProcess:
         command = self.command or runtime_command(Path(project_root_str()),
                                                    module='hermes_cli.sessions_capture_worker')
         env = build_subprocess_env()
+        if self.command is None:
+            # The serving parent already settled launch currency for this checkout. A one-request
+            # reader must never run an update tail, and its bootstrap's currency probe subprocess
+            # cost ~0.65 s of every spawn (most of the ready wait). Same opt-out as cron scripts.
+            env[LAZY_INSTALLS_ENV] = '1'
         # Always set or remove it: an inherited value must not make a child send a byte this
         # reader does not expect.
         if self.ready_byte:
