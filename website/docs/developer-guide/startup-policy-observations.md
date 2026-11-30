@@ -81,7 +81,9 @@ Each row includes its fixed contract ID and a cached fingerprint of the actual
 calling core frame's code object (`caller_code_sha256`, SHA256 of CPython marshal
 v2, with `code_runtime`). The frame must match the currently registered core
 consumer, without importing or inspecting disk. Reference-count-sensitive newer
-marshal formats are deliberately not used. This is executable-object identity,
+marshal formats are deliberately not used. The fingerprint includes `co_filename`
+and `co_firstlineno`: it is path- and line-dependent, so unchanged source at different
+install roots can produce different digests. This is executable-object identity,
 **not** a source-file content digest, independently authenticated producer,
 attestation of unmodified core code, or complete loaded-code closure. Correlating
 it with retained attestation metadata does not close those gaps. Producer

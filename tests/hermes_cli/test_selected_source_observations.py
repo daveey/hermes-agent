@@ -4,6 +4,7 @@ import marshal
 import os
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -340,6 +341,76 @@ def test_latched_loss_never_accepts_favorable_retry(monkeypatch, registry):
     assert config_backend.get_config_backend() is config_backend._FILE_BACKEND
     assert registry.snapshot()['sites'] == before
     assert registry.snapshot()['reason'] == 'event_loss'
+
+
+@pytest.mark.parametrize('relative', ['hermes_cli/selection_observations.py',
+                                      'hermes_cli/startup_observations.py'])
+def test_launcher_observers_are_checked_before_update(tmp_path, relative):
+    from hermes_cli import update_cmd_commit
+    root = Path(selection.__file__).resolve().parents[1]
+    manifest = (root / 'pyproject.toml').read_bytes()
+    declared, required = update_cmd_commit.startup_files(manifest, ())
+    assert required and relative in declared
+    (tmp_path / 'pyproject.toml').write_bytes(manifest)
+    for name in declared:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('ok = 1\n')
+    assert update_cmd_commit.tree_syntax_error(tmp_path, ()) is None
+    (tmp_path / relative).write_text('def broken(:\n')
+    refused = update_cmd_commit.tree_syntax_error(tmp_path, ())
+    assert refused is not None and refused[0] == relative
+
+
+def test_declined_import_retains_no_success(tmp_path, monkeypatch, registry):
+    from fastapi import FastAPI
+    from hermes_cli import web_server_dashboard as dashboard, plugin_isolation
+    app = FastAPI()
+    before = list(app.router.routes)
+    path = tmp_path / 'api.py'
+    path.touch()
+    calls = []
+    def decline(*args):
+        calls.append(args)
+    monkeypatch.setattr(dashboard, '_plugin_api_mount_skip_reason', lambda *args: None)
+    monkeypatch.setattr(plugin_isolation, 'import_user_code', decline)
+    plugin = {'name': 'probe', 'source': 'bundled', '_dir': str(tmp_path), '_api_file': 'api.py'}
+    assert dashboard._mount_one_plugin_api(app, plugin, set(), set()) is False
+    assert calls == [(path, 'hermes_dashboard_plugin_probe')]
+    assert app.router.routes == before
+    data = registry.snapshot()
+    assert data['state'] == 'observed'
+    row = next(row for row in data['sites'] if row['site'] == 'plugin_api')
+    assert row['outcomes'] == {'host_forward_returned': 0, 'import_returned': 0,
+                               'routes_staged': 0, 'route_helper_returned': 0}
+    assert row['caller_code_sha256'] is None
+
+
+def test_host_forward_failure_retains_no_success(monkeypatch, registry):
+    from fastapi import FastAPI
+    from hermes_cli import web_server_dashboard as dashboard, plugin_isolation
+    app = FastAPI()
+    before = list(app.router.routes)
+    error = ValueError('original hosted mount failure')
+    calls = []
+    def fail(*args):
+        calls.append(args)
+        raise error
+    monkeypatch.setattr(dashboard, '_plugin_api_mount_skip_reason', lambda *args: None)
+    monkeypatch.setattr(dashboard, '_mount_hosted_plugin_api', fail)
+    monkeypatch.setattr(plugin_isolation, 'isolation_mode', lambda: plugin_isolation.ISOLATION_HOST)
+    plugin = {'name': 'private-host', 'source': 'user', '_api_file': 'private-api.py'}
+    with pytest.raises(ValueError) as caught:
+        dashboard._mount_one_plugin_api(app, plugin, set(), set())
+    assert caught.value is error
+    assert calls == [(app, plugin, 'private-api.py')]
+    assert app.router.routes == before
+    data = registry.snapshot()
+    assert data['state'] == 'observed'
+    row = next(row for row in data['sites'] if row['site'] == 'plugin_api')
+    assert row['outcomes'] == {'host_forward_returned': 0, 'import_returned': 0,
+                               'routes_staged': 0, 'route_helper_returned': 0}
+    assert row['caller_code_sha256'] is None
 
 
 def test_launch_result_survives_observer_exception(tmp_path, monkeypatch, registry):
