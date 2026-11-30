@@ -91,6 +91,13 @@ def test_desktop_prompt_during_a_gateway_turn_runs_after_it_in_the_owner_fifo(mo
         claimed = claim_session_input(db, epoch=epoch, session_id=key)
         assert claimed["admission_id"] == bot["admission_id"]
         authority = _owner(monkeypatch, db, key, epoch)
+        original_attach = authority.attach
+
+        async def history_free_attach(*args, **kwargs):
+            assert kwargs["history"] is False
+            return await original_attach(*args, **kwargs)
+
+        monkeypatch.setattr(authority, "attach", history_free_attach)
 
         reply = server.handle_request({"id": "p", "method": "prompt.submit",
                                        "params": {"session_id": sid, "text": "my own question"}})
