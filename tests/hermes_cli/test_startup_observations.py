@@ -111,6 +111,73 @@ def test_partial_row_failure_releases_lock_but_cannot_certify(registry, api):
     assert not observations.decision('tree', True, True)
 
 
+@pytest.mark.parametrize(('api', 'fail_update'), [
+    ('decision', None), ('evaluate', None),
+    ('decision', 1), ('evaluate', 1), ('evaluate', 2),
+])
+def test_concurrent_snapshot_after_writer_unlock_cannot_certify_partial_row(
+        registry, api, fail_update, capsys):
+    class PartialRow(dict):
+        updates = 0
+
+        def update(self, *args, **kwargs):
+            super().update(*args, **kwargs)
+            self.updates += 1
+            if self.updates == fail_update:
+                raise MemoryError('private partial observation')
+
+    registry._rows['links'] = PartialRow(registry._rows['links'])
+    released, proceed = threading.Event(), threading.Event()
+    result, failures = [], []
+
+    class PausingLock:
+        def __init__(self):
+            self.real = threading.Lock()
+
+        def acquire(self, **kwargs):
+            return self.real.acquire(**kwargs)
+
+        def release(self):
+            self.real.release()
+            if threading.current_thread() is worker:
+                released.set()
+                if not proceed.wait(5):
+                    raise AssertionError('reader did not release writer')
+
+    registry._lock = PausingLock()
+
+    def write():
+        try:
+            if api == 'decision':
+                result.append(observations.decision('links', True, True))
+            else:
+                result.append(observations.evaluate('links', {}))
+        except BaseException as exc:
+            failures.append(exc)
+
+    worker = threading.Thread(target=write)
+    worker.start()
+    try:
+        assert released.wait(5)
+        # The writer is paused after the real unlock, before outer containment.
+        snapshot = observations.snapshot()
+        assert snapshot['state'] == ('observed' if fail_update is None else 'invalid')
+        assert snapshot['reason'] == (None if fail_update is None else 'event_loss')
+    finally:
+        proceed.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert failures == []
+    expected = (fail_update is None) if api == 'decision' else (True, True)
+    assert result == [expected]
+    assert observations.snapshot()['state'] == snapshot['state']
+    if fail_update is not None:
+        assert not observations.decision('tree', True, True)
+        assert observations.snapshot()['reason'] == 'event_loss'
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ''
+
+
 def test_product_read_and_parse_failures_still_propagate_unchanged(registry):
     failure = MemoryError('product input failure')
     class BadValue:

@@ -38,7 +38,9 @@ Observer receipt-construction and writer failures (including allocation failures
 are contained after policy consumption: the original branch still receives its
 consumed decision, while a sticky `event_loss` makes the retained observation
 invalid. Legacy decision writers return false on these failures. Exception objects
-are neither retained nor formatted. Partially written rows must never be consumed
+are neither retained nor formatted. If a retained row mutation fails, event loss is
+latched while the writer still owns the registry lock, before any concurrent reader
+can observe the partial mutation. Partially written rows must never be consumed
 as certified evidence. Input reads, normalization, and product eligibility gates
 remain outside that containment boundary and propagate their original failures.
 This is not an assurance of execution under process-wide resource exhaustion or

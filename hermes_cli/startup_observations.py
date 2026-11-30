@@ -117,6 +117,11 @@ class Registry:
             if receipt is not None:
                 self._rows[site].update(receipt)
             return True
+        except BaseException:  # health: allow BLE001 -- latch telemetry loss before unlock; callers preserve product flow without formatting private exceptions
+            # A failed update may already have mutated the retained row. Publish
+            # loss under the same lock so readers cannot certify it on unwind.
+            self._loss = True
+            raise
         finally:
             self._lock.release()
 
