@@ -353,3 +353,59 @@ def test_scope_annotation_uses_only_its_own_terminal_receipt(live, kind):
     assert out["ok"] == (kind == "run_budget"), out
     if kind != "run_budget":
         assert "nonadministrative_stop" in out["message"]
+
+
+@pytest.mark.parametrize("form", ["Release @task:default@hub/{task}", "release @task:default/{task}",
+                                  "Release @task:default@hub-ec2/{task}."])
+def test_typed_task_link_form_is_the_owner_instruction(live, form):
+    """David types the chat's own @task link; it names exactly one card, so it is the same directive."""
+    conn, _, _, tid, submit = live
+    submit(form.format(task=tid))
+    out = json.loads(tool.handle({"task_id": tid}))
+    assert out["ok"], out
+    assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("form", ["see @task:default@hub/{task}", "release @task:default@hub/{task} now please",
+                                  "release @task:default@hub/t_0123456789abcdef"])
+def test_link_mentions_and_other_cards_do_not_release(live, form):
+    conn, _, _, tid, submit = live
+    submit(form.format(task=tid))
+    before = fixtures.written(conn, tid)
+    assert not tool.apply({"task_id": tid, "runs": 10})["ok"]
+    assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before
+
+
+def _stored_ask(conn, tid, ask):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET human_request=? WHERE id=?", (json.dumps(ask), tid))
+
+
+def test_typed_release_answers_the_homes_own_release_offer(live):
+    """The stranded sweep's Release/Don't ask IS the release question: a typed release answers it."""
+    conn, _, _, tid, _ = live
+    offer = legacy.offer(conn, tid)
+    ask = {"action": "Release it? Unblock = resume; archive = stay stopped.", "release_target": offer}
+    _stored_ask(conn, tid, ask)
+    fixtures.filed(conn, tid, ask)
+    out = json.loads(tool.handle({"task_id": tid}))
+    assert out["ok"], out
+    assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("variant", ["unfiled", "other_episode", "no_stamp"])
+def test_other_asks_still_hold_the_card(live, variant):
+    conn, _, _, tid, _ = live
+    offer = legacy.offer(conn, tid)
+    ask = {"action": "Insert the security key.", "release_target": offer}
+    if variant == "other_episode":
+        ask["release_target"] = {**offer, "episode": "another-stop"}
+    if variant == "no_stamp":
+        ask.pop("release_target")
+    _stored_ask(conn, tid, ask)
+    if variant != "unfiled":
+        fixtures.filed(conn, tid, {"release_target": ask.get("release_target")})
+    before = fixtures.written(conn, tid)
+    out = tool.apply({"task_id": tid})
+    assert not out["ok"] and "human_action_required" in out["message"], out
+    assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before

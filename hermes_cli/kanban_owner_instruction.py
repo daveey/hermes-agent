@@ -7,13 +7,15 @@ and mandate writer; no relay/comment text is itself an authorization.
 from dataclasses import dataclass
 from contextlib import closing
 import math
+import json
 import re
 
 
 from agent.origin_turn_custody import CapturedOrigin
 
 _PATTERN = re.compile(
-    r"(?:please\s+)?release\s+(?:card\s+)?(t_[0-9a-f]{8}(?:[0-9a-f]{8})?)"
+    r"(?:please\s+)?release\s+(?:card\s+)?(?:@task:[a-z0-9][a-z0-9_-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?/)?"
+    r"(t_[0-9a-f]{8}(?:[0-9a-f]{8})?)"
     r"(?:\s+(?:with\s+)?([1-9][0-9]*)\s+(?:more\s+)?runs)?[.!]?", re.IGNORECASE)
 
 
@@ -149,11 +151,22 @@ def renew_instruction(conn, instruction, comment, reason, board, allowance_only)
     return cli._canonical(conn, board or sync.sync_state(conn)["board_id"], p["task"], payload, mode)
 
 
+def _release_offer(conn, task, stored):
+    """The stored ask is this home's own Release offer for the card's current stop, so a typed release answers
+    exactly that ask. Any other ask (credentials, a physical step, an agent-written request) stays held."""
+    from hermes_cli import kanban_release as legacy
+    try:
+        ask = json.loads(stored) if isinstance(stored, str) else stored
+    except ValueError:
+        return False
+    return legacy.offered(conn, task, ask) == task
+
+
 def ordinary(conn, task, episode):
     """Classify actual stop, annotation and receipt formats; unknowns stay held."""
     from hermes_cli import kanban_release as legacy, kanban_scope_renewal as renewal
     row = conn.execute("SELECT human_request, block_kind FROM tasks WHERE id=?", (task,)).fetchone()
-    if row[0] or row[1] in {"needs_input", "capability"}:
+    if row[1] in {"needs_input", "capability"} or (row[0] and not _release_offer(conn, task, row[0])):
         raise ValueError("human_action_required: release does not answer a human ask or supply credentials/physical action")
     # scope_evidence deliberately excludes capability/decision/unknown causes.
     # An empty scope set is therefore NOT evidence of an ordinary budget stop.
