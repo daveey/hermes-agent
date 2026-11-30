@@ -20,7 +20,9 @@ def _authorize(action, first, second, database, _trigger):
     # independently BEFORE allowing private writes. No DDL/PRAGMA/ATTACH escape.
     if action in _READ or (action in _WRITE and database == _SCHEMA):
         return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_PRAGMA and (second is None or first == 'query_only'):
+    # No argument does not imply read-only (e.g. incremental_vacuum writes).
+    # Only our query_only toggle and read-only attachment inspection are needed.
+    if action == sqlite3.SQLITE_PRAGMA and first in ('query_only', 'database_list'):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 

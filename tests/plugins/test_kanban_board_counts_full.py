@@ -94,6 +94,37 @@ def test_private_writes_cannot_write_source_even_on_rw_fallback(board, sql):
         assert dict(conn.execute('SELECT status,COUNT(*) FROM board_count_status.statuses GROUP BY status')) == {'ready': 2}
 
 
+def test_argumentless_mutating_pragma_cannot_write_rw_source(tmp_path):
+    path = tmp_path / 'incremental.db'
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+        conn.execute('CREATE TABLE tasks(id TEXT PRIMARY KEY, status TEXT, pad TEXT)')
+        conn.executemany('INSERT INTO tasks VALUES (?, ?, ?)',
+                         [(str(i), 'ready', 'x' * 2000) for i in range(200)])
+        conn.commit()
+        conn.execute('DELETE FROM tasks WHERE CAST(id AS INT) >= 100')
+        conn.commit()
+        pages = conn.execute('PRAGMA page_count').fetchone()[0]
+        assert conn.execute('PRAGMA freelist_count').fetchone()[0] > 0
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as conn:
+        conn.execute('PRAGMA query_only=ON')
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            conn.execute('PRAGMA incremental_vacuum')
+        source = StatusSource()
+        source.attach(conn)
+        source.build(conn)
+        conn.commit()
+        with pytest.raises(sqlite3.DatabaseError, match='authorized'):
+            conn.execute('PRAGMA incremental_vacuum')
+        # The fixture must really permit mutation without the authorizer: a
+        # readonly URI or a board without free pages would mask the regression.
+        conn.set_authorizer(None)
+        assert conn.execute('PRAGMA page_count').fetchone()[0] == pages
+        conn.execute('PRAGMA incremental_vacuum').fetchall()
+        conn.commit()
+        assert conn.execute('PRAGMA page_count').fetchone()[0] < pages
+
+
 def test_failed_private_mutation_rolls_back_and_entry_rebuilds(board, monkeypatch):
     mod, _, _ = board
     ids = helpers._seed(4)
