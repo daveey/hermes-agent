@@ -184,7 +184,7 @@ def _done_rows(conn, filters: dict) -> list:
     """Transfer the hidden done inventory in one step, without changing its values.
 
     The cold window can contain tens of thousands of narrow rows. sqlite3 drops
-    the GIL per step; under Python contention even this cheap read took 42 s.
+    the GIL per step; Python contention can amplify even this cheap read.
     Reuse the history encoder's exact subset, falling back for tagged values,
     invalid text, custom text factories and older SQLite libraries.
     """
