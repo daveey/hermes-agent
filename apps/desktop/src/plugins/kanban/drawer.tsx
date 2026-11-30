@@ -38,6 +38,12 @@ import {
 } from '@hermes/plugin-sdk'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 
+// The bundled drawer hosts this SDK scope and the core contribution renderer.
+// eslint-disable-next-line no-restricted-imports
+import { Slot } from '@/contrib/react/slot'
+// eslint-disable-next-line no-restricted-imports
+import { KANBAN_TASK_DETAILS_AREA, KanbanTaskDetailsContext } from '@/sdk/kanban-task-details'
+
 import {
   $boardSlug,
   addComment,
@@ -846,6 +852,16 @@ function FeedTabs({
   )
 }
 
+function TaskDetailsContributions({ id, owner, slug }: { id: string; owner?: TaskOwner; slug: string }) {
+  return (
+    <KanbanTaskDetailsContext.Provider
+      value={{ taskId: id, board: owner?.board ?? slug, ownerGatewayId: owner?.gateway, ownerProfileId: owner?.profile }}
+    >
+      <Slot area={KANBAN_TASK_DETAILS_AREA} />
+    </KanbanTaskDetailsContext.Provider>
+  )
+}
+
 export function TaskDrawer({
   columns,
   id,
@@ -1103,6 +1119,8 @@ export function TaskDrawer({
                       </p>
                     </Callout>
                   )}
+
+                  <TaskDetailsContributions id={id} owner={owner} slug={slug} />
 
                   {task.diagnostics && task.diagnostics.length > 0 && (
                     <Section label={k.diagnosticsN(task.diagnostics.length)}>

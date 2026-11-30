@@ -255,9 +255,25 @@ Import the area constants from the SDK; each area has its own `data` payload.
 | Composer | `COMPOSER_AREAS.*` | render slots, or middleware / attachment providers |
 | Model menu rows | `MODEL_MENU_ROW_AREA` | `data: ModelMenuRowContribution` — a leading icon / trailing badge per model |
 | Kanban card badges | `KANBAN_CARD_AREAS.badges` | `data: KanbanCardBadgeContribution` — short text labels per card, painted by the board |
+| Kanban task details | `KANBAN_TASK_DETAILS_AREA` (`'kanban.task-details'`) | `render` — content above diagnostics in the loaded task drawer; read its selection with `useKanbanTaskDetails()` |
 | Appearance settings | `APPEARANCE_AREAS.extra` | `render` — controls appended to Settings → Appearance |
 | Tool media | `TOOL_MEDIA_RENDERER_AREA` (`'transcript.toolMedia'`) | `data: { tools, render }` — draw the `MEDIA:` files your package's own tools produced ([Tool media renderers](#tool-media-renderers)) |
 | Plugin settings page | `SETTINGS_PLUGINS_AREA` (`'settings.plugins'`) | Use `ctx.registerSettingsPage({ id, title, render, icon?, order?, children? })` — your own entry (with sub-pages) under Settings → Plugins |
+
+### Kanban task details
+
+Register a render contribution at `KANBAN_TASK_DETAILS_AREA` to mount content
+above diagnostics after the drawer's task detail has loaded. In that component,
+`useKanbanTaskDetails()` returns `{ taskId, board, ownerGatewayId, ownerProfileId }`;
+it returns `null` outside the drawer. The owner fields come from the drawer's
+selected owner, not the ambient connection or focused chat. `ownerGatewayId` is
+a Desktop connection registry ID (usable as REST `connectionId`), not a producer
+gateway identity. Legacy opens can leave either owner field `undefined`, and
+`board` can be the empty server-current alias: do not infer missing authority
+from ambient state. This is presentation context, not authorization; use your
+plugin's existing backend validation for actions. Contributions unmount on
+close and follow task/owner selection changes through the normal ordered,
+error-isolated contribution renderer.
 
 ### Shell top strip
 

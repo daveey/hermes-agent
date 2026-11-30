@@ -132,6 +132,7 @@ import { $viewport, type ViewportRect } from './viewport'
 export * from './areas'
 export type { PluginGateway } from './gateways'
 export * from './hub-sync'
+export { KANBAN_TASK_DETAILS_AREA, type KanbanTaskDetails, useKanbanTaskDetails } from './kanban-task-details'
 /** The plugin authoring contract (`HermesPlugin`, `PluginContext`, `ctx.*` door types). */
 export type * from './plugin-contract'
 export type { PluginProfileRequestOptions, PluginProfileRoute } from './profile-request'
