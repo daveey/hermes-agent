@@ -95,3 +95,5 @@ export function clearSessionFilterContributions(): void {
  *  session filters. Published by ChatSidebar while mounted; read via the SDK's
  *  `useSidebarSessions`. */
 export const $sidebarSessionsPrePlugin = atom<readonly SessionInfo[]>([])
+
+export { $renderedSidebarSessions } from './sidebar-rendered-sessions'

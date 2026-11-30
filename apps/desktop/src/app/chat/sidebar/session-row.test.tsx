@@ -21,6 +21,7 @@ import { $projectTree } from '@/store/project-tree'
 import { $pullRequestsByBranch, branchPrKey } from '@/store/pull-requests'
 import { $unreadFinishedSessionIds, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
 import type * as SessionStore from '@/store/session'
+import * as SessionFilterStore from '@/store/session-filter'
 import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
 import type * as SessionStatesStore from '@/store/session-states'
 import { $unavailableWorkSources } from '@/store/session-work-source'
@@ -261,6 +262,55 @@ const renderRow = (
     />
   )
 }
+
+// The compatibility read lets the regression exercise the pre-fix row rather than
+// fail module loading when its committed-presentation producer does not exist yet.
+const renderedRows = () =>
+  (SessionFilterStore as unknown as {
+    $renderedSidebarSessions?: { get(): readonly { session: SessionInfo; stripe: null | string }[] }
+  }).$renderedSidebarSessions?.get() ?? []
+
+it('publishes the committed project-only row, not just recent-page candidates', async () => {
+  const row = makeSession({ id: 'old-project-chat', title: 'Old project ask', outcome: canonicalOutcome('stuck') })
+  const view = renderRow(row)
+  await act(async () => undefined)
+  expect(renderedRows().map(entry => entry.session.id)).toContain(row.id)
+  expect(renderedRows().find(entry => entry.session.id === row.id)?.stripe).toBe('stuck')
+  view.unmount()
+  await act(async () => undefined)
+  expect(renderedRows().some(entry => entry.session.id === row.id)).toBe(false)
+})
+
+it('keeps each mounted owner instance independent through update and partial unmount', async () => {
+  const a = makeSession({ id: 'shared', title: 'Owner A', connection_id: 'alias-a',
+    outcome: canonicalOutcome('stuck', { identity: { gateway: 'a', profile: 'work', session_id: 'shared', owner_epoch: 'a' } }) })
+
+  const b = makeSession({ ...a, title: 'Owner B', connection_id: 'alias-b',
+    outcome: canonicalOutcome('done', { identity: { gateway: 'b', profile: 'work', session_id: 'shared', owner_epoch: 'b' } }) })
+
+  const first = renderRow(a), second = renderRow(b), duplicate = renderRow(a)
+  await act(async () => undefined)
+  expect(renderedRows().filter(entry => entry.session.id === 'shared')).toHaveLength(3)
+  duplicate.unmount()
+  await act(async () => undefined)
+  expect(renderedRows().filter(entry => entry.session.id === 'shared')).toHaveLength(2)
+  first.unmount()
+  await act(async () => undefined)
+  expect(renderedRows().filter(entry => entry.session.id === 'shared').map(entry => entry.session.connection_id)).toEqual(['alias-b'])
+  second.unmount()
+})
+
+it('publishes non-red and offline changes without inventing mounted coverage', async () => {
+  const row = makeSession({ id: 'changing', title: 'Changing', outcome: canonicalOutcome('stuck') })
+  const view = renderRow(row)
+  await act(async () => undefined)
+  expect(renderedRows().find(entry => entry.session.id === row.id)?.stripe).toBe('stuck')
+  view.rerender(<SidebarSessionRow isPinned={false} isSelected={false} onArchive={noop} onDelete={noop}
+    onPin={noop} onResume={noop} onToggleUnread={noop} session={{ ...row, offline_cached: true }} unread={false} />)
+  await act(async () => undefined)
+  expect(renderedRows().find(entry => entry.session.id === row.id)?.stripe).toBeNull()
+  view.unmount()
+})
 
 it.each(['ordinary-review-chat', 'kanban_owner_review'])('shows teal producer wait and its park elapsed on %s', id => {
   vi.useFakeTimers({ now: 820_000 })

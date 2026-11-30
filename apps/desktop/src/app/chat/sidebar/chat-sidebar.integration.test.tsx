@@ -40,6 +40,7 @@ import {
   $sessionsLoading,
   $workspaceCwdOwner
 } from '@/store/session'
+import * as SessionFilterStore from '@/store/session-filter'
 import { $sidebarSessionsPrePlugin, SESSION_FILTER_AREA } from '@/store/session-filter'
 import { $removedSessionIds } from '@/store/session-removal'
 import { $archivedSessions } from '@/store/sidebar-archive'
@@ -886,6 +887,7 @@ describe('ChatSidebar tree-only pins', () => {
     if (projectsButton.getAttribute('aria-expanded') === 'false') {
       fireEvent.click(projectsButton)
     }
+
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
     act(() => $pinnedSessionIds.set(['old-root']))
     expect(screen.getAllByText('Old tree chat')).toHaveLength(1)
@@ -894,6 +896,27 @@ describe('ChatSidebar tree-only pins', () => {
     const project = screen.getByText('Old project')
     expect(pinned.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(row.compareDocumentPosition(project) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('reports project-only committed rows and retracts them when Projects is collapsed', async () => {
+    renderSidebar('/', 'chat')
+    const toggle = screen.getByRole('button', { name: 'Projects' })
+
+    if (toggle.getAttribute('aria-expanded') === 'false') { fireEvent.click(toggle) }
+
+    const renderedIds = () => (SessionFilterStore as unknown as {
+      $renderedSidebarSessions?: { get(): readonly { session: { id: string } }[] }
+    }).$renderedSidebarSessions?.get().map(entry => entry.session.id) ?? []
+
+    await act(async () => undefined)
+    expect(renderedIds()).toContain('old-tip')
+    expect(SessionFilterStore.$sidebarSessionsPrePlugin.get().some(row => row.id === 'old-tip')).toBe(false)
+    fireEvent.click(toggle)
+    await act(async () => undefined)
+    expect(renderedIds()).not.toContain('old-tip')
+    fireEvent.click(toggle)
+    await act(async () => undefined)
+    expect(renderedIds()).toContain('old-tip')
   })
 })
 

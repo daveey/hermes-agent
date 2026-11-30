@@ -104,6 +104,7 @@ import {
   focusWorkspaceOwnerSessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { $renderedSidebarSessions, type RenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 import { runGatewayRestart } from '@/store/system-actions'
 import type { PaginatedSessions, UsageStats } from '@/types/hermes'
 
@@ -1916,6 +1917,19 @@ export { SIDEBAR_NAV_PREFS_AREA, type SidebarNavPrefsContribution } from '@/stor
 export function useSidebarSessions(): readonly SessionInfo[] {
   return useStore($sidebarSessionsPrePlugin)
 }
+
+/** Actual committed sidebar row instances, including project-tree and expanded
+ * Background rows. Collapsed/filtered rows are absent; duplicates retain their
+ * qualified identity and mount lifetime. `stripe` is what core actually paints,
+ * not merely what an outcome asks for (offline/local overrides may differ).
+ * Read-only observation; must not drive `sessions.filter` (which changes mounts).
+ * Not viewport telemetry: scrolling a row offscreen does not remove its home.
+ */
+export function useRenderedSidebarSessions(): readonly RenderedSidebarSession[] {
+  return useStore($renderedSidebarSessions)
+}
+
+export type { RenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 
 export type { StatusResponse } from '@/types/hermes'
 /** Public SDK name for the shared gateway wire event; kept stable for plugins. */

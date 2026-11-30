@@ -38,6 +38,7 @@ import { hasLiveTurn, rowBackgroundProcesses } from '@/store/session-dot-state'
 import { $sessionListDensity } from '@/store/session-list-density'
 import { $openStoredSessionIds } from '@/store/session-states'
 import { sessionCostUsd } from '@/store/sidebar-archive'
+import { useRenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 import { $todoProgressBySession } from '@/store/todos'
 
 import { SessionStatusDot } from '../session-status-dot'
@@ -278,6 +279,7 @@ function SidebarSessionRowImpl({
 
   const liveTurn = hasLiveTurn(dotState)
   const { outcomePainted, statusStripe } = useSessionRowStripe(session, dotState, rowHasLiveStatus(session))
+  useRenderedSidebarSession(session, statusStripe)
   // [daveey] On a light-blue (CI / deploy / timer) row the ETA readout takes the squares' place.
   const flatMarks = useFlatRowCardMarks(session, executionUnknown, gatewayIcon, statusStripe)
 

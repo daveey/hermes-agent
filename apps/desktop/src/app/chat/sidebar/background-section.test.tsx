@@ -7,6 +7,7 @@ import { $kanbanObservationTick } from '@/store/kanban-observation'
 import { $pinnedSessionIds, $sidebarShowAutomated, resetSidebarView, setSidebarAgentsGrouped } from '@/store/layout'
 import { $projectTree } from '@/store/projects'
 import { $sessions } from '@/store/session'
+import * as SessionFilterStore from '@/store/session-filter'
 import { makeSessionInfo } from '@/test/session-info'
 
 import { ChatSidebar } from './index'
@@ -318,4 +319,25 @@ it('persists Background collapse independently of Pinned across remounts', () =>
   const toggle = within(section('Background')).getByRole('button', { expanded: false })
   fireEvent.click(toggle)
   expect(screen.getByText('Owner kanban_owner_runner')).toBeTruthy()
+})
+
+it('never reports a collapsed synthetic owner as a rendered ask home', async () => {
+  const id = 'kanban_owner_needs_you'
+  $sessions.set([owner(id, { kanban_held: 1 })])
+  mount()
+
+  const renderedIds = () => (SessionFilterStore as unknown as {
+    $renderedSidebarSessions?: { get(): readonly { session: { id: string } }[] }
+  }).$renderedSidebarSessions?.get().map(entry => entry.session.id) ?? []
+
+  await act(async () => undefined)
+  expect(renderedIds()).toContain(id)
+  fireEvent.click(within(section('Background')).getByRole('button', { expanded: true }))
+  await act(async () => undefined)
+  expect(renderedIds()).not.toContain(id)
+  // Candidate membership is intentionally unchanged: collapse is presentation.
+  expect($sessions.get().some(row => row.id === id)).toBe(true)
+  fireEvent.click(within(section('Background')).getByRole('button', { expanded: false }))
+  await act(async () => undefined)
+  expect(renderedIds()).toContain(id)
 })
