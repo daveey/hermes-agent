@@ -123,19 +123,22 @@ def test_reset_rebuilds_then_delta_stays_exact(board, reset_kind, statements):
     assert helpers._counts(mod) == {'ready': 4}
     with closing(kbc.connect()) as conn:
         conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (ids[0],))
-        if reset_kind == 'schema':
-            conn.execute('CREATE TABLE incidental_schema_change(x)')
-        elif reset_kind == 'full_mark':
-            conn.execute('UPDATE kanban_activity_revision SET revision=revision+1')
-            conn.execute("UPDATE kanban_task_change SET rev=(SELECT revision FROM kanban_activity_revision) WHERE task_id='' ")
-        elif reset_kind == 'regression':
-            conn.execute('UPDATE kanban_activity_revision SET revision=1')
-            conn.execute('UPDATE kanban_task_change SET rev=1')
-        elif reset_kind == 'older_writer':
-            conn.execute('DROP TRIGGER kanban_activity_rev_tasks_update')
-            conn.execute('''CREATE TRIGGER kanban_activity_rev_tasks_update AFTER UPDATE ON tasks BEGIN
-                UPDATE kanban_activity_revision SET revision=revision+1; END''')
-            conn.execute("UPDATE tasks SET title='older write'")
+        reset_sql = {
+            'schema': ('CREATE TABLE incidental_schema_change(x)',),
+            'full_mark': (
+                'UPDATE kanban_activity_revision SET revision=revision+1',
+                "UPDATE kanban_task_change SET rev=(SELECT revision FROM kanban_activity_revision) WHERE task_id=''",
+            ),
+            'regression': ('UPDATE kanban_activity_revision SET revision=1', 'UPDATE kanban_task_change SET rev=1'),
+            'older_writer': (
+                'DROP TRIGGER kanban_activity_rev_tasks_update',
+                '''CREATE TRIGGER kanban_activity_rev_tasks_update AFTER UPDATE ON tasks BEGIN
+                    UPDATE kanban_activity_revision SET revision=revision+1; END''',
+                "UPDATE tasks SET title='older write'",
+            ),
+        }
+        for sql in reset_sql.get(reset_kind, ()):
+            conn.execute(sql)
         conn.commit()
     if reset_kind == 'observer':
         board_rows.clear()
