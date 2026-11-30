@@ -169,12 +169,14 @@ class FileEvents:
                 lost = bool(mask & (_OVERFLOW | _LOST))
                 self.coverage_lost |= lost
                 structural = bool(mask & (0x40 | 0x80 | 0x100 | 0x200))
-                source = lost or wd in self._directories or (
-                    name in self._names.get(wd, ())
-                ) or (structural and wd in self._members)
+                named = lost or wd in self._directories or name in self._names.get(wd, ())
+                source = named or (structural and wd in self._members)
                 # Ancestor creation/retargeting can expose a previously absent
                 # directory. Refresh coverage for structural changes, not writes.
-                self.coverage_lost |= source and structural
+                # An unnamed child of a member directory is a discovery hint only:
+                # every installed watch is intact, and its consumer re-declares
+                # coverage when the child matters.
+                self.coverage_lost |= named and structural
                 control = name in self._controls.get(wd, ())
                 changed |= source or control
                 self.control_only &= not source

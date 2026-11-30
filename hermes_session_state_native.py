@@ -101,11 +101,23 @@ def lease(store, source, coverage, *, native=None):
 
 def board_coverage(watcher):
     """Directory membership is a discovery hint; file hints gate semantic reads."""
-    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_db import boards_root, kanban_home
+    from hermes_cli.kanban_db_sync import SHADOW_DIR
 
+    # Only where a board or replica file can appear: <root>/kanban/boards/<slug>/kanban.db and
+    # <root>/kanban/sync-shadow/*.db. <root> is the whole Hermes home (logs, run, sessions, auth
+    # rewrites): watching it and its children turned unrelated file churn into board captures.
     root = Path(kanban_home())
-    directories = {root, root / 'sync-shadow'}
-    if root.is_dir():
-        directories.update(p for p in root.iterdir() if p.is_dir() and not p.name.startswith('.'))
-    paths = {*watcher._boards().values(), *watcher._replicas(), root / 'origin-ledger.db'}
+    boards = Path(boards_root())
+    directories = set()
+    for wanted in (boards, root / 'kanban' / SHADOW_DIR):
+        # An absent directory cannot be watched: its nearest existing ancestor (never above the
+        # root) hints its creation, and the capture that hint queues re-arms on the new key.
+        while not wanted.is_dir() and wanted != root and root in wanted.parents:
+            wanted = wanted.parent
+        directories.add(wanted)
+    if boards.is_dir():
+        directories.update(p for p in boards.iterdir() if p.is_dir() and not p.name.startswith('.'))
+    # The default board is named even while absent, so its creation hints without the root's membership.
+    paths = {root / 'kanban.db', *watcher._boards().values(), *watcher._replicas(), *watcher._listing_sources()}
     return paths, directories

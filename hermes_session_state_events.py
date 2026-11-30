@@ -163,9 +163,10 @@ class BoardWatcher(_Watched):
 
     @staticmethod
     def _listing_sources() -> list[Path]:
-        from hermes_cli.kanban_db import kanban_home
+        from hermes_constants import get_hermes_home
 
-        return [Path(kanban_home()) / "origin-ledger.db"]
+        # The file the listing is projected from (kanban_session_activity._origin_ledger_fingerprint).
+        return [Path(get_hermes_home()) / "kanban" / "origin-ledger.db"]
 
     def __call__(self) -> None:
         boards, replicas = self._boards(), self._replicas()
