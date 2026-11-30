@@ -16,6 +16,7 @@ import functools
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli.web_thread_lanes import lane_runner, run_in_lane
 from hermes_cli import loop_accounting as _la  # [daveey] per-route pass accounting
+from hermes_cli import sessions_display_carry as _display_carry  # [daveey] successor boot carry (legacy writer)
 from hermes_cli.web_json_response import encoded_in_thread, native_json_response, per_request_response
 import inspect
 import json
@@ -433,6 +434,7 @@ def _read_serial_profile_db(name, home, errors, read, cache_key):
             home, cache_key, lambda: _read_profile_db(name, home, errors, read))
 
 
+@_display_carry.offers("sessions")
 @_la.accounted("route/profiles.sessions")
 def get_profiles_sessions(
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
@@ -591,6 +593,7 @@ sessions_router.add_api_route(
 
 
 @_sidebar_singleflight_cache
+@_display_carry.offers("sessions_sidebar")
 @_la.accounted("route/profiles.sessions.sidebar")
 def get_profiles_sessions_sidebar(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,

@@ -40,6 +40,8 @@ class SessionsRuntime:
                                      capture_many=self.capture_many if hasattr(self.capture_reader, 'capture_many') else None,
                                      ready_wait=self.ready_wait if hasattr(self.capture_reader, 'last_ready_wait') else None)
         self.generation = 0
+        self.carry = None
+        self.carried = 0
         self.ready = False
         self._stopping = False
         self._bootstrap = None
@@ -105,20 +107,32 @@ class SessionsRuntime:
             raise HTTPException(404, 'Profile not found')
         self.source.demand(name, selector)
 
+    def _commit(self, source, capture):
+        source.commit(capture)
+        carry = self.carry
+        if carry is not None:
+            carry.save(self.store)  # throttled, never raises; feed thread, off every request
+
     def start(self):
-        self.feed = ChangeFeed(lambda source, capture: source.commit(capture),
+        self.feed = ChangeFeed(self._commit,
                                lambda source, error: source.failure(),
                                budget=CaptureBudget(max_bytes=4 * 1024 * 1024, max_seconds=5),
                                stores={self.scope: self.store})
         try:
             from hermes_cli.sessions_fact_routes import selector_for
             selector = selector_for(inspect.signature(self.profiles.get_profiles_sessions), (), {})
+            from hermes_cli import sessions_display_carry
+            boot_views = sessions_display_carry.boot_views(
+                selector, selector_for(inspect.signature(self.profiles.get_profiles_sessions_sidebar), (), {})
+                if hasattr(self.capture_reader, 'capture_many') else None)
+            if sessions_display_carry.enabled():
+                # A predecessor's still-valid boot bodies (same checkout and scope) answer until the
+                # first capture here replaces them; nothing carried = the ordinary pending 503.
+                self.carry = sessions_display_carry.DisplayCarry(self.scope.install_id, self.scope, boot_views)
+                self.carried = self.carry.seed(self.store)
             # Seed before registration so the first feed turn shares one child.
-            self.demand(self.scope, 'sessions', selector)
-            if hasattr(self.capture_reader, 'capture_many'):
-                self.demand(self.scope, 'sessions', {**selector, 'limit': 50, 'min_messages': 1})
-                sidebar = selector_for(inspect.signature(self.profiles.get_profiles_sessions_sidebar), (), {})
-                self.demand(self.scope, 'sessions_sidebar', sidebar)
+            for name, view_selector in boot_views:
+                self.demand(self.scope, name, view_selector)
             self.feed.register(self.source)
             self.local = InProcessFacts(self.store, [self.scope], demand=self.demand)
             self.handle = self.local.acquire(self.scope, lifecycle=self.lifecycle)
@@ -126,11 +140,15 @@ class SessionsRuntime:
                                              touch=self.source.touch, wait_projection=self.wait_projection)
             self.binding = self.profiles.bind_sessions_facts(binding_handle, self.scope)
             from hermes_cli.fact_contract import Ready
+            # Carried boot views count toward readiness: each answers only while inside its own
+            # validity; the others stay pending (first_response's bounded wait, then 503).
+            gate = boot_views if self.carried else [('sessions', selector)]
             with self.store._condition:
                 # Readiness gates this surface, not the server socket. An over-
                 # budget cold capture remains unavailable and retries normally.
-                self.store._condition.wait_for(lambda: self._stopping or isinstance(
-                    self.store.snapshot(self.scope).view('sessions', selector), Ready))
+                self.store._condition.wait_for(lambda: self._stopping or any(isinstance(
+                    self.store.snapshot(self.scope).view(name, view_selector), Ready)
+                    for name, view_selector in gate))
                 if self._stopping:
                     return self
                 self.lifecycle.report_ready('sessions', self.scope)
@@ -196,7 +214,22 @@ async def lifespan(app):
     from hermes_cli import startup_observations
     _enabled, eligible = startup_observations.evaluate('sessions_native', os.environ, platform=sys.platform)
     if not eligible:
-        yield
+        # A legacy owner still feeds the successor carry with the boot views it computes fresh
+        # (Linux only: the native successor that reads the carry is Linux only).
+        writer = None
+        from hermes_cli import sessions_display_carry
+        try:
+            if sys.platform.startswith('linux') and sessions_display_carry.enabled():
+                targets = await asyncio.to_thread(profiles._profile_targets, 'sessions display carry')
+                writer = sessions_display_carry.install_legacy_writer(
+                    targets[0][1], Scope(str(targets[0][1]), 'sessions-display'))
+        except Exception:  # health: allow BLE001 -- the carry is an optimization; legacy startup must not fail
+            logging.getLogger(__name__).debug('sessions display carry writer unavailable', exc_info=True)
+        try:
+            yield
+        finally:
+            if writer is not None:
+                sessions_display_carry.uninstall_legacy_writer(writer)
         return
     owner = getattr(app.state, 'early_sessions_owner', None)
     if owner is None:
