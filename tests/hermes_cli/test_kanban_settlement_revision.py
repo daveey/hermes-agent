@@ -102,7 +102,7 @@ def test_narrow_marks_require_current_writer_coverage(board, failure):
         sql = board.execute("SELECT sql FROM sqlite_master WHERE name='kanban_activity_rev_tasks_update'").fetchone()[0]
         board.execute('DROP TRIGGER kanban_activity_rev_tasks_update')
         if failure == 'old':
-            board.execute(sql.replace('kanban-activity-epoch:4', 'kanban-activity-epoch:3'))
+            board.execute(sql.replace(rev.EPOCH_MARK, '/* kanban-activity-epoch:3 */'))
     elif failure == 'column':
         rev.drop_triggers(board)
         board.execute('ALTER TABLE kanban_task_change DROP COLUMN settlement_rev')

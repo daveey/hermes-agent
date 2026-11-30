@@ -44,6 +44,11 @@ Epoch 4 additionally stamps ``kanban_task_change.settlement_rev`` on local settl
 (``SETTLEMENT_COLUMNS``). Unlike a value hash this generation survives A-B-A, and unlike the broad ``rev``
 it ignores comment/run/title churn. Deletion marks remain as tombstones; never prune or reset these generations.
 Type-only and binary-text differences count, even under a column's case-insensitive collation.
+
+Epoch 5 stamps ``nonpoll_rev`` on every broad mark except inserted ``external_watch`` events.
+This is only a necessary predicate for poll carriage: consumers must still capture every intervening
+poll, compare its full semantics, and advance the real observation clocks and bounded event window.
+It never authorizes ignoring a poll or refreshing unrelated evidence. The broad cursor is unchanged.
 """
 
 from __future__ import annotations
@@ -100,7 +105,7 @@ _BUMP_PROJECTION = (f"UPDATE {REVISION_TABLE} SET projection_revision = projecti
 # [daveey] P2 per-task change cursor (t_01a1d59d3ef805c4): which tasks each bump touched.
 CHANGE_TABLE = "kanban_task_change"
 FULL_MARK = ""  # a bump no task explains (trigger (re)install): cursors older than its rev read in full
-EPOCH = 4  # 2 = task marks; 3 = projection revision; 4 = monotonic settlement generations
+EPOCH = 5  # 2 = task marks; 3 = projection; 4 = settlement; 5 = non-poll generations
 SETTLEMENT_COLUMNS = ("id", "status", "block_kind", "completed_at")
 EPOCH_MARK = f"/* kanban-activity-epoch:{EPOCH} */"
 _EPOCH_RE = re.compile(r"/\* kanban-activity-epoch:(\d+) \*/")
@@ -110,7 +115,8 @@ CHANGE_INDEX = f"idx_{CHANGE_TABLE}_rev"
 # A rowid table, not WITHOUT ROWID: generic every-table readers (``SELECT * ... ORDER BY rowid`` snapshots, recovery
 # scans) expect a rowid on every board table, and the cost difference on a one-row-per-task table is noise.
 _CHANGE_DDL = (f"CREATE TABLE IF NOT EXISTS {CHANGE_TABLE} (task_id TEXT PRIMARY KEY NOT NULL, "
-               "rev INTEGER NOT NULL, settlement_rev INTEGER NOT NULL DEFAULT 0)",
+               "rev INTEGER NOT NULL, settlement_rev INTEGER NOT NULL DEFAULT 0, "
+               "nonpoll_rev INTEGER NOT NULL DEFAULT 0)",
                f"CREATE INDEX IF NOT EXISTS {CHANGE_INDEX} ON {CHANGE_TABLE}(rev)")
 
 
@@ -134,6 +140,18 @@ def _marks(op: str, keys: tuple[str, ...]) -> str:
         return " ".join(_mark(f"OLD.{_quote(k)}") for k in keys)
     return " ".join(_mark(f"NEW.{_quote(k)}") + " " + _mark(
         f"OLD.{_quote(k)}", f" AND OLD.{_quote(k)} IS NOT NEW.{_quote(k)}") for k in keys)
+
+
+def _nonpoll_mark(table: str, op: str, columns: list[str], keys: tuple[str, ...]) -> str:
+    """Stamp all affected tombstones except new polls; updates/deletes always invalidate."""
+    sides = ('NEW',) if op == 'INSERT' else ('OLD',) if op == 'DELETE' else ('OLD', 'NEW')
+    refs = ', '.join(f"COALESCE({side}.{_quote(key)}, '{FULL_MARK}')" for side in sides for key in keys)
+    refs = refs or f"'{FULL_MARK}'"
+    when = ""
+    if table == 'task_events' and op == 'INSERT' and 'kind' in columns:
+        when = " AND COALESCE(NEW.kind, '') COLLATE BINARY != 'external_watch'"
+    return (f"UPDATE {CHANGE_TABLE} SET nonpoll_rev = "
+            f"(SELECT revision FROM {REVISION_TABLE} WHERE id = 1) WHERE task_id IN ({refs}){when};")
 
 
 def trigger_epoch(sql: str | None) -> int:
@@ -204,6 +222,9 @@ def wanted_triggers(conn: sqlite3.Connection, tables: Iterable[str]) -> dict[str
         if not columns:
             continue  # table absent: nothing to read, nothing to watch
         keys = tuple(k for k in TASK_KEYS.get(table, ("task_id",)) if k in columns)
+        if table == 'task_events' and 'kind' in columns:
+            name = f'{PREFIX}task_events_poll_conflict'
+            out[name] = _poll_conflict_trigger(conn, name)
         for op in ("INSERT", "DELETE"):
             name = f"{PREFIX}{table}_{op.lower()}"
             when = ""
@@ -211,7 +232,7 @@ def wanted_triggers(conn: sqlite3.Connection, tables: Iterable[str]) -> dict[str
                 when = " WHEN COALESCE(NEW.kind, '') NOT IN ({})".format(", ".join(f"'{k}'" for k in UNREAD_EVENT_KINDS))
             out[name] = (f"CREATE TRIGGER {name} AFTER {op} ON {_quote(table)}{when} BEGIN {EPOCH_MARK} {_BUMP} "
                          f"{_projection_bump(table, op, columns)} {_marks(op, keys)} "
-                         f"{_settlement_mark(table, op, columns)} END")
+                         f"{_settlement_mark(table, op, columns)} {_nonpoll_mark(table, op, columns, keys)} END")
         read = [c for c in columns if c not in BOOKKEEPING_COLUMNS.get(table, frozenset())]
         changed = " OR ".join(_moved(table, c) for c in read)
         if table == "tasks" and set(columns).intersection(SETTLEMENT_COLUMNS):
@@ -219,8 +240,39 @@ def wanted_triggers(conn: sqlite3.Connection, tables: Iterable[str]) -> dict[str
         name = f"{PREFIX}{table}_update"
         out[name] = (f"CREATE TRIGGER {name} AFTER UPDATE ON {_quote(table)} WHEN {changed} BEGIN {EPOCH_MARK} "
                      f"{_BUMP} {_projection_bump(table, 'UPDATE', columns)} {_marks('UPDATE', keys)} "
-                     f"{_settlement_mark(table, 'UPDATE', columns)} END")
+                     f"{_settlement_mark(table, 'UPDATE', columns)} {_nonpoll_mark(table, 'UPDATE', columns, keys)} END")
     return out
+
+
+def _poll_conflict_trigger(conn: sqlite3.Connection, name: str) -> str:
+    """A REPLACE can silently delete evidence, even on the same task. Invalidate before it can.
+
+    Test every unique key with SQLite's own affinity/collation. Expression/partial indexes are
+    deliberately conservative: every poll forces FULL rather than guessing their conflict domain.
+    An ignored duplicate may over-invalidate; an aborted statement rolls the mark back with it.
+    """
+    info = list(conn.execute('PRAGMA table_info(task_events)'))
+    primary = sorted((r[5], r[1]) for r in info if r[5])
+    keys = [tuple(column for _, column in primary)] if primary else []
+    # Ordinary event storage has an INTEGER PRIMARY KEY (also covers rowid conflicts).
+    # Other shapes are safe only with conservative invalidation, not an assumed hidden-rowid alias.
+    opaque = len(primary) != 1 or not any(r[5] and r[2].upper() == 'INTEGER' for r in info)
+    for row in conn.execute('PRAGMA index_list(task_events)'):
+        if not row[2]:
+            continue
+        index = [r for r in conn.execute(f'PRAGMA index_xinfo({_quote(row[1])})') if r[5]]
+        columns = tuple(r[2] for r in index)
+        if row[4] or not columns or any(r[2] is None or r[4] != 'BINARY' for r in index):
+            opaque = True
+        else:
+            keys.append(columns)
+    conflicts = [' AND '.join(f'{_quote(c)} = NEW.{_quote(c)}' for c in key) for key in keys]
+    predicate = '1' if opaque else (
+        'EXISTS (SELECT 1 FROM task_events WHERE ' + ' OR '.join(f'({c})' for c in conflicts) + ')'
+        if conflicts else '0')
+    return (f"CREATE TRIGGER {name} BEFORE INSERT ON task_events "
+            f"WHEN NEW.kind COLLATE BINARY = 'external_watch' AND ({predicate}) BEGIN {EPOCH_MARK} "
+            f"{_BUMP} {_BUMP_PROJECTION} {_mark('NULL')} END")
 
 
 def ensure_revision(conn: sqlite3.Connection, tables: Iterable[str]) -> None:
@@ -242,9 +294,9 @@ def ensure_revision(conn: sqlite3.Connection, tables: Iterable[str]) -> None:
     if REVISION_TABLE in present:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_quote(REVISION_TABLE)})")}
         has_projection = "projection_revision" in cols
-    has_settlement = CHANGE_TABLE in present and "settlement_rev" in {
-        r[1] for r in conn.execute(f"PRAGMA table_info({_quote(CHANGE_TABLE)})")}
-    if has_row and has_projection and has_settlement and found == wanted:
+    change_columns = {r[1] for r in conn.execute(f"PRAGMA table_info({_quote(CHANGE_TABLE)})")}
+    has_generations = {"settlement_rev", "nonpoll_rev"} <= change_columns
+    if has_row and has_projection and has_generations and found == wanted:
         return
     from hermes_cli.kanban_db_connect import write_txn
     with write_txn(conn):
@@ -259,6 +311,8 @@ def ensure_revision(conn: sqlite3.Connection, tables: Iterable[str]) -> None:
         change_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_quote(CHANGE_TABLE)})")}
         if "settlement_rev" not in change_cols:
             conn.execute(f"ALTER TABLE {CHANGE_TABLE} ADD COLUMN settlement_rev INTEGER NOT NULL DEFAULT 0")
+        if "nonpoll_rev" not in change_cols:
+            conn.execute(f"ALTER TABLE {CHANGE_TABLE} ADD COLUMN nonpoll_rev INTEGER NOT NULL DEFAULT 0")
         conn.execute(_BUMP)
         conn.execute(_BUMP_PROJECTION)
         conn.execute(_mark("NULL"))  # whatever changed while the triggers were absent or older is unknown

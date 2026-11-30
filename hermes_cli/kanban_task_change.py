@@ -198,6 +198,37 @@ def settlement_marks(conn: sqlite3.Connection, tails: Iterable[str], cursor: Cur
         "WHERE task_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(tails)),)))
 
 
+def nonpoll_marks(conn: sqlite3.Connection, tasks: Iterable[str], cursor: Cursor) -> dict[str, int] | None:
+    """Non-poll generations in the caller's certified snapshot, or None without epoch-5 coverage.
+
+    Subject to this module's no-cross-task-REPLACE writer precondition. Equal generations are NOT
+    proof of equal poll semantics: a consumer must exhaustively read intermediate polls, reject
+    transitions, preserve actual clocks/events and keep broad FULL and source-identity fallbacks.
+    An absent mark is unknown, not generation zero. No cache or observation lease is renewed here.
+    """
+    if not conn.in_transaction:
+        raise ValueError("nonpoll marks require caller transaction")
+    _changed, fresh = changed_since(conn, cursor, tables=cursor.tables)
+    if fresh != cursor:
+        return None
+    rows = list(conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger')"))
+    tables = {name for kind, name, _ in rows if kind == 'table'}
+    triggers = {name: sql for kind, name, sql in rows if kind == 'trigger'}
+    if any(rev.trigger_epoch(triggers.get(f"{rev.PREFIX}{table}_{op}")) < 5
+           for table in cursor.tables if table in tables for op in ('insert', 'update', 'delete')):
+        return None
+    if 'task_events' in tables:
+        name = f'{rev.PREFIX}task_events_poll_conflict'
+        if triggers.get(name) != rev._poll_conflict_trigger(conn, name):
+            return None  # an index may have changed without reinstalling writer triggers
+    if "nonpoll_rev" not in {r[1] for r in conn.execute(f"PRAGMA table_info({rev.CHANGE_TABLE})")}:
+        return None
+    return dict(conn.execute(
+        f"SELECT task_id, nonpoll_rev FROM {rev.CHANGE_TABLE} "
+        "WHERE task_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(tasks)),)))
+
+
 def _reset_for_tests() -> None:
     with _COVERED_LOCK:
         _COVERED.clear()
