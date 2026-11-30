@@ -184,6 +184,8 @@ def _fill_host(install, cap_board_modes):
         install.use(profile)
         conn = install.connect(board, mode)
         t = card(conn, kind, lane, title=f"fill{i}")
+        # Setup/schema work can outlive the advisory TTL; this tests capacity, not stale CPU evidence.
+        install.advisory(10.0)
         assert claim(conn, t, lane) is not None, (profile, board, mode, kind, lane)
         started.append((conn, t))
     return started
@@ -206,6 +208,7 @@ def test_whole_host_cap_counts_runs_from_every_profile_and_board(tmp_path, monke
             inst.use(profile)
             conn = inst.connect(board, mode)
             t = card(conn, kind, lane, title=f"over-{profile}")
+            inst.advisory(10.0)
             assert claim(conn, t, lane) is None
             assert runs(conn, t) == 0 and kb.get_task(conn, t).status == lane
             assert sync.pop_claim_deferral(t) == "hub_capacity_full"
@@ -218,6 +221,7 @@ def test_whole_host_cap_counts_runs_from_every_profile_and_board(tmp_path, monke
         inst.use("beta")
         conn = inst.connect(board, mode)
         t = card(conn, kind, lane, title="after")
+        inst.advisory(10.0)
         assert claim(conn, t, lane) is not None
         assert mm.active_card_runs() == 3
     finally:
