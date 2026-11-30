@@ -69,6 +69,12 @@ ended threads at the end of ``run``). It is an overlay, not additive with ``fami
 
 **Cost.** One pass is two ``thread_time`` and two ``perf_counter`` reads, a thread-local depth and two
 uncontended lock rounds: a few microseconds (``tests/hermes_cli/test_loop_accounting_bench.py`` pins <= 20 µs).
+
+**Turns.** In a process that called :func:`start`, the outermost pass of a thread that serves no request
+(no residual scope open, no running event loop) holds the process's background turn while it runs, and a
+nested pass boundary is where it may hand the turn on (``hermes_cli.background_turn``: why, the fail-open
+rules and the counters written here as ``background_turn``). ``loop_accounting.background_turn: false``
+(config.yaml) switches it off. The outermost pass's ``wall_s`` excludes its wait for the turn.
 """
 
 from __future__ import annotations
@@ -86,7 +92,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from hermes_cli import http_body_accounting, loop_callback_latency
+from hermes_cli import background_turn, http_body_accounting, loop_callback_latency
 from hermes_cli.loop_accounting_open import OpenIntervals
 
 logger = logging.getLogger(__name__)
@@ -222,7 +228,8 @@ class Pass:
     """One accounted pass (a context manager); see the module docstring. Mark the outcome with
     :meth:`skip`, :meth:`change`, :meth:`fallback` and :meth:`rows` at any point before it exits."""
 
-    __slots__ = ("_c0", "_gen", "_outer", "_tid", "_w0", "changed", "fell_back", "name", "nrows", "skipped")
+    __slots__ = ("_c0", "_gen", "_outer", "_tid", "_turn", "_w0", "changed", "fell_back", "name", "nrows",
+                 "skipped")
 
     def __init__(self, name: str, skipped: bool = False, changed: Optional[bool] = None, fallback: bool = False,
                  rows: Optional[int] = None) -> None:
@@ -246,6 +253,14 @@ class Pass:
 
     def __enter__(self) -> Pass:
         depth = getattr(_local, "depth", 0)
+        # Background passes take turns (``background_turn``): the outermost pass of a thread that serves no
+        # request holds the process's turn, and a nested pass boundary is where it may hand the turn on.
+        # The wait comes before ``_w0``, so the outermost pass's wall time excludes it.
+        self._turn = False
+        if depth:
+            background_turn.checkpoint()
+        elif background_turn.enabled() and _background_thread():
+            self._turn = background_turn.enter()
         _local.depth = depth + 1
         self._outer = depth == 0
         self._gen = _fork["gen"]
@@ -259,8 +274,14 @@ class Pass:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        with _lock:
-            self._close(exc_type)
+        try:
+            with _lock:
+                self._close(exc_type)
+        finally:
+            if self._turn:
+                background_turn.leave()
+            elif not self._outer:
+                background_turn.checkpoint()
 
     def _close(self, exc_type) -> None:
         if self._gen == _fork["gen"]:
@@ -291,6 +312,15 @@ class Pass:
             st.last_at = time.time()
             if self._outer:
                 _add_accounted(tid, cpu)
+
+
+def _background_thread() -> bool:
+    """True when this thread serves no request: no residual scope is open on it (every executor submission
+    and route runs in one) and it runs no event loop (a loop thread must never wait for a turn)."""
+    if getattr(_local, "scopes", 0) > 0:
+        return False
+    events = sys.modules.get("asyncio.events")
+    return events is None or events._get_running_loop() is None
 
 
 def pass_(name: str, *, skipped: bool = False, changed: Optional[bool] = None, fallback: bool = False,
@@ -574,7 +604,7 @@ def snapshot() -> dict[str, Any]:
     """
     with _lock:
         result = _snapshot_locked()
-    result.update(process_start_time=_process_start_time(),
+    result.update(process_start_time=_process_start_time(), background_turn=background_turn.snapshot(),
                   slow_callbacks=loop_callback_latency.snapshot(), http=http_body_accounting.snapshot(),
                   diagnostic_code=loop_callback_latency.code_provenance())
     return result
@@ -837,6 +867,8 @@ def start(role: str) -> bool:
     Returns True when a writer is running after the call."""
     _state["role"] = role
     _state["enabled"] = None  # re-read config.yaml
+    # Long-lived roles only (gateway, serve, tui): a CLI or a test process never takes turns.
+    background_turn.configure(bool(_setting("background_turn", True)))
     if not enabled():
         return False
     period = interval_s()  # a config read: never under _lock, which every pass exit on every thread takes
@@ -868,6 +900,7 @@ def stop(*, write: bool = False) -> None:
     if thread is not None and thread is not threading.current_thread():
         thread.join(timeout=5)
     _state.update(thread=None, stop=None)
+    background_turn.configure(False)
     if write:
         _final_write()
 
@@ -927,6 +960,7 @@ class Scope:
             self._w0 = _perf()
             self._c0 = _thread_time()
             _open_intervals.enter(self._tid, self, self.name, self._c0, self._acc0)
+        _local.scopes = getattr(_local, "scopes", 0) + 1
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -941,6 +975,7 @@ class Scope:
             cpu = _thread_time() - _fork["c0"]
             wall = _perf() - _fork["w0"]
         tid = self._tid
+        _local.scopes = max(0, getattr(_local, "scopes", 1) - 1)
         with _lock:
             _open_intervals.close(tid, self)
             inner = max(0.0, _thread_accounted.get(tid, 0.0) - self._acc0)

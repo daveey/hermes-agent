@@ -512,6 +512,8 @@ class SessionStateStore:
         return max(0.0, min(waits)) if waits else None
 
     def _run(self) -> None:
+        from hermes_cli import loop_accounting
+
         while True:
             with self._cv:
                 if self._stopping:
@@ -520,7 +522,10 @@ class SessionStateStore:
                     self._cv.wait(self._wait_s())
                 if self._stopping:
                     return
-            self.run_once()
+            # One accounted pass per wake: its CPU is attributed, and it takes its turn among the
+            # process's background passes (hermes_cli.background_turn) instead of running beside them.
+            with loop_accounting.pass_("session_state.pass") as acct:
+                acct.rows(self.run_once())
 
 
 _store: list[Optional[SessionStateStore]] = [None]

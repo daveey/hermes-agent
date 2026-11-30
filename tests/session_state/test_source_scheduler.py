@@ -62,6 +62,36 @@ def test_queued_hint_starts_worker_without_periodic_tick(store):
     assert not store._dirty_sources
 
 
+def test_worker_pass_is_accounted_and_takes_the_background_turn(store):
+    """Each wake of the worker is one accounted pass, so it runs in turn with the other background passes."""
+    from hermes_cli import background_turn, loop_accounting
+
+    store._reconcile_s = 0
+    store._timers.clear()
+    loop_accounting.reset()
+    background_turn.reset()
+    background_turn.configure(True)
+    held = []
+    captured = threading.Event()
+
+    def source():
+        held.append(background_turn.snapshot()["held"])
+        captured.set()
+
+    store.invalidate_source(source)
+    store.start()
+    try:
+        assert captured.wait(2)
+    finally:
+        store.stop()
+        background_turn.configure(False)
+        background_turn.reset()
+    assert held == [True]
+    assert loop_accounting.counters()["session_state.pass"]["runs"] >= 1
+    assert background_turn.snapshot()["held"] is False
+    loop_accounting.reset()
+
+
 def test_immediate_hint_supersedes_retry(store):
     source = lambda: None
     store.invalidate_source(source, delay=10)

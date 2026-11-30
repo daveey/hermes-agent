@@ -1,0 +1,317 @@
+"""Background passes take turns (``hermes_cli.background_turn``, card t_01a22586ab3c9068). [daveey]"""
+
+from __future__ import annotations
+
+import asyncio
+import resource
+import sqlite3
+import threading
+import time
+
+import pytest
+
+from hermes_cli import background_turn as bt
+from hermes_cli import loop_accounting as la
+
+
+@pytest.fixture(autouse=True)
+def _turns():
+    la.reset()
+    bt.reset()
+    bt.configure(True)
+    try:
+        yield
+    finally:
+        bt.configure(False)
+        bt.reset()
+        la.reset()
+
+
+def _spawn(*targets):
+    threads = [threading.Thread(target=t, daemon=True) for t in targets]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def _join(threads, timeout=20):
+    for t in threads:
+        t.join(timeout)
+        assert not t.is_alive()
+
+
+def test_off_by_default_and_kill_switch(monkeypatch):
+    bt.configure(False)
+    assert bt.enter() is False
+    with la.pass_("off"):
+        pass
+    assert bt.snapshot()["acquires"] == 0
+    monkeypatch.setenv(bt.KILL_SWITCH_ENV, "0")
+    assert bt.configure(True) is False
+    monkeypatch.delenv(bt.KILL_SWITCH_ENV)
+    assert bt.configure(True) is True
+
+
+def test_outermost_background_passes_never_overlap():
+    running, worst, mu = [0], [0], threading.Lock()
+
+    def loop():
+        for _ in range(40):
+            with la.pass_("producer"):
+                with mu:
+                    running[0] += 1
+                    worst[0] = max(worst[0], running[0])
+                sum(i * i for i in range(3000))
+                with mu:
+                    running[0] -= 1
+
+    _join(_spawn(*[loop] * 6))
+    snap = bt.snapshot()
+    assert worst[0] == 1
+    assert snap["acquires"] == 240 and snap["timeouts"] == 0 and snap["held"] is False and snap["queued"] == 0
+
+
+def test_ungated_without_the_turn_overlaps():
+    """The control for the test above: the same loops overlap when turn-taking is off."""
+    bt.configure(False)
+    inside, both = threading.Barrier(2, timeout=10), []
+
+    def loop():
+        with la.pass_("producer"):
+            inside.wait()
+            both.append(1)
+
+    _join(_spawn(loop, loop))
+    assert len(both) == 2
+
+
+def test_waiters_are_served_in_arrival_order():
+    order = []
+
+    def waiter(i):
+        def run():
+            with la.pass_("waiter"):
+                order.append(i)
+        return run
+
+    with bt._turn.mu:  # the holder is this thread: it keeps running, so no waiter sees a blocked holder
+        bt._turn._grant(threading.get_ident(), threading.get_native_id())
+    threads = []
+    for i in range(4):
+        threads += _spawn(waiter(i))
+        deadline = time.monotonic() + 5
+        while bt.snapshot()["queued"] <= i and time.monotonic() < deadline:
+            sum(range(2000))
+    assert bt.snapshot()["queued"] == 4
+    bt._turn.release()
+    _join(threads)
+    assert order == [0, 1, 2, 3]
+    assert bt.snapshot()["handoffs"] == 4
+
+
+def test_request_scopes_and_event_loops_are_never_gated():
+    held = threading.Event()
+    done = threading.Event()
+    seen = {}
+
+    def background():
+        with la.pass_("background"):
+            held.set()
+            done.wait(10)
+
+    threads = _spawn(background)
+    assert held.wait(5)
+    began = time.monotonic()
+    with la.scope("thread/request"), la.pass_("route"):
+        seen["scope"] = time.monotonic() - began
+
+    async def on_loop():
+        t0 = time.monotonic()
+        with la.pass_("loop.pass"):
+            return time.monotonic() - t0
+
+    seen["loop"] = asyncio.run(on_loop())
+    waits = bt.snapshot()["waits"]
+    done.set()
+    _join(threads)
+    assert seen["scope"] < 0.04 and seen["loop"] < 0.04, seen
+    assert waits == 0
+
+
+def test_blocked_holder_loses_the_turn_and_requeues_at_its_next_checkpoint():
+    if bt._thread_cpu(threading.get_native_id()) is None:
+        pytest.skip("per-thread CPU is not readable here: the bounded wait is the only release")
+    blocked, resume = threading.Event(), threading.Event()
+    waited = {}
+
+    def holder():
+        with la.pass_("holder"):
+            blocked.set()
+            resume.wait(10)  # a lock, a subprocess, the network
+            with la.pass_("holder.nested"):  # the checkpoint: queue again
+                pass
+
+    def waiter():
+        t0 = time.monotonic()
+        with la.pass_("waiter"):
+            waited["s"] = time.monotonic() - t0
+            resume.set()
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 0.02:
+                pass  # running: the former holder queues behind it rather than taking the turn back
+
+    threads = _spawn(holder)
+    assert blocked.wait(5)
+    threads += _spawn(waiter)
+    _join(threads)
+    snap = bt.snapshot()
+    assert snap["steals"] == 1 and snap["timeouts"] == 0
+    assert waited["s"] < bt.MAX_WAIT_S / 2, waited
+    assert snap["held"] is False and snap["queued"] == 0
+
+
+def test_bounded_wait_fails_open(monkeypatch):
+    monkeypatch.setattr(bt, "MAX_WAIT_S", 0.15)
+    monkeypatch.setattr(bt, "_thread_cpu", lambda tid: None)  # no stall detection (macOS)
+    held, done, waited = threading.Event(), threading.Event(), {}
+
+    def holder():
+        with la.pass_("holder"):
+            held.set()
+            done.wait(10)
+
+    def waiter():
+        t0 = time.monotonic()
+        with la.pass_("waiter"):
+            waited["s"] = time.monotonic() - t0
+        done.set()
+
+    threads = _spawn(holder)
+    assert held.wait(5)
+    threads += _spawn(waiter)
+    _join(threads)
+    snap = bt.snapshot()
+    assert 0.15 <= waited["s"] < 1.0, waited
+    assert snap["timeouts"] == 1 and snap["steals"] == 0
+    assert snap["held"] is False and snap["queued"] == 0  # the timed-out waiter's exit released nothing it did not own
+
+
+def test_long_pass_yields_at_nested_pass_boundaries(monkeypatch):
+    monkeypatch.setattr(bt, "QUANTUM_S", 0.01)
+    first, order = threading.Event(), []
+
+    def long():
+        with la.pass_("long"):
+            first.set()
+            for i in range(60):
+                with la.pass_("long.step"):
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < 0.005:
+                        pass
+            order.append("long")
+
+    def short():
+        with la.pass_("short"):
+            order.append("short")
+
+    threads = _spawn(long)
+    assert first.wait(5)
+    threads += _spawn(short)
+    _join(threads)
+    assert order == ["short", "long"]
+    assert bt.snapshot()["yields"] >= 1
+
+
+def test_explicit_turn_is_reentrant_and_released_on_error():
+    with pytest.raises(ValueError):
+        with bt.turn():
+            with bt.turn():
+                assert bt.snapshot()["held"] is True
+            assert bt.snapshot()["held"] is True
+            raise ValueError("pass failed")
+    assert bt.snapshot()["held"] is False
+    with la.pass_("after"):
+        assert bt.snapshot()["held"] is True
+    assert bt.snapshot()["held"] is False
+
+
+def test_pass_error_releases_the_turn_and_wall_excludes_the_wait():
+    with pytest.raises(RuntimeError):
+        with la.pass_("failing"):
+            raise RuntimeError("boom")
+    assert bt.snapshot()["held"] is False
+    held, go = threading.Event(), threading.Event()
+
+    def holder():
+        with la.pass_("holder"):
+            held.set()
+            t0 = time.monotonic()
+            while not go.is_set() and time.monotonic() - t0 < 5:
+                pass  # running, not blocked: the waiter must wait for the hand-off
+
+    def waiter():
+        with la.pass_("waiter.wall"):
+            pass
+
+    threads = _spawn(holder)
+    assert held.wait(5)
+    threads += _spawn(waiter)
+    deadline = time.monotonic() + 5
+    while bt.snapshot()["queued"] < 1 and time.monotonic() < deadline:
+        sum(range(2000))
+    queued_at = time.monotonic()
+    while time.monotonic() - queued_at < 0.2:
+        sum(range(2000))  # the waiter stays queued behind a running holder
+    go.set()
+    _join(threads)
+    assert la.counters()["waiter.wall"]["wall_s"] < 0.1
+    assert bt.snapshot()["wait_s"] >= 0.2
+
+
+def test_start_enables_turns_for_a_long_lived_role_and_config_keeps_them_off(monkeypatch):
+    bt.configure(False)
+    settings = {"enabled": False}  # no snapshot writer in this test
+    monkeypatch.setattr(la, "_setting", lambda key, default: settings.get(key, default))
+    la.start("serve")
+    assert bt.enabled() is True
+    la.stop()
+    assert bt.enabled() is False
+    settings["background_turn"] = False
+    la.start("serve")
+    assert bt.enabled() is False
+    la.stop()
+
+
+def test_snapshot_carries_turn_counters():
+    with la.pass_("one"):
+        pass
+    snap = la.snapshot()["background_turn"]
+    assert snap["enabled"] is True and snap["acquires"] == 1 and snap["held"] is False
+
+
+def test_turns_cut_context_switches_of_row_iterating_threads(tmp_path):
+    """The measured mechanism: threads that iterate sqlite rows side by side switch on every row."""
+    path = str(tmp_path / "rows.db")
+    conn = sqlite3.connect(path)
+    conn.execute("create table t(id integer primary key, a text)")
+    conn.executemany("insert into t(a) values(?)", [("x" * 40,)] * 4000)
+    conn.commit()
+    conn.close()
+
+    def measure(gated: bool) -> float:
+        bt.configure(gated)
+
+        def loop():
+            own = sqlite3.connect(path)
+            for _ in range(12):
+                with la.pass_("rows"):
+                    for row in own.execute("select id, a from t"):
+                        len(row[1])
+            own.close()
+
+        before = resource.getrusage(resource.RUSAGE_SELF).ru_nvcsw
+        _join(_spawn(*[loop] * 6), timeout=60)
+        return resource.getrusage(resource.RUSAGE_SELF).ru_nvcsw - before
+
+    ungated, gated = measure(False), measure(True)
+    assert gated * 3 < ungated, (ungated, gated)
