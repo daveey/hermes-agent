@@ -1559,8 +1559,11 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
 
     def _execute(next_args: dict) -> Any:
         import model_tools
+        from hermes_cli import execution_timing as _et
 
-        with model_tools.suppress_post_tool_call_hook(), model_tools.defer_transform_tool_result_hook() as queued:
+        with _et.stage("turn_stages", f"tool:{function_name}"), (
+            model_tools.suppress_post_tool_call_hook()
+        ), model_tools.defer_transform_tool_result_hook() as queued:
             try:
                 return model_tools.handle_function_call(
                     function_name,

@@ -192,27 +192,36 @@ class SessionStateStore:
     def recompute(self, session_id: str, *, trigger: str = "manual") -> Optional[dict[str, Any]]:
         """Full recompute of the lineage ``session_id`` belongs to; returns the object now persisted (pushed to
         subscribers when its digest changed). None when the session does not exist."""
-        with self._compute_lock:
-            self._metrics["recomputes"] += 1
-            tip = self._tip(session_id)
-            if tip is None:
-                return None
-            now = self._clock()
-            inputs = self._collect(self.db, tip, trigger=trigger)
-            lineage = str(inputs["lineage"])
-            inputs['previous_state'] = self.get(lineage)
-            state = self._reduce(inputs, now=now, resolutions=self.resolutions(lineage))
-            obj = state.to_dict() if hasattr(state, "to_dict") else dict(state)
-            obj["computed_at"] = now
-            published, obj = self._persist(lineage, tip, obj, inputs)
-            if published:
-                self._metrics["published"] += 1
-                self._push(obj)
-            else:
-                self._metrics["unchanged"] += 1
-            self._set_timer(lineage, obj.get("next_change_at"))
-            self._diverge(obj, inputs.get("stored_status"))
-            return obj
+        from hermes_cli import loop_accounting
+
+        with loop_accounting.pass_("session_state.recompute") as p:
+            with self._compute_lock:
+                self._metrics["recomputes"] += 1
+                tip = self._tip(session_id)
+                if tip is None:
+                    p.skip()
+                    return None
+                now = self._clock()
+                with loop_accounting.pass_("session_state.collect"):
+                    inputs = self._collect(self.db, tip, trigger=trigger)
+                lineage = str(inputs["lineage"])
+                inputs['previous_state'] = self.get(lineage)
+                with loop_accounting.pass_("session_state.reduce"):
+                    state = self._reduce(inputs, now=now, resolutions=self.resolutions(lineage))
+                obj = state.to_dict() if hasattr(state, "to_dict") else dict(state)
+                obj["computed_at"] = now
+                with loop_accounting.pass_("session_state.persist"):
+                    published, obj = self._persist(lineage, tip, obj, inputs)
+                if published:
+                    p.change()
+                    self._metrics["published"] += 1
+                    self._push(obj)
+                else:
+                    p.skip()
+                    self._metrics["unchanged"] += 1
+                self._set_timer(lineage, obj.get("next_change_at"))
+                self._diverge(obj, inputs.get("stored_status"))
+                return obj
 
     def _tip(self, session_id: str) -> Optional[str]:
         lineage = self.lineage_for(session_id) or session_id
@@ -412,7 +421,10 @@ class SessionStateStore:
     def run_once(self) -> int:
         """One worker pass: watcher ticks, due timers, the reconciliation sweep when due, then every pending
         recompute. Returns how many lineages it recomputed (tests drive this directly)."""
-        self._capture_sources()
+        from hermes_cli import loop_accounting
+
+        with loop_accounting.pass_("session_state.capture_sources"):
+            self._capture_sources()
         for tick in list(self._ticks):
             try:
                 tick()
@@ -425,7 +437,8 @@ class SessionStateStore:
         done = self._serve_pending()
         if self._reconcile_s > 0 and now >= self._next_reconcile:
             self._next_reconcile = now + self._reconcile_s
-            self.reconcile()
+            with loop_accounting.pass_("session_state.reconcile"):
+                self.reconcile()
         return done + self._serve_pending()
 
     def _serve_pending(self) -> int:

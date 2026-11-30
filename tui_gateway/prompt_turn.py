@@ -1510,8 +1510,13 @@ def _run_admitted_prompt(
         st.literal_text = bool((display_metadata or {}).get("producer_admission"))
         goal_followup = None
         concluding = None
+        from hermes_cli import execution_timing as _et
+        _turn_t0 = time.perf_counter_ns()
+        _turn_c0 = time.thread_time_ns()
+        _turn_err = False
         try:
-            prepared = _prepare_turn_input(sid, session, st, text, images)
+            with _et.stage("turn_stages", "prepare_input"):
+                prepared = _prepare_turn_input(sid, session, st, text, images)
             if prepared is None:
                 if st.terminal_callback is not None and not st.receipt_attempted:
                     st.receipt_attempted = True
@@ -1523,13 +1528,16 @@ def _run_admitted_prompt(
             from hermes_cli.web_turn_stages import turn_scope
             profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
             with turn_scope(latency_ids, session.get("session_key") or sid, profile):
-                _invoke_agent(
-                    sid, session, st, prompt, run_message, streamer, images, display_kind,
-                    display_metadata, turn_author, text)
-            status_note = _absorb_turn_result(
-                sid, session, st, text, display_kind, display_metadata)
+                with _et.stage("turn_stages", "invoke_agent"):
+                    _invoke_agent(
+                        sid, session, st, prompt, run_message, streamer, images, display_kind,
+                        display_metadata, turn_author, text)
+            with _et.stage("turn_stages", "absorb_result"):
+                status_note = _absorb_turn_result(
+                    sid, session, st, text, display_kind, display_metadata)
             from tui_gateway import update_pause  # [daveey] before the marker is retired: a user Stop beats the pause
-            payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
+            with _et.stage("turn_stages", "complete_payload"):
+                payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
             if status == "error":  # [daveey] module calls: harnesses rebind this body with minimal globals
                 automation_replay.plan_for_turn(st, st.result)
 
@@ -1564,16 +1572,25 @@ def _run_admitted_prompt(
 
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
-                _after_complete_turn(sid, session, st, raw)
+                with _et.stage("turn_stages", "post_turn"):
+                    _after_complete_turn(sid, session, st, raw)
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the
             # structured control snapshot now so the Desktop card never paints the pre-judge turn count.
             _publish_session_control_snapshot(sid, session, only_if_present=True)
         except Exception as e:
+            _turn_err = True
             logger.exception("Prompt turn failed")
             _recover_turn_exception(sid, session, st, e)
             automation_replay.plan_for_turn(st, {"error": f"{type(e).__name__}: {e}"})
             automation_replay.schedule_for_turn(session, st)
         finally:
+            _et.record(
+                "turn_stages",
+                "turn_total",
+                wall_ns=time.perf_counter_ns() - _turn_t0,
+                cpu_ns=time.thread_time_ns() - _turn_c0,
+                error=_turn_err,
+            )
             # Capture before admission reopens: the reused agent may then hold the next turn's lease.
             from tui_gateway.turn_outcome import turn_sid, concluding_turn_identity
             if concluding is None:

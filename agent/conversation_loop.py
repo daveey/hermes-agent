@@ -1694,26 +1694,26 @@ def _run_conversation_turn(
     agent._hold_stream = bool(agent._held_transforms)
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
+    from hermes_cli import execution_timing as _et
     try:
-        _ctx = build_turn_context(
-            agent, user_message, system_message, conversation_history, task_id,
-            stream_callback, persist_user_message, persist_user_timestamp,
-            persist_user_display_kind=persist_user_display_kind,
-            persist_user_display_metadata=persist_user_display_metadata,
-            persist_user_platform_id=persist_user_platform_id,
-            turn_author=turn_author,
-            restore_or_build_system_prompt=_restore_or_build_system_prompt,
-            install_safe_stdio=_install_safe_stdio,
-            sanitize_surrogates=_sanitize_surrogates,
-            summarize_user_message_for_log=_summarize_user_message_for_log,
-            set_session_context=set_session_context,
-            set_current_write_origin=set_current_write_origin,
-            ra=_ra,
-            # MoA turns append per-call aggregated context to the API copy of the
-            # user message, so no byte-stable api_content sidecar can be stamped.
-            moa_active=bool(moa_config),
-            title_user_message=title_user_message,
-        )
+        with _et.stage("turn_stages", "build_turn_context"):
+            _ctx = build_turn_context(
+                agent, user_message, system_message, conversation_history, task_id,
+                stream_callback, persist_user_message, persist_user_timestamp,
+                persist_user_display_kind=persist_user_display_kind, persist_user_display_metadata=persist_user_display_metadata,
+                persist_user_platform_id=persist_user_platform_id, turn_author=turn_author,
+                restore_or_build_system_prompt=_restore_or_build_system_prompt,
+                install_safe_stdio=_install_safe_stdio,
+                sanitize_surrogates=_sanitize_surrogates,
+                summarize_user_message_for_log=_summarize_user_message_for_log,
+                set_session_context=set_session_context,
+                set_current_write_origin=set_current_write_origin,
+                ra=_ra,
+                # MoA turns append per-call aggregated context to the API copy of the
+                # user message, so no byte-stable api_content sidecar can be stamped.
+                moa_active=bool(moa_config),
+                title_user_message=title_user_message,
+            )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
     # Voice turns may run on auxiliary.voice_chat: bound after the prompt/row/compaction were settled

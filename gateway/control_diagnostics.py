@@ -41,6 +41,14 @@ class ControlDiagnostics:
         with self._lock:
             count = self._in_flight
             self._in_flight -= 1
+        from hermes_cli import execution_timing
+
+        execution_timing.record(
+            "control",
+            timing.verb,
+            wall_ns=int(max(0.0, timing.total) * 1_000_000_000),
+            queue_ns=int(max(0.0, timing.queue_wait) * 1_000_000_000),
+        )
         if timing.total > 0.5 or timing.queue_wait > 0.5:
             fields = dict(verb=timing.verb, queue_wait_ms=timing.queue_wait * 1000,
                           run_ms=timing.run_time * 1000, total_ms=timing.total * 1000,

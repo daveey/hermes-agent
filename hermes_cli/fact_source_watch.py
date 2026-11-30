@@ -93,14 +93,17 @@ class _NativeOwner:
             self._stopped = True
 
     def _commands(self):
-        while not self._requests.empty():
-            request = self._requests.get_nowait()
-            try:
-                request.action()
-            except BaseException as exc:  # health: allow BLE001 -- acknowledge the exact owner-command error to its waiting lease
-                request.error = exc
-            finally:
-                request.done.set()
+        from hermes_cli import loop_accounting
+
+        with loop_accounting.pass_("fact_watch.commands"):
+            while not self._requests.empty():
+                request = self._requests.get_nowait()
+                try:
+                    request.action()
+                except BaseException as exc:  # health: allow BLE001 -- acknowledge the exact owner-command error to its waiting lease
+                    request.error = exc
+                finally:
+                    request.done.set()
 
     def _notify(self, watch):
         try:
@@ -110,23 +113,28 @@ class _NativeOwner:
             _log.exception('native source hint callback failed')
 
     def _capture_hint(self, watch, *, repair=False):
-        try:
-            if not repair and not watch._events.wait(0):
-                return
-            # Ordinary writes keep the installed watches. Reinstall only after
-            # overflow, unmount, or a watch that inotify dropped.
-            if repair or watch._events.coverage_lost:
-                watch._events.replace(watch._paths, directories=watch._directories, members=watch._members)
-            with watch._lock:
-                watch._error = None
-            watch._retry_at = None
-            watch._retry = 0.1
-        except OSError as exc:
-            with watch._lock:
-                watch._error = exc
-            watch._retry_at = time.monotonic() + watch._retry
-            watch._retry = min(watch._retry * 2, 5.0)
-        self._notify(watch)
+        from hermes_cli import loop_accounting
+
+        with loop_accounting.pass_("fact_watch.capture_hint") as p:
+            try:
+                if not repair and not watch._events.wait(0):
+                    p.skip()
+                    return
+                p.change()
+                # Ordinary writes keep the installed watches. Reinstall only after
+                # overflow, unmount, or a watch that inotify dropped.
+                if repair or watch._events.coverage_lost:
+                    watch._events.replace(watch._paths, directories=watch._directories, members=watch._members)
+                with watch._lock:
+                    watch._error = None
+                watch._retry_at = None
+                watch._retry = 0.1
+            except OSError as exc:
+                with watch._lock:
+                    watch._error = exc
+                watch._retry_at = time.monotonic() + watch._retry
+                watch._retry = min(watch._retry * 2, 5.0)
+            self._notify(watch)
 
     def _run(self):
         while not self._stopped:

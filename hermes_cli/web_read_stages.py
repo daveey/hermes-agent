@@ -21,6 +21,8 @@ from hermes_cli.web_request_stages import _request_trace
 READ_PHASES = frozenset({
     'live_rows', 'live_build', 'live_project', 'shadow', 'shadow_build', 'shadow_project',
     'live_refresh_wait', 'live_refresh_held', 'shadow_refresh_wait', 'shadow_refresh_held',
+    'sessions_db_open', 'sessions_list_query', 'sessions_count_query',
+    'sessions_annotate_kanban', 'sessions_annotate_other',
 })
 _read_trace: ContextVar[ReadTrace | None] = ContextVar('shared_read_trace', default=None)
 

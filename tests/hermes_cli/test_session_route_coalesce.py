@@ -187,3 +187,38 @@ async def test_detail_http_shape_keeps_display_annotation(monkeypatch):
     assert body["profile"] == "default"
     assert body["kanban_blocked"] == 1
     assert body["_lineage_ids"] == ["root", "tip"]
+
+
+@pytest.mark.asyncio
+async def test_distinct_session_views_for_same_profile_run_concurrently(monkeypatch):
+    """Distinct /api/sessions filter views for the same profile must not serialize on one group slot."""
+    gates = {view: threading.Event() for view in ("cron", "recents")}
+    started = {view: threading.Event() for view in ("cron", "recents")}
+    calls = []
+
+    def gated_payload(limit, offset, min_messages, archived, order, source, sources, exclude_sources,
+                      cwd_prefix, full, automated, profile):
+        view = "cron" if source == "cron" else "recents"
+        calls.append(view)
+        started[view].set()
+        assert gates[view].wait(5)
+        return {"sessions": [{"id": view}], "total": 1, "limit": limit, "offset": offset, "storage": {}}
+
+    monkeypatch.setattr(sessions, "_peek_sessions_encoded", lambda _args: (False, None))
+    monkeypatch.setattr(sessions, "_list_sessions_payload", gated_payload)
+    monkeypatch.setattr(sessions, "data_stamp", lambda _p: None)
+    monkeypatch.setattr(sessions, "_session_db_path_for_profile", lambda _p: "/tmp/fake-state.db")
+
+    app = _kanban_app()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get("/api/sessions", params={"exclude_sources": "cron", "order": "recent"}))
+        second = asyncio.create_task(client.get("/api/sessions", params={"source": "cron", "order": "recent"}))
+        try:
+            await _until(lambda: started["recents"].is_set() and started["cron"].is_set())
+            assert sorted(calls) == ["cron", "recents"]
+        finally:
+            gates["recents"].set()
+            gates["cron"].set()
+            responses = await asyncio.gather(first, second)
+    assert all(r.status_code == 200 for r in responses)
+    assert {r.json()["sessions"][0]["id"] for r in responses} == {"cron", "recents"}

@@ -32,7 +32,7 @@ def _activity_scope(req):
     return work_scope("rpc", f"rpc:{method}" if isinstance(method, str) and method else "rpc:invalid")
 
 
-def _handle_admitted_request(req: dict) -> dict | None:
+def _handle_admitted_request(req: dict, *, queue_ns: int = 0) -> dict | None:
     normalized = _normalize_request(req)
     if isinstance(normalized, dict):
         return normalized
@@ -46,22 +46,41 @@ def _handle_admitted_request(req: dict) -> dict | None:
         params, problem = _contracts.validate_params(contract, params)
         if problem is not None:
             return _err(rid, 4000, problem)
-    from hermes_cli import loop_accounting  # one ``rpc/<method>`` pass per handled request
+    from hermes_cli import execution_timing, loop_accounting  # one ``rpc/<method>`` pass per handled request
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
     token = _current_rpc_method.set(method)
+    t0 = time.perf_counter_ns()
+    c0 = time.thread_time_ns()
+    rpc_failed = False
     try:
         with loop_accounting.pass_(f"rpc/{method}", request=True):
             response = fn(rid, params)
+        if isinstance(response, dict) and "error" in response:
+            rpc_failed = True
     except ProfileUnavailableError as exc:
+        rpc_failed = True
         return _err(rid, 4064, str(exc))
     except SessionNotOwned as exc:  # an off-turn transcript writer lost its idle-released chat: nothing written
+        rpc_failed = True
         return _session_not_owned_err(rid, exc)
     except ConfigBackendUnavailable as exc:
         # A SystemExit on purpose (readers must not fall back to defaults), so no ``except
         # Exception`` below catches it: this request still owes its caller one answer.
+        rpc_failed = True
         return _err(rid, 4064, str(exc.code))
+    except BaseException:
+        rpc_failed = True
+        raise
     finally:
+        execution_timing.record(
+            "rpc",
+            method,
+            wall_ns=time.perf_counter_ns() - t0,
+            cpu_ns=time.thread_time_ns() - c0,
+            queue_ns=queue_ns,
+            error=rpc_failed,
+        )
         _current_rpc_method.reset(token)
     if contract is not None and isinstance(response, dict) and isinstance(response.get("result"), dict):
         _contracts.check_params_accepted(contract, params)
@@ -105,11 +124,14 @@ def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])
 
+            enqueued_ns = time.perf_counter_ns()
+
             def run():
                 scope_token = ACTIVE_SCOPE.set(work.owner) if work is not None else None
+                queue_ns = max(0, time.perf_counter_ns() - enqueued_ns)
                 try:
                     try:
-                        resp = _handle_admitted_request(req)
+                        resp = _handle_admitted_request(req, queue_ns=queue_ns)
                     except Exception as exc:
                         logger.exception("pool RPC handler failed for method=%r id=%r", normalized[1], req.get("id"))
                         resp = _err(req.get("id"), -32000, f"handler error: {exc}")

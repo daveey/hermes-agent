@@ -70,8 +70,16 @@ ROUTE_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("GET", "/api/plugins/hermes-monitor/workers"),
     ("GET", "/api/plugins/inbox/items"),
     ("GET", "/api/plugins/core-update/status"),
+    ("GET", "/api/plugins/core-update/version"),
     ("GET", "/api/plugins/account-usage/last"),
     ("GET", "/api/plugins/account-usage/selection"),
+    ("GET", "/api/session-state"),
+    ("GET", "/api/session-state/{session_id}"),
+    ("POST", "/api/session-state/actions"),
+    ("GET", "/api/plugins/session-panel/changes"),
+    ("GET", "/api/plugins/session-panel/snapshot"),
+    ("GET", "/api/plugins/latency/v1/ledger"),
+    ("GET", "/api/plugins/latency/v1/series"),
     ("POST", "/api/sessions/import"),
     ("POST", "/api/sessions/prune"),
     ("POST", "/api/sessions/bulk-delete"),
@@ -168,15 +176,23 @@ def _row(key: str) -> dict[str, int]:
 
 
 class _State:
-    __slots__ = ("classified", "disconnect", "key", "matched", "outcome", "req_bytes")
+    __slots__ = (
+        "classified", "disconnect", "key", "matched", "method", "outcome",
+        "path", "req_bytes", "started_ns", "status", "ttfb_ns",
+    )
 
-    def __init__(self, matched: Optional[str]) -> None:
+    def __init__(self, matched: Optional[str], method: str = "GET", path: str = "") -> None:
         self.matched = matched
+        self.method = method
+        self.path = path
         self.key = OTHER
         self.classified = False
         self.outcome: Optional[str] = None
         self.req_bytes = 0
         self.disconnect = False
+        self.started_ns = time.perf_counter_ns()
+        self.ttfb_ns = 0
+        self.status: Optional[int] = None
 
 
 def _start(state: _State) -> None:
@@ -212,6 +228,7 @@ def _finish(state: _State, outcome: str) -> None:
     if state.outcome is not None:
         return
     state.outcome = outcome
+    wall_ns = time.perf_counter_ns() - state.started_ns
     with _lock:
         _classify_locked(state, OTHER)  # terminal before response.start
         row = _row(state.key)
@@ -219,6 +236,18 @@ def _finish(state: _State, outcome: str) -> None:
         row[outcome] += 1
         _totals["inflight"] -= 1
         _totals[outcome] += 1
+    from hermes_cli import execution_timing
+
+    route_key = execution_timing.normalize_http_route(state.method, state.path)
+    failed = outcome != "response_finished" or (state.status is not None and state.status >= 500)
+    execution_timing.record(
+        "http",
+        route_key,
+        wall_ns=wall_ns,
+        ttfb_ns=state.ttfb_ns,
+        error=failed,
+        status=state.status,
+    )
 
 
 def wrap_http_body_accounting(app):
@@ -230,7 +259,7 @@ def wrap_http_body_accounting(app):
             return
         method = scope.get("method") or "GET"
         path = scope.get("path") or ""
-        state = _State(match_route(method, path))
+        state = _State(match_route(method, path), method=method, path=path)
         _start(state)
 
         async def receive_wrap():
@@ -251,9 +280,12 @@ def wrap_http_body_accounting(app):
         async def send_wrap(message):
             typ = message.get("type")
             if typ == "http.response.start":
+                if state.ttfb_ns == 0:
+                    state.ttfb_ns = max(1, time.perf_counter_ns() - state.started_ns)
+                status = int(message.get("status") or 0)
+                state.status = status
                 await send(message)
                 if state.outcome is None and not state.classified:
-                    status = int(message.get("status") or 0)
                     ok = state.matched is not None and 200 <= status < 300
                     _classify(state, state.matched if ok else OTHER)
                 return

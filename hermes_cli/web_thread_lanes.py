@@ -71,6 +71,9 @@ class _Lane:
         self._lock = threading.Lock()
         self.in_use = self.waiting = self.served = self.rejected = self.disconnected = 0
         self.max_wait_s = 0.0
+        self.wait_s_sum = 0.0
+        self.exec_s_sum = 0.0
+        self.max_exec_s = 0.0
         self._last_reject_log = 0.0
 
     def limiters(self) -> tuple[anyio.CapacityLimiter, anyio.CapacityLimiter]:
@@ -90,7 +93,10 @@ class _Lane:
         with self._lock:
             return {"size": self.size, "in_use": self.in_use, "waiting": self.waiting, "served": self.served,
                     "rejected": self.rejected, "disconnected": self.disconnected,
-                    "max_wait_s": round(self.max_wait_s, 3)}
+                    "max_wait_s": round(self.max_wait_s, 3),
+                    "wait_s_sum": round(self.wait_s_sum, 3),
+                    "exec_s_sum": round(self.exec_s_sum, 3),
+                    "max_exec_s": round(self.max_exec_s, 3)}
 
     def _add(self, **deltas: int) -> None:
         with self._lock:
@@ -99,7 +105,14 @@ class _Lane:
 
     def _waited(self, seconds: float) -> None:
         with self._lock:
+            self.wait_s_sum += max(0.0, seconds)
             self.max_wait_s = max(self.max_wait_s, seconds)
+
+    def _executed(self, seconds: float) -> None:
+        with self._lock:
+            secs = max(0.0, seconds)
+            self.exec_s_sum += secs
+            self.max_exec_s = max(self.max_exec_s, secs)
 
     def _should_log_reject(self) -> bool:
         now = time.monotonic()
@@ -265,9 +278,11 @@ async def run_in_lane(lane: str, fn: Callable[..., Any], *args: Any, request: An
             if state["skipped"]:  # the caller was cancelled before this thread picked the work up
                 return None
             state["entered"] = True
+        exec_started = time.monotonic()
         try:
             return fn(*args, **kwargs)
         finally:
+            entry._executed(time.monotonic() - exec_started)
             try:
                 loop.call_soon_threadsafe(finish)
             except RuntimeError:  # the loop is closed: nothing is left to release

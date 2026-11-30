@@ -152,14 +152,18 @@ class ChangeFeed:
         return None
 
     def _pass(self, source):
+        from hermes_cli import loop_accounting
+
         try:
-            capture = source.adapter.capture(source.cursor, self._budget)
+            with loop_accounting.pass_("fact_feed.capture"):
+                capture = source.adapter.capture(source.cursor, self._budget)
             with source.publication:
                 with self._condition:
                     if not source.active or self._stopping:
                         return
                 # Native hints remain nonblocking during publication.
-                self._commit(source.adapter, capture)
+                with loop_accounting.pass_("fact_feed.commit"):
+                    self._commit(source.adapter, capture)
                 with self._condition:
                     source.cursor = capture.after
                     source.failures = 0
@@ -214,5 +218,8 @@ class ChangeFeed:
                                 attempt, health_exc)
 
     def _run(self):
+        from hermes_cli import loop_accounting
+
         while (source := self._next()) is not None:
-            self._pass(source)
+            with loop_accounting.pass_("fact_feed.pass"):
+                self._pass(source)

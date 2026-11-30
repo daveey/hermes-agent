@@ -299,10 +299,31 @@ def get_sessions(
         (str(db_path),) + args, data_stamp(db_path), lambda: _list_sessions_payload(*args))
 
 
+def _sessions_admission_group(args: dict) -> tuple:
+    """Group /api/sessions admission by (profile, view filters) rather than profile alone.
+
+    Desktop polls several distinct /api/sessions views concurrently for the same profile
+    (interactive recents, cron runs, archived). Grouping only by ``profile`` serialized
+    every distinct view behind one Semaphore(1) slot even while ``sessions`` lane threads
+    sat idle. Identical calls still coalesce into one worker; distinct views run in
+    parallel up to ``max_concurrent=4``.
+    """
+    return (
+        args["profile"],
+        args["source"],
+        args["sources"],
+        args["exclude_sources"],
+        args["archived"],
+        args["automated"],
+        args["order"],
+        args["cwd_prefix"],
+    )
+
+
 # Queue expensive list contenders before consuming the shared HTTP worker pool.
 # The body is JSON-encoded in the worker thread (web_json_response), never on the loop. [daveey]
 _sessions_admitted = coalesced_read(
-    encoded_in_thread(get_sessions), admission_key=lambda args: args["profile"], max_concurrent=2,
+    encoded_in_thread(get_sessions), admission_key=_sessions_admission_group, max_concurrent=4,
     thread_runner=lane_runner("sessions"))
 
 
@@ -412,8 +433,10 @@ def _list_sessions_payload(
     if aurora_body is not None:
         return aurora_body
     profile_name = _cron_profile_home(profile)[0] if profile else None
+    from hermes_cli.web_read_stages import read_phase
     try:
-        db = _open_session_db_for_profile(profile, read_only=True)
+        with read_phase("sessions_db_open"):
+            db = _open_session_db_for_profile(profile, read_only=True)
         try:
             min_message_count = max(0, min_messages)
             archived_only = archived == "only"
@@ -439,16 +462,18 @@ def _list_sessions_payload(
                 archived_only=archived_only, include_subagents=include_subagents)
             if excluded_pairs:
                 scope["exclude_source_pairs"] = excluded_pairs
-            sessions = db.list_sessions_rich(
-                limit=limit,
-                offset=offset,
-                order_by_last_active=order == "recent",
-                # Skip the system_prompt blob inside SQLite too (pairs with
-                # _strip_session_list_rows below).
-                compact_rows=not full,
-                include_pinned=True,
-                **scope)
-            total = db.session_count(exclude_children=True, **scope)
+            with read_phase("sessions_list_query"):
+                sessions = db.list_sessions_rich(
+                    limit=limit,
+                    offset=offset,
+                    order_by_last_active=order == "recent",
+                    # Skip the system_prompt blob inside SQLite too (pairs with
+                    # _strip_session_list_rows below).
+                    compact_rows=not full,
+                    include_pinned=True,
+                    **scope)
+            with read_phase("sessions_count_query"):
+                total = db.session_count(exclude_children=True, **scope)
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
             for s in sessions:
@@ -461,13 +486,15 @@ def _list_sessions_payload(
             stamp_automated(sessions, Path(db.db_path).parent)
             if not full:
                 _strip_session_list_rows(sessions)
-            annotate_kanban_activity(sessions, display=True)
-            annotate_goal_activity(sessions)
-            annotate_cron_activity(sessions)
-            annotate_background_activity(sessions)
-            annotate_turn_activity(sessions)
-            annotate_subagent_activity(sessions)
-            annotate_review_wait(sessions)
+            with read_phase("sessions_annotate_kanban"):
+                annotate_kanban_activity(sessions, display=True)
+            with read_phase("sessions_annotate_other"):
+                annotate_goal_activity(sessions)
+                annotate_cron_activity(sessions)
+                annotate_background_activity(sessions)
+                annotate_turn_activity(sessions)
+                annotate_subagent_activity(sessions)
+                annotate_review_wait(sessions)
             # ``storage`` tells an empty page apart from an unreadable store (#72046); same
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             storage = {row_profile: STORAGE_CORRUPT} if storage_state(db.db_path) == STORAGE_CORRUPT else {}

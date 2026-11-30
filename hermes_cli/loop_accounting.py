@@ -92,7 +92,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from hermes_cli import background_turn, http_body_accounting, loop_callback_latency
+from hermes_cli import background_turn, execution_timing, http_body_accounting, loop_callback_latency
 from hermes_cli.loop_accounting_open import OpenIntervals
 
 logger = logging.getLogger(__name__)
@@ -604,6 +604,7 @@ def snapshot() -> dict[str, Any]:
         result = _snapshot_locked()
     result.update(process_start_time=_process_start_time(), background_turn=background_turn.snapshot(),
                   slow_callbacks=loop_callback_latency.snapshot(), http=http_body_accounting.snapshot(),
+                  execution_timings=execution_timing.snapshot(),
                   diagnostic_code=loop_callback_latency.code_provenance())
     return result
 
@@ -918,6 +919,7 @@ def reset() -> None:
     """Clear every counter (tests)."""
     loop_callback_latency.reset()
     http_body_accounting.reset()
+    execution_timing.reset()
     with _lock:
         _stats.clear()
         _thread_accounted.clear()

@@ -113,52 +113,78 @@ def perform_api_call(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
+        from hermes_cli import execution_timing as _et
         from hermes_cli.web_turn_stages import mark
         mark('model_admitted')
-        if _use_streaming:
+        call_t0 = time.perf_counter_ns()
+        call_c0 = time.thread_time_ns()
+        ttft_ns = 0
+        call_failed = False
+
+        def _on_first_delta():
+            nonlocal ttft_ns
+            if ttft_ns == 0:
+                ttft_ns = max(1, time.perf_counter_ns() - call_t0)
+                _et.record("turn_stages", "llm_ttft", wall_ns=ttft_ns)
+            _stop_spinner()
+
+        try:
+            if _use_streaming:
+                from agent.usage_execution import physical_call
+                return physical_call(lambda request: agent._interruptible_streaming_api_call(
+                    request, on_first_delta=_on_first_delta), next_api_kwargs,
+                    adapter=f'main/{agent.provider}/{agent.api_mode}/stream', logical_id=api_request_id)
+            from agent import relay_llm
             from agent.usage_execution import physical_call
-            return physical_call(lambda request: agent._interruptible_streaming_api_call(
-                request, on_first_delta=_stop_spinner), next_api_kwargs,
-                adapter=f'main/{agent.provider}/{agent.api_mode}/stream', logical_id=api_request_id)
-        from agent import relay_llm
-        from agent.usage_execution import physical_call
-        from agent.client_lifecycle import ClientLifecycleMixin
+            from agent.client_lifecycle import ClientLifecycleMixin
 
-        # Only the built-in native dispatch graph delegates to the shared Messages
-        # seam. Custom transports still get the conservative outer opaque gap.
-        from run_agent import AIAgent
-        native_dispatch = (agent.api_mode == 'anthropic_messages' and
-            getattr(getattr(agent, '_interruptible_api_call', None), '__func__', None)
-            is AIAgent._interruptible_api_call and
-            getattr(getattr(agent, '_anthropic_messages_create', None), '__func__', None)
-            is ClientLifecycleMixin._anthropic_messages_create)
-        def invoke(request):
-            if native_dispatch:
-                from agent.usage_execution import owned_dispatch
-                return owned_dispatch(agent._interruptible_api_call, request)
-            return physical_call(agent._interruptible_api_call, request,
-                adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id)
+            # Only the built-in native dispatch graph delegates to the shared Messages
+            # seam. Custom transports still get the conservative outer opaque gap.
+            from run_agent import AIAgent
+            native_dispatch = (agent.api_mode == 'anthropic_messages' and
+                getattr(getattr(agent, '_interruptible_api_call', None), '__func__', None)
+                is AIAgent._interruptible_api_call and
+                getattr(getattr(agent, '_anthropic_messages_create', None), '__func__', None)
+                is ClientLifecycleMixin._anthropic_messages_create)
+            def invoke(request):
+                if native_dispatch:
+                    from agent.usage_execution import owned_dispatch
+                    return owned_dispatch(agent._interruptible_api_call, request)
+                return physical_call(agent._interruptible_api_call, request,
+                    adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id)
 
-        return relay_llm.execute(
-            next_api_kwargs,
-            invoke,
-            session_id=str(agent.session_id or ""),
-            name=str(agent.provider or "provider"),
-            model_name=str(agent.model or ""),
-            metadata={
-                "api_mode": agent.api_mode,
-                "api_request_id": api_request_id,
-                "call_role": (
-                    "delegated"
-                    if getattr(agent, "is_subagent", False)
-                    else "fallback"
-                    if int(getattr(agent, "_fallback_index", 0) or 0) > 0
-                    else "primary"
-                ),
-                "retry_count": retry_count,
-            },
-            defer_logical_completion=True,
-        )
+            return relay_llm.execute(
+                next_api_kwargs,
+                invoke,
+                session_id=str(agent.session_id or ""),
+                name=str(agent.provider or "provider"),
+                model_name=str(agent.model or ""),
+                metadata={
+                    "api_mode": agent.api_mode,
+                    "api_request_id": api_request_id,
+                    "call_role": (
+                        "delegated"
+                        if getattr(agent, "is_subagent", False)
+                        else "fallback"
+                        if int(getattr(agent, "_fallback_index", 0) or 0) > 0
+                        else "primary"
+                    ),
+                    "retry_count": retry_count,
+                },
+                defer_logical_completion=True,
+            )
+        except BaseException:
+            call_failed = True
+            raise
+        finally:
+            _et.record(
+                "turn_stages",
+                "llm_api_call",
+                wall_ns=time.perf_counter_ns() - call_t0,
+                cpu_ns=time.thread_time_ns() - call_c0,
+                ttfb_ns=ttft_ns,
+                error=call_failed,
+            )
 
     from hermes_cli.middleware import run_llm_execution_middleware
 
@@ -172,14 +198,16 @@ def perform_api_call(
             _model_request_active.set()
     try:
         # [daveey] t_01a1d293248f5e12: a request issued at a step boundary yields to a core-update pause.
+        from hermes_cli import execution_timing as _et
         with update_pause_cancel.model_request_in_flight(agent, messages, api_call_count=api_call_count):
-            response = run_llm_execution_middleware(
-                api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
-                task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-                session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
-                provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
-                api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
-            )
+            with _et.stage("turn_stages", "llm_middleware"):
+                response = run_llm_execution_middleware(
+                    api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
+                    task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+                    session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
+                    provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
+                    api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
+                )
     finally:
         with _bracket:
             if _model_request_active is not None:
