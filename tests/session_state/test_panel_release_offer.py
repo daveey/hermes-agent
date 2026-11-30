@@ -73,6 +73,20 @@ def test_fresh_offer_precedes_plain_request_without_duplicate(status):
     assert not any(v.get('id') == 't_abc' and v.get('request_id') == 'plain-request' for v in asks)
 
 
+@pytest.mark.parametrize('offer_first', [False, True])
+def test_bound_offer_matches_any_linked_root(offer_first):
+    bound = card(status='triage', stale=True)
+    other = card(id='t_other', status='running')
+    rows = [bound, other] if offer_first else [other, bound]
+    model = reduce_panel({**bundle(bound), 'tasks': rows, 'requests': [offer()]}, now=NOW, wire=True)
+    asks = model['sections']['needs_you']
+    assert len(asks) == 1
+    assert asks[0]['id'] == 't_abc'
+    assert asks[0]['source'] == 'card'
+    assert asks[0]['request_id'] == 'release-request'
+    assert any(a['kind'] == 'decide' for a in asks[0]['actions'])
+
+
 @pytest.mark.parametrize('flag', [1, 'true'])
 def test_binding_flag_requires_boolean_true(flag):
     model = reduce_panel({**bundle(card(status='triage', stale=True)),
