@@ -20,10 +20,15 @@ Compiler keys include format version, Git-style blob ID **and** SHA-256 of
 fresh source, exact compiler filename, optimization, full Python version,
 implementation/cache tag and explicit compile flags. Code digests recursively
 include all code fields (including nested filenames, constants, line and
-exception tables). Primitive marshal version-zero encoding is used only as a
-canonical encoder; no marshal data is loaded. Frozensets are order-independent.
-Code objects, tuples and Python 3.14 slice constants have distinct type tags;
-compiler keys carry `digest-v2` so older digest encodings cannot be reused.
+exception tables). The v3 digest normalizes the finite compiler constant types,
+then encodes the copied CodeType tree with native marshal version two and hashes
+it once. No copied code or marshal data is loaded or executed. Version two has
+no reference/intern table and preserves float/complex bits; the full interpreter
+build is pinned in the key. Literal tuples, frozensets and Python 3.14 slices
+have disjoint tags, and frozenset members are sorted by their encoded bytes.
+Mutable buffers and unsupported constants are rejected, never marshalled as bytes.
+Compiler keys carry `digest-v3:marshal-v2`, so older digests safely miss until the
+reviewed publisher is updated and a privileged prewarm fills the new keys.
 RECORD keys contain the SHA-256 of the original bytes and parser format version;
 accepted duplicate rows survive so ambiguous ownership remains rejected.
 

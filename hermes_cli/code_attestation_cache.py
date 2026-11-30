@@ -36,39 +36,47 @@ def same(actual, expected):
             tuple(c.co_filename for c in codes(expected)))
 
 
-def _digest(value, memo=None):
-    """The same canonical encoding, reusing identities only within this call.
+_PRIMITIVES = frozenset((str, bytes, int, float, complex, bool, type(None), type(Ellipsis)))
 
-    Retain each identity object with its digest: temporary CodeType field tuples
-    must not die and let later temporaries reuse their ids. No value or verdict
-    survives the top-level call; executed code and fresh source are still hashed.
+
+def _normalize(value, memo):
+    """Tag constants before native serialization; never execute the copied code.
+
+    Marshal v2 encodes every CodeType field without references or intern flags,
+    but cannot encode slices and accepts mutable buffers as bytes. Normalize
+    only the finite compiler constant types, tagging ALL literal tuples so none
+    can impersonate a slice or frozenset. Keep identity owners alive only for
+    this traversal; no value or verdict survives the top-level digest call.
     """
-    if memo is None:
-        memo = {}
+    kind = type(value)
+    if kind in _PRIMITIVES:
+        return value
     identity = id(value)
     cached = memo.get(identity)
     if cached is not None:
         return cached[1]
-    if isinstance(value, CodeType):
-        fields = ('code', value.co_argcount, value.co_posonlyargcount,
-                  value.co_kwonlyargcount, value.co_nlocals, value.co_stacksize,
-                  value.co_flags, value.co_code, value.co_consts, value.co_names,
-                  value.co_varnames, value.co_filename, value.co_name,
-                  value.co_qualname, value.co_firstlineno, value.co_linetable,
-                  value.co_exceptiontable, value.co_freevars, value.co_cellvars)
-        digest = hashlib.sha256(b'code' + _digest(fields, memo)).digest()
-    elif isinstance(value, slice):
-        digest = hashlib.sha256(b'slice' + _digest((value.start, value.stop, value.step), memo)).digest()
-    elif isinstance(value, tuple):
-        digest = hashlib.sha256(b'tuple' + b''.join(_digest(v, memo) for v in value)).digest()
-    elif isinstance(value, frozenset):
-        digest = hashlib.sha256(b'frozenset' + b''.join(sorted(_digest(v, memo) for v in value))).digest()
-    elif type(value) in (str, bytes, int, float, complex, bool, type(None), type(Ellipsis)):
-        digest = hashlib.sha256(type(value).__name__.encode() + b':' + marshal.dumps(value, 0)).digest()
+    if kind is CodeType:
+        result = value.replace(co_consts=tuple(_normalize(v, memo) for v in value.co_consts))
+    elif kind is tuple:
+        result = ('tuple', tuple(_normalize(v, memo) for v in value))
+    elif kind is slice:
+        result = ('slice', _normalize(value.start, memo), _normalize(value.stop, memo),
+                  _normalize(value.step, memo))
+    elif kind is frozenset:
+        # Sort only encoded bytes, never incomparable elements; retain equal-key
+        # NaNs as separate elements rather than collapsing them through a dict.
+        items = (_normalize(v, memo) for v in value)
+        result = ('frozenset', tuple(sorted(items, key=lambda item: marshal.dumps(item, 2))))
     else:
         raise ValueError('uncacheable constant')
-    memo[identity] = (value, digest)
-    return digest
+    memo[identity] = (value, result)
+    return result
+
+
+def _digest(value):
+    # Version 2 retains floating-point bits but has no reference/intern table.
+    # This is encoding only: no marshal.loads or execution of normalized code.
+    return hashlib.sha256(b'code-normalized-marshal-v2:' + marshal.dumps(_normalize(value, {}), 2)).digest()
 
 
 def code_digest(code):
@@ -79,7 +87,7 @@ def compiler_key(source, filename, optimize=None):
     blob = hashlib.sha1(b'blob ' + str(len(source)).encode() + b'\0' + source).hexdigest()
     return ['code', VERSION, blob, hashlib.sha256(source).hexdigest(), filename,
             sys.flags.optimize if optimize is None else optimize, sys.version,
-            sys.implementation.name, sys.implementation.cache_tag, 'exec:flags=0:dont_inherit:digest-v2']
+            sys.implementation.name, sys.implementation.cache_tag, 'exec:flags=0:dont_inherit:digest-v3:marshal-v2']
 
 
 def _name(key):
