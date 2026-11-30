@@ -409,3 +409,56 @@ def test_other_asks_still_hold_the_card(live, variant):
     out = tool.apply({"task_id": tid})
     assert not out["ok"] and "human_action_required" in out["message"], out
     assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before
+
+
+def _filed_by_real_writer(conn, tid, how, prior_kind=None):
+    """File the Release offer through the home's real writers, which stamp block_kind='needs_input'."""
+    from hermes_cli import kanban_release_offer as offers, kanban_stranded_park as stranded
+    if prior_kind:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET block_kind=? WHERE id=?", (prior_kind, tid))
+    if how == "offer":
+        done = offers._file(conn, tid, code=None, gateway="hub")
+        assert not isinstance(done, Exception) and done["outcome"] == "offered", done
+    else:
+        row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+        assert stranded._escalate(conn, row, None, now=9999999999, age=999999, defer=0, desk=None,
+                                  contained=False, human_only="allowance_exhausted")
+    kind = conn.execute("SELECT block_kind FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    assert kind == ("needs_input" if how == "offer" or prior_kind else None), kind
+    assert conn.execute("SELECT human_request FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("how,prior", [("offer", None), ("offer", "dependency"), ("sweep", None),
+                                       ("sweep", "dependency"), ("sweep", "transient")])
+def test_offer_filed_by_the_real_writers_is_released_by_typed_release(live, how, prior):
+    conn, _, _, tid, _ = live
+    _filed_by_real_writer(conn, tid, how, prior)
+    out = json.loads(tool.handle({"task_id": tid}))
+    assert out["ok"], out
+    assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("variant", ["capability", "digest_mismatch", "agent_ask_needs_input", "bare_needs_input"])
+def test_needs_input_kind_alone_never_releases(live, variant):
+    conn, _, _, tid, _ = live
+    if variant == "bare_needs_input":
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET block_kind='needs_input' WHERE id=?", (tid,))
+    elif variant == "agent_ask_needs_input":
+        _stored_ask(conn, tid, {"action": "Insert the security key."})
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET block_kind='needs_input' WHERE id=?", (tid,))
+    else:
+        _filed_by_real_writer(conn, tid, "offer")
+        with kb.write_txn(conn):
+            if variant == "capability":
+                conn.execute("UPDATE tasks SET block_kind='capability' WHERE id=?", (tid,))
+            else:  # the stored ask is rewritten after the home filed it: its recorded digest no longer matches
+                ask = json.loads(conn.execute("SELECT human_request FROM tasks WHERE id=?", (tid,)).fetchone()[0])
+                ask["action"] += " Also wire the money."
+                conn.execute("UPDATE tasks SET human_request=? WHERE id=?", (json.dumps(ask), tid))
+    before = fixtures.written(conn, tid)
+    out = tool.apply({"task_id": tid})
+    assert not out["ok"] and "human_action_required" in out["message"], out
+    assert kb.get_task(conn, tid).status == "triage" and fixtures.written(conn, tid) == before

@@ -166,7 +166,9 @@ def ordinary(conn, task, episode):
     """Classify actual stop, annotation and receipt formats; unknowns stay held."""
     from hermes_cli import kanban_release as legacy, kanban_scope_renewal as renewal
     row = conn.execute("SELECT human_request, block_kind FROM tasks WHERE id=?", (task,)).fetchone()
-    if row[1] in {"needs_input", "capability"} or (row[0] and not _release_offer(conn, task, row[0])):
+    # needs_input is the kind the offer's own filing sets (kanban_release_offer._file, the sweep's _escalate/_refile),
+    # so it holds the card only when the stored ask is not this home's Release offer; capability always holds.
+    if row[1] == "capability" or ((row[0] or row[1] == "needs_input") and not _release_offer(conn, task, row[0])):
         raise ValueError("human_action_required: release does not answer a human ask or supply credentials/physical action")
     # scope_evidence deliberately excludes capability/decision/unknown causes.
     # An empty scope set is therefore NOT evidence of an ordinary budget stop.
