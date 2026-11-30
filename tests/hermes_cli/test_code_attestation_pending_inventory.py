@@ -8,8 +8,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# No ledger method is replaced: real enqueue/index, byte compilation and readers.
-# Isolated children leave codec and Unicode-name registry lookups naturally cold.
+# Consumer regressions use real enqueue/index, byte compilation and readers.
+# Isolated children leave codec and Unicode-name registry lookups naturally cold;
+# later recursion/pacing seam tests explicitly instrument their interleavings.
 SETUP = r'''
 import sys, os, json, threading, time
 from pathlib import Path
@@ -41,6 +42,23 @@ if operand == 'codec':
     assert name not in sys.modules
     import encodings.cp1252 as original
     executed_source = source
+elif operand == 'multibyte':
+    name = 'encodings.shift_jis'
+    source = '# coding: shift_jis\nx = "日本"\n'
+    raw = source.encode('shift_jis')
+    original = sys.modules[name]
+    executed_source = source
+elif operand == 'custom':
+    import codecs as original
+    name = 'codecs'
+    source = '# coding: pending_probe_codec\nx = "café"\n'
+    raw = source.encode('latin-1')
+    executed_source = source
+    def search_codec(encoding):
+        if encoding == 'pending_probe_codec':
+            return original.CodecInfo(name=encoding, encode=original.latin_1_encode,
+                                      decode=original.latin_1_decode)
+    original.register(search_codec)
 else:
     name = 'unicodedata'
     source = "x = '\\N{LATIN SMALL LETTER A}'\n"
@@ -150,7 +168,7 @@ print(json.dumps({'hits': hits, 'error': error}))
     assert result['hits'] == []
 
 
-@pytest.mark.parametrize('operand', ['codec', 'unicode'])
+@pytest.mark.parametrize('operand', ['codec', 'unicode', 'multibyte', 'custom'])
 def test_healthy_pending_encoded_comparison_preserves_receipts(tmp_path, operand):
     _run(tmp_path, operand, 'settle', r'''
 consume()
@@ -268,6 +286,131 @@ assert list(a._pending) == [second]
 assert second[1] is second_payload and not second[2]
 assert a._pending_index[id(second_code)] is second
 print(json.dumps({'units': len(a._units), 'pending': len(a._pending)}))
+''')
+
+
+def test_completed_step_dequeues_without_another_iteration(tmp_path):
+    _run(tmp_path, 'codec', 'entry', r'''
+with a._lock:
+    ordinary.settle_next(a)
+assert not a._pending and entry[2] and entry[1] is None
+assert not a._pending_index and len(a._units) == 1
+print(json.dumps({'units': len(a._units)}))
+''')
+
+
+@pytest.mark.parametrize('drain_all', [False, True])
+def test_reentrant_step_cannot_remove_the_next_execution(tmp_path, drain_all):
+    _run(tmp_path, 'codec', 'entry', 'drain_all = ' + repr(drain_all) + r'''
+second_code = compile('x = 2\n', str(root / 'second.py'), 'exec')
+a._defer(second_code, None)
+second = a._pending[1]
+observe = a._observe
+def interleave(*args):
+    a._observe = observe
+    observe(*args)
+    if drain_all:
+        a._settle()
+    else:
+        ordinary.settle_next(a)  # retire the already-settled current head
+        assert a._pending[0] is second
+a._observe = interleave
+with a._lock:
+    ordinary.settle_next(a)
+assert entry[2] and len(a._units) == 1
+if drain_all:
+    assert not a._pending
+else:
+    assert list(a._pending) == [second] and not second[2]
+    assert a._pending_index[id(second_code)] is second
+print(json.dumps({'pending': len(a._pending)}))
+''')
+
+
+@pytest.mark.parametrize('reason', ['foreign_argument', 'foreign_ledger', 'stopping'])
+def test_background_ineligible_owner_never_consumes(tmp_path, reason):
+    _run(tmp_path, 'codec', 'entry', 'reason = ' + repr(reason) + r'''
+a._demand.set()
+pid = a._pid
+if reason == 'foreign_argument':
+    pid += 1
+    a._pid = pid
+    a._stopping = False
+elif reason == 'foreign_ledger':
+    a._pid += 1
+    a._stopping = False
+before = ordinary.settle_next
+calls = []
+def record(*args, **kw):
+    calls.append(True)
+    return before(*args, **kw)
+ordinary.settle_next = record
+a._settler = object()
+a._settle_slowly(pid)
+assert not calls and a._settler is None and not a._demand.is_set()
+assert list(a._pending) == [entry] and not entry[2] and entry[1] is payload
+print(json.dumps({'calls': calls}))
+''')
+
+
+@pytest.mark.parametrize('demanded', [False, True])
+def test_background_pacing_and_empty_queue_do_not_retry(tmp_path, demanded):
+    _run(tmp_path, 'codec', 'entry', 'demanded = ' + repr(demanded) + r'''
+a._stopping = False
+ca.SETTLE_DELAY = 0
+if demanded:
+    a._demand.set()
+steps, sleeps = [], []
+before = ordinary.settle_next
+def record(*args, **kw):
+    steps.append(True)
+    return before(*args, **kw)
+ordinary.settle_next = record
+ordinary.sleep = lambda seconds: sleeps.append(seconds)
+a._settler = object()
+a._settle_slowly(a._pid)
+assert len(steps) == 1, steps
+assert len(sleeps) == (0 if demanded else 1), sleeps
+assert not a._pending and len(a._units) == 1
+assert a._settler is None and not a._demand.is_set()
+print(json.dumps({'steps': len(steps), 'sleeps': len(sleeps)}))
+''')
+
+
+@pytest.mark.parametrize('exception', ['KeyboardInterrupt', 'SystemExit'])
+@pytest.mark.parametrize('stage', ['preflight', 'comparison'])
+@pytest.mark.parametrize('background', [False, True])
+def test_interrupted_settlement_keeps_correct_custody(tmp_path, exception, stage, background):
+    _run(tmp_path, 'codec', 'entry', f'fault = {exception}\nstage = {stage!r}\nbackground = {background!r}\n' + r'''
+def interrupt(*args, **kw):
+    raise fault('fixture interruption')
+if stage == 'preflight':
+    ordinary._strict_cut = interrupt
+else:
+    a._observe = interrupt
+a._demand.set()
+a._settler = object()
+a._stopping = False
+try:
+    if background:
+        a._settle_slowly(a._pid)
+    else:
+        with a._lock:
+            ordinary.settle_next(a)
+except fault:
+    pass
+else:
+    raise AssertionError('interruption swallowed')
+if stage == 'preflight':
+    assert list(a._pending) == [entry] and not entry[2] and entry[1] is payload
+    assert a._pending_index[id(code)] is entry and not a._unknown
+else:
+    assert not a._pending and entry[2] and entry[1] is None
+    assert not a._pending_index and not a._tls.busy
+    assert a._unknown == {'audit-error:' + fault.__name__}
+if background:
+    assert a._settler is None and not a._demand.is_set()
+print(json.dumps({'stage': stage, 'background': background}))
 ''')
 
 

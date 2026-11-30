@@ -113,6 +113,48 @@ def test_failed_poisoned_b_preserves_a_pages(opaque_runtime, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_pending_b_refusal_preserves_a_and_quiet_unreadability(opaque_runtime):
+    from collections import deque
+    import threading
+    from gateway import quiet_control
+    runtime, cut = opaque_runtime
+    a = runtime[2]
+    a._pending, a._pending_index, a._known = deque(), {}, {}
+    a._tls, a._demand = threading.local(), threading.Event()
+    a._stopping, a._settler = True, None
+    a.defer_comparisons()
+    quiet = object.__new__(quiet_control.QuietControl)
+    quiet._runner = SimpleNamespace(_quiet_code=a)
+
+    async def scenario():
+        server, control, params = await helpers.start(runtime)
+        try:
+            first = await helpers.ask(runtime, params)
+            assert first['ok'] and first['result']['complete'], first
+            summary = first['result']
+            before = await helpers.ask(runtime, helpers.page_params(summary, section='metadata'))
+            code = compile('x = 1', str(a.core_root / 'pending.py'), 'exec')
+            a._defer(code, None)
+            entry, payload = a._pending[0], a._pending[0][1]
+            assert quiet._code_unknowns(inventory=False)[0] == {'code:unreadable'}
+            cut['opaque'] = Hostile()
+            failed = await helpers.ask(runtime, params)
+            assert not failed['result']['complete'], failed
+            assert list(a._pending) == [entry] and not entry[2] and entry[1] is payload
+            assert a._pending_index[id(code)] is entry
+            cut.clear()
+            assert quiet._code_unknowns(inventory=True)[0] == {'code:unreadable'}
+            assert quiet._code_unknowns(inventory=False)[0] == {'code:unreadable'}
+            after = await helpers.ask(runtime, helpers.page_params(summary, section='metadata'))
+            assert before['ok'] and after['ok']
+            for key in ('entries', 'sections', 'incomplete', 'captured', 'snapshot_id'):
+                assert after['result'][key] == before['result'][key]
+            assert len(control._snapshots) == 1
+        finally:
+            await server.stop()
+    asyncio.run(scenario())
+
+
 def test_successful_b_has_new_frozen_result_without_mutating_a(opaque_runtime):
     runtime, cut = opaque_runtime
     async def scenario():

@@ -39,6 +39,15 @@ def test_supported_whole_inventory_preserves_retained_map_and_identity(diagnosti
     assert probe['fixture_head'] == route_helpers._git(diagnostic_core, 'rev-parse', 'HEAD').strip()
 
 
+@pytest.mark.live_system_guard_bypass
+def test_supported_cold_deferral_import_is_audited_before_lock_and_opt_in(diagnostic_core, tmp_path):
+    probe = route_helpers.run_stub(tmp_path, Path(sys.executable), route_helpers.current_script(diagnostic_core),
+                                   extra_env={'INVENTORY_PROBE_MODE': 'defer_cold'})
+    assert probe['mode'] == 'defer_cold' and probe['route']['route'] == 'managed-stub'
+    assert probe['lock_states'] == [[False, False]] and probe['receipts'] > 0
+    assert probe['fixture_head'] == route_helpers._git(diagnostic_core, 'rev-parse', 'HEAD').strip()
+
+
 def _supported_socket_probe(diagnostic_core, tmp_path, mode):
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
