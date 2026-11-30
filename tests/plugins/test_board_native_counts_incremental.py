@@ -53,10 +53,10 @@ def test_repeated_capture_passes_the_prior_and_matches_a_full_read(shadow_board,
 
     monkeypatch.setattr(api.board_counts, 'open_ro', traced)
     first = _counts(api)
-    assert any(sql == 'SELECT id, status FROM tasks' for sql in statements)
+    assert any('FROM tasks GROUP BY status' in sql for sql in statements)
     statements.clear()
     second = _counts(api)
-    assert not any(sql == 'SELECT id, status FROM tasks' for sql in statements)
+    assert not any('FROM tasks GROUP BY status' in sql for sql in statements)
     assert prevs[0] is None and all(p is not None for p in prevs[1:]) and len(prevs) >= 2
     native._COUNTS.clear()
     assert _counts(api) == first == second

@@ -6,14 +6,16 @@ fresh guarded connection. The last counts per board file are kept, keyed on
 commit key on a legacy board without one). An unchanged board costs the key read on a
 retained connection and opens nothing. There is no timer: the key alone decides.
 
-A changed board is updated per task, not re-counted. The entry keeps each task's status
-and the P2 cursor it was read at. The next read takes ``changed_since`` and the status
-of only those tasks in ONE snapshot, then moves each one between buckets. The whole
-table is read only when the cursor declines (FULL: first read, new file or WAL
-generation, schema change, an older writer's trigger) or more than ``DELTA_MAX`` tasks
-moved. A legacy board (no cursor) keeps the exact ``GROUP BY status`` read.
-[daveey] card E stage7 (t_01a1d59e5543daa1): the whole-table count of a changed board
-grew 1.51x from 1k to 20k tasks on a 440 MB WAL.
+A changed board is updated per task, not re-counted. The entry keeps native SQLite
+statuses and the P2 cursor it was read at. FULL uses an exact aggregate and copies
+id/status inside SQLite into a private memory source; no per-task Python rows cross
+the read boundary. Deltas read only changed tasks' prior/current statuses in ONE
+snapshot. No board handle or transaction is retained in the status source.
+The whole table is read only when the cursor declines (first read, new file or WAL
+generation, schema change, an older writer's trigger), or more than DELTA_MAX tasks
+moved. Dirty-ID enumeration itself is bounded. Legacy boards retain exact GROUP BY.
+[daveey] t_01a22ab33f5dde0a preserves the P2 changed-read scaling contract; replacing
+all changed reads with GROUP BY regressed at 200k tasks (rejected PR #4898).
 """
 from collections import OrderedDict
 from contextlib import closing
@@ -31,62 +33,68 @@ DELTA_MAX = 512  # more changed tasks than this re-reads the board in full
 _CHUNK = 500  # ids per IN list (below SQLite's default 999 host parameters)
 
 _lock = threading.Lock()
-# path -> (key, counts, state); state is None (legacy board) or (cursor, {task id: status})
+# path -> (key, counts, state); state is None (legacy board) or (cursor, private native statuses)
 _cached: "OrderedDict[str, tuple[tuple, dict[str, int], Optional[tuple]]]" = OrderedDict()
 _path_locks: dict[str, threading.Lock] = {}
 
 
-def _tally(statuses: dict) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for status in statuses.values():
-        out[status] = out.get(status, 0) + 1
-    return out
+def _delta(conn, prev, changed):
+    counts, state = prev
+    counts = dict(counts)
+    source = state[1]
+    source.attach(conn)
+    ids = list(changed)
+    for i in range(0, len(ids), _CHUNK):
+        part = ids[i:i + _CHUNK]
+        placeholders = ','.join('?' * len(part))
+        before = dict(source.before(conn, placeholders, part))
+        now = dict(conn.execute(
+            f"SELECT id, status FROM tasks WHERE id IN ({placeholders})", part))
+        for status in before.values():
+            left = counts[status] - 1
+            if left:
+                counts[status] = left
+            else:
+                del counts[status]
+        for status in now.values():
+            counts[status] = counts.get(status, 0) + 1
+        source.replace(conn, placeholders, part, now)
+    return counts, source
 
 
 def _query(path, prev: Optional[tuple] = None) -> tuple[dict[str, int], Optional[tuple]]:
-    """``(counts, state)`` of ``path``. ``prev`` is the last ``(counts, state)`` or None.
+    """Counts, P2 cursor and private native statuses from one guarded snapshot.
 
-    Cursor, changed ids and their statuses come from one read snapshot. The caller holds
-    the board's path lock and has unpublished ``prev``: its statuses map is updated in
-    place, and only after every read succeeded.
+    Only the private attached memory database is writable. Committing publishes
+    its status changes; closing releases the board snapshot on success or failure.
+    The caller unpublishes prev before entering, so failure cannot reuse it.
     """
+    from plugins.kanban.dashboard.board_count_status import StatusSource
+
     with closing(open_ro(path)) as conn:
-        if conn.in_transaction:  # never hold an older snapshot than this read's own
+        if conn.in_transaction:
             conn.rollback()
         conn.execute("BEGIN")
         try:
             prev_state = prev[1] if prev is not None else None
             changed, cursor = kanban_task_change.changed_since(
-                conn, prev_state[0] if prev_state is not None else None)
-            if cursor is None:  # legacy board or an unobservable file identity: the exact count
+                conn, prev_state[0] if prev_state is not None else None, limit=DELTA_MAX)
+            if cursor is None:
                 return {status: int(n) for status, n in conn.execute(
                     "SELECT status, COUNT(*) FROM tasks GROUP BY status")}, None
-            if prev is None or prev_state is None or not isinstance(changed, frozenset) \
-                    or len(changed) > DELTA_MAX:  # FULL, or no retained statuses to move
-                statuses = dict(conn.execute("SELECT id, status FROM tasks"))
-                return _tally(statuses), (cursor, statuses)
-            ids = list(changed)
-            now: dict = {}
-            for i in range(0, len(ids), _CHUNK):
-                part = ids[i:i + _CHUNK]
-                now.update(conn.execute(
-                    f"SELECT id, status FROM tasks WHERE id IN ({','.join('?' * len(part))})", part))
+            if prev_state is None or not isinstance(changed, frozenset):
+                counts = {status: int(n) for status, n in conn.execute(
+                    "SELECT status, COUNT(*) FROM tasks GROUP BY status")}
+                source = StatusSource()
+                source.attach(conn)
+                source.build(conn)
+            else:
+                counts, source = _delta(conn, prev, changed)
+            conn.commit()
+            return counts, (cursor, source)
         finally:
             if conn.in_transaction:
                 conn.rollback()
-    counts, statuses = dict(prev[0]), prev_state[1]
-    for tid in ids:
-        if tid in statuses:
-            before = statuses.pop(tid)
-            left = counts.get(before, 0) - 1
-            if left > 0:
-                counts[before] = left
-            else:
-                counts.pop(before, None)
-        if tid in now:  # absent: deleted
-            after = statuses[tid] = now[tid]
-            counts[after] = counts.get(after, 0) + 1
-    return counts, (cursor, statuses)
 
 
 def _path_lock(key: str) -> threading.Lock:
@@ -100,8 +108,9 @@ def _path_lock(key: str) -> threading.Lock:
 def board_counts(slug: str) -> dict[str, int]:
     """Read existing tasks.status, including legacy boards; never create a store.
 
-    Use the generation-guarded query-only connection, including its missing WAL
-    sidecar fallback. Writer connect still owns integrity checks and migrations.
+    Use the generation-guarded board connection, including its missing WAL
+    sidecar fallback. Private-memory writes use an independent authorizer that
+    denies writes to the board or temp schema. Writers still own migrations.
     The key is read before the query, so a commit that lands during the query
     is read again next time. An unobservable board (key None) and a failed
     query store nothing. A hit returns a copy: callers mutate and serialize it.
