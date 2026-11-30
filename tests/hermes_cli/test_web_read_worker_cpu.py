@@ -70,9 +70,73 @@ async def test_worker_scope_cpu_followers_and_cancelled_caller(monkeypatch, fail
     assert observed[0][1][1]['id'] == 'a' * 32  # actual anyio propagation, not assumed
     assert all(r['id'] == 'a' * 32 for r in worker)
     assert 'PRIVATE' not in json.dumps(sink.rows)
-    assert reads._read_trace.get() is None
-    from anyio.to_thread import run_sync
-    assert await run_sync(reads._read_trace.get) is None
+
+
+@pytest.mark.asyncio
+async def test_nested_phase_exception_ends_spans_in_real_worker(monkeypatch):
+    sink = Sink()
+    samples = iter([101, 202, 303, 404, 505, 606])
+    monkeypatch.setattr(reads, 'thread_cpu_ns', lambda: next(samples))
+    observed_tids = []
+
+    def function():
+        observed_tids.append(threading.get_native_id())
+        with reads.read_phase('live_rows'):
+            with reads.read_phase('live_build'):
+                raise RuntimeError('PRIVATE_PHASE_ERROR')
+
+    token = stages._request_trace.set((sink, {'id': 'a' * 32}))
+    try:
+        with pytest.raises(RuntimeError, match='PRIVATE_PHASE_ERROR'):
+            await coalesced_read(function)()
+    finally:
+        stages._request_trace.reset(token)
+    worker = [r for r in sink.rows if 'thread_cpu_ns' in r]
+    assert [(r['stage'], r.get('phase')) for r in worker] == [
+        ('read_worker_start', None),
+        ('read_phase_start', 'live_rows'),
+        ('read_phase_start', 'live_build'),
+        ('read_phase_end', 'live_build'),
+        ('read_phase_end', 'live_rows'),
+        ('read_worker_end', None),
+    ]
+    assert [r['thread_cpu_ns'] for r in worker] == [101, 202, 303, 404, 505, 606]
+    assert {r['native_tid'] for r in worker} == {observed_tids[0]}
+    assert len({r['read_id'] for r in sink.rows}) == 1
+    assert all(r['id'] == 'a' * 32 for r in sink.rows)
+    assert 'PRIVATE' not in json.dumps(sink.rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fail', [False, True])
+async def test_worker_restores_scope_in_noncopying_runner(fail):
+    # This controlled runner intentionally does not copy ContextVars; unlike
+    # anyio's real worker context, its caller can observe a missing reset.
+    sink = Sink()
+    outer = reads.ReadTrace()
+    outer_token = reads._read_trace.set(outer)
+    request_token = stages._request_trace.set((sink, {'id': 'a' * 32}))
+    trace = reads.ReadTrace()
+
+    async def runner(function):
+        return function()
+
+    def function():
+        assert reads._read_trace.get() is trace
+        if fail:
+            raise RuntimeError('controlled error')
+        return 7
+
+    try:
+        if fail:
+            with pytest.raises(RuntimeError, match='controlled error'):
+                await trace.run(runner, function)
+        else:
+            assert await trace.run(runner, function) == 7
+        assert reads._read_trace.get() is outer
+    finally:
+        stages._request_trace.reset(request_token)
+        reads._read_trace.reset(outer_token)
 
 
 @pytest.mark.asyncio
