@@ -52,3 +52,40 @@ async def test_the_park_reason_never_creates_the_store(tmp_path, monkeypatch):
         await run_runtime._build_profile_authority(_runner(RecoverableHandleCache()), 'worker', home, register=False)
     assert 'is unavailable' in str(exc.value)
     assert not (home / 'state.db').exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('launch', [True, False], ids=['launch', 'secondary'])
+@pytest.mark.parametrize('cancelled', [False, True], ids=['init-error', 'cancelled'])
+async def test_authority_initialization_failure_preserves_original(tmp_path, monkeypatch, launch, cancelled):
+    import asyncio
+
+    from gateway import session_authority
+    from gateway.session_authorities import SessionAuthorities
+
+    launch_home = tmp_path.resolve()
+    home = launch_home if launch else (launch_home / 'profiles' / 'worker').resolve()
+    monkeypatch.setenv('HERMES_HOME', str(launch_home))
+    registry = SessionAuthorities(launch_home)
+    runner = SimpleNamespace(
+        session_authorities=registry,
+        session_runtime_descriptor={'instance_id': 'owner'},
+    )
+    db = SimpleNamespace(db_path=home / 'state.db')
+    monkeypatch.setattr(run_runtime, 'open_profile_store', lambda *_args: db)
+    original = asyncio.CancelledError('init cancelled') if cancelled else AttributeError('_read_pool')
+
+    async def fail(*_args, **_kwargs):
+        raise original
+
+    monkeypatch.setattr(session_authority, 'initialize_session_authority', fail)
+    with pytest.raises(type(original)) as exc:
+        await run_runtime._build_profile_authority(runner, 'worker', home, register=False)
+    assert exc.value is original
+    assert (home in registry) is launch
+    if launch:
+        assert registry.launch is None
+        with pytest.raises(RuntimeError, match='launch session authority cannot be removed'):
+            registry.remove(home)
+    else:
+        assert registry.starting_homes() == []
