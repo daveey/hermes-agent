@@ -152,7 +152,7 @@ class SessionsFactRoutes:
     def response(self, name, selector):
         # The legacy reader's span never runs in facts mode: account the read replacing it.
         # `runs` counts reads, not HTTP requests: a cold request reads twice (one fallback).
-        with _la.pass_(f"route/profiles.{name}.facts") as accounted:
+        with _la.pass_(f"route/profiles.{name}.facts", request=True) as accounted:
             touch = getattr(self._handle, 'touch', None)
             if touch is not None:
                 touch(name, selector)  # Optional owner-memory LRU hint, never source I/O.

@@ -51,7 +51,7 @@ def _handle_admitted_request(req: dict) -> dict | None:
 
     token = _current_rpc_method.set(method)
     try:
-        with loop_accounting.pass_(f"rpc/{method}"):
+        with loop_accounting.pass_(f"rpc/{method}", request=True):
             response = fn(rid, params)
     except ProfileUnavailableError as exc:
         return _err(rid, 4064, str(exc))

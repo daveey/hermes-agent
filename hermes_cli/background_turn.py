@@ -25,8 +25,8 @@ The turn is a scheduling hint, never a correctness lock, and it fails open:
   a subprocess or the network therefore never stops the other producers for longer than about two
   ``STALL_S``. A holder kept off the GIL by request threads can look blocked too; the cost is one more
   producer running beside it, which is today's behaviour.
-* **Bounded wait.** A waiter never waits longer than ``MAX_WAIT_S``; it then runs without the turn
-  (today's behaviour). This is also the only release where thread CPU is not readable (macOS).
+* **Bounded wait.** A pass never waits longer than ``MAX_WAIT_S`` in all; it then runs the rest of the pass
+  without the turn (today's behaviour). This is also the only release where thread CPU is not readable (macOS).
 * **Requests are never gated**, nor is anything on an event-loop thread.
 
 Off until :func:`configure` enables it (``loop_accounting.start`` does, for the gateway, ``serve`` and the
@@ -87,6 +87,13 @@ class _Turn:
         began = _perf()
         try:
             return self._wait(entry, began)
+        except BaseException:  # an interrupt must not strand the entry (or a turn already handed to it)
+            with self.mu:
+                if entry in self.queue:
+                    self.queue.remove(entry)
+                elif self.owner == me:
+                    self._handoff()
+            raise
         finally:
             waited = _perf() - began
             with self.mu:
@@ -151,18 +158,19 @@ class _Turn:
         else:
             self.owner = None
 
-    def checkpoint(self) -> None:
-        """Let a waiter run when this thread has had its quantum, or lost the turn while blocked."""
+    def checkpoint(self) -> bool:
+        """Let a waiter run when this thread has had its quantum, or lost the turn while blocked.
+        False when the re-queue timed out (this thread then runs without the turn)."""
         me = _ident()
         if self.owner == me and (not self.queue or _perf() - self.since < QUANTUM_S):
-            return  # lock-free fast path: a stale read only delays the yield to the next checkpoint
+            return True  # lock-free fast path: a stale read only delays the yield to the next checkpoint
         with self.mu:
             if self.owner == me:
                 if not self.queue or _perf() - self.since < QUANTUM_S:
-                    return
+                    return True
                 self.stats["yields"] += 1
                 self._handoff()
-        self.acquire()
+        return self.acquire()
 
 
 def _thread_cpu(tid: int) -> Optional[float]:
@@ -196,9 +204,11 @@ def enter() -> bool:
     if not _state["enabled"]:
         return False
     depth = getattr(_local, "depth", 0)
-    _local.depth = depth + 1
     if depth == 0:
-        _turn.acquire()
+        # An exception from the wait leaves the queue and the depth as they were.
+        # False: the bounded wait elapsed, so the rest of this pass runs without the turn.
+        _local.ungated = not _turn.acquire()
+    _local.depth = depth + 1
     return True
 
 
@@ -211,8 +221,9 @@ def leave() -> None:
 
 def checkpoint() -> None:
     """Yield the turn to a waiter if due. A no-op off a gated pass; safe anywhere in a background pass."""
-    if getattr(_local, "depth", 0) > 0:
-        _turn.checkpoint()
+    if getattr(_local, "depth", 0) > 0 and not getattr(_local, "ungated", False):
+        if not _turn.checkpoint():
+            _local.ungated = True  # MAX_WAIT_S bounds the whole pass, not each nested boundary
 
 
 @contextlib.contextmanager

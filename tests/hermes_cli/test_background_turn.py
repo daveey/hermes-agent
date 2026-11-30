@@ -270,7 +270,8 @@ def test_pass_error_releases_the_turn_and_wall_excludes_the_wait():
 
 def test_start_enables_turns_for_a_long_lived_role_and_config_keeps_them_off(monkeypatch):
     bt.configure(False)
-    settings = {"enabled": False}  # no snapshot writer in this test
+    settings = {"enabled": True}
+    monkeypatch.setattr(la, "_writer", lambda stop, period: None)  # no snapshot writer in this test
     monkeypatch.setattr(la, "_setting", lambda key, default: settings.get(key, default))
     la.start("serve")
     assert bt.enabled() is True
@@ -280,6 +281,105 @@ def test_start_enables_turns_for_a_long_lived_role_and_config_keeps_them_off(mon
     la.start("serve")
     assert bt.enabled() is False
     la.stop()
+
+
+def _hold(done, held):
+    with la.pass_("holder"):
+        held.set()
+        done.wait(10)
+
+
+def test_request_pass_on_a_plain_thread_is_never_gated():
+    """tui stdio inline RPCs run on the stdin reader thread: no scope, no loop, still a request."""
+    done, held, waited = threading.Event(), threading.Event(), {}
+    threads = _spawn(lambda: _hold(done, held))
+    assert held.wait(5)
+
+    def reader():
+        t0 = time.monotonic()
+        with la.pass_("rpc/session.list", request=True):
+            waited["s"] = time.monotonic() - t0
+
+    request = _spawn(reader)
+    request[0].join(2)  # gated, it would stay queued behind the holder until ``done``
+    finished = not request[0].is_alive()
+    done.set()
+    _join(threads + request)
+    assert finished and waited["s"] < 0.1, waited
+    assert bt.snapshot()["waits"] == 0
+
+
+def test_rpc_dispatch_and_fact_route_passes_are_marked_as_requests():
+    import inspect
+
+    from hermes_cli import sessions_fact_routes
+    from tui_gateway import rpc_dispatch
+
+    assert 'pass_(f"rpc/{method}", request=True)' in inspect.getsource(rpc_dispatch)
+    assert 'facts", request=True)' in inspect.getsource(sessions_fact_routes)
+
+
+def test_timeout_bounds_the_whole_pass_not_each_nested_boundary(monkeypatch):
+    monkeypatch.setattr(bt, "MAX_WAIT_S", 0.15)
+    monkeypatch.setattr(bt, "QUANTUM_S", 0.0)
+    monkeypatch.setattr(bt, "_thread_cpu", lambda tid: None)
+    done, held, took = threading.Event(), threading.Event(), {}
+    threads = _spawn(lambda: _hold(done, held))
+    assert held.wait(5)
+
+    def waiter():
+        t0 = time.monotonic()
+        with la.pass_("outer"):
+            for _ in range(3):
+                with la.pass_("inner"):
+                    pass
+        took["s"] = time.monotonic() - t0
+        done.set()
+
+    threads += _spawn(waiter)
+    _join(threads)
+    assert took["s"] < 0.15 + 0.1, took  # one timeout, not one per nested boundary
+    assert bt.snapshot()["timeouts"] == 1
+
+
+def test_interrupted_wait_strands_no_queue_entry_and_no_depth(monkeypatch):
+    done, held = threading.Event(), threading.Event()
+    threads = _spawn(lambda: _hold(done, held))
+    assert held.wait(5)
+
+    class Boom(BaseException):
+        pass
+
+    def boom(self, timeout=None):
+        raise Boom
+
+    monkeypatch.setattr(threading.Event, "wait", boom)
+    with pytest.raises(Boom):
+        bt.enter()
+    monkeypatch.undo()
+    assert bt.snapshot()["queued"] == 0
+    assert getattr(bt._local, "depth", 0) == 0
+    done.set()
+    _join(threads)
+    assert bt.snapshot()["held"] is False
+    with la.pass_("after"):  # a later pass takes the turn at once
+        assert bt.snapshot()["held"] is True
+
+
+def test_start_without_executor_scopes_takes_no_turns(monkeypatch):
+    bt.configure(False)
+    settings = {"enabled": True, "scopes": False}
+    monkeypatch.setattr(la, "_setting", lambda key, default: settings.get(key, default))
+    monkeypatch.setattr(la, "_writer", lambda stop, period: None)
+    la.start("serve")
+    try:
+        assert bt.enabled() is False
+        settings["scopes"] = True
+        la.stop()
+        la.start("serve")
+        assert bt.enabled() is True
+    finally:
+        la.stop()
 
 
 def test_snapshot_carries_turn_counters():

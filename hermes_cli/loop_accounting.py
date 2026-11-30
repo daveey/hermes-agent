@@ -228,12 +228,13 @@ class Pass:
     """One accounted pass (a context manager); see the module docstring. Mark the outcome with
     :meth:`skip`, :meth:`change`, :meth:`fallback` and :meth:`rows` at any point before it exits."""
 
-    __slots__ = ("_c0", "_gen", "_outer", "_tid", "_turn", "_w0", "changed", "fell_back", "name", "nrows",
+    __slots__ = ("_c0", "_gen", "_outer", "_request", "_tid", "_turn", "_w0", "changed", "fell_back", "name", "nrows",
                  "skipped")
 
     def __init__(self, name: str, skipped: bool = False, changed: Optional[bool] = None, fallback: bool = False,
-                 rows: Optional[int] = None) -> None:
+                 rows: Optional[int] = None, request: bool = False) -> None:
         self.name = name
+        self._request = request
         self.skipped = skipped
         self.changed = changed
         self.fell_back = fallback
@@ -259,7 +260,7 @@ class Pass:
         self._turn = False
         if depth:
             background_turn.checkpoint()
-        elif background_turn.enabled() and _background_thread():
+        elif not self._request and background_turn.enabled() and _background_thread():
             self._turn = background_turn.enter()
         _local.depth = depth + 1
         self._outer = depth == 0
@@ -324,9 +325,10 @@ def _background_thread() -> bool:
 
 
 def pass_(name: str, *, skipped: bool = False, changed: Optional[bool] = None, fallback: bool = False,
-          rows: Optional[int] = None) -> Pass:
-    """A context manager accounting one pass of ``name``."""
-    return Pass(name, skipped, changed, fallback, rows)
+          rows: Optional[int] = None, request: bool = False) -> Pass:
+    """A context manager accounting one pass of ``name``. ``request=True`` marks a pass that serves a
+    request (an RPC, a route): it never waits for a background turn, whatever thread it runs on."""
+    return Pass(name, skipped, changed, fallback, rows, request)
 
 
 def record(name: str, *, cpu_s: float = 0.0, wall_s: float = 0.0, skipped: bool = False,
@@ -867,15 +869,17 @@ def start(role: str) -> bool:
     Returns True when a writer is running after the call."""
     _state["role"] = role
     _state["enabled"] = None  # re-read config.yaml
-    # Long-lived roles only (gateway, serve, tui): a CLI or a test process never takes turns.
-    background_turn.configure(bool(_setting("background_turn", True)))
     if not enabled():
+        background_turn.configure(False)
         return False
     period = interval_s()  # a config read: never under _lock, which every pass exit on every thread takes
     try:
         instrument()
     except Exception:  # health: allow BLE001 -- accounting must never be what ends a boot
         logger.debug("loop accounting: instrumentation failed", exc_info=True)
+    # Long-lived roles only (gateway, serve, tui): a CLI or a test process never takes turns. Turns need
+    # the executor scopes (they tell a request thread from a background one): without them, no turns.
+    background_turn.configure(bool(_setting("background_turn", True)) and scopes_enabled())
     with _lock:
         thread = _state.get("thread")
         if thread is not None and thread.is_alive() and _state.get("pid") == os.getpid():
