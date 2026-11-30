@@ -3230,22 +3230,20 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 
 def unblock_task(conn: sqlite3.Connection, task_id: str, *, comment: ReasonComment = None,
                  event_extra: Optional[dict] = None,
-                 precondition: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None) -> bool:
+                 precondition: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
+                 force: bool = False) -> bool:
     """``blocked``/``scheduled``/``triage`` -> its resumable phase (parent re-gated; ``review`` when
-    that is where it left off), closing any leaked run first. ``triage`` is accepted so a card a block
-    loop escalated can go back to work without the specifier/decomposer rewriting it. ``comment`` is
-    written in the same txn and only when the unblock lands (``kanban_reason_comment``); ``event_extra``
-    is merged into the ``unblocked`` event (audit provenance). ``precondition`` runs first inside the
-    write txn; a returned refusal aborts with ``False`` and no change. A card held terminal is refused before both
-    (``kanban_terminal_guard.unblock_held``: ``unblocked`` is a reopen). [daveey]"""
+    that is where it left off), closing any leaked run first. ``comment`` is written in the same txn.
+    ``force=True`` bypasses terminal/precondition holds and grants a spend override. [daveey]"""
+    from hermes_cli.kanban_db_fence import grant_force_spend_override
     from hermes_cli.kanban_reason_comment import reason_comment
     from hermes_cli.kanban_terminal_guard import unblock_held
     now = int(time.time())
     # ``held`` is decided in the write txn, before ``precondition`` and the comment savepoint (its rollback drops notes).
     with write_txn(conn):
-        held = unblock_held(conn, task_id, event_extra=event_extra)
+        held = False if force else unblock_held(conn, task_id, event_extra=event_extra)
         with reason_comment(conn, task_id, None if held else comment) as noted:
-            if held or precondition is not None and precondition(conn):
+            if not force and (held or (precondition is not None and precondition(conn))):
                 return False
             resume_status = (_resume_status_from_events(conn, task_id)
                              if _task_status(conn, task_id) in ("blocked", "triage", "scheduled") else "ready")
@@ -3254,13 +3252,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str, *, comment: ReasonComme
                 note="invariant recovery on unblock",
             )
             # Re-gate on parent completion before restoring the source phase.
-            landing_status = _landing_status_after_parents(conn, task_id)
+            landing_status = "ready" if force else _landing_status_after_parents(conn, task_id)
             new_status = "review" if landing_status == "ready" and resume_status == "review" else landing_status
-            # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-            # resetting them is the amnesia that let cron-unblock <-> re-block loop
-            # unbounded; only complete_task clears them. ``consecutive_failures``
-            # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-            # is a fresh start for the retry budget.
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, current_run_id = NULL, "
                 "consecutive_failures = 0, last_failure_error = NULL, human_request = NULL "
@@ -3268,8 +3261,12 @@ def unblock_task(conn: sqlite3.Connection, task_id: str, *, comment: ReasonComme
             )
             if cur.rowcount != 1:
                 return False
+            if force:
+                grant_force_spend_override(conn, task_id, now)
             payload = ({"status": new_status, "resume_status": resume_status}
                        if new_status != "ready" or resume_status != "ready" else None)
+            if force:
+                payload = {**(payload or {}), "forced": True}
             if event_extra:
                 payload = {**(payload or {}), **event_extra}
             _append_event(conn, task_id, "unblocked", payload)

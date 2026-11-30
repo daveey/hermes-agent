@@ -1315,6 +1315,11 @@ def _kb_settle_held(session: dict) -> None:  # a buffered claim the chat's wake 
     legacy_settle_held(session, _session_lineage, _notif_log_failure)
 
 
+def _kb_deliver_interactive_sideband(sid: str, session: dict, batch: list, diagnostic: bool) -> bool:
+    from tui_gateway.session_notifications_sideband import deliver_interactive_sideband
+    return deliver_interactive_sideband(sid, session, batch, diagnostic, session_db_fn=_session_db, submit_row_target_key_fn=_submit_row_target_key, text_keys_fn=_kb_text_keys, emit_fn=_emit, ack_durable_fn=_kb_ack_durable, mark_delivered_fn=_kb_mark_delivered, release_turn_fn=_notif_release_turn, rewind_refused_fn=_kb_rewind_refused)
+
+
 def _notif_poll_kanban_scoped(sid: str, session: dict, prepared=None) -> None:
     """One kanban poll: emit new texts, buffer them, and run the buffered batch as a turn if idle. Events are
     cursor-claimed, so they wait in the buffer instead of dropping the agent turn; a turn the admission gate
@@ -1356,6 +1361,8 @@ def _notif_poll_kanban_scoped(sid: str, session: dict, prepared=None) -> None:
     if _kb_owner_refusal(sid, session) is not None:
         _notif_release_turn(session)
         _kb_rewind_refused(session, batch, not_owned=True)
+        return
+    if _kb_deliver_interactive_sideband(sid, session, batch, diagnostic):
         return
     # At-least-once (t_01a1835174955959): row written and claim acked BEFORE the turn; a dying process hands it back.
     verdict, fresh, submit_kwargs = _kb_persist_batch(session, batch, diagnostic)

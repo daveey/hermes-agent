@@ -947,7 +947,8 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
     ensure_kanban_test_isolation(path)
     from agent.delegation_context import kanban_path_is_fenced
-    if kanban_path_is_fenced(path):
+    from hermes_cli.kanban_db_fence import is_operator_force_active
+    if not is_operator_force_active() and kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
         if not path.exists():

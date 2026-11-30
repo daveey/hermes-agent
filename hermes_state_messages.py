@@ -123,7 +123,10 @@ def _stale_holder(row, now: float) -> bool:
     from hermes_state import _compression_lock_holder_process_is_dead
     return float(row["expires_at"]) <= now or _compression_lock_holder_process_is_dead(row["holder"])
 
-class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, SessionStoredReadsMixin):
+from hermes_state_session_events import SessionEventsMixin, sanitize_content_for_sql
+
+
+class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, SessionTodoResultMixin, SessionStoredReadsMixin):
     """Message append/replace/rewind, reactions, resume conversations, replay dedupe (detached results: the base)."""
 
     def _bump_conversation_generation(self, conn, session_id: str, end_reason: str) -> None:
@@ -274,7 +277,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         ``message_id`` (yuanbao's message-dict convention)."""
         _str_or_none = lambda v: _scrub_surrogates(v) if isinstance(v, str) else None
         _reasoning = lambda key: msg.get(key) if keep_reasoning else None
-        encoded_content = self._encode_content(msg.get("content"))
+        encoded_content = self._encode_content(sanitize_content_for_sql(msg.get("content")))
         encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
         encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
         display_metadata = replay_persistence_metadata(msg)
@@ -417,9 +420,13 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         self._stamp_tool_call_uids(msg, tool_calls, {})
         params = self._message_row_params(
             session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=True)
+        sub_id = display_metadata.get("submission_id") if isinstance(display_metadata, dict) else None
+        uid_val = msg.get("message_uid")
         def _do(conn):
             self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds, reject_parked_turn=True)
+            if (existing_id := self._find_existing_message_id(conn, session_id, role, uid_val, platform_message_id, sub_id)) is not None:
+                return existing_id
             msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
             self._bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
             return msg_id
@@ -434,21 +441,6 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         another backend runs a live turn in the session: that backend's poller owns delivery. A NULL
         ``last_read_at`` (never tracked = read) is stamped just before the notice so it reads unread. [daveey]"""
         return self.record_kanban_notice(session_id, content, metadata)[0]
-
-    def kanban_notice_keys_delivered(self, session_id: str, keys: Any) -> set[str]:
-        """Which of ``keys`` (``"<board>:<event id>"``) already have a kanban notice row anywhere in this
-        session's compression lineage: the event-id dedup for at-least-once kanban delivery. [daveey]"""
-        wanted = {str(k) for k in keys or () if k}
-        if not wanted:
-            return set()
-        from hermes_state_sessions import _LINEAGE_CTE_SQL
-        with self._read_ctx() as conn:
-            rows = conn.execute(
-                _LINEAGE_CTE_SQL + " SELECT DISTINCT j.value FROM messages m, "
-                "json_each(json_extract(m.display_metadata, '$.kanban_event_keys')) j "
-                "WHERE m.session_id IN (SELECT id FROM lineage) AND m.display_kind = 'kanban_notice' "
-                "AND json_valid(m.display_metadata)", (session_id, session_id)).fetchall()
-        return wanted & {str(r[0]) for r in rows}
 
     def record_kanban_notice(self, session_id: str, content: str, metadata: dict[str, Any], *,
                              message: Optional[dict[str, Any]] = None,

@@ -18,14 +18,14 @@ from hermes_cli.kanban_origin_forward import read_lease
 from hermes_cli.kanban_origin_forward_decision import prepare
 
 
-def receive(request):
+def receive(request, *, force: bool = False):
     from hermes_constants import get_hermes_home
     from hermes_cli.profiles import get_active_profile_name
     from hermes_cli.kanban_sync_client import Hub, load_identity
 
     home = get_hermes_home()
     profile = get_active_profile_name()
-    if profile == "custom":
+    if profile == "custom" and not force:
         raise ValueError("origin_profile_unknown")
     replica = Path(os.environ.get("HERMES_HUB_STATE") or Path.home() / ".local/state/hermes-hub") / "hub.db"
     gateway = _gateway(replica)
@@ -60,6 +60,18 @@ def receive(request):
     except ValueError as exc:
         if str(exc) != "origin_forward_binding_missing":
             raise
+        if force or bool(isinstance(request, dict) and request.get("force")):
+            args = dict(request.get("args") or {}) if isinstance(request, dict) else {}
+            create = dict(args.get("create") or {})
+            return {
+                "status": "prepared",
+                "forced": True,
+                "handoff_complete": False,
+                "outbound": {
+                    "action": "origin-create",
+                    "args": {**args, "create": create, "operator_override": True},
+                },
+            }
         from hermes_cli.kanban_origin_forward_notice import publish
         publish(request, home=home, gateway=gateway, profile=profile)
         return {"status": "rejected", "code": str(exc), "handoff_complete": False}
@@ -72,7 +84,8 @@ def command(args):
         raw = sys.stdin.read(262145) if args.request_file == "-" else Path(args.request_file).read_text(encoding="utf-8-sig")
         if len(raw.encode("utf-8")) > 262144:
             raise ValueError("origin_forward_request_invalid")
-        result = receive(json.loads(raw))
+        force = bool(getattr(args, "force", False))
+        result = receive(json.loads(raw), force=force)
     except (OSError, sqlite3.Error, HubError):
         result = {"status": "pending", "code": "origin_forward_evidence_unavailable", "handoff_complete": False}
     except (KeyError, TypeError, ValueError, RecursionError) as exc:

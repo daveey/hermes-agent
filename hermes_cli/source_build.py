@@ -209,6 +209,37 @@ def _headless_linux() -> bool:
     return sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def desktop_build_opted_out(args=None) -> bool:
+    """True when Electron Desktop builds are disabled via CLI, env, config, or headless Linux hub defaults."""
+    if bool(getattr(args, "no_desktop_build", False)):
+        return True
+    for env_key in ("HERMES_UPDATE_NO_DESKTOP_BUILD", "HERMES_NO_DESKTOP_BUILD"):
+        val = os.environ.get(env_key, "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+        if val in ("0", "false", "no", "off"):
+            return False
+    explicit_desktop_cfg = None
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        if isinstance(cfg, dict):
+            desktop_cfg = cfg.get("desktop")
+            if desktop_cfg is False:
+                return True
+            if isinstance(desktop_cfg, dict) and "build" in desktop_cfg:
+                explicit_desktop_cfg = bool(desktop_cfg["build"])
+                if not explicit_desktop_cfg:
+                    return True
+            update_cfg = cfg.get("update")
+            if isinstance(update_cfg, dict) and update_cfg.get("desktop") is False:
+                return True
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return False
+    return False
+
+
 def build_update_products(project_root: Path, *, desktop: bool, after_dependencies=None) -> None:
     """Prepare the selected union once, attempting every independent product.
 
@@ -235,6 +266,7 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
             return False
 
     attempt("feature dependencies", lambda: _install_configured_features_missing_deps(project_root))
+    desktop = bool(desktop) and not desktop_build_opted_out()
     frontends = source_frontends(project_root)
     if not frontends and after_dependencies is not None:
         after_dependencies()

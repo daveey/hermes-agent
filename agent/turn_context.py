@@ -761,9 +761,17 @@ def _stage_turn_user_message(
     expected_persist_content = (
         persist_user_message if persist_user_message is not None else user_message
     )
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.session_persistence import _durable_content
     if (
         isinstance(pending_cli_message, dict)
-        and pending_cli_message.get("content") == expected_persist_content
+        and (
+            pending_cli_message.get("content") == expected_persist_content
+            or (
+                pending_cli_message.get(_DB_PERSISTED_MARKER)
+                and _durable_content(pending_cli_message.get("content")) == _durable_content(expected_persist_content)
+            )
+        )
     ):
         user_msg = pending_cli_message
         # CLI-staged value is the clean text; restore the API-facing variant (e.g. voice
@@ -1206,8 +1214,9 @@ def _append_multimodal_context(
         _db = getattr(agent, "_session_db", None)
         if _db is None or not isinstance(_row_id, int):
             return
+        from hermes_state_session_events import sanitize_content_for_sql
         _in_place_compacted = preflight_compressed and bool(getattr(agent, "_last_compaction_in_place", False))
-        content = turn_user_msg["content"] if _in_place_compacted else _durable_content(turn_user_msg["content"])
+        content = sanitize_content_for_sql(turn_user_msg["content"]) if _in_place_compacted else _durable_content(turn_user_msg["content"])
         try:
             _db.set_user_message_content(agent.session_id, _row_id, content, typed_ask_fields(turn_user_msg))
         except Exception:

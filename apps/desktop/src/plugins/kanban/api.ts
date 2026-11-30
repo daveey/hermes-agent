@@ -1324,6 +1324,16 @@ export const patchTask = (id: string, patch: Record<string, unknown>, owner?: Ta
   return nudged(call(path, { ...opts, method: 'PATCH', body: patch }), owner ?? taskGateway(id))
 }
 
+export const releaseTask = (
+  id: string,
+  body: { runs?: number; note?: string; force?: boolean } = { force: true },
+  owner?: TaskOwner
+) => {
+  const [path, opts] = forTask(id, `/tasks/${id}/release`, {}, owner)
+
+  return nudged(call(path, { ...opts, method: 'POST', body: { force: true, ...body } }), owner ?? taskGateway(id))
+}
+
 /** Create on `gateway` (default: the routed one). The board slug is the
  *  selected one, resolved — a remote gateway must not fall back to its own
  *  current board. */

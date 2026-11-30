@@ -145,16 +145,23 @@ def _summary_display_kind(msg: dict) -> Any:
 
 
 def _durable_content(content: Any) -> Any:
-    """Text-only DB projection: multimodal envelopes → summary; part lists keep text, images → ``[screenshot]``."""
+    """Text-only DB projection: multimodal envelopes → summary; part lists keep text, images → ``[screenshot]`` (or omitted when ``@image:`` refs already name them)."""
     if _is_multimodal_tool_result(content):
         return _multimodal_text_summary(content)
     if not isinstance(content, list):
         return content
-    txt = [
-        str(p.get("text", "")) if p.get("type") == "text" else _image_marker(p)
+    has_image_ref = any(
+        isinstance(p, dict) and p.get("type") == "text" and "@image:" in str(p.get("text", ""))
         for p in content
-        if isinstance(p, dict) and (p.get("type") == "text" or p.get("type") in _IMAGE_PART_TYPES)
-    ]
+    )
+    txt = []
+    for p in content:
+        if not isinstance(p, dict):
+            continue
+        if p.get("type") == "text":
+            txt.append(str(p.get("text", "")))
+        elif p.get("type") in _IMAGE_PART_TYPES and not has_image_ref:
+            txt.append(_image_marker(p))
     return "\n".join(txt) if txt else None
 
 

@@ -1016,21 +1016,22 @@ class CLIInfoMixin:
                 if enabled_override is not None:
                     self.enabled_toolsets = enabled_override
 
-            # Tell the model tools changed — appended at the END so the prefix cache survives.
+            # Tell the model tools changed ephemerally / record sideband event, never writing role='user' to SQL.
             change_parts = [
                 f"{label} servers: {', '.join(sorted(names))}" for label, names in diff.items() if names
             ]
             tool_summary = f"{len(new_tools)} MCP tool(s) now available" if new_tools else "No MCP tools available"
             change_detail = ". ".join(change_parts) + ". " if change_parts else ""
-            self.conversation_history.append({
-                "role": "user",
-                "content": f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]",
-            })
-
-            # Persist now so the session log reflects the refreshed tools list (best-effort).
+            reload_note = (
+                f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. "
+                "The tool list for this conversation has been updated accordingly.]"
+            )
             if self.agent is not None:
                 try:
-                    self.agent._persist_session(self.conversation_history, self.conversation_history)
+                    db = getattr(self.agent, "_session_db", None)
+                    sid = getattr(self.agent, "session_id", None)
+                    if db is not None and sid and hasattr(db, "append_session_event"):
+                        db.append_session_event(sid, "mcp_reload", reload_note)
                 except Exception:
                     pass
 

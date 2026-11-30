@@ -691,8 +691,9 @@ def _persist_branch_seed(session: dict) -> None:
     from agent.message_metadata import message_identity
     from agent.transcript_repair import sync_flushed_message_markers
     with session["history_lock"]:  # message_identity stamps the live dicts
+        from agent.session_persistence import _durable_content
         live = list(session.get("history") or [])
-        seed = [{"role": msg.get("role", "user"), **{f: msg.get(f) for f in _WORKDIR_SEED_FIELDS},
+        seed = [{"role": msg.get("role", "user"), **{f: _durable_content(msg.get(f)) if f == "content" else msg.get(f) for f in _WORKDIR_SEED_FIELDS},
                  **message_identity(msg)} for msg in live]
     if not seed:
         return
@@ -814,23 +815,21 @@ def _adopt_submit_user_row(session: dict, agent, persist_user_message: Any, text
     staged = session.pop("_submit_user_row", None)
     if not isinstance(staged, dict) or agent is None or staged.get("content") != text:
         return
+    from agent.session_persistence import _durable_content, _persist_lock
+    durable_persist = _durable_content(persist_user_message)
     if staged["content"] != persist_user_message:
-        from agent.session_persistence import _durable_content
         with _session_db(session) as db:
-            if db is None:
-                return
-            try:
-                # Address the row where it was actually WRITTEN (``_write_submit_user_row`` recorded it);
-                # a rotated-away ``session_key`` would miss that row's session_id and silently skip the
-                # rewrite, leaving the transcript replaying the raw keystrokes.
-                db.set_user_message_content(
-                    _submit_row_owner_key(staged, session), staged["_row_id"],
-                    _durable_content(persist_user_message))
-            except Exception:
-                logger.debug("submit-time user row update failed; the turn writes its own row", exc_info=True)
-                return
-        staged["content"] = persist_user_message
-    from agent.session_persistence import _persist_lock
+            if db is not None and isinstance(staged.get("_row_id"), int):
+                try:
+                    # Address the row where it was actually WRITTEN (``_write_submit_user_row`` recorded it);
+                    # a rotated-away ``session_key`` would miss that row's session_id and silently skip the
+                    # rewrite, leaving the transcript replaying the raw keystrokes.
+                    db.set_user_message_content(
+                        _submit_row_owner_key(staged, session), staged["_row_id"], durable_persist)
+                except Exception:
+                    logger.debug("submit-time user row update failed; keeping submit row adopted", exc_info=True)
+        # Keep only durable (@image:/path) content on staged["content"] so branch/compaction never inline base64.
+        staged["content"] = durable_persist if durable_persist is not None else persist_user_message
     with _persist_lock(agent):
         agent._pending_cli_user_message = staged
 

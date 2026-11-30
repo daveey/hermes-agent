@@ -60,6 +60,7 @@ import {
   type ReadFetchContext,
   reassignTask,
   reclaimTask,
+  releaseTask,
   retryingFetch,
   routedToScope,
   taskKey,
@@ -862,6 +863,51 @@ function TaskDetailsContributions({ id, owner, slug }: { id: string; owner?: Tas
   )
 }
 
+type DrawerTask = KanbanTaskDetail['task']
+
+function shouldShowOperatorActions(task: DrawerTask | null | undefined): task is DrawerTask {
+  if (!task) {
+    return false
+  }
+
+  return (
+    task.status === 'blocked' ||
+    task.status === 'triage' ||
+    task.status === 'scheduled' ||
+    Boolean(task.block_kind) ||
+    Boolean(task.diagnostics && task.diagnostics.length > 0)
+  )
+}
+
+function TaskDrawerOperatorActions({
+  archiveLabel,
+  disabled,
+  onArchive,
+  onRelease,
+  task
+}: {
+  archiveLabel: string
+  disabled: boolean
+  onArchive: () => void
+  onRelease: () => void
+  task: DrawerTask | null | undefined
+}) {
+  if (!shouldShowOperatorActions(task)) {
+    return null
+  }
+
+  return (
+    <>
+      <Button disabled={disabled} onClick={onRelease} size="xs" variant="secondary">
+        Release
+      </Button>
+      <Button disabled={disabled} onClick={onArchive} size="xs" variant="ghost">
+        {archiveLabel}
+      </Button>
+    </>
+  )
+}
+
 export function TaskDrawer({
   columns,
   id,
@@ -1047,7 +1093,19 @@ export function TaskDrawer({
                 {shortId(task.id)}
               </span>
             )}
-            <div className="ml-auto flex items-center gap-0.5">
+            <div className="ml-auto flex items-center gap-1">
+              <TaskDrawerOperatorActions
+                archiveLabel={k.archive}
+                disabled={moveMut.isPending}
+                onArchive={mutate(() => patchTask(task!.id, { status: 'archived' }, owner), onClose)}
+                onRelease={() =>
+                  void mutate(
+                    () => releaseTask(task!.id, { force: true }, owner),
+                    () => host.notify({ kind: 'success', message: k.unblockedMessage(shortId(task!.id)) })
+                  )()
+                }
+                task={task}
+              />
               {task && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>

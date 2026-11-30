@@ -33,6 +33,8 @@ def set_user_message_content(db, session_id: str, row_id: int, content: Any,
     """
     if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
         return 0
+    from hermes_state_messages import sanitize_content_for_sql
+    content = sanitize_content_for_sql(content)
     if display_metadata is None:
         return db._write_rowcount(
             "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND role = 'user' AND active = 1",

@@ -425,6 +425,11 @@
    "routed": 0,
    "status": "pending"
   },
+  "hermes_cli/kanban_cli_archive.py": {
+   "direct": 0,
+   "routed": 2,
+   "status": "fenced"
+  },
   "hermes_cli/kanban_continue_archive.py": {
    "direct": 1,
    "routed": 0,
@@ -570,6 +575,11 @@
    "routed": 0,
    "status": "pending"
   },
+  "hermes_cli/kanban_release.py": {
+   "direct": 0,
+   "routed": 2,
+   "status": "fenced"
+  },
   "hermes_cli/kanban_scratch_archive.py": {
    "direct": 1,
    "routed": 0,
@@ -577,11 +587,6 @@
   },
   "hermes_cli/kanban_scratch_archive_omit.py": {
    "direct": 11,
-   "routed": 0,
-   "status": "pending"
-  },
-  "hermes_cli/kanban_scratch_archive_ownership.py": {
-   "direct": 1,
    "routed": 0,
    "status": "pending"
   },
@@ -1617,8 +1622,8 @@
   }
  },
  "incomplete_seams": {
-  "hermes_cli/kanban_sync_apply_worker.py": "multiprocessing spawn is outside this scanner; bounded prefix child joins before gateway sync tenure releases, but has no worker-drain lease",
-  "gateway/session_worker_spawn.py": "acquire_process runs a caller-supplied spawn callable with no drain lease; its one caller spawns in gateway/session_managed_worker.py (pending)"
+  "gateway/session_worker_spawn.py": "acquire_process runs a caller-supplied spawn callable with no drain lease; its one caller spawns in gateway/session_managed_worker.py (pending)",
+  "hermes_cli/kanban_sync_apply_worker.py": "multiprocessing spawn is outside this scanner; bounded prefix child joins before gateway sync tenure releases, but has no worker-drain lease"
  },
  "version": 1
 }

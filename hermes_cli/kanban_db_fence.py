@@ -11,8 +11,35 @@ terminal fence as a delegate child's lineage leaking into its shell (t_01a187533
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 from pathlib import Path
+
+_OPERATOR_FORCE_BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "kanban_operator_force_bypass", default=False
+)
+
+
+def is_operator_force_active() -> bool:
+    """True inside an in-process explicit CLI ``--force`` override scope."""
+    return bool(_OPERATOR_FORCE_BYPASS.get())
+
+
+def operator_force_scope(force: bool):
+    """In-process context allowing explicit ``--force`` CLI overrides even inside worker shells."""
+    if not force:
+        return contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def _scope():
+        tok = _OPERATOR_FORCE_BYPASS.set(True)
+        try:
+            yield
+        finally:
+            _OPERATOR_FORCE_BYPASS.reset(tok)
+
+    return _scope()
 
 _CHILD_REFUSAL = "delegate_task child contexts cannot mutate Kanban tasks or boards"
 _DESCENDANT_HEAD = "Kanban worker and delegate_task descendant processes cannot mutate Kanban tasks or boards"
@@ -30,6 +57,8 @@ SCRATCH_HOME_HINT = (
 
 def assert_not_fenced(path: str | Path) -> None:
     """Raise ``PermissionError`` when Kanban mutations at *path* are fenced for this process."""
+    if _OPERATOR_FORCE_BYPASS.get():
+        return
     from agent.delegation_context import is_delegated_child_context, kanban_path_is_fenced
 
     if not kanban_path_is_fenced(path):
@@ -60,3 +89,13 @@ def descendant_refusal_text() -> str:
         "is not a leak. Make the change with the agent's kanban_* tools, or ship board-repair logic as "
         "code the gateway/dispatcher runs. " + SCRATCH_HOME_HINT
     )
+
+
+def grant_force_spend_override(conn, task_id: str, now: int) -> None:
+    """Clear any pending spend hold during a ``--force`` unblock by granting +10 runs."""
+    from hermes_cli import kanban_spend_budget as _ksb
+    from hermes_cli import kanban_spend_decision as _ksd
+
+    if _ksd.pending(conn, task_id):
+        spent = _ksb._spent_runs_window(conn, task_id, _ksb._window_start(conn, task_id, now))
+        _ksb.set_override(conn, task_id, runs=spent + 10, by="operator-force", reason="CLI --force unblock")

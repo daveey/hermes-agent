@@ -88,6 +88,8 @@ def offered_create(args):
 
 def offered_release(args):
     """An explicit episode opts into foreign native release; legacy local stays unchanged."""
+    if getattr(args, "force", False):
+        return None
     if getattr(args, "owner_message", False):
         from hermes_cli import kanban as cli
         from tools.origin_cli_bridge import request
@@ -113,7 +115,7 @@ def offered_release(args):
 
     values = vars(args)
     allowed = _GLOBAL | {"command", "kanban_action", "_kanban_parser", "json", "board", "task_id", "ids",
-                         "runs", "note", "episode", "capability_episodes", "seen_comment_id", "skills", "fresh_after_expiry", "seen_release", "owner_message"}
+                         "runs", "note", "episode", "capability_episodes", "seen_comment_id", "skills", "fresh_after_expiry", "seen_release", "owner_message", "force"}
     if set(values) - allowed:
         return cli._err("kanban: native release has unsupported options: " + ", ".join(sorted(set(values) - allowed)), 2)
     if values.get("ids") or values.get("seen_comment_id") is not None:

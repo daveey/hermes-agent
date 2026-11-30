@@ -519,6 +519,14 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
                        "The message text is preserved in %s", session_key, path)
         return False
     ts = payload.get("ts", int(time.time()))
+    # Avoid duplicating an unanswered user prompt that already persisted before shutdown.
+    if hasattr(target_db, "get_messages"):
+        try:
+            tail = target_db.get_messages(session_id)
+            if isinstance(tail, list) and tail and tail[-1].get("role") == "user" and tail[-1].get("content") == text:
+                return True
+        except (OSError, sqlite3.Error):
+            logger.debug("pending flush dedup check skipped for %s", session_id, exc_info=True)
     try:
         target_db.append_message(session_id=session_id, role="user", content=text, timestamp=ts)
     except SessionTurnLeaseLostError:

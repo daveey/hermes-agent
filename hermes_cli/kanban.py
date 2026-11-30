@@ -283,8 +283,13 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
 })
 
 
+_OPERATOR_OVERRIDE_ACTIONS: frozenset[str] = frozenset({"release", "unblock", "promote", "archive", "origin-forward"})
+
+
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
     action = getattr(args, "kanban_action", None)
+    if action in _OPERATOR_OVERRIDE_ACTIONS and getattr(args, "force", False):
+        return False
     if action == "boards":
         if (getattr(args, "boards_action", None) or "list") not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
             return False

@@ -1841,9 +1841,10 @@ def _cmd_update_impl(args, gateway_mode: bool):
         import atexit as _atexit
         _atexit.register(_m()._resume_windows_gateways_after_update, _windows_gateway_resume)
     desktop_dir = _m().PROJECT_ROOT / "apps" / "desktop"
-    # An installed Hermes.app only this update refreshes counts even with no release/ build
-    # beside it: without one it was never rebuilt, so it never got newer (#52339).
-    had_desktop_app_before_update = (
+    # Decouple headless/hub/CLI --no-desktop-build updates from Electron desktop builds.
+    from hermes_cli.source_build import desktop_build_opted_out
+
+    had_desktop_app_before_update = False if desktop_build_opted_out(args) else (
         _m()._desktop_packaged_executable(desktop_dir) is not None
         or _m()._desktop_dist_exists(desktop_dir)
         or bool(_m()._installed_desktop_apps()))

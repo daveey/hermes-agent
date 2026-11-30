@@ -6,7 +6,7 @@ import path from 'node:path'
 import { buildSync } from 'esbuild'
 import { expect, test, vi } from 'vitest'
 
-import { createAppRelauncher, relaunchApp } from './app-relaunch'
+import { createAppRelauncher, macAppBundlePath, relaunchApp } from './app-relaunch'
 import { LAUNCHER_READY_FD_ENV } from './linux-launcher-ready'
 
 test('a self-relaunch never hands the launcher ready-pipe fd number to the new process', () => {
@@ -162,6 +162,30 @@ test('macOS and Windows keep Electron app.relaunch', () => {
     relauncher.exit(0)
 
     expect(events).toEqual(['relaunch --no-sandbox', 'exit 0'])
+  }
+})
+
+test('macAppBundlePath detects .app bundles and Darwin packaged relaunch avoids app.relaunch loop', () => {
+  expect(macAppBundlePath('/Applications/Hermes.app/Contents/MacOS/Hermes')).toBe('/Applications/Hermes.app')
+  expect(macAppBundlePath('/usr/local/bin/hermes')).toBeNull()
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-mac-bundle-'))
+  const appDir = path.join(dir, 'Hermes.app')
+  const exe = path.join(appDir, 'Contents', 'MacOS', 'Hermes')
+  fs.mkdirSync(path.dirname(exe), { recursive: true })
+  fs.writeFileSync(exe, '')
+
+  try {
+    const events: string[] = []
+    const relauncher = createAppRelauncher(recordingApp(events), 'darwin', exe, { PATH: process.env.PATH })
+
+    expect(macAppBundlePath(exe)).toBe(appDir)
+    relaunchApp(relauncher, { args: ['--hermes-bundle-swap-relaunched'] }, {})
+    relauncher.exit(0)
+    // Packaged macOS bundle spawns detached `open -n` helper instead of calling Electron's `app.relaunch`
+    expect(events).toEqual(['release', 'exit 0'])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

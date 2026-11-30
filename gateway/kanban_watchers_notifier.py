@@ -922,11 +922,44 @@ class _KanbanNotification:
         source = SessionSource(platform=self.plat, chat_id=self.sub["chat_id"], profile=served_profile)
         return _async_profile_runtime_scope(runner._resolve_profile_home_for_source(source))
 
+    def _try_interactive_sideband_wake(self) -> bool:
+        """Route interactive desktop/TUI/local Kanban wakes into ``session_events`` instead of ``role='user'``."""
+        try:
+            from tui_gateway.kanban_unloaded import find_session_db
+
+            candidates = [self.session_key, self.sub.get("chat_id") or ""]
+            for cid in candidates:
+                if not cid:
+                    continue
+                with find_session_db(cid) as (db, tip):
+                    target = tip or cid
+                    if db is None or not getattr(db, "should_route_notice_to_sideband", lambda _id: False)(target):
+                        continue
+                    keys = [f"{self.board_slug}:{int(ev.id)}" for ev in (self.d.get("events") or ())
+                            if getattr(ev, "id", None) is not None]
+                    meta: dict[str, Any] = {
+                        "display_text": self.synth,
+                        "task_id": self.task_id,
+                        "board": self.board_slug,
+                    }
+                    if keys:
+                        meta["kanban_event_keys"] = keys
+                    if self.wake_diagnostic:
+                        meta["notification_category"] = "diagnostic"
+                    db.append_session_event(target, "kanban_notice", self.synth, meta)
+                    return True
+        except (OSError, RuntimeError, ValueError, TypeError):
+            logger.debug("kanban notifier sideband lookup failed for %s", self.task_id, exc_info=True)
+        return False
+
     async def wake(self) -> None:
         """Wake the creator session (raises on failure): push adapters get a full SessionSource, non-push a raw self-post."""
         from gateway.wake import deliver_wake
         sub = self.sub
         if not self.is_push_adapter:
+            if await asyncio.to_thread(self._try_interactive_sideband_wake):
+                self._log_woke()
+                return
             # A served profile's raw-session wake runs in THAT profile's scope, in-process: the
             # shared listener's /p/<profile>/ self-post would need the profile's own
             # API_SERVER_KEY, which a route-only profile legitimately does not have, and an
@@ -1066,6 +1099,10 @@ class _KanbanNotification:
 
     async def deliver(self) -> None:
         if self.d.get("tui_owner"):
+            if (self.d.get("events") or ()) and await asyncio.to_thread(self._try_interactive_sideband_wake):
+                await self.advance()
+                self.clear_failures()
+                return
             # A legacy tui row this gateway claimed for its LOCAL route: FIFO wake or rewind, never
             # Platform("tui") (no such member: the ValueError branch below would advance past it). [daveey]
             from gateway.kanban_tui_owner import deliver as deliver_tui

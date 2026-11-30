@@ -644,8 +644,14 @@ class GatewayTurnPersistenceMixin:
                 history_len = agent_result.get("history_offset", len(history))
                 new_messages = agent_messages[history_len:] if len(agent_messages) > history_len else []
                 if not new_messages:
-                    # Edge case: fall back to simple user/assistant rows.
-                    await store.append_to_transcript(sid, _user_row, skip_db=agent_persisted)
+                    # Edge case: fall back to simple user/assistant rows (dedupe on platform_message_id first).
+                    if event.message_id and await store.has_platform_message_id(sid, str(event.message_id)):
+                        logger.info(
+                            "Skipping duplicate fallback user turn (message_id=%s) in session %s",
+                            event.message_id, sid,
+                        )
+                    else:
+                        await store.append_to_transcript(sid, _user_row, skip_db=agent_persisted)
                     if response:
                         await store.append_to_transcript(
                             sid, {"role": "assistant", "content": response, "timestamp": ts},
@@ -655,10 +661,14 @@ class GatewayTurnPersistenceMixin:
                     # Attach the inbound platform message_id to the first user entry so platform-level
                     # quote-resolution (e.g. Yuanbao) can find earlier @bot messages by original id.
                     _user_msg_id_attached = False
+                    _already_persisted_platform_id = bool(
+                        event.message_id and await store.has_platform_message_id(sid, str(event.message_id))
+                    )
                     for msg in new_messages:
                         if msg.get("role") == "system":
                             continue  # rebuilt each run
                         entry = {**msg, "timestamp": ts}
+                        _skip = agent_persisted
                         if (
                             not _user_msg_id_attached
                             and msg.get("role") == "user"
@@ -667,7 +677,9 @@ class GatewayTurnPersistenceMixin:
                         ):
                             entry["message_id"] = str(event.message_id)
                             _user_msg_id_attached = True
-                        await store.append_to_transcript(sid, entry, skip_db=agent_persisted)
+                            if _already_persisted_platform_id:
+                                _skip = True
+                        await store.append_to_transcript(sid, entry, skip_db=_skip)
 
         # The agent persists token counts/model itself; keep only last_prompt_tokens for hygiene.
         await store.update_session(

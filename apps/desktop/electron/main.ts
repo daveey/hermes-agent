@@ -121,9 +121,9 @@ import {
 import { createBundleSkewChecker } from './bundle-skew'
 import {
   BUNDLE_SWAP_RELAUNCH_FAILSAFE_MS,
-  detectBundleSwap,
-  readBundleSwapStamp,
-  relaunchIntoSwappedBundle
+  bundleSwapRelaunchArgs,
+  relaunchIntoSwappedBundle,
+  resolveBundleSwapPending
 } from './bundle-swap'
 import { CHALLENGE_PARTITION } from './challenge-window'
 import { registerChallengeWindowIpc } from './challenge-window-ipc'
@@ -16881,7 +16881,7 @@ ipcMain.handle('hermes:version', async (_event, scope?: { connectionId?: string;
     // Packaged only: a dev `--build-only` rewrites build/install-stamp.json
     // under a running `pnpm start`, which is a rebuild the developer asked for,
     // not a torn install to offer a restart for.
-    bundleSwapPending: IS_PACKAGED && detectBundleSwap(INSTALL_STAMP, readBundleSwapStamp(process.resourcesPath))
+    bundleSwapPending: resolveBundleSwapPending(IS_PACKAGED, process.argv, INSTALL_STAMP, process.resourcesPath)
   }
 })
 
@@ -16890,7 +16890,7 @@ ipcMain.handle('hermes:version', async (_event, scope?: { connectionId?: string;
 // The relaunch re-executes by path, so the fresh process loads the bundle now there.
 ipcMain.handle('hermes:app:relaunch', async () => {
   rememberLog('[updates] renderer requested an app relaunch (swapped bundle pending)')
-  relaunchApp(relauncher, { args: buildNoSandboxRelaunchArgs(process.argv.slice(1)) })
+  relaunchApp(relauncher, { args: bundleSwapRelaunchArgs(buildNoSandboxRelaunchArgs(process.argv.slice(1))) })
   void exitAfterBackendShutdown(0)
 })
 

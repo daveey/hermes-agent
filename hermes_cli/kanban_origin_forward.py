@@ -66,12 +66,14 @@ def read_lease(hub, board: str, task_id: str) -> dict | None:
 
 def authorize(*, ledger: Path, origin: dict, creator: dict, gateway: str,
               profile: str, sender: str, run_uid: str, lease: dict,
-              now_ms: int, session_exists, native_lookup=None) -> dict:
+              now_ms: int, session_exists, native_lookup=None, force: bool = False) -> dict:
     """Return an accepted local binding, or refuse without modifying any store.
 
     Authority is admission-time: the transport must freeze a successful decision
     with the immutable outbound envelope before sending. Replays of that durable
     decision do not require a still-live lease; new decisions always do.
+    When ``force=True``, operator override synthesizes an accepted binding instead
+    of raising ``origin_forward_binding_missing``.
     """
     validate_binding({"binding_id": "validation", "version": 1, "publication_version": 1,
                       "origin": origin, "owner": creator,
@@ -82,12 +84,26 @@ def authorize(*, ledger: Path, origin: dict, creator: dict, gateway: str,
             or not session_exists(origin["session"])):
         raise ValueError("origin_forward_identity_invalid")
     binding = native_lookup(origin, creator) if native_lookup is not None else None
-    if binding is None:
-        binding = _local_binding(ledger, origin, creator)
-    else:
-        validate_binding(binding)
-        if binding["origin"] != origin or binding["owner"] != creator or creator["gateway"] != gateway:
-            raise ValueError("origin_forward_binding_missing")
+    try:
+        if binding is None:
+            binding = _local_binding(ledger, origin, creator)
+        else:
+            validate_binding(binding)
+            if binding["origin"] != origin or binding["owner"] != creator or creator["gateway"] != gateway:
+                raise ValueError("origin_forward_binding_missing")
+    except ValueError as exc:
+        if str(exc) == "origin_forward_binding_missing" and force:
+            binding = {
+                "binding_id": f"force:{creator['task_id']}",
+                "version": 1,
+                "publication_version": 1,
+                "origin": origin,
+                "owner": creator,
+                "task_record_key": f"{creator['profile']}/{creator['board']}/{creator['task_id']}",
+                "operator_override": True,
+            }
+        else:
+            raise
     if (not isinstance(lease, dict) or lease.get("task_id") != creator["task_id"]
             or lease.get("holder") != sender[3:] or lease.get("run_uid") != run_uid
             or type(lease.get("expires")) is not int or lease["expires"] <= now_ms):

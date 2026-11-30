@@ -126,4 +126,9 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update code and dependencies but defer the fleet restart. Use for updates "
              "running inside a gateway cgroup, then restart gateways separately.",
     )
+    update_parser.add_argument(
+        "--no-desktop-build", dest="no_desktop_build", action="store_true", default=False,
+        help="Do not build or refresh the Electron Desktop app during this update (for headless "
+             "hubs/gateways or faster CLI/service rollouts).",
+    )
     update_parser.set_defaults(func=cmd_update)

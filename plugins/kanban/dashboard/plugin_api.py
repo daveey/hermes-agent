@@ -687,8 +687,9 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
     ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
-    if s == "ready" and current and current.status in ("blocked", "scheduled"):
-        return kanban_db.unblock_task(conn, task_id)
+    if s == "ready" and current and current.status in ("blocked", "scheduled", "triage"):
+        from plugins.kanban.dashboard.plugin_api_release import drag_to_ready_with_release
+        return drag_to_ready_with_release(conn, task_id, current.status)
     if current is not None and current.status == "review":
         return kanban_db.reopen_review_task(conn, task_id)
     return _set_status_direct(conn, task_id, s)
@@ -827,6 +828,26 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         return {"task": _task_dict(
             updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
         ) if updated else None, **({"archive_pending": pending} if pending else {})}
+
+
+class ReleaseTaskBody(BaseModel):
+    runs: Optional[int] = None
+    note: Optional[str] = None
+    reason: Optional[str] = None
+    force: bool = True
+
+
+@router.post("/tasks/{task_id}/release")
+def release_task_endpoint(task_id: str, payload: Optional[ReleaseTaskBody] = None, board: Optional[str] = Query(None)):
+    from plugins.kanban.dashboard.plugin_api_release import execute_release_task
+    body = payload or ReleaseTaskBody()
+    with _board_conn(board if isinstance(board, str) else None) as (_board, conn):
+        _foreign_card_409(conn, task_id)
+        _require_task(conn, task_id)
+        return execute_release_task(
+            conn, _board, task_id, runs=body.runs, note=body.note or body.reason,
+            force=bool(body.force), conflict_fn=_conflict, task_dict_fn=_task_dict,
+        )
 
 
 @router.delete("/tasks/{task_id}")

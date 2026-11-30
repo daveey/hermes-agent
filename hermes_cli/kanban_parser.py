@@ -243,6 +243,8 @@ _SPECS = [
     ], help="Read-only owner continuation evidence for an origin binding (never writes)"),
     _cmd("origin-forward", [
         _arg("--request-file", required=True, help="Trusted courier envelope file ('-' = stdin)"),
+        _arg("--force", action="store_true",
+             help="Unconditional human/operator override: bypass origin_forward_binding_missing refusal."),
         _arg("--json", action="store_true", help="Return frozen outbound envelope (always JSON)"),
     ], help="Authorize worker placement forwarding at the origin gateway; never a completion receipt"),
     _cmd("origin-bind", [
@@ -618,6 +620,8 @@ _SPECS = [
             "--awaiting (a producer, or clock: with --awaiting-why), a --wake-check, or a live card in the reason"),
     _cmd("unblock", [
         _arg("--seen", dest="seen_comment_id", type=int, help="Newest comment id read; otherwise refuse foreign comments from the last 60 minutes."),
+        _arg("--force", action="store_true",
+             help="Unconditional human/operator override: bypass unread-comment, spend-decision, and hold refusals."),
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled/triage tasks to ready, or todo while parents remain open"),
@@ -655,6 +659,8 @@ _SPECS = [
     ], help="Operator-only (hub, Board admin key): free workspace_source custody held by a dead or disabled holder"),
     _cmd("promote", [
         _arg("--seen", dest="seen_comment_id", type=int, help="Newest comment id read; otherwise refuse foreign comments from the last 60 minutes."),
+        _arg("--force", action="store_true",
+             help="Unconditional human/operator override: bypass unread-comment, execution-refusal, and hold checks."),
         _TASK_ID,
         _arg("reason", nargs="*", help="Audit-trail reason (recorded on the task_events row)"),
         _bulk_ids("promote"),
@@ -718,6 +724,8 @@ _SPECS = [
         _arg("--seen", dest="seen_comment_id", type=int,
              help="Newest comment id read (one card). An agent caller needs it when a human commented or a budget "
                   "decision was recorded after the stop"),
+        _arg("--force", action="store_true",
+             help="Unconditional human/operator override: bypass custody, unread-comment, allowance, budget, and hold refusals."),
         _json_flag(),
     ], help="Release spend- or scope-stopped cards to finish in one step: a goal-level mandate comment, the scope "
             "renewal, a spend budget of spent + N runs and the promotion (a card with an open parent waits in "
@@ -751,6 +759,8 @@ _SPECS = [
                 "lease), recording why on the archive event and as a comment"),
         _arg("--yes", action="store_true",
              help="With --reason: archive even though dependent cards will stay waiting on the closed hold"),
+        _arg("--force", action="store_true",
+             help="Unconditional human/operator override: bypass containment, worker-scope, foreign-card, and confirmation refusals."),
     ], help="Archive one or more tasks"),
     _cmd("tail", [_TASK_ID, _arg("--interval", type=float, default=1.0)], help="Follow a task's event stream"),
     _cmd("dispatch", [

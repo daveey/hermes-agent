@@ -1010,6 +1010,46 @@ async def get_session_messages(
     return _display_transcript_response(request, body) if display else body
 
 
+@manage_router.get("/api/sessions/{session_id}/events")
+async def get_session_events_route(
+    session_id: str,
+    profile: Optional[str] = None,
+    event_kind: Optional[str] = Query(None),
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=1000),
+    include_ancestors: bool = Query(True),
+):
+    _event_kind = event_kind if isinstance(event_kind, str) else None
+    _after_id = after_id if isinstance(after_id, int) and not isinstance(after_id, bool) else 0
+    _limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 200
+    _include_ancestors = include_ancestors if isinstance(include_ancestors, bool) else True
+
+    def _read(db):
+        sid = _resolve_session_id(db, session_id)
+        if not sid:
+            return None
+        sid = db.resolve_resume_session_id(sid)
+        if not hasattr(db, "get_session_events"):
+            return sid, []
+        return sid, db.get_session_events(
+            sid,
+            event_kind=_event_kind,
+            after_id=_after_id,
+            limit=_limit,
+            include_ancestors=_include_ancestors,
+        )
+
+    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    if result is None:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    sid, events = result
+    return {
+        "session_id": sid,
+        "profile": _serving_profile(profile),
+        "events": events,
+    }
+
+
 # [daveey] Push-driven transcript deltas (``sessions.moved``): one page after a cached tail's last row.
 SESSION_MESSAGES_AFTER_DEFAULT_LIMIT = 200
 

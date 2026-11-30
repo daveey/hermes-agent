@@ -138,3 +138,24 @@ export function relaunchIntoSwappedBundle(host: BundleSwapRelaunchHost): boolean
 
   return true
 }
+
+export function bundleSwapRelaunchArgs(args: string[]): string[] {
+  return args.includes(BUNDLE_SWAP_RELAUNCH_FLAG) ? args : [...args, BUNDLE_SWAP_RELAUNCH_FLAG]
+}
+
+/**
+ * Returns true when an updated bundle is staged on disk and we have NOT already
+ * relaunched once into it (preventing an infinite "Restart to apply" loop).
+ */
+export function resolveBundleSwapPending(
+  isPackaged: boolean,
+  argv: string[],
+  running: BundleSwapStamp | null,
+  resourcesPath: string
+): boolean {
+  if (!isPackaged || argv.includes(BUNDLE_SWAP_RELAUNCH_FLAG)) {
+    return false
+  }
+
+  return detectBundleSwap(running, readBundleSwapStamp(resourcesPath))
+}

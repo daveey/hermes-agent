@@ -485,20 +485,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
             self._mcp_reload_refresh_cached_agents(multiplex, event.source.profile)
 
-            # Append a note at the END of the history (preserves the prompt-cache prefix).
+            # Record MCP reload in the non-user session_events sideband instead of injecting role='user'.
             change_parts = [
                 f"{label} servers: {', '.join(sorted(names))}"
                 for label, _key, names in (changes[1], changes[2], changes[0]) if names
             ]
             tool_summary = f"{len(new_tools)} MCP tool(s) now available" if new_tools else "No MCP tools available"
             change_detail = ". ".join(change_parts) + ". " if change_parts else ""
-            reload_msg = {
-                "role": "user",
-                "content": f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]",
-            }
-            with suppress(Exception):  # Best-effort; don't fail the reload over a transcript write
+            reload_note = f"[IMPORTANT: MCP servers have been reloaded. {change_detail}{tool_summary}. The tool list for this conversation has been updated accordingly.]"
+            with suppress(Exception):  # Best-effort; never pollute messages with role='user'
                 session_entry = await self.async_session_store.get_or_create_session(event.source)
-                await self.async_session_store.append_to_transcript(session_entry.session_id, reload_msg)
+                raw_db = getattr(self, "_session_db", None) or getattr(self.async_session_store, "_db", None)
+                if raw_db is not None and hasattr(raw_db, "append_session_event"):
+                    await asyncio.to_thread(raw_db.append_session_event, session_entry.session_id, "mcp_reload", reload_note)
 
             return "\n".join(lines)
 

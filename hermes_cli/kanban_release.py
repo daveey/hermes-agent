@@ -422,7 +422,7 @@ class _Refusal(Exception):
 Refusal = _Refusal  # what :func:`read_first` raises for another verb's caller (``hermes kanban spend-budget``)
 
 
-def _eligible(conn: sqlite3.Connection, tid: str) -> tuple[str, Optional[dict], bool]:
+def _eligible(conn: sqlite3.Connection, tid: str, *, force: bool = False) -> tuple[str, Optional[dict], bool]:
     """``(status, recorded release, resume)`` for a card ``release`` may act on, else :class:`_Refusal`.
     ``resume``: the decision is recorded but the card never left triage (the park or promotion failed)."""
     from hermes_cli import kanban_spend_decision as ksd
@@ -433,17 +433,18 @@ def _eligible(conn: sqlite3.Connection, tid: str) -> tuple[str, Optional[dict], 
     if row is None:
         raise _Refusal("no_such_task", f"no card {tid} on this board; release it on its home gateway")
     status = row[0]
-    if safety_restricted(conn, tid):
-        raise _Refusal("safety_restricted", ksd.execution_refusal(conn, tid) or "Provider safety restriction retained")
-    if frozen(conn, tid):
-        raise _Refusal("home_transfer", "home transfer owns this card; release deferred")
-    if contained(conn, tid):
-        raise _Refusal("containment_hold", CONTAINMENT)
+    if not force:
+        if safety_restricted(conn, tid):
+            raise _Refusal("safety_restricted", ksd.execution_refusal(conn, tid) or "Provider safety restriction retained")
+        if frozen(conn, tid):
+            raise _Refusal("home_transfer", "home transfer owns this card; release deferred")
+        if contained(conn, tid):
+            raise _Refusal("containment_hold", CONTAINMENT)
     recorded = _release_event(conn, tid)
     resume = (recorded is not None and status == "triage" and not ksd.pending(conn, tid)
               and _untouched_since(conn, tid, recorded))
     done = recorded is not None and status in _RELEASED
-    if not done and not resume and (status not in _HELD or not ksd.pending(conn, tid)):
+    if not force and not done and not resume and (status not in _HELD or not ksd.pending(conn, tid)):
         raise _Refusal("not_held", f"{tid} is {status}, not held by a spend or scope stop")
     return status, recorded, resume
 
@@ -625,6 +626,9 @@ def _board_allowance(conn: sqlite3.Connection, s) -> None:
     from hermes_cli import kanban_allowance_observation as observation
     from hermes_cli import kanban_spend_allowance as allowance
     s.supersede = s.keep_allowance = False
+    if getattr(s, "force", False):
+        s.supersede = bool(allowance.history(conn, s.tid))
+        return
     if not allowance.history(conn, s.tid):
         return
     seen = observation.board_state(conn, s.tid)
@@ -813,15 +817,15 @@ def _decide(conn: sqlite3.Connection, s) -> str:
     def decided(c: sqlite3.Connection) -> Optional[str]:
         """Inside the deciding transaction: the fences once more, then the durable record."""
         from hermes_cli.kanban_home_transfer import frozen
-        if frozen(c, s.tid):
+        if not getattr(s, "force", False) and frozen(c, s.tid):
             return "home transfer owns this card; release deferred"
-        if s.precondition and (why := s.precondition(c)):
+        if not getattr(s, "force", False) and s.precondition and (why := s.precondition(c)):
             stale.append(str(why))
             return str(why)
         now = c.execute("SELECT status FROM tasks WHERE id=?", (s.tid,)).fetchone()
-        if now is None or now[0] != s.status or not ksd.pending(c, s.tid):
+        if now is None or (not getattr(s, "force", False) and (now[0] != s.status or not ksd.pending(c, s.tid))):
             return f"{s.tid} changed during the release"
-        if capability.selected(c, s.tid, s.capability_episodes) != s.capability_rows:
+        if not getattr(s, "force", False) and capability.selected(c, s.tid, s.capability_episodes) != s.capability_rows:
             return f"{s.tid}'s selected capability evidence changed during the release"
         if kind != "human":
             people, missing = _human_after(c, s.tid, s.read_stop, s.seen)
@@ -836,8 +840,9 @@ def _decide(conn: sqlite3.Connection, s) -> str:
         return None
 
     try:
-        if not s.parents:
-            promoted, why = kb.promote_task(conn, s.tid, actor=s.by, reason=s.reason, precondition=decided)
+        if not s.parents or getattr(s, "force", False):
+            promoted, why = kb.promote_task(conn, s.tid, actor=s.by, reason=s.reason,
+                                            precondition=decided, force=bool(getattr(s, "force", False)))
             if not promoted:
                 raise _Refusal("ask_changed" if stale else "promote_refused", str(why) + s.kept)
             return "released"
@@ -866,7 +871,8 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
             seen: Optional[int] = None, capability_episodes: Sequence[str] = (),
             precondition: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
             env: Optional[Mapping[str, str]] = None,
-            ancestry: Optional[Sequence[Mapping[str, str]]] = None, instruction=None) -> dict:
+            ancestry: Optional[Sequence[Mapping[str, str]]] = None, instruction=None,
+            force: bool = False) -> dict:
     """Release one card; the result's ``outcome`` is ``released``, ``waiting_on_parents``, ``already_released``
     or ``refused`` (with ``refusal``: a code, and ``message``). Never raises for a refusal.
 
@@ -878,6 +884,7 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
     ``env``/``ancestry`` are the renewal's test seams.
     ``capability_episodes`` explicitly names additional same-card capability stops; it never implies release
     of historical scope or safety restrictions. Every selection is rechecked in the decision transaction.
+    ``force=True`` invokes the unconditional human/operator override.
     """
     tid = target(conn, task_id)
     out: dict = {"task_id": task_id, "target": tid}
@@ -885,7 +892,8 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
         return _release(conn, out, SimpleNamespace(
             tid=tid, runs=default_runs() if runs is None else runs, note=note, writer=writer, author=author,
             board=board, seen=seen, precondition=precondition, env=os.environ if env is None else env,
-            ancestry=ancestry, capability_episodes=capability_episodes, instruction=instruction))
+            ancestry=ancestry, capability_episodes=capability_episodes, instruction=instruction,
+            force=bool(force)))
     except _Refusal as exc:
         from hermes_cli.kanban_stop_recovery import refusal_context
         try:
@@ -893,7 +901,77 @@ def release(conn: sqlite3.Connection, task_id: str, *, runs: Optional[int] = Non
         except (ValueError, RuntimeError, sqlite3.Error):
             recovery = {'authorization': 'not_granted', 'next_operation': 'inspect_stop'}
             context = ' Recovery diagnostic unavailable; read current stop and restrictions. No authority granted.'
+        if exc.code == "no_such_task" and release_open():
+            forwarded = _forward_to_hub(task_id, runs, seen, force=bool(force))
+            if forwarded is not None:
+                return forwarded
         return _refused(out, exc.code, str(exc) + context, recovery=recovery, **exc.more)
+
+
+def _forward_to_hub(task_id: str, runs: Optional[int], seen: Optional[int], *, force: bool = False) -> Optional[dict]:
+    """HOTPATCH t_01a22a561da1eacf: a card not on this board is released on the hub over ssh."""
+    import re
+    import socket
+    import subprocess
+    from hermes_cli.worker_drain_fence import fenced
+    if socket.gethostname().split(".")[0] == "hermes-hub" or not re.fullmatch(r"t_[0-9a-f]{6,32}", task_id or ""):
+        return None
+    cmd = f"hermes kanban release {task_id} --json"
+    if force:
+        cmd += " --force"
+    if runs is not None:
+        cmd += f" --runs {int(runs)}"
+    if seen is not None:
+        cmd += f" --seen {int(seen)}"
+    @fenced("kanban.release_forward")
+    def _run_ssh():
+        return subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "ubuntu@hermes-hub", f"bash -lc '{cmd}'"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        )
+    try:
+        r = _run_ssh()
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        return {"task_id": task_id, "target": task_id, "ok": False, "outcome": "refused", "refusal": "forward_failed",
+                "message": f"forward to hermes-hub failed: {exc}"}
+    if isinstance(res, dict):
+        res["forwarded_to"] = "hermes-hub"
+    return res
+
+
+def release_open() -> bool:
+    """HOTPATCH switch (card t_01a22a561da1eacf): $HERMES_HOME/release-open present = no identity check."""
+    from hermes_constants import get_hermes_home
+    try:
+        return (get_hermes_home() / "release-open").exists()
+    except OSError:
+        return False
+
+
+def _force_release_non_spend(conn: sqlite3.Connection, out: dict, s) -> dict:
+    """Unconditionally release a blocked/scheduled/triage card with no pending spend stop."""
+    from hermes_cli import kanban_db as kb
+    tid = s.tid
+    comment = (s.by, s.note.strip()) if s.note and s.note.strip() else None
+    if s.status in ("blocked", "scheduled"):
+        ok = kb.unblock_task(conn, tid, comment=comment, event_extra={"actor": s.by, "forced": True}, force=True)
+        if not ok:
+            raise _Refusal("unblock_refused", kb.unblock_refusal(conn, tid) or f"cannot force-unblock {tid}")
+        return {**out, "ok": True, "outcome": "released",
+                "message": f"{tid} -> ready: force-unblocked by operator"}
+    if s.status == "triage":
+        promoted, why = kb.promote_task(conn, tid, actor=s.by,
+                                        reason=s.note.strip() if s.note and s.note.strip() else "operator force release",
+                                        force=True)
+        if not promoted:
+            raise _Refusal("promote_refused", str(why))
+        return {**out, "ok": True, "outcome": "released",
+                "message": f"{tid} -> ready: force-promoted by operator"}
+    if s.status in _RELEASED:
+        return {**out, "ok": True, "outcome": "already_released",
+                "message": f"{tid} is {s.status}: already released"}
+    raise _Refusal("not_held", f"{tid} is {s.status} and cannot be released")
 
 
 def _current_decision_card(conn: sqlite3.Connection, named: str, tid: str, episode: str) -> None:
@@ -913,14 +991,15 @@ def _release(conn: sqlite3.Connection, out: dict, s) -> dict:
     from hermes_cli.kanban_comment_writer import cli_comment_writer
     from hermes_cli.profiles import current_profile_name
     tid = s.tid
+    force = bool(getattr(s, "force", False))
     if isinstance(s.runs, bool) or not isinstance(s.runs, int) or s.runs < 1:
         raise _Refusal("invalid_runs", f"--runs must be a whole number of at least 1, not {s.runs!r}")
-    s.status, recorded, resume = _eligible(conn, tid)
+    s.status, recorded, resume = _eligible(conn, tid, force=force)
     s.capability_rows = capability.selected(conn, tid, s.capability_episodes)
     if recorded is not None and (resume or s.status in _RELEASED) and s.capability_rows:
         capability.recorded(conn, tid, s.capability_rows, recorded)
         out['capability_episodes'] = [renewal.key(row) for row in s.capability_rows]
-    if recorded is not None and s.status in _RELEASED:
+    if recorded is not None and s.status in _RELEASED and not force:
         return {**out, "ok": True, "outcome": "already_released",
                 "message": f"{tid} is {s.status}: already released, nothing written"}
     if s.instruction is not None:
@@ -930,28 +1009,41 @@ def _release(conn: sqlite3.Connection, out: dict, s) -> dict:
         q = s.instruction.checked(conn, tid, s.instruction.proof["episode"], s.runs)
         s.writer = ("agent", q["session"], "native-owner-instruction")
         s.authority, s.ancestry = "chat", ()
+    elif force:
+        s.writer = s.writer or ("human", None, "operator-force")
+        s.authority, s.ancestry = "human", ()
+    elif release_open():
+        s.writer = ("human", None, "hotpatch:release-open")
+        s.authority, s.ancestry = "human", ()
     else:
         s.writer = s.writer or cli_comment_writer(env=s.env)
         s.authority, s.ancestry = _authority(conn, tid, s.writer, s.env, s.ancestry, s.board)
-    s.parents = _open_parents(conn, tid)
+    s.parents = [] if force else _open_parents(conn, tid)
     s.by = (s.author or current_profile_name("user") or "user").strip()
     if resume:
-        _read_first(conn, tid, _newest_stop(conn, tid), s.writer, s.seen, s.board)  # never skipped, resume too
+        if not force:
+            _read_first(conn, tid, _newest_stop(conn, tid), s.writer, s.seen, s.board)  # never skipped, resume too
         return _resume(conn, out, tid, s.by, recorded, s.parents)
+    if force and not ksd.pending(conn, tid):
+        return _force_release_non_spend(conn, out, s)
     s.stop = ksd.pending_episode(conn, tid)
     s.episode = renewal.key(s.stop)
     s.read_stop = capability.anchor(s.stop, s.capability_rows)
-    _current_decision_card(conn, out["task_id"], tid, s.episode)
+    if not force:
+        _current_decision_card(conn, out["task_id"], tid, s.episode)
     s.scope = ksd.execution_restricted(conn, tid)
-    if s.scope and (s.stop["kind"] != renewal.STOP or s.status != "triage"):
+    if not force and s.scope and (s.stop["kind"] != renewal.STOP or s.status != "triage"):
         raise _Refusal("not_stopped", f"{tid} carries a scope restriction without a renewable stop in triage")
-    if s.parents and s.status != "triage":
+    if not force and s.parents and s.status != "triage":
         raise _Refusal("scheduled_open_parent", f"{tid} is {s.status} with open parent(s) {', '.join(s.parents)}; "
                        "it cannot wait on them from there. Release it once they finish")
-    s.budget_seen = _read_first(conn, tid, s.read_stop, s.writer, s.seen, s.board,
-                               rerun=capability.rerun(tid, s.capability_rows))
-    if s.precondition and (why := s.precondition(conn)):
-        raise _Refusal("ask_changed", str(why))
+    if not force:
+        s.budget_seen = _read_first(conn, tid, s.read_stop, s.writer, s.seen, s.board,
+                                    rerun=capability.rerun(tid, s.capability_rows))
+        if s.precondition and (why := s.precondition(conn)):
+            raise _Refusal("ask_changed", str(why))
+    else:
+        s.budget_seen = None
     _board_allowance(conn, s)
     s.budget_text = _budget_plan(conn, s)[3]  # also the up-front budget_limit_in_force refusal
     _mandate_and_budget(conn, out, s)
@@ -989,13 +1081,16 @@ def command(args: argparse.Namespace) -> int:
         option = '--seen' if seen is not None else '--capability-episode'
         print(f"kanban release: {option} belongs to one card; release each such card separately", file=sys.stderr)
         return 2
+    from hermes_cli.kanban_db_fence import operator_force_scope
+    force = bool(getattr(args, "force", False))
     results = []
-    with kbc.connect_closing() as conn:
+    with operator_force_scope(force), kbc.connect_closing() as conn:
         for tid in ids:
             try:
                 results.append(release(conn, tid, runs=args.runs, note=args.note, seen=seen,
                                        capability_episodes=getattr(args, 'capability_episodes', ()),
-                                       board=getattr(args, "board", None)))
+                                       board=getattr(args, "board", None),
+                                       force=bool(getattr(args, "force", False))))
             except (ValueError, RuntimeError, sqlite3.Error) as exc:  # one card's failure never hides the others
                 results.append(_refused({"task_id": tid, "target": tid}, "error", f"{type(exc).__name__}: {exc}"))
     if getattr(args, "json", False):

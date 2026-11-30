@@ -475,6 +475,28 @@ def _sweep_sub(conn, slug, sub, grace_s, now, session_db, _kb, _kbn, kinds, fmt,
             _warn_if_overdue(key, now - oldest)
 
 
+def _handle_interactive_sideband_delivery(
+    wake, conn, _kbn, session_db, slug, ident, tip, texts, text, metadata, old, new, verdict, held_by,
+) -> tuple[bool, Optional[dict]]:
+    if wake is not wake_turn:
+        return False, None
+    sb = _persist_sideband_if_interactive(conn, _kbn, session_db, ident, tip, text, metadata, old, new)
+    if sb == "deferred":
+        if verdict is None:
+            _wake_slots.release()
+        return True, None
+    if sb == "written":
+        if verdict is None:
+            _wake_slots.release()
+        with contextlib.suppress(Exception):
+            _kbn.ack_notify_claim(conn, upto=new, from_cursor=old, **ident)
+        logger.info("kanban notice routed to session_events sideband for interactive session %s (board=%s task=%s events=%d)",
+                    tip, slug, ident["task_id"], len(texts))
+        return True, {"board": slug, "task_id": ident["task_id"], "chat_id": ident["chat_id"], "session_id": tip,
+                      "texts": texts, "woken": False, "wake_result": "sideband", "held_by": held_by}
+    return False, None
+
+
 def _deliver_sub(conn, slug, sub, ident, grace_s, now, session_db, _kb, _kbn, kinds, fmt, wake, holders,
                  spawn) -> Optional[dict]:
     from hermes_cli.kanban_placement import is_placeholder_session
@@ -565,6 +587,11 @@ def _deliver_sub(conn, slug, sub, ident, grace_s, now, session_db, _kb, _kbn, ki
                         slug, ident["task_id"], tip)
         return None
     persisted = True
+    sb_handled, sb_result = _handle_interactive_sideband_delivery(
+        wake, conn, _kbn, session_db, slug, ident, tip, texts, text, metadata, old, new, verdict, held_by,
+    )
+    if sb_handled:
+        return sb_result
     if verdict is None:  # a worker slot is ours: the job wakes, or writes the row itself
         try:
             verdict = spawn(lambda: _wake_job(wake, session_db, slug, ident, tip, text, metadata, old, new, now))
@@ -649,6 +676,30 @@ def _route_notice(holders, ident, tip, slug, task, texts, now, grace_s) -> tuple
     if skip:
         return held_by, skip
     return (held_by, None) if _wake_slots.acquire(blocking=False) else (held_by, "skipped:slots")
+
+
+def _persist_sideband_if_interactive(conn, _kbn, session_db, ident, tip, text, metadata, old, new) -> str:
+    """When ``tip`` is an interactive session, record ``metadata`` in ``session_events`` sideband.
+    Returns ``"written"``, ``"deferred"`` (rewound on lock/overlap), or ``"skip"`` (non-interactive)."""
+    from hermes_state_errors import CompressionSessionClosedError, KanbanNoticeOverlapError, SessionTurnLeaseLostError
+
+    key = _stall_key(metadata["board"], ident)
+    try:
+        with session_db(ident["chat_id"]) as (db, _tip):
+            if db is None or not getattr(db, "should_route_notice_to_sideband", lambda _id: False)(tip):
+                return "skip"
+            db.append_session_event(tip, "kanban_notice", text, metadata)
+            return "written"
+    except (SessionTurnLeaseLostError, CompressionSessionClosedError, KanbanNoticeOverlapError, sqlite3.Error, OSError) as exc:
+        with contextlib.suppress(Exception):
+            _kbn.rewind_notify_cursor(conn, claimed_cursor=new, old_cursor=old, **ident)
+        _note_stall(key, f"{type(exc).__name__}: {exc}")
+        logger.info("kanban sideband notice for %s/%s to chat %s deferred (%s); retrying next pass",
+                    key[0], key[1], tip, type(exc).__name__)
+        return "deferred"
+    except Exception:
+        logger.debug("kanban sideband notice fell back for %s", tip, exc_info=True)
+        return "skip"
 
 
 def _persist_notice(conn, _kbn, session_db, ident, tip, text, metadata, old, new) -> bool:

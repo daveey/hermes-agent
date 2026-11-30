@@ -49,8 +49,12 @@ def refuse_live_lease(conn: sqlite3.Connection, task_id: str, verb: Optional[str
 def archive(conn: sqlite3.Connection, task_id: str) -> tuple[bool, Optional[str]]:
     """Archive, or send a stop request when another machine runs the card under its live Board lease
     (``kanban_remote_stop``): ``(ok, holder)``, holder set when the archive is pending there."""
+    from hermes_cli.kanban_containment_connections import held
+    from hermes_cli.kanban_containment_human import HumanArchive
+    from hermes_cli.kanban_containment_lifecycle import ContainmentRefused
     try:
-        out = _remote_archive(conn, task_id)
-    except RemoteArchiveRefused as exc:
+        human = HumanArchive("Desktop UI Archive") if held(conn, task_id) else None
+        out = _remote_archive(conn, task_id, human=human)
+    except (RemoteArchiveRefused, ContainmentRefused) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return bool(out), (out or {}).get("holder") if (out or {}).get("status") == "archive_pending" else None

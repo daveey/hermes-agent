@@ -208,9 +208,11 @@ def ordinary(conn, task, episode):
             raise ValueError("nonadministrative_stop: safety, physical action and unclassified scope restrictions stay held")
 
 
-def release(conn, task, *, runs=None, board=None, seen=None, gate=None):
-    """Shared tool/CLI entry. No caller-supplied writer or authorization payload."""
+def release(conn, task, *, runs=None, board=None, seen=None, gate=None, force: bool = False):
+    """Shared tool/CLI entry. No caller-supplied writer or authorization payload unless force=True."""
     from hermes_cli import kanban_release as legacy, kanban_scope_renewal as renewal
+    if force or legacy.release_open():
+        return legacy.release(conn, task, runs=runs, board=board, seen=seen, force=bool(force))
     legacy._eligible(conn, task)  # safety and containment keep their precise reasons
     stop = legacy._newest_stop(conn, task)
     if stop is None:

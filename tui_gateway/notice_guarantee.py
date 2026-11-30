@@ -352,6 +352,15 @@ def _supersede(db: Any, cand: dict, now: float) -> str:
 def _wake(sid: str, msg_id: int) -> str:
     from tui_gateway import server
     meta = {"display_text": CLOSEOUT_DISPLAY, "closeout": {"state": "self", "of": msg_id}}
+    try:
+        from tui_gateway.kanban_unloaded import find_session_db
+        with find_session_db(sid) as (db, tip):
+            target = tip or sid
+            if db is not None and getattr(db, "should_route_notice_to_sideband", lambda _id: False)(target):
+                db.append_session_event(target, "kanban_closeout", CLOSEOUT_TEXT, meta)
+                return "started"
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        logger.debug("notice_guarantee sideband wake skipped for %s", sid, exc_info=True)
     return server._wake_session_turn(sid, CLOSEOUT_TEXT, display_kind="kanban_notice", display_metadata=meta,
                                      label="notice-closeout")
 

@@ -1,10 +1,25 @@
-import type { ChildProcess } from 'node:child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 
 import type { RelaunchOptions } from 'electron'
 
 import { LAUNCHER_READY_FD_ENV } from './linux-launcher-ready'
 import { restoreLaunchTmpdir } from './linux-sandbox-relaunch'
 import { canRelaunch, relaunchTarget, spawnRelaunch } from './relaunch-target'
+
+/** Return enclosing ``.../Name.app`` bundle path on macOS when ``execPath`` is inside a ``.app`` bundle. */
+export function macAppBundlePath(execPath: string): string | null {
+  const marker = '.app/Contents/MacOS/'
+  const normalized = execPath.split(path.sep).join('/')
+  const idx = normalized.indexOf(marker)
+
+  if (idx === -1) {
+    return null
+  }
+
+  return normalized.slice(0, idx + 4)
+}
 
 interface RelaunchHost {
   relaunch(options: RelaunchOptions): void
@@ -53,6 +68,56 @@ export function createAppRelauncher(
   execPath: string = process.execPath,
   env: NodeJS.ProcessEnv = process.env
 ): AppRelauncher {
+  if (platform === 'darwin') {
+    const bundlePath = macAppBundlePath(execPath)
+
+    if (bundlePath && fs.existsSync(bundlePath)) {
+      let exiting = false
+
+      return {
+        commandLine: app.commandLine,
+        releaseSingleInstanceLock: () => app.releaseSingleInstanceLock(),
+        relaunch: options => {
+          if (exiting) {
+            return
+          }
+
+          const args = options.args ?? process.argv.slice(1)
+
+          const waitScript =
+            'pid="$1"; bundle="$2"; shift 2; ' +
+            'while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; ' +
+            'exec /usr/bin/open -n -a "$bundle" --args "$@"'
+
+          try {
+            const child = spawn('/bin/sh', ['-c', waitScript, 'hermes-relaunch', String(process.pid), bundlePath, ...args], {
+              detached: true,
+              stdio: 'ignore',
+              env
+            })
+
+            child.unref()
+
+            return
+          } catch (error) {
+            console.error(
+              `[hermes] macOS open -n relaunch of ${bundlePath} failed (${String(error)}); using Electron instead`
+            )
+          }
+
+          app.relaunch({ args })
+        },
+        exit: code => {
+          exiting = true
+          app.releaseSingleInstanceLock()
+          app.exit(code)
+        }
+      }
+    }
+
+    return app
+  }
+
   if (platform !== 'linux') {
     return app
   }

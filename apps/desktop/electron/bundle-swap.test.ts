@@ -4,7 +4,12 @@ import path from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import { detectBundleSwap, readBundleSwapStamp } from './bundle-swap'
+import {
+  BUNDLE_SWAP_RELAUNCH_FLAG,
+  detectBundleSwap,
+  readBundleSwapStamp,
+  resolveBundleSwapPending
+} from './bundle-swap'
 
 const RUNNING = { builtAt: '2026-08-29T04:00:00.000Z', commit: 'a'.repeat(40), source: 'local' }
 
@@ -62,5 +67,24 @@ describe('detectBundleSwap', () => {
 
     expect(detectBundleSwap(fallbackTagged, { ...RUNNING, commit: 'b'.repeat(40) })).toBe(false)
     expect(detectBundleSwap(RUNNING, fallbackCommit)).toBe(false)
+  })
+})
+
+describe('resolveBundleSwapPending', () => {
+  it('breaks relaunch loops when BUNDLE_SWAP_RELAUNCH_FLAG is already present', () => {
+    const resources = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-swap-loop-'))
+
+    try {
+      fs.writeFileSync(
+        path.join(resources, 'install-stamp.json'),
+        JSON.stringify({ ...RUNNING, commit: 'b'.repeat(40) })
+      )
+
+      expect(resolveBundleSwapPending(true, ['Hermes'], RUNNING, resources)).toBe(true)
+      expect(resolveBundleSwapPending(true, ['Hermes', BUNDLE_SWAP_RELAUNCH_FLAG], RUNNING, resources)).toBe(false)
+      expect(resolveBundleSwapPending(false, ['Hermes'], RUNNING, resources)).toBe(false)
+    } finally {
+      fs.rmSync(resources, { recursive: true, force: true })
+    }
   })
 })

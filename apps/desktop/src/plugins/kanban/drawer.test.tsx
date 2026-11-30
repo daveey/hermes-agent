@@ -588,4 +588,31 @@ describe('blocked task detail', () => {
       )
     )
   })
+
+  it('always renders Release and Archive buttons for blocked/triage/scheduled tasks', async () => {
+    for (const status of ['blocked', 'triage', 'scheduled'] as const) {
+      detail = {
+        ...blockedDetail,
+        task: { ...blockedDetail.task, status }
+      }
+      openDrawer()
+      const releaseBtn = await screen.findByRole('button', { name: 'Release' })
+      const archiveBtn = await screen.findByRole('button', { name: 'Archive' })
+      fireEvent.click(releaseBtn)
+      await waitFor(() =>
+        expect(rest).toHaveBeenCalledWith(
+          '/tasks/t_example/release',
+          expect.objectContaining({ method: 'POST', body: { force: true } })
+        )
+      )
+      fireEvent.click(archiveBtn)
+      await waitFor(() =>
+        expect(rest).toHaveBeenCalledWith(
+          '/tasks/t_example',
+          expect.objectContaining({ method: 'PATCH', body: { status: 'archived' } })
+        )
+      )
+      cleanup()
+    }
+  })
 })
