@@ -22,6 +22,7 @@ from hermes_cli.kanban_actionability_recovery import ACTIONS, _text
 KEY = 'actionability_contract'
 MARKER = '[actionability-escalation {op_id}]'
 MAX_AHEAD_S = 14 * 86400  # the SQLite path's canonical 14-day bound
+TERMINAL = frozenset({'done', 'archived', 'cancelled'})
 _AGENT_ENV = ('HERMES_SESSION_KEY', 'HERMES_SESSION_ID', 'HERMES_SESSION_SOURCE', 'HERMES_RPC_SOCKET',
               'HERMES_KERNEL_SENTINEL')
 
@@ -46,6 +47,9 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
     from hermes_cli.kanban_actionability_aurora import _wake_at
     return {'status': card.get('status'), 'assignee': card.get('assignee') or None,
             'owning_session_id': card.get('owning_session_id') or None,
+            # Triage has no durable park timestamp/episode token in Aurora. A later return to triage
+            # (even with the same question) must not resurrect an old decision obligation.
+            'triage_revision': card.get('version') if card.get('status') == 'triage' else None,
             'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
             'scheduled_wait': json.loads(canonical({key: meta.get(key) for key in
                                ('schedule_reason', 'wake_on_card', 'wake_check')}))
@@ -64,6 +68,8 @@ def current_owner(card: Mapping[str, Any]) -> dict | None:
 
 def recorded(card: Mapping[str, Any]) -> dict | None:
     """The card's recorded contract when it still binds the card's current facts, else None."""
+    if card.get('status') in TERMINAL:
+        return None
     raw = card.get('metadata')
     meta: Mapping[str, Any] = raw if isinstance(raw, dict) else {}
     record = meta.get(KEY)
@@ -72,7 +78,14 @@ def recorded(card: Mapping[str, Any]) -> dict | None:
     deadline = record.get('deadline_at')
     if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline <= 0:
         return None
-    if record.get('facts') != bound_facts(card) or record.get('owner') != current_owner(card):
+    facts = bound_facts(card)
+    if card.get('status') == 'triage':
+        if type(card.get('version')) is not int:
+            return None
+        # Applying the contract increments the version exactly once under expected_version CAS.
+        # Any further triage revision is conservatively a new decision snapshot, not this contract.
+        facts['triage_revision'] = card['version'] - 1
+    if record.get('facts') != facts or record.get('owner') != current_owner(card):
         return None
     request = record.get('request')
     if not isinstance(request, dict) or digest(canonical(request)) != record.get('request_sha256'):
@@ -115,6 +128,11 @@ def _card(client, task_id: str) -> dict:
     return card
 
 
+def _require_nonterminal(card: Mapping[str, Any]) -> None:
+    if card.get('status') in TERMINAL:
+        raise ValueError('terminal Aurora card cannot accept an actionability obligation or escalation')
+
+
 def _write_snapshot(client, task_id: str) -> tuple[dict, dict]:
     """Refuse old servers before sending a mutation they could silently execute unfenced."""
     raw = client.get_card(task_id) or {}
@@ -122,6 +140,7 @@ def _write_snapshot(client, task_id: str) -> tuple[dict, dict]:
     if not isinstance(card, dict) or card.get('id') != task_id:
         raise ValueError(f'Aurora card {task_id} unavailable')
     authorize(card)
+    _require_nonterminal(card)
     if raw.get('actionability_fence_version') != 1 or type(card.get('version')) is not int:
         raise ValueError('Aurora actionability fencing unavailable; upgrade the control plane before writing')
     return raw, card
@@ -162,6 +181,7 @@ def preview(client, task_id: str, *, now: int | None = None, **obligation) -> di
     now = int(time.time()) if now is None else now
     card = _card(client, task_id)
     authorize(card)
+    _require_nonterminal(card)
     request = _request(card, obligation, now)
     raw = canonical(request)
     sha = digest(raw)

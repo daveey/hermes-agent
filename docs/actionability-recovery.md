@@ -25,6 +25,15 @@ owner-addressed comment, never releases a hold or retries work. Historical cards
 without an owner-supplied deadline stay explicit residuals: notify the existing
 owner to record a real obligation or re-park, rather than inventing a deadline.
 
+Terminal cards (`done`, `archived`, `cancelled`) cannot preview, apply or escalate
+an obligation, and their stored contracts are ignored. Aurora has no durable
+triage-episode token, so triage obligations additionally bind the exact card
+revision, allowing only the contract write's own single version increment.
+Any later card edit conservatively invalidates that decision snapshot, even if
+its status/question are unchanged; a fresh owner preview is required. Comments
+do not change that revision. This deliberately prefers an explicit residual over
+resurrecting a previous triage decision after another run.
+
 ## SQLite / synced Board custody
 
 Run on the task's primary home board, using that home's authenticated gateway.
