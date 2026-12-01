@@ -19,6 +19,13 @@ from urllib.parse import quote as _url_quote
 
 import httpx
 
+from hermes_cli.aurora_pytest_guard import (
+    cp_env_token_candidates as _cp_env_token_candidates,
+    is_live_control_plane_url as _is_live_control_plane_url,
+    live_cp_refusal_message as _live_cp_refusal_message,
+    pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
+)
+
 from hermes_cli.aurora_read_cache import (
     SingleFlightTTLCache,
     decode_json_bytes,
@@ -177,14 +184,7 @@ def _read_local_cp_env_token() -> str:
     global _ENV_TOKEN_CACHE
     if not _is_loopback_url(aurora_cp_url()):
         return ""
-    home_raw = os.environ.get("HERMES_HOME", "").strip()
-    candidates = []
-    if home_raw:
-        candidates.append(os.path.join(home_raw, "aurora-cp.env"))
-    default_env = os.path.join(os.path.expanduser("~"), ".hermes", "aurora-cp.env")
-    if default_env not in candidates:
-        candidates.append(default_env)
-    for path in candidates:
+    for path in _cp_env_token_candidates(os.environ.get("HERMES_HOME", "").strip()):
         try:
             st = os.stat(path)
         except OSError:
@@ -268,6 +268,8 @@ def _get_client() -> httpx.Client:
         if _TEST_CLIENT_OVERRIDE is not None:
             return _TEST_CLIENT_OVERRIDE
         base_url = aurora_cp_url()
+        if refusal := _live_cp_refusal_message(base_url, include_client_hint=True):
+            raise AuroraSessionsError(refusal)
         token = _aurora_cp_token()
         key = (base_url, token)
         if _SHARED_CLIENT is not None and _SHARED_CLIENT_KEY == key and not _SHARED_CLIENT.is_closed:

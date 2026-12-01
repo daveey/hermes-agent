@@ -210,12 +210,21 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_KANBAN_RUN_ID",
     "HERMES_KANBAN_CLAIM_LOCK",
     "HERMES_KANBAN_DISPATCH_IN_GATEWAY",
-    # Aurora Control Plane board selection: a pool worker's flag/URL would route legacy-board tests
-    # to the live control plane. Aurora tests set them explicitly. [daveey]
+    # Aurora Control Plane board/session selection: a pool worker's flags/URL/tokens would route
+    # legacy-board or SessionDB tests to the live control plane. Aurora tests set them explicitly. [daveey]
     "HERMES_AURORA_KANBAN",
     "HERMES_AURORA_PRIMARY",
+    "HERMES_AURORA_SESSIONS",
+    "HERMES_AURORA_STORES",
+    "HERMES_AURORA_STORES_FORCE",
+    "HERMES_AURORA_MODEL_ROUTING",
+    "HERMES_AURORA_STORE_NAMESPACE",
     "HERMES_AURORA_CP_URL",
+    "HERMES_AURORA_CP_TOKEN",
+    "HERMES_AURORA_DATABASE_URL",
+    "HERMES_CP_API_TOKEN",
     "HERMES_CONTROL_PLANE_URL",
+    "HERMES_CONTROL_PLANE_TOKEN",
     # Pytest is routinely launched from a delegated worker.  The worker
     # lineage marker must not make parent-state tests run as delegated
     # children; tests that exercise child behavior set it explicitly.

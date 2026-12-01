@@ -11,6 +11,12 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
+from hermes_cli.aurora_pytest_guard import (
+    env_files_allowed_under_pytest as _env_files_allowed_under_pytest,
+    is_live_control_plane_url as _is_live_control_plane_url,
+    pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
+)
+
 logger = logging.getLogger(__name__)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -84,8 +90,12 @@ def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
     if custom_ns:
         namespace = custom_ns
 
-    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()  # health: allow HX001 -- resolves root dir holding .env and aurora-cp.env
-    dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    pytest_blocked = _pytest_live_aurora_blocked()
+    raw_home = os.environ.get("HERMES_HOME", "").strip()
+    default_home = Path.home() / ".hermes"  # health: allow HX001 -- resolves root dir holding .env and aurora-cp.env
+    hermes_root = Path(raw_home or default_home).expanduser()
+    allow_env_files = _env_files_allowed_under_pytest(raw_home, default_home) if pytest_blocked else True
+    dot_env = _read_env_file(hermes_root / ".env") if (is_live and allow_env_files) else {}
     primary_raw = (
         os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()  # health: allow HX002 -- Aurora primary store cutover mode flag
         or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()  # health: allow HX002 -- Aurora auxiliary stores cutover mode flag
@@ -100,12 +110,14 @@ def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
         or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
         or _DEFAULT_CP_URL
     ).rstrip("/")
+    if pytest_blocked and not force and _is_live_control_plane_url(cp_url):
+        return None
     token = (
         os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()  # health: allow HX002 -- Aurora control-plane auth token
         or os.environ.get("HERMES_CP_API_TOKEN", "").strip()  # health: allow HX002 -- control-plane API auth token alias
         or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()  # health: allow HX002 -- legacy control-plane auth token alias
     )
-    if not token:
+    if not token and allow_env_files:
         cp_env = _read_env_file(hermes_root / "aurora-cp.env")
         token = (
             cp_env.get("HERMES_AURORA_CP_TOKEN", "")
@@ -118,6 +130,12 @@ def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
 
 
 def _cp_post(base_url: str, token: str, endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
+    if _pytest_live_aurora_blocked() and _is_live_control_plane_url(base_url):
+        raise _CPHTTPError(
+            0,
+            f"Refusing live Aurora Control Plane call ({base_url}{endpoint}) inside pytest. "
+            "Bind a test server on an ephemeral loopback port or set HERMES_AURORA_ALLOW_IN_PYTEST=1.",
+        )
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:

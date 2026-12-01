@@ -1561,3 +1561,99 @@ def test_get_sessions_batch_raises_on_control_plane_failure(fake_cp):
     fake_cp.fail_reads = True
     with pytest.raises(aurora_sessions.AuroraSessionsError):
         aurora_sessions.get_sessions_batch(["s1", "s2"])
+
+
+def test_pytest_guard_blocks_live_aurora_sessions_and_prod_token(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Inside pytest, SessionDB and aurora_sessions must refuse live CP calls and ~/.hermes/aurora-cp.env reads."""
+    from pathlib import Path as _Path
+
+    aurora_sessions.set_http_client_for_tests(None)
+    aurora_sessions.close_client()
+    aurora_sessions._ENV_TOKEN_CACHE = None
+    try:
+        monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/hermes_cli/test_aurora_sessions.py::test_pytest_guard")
+        monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+        monkeypatch.delenv("HERMES_AURORA_CP_TOKEN", raising=False)
+        monkeypatch.delenv("HERMES_CP_API_TOKEN", raising=False)
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+
+        # Never fall back to ~/.hermes/aurora-cp.env when HERMES_HOME is unset, "~/.hermes", or ~/.hermes
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        assert aurora_sessions._read_local_cp_env_token() == ""
+        monkeypatch.setenv("HERMES_HOME", "~/.hermes")
+        assert aurora_sessions._read_local_cp_env_token() == ""
+        monkeypatch.setenv("HERMES_HOME", str(_Path.home() / ".hermes"))
+        assert aurora_sessions._read_local_cp_env_token() == ""
+
+        # Symlink aliasing a protected default root's aurora-cp.env must also be blocked
+        fake_home = tmp_path / "fake_home"
+        fake_default = fake_home / ".hermes"
+        fake_default.mkdir(parents=True)
+        (fake_default / "aurora-cp.env").write_text("HERMES_CP_API_TOKEN=prod-secret\n", encoding="utf-8")
+        alias_home = tmp_path / "alias_home"
+        alias_home.mkdir()
+        (alias_home / "aurora-cp.env").symlink_to(fake_default / "aurora-cp.env")
+        monkeypatch.setattr(_Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("HERMES_HOME", str(alias_home))
+        aurora_sessions._ENV_TOKEN_CACHE = None
+        assert aurora_sessions._read_local_cp_env_token() == ""
+
+        # Explicit isolated temp HERMES_HOME with its own aurora-cp.env IS allowed
+        iso_home = tmp_path / "isolated_home"
+        iso_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(iso_home))
+        aurora_sessions._ENV_TOKEN_CACHE = None
+        assert aurora_sessions._read_local_cp_env_token() == ""
+        (iso_home / "aurora-cp.env").write_text("HERMES_CP_API_TOKEN=isolated-test-token\n", encoding="utf-8")
+        aurora_sessions._ENV_TOKEN_CACHE = None
+        assert aurora_sessions._read_local_cp_env_token() == "isolated-test-token"
+
+        # Refuse live CP URLs (prod port 8780, portless loopback, non-loopback, malformed)
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+        monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
+        for bad_url in (
+            "http://127.0.0.1:8780",
+            "http://localhost",
+            "http://[::1]:8780",
+            "http://100.104.201.88:8780",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:99999",
+        ):
+            assert aurora_sessions._is_live_control_plane_url(bad_url) is True
+            monkeypatch.setenv("HERMES_AURORA_CP_URL", bad_url)
+            with pytest.raises(aurora_sessions.AuroraSessionsError, match="Refusing live Aurora Control Plane call"):
+                aurora_sessions._get_client()
+
+        # Exact regression: SessionDB(db_path=tmp_path/'state.db') with leaked HERMES_AURORA_PRIMARY=1
+        # must fail loudly before touching live Aurora, never writing 'chat-controls' into production.
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+        db = SessionDB(db_path=tmp_path / "state.db")
+        try:
+            with pytest.raises(aurora_sessions.AuroraSessionsError, match="Refusing live Aurora Control Plane call"):
+                db.create_session("chat-controls", source="desktop")
+        finally:
+            db.close()
+
+        # Ephemeral loopback test servers are allowed
+        assert aurora_sessions._is_live_control_plane_url("http://127.0.0.1:18780") is False
+        assert aurora_sessions._is_live_control_plane_url("http://[::1]:18780") is False
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780")
+        client = aurora_sessions._get_client()
+        assert str(client.base_url).rstrip("/") == "http://127.0.0.1:18780"
+        aurora_sessions.close_client()
+
+        # Opt-in escape hatch disables the guard, and unsetting it refuses even a previously cached _SHARED_CLIENT
+        assert aurora_sessions._pytest_live_aurora_blocked({"PYTEST_CURRENT_TEST": "x"}) is True
+        assert aurora_sessions._pytest_live_aurora_blocked({}) is False
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+        monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+        assert aurora_sessions._pytest_live_aurora_blocked() is False
+        cached = aurora_sessions._get_client()
+        assert str(cached.base_url).rstrip("/") == "http://127.0.0.1:8780"
+        monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+        with pytest.raises(aurora_sessions.AuroraSessionsError, match="Refusing live Aurora Control Plane call"):
+            aurora_sessions._get_client()
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+        aurora_sessions.close_client()
+        aurora_sessions._ENV_TOKEN_CACHE = None

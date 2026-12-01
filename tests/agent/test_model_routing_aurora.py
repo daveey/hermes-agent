@@ -188,3 +188,41 @@ def test_aurora_routing_state_never_creates_sqlite_and_rolls_back_prepare(tmp_pa
     # Zero SQLite file or parent dir was ever created
     assert not sqlite_path.exists()
     assert not sqlite_path.parent.exists()
+
+
+def test_pytest_guard_blocks_live_aurora_model_routing(tmp_path: Path, monkeypatch) -> None:
+    from agent import model_routing_state as mrs
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/agent/test_model_routing_aurora.py::test_pytest_guard")
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_MODEL_ROUTING", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_STORES_FORCE", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+
+    # _env_files_allowed_under_pytest blocks empty, tilde "~/.hermes", and Path.home()/.hermes
+    default_home = Path.home() / ".hermes"
+    assert mrs._env_files_allowed_under_pytest("", default_home) is False
+    assert mrs._env_files_allowed_under_pytest("~/.hermes", default_home) is False
+    assert mrs._env_files_allowed_under_pytest(str(default_home), default_home) is False
+    assert mrs._env_files_allowed_under_pytest(str(tmp_path), default_home) is True
+
+    # Non-forced live CP URL under pytest falls back to local isolated SQLite instead of hitting :8780
+    assert mrs._aurora_routing_config(tmp_path / "model-routing.sqlite3") is None
+
+    # Forced mode against live :8780 fails loudly via RoutingState instead of sending HTTP requests
+    monkeypatch.setenv("HERMES_AURORA_MODEL_ROUTING", "1")
+    state = RoutingState(tmp_path / "forced-routing.sqlite3")
+    with pytest.raises(mrs._CPHTTPError, match="Refusing live Aurora Control Plane call"):
+        state.peek("s1", "deep")
+
+    # Direct _cp_post against live CP URLs refuses inside pytest
+    for bad_url in ("http://127.0.0.1:8780", "http://localhost", "http://100.104.201.88:8780"):
+        with pytest.raises(mrs._CPHTTPError, match="Refusing live Aurora Control Plane call"):
+            mrs._cp_post(bad_url, "tok", "/v1/stores/routing/peek", {})
+
+    # Ephemeral loopback port is allowed, and HERMES_AURORA_ALLOW_IN_PYTEST=1 opts out
+    assert mrs._is_live_control_plane_url("http://127.0.0.1:18780") is False
+    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+    assert mrs._pytest_live_aurora_blocked() is False
