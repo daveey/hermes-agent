@@ -619,11 +619,10 @@ def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile:
     if aurora_sessions.is_aurora_sessions_enabled():
         scope_prof = (profile or "default").strip() or "default"
         try:
-            rows = []
-            for sid in wanted:
-                row = aurora_sessions.get_session(sid, profile_name=scope_prof)
-                if row is not None:
-                    rows.append(row)
+            batch = aurora_sessions.get_sessions_batch(
+                wanted, profile_name=scope_prof, include_lineage=True
+            )
+            rows = [batch[sid] for sid in wanted if sid in batch]
         except aurora_sessions.AuroraSessionsError as exc:
             if aurora_sessions.is_aurora_primary_enabled():
                 raise HTTPException(status_code=503, detail=str(exc)) from exc

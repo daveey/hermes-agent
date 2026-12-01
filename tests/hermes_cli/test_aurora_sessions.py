@@ -1502,3 +1502,62 @@ def test_aurora_primary_steer_revert_and_transfer_settlement(fake_cp, monkeypatc
         assert revert_steer_input(db, epoch=epoch, admission_id=a4["admission_id"], generation=gen) is False
     finally:
         db.close()
+
+
+def test_get_sessions_batch_dedupes_chunks_filters_and_includes_lineage(fake_cp):
+    assert aurora_sessions.get_sessions_batch([]) == {}
+    assert fake_cp.requests == []
+
+    fake_cp.sessions["s_a"] = _sample_cp_session("s_a", profile_name="default", title="Alpha")
+    fake_cp.sessions["s_b"] = _sample_cp_session("s_b", profile_name="worker", title="Beta")
+    fake_cp.sessions["s_b"]["lineage_id"] = "s_root"
+    fake_cp.sessions["s_root"] = _sample_cp_session("s_root", profile_name="worker", title="Root")
+
+    got = aurora_sessions.get_sessions_batch(["s_a", "s_missing", "s_b", "s_a", ""])
+    assert set(got.keys()) == {"s_a", "s_b"}
+    assert got["s_a"]["title"] == "Alpha"
+    assert got["s_b"]["title"] == "Beta"
+    batch_reqs = [r for r in fake_cp.requests if r[:2] == ("POST", "/v1/sessions/batch")]
+    assert len(batch_reqs) == 1
+    assert batch_reqs[0][2] == {"session_ids": ["s_a", "s_missing", "s_b"]}
+
+    # Profile filtering + include_lineage
+    got_worker = aurora_sessions.get_sessions_batch(
+        ["s_a", "s_b"], profile_name="worker", include_lineage=True
+    )
+    assert list(got_worker.keys()) == ["s_b"]
+    assert set(got_worker["s_b"]["_lineage_ids"]) == {"s_root", "s_b"}
+
+    # Auto-chunking when len(ids) > 500
+    fake_cp.requests.clear()
+    many_ids = [f"s_chunk_{i}" for i in range(505)]
+    fake_cp.sessions["s_chunk_0"] = _sample_cp_session("s_chunk_0", title="First")
+    fake_cp.sessions["s_chunk_504"] = _sample_cp_session("s_chunk_504", title="Last")
+    got_many = aurora_sessions.get_sessions_batch(many_ids)
+    assert set(got_many.keys()) == {"s_chunk_0", "s_chunk_504"}
+    chunk_reqs = [r for r in fake_cp.requests if r[:2] == ("POST", "/v1/sessions/batch")]
+    assert [len(r[2]["session_ids"]) for r in chunk_reqs] == [500, 5]
+
+
+@pytest.mark.parametrize("status_code", [404, 405])
+def test_get_sessions_batch_falls_back_cleanly_on_404_or_405(fake_cp, status_code):
+    fake_cp.batch_status_override = status_code
+    fake_cp.sessions["s1"] = _sample_cp_session("s1", profile_name="default", title="One")
+    fake_cp.sessions["s2"] = _sample_cp_session("s2", profile_name="default", title="Two")
+
+    got = aurora_sessions.get_sessions_batch(["s1", "missing", "s2", "s1"], profile_name="default")
+    assert set(got.keys()) == {"s1", "s2"}
+    assert got["s1"]["title"] == "One"
+    assert got["s2"]["title"] == "Two"
+    assert [r[:2] for r in fake_cp.requests] == [
+        ("POST", "/v1/sessions/batch"),
+        ("GET", "/v1/sessions/s1"),
+        ("GET", "/v1/sessions/missing"),
+        ("GET", "/v1/sessions/s2"),
+    ]
+
+
+def test_get_sessions_batch_raises_on_control_plane_failure(fake_cp):
+    fake_cp.fail_reads = True
+    with pytest.raises(aurora_sessions.AuroraSessionsError):
+        aurora_sessions.get_sessions_batch(["s1", "s2"])

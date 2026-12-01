@@ -696,6 +696,61 @@ def get_session(
     return row
 
 
+_MAX_BATCH_SESSION_IDS = 500
+
+
+def get_sessions_batch(
+    session_ids: Iterable[str],
+    *,
+    profile_name: Optional[str] = None,
+    include_lineage: bool = False,
+    now: Optional[float] = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch sessions via chunked ``POST /v1/sessions/batch`` (falling back to ``get_session`` on 404/405)."""
+    wanted = list(dict.fromkeys(str(s) for s in (session_ids or ()) if s))
+    if not wanted:
+        return {}
+    now_ts = time.time() if now is None else now
+    prof = (profile_name or "").strip()
+    prof_scope = prof if (prof and prof != "all") else None
+    result: dict[str, dict[str, Any]] = {}
+    for offset in range(0, len(wanted), _MAX_BATCH_SESSION_IDS):
+        chunk = wanted[offset : offset + _MAX_BATCH_SESSION_IDS]
+        payload: dict[str, Any] = {"session_ids": chunk}
+        if prof_scope:
+            payload["profile_name"] = prof_scope
+        if include_lineage:
+            payload["include_lineage"] = True
+        try:
+            resp = _get_client().post("/v1/sessions/batch", json=payload)
+            if resp.status_code in (404, 405):
+                for sid in wanted[offset:]:
+                    row = get_session(sid, profile_name=prof_scope, now=now_ts)
+                    if row is not None:
+                        result[sid] = row
+                return result
+            resp.raise_for_status()
+            data = resp.json()
+            raw_sessions = data.get("sessions") if isinstance(data, dict) else None
+            if not isinstance(raw_sessions, dict):
+                raise ValueError("invalid sessions batch payload")
+        except AuroraSessionsError:
+            raise
+        except Exception as exc:
+            raise AuroraSessionsError(f"POST /v1/sessions/batch failed: {exc}") from exc
+        raw_lineages = data.get("lineage_ids") if isinstance(data.get("lineage_ids"), dict) else {}
+        for sid in chunk:
+            raw = raw_sessions.get(sid)
+            if not isinstance(raw, dict):
+                continue
+            row = aurora_session_to_desktop_row(raw, now=now_ts, full=True)
+            if include_lineage:
+                lin = raw_lineages.get(sid)
+                row["_lineage_ids"] = list(lin) if isinstance(lin, list) and lin else [row["id"]]
+            result[sid] = row
+    return result
+
+
 def get_messages(
     session_id: str,
     *,

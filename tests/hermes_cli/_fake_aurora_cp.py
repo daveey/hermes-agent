@@ -19,6 +19,7 @@ class _FakeControlPlane:
         self.requests: list[tuple[str, str, Any]] = []
         self.fail_reads = fail_reads
         self.fail_writes = fail_writes
+        self.batch_status_override: int | None = None
         self._msg_seq = 0
         self._epoch_seq = 0
         self.epochs: dict[str, int] = {}
@@ -33,13 +34,15 @@ class _FakeControlPlane:
         body = json.loads(request.content.decode("utf-8")) if request.content else None
         self.requests.append((method, path, body))
 
-        if method == "GET" and self.fail_reads:
+        is_read = method == "GET" or (method == "POST" and path == "/v1/sessions/batch")
+        if is_read and self.fail_reads:
             return httpx.Response(503, json={"detail": "aurora unavailable"})
-        if method in ("PUT", "POST", "PATCH", "DELETE") and self.fail_writes:
+        if not is_read and method in ("PUT", "POST", "PATCH", "DELETE") and self.fail_writes:
             return httpx.Response(503, json={"detail": "aurora unavailable"})
 
         exact = {
             ("GET", "/v1/sessions"): self._handle_list_sessions,
+            ("POST", "/v1/sessions/batch"): self._handle_batch_sessions,
             ("POST", "/v1/runtime/epochs"): self._handle_create_epoch,
             ("POST", "/v1/runtime/recover"): self._handle_recover_runtime,
             ("GET", "/v1/runtime/admissions"): self._handle_list_runtime_admissions,
@@ -707,10 +710,43 @@ class _FakeControlPlane:
             row.setdefault("metadata", {}).update(body["metadata"])
         return httpx.Response(200, json={"session": row})
 
-    def _handle_get_session(self, sid: str, _request: httpx.Request, _body: Any) -> httpx.Response:
-        if sid not in self.sessions:
+    def _handle_batch_sessions(self, _request: httpx.Request, body: Any) -> httpx.Response:
+        if self.batch_status_override is not None:
+            return httpx.Response(self.batch_status_override, json={"detail": "override"})
+        payload = body or {}
+        raw_ids = payload.get("session_ids") or []
+        if len(raw_ids) > 500:
+            return httpx.Response(422, json={"detail": "too many session_ids"})
+        prof = (payload.get("profile_name") or "").strip()
+        include_lineage = bool(payload.get("include_lineage"))
+        found: dict[str, dict[str, Any]] = {}
+        for sid in dict.fromkeys(s for s in raw_ids if s):
+            sess = self.sessions.get(sid)
+            if sess is None:
+                continue
+            if prof and prof != "all" and sess.get("profile_name") != prof:
+                continue
+            found[sid] = sess
+        out: dict[str, Any] = {"sessions": found}
+        if include_lineage:
+            by_lin: dict[str, list[str]] = {}
+            for s in self.sessions.values():
+                lin = str(s.get("lineage_id") or s["id"])
+                by_lin.setdefault(lin, []).append(str(s["id"]))
+            out["lineage_ids"] = {
+                sid: by_lin.get(str(sess.get("lineage_id") or sid)) or [sid]
+                for sid, sess in found.items()
+            }
+        return httpx.Response(200, json=out)
+
+    def _handle_get_session(self, sid: str, request: httpx.Request, _body: Any) -> httpx.Response:
+        sess = self.sessions.get(sid)
+        if sess is None:
             return httpx.Response(404, json={"detail": "not found"})
-        return httpx.Response(200, json={"session": self.sessions[sid], "lineage_ids": [sid]})
+        prof = (request.url.params.get("profile_name") or "").strip()
+        if prof and prof != "all" and sess.get("profile_name") != prof:
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={"session": sess, "lineage_ids": [sid]})
 
     def _handle_delete_session(self, sid: str, _request: httpx.Request, _body: Any) -> httpx.Response:
         deleted = self.sessions.pop(sid, None) is not None
