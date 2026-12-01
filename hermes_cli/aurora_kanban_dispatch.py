@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 import urllib.parse
 
@@ -89,7 +90,15 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
     title = str(getattr(args, "title", "") or "").strip()
     if not title:
         return None
-    body = str(getattr(args, "body", "") or "")
+    # Same body input as the SQLite path: ``--body`` or ``--body-file`` (``-`` = stdin). hermes-hub create-task
+    # sends the body on stdin; reading only ``args.body`` created every such card with an empty body.
+    from hermes_cli.kanban_cli_body import read_body
+
+    body_in, body_error = read_body(args)
+    if body_error:
+        print(body_error, file=sys.stderr)
+        return 2
+    body = str(body_in or "")
     lane = str(getattr(args, "board", None) or getattr(args, "tenant", None) or "default")
     raw_st = getattr(args, "status", None) or getattr(args, "initial_status", None)
     if getattr(args, "triage", False):
@@ -133,7 +142,9 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
         client=cli,
     )
     if as_json:
-        print(json.dumps(res, indent=2))
+        # Top-level ``id`` like the SQLite path's ``create --json``: hermes-hub reads it as the receipt's task id.
+        card_id = (res.get("card") or {}).get("id")
+        print(json.dumps({"id": card_id, **res} if card_id else res, indent=2))
     else:
         print(res["card"]["id"])
     return 0
