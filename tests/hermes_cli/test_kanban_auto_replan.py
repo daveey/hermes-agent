@@ -1,4 +1,8 @@
 """The ninth attempt creates a prerequisite rather than a sticky replan hold."""
+import json
+import time
+from datetime import UTC, datetime
+
 import pytest
 
 from hermes_cli import kanban_db as kb
@@ -253,3 +257,75 @@ def test_cancelled_replan_is_replaced_without_reset(kanban_home, removed):
         assert replan.claim_refused(conn, tid)
         current = replan.state(conn, tid)
         assert current is not None and current.count == 8
+
+
+def test_third_replan_requires_scope_split_or_escalation(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _card(conn, 8)
+        # Cancelled replans must NOT increment completed_replans
+        cancelled = replan.hold(conn, tid)
+        assert cancelled is not None
+        assert kb.archive_task(conn, cancelled)
+        assert replan.state(conn, tid).completed_replans == 0
+        # Complete two real replan episodes
+        for ep in range(2):
+            parent = replan.hold(conn, tid)
+            assert parent is not None
+            p_task = kb.get_task(conn, parent)
+            assert 'MANDATORY SCOPE-SPLIT OR ESCALATION' not in p_task.body
+            assert kb.complete_task(conn, parent, result=f'Plan {ep + 1}')
+            kb.recompute_ready(conn)
+            assert replan.hold(conn, tid) is None  # publishes handoff
+            helpers._runs(conn, tid, 8, usage={'cache_read_tokens': 1})
+        # Third replan (after 2 completed replans) must mandate scope-split or escalation
+        st = replan.state(conn, tid)
+        assert st is not None
+        assert st.completed_replans == 2
+        assert st.requires_scope_split_or_escalation is True
+        parent3 = replan.hold(conn, tid)
+        assert parent3 is not None
+        p3 = kb.get_task(conn, parent3)
+        assert 'MANDATORY SCOPE-SPLIT OR ESCALATION' in p3.body
+        assert f'original card {tid}' in p3.body
+        assert 'OVERRIDES the additive-plan option above' in p3.body
+        # State while parent3 is open preserves completed_replans and escalation flag
+        st_open = replan.state(conn, tid)
+        assert st_open is not None and st_open.parent == parent3
+        assert st_open.completed_replans == 2
+        assert st_open.requires_scope_split_or_escalation is True
+        # REQUESTED event payload records completed_replans and requires_scope_split_or_escalation
+        ev_rows = conn.execute(
+            'SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1',
+            (tid, replan.REQUESTED),
+        ).fetchone()
+        payload = json.loads(ev_rows[0])
+        assert payload['completed_replans'] == 2
+        assert payload['requires_scope_split_or_escalation'] is True
+
+
+def test_replan_created_at_edge_cases_and_two_day_threshold(kanban_home):
+    now = int(time.time())
+    old_iso = datetime.fromtimestamp(now - 3 * 86400, tz=UTC).isoformat()
+    recent_iso = datetime.fromtimestamp(now - 3600, tz=UTC).isoformat()
+    cases = [
+        (now - 3 * 86400, True),       # 3 days old (epoch) -> escalate
+        (old_iso, True),               # 3 days old (ISO-8601) -> escalate
+        (recent_iso, False),           # 1 hour old (ISO-8601) -> normal
+        (now - 2 * 86400 + 60, False), # just under 2-day boundary -> normal
+        (0, False),                    # zero timestamp -> safe, normal
+        (-1, False),                   # negative timestamp -> safe, normal
+        (now + 3600, False),           # future timestamp -> safe, normal
+        ('not-a-timestamp', False),    # unparseable text -> never crashes
+    ]
+    with kbc.connect_closing() as conn:
+        for raw_ts, expect_escalate in cases:
+            tid = _card(conn, 8)
+            with kb.write_txn(conn):
+                conn.execute('UPDATE tasks SET created_at = ? WHERE id = ?', (raw_ts, tid))
+            st = replan.state(conn, tid)
+            assert st is not None
+            assert st.requires_scope_split_or_escalation is expect_escalate, f'failed for {raw_ts!r}'
+            if expect_escalate:
+                parent = replan.hold(conn, tid)
+                assert parent is not None
+                assert 'MANDATORY SCOPE-SPLIT OR ESCALATION' in kb.get_task(conn, parent).body

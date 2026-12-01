@@ -9,6 +9,8 @@ AUTHOR = 'kanban-auto-replan'
 REQUESTED = 'auto_replan_requested'
 OWNER = 'auto_replan_owner'
 DEFAULT_RUNS = 8
+MAX_ADDITIVE_REPLANS = 2
+ESCALATE_AGE_SECONDS = 2 * 86400
 
 
 @dataclass(frozen=True)
@@ -18,10 +20,19 @@ class State:
     threshold: int
     baseline: tuple[str, ...]
     parent: str | None = None
+    completed_replans: int = 0
+    age_seconds: int = 0
 
     @property
     def due(self):
         return self.parent is not None or self.count >= self.threshold
+
+    @property
+    def requires_scope_split_or_escalation(self) -> bool:
+        return (
+            self.completed_replans >= MAX_ADDITIVE_REPLANS
+            or self.age_seconds >= ESCALATE_AGE_SECONDS
+        )
 
 
 def _run_keys(conn, tid):
@@ -74,20 +85,25 @@ def state(conn, tid) -> State | None:
     if conn.execute('SELECT 1 FROM task_events WHERE task_id=? AND kind=?', (tid, OWNER)).fetchone():
         return None  # Replan cards use the existing three-failure path, never recursive replans.
     rows = _run_keys(conn, tid)
-    episode, baseline = 'initial', ()
+    from hermes_cli.kanban_db import _to_epoch
+    created_row = conn.execute('SELECT created_at FROM tasks WHERE id=?', (tid,)).fetchone()
+    created_at = _to_epoch(created_row[0]) if created_row else None
+    age_seconds = max(0, int(time.time()) - created_at) if (created_at is not None and created_at > 0) else 0
+    episode, baseline, completed_replans = 'initial', (), 0
     for request in _requests(conn, tid):
         parent = request['parent']
         status = _parent_status(conn, parent)
         if status in (None, 'archived', 'done', 'unknown') and published(conn, tid, parent):
             # The original owns this durable reset even after its plan parent is retired.
             episode, baseline = parent, tuple(request['baseline'])
+            completed_replans += 1
             continue
         if status in (None, 'archived') or (status == 'done' and not (read_plan(conn, parent) or '').strip()):
             # Cancellation is not a completed plan or a counter reset. Replace its prerequisite.
             episode = f'replace-{parent}'
             continue
         return State(request['episode'], len(set(rows) - set(baseline)), request['threshold'],
-                     tuple(request['baseline']), parent)
+                     tuple(request['baseline']), parent, completed_replans, age_seconds)
     from hermes_cli.kanban_passive_intake import snapshot
 
     # Explicit standing listeners settle finite batches, not their lifetime goal.
@@ -95,7 +111,8 @@ def state(conn, tid) -> State | None:
     if tid in snapshot():
         return None
     threshold = _threshold(conn, tid, rows, baseline)
-    return State(episode, len(set(rows) - set(baseline)), threshold, tuple(rows))
+    return State(episode, len(set(rows) - set(baseline)), threshold, tuple(rows),
+                 None, completed_replans, age_seconds)
 
 
 def claim_refused(conn, tid):
@@ -107,8 +124,9 @@ def claim_refused(conn, tid):
     return True
 
 
-def _body(tid):
-    return (
+def _body(tid, *, completed_replans: int = 0, age_seconds: int = 0):
+    escalate = completed_replans >= MAX_ADDITIVE_REPLANS or age_seconds >= ESCALATE_AGE_SECONDS
+    base = (
         f'Replan original card {tid}; this is its prerequisite, not a replacement goal. '
         'Read the original full body/acceptance, checkpoints, recent run outcomes and comments '
         'with kanban_show(verbose=true). Diagnose why it did not converge. Write a concrete new plan '
@@ -125,6 +143,20 @@ def _body(tid):
         'The original resumes automatically through its dependency '
         'when this card completes. This card is exempt from auto-replan and escalates through the '
         'existing stuck-card path after three failures.')
+    if not escalate:
+        return base
+    age_days = age_seconds / 86400.0
+    return (
+        base
+        + f'\n\nMANDATORY SCOPE-SPLIT OR ESCALATION ({completed_replans} completed replans; '
+        f'original card age {age_days:.1f} days): This directive OVERRIDES the additive-plan option above. '
+        'Do NOT write another additive convergence plan that merely preserves full original acceptance unchanged. '
+        f'You MUST either: (1) decompose the remaining work of original card {tid} into concrete, bounded '
+        f'prerequisite/milestone parent cards linked to {tid} (without weakening acceptance unless approved via (2)), OR '
+        f'(2) block original card {tid} with one human_request recommending an explicit scope cut or archival '
+        '(stating what has shipped, what remains unwired/unmet, and why it is not converging). '
+        'Rubber-stamping another full-scope continuation is prohibited.'
+    )
 
 
 def hold(conn, tid):
@@ -159,14 +191,17 @@ def hold(conn, tid):
             key = f'replan:{tid}:{current.episode}'
             existing = conn.execute('SELECT id FROM tasks WHERE idempotency_key=?', (key,)).fetchone()
             parent = existing[0] if existing else kb.create_task(
-                conn, title=f'Replan nonconverging card {tid}', body=_body(tid),
+                conn, title=f'Replan nonconverging card {tid}',
+                body=_body(tid, completed_replans=current.completed_replans, age_seconds=current.age_seconds),
                 assignee=task.assignee or 'default', tenant=task.tenant, priority=task.priority,
                 created_by=AUTHOR, creator_task_id=tid, idempotency_key=key,
                 workspace_kind='scratch', max_retries=3)
             kb._append_event(conn, parent, OWNER, {'original': tid, 'episode': current.episode})
             kb._append_event(conn, tid, REQUESTED, {
                 'episode': current.episode, 'parent': parent, 'threshold': current.threshold,
-                'count': current.count, 'baseline': current.baseline, 'source_status': task.status})
+                'count': current.count, 'baseline': current.baseline, 'source_status': task.status,
+                'completed_replans': current.completed_replans,
+                'requires_scope_split_or_escalation': current.requires_scope_split_or_escalation})
             kb.add_comment(conn, tid, AUTHOR,
                            f'{current.count} runs since the last completed replan. Replan parent {parent} '
                            'owns a new convergence plan; this card waits in todo and resumes on completion.', system=True)
