@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import types
 from collections import Counter
@@ -35,9 +36,10 @@ def card(cid, status, **extra):
 class FakeClient:
     base_url = 'http://aurora.test'
 
-    def __init__(self, cards, *, metrics=None, deps=None, missing=(), fail=None):
+    def __init__(self, cards, *, metrics=None, deps=None, missing=(), fail=None, metrics_seq=None):
         self.cards = {c['id']: c for c in cards}
         self._metrics = metrics
+        self.metrics_seq = list(metrics_seq or [])
         self.deps = deps or {}
         self.missing = set(missing)
         self.fail = fail
@@ -47,6 +49,8 @@ class FakeClient:
         self.calls.append('metrics')
         if self.fail:
             raise self.fail
+        if self.metrics_seq:
+            return self.metrics_seq.pop(0) if len(self.metrics_seq) > 1 else self.metrics_seq[0]
         if self._metrics is not None:
             return self._metrics
         return {'cards_by_status': dict(Counter(c['status'] for c in self.cards.values()))}
@@ -264,10 +268,137 @@ def test_configured_host_without_adapter_refuses(board_home, monkeypatch, capsys
     ('HERMES_AURORA_KANBAN=0\nHERMES_CP_API_TOKEN=x\n', False),
     ("HERMES_AURORA_KANBAN='1'\n", True),
     ('HERMES_CP_API_TOKEN=x\n', True),
+    ('HERMES_CONTROL_PLANE_TOKEN="x"\n', True),
+    ('HERMES_AURORA_CP_TOKEN=x\n', True),
+    ('HERMES_AURORA_KANBAN=\nHERMES_CP_API_TOKEN=x\n', True),
+    ('HERMES_AURORA_PRIMARY=yes\n', True),
+    # The adapter's is_enabled() leaves these on SQLite, so stranded must agree (review nit on PR #4920).
+    ('HERMES_AURORA_CP_URL=http://cp.test:8780\n', False),
+    ('HERMES_CP_API_TOKEN=\n', False),
+    ('HERMES_AURORA_PRIMARY=0\nHERMES_AURORA_CP_URL=http://cp.test\n', False),
+    ('# HERMES_CP_API_TOKEN=x\n', False),
+    ('', False),
 ])
 def test_env_file_selection(board_home, content, expected):
     (board_home / 'aurora-cp.env').write_text(content)
     assert aurora.signalled() is expected
+
+
+def test_primary_env_flag_signals_aurora(board_home, monkeypatch):
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', 'on')
+    assert aurora.signalled() is True
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '0')
+    assert aurora.signalled() is False  # explicit opt-out still wins, as in the adapter
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root reads a mode-000 file')
+def test_unreadable_env_file_refuses_rather_than_reads_sqlite(board_home):
+    path = board_home / 'aurora-cp.env'
+    path.write_text('HERMES_AURORA_CP_URL=http://cp.test\n')
+    path.chmod(0)
+    try:
+        assert aurora.signalled() is True
+    finally:
+        path.chmod(0o600)
+
+
+def _broken_adapter(monkeypatch, exc):
+    import hermes_cli
+
+    class Finder:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name == 'hermes_cli.aurora_kanban':
+                raise exc
+
+    monkeypatch.delitem(sys.modules, 'hermes_cli.aurora_kanban', raising=False)
+    monkeypatch.delattr(hermes_cli, 'aurora_kanban', raising=False)
+    monkeypatch.setattr(sys, 'meta_path', [Finder(), *sys.meta_path])
+
+
+@pytest.mark.parametrize('exc', [SyntaxError('half-written overlay'), NameError('x')])
+def test_broken_adapter_import_refuses_through_cli(board_home, monkeypatch, capsys, exc):
+    from hermes_cli.kanban import kanban_command
+    _broken_adapter(monkeypatch, exc)
+    forbid_sqlite(monkeypatch)
+    assert kanban_command(stranded_args()) == 2
+    out = capsys.readouterr()
+    assert out.out == '' and 'adapter failed to load' in out.err
+
+
+def test_adapter_client_construction_failure_refuses(adapter, monkeypatch, capsys):
+    from hermes_cli.kanban import kanban_command
+
+    def boom():
+        raise ValueError('bad control-plane URL')
+    adapter.AuroraKanbanClient = boom
+    forbid_sqlite(monkeypatch)
+    assert kanban_command(stranded_args()) == 2
+    out = capsys.readouterr()
+    assert out.out == '' and 'could not build a client' in out.err
+
+
+def test_adapter_disabled_and_not_signalled_keeps_sqlite(adapter, board_home, monkeypatch):
+    adapter.is_enabled = lambda: False
+    assert aurora.client_if_enabled() is None
+
+
+def test_scheduled_until_in_reason_ignores_trailing_punctuation(adapter):
+    reason = 'SCHEDULED_UNTIL=2027-01-07T00:00:00Z: Disposed pending the next train'
+    client = FakeClient([card('t_s', 'scheduled', metadata={'schedule_reason': reason})])
+    row = aurora.report(client, now=NOW)['rows'][0]
+    wake = aurora._epoch('2027-01-07T00:00:00Z')
+    assert wake and row['escalation']['at'] == wake + 600
+    assert 'scheduled_wake_missing' not in row['violations']
+
+
+def test_census_refuses_when_metrics_move_between_reads(adapter):
+    """Listed matches only one side of the census each time: both before and after must equal it."""
+    cards = [card('t_a', 'todo')]
+    moved = {'cards_by_status': {'todo': 2}}
+    same = {'cards_by_status': {'todo': 1}}
+    for seq in ([moved, same] * 3, [same, moved] * 3):
+        with pytest.raises(aurora.AuroraCensusError, match='did not converge'):
+            aurora.census(FakeClient(cards, metrics_seq=seq))
+
+
+def test_census_converges_after_a_transient_mismatch(adapter):
+    cards = [card('t_a', 'todo')]
+    seq = [{'cards_by_status': {'todo': 2}}, {'cards_by_status': {'todo': 1}}, {'cards_by_status': {'todo': 1}}]
+    client = FakeClient(cards, metrics_seq=seq)
+    listed, counts = aurora.census(client)
+    assert set(listed) == {'t_a'} and counts == Counter({'todo': 1})
+    assert client.calls.count('metrics') == 4  # one failed attempt, then a converged one
+
+
+def test_census_refuses_a_card_from_another_lane(adapter):
+    class LeakyLane(FakeClient):
+        def list_cards(self, *, status=None, lane=None, include_terminal=False, limit=500):
+            return [c for c in self.cards.values() if c['status'] == status]
+    client = LeakyLane([card('t_a', 'todo', lane='babybear')],
+                       metrics={'open_cards_by_lane': [{'lane': 'askeve', 'status': 'todo', 'count': 1}]})
+    with pytest.raises(aurora.AuroraCensusError, match="from lane 'babybear'"):
+        aurora.census(client, lane='askeve')
+
+
+def test_lane_census_counts_only_that_lane(adapter):
+    client = FakeClient([card('t_a', 'todo', lane='askeve'), card('t_b', 'todo')],
+                        metrics={'open_cards_by_lane': [{'lane': 'askeve', 'status': 'todo', 'count': 1},
+                                                        {'lane': 'default', 'status': 'todo', 'count': 1}]})
+    result = aurora.report(client, lane='askeve', now=NOW)
+    assert result['board'] == 'askeve' and [r['task_id'] for r in result['rows']] == ['t_a']
+
+
+def test_wake_check_maps_to_condition_probe(adapter):
+    meta = {'scheduled_until': '2027-01-01T00:00:00Z', 'wake_check': 'gh pr checks 42', 'schedule_reason': 'CI'}
+    row = aurora.report(FakeClient([card('t_p', 'scheduled', metadata=meta)]), now=NOW)['rows'][0]
+    assert row['blocker']['trigger'] == 'Recorded condition probe succeeds: gh pr checks 42'
+
+
+def test_summary_blocker_is_unknown_without_a_recorded_blocker(adapter):
+    row = aurora.report(FakeClient([card('t_t', 'triage')]), now=NOW)['rows'][0]
+    assert row['blocker'] is None and row['action'] != 'execute_current_scope'
+    assert row['summary']['blocker'] == 'UNKNOWN'
 
 
 def test_record_actionability_refuses_under_aurora(adapter, board_home, monkeypatch, capsys, tmp_path):

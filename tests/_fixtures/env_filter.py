@@ -213,6 +213,7 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     # Aurora Control Plane board selection: a pool worker's flag/URL would route legacy-board tests
     # to the live control plane. Aurora tests set them explicitly. [daveey]
     "HERMES_AURORA_KANBAN",
+    "HERMES_AURORA_PRIMARY",
     "HERMES_AURORA_CP_URL",
     "HERMES_CONTROL_PLANE_URL",
     # Pytest is routinely launched from a delegated worker.  The worker

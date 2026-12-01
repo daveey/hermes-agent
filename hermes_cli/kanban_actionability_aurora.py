@@ -24,7 +24,11 @@ TERMINAL = frozenset({'done', 'archived', 'cancelled'})
 PAGE_LIMIT = 500  # /v1/cards hard cap; it has no cursor, so a full page means the census may be partial
 UNKNOWN = 'UNKNOWN'
 _TRUE = ('1', 'true', 'yes', 'on')
-_SCHEDULED_UNTIL = re.compile(r'SCHEDULED_UNTIL=(\S+)')
+# The control plane's own extractor (owning_session._SCHEDULED_UNTIL_RE): a timestamp, never trailing punctuation.
+_SCHEDULED_UNTIL = re.compile(
+    r'SCHEDULED_UNTIL=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)')
+# The adapter defaults Aurora on when its env file carries any of these control-plane tokens.
+_TOKENS = ('HERMES_CONTROL_PLANE_TOKEN', 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN')
 
 
 class AuroraCensusError(RuntimeError):
@@ -32,11 +36,17 @@ class AuroraCensusError(RuntimeError):
 
 
 _FLAG = 'HERMES_AURORA_KANBAN'
+_PRIMARY = 'HERMES_AURORA_PRIMARY'
 
 
 def _explicit_flag() -> str:
     # health: allow HX002 -- the Aurora adapter's existing selection flag (gateway systemd drop-in, worker env)
     return (os.environ.get(_FLAG) or '').strip()
+
+
+def _primary_flag() -> str:
+    # health: allow HX002 -- the Aurora adapter's existing primary-board flag
+    return (os.environ.get(_PRIMARY) or '').strip()
 
 
 def _env_file() -> Path:
@@ -45,22 +55,35 @@ def _env_file() -> Path:
 
 
 def signalled() -> bool:
-    """Aurora configured for this home, independent of the adapter module: explicit flag, else its env file
-    (the adapter's own selection inputs)."""
+    """Aurora configured for this home, independent of the adapter module, by the adapter's own ``is_enabled``
+    rule: explicit flag, a truthy primary flag, then the env file's flag, primary flag or control-plane token.
+
+    One deliberate difference: an env file that exists but cannot be read counts as Aurora (the adapter silently
+    treats it as absent), so a permissions fault refuses instead of reading the non-canonical board."""
     explicit = _explicit_flag()
     if explicit:
         return explicit.lower() in _TRUE
+    if _primary_flag().lower() in _TRUE:
+        return True
     try:
         lines = _env_file().read_text(encoding='utf-8-sig').splitlines()
     except FileNotFoundError:
         return False
     except OSError:
-        return True  # present but unreadable: the adapter cannot be trusted to have chosen SQLite
+        return True
+    values: dict[str, str] = {}
     for line in lines:
-        key, _, value = line.strip().partition('=')
-        if key.strip() == _FLAG and value.strip().strip('\'"'):
-            return value.strip().strip('\'"').lower() in _TRUE
-    return True
+        line = line.strip()
+        if '=' not in line:  # a '#' comment yields a '#...' key, which matches no selection key
+            continue
+        key, _, value = line.partition('=')
+        values[key.strip()] = value.strip().strip('\'"')
+    flag = values.get(_FLAG, '').strip().lower()
+    if flag:
+        return flag in _TRUE
+    if values.get(_PRIMARY, '').strip().lower() in _TRUE:
+        return True
+    return any(values.get(token) for token in _TOKENS)
 
 
 def client_if_enabled():
@@ -76,9 +99,15 @@ def client_if_enabled():
         if signalled():
             raise AuroraCensusError(f'Aurora is configured on this host but its adapter is unavailable ({exc})') from exc
         return None
-    if not (ak.is_enabled() or signalled()):
-        return None
-    return ak.AuroraKanbanClient()
+    except (SyntaxError, NameError, AttributeError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        # A half-written or broken overlay: nobody can tell which board it would have chosen.
+        raise AuroraCensusError(f'Aurora adapter failed to load ({type(exc).__name__}: {exc})') from exc
+    try:
+        if not (ak.is_enabled() or signalled()):
+            return None
+        return ak.AuroraKanbanClient()
+    except (AttributeError, TypeError, ValueError, OSError, RuntimeError, KeyError) as exc:
+        raise AuroraCensusError(f'Aurora adapter could not build a client ({type(exc).__name__}: {exc})') from exc
 
 
 def _epoch(value: Any) -> int | None:
