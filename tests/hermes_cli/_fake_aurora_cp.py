@@ -599,7 +599,9 @@ class _FakeControlPlane:
             if body.get("clear_ended_at"):
                 cur["ended_at"] = None
             elif "ended_at" in body:
-                cur["ended_at"] = "2026-11-30T08:05:00+00:00"
+                # Stamp the real write time: a fixed date turns window-based readers
+                # (reap_notices RETRY_WINDOW_S) into a time bomb once it ages out.
+                cur["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
             for k in (
                 "source", "profile_name", "model", "cwd", "git_branch",
                 "parent_session_id", "archived", "pinned", "hidden", "muted",
