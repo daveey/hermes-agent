@@ -1,9 +1,9 @@
 """Live pre-rollover Desktop invariant canary for always-on dashboard backends.
 
-Fast (<3 s), read-only, self-contained (stdlib-only so the system-python3
-always-on roller can import it directly without the venv). Validates key
-user-visible invariants against a candidate backend (:9148-:9151) BEFORE the
-:9147 proxy switches traffic to it:
+Fast (<1 s warm, bounded cold session-panel warmup), read-only, self-contained
+(stdlib-only so the system-python3 always-on roller can import it directly
+without the venv). Validates key user-visible invariants against a candidate
+backend (:9148-:9151) BEFORE the :9147 proxy switches traffic to it:
 
 a. API reachability & non-empty sessions: GET /api/sessions?limit=100 returns
    HTTP 200 with a valid, non-empty JSON session list.
@@ -45,7 +45,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_TIMEOUT_S = 2.8
+DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_PANEL_POLL_INTERVAL_S = 0.25
 DEFAULT_MAX_STUCK_SAMPLE = 10
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
@@ -425,6 +426,100 @@ def _panel_red_row_counts(bundle: Any) -> tuple[bool, int, int]:
     return True, _count(sections.get("needs_you")), _count(sections.get("stuck"))
 
 
+def _select_stuck_candidates(
+    sessions: Sequence[dict[str, Any]],
+    max_stuck_sample: int,
+) -> list[tuple[str, int]]:
+    limit = max(1, int(max_stuck_sample))
+    candidates: list[tuple[str, int]] = []
+    for row in sessions:
+        sid = row.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        kb = _int_or_zero(row.get("kanban_blocked"))
+        if kb > 0 and _session_stripe(row) == "stuck":
+            candidates.append((sid, kb))
+            if len(candidates) >= limit:
+                break
+    return candidates
+
+
+def _evaluate_panel_bundles(
+    candidates: Sequence[tuple[str, int]],
+    bundles: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Classify failing red sessions into (cold_failures, populated_empty_failures).
+
+    Cold sessions (``has_model=False``) occur on freshly booted backends because
+    ``POST /api/plugins/session-panel/changes`` triggers background publication
+    instead of computing synchronously on the HTTP read path. Populated-but-empty
+    sessions (``has_model=True`` with ``needs_you=0, stuck=0``) indicate a
+    published model that genuinely lacks red rows.
+    """
+    cold_failures: list[str] = []
+    populated_empty_failures: list[str] = []
+    for sid, kb in candidates:
+        bundle = bundles.get(sid)
+        has_model, needs_you_n, stuck_n = _panel_red_row_counts(bundle)
+        if not has_model:
+            cold_failures.append(
+                f"no_empty_red_sessions: session {sid} has stripe='stuck' and kanban_blocked={kb} "
+                f"but session-panel returned has_model={has_model}, needs_you={needs_you_n}, stuck={stuck_n}"
+            )
+        elif (needs_you_n + stuck_n) <= 0:
+            populated_empty_failures.append(
+                f"no_empty_red_sessions: session {sid} has stripe='stuck' and kanban_blocked={kb} "
+                f"but session-panel returned has_model={has_model}, needs_you={needs_you_n}, stuck={stuck_n}"
+            )
+    return cold_failures, populated_empty_failures
+
+
+def _poll_panel_changes(
+    *,
+    candidates: Sequence[tuple[str, int]],
+    poster: Optional[Callable],
+    host: str,
+    port: int,
+    token: str,
+    deadline: float,
+    poll_interval: float,
+) -> tuple[Optional[int], Any, list[str], list[str], int]:
+    """Poll session-panel/changes until cold models populate, a real error occurs, or deadline expires."""
+    payload = {"sessions": [sid for sid, _ in candidates], "since": 0}
+    attempts = 0
+    status: Optional[int] = None
+    body: Any = None
+    cold_failures: list[str] = []
+    populated_empty_failures: list[str] = []
+
+    while True:
+        attempts += 1
+        left = max(0.2, deadline - time.monotonic())
+        status, _elapsed, body = _call_post(
+            poster, host, port, "/api/plugins/session-panel/changes", payload, token, left
+        )
+        if status == 503:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            time.sleep(min(poll_interval, remaining))
+            continue
+        if status != 200 or not isinstance(body, dict) or body.get("profile_unsupported") is True:
+            break
+        bundles = body.get("bundles")
+        if not isinstance(bundles, dict):
+            break
+        cold_failures, populated_empty_failures = _evaluate_panel_bundles(candidates, bundles)
+        if not cold_failures or populated_empty_failures:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        time.sleep(min(poll_interval, remaining))
+
+    return status, body, cold_failures, populated_empty_failures, attempts
+
+
 def _check_no_empty_red_sessions(
     *,
     sessions: Optional[Sequence[dict[str, Any]]],
@@ -434,6 +529,7 @@ def _check_no_empty_red_sessions(
     token: str,
     deadline: float,
     max_stuck_sample: int,
+    panel_poll_interval_s: Optional[float] = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     started = time.monotonic()
     if sessions is None:
@@ -449,17 +545,7 @@ def _check_no_empty_red_sessions(
             [],
         )
 
-    candidates: list[tuple[str, int]] = []
-    for row in sessions:
-        sid = row.get("id")
-        if not isinstance(sid, str) or not sid:
-            continue
-        kb = _int_or_zero(row.get("kanban_blocked"))
-        if kb > 0 and _session_stripe(row) == "stuck":
-            candidates.append((sid, kb))
-            if len(candidates) >= max(1, int(max_stuck_sample)):
-                break
-
+    candidates = _select_stuck_candidates(sessions, max_stuck_sample)
     if not candidates:
         return (
             {
@@ -474,24 +560,30 @@ def _check_no_empty_red_sessions(
             [],
         )
 
-    sampled_ids = [sid for sid, _ in candidates]
-    payload = {"sessions": sampled_ids, "since": 0}
-    left = max(0.2, deadline - time.monotonic())
-    status, _elapsed, body = _call_post(
-        poster, host, port, "/api/plugins/session-panel/changes", payload, token, left
+    raw_interval = DEFAULT_PANEL_POLL_INTERVAL_S if panel_poll_interval_s is None else panel_poll_interval_s
+    poll_interval = max(0.01, float(raw_interval))
+    status, body, cold_failures, populated_empty_failures, attempts = _poll_panel_changes(
+        candidates=candidates,
+        poster=poster,
+        host=host,
+        port=port,
+        token=token,
+        deadline=deadline,
+        poll_interval=poll_interval,
     )
-    if status == 503 and (deadline - time.monotonic()) > 0.45:
-        time.sleep(0.3)
-        left = max(0.15, deadline - time.monotonic())
-        status, _elapsed, body = _call_post(
-            poster, host, port, "/api/plugins/session-panel/changes", payload, token, left
-        )
 
     dur = round(time.monotonic() - started, 4)
     if status != 200 or not isinstance(body, dict):
         msg = f"no_empty_red_sessions: POST /api/plugins/session-panel/changes returned status={status}"
         return (
-            {"name": "no_empty_red_sessions", "ok": False, "status": "fail", "detail": msg, "elapsed_s": dur},
+            {
+                "name": "no_empty_red_sessions",
+                "ok": False,
+                "status": "fail",
+                "detail": msg,
+                "attempts": attempts,
+                "elapsed_s": dur,
+            },
             [msg],
             [],
         )
@@ -502,26 +594,22 @@ def _check_no_empty_red_sessions(
             [],
             [warn],
         )
-
-    bundles = body.get("bundles")
-    if not isinstance(bundles, dict):
+    if not isinstance(body.get("bundles"), dict):
         msg = "no_empty_red_sessions: session-panel/changes response missing 'bundles' dict"
         return (
-            {"name": "no_empty_red_sessions", "ok": False, "status": "fail", "detail": msg, "elapsed_s": dur},
+            {
+                "name": "no_empty_red_sessions",
+                "ok": False,
+                "status": "fail",
+                "detail": msg,
+                "attempts": attempts,
+                "elapsed_s": dur,
+            },
             [msg],
             [],
         )
 
-    failures: list[str] = []
-    for sid, kb in candidates:
-        bundle = bundles.get(sid)
-        has_model, needs_you_n, stuck_n = _panel_red_row_counts(bundle)
-        if not has_model or (needs_you_n + stuck_n) <= 0:
-            failures.append(
-                f"no_empty_red_sessions: session {sid} has stripe='stuck' and kanban_blocked={kb} "
-                f"but session-panel returned has_model={has_model}, needs_you={needs_you_n}, stuck={stuck_n}"
-            )
-
+    failures = populated_empty_failures + cold_failures
     if failures:
         return (
             {
@@ -531,18 +619,22 @@ def _check_no_empty_red_sessions(
                 "detail": failures[0],
                 "sampled": len(candidates),
                 "empty_count": len(failures),
+                "attempts": attempts,
                 "elapsed_s": dur,
             },
             failures,
             [],
         )
+
+    suffix = f" (after {attempts} attempts)" if attempts > 1 else ""
     return (
         {
             "name": "no_empty_red_sessions",
             "ok": True,
             "status": "pass",
-            "detail": f"verified {len(candidates)} red blocked session(s) have needs_you/stuck rows",
+            "detail": f"verified {len(candidates)} red blocked session(s) have needs_you/stuck rows{suffix}",
             "sampled": len(candidates),
+            "attempts": attempts,
             "elapsed_s": dur,
         },
         [],
@@ -785,6 +877,7 @@ def run_canary(
     proc_root: str | Path = "/proc",
     max_stuck_sample: int = DEFAULT_MAX_STUCK_SAMPLE,
     allow_empty_sessions: bool = False,
+    panel_poll_interval_s: Optional[float] = None,
     get: Optional[Callable] = None,
     post: Optional[Callable] = None,
     environ: Optional[Mapping[str, str]] = None,
@@ -833,15 +926,18 @@ def run_canary(
     checks.append(b_check)
     failures.extend(b_fail)
 
-    # (c) No empty red sessions
+    # (c) No empty red sessions (reserve 1.5s for lanes check when budget allows)
+    now = time.monotonic()
+    panel_deadline = max(now + 0.2, deadline - 1.5) if (deadline - now) > 2.0 else deadline
     c_check, c_fail, c_warn = _check_no_empty_red_sessions(
         sessions=sessions,
         poster=post,
         host=host,
         port=port,
         token=resolved_token,
-        deadline=deadline,
+        deadline=panel_deadline,
         max_stuck_sample=max_stuck_sample,
+        panel_poll_interval_s=panel_poll_interval_s,
     )
     checks.append(c_check)
     failures.extend(c_fail)

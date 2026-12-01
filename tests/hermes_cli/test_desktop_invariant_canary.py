@@ -296,6 +296,137 @@ def test_canary_accepts_stuck_rows_for_red_session():
     assert report["ok"] is True
 
 
+def test_canary_waits_for_cold_session_panel_bundles_to_populate():
+    sessions = [
+        *_healthy_sessions(),
+        {
+            "id": "sess_red_2",
+            "kanban_blocked": 2,
+            "kanban_timed_cards": [{"id": "default/t_blk2", "state": "blocked", "since": 1796087000}],
+            "outcome": {"status": {"kind": "decision", "presentation": {"stripe": "stuck"}}},
+        },
+    ]
+    calls = {"n": 0}
+
+    def warming_changes(payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"feed": "session-panel", "rev": 1, "reset": True, "bundles": {}}
+        if calls["n"] == 2:
+            return {
+                "feed": "session-panel",
+                "rev": 2,
+                "reset": True,
+                "bundles": _healthy_panel_changes(["sess_red_1"])["bundles"],
+            }
+        return _healthy_panel_changes(payload.get("sessions") or [])
+
+    get, post = _make_doubles(sessions_body={"sessions": sessions}, changes_fn=warming_changes)
+    report = canary.run_canary(
+        port=9149,
+        get=get,
+        post=post,
+        aurora_primary=False,
+        aurora_kanban=True,
+        timeout_s=2.0,
+        panel_poll_interval_s=0.01,
+    )
+    assert report["ok"] is True
+    assert calls["n"] == 3
+    check = next(c for c in report["checks"] if c["name"] == "no_empty_red_sessions")
+    assert check["status"] == "pass"
+    assert check["attempts"] == 3
+    assert "after 3 attempts" in check["detail"]
+
+
+def test_canary_fails_when_cold_session_panel_stays_unpopulated_past_deadline():
+    calls = {"n": 0}
+
+    def always_cold(_payload):
+        calls["n"] += 1
+        return {"feed": "session-panel", "rev": 1, "reset": True, "bundles": {}}
+
+    get, post = _make_doubles(changes_fn=always_cold)
+    report = canary.run_canary(
+        port=9149,
+        get=get,
+        post=post,
+        aurora_primary=False,
+        aurora_kanban=True,
+        timeout_s=0.2,
+        panel_poll_interval_s=0.02,
+    )
+    assert report["ok"] is False
+    assert calls["n"] >= 2
+    assert any("no_empty_red_sessions" in f and "has_model=False" in f for f in report["failures"])
+    check = next(c for c in report["checks"] if c["name"] == "no_empty_red_sessions")
+    assert check["attempts"] == calls["n"]
+
+
+def test_canary_fails_fast_when_cold_session_warms_up_with_empty_red_model():
+    calls = {"n": 0}
+
+    def cold_then_empty(_payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"feed": "session-panel", "rev": 1, "reset": True, "bundles": {}}
+        return {
+            "feed": "session-panel",
+            "rev": 2,
+            "reset": True,
+            "bundles": {
+                "sess_red_1": {
+                    "session": "sess_red_1",
+                    "model": {"sections": {"needs_you": [], "stuck": [], "waiting": [{"id": "t1"}]}},
+                }
+            },
+        }
+
+    get, post = _make_doubles(changes_fn=cold_then_empty)
+    report = canary.run_canary(
+        port=9149,
+        get=get,
+        post=post,
+        aurora_primary=False,
+        aurora_kanban=True,
+        timeout_s=15.0,
+        panel_poll_interval_s=0.01,
+    )
+    assert report["ok"] is False
+    assert calls["n"] == 2
+    assert report["elapsed_s"] < 1.0
+    assert any("has_model=True, needs_you=0, stuck=0" in f for f in report["failures"])
+
+
+def test_canary_fails_fast_on_already_populated_empty_red_session():
+    calls = {"n": 0}
+
+    def populated_empty(_payload):
+        calls["n"] += 1
+        return {
+            "bundles": {
+                "sess_red_1": {
+                    "session": "sess_red_1",
+                    "model": {"sections": {"needs_you": [], "stuck": []}},
+                }
+            }
+        }
+
+    get, post = _make_doubles(changes_fn=populated_empty)
+    report = canary.run_canary(
+        port=9149,
+        get=get,
+        post=post,
+        aurora_primary=False,
+        aurora_kanban=True,
+        timeout_s=15.0,
+        panel_poll_interval_s=0.05,
+    )
+    assert report["ok"] is False
+    assert calls["n"] == 1
+    assert report["elapsed_s"] < 1.0
+
+
 def test_canary_fails_when_kanban_timed_cards_missing_or_invalid():
     sessions = [
         {
@@ -638,3 +769,57 @@ def test_rollover_skip_canary_env_flag_bypasses_gate(tmp_path, monkeypatch, caps
     finally:
         old_srv.close()
         bad_srv.close()
+
+
+def test_rollover_switches_after_cold_session_panel_warms_up(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv(ro.ENV_SKIP_CANARY, raising=False)
+    monkeypatch.setattr(ro, "_port_listening", lambda port: False)
+    monkeypatch.setattr(canary, "DEFAULT_PANEL_POLL_INTERVAL_S", 0.01)
+
+    token = "e" * 64
+    calls = {"n": 0}
+
+    def warming_changes(payload):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return 200, {"feed": "session-panel", "rev": calls["n"], "reset": True, "bundles": {}}
+        return 200, _healthy_panel_changes(payload.get("sessions") or [])
+
+    old_srv = _build_roll_server(token=token, commit="a" * 40, healthy_panel=True)
+    cold_srv = _StubBackendServer(
+        token=token,
+        routes_get={
+            "/api/health": (200, {"ok": True, "commit": "f" * 40}),
+            "/api/ssh/ownership": (200, {"runtimeIntact": True}),
+            "/api/plugins/kanban/boards": (200, {"boards": []}),
+            "/api/sessions?limit=100": (200, {"sessions": _healthy_sessions(), "total": 3}),
+            "/api/plugins/lanes/v1/lanes": (200, _healthy_lanes()),
+        },
+        routes_post={"/api/plugins/session-panel/changes": warming_changes},
+    )
+    try:
+        ro.write_active(old_srv.port)
+        host = _RollHost(running_ports={old_srv.port})
+        roller = ro.Roller(
+            token=token,
+            checkout=None,
+            marker=tmp_path / "no-marker",
+            systemctl=host.systemctl,
+            ports=(old_srv.port, cold_srv.port),
+            boot_timeout_s=5.0,
+            warm_cap_s=5.0,
+        )
+        roller.head = lambda: "f" * 40  # type: ignore[method-assign]
+
+        assert roller.roll("commit drift") is True
+        assert calls["n"] == 3
+        active = ro.read_active()
+        assert active is not None
+        assert active["port"] == cold_srv.port
+        stderr = capsys.readouterr().err
+        assert "pre-switch canary passed" in stderr
+    finally:
+        old_srv.close()
+        cold_srv.close()
