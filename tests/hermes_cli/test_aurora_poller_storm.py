@@ -441,3 +441,198 @@ def test_aurora_kanban_panel_collapses_open_session_fanout_and_caches_card_detai
     det2 = ak.session_card_detail_for_panel("t_child", client=cli)
     assert det2 is not None and det2["detail"]["task"]["title"] == "Child updated"
     assert len([c for c in calls if c[0] == "GET" and c[1] == "/v1/cards/t_child"]) == 2
+
+
+def test_get_card_404_negative_cache_reduces_http_and_preserves_error():
+    calls: list[tuple[str, str]] = []
+
+    class MissingCardClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path))
+            raise ak.AuroraKanbanError(
+                404,
+                f"HTTP 404 {method} {path}: card not found",
+                detail={"detail": "card not found"},
+            )
+
+    ak.invalidate_card_cache()
+    cli = MissingCardClient()
+    for _ in range(25):
+        with pytest.raises(ak.AuroraKanbanError) as exc_info:
+            cli.get_card("t_missing")
+        assert exc_info.value.status == 404
+        assert exc_info.value.status_code == 404
+        assert "card not found" in str(exc_info.value)
+        assert exc_info.value.detail == {"detail": "card not found"}
+        # Mutating caller's error detail must not leak into subsequent cached 404s.
+        exc_info.value.detail["detail"] = "MUTATED"
+
+    assert calls == [("GET", "/v1/cards/t_missing")]
+
+
+def test_get_card_404_concurrent_threads_single_flight_coalesce():
+    calls: list[tuple[str, str]] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowMissingCardClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path))
+            entered.set()
+            release.wait(timeout=5.0)
+            raise ak.AuroraKanbanError(404, f"HTTP 404 {method} {path}: missing", detail="missing")
+
+    ak.invalidate_card_cache()
+    cli = SlowMissingCardClient()
+
+    def _call() -> int | None:
+        try:
+            cli.get_card("t_concurrent_404")
+        except ak.AuroraKanbanError as exc:
+            return exc.status
+        return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_call) for _ in range(8)]
+        assert entered.wait(timeout=3.0)
+        release.set()
+        statuses = [f.result(timeout=5.0) for f in futs]
+
+    assert statuses == [404] * 8
+    assert len(calls) == 1
+
+
+def test_get_card_404_evicted_on_create_and_invalidate_and_generation_fenced():
+    cards: dict[str, dict[str, Any]] = {}
+    calls: list[tuple[str, str]] = []
+    hold_get = threading.Event()
+    get_entered = threading.Event()
+    use_hold = [False]
+
+    class MutableCardClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path))
+            if method == "GET" and path.startswith("/v1/cards/"):
+                cid = path.split("/v1/cards/", 1)[1]
+                snap = dict(cards[cid]) if cid in cards else None
+                if use_hold[0]:
+                    get_entered.set()
+                    hold_get.wait(timeout=5.0)
+                if snap is None:
+                    raise ak.AuroraKanbanError(404, f"HTTP 404 GET {path}: not found")
+                return {"card": snap, "runs": [], "comments": [], "dependencies": []}
+            if method == "POST" and path == "/v1/cards":
+                cid = str(body["id"])
+                cards[cid] = {"id": cid, "title": body.get("title", "created"), "status": "ready"}
+                return {"card": dict(cards[cid])}
+            return {}
+
+    ak.invalidate_card_cache()
+    cli = MutableCardClient()
+
+    # 1. Cached 404 is evicted immediately by create_card().
+    with pytest.raises(ak.AuroraKanbanError) as exc_info:
+        cli.get_card("t_born_later")
+    assert exc_info.value.status == 404
+    cli.create_card({"id": "t_born_later", "title": "Now exists"})
+    got = cli.get_card("t_born_later")
+    assert got["card"]["title"] == "Now exists"
+
+    # 2. Cached 404 is evicted immediately by invalidate_card_cache().
+    with pytest.raises(ak.AuroraKanbanError):
+        cli.get_card("t_manual_evict")
+    cards["t_manual_evict"] = {"id": "t_manual_evict", "title": "Appeared", "status": "ready"}
+    ak.invalidate_card_cache("t_manual_evict")
+    assert cli.get_card("t_manual_evict")["card"]["title"] == "Appeared"
+
+    # 3. Generation fence: an in-flight stale 404 started before create_card() must not
+    #    populate the negative cache after create_card() completes.
+    use_hold[0] = True
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stale_fut = pool.submit(cli.get_card, "t_raced")
+        assert get_entered.wait(timeout=3.0)
+        cli.create_card({"id": "t_raced", "title": "Created mid-flight"})
+        use_hold[0] = False
+        hold_get.set()
+        with pytest.raises(ak.AuroraKanbanError) as stale_exc:
+            stale_fut.result(timeout=5.0)
+        assert stale_exc.value.status == 404
+
+    # Subsequent read sees the created card live instead of a poisoned 404.
+    assert cli.get_card("t_raced")["card"]["title"] == "Created mid-flight"
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503, 429, 401, 403, None])
+def test_get_card_non_404_errors_are_never_negative_cached(status_code):
+    calls: list[tuple[str, str]] = []
+
+    class TransientErrorClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path))
+            raise ak.AuroraKanbanError(status_code, f"transient failure {status_code}")
+
+    ak.invalidate_card_cache()
+    cli = TransientErrorClient()
+    for _ in range(5):
+        with pytest.raises(ak.AuroraKanbanError) as exc_info:
+            cli.get_card("t_transient")
+        assert exc_info.value.status == status_code
+
+    assert len(calls) == 5
+
+
+def test_get_card_404_negative_cache_bounded_lru_and_ttl(monkeypatch):
+    from hermes_cli.aurora_read_cache import BoundedTTLCache
+
+    now = [100.0]
+    bounded = BoundedTTLCache(max_entries=4, clock=lambda: now[0])
+    monkeypatch.setattr(ak, "_CARD_404_CACHE", bounded)
+    monkeypatch.setenv("HERMES_AURORA_CARD_404_TTL_S", "15")
+
+    calls: list[str] = []
+
+    class MissingManyClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append(path)
+            raise ak.AuroraKanbanError(404, f"HTTP 404 GET {path}: missing")
+
+    cli = MissingManyClient()
+    for i in range(6):
+        with pytest.raises(ak.AuroraKanbanError):
+            cli.get_card(f"t_lru_{i}")
+
+    assert len(bounded) == 4
+    assert len(calls) == 6
+
+    # Most recent 4 entries (t_lru_2..5) hit cache without HTTP calls.
+    for i in range(2, 6):
+        with pytest.raises(ak.AuroraKanbanError):
+            cli.get_card(f"t_lru_{i}")
+    assert len(calls) == 6
+
+    # Evicted oldest entry (t_lru_0) triggers a live HTTP call again.
+    with pytest.raises(ak.AuroraKanbanError):
+        cli.get_card("t_lru_0")
+    assert len(calls) == 7
+    assert len(bounded) == 4
+
+    # Advancing clock past 15s TTL expires cached entries.
+    now[0] += 16.0
+    with pytest.raises(ak.AuroraKanbanError):
+        cli.get_card("t_lru_0")
+    assert len(calls) == 8

@@ -118,6 +118,80 @@ class SingleFlightTTLCache:
                 del self._done[k]
 
 
+class BoundedTTLCache:
+    """Thread-safe bounded LRU TTL cache with monotonic generation fencing.
+
+    Designed for negative caching (e.g., definitive HTTP 404 responses) where
+    entries expire after a short TTL, remain strictly memory-bounded via LRU
+    eviction, and cannot be repopulated by stale pre-write in-flight reads.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 2048,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
+        self._generation = 0
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def get(self, key: Hashable) -> tuple[bool, Any]:
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is None:
+                return False, None
+            expires_at, value = hit
+            if self.clock() < expires_at:
+                self._entries.move_to_end(key)
+                return True, value
+            del self._entries[key]
+            return False, None
+
+    def put(
+        self,
+        key: Hashable,
+        value: Any,
+        *,
+        ttl_s: float,
+        expected_gen: Optional[int] = None,
+    ) -> bool:
+        if ttl_s <= 0:
+            return False
+        with self._lock:
+            if expected_gen is not None and self._generation != expected_gen:
+                return False
+            now = self.clock()
+            if len(self._entries) >= self.max_entries:
+                expired = [k for k, (exp, _v) in self._entries.items() if now >= exp]
+                for old_key in expired:
+                    del self._entries[old_key]
+            self._entries[key] = (now + ttl_s, value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+            return True
+
+    def invalidate(self, predicate: Optional[Callable[[Hashable], bool]] = None) -> None:
+        with self._lock:
+            self._generation += 1
+            if predicate is None:
+                self._entries.clear()
+                return
+            for k in [key for key in self._entries if predicate(key)]:
+                del self._entries[k]
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
 def encode_json_bytes(data: Any) -> bytes:
     """Serialize *data* into immutable UTF-8 JSON bytes for isolated cache reads."""
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

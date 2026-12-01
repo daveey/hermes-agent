@@ -18,6 +18,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,7 @@ import urllib.request
 _log = logging.getLogger(__name__)
 
 from hermes_cli.aurora_read_cache import (
+    BoundedTTLCache,
     SingleFlightTTLCache,
     decode_json_bytes,
     encode_json_bytes,
@@ -38,8 +40,47 @@ from hermes_cli.aurora_read_cache import (
 DEFAULT_CP_URL = "http://127.0.0.1:8780"
 TAILSCALE_CP_URL = "http://100.104.201.88:8780"
 _KANBAN_READ_CACHE_TTL_S = 2.5
+CARD_404_TTL_S = 30.0
+_CARD_404_MAX_ENTRIES = 2048
 _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
+_CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
+
+
+def _card_404_ttl_s() -> float:
+    raw = os.environ.get("HERMES_AURORA_CARD_404_TTL_S")
+    if raw is None or not raw.strip():
+        return max(0.0, float(CARD_404_TTL_S))
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return max(0.0, float(CARD_404_TTL_S))
+    if not math.isfinite(val):
+        return max(0.0, float(CARD_404_TTL_S))
+    return max(0.0, val)
+
+
+class _CardNotFoundSentinel:
+    __slots__ = ("entry",)
+
+    def __init__(self, entry: tuple[str, bytes | None]) -> None:
+        self.entry = entry
+
+
+def _encode_404_entry(exc: AuroraKanbanError) -> tuple[str, bytes | None]:
+    detail_raw: bytes | None = None
+    if exc.detail is not None:
+        try:
+            detail_raw = encode_json_bytes(exc.detail)
+        except (TypeError, ValueError):
+            detail_raw = encode_json_bytes(str(exc.detail))
+    return str(exc), detail_raw
+
+
+def _raise_cached_404(entry: tuple[str, bytes | None]) -> None:
+    message, detail_raw = entry
+    detail = decode_json_bytes(detail_raw) if detail_raw is not None else None
+    raise AuroraKanbanError(404, message, detail=detail)
 
 
 def invalidate_kanban_cache(card_id: str | None = None) -> None:
@@ -49,9 +90,14 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
     if card_id:
         cid = str(card_id)
         _CARD_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+        _CARD_404_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
     else:
         _CARD_DETAIL_CACHE.invalidate()
+        _CARD_404_CACHE.invalidate()
     _OPEN_CARDS_CACHE = None
+
+
+invalidate_card_cache = invalidate_kanban_cache
 
 # Exact left-to-right column order matching ``hermes_cli.kanban_workflow.DEFAULT_WORKFLOW``.
 BOARD_COLUMNS: tuple[str, ...] = (
@@ -110,6 +156,10 @@ class AuroraKanbanError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.detail = detail
+
+    @property
+    def status_code(self) -> int | None:
+        return self.status
 
 
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
@@ -355,12 +405,37 @@ class AuroraKanbanClient:
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)
         cache_key = (self._cache_scope(), cid)
+        neg_ttl = _card_404_ttl_s()
+        if neg_ttl > 0:
+            hit, neg_entry = _CARD_404_CACHE.get(cache_key)
+            if hit:
+                _raise_cached_404(neg_entry)
 
-        def _fetch_bytes() -> bytes:
-            payload = self._request("GET", f"/v1/cards/{urllib.parse.quote(cid, safe='')}")
+        def _fetch_bytes() -> bytes | _CardNotFoundSentinel:
+            if neg_ttl > 0:
+                hit_inner, neg_inner = _CARD_404_CACHE.get(cache_key)
+                if hit_inner:
+                    return _CardNotFoundSentinel(neg_inner)
+            gen_before = _CARD_404_CACHE.generation()
+            try:
+                payload = self._request("GET", f"/v1/cards/{urllib.parse.quote(cid, safe='')}")
+            except AuroraKanbanError as exc:
+                if exc.status == 404:
+                    entry = _encode_404_entry(exc)
+                    if neg_ttl > 0:
+                        _CARD_404_CACHE.put(cache_key, entry, ttl_s=neg_ttl, expected_gen=gen_before)
+                    return _CardNotFoundSentinel(entry)
+                raise
             return encode_json_bytes(payload)
 
-        raw = _CARD_DETAIL_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
+        raw = _CARD_DETAIL_CACHE.get_or_fetch(
+            cache_key,
+            _fetch_bytes,
+            ttl_s=_KANBAN_READ_CACHE_TTL_S,
+            should_cache=lambda v: isinstance(v, bytes),
+        )
+        if isinstance(raw, _CardNotFoundSentinel):
+            _raise_cached_404(raw.entry)
         return decode_json_bytes(raw)
 
     def get_wait_history(
