@@ -18,11 +18,30 @@ from typing import Any, Iterable, Iterator, Optional
 
 import httpx
 
+from hermes_cli.aurora_read_cache import (
+    SingleFlightTTLCache,
+    decode_json_bytes,
+    encode_json_bytes,
+)
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_AURORA_CP_URL = "http://127.0.0.1:8780"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _ACTIVE_WINDOW_S = 300.0
+_READ_CACHE_TTL_S = 2.0
+_LIST_READ_CACHE = SingleFlightTTLCache(max_entries=128)
+_SESSION_READ_CACHE = SingleFlightTTLCache(max_entries=512)
+
+
+def invalidate_session_cache(session_id: Optional[str] = None) -> None:
+    """Evict cached Aurora session reads immediately after a write or client reset."""
+    _LIST_READ_CACHE.invalidate()
+    if session_id:
+        sid = str(session_id)
+        _SESSION_READ_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == sid)
+    else:
+        _SESSION_READ_CACHE.invalidate()
 
 _LIFECYCLE_PREFIXES = (
     "[kanban]",
@@ -225,6 +244,7 @@ def set_http_client_for_tests(client: Optional[httpx.Client]) -> None:
     global _TEST_CLIENT_OVERRIDE
     with _CLIENT_LOCK:
         _TEST_CLIENT_OVERRIDE = client
+    invalidate_session_cache()
 
 
 def close_client() -> None:
@@ -232,6 +252,7 @@ def close_client() -> None:
     global _SHARED_CLIENT, _SHARED_CLIENT_KEY
     with _CLIENT_LOCK:
         client, _SHARED_CLIENT, _SHARED_CLIENT_KEY = _SHARED_CLIENT, None, None
+    invalidate_session_cache()
     if client is not None:
         try:
             client.close()
@@ -587,12 +608,22 @@ def list_sessions(
     if title is not None and title != "":
         params["title"] = title
 
-    try:
-        resp = _get_client().get("/v1/sessions", params=params)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        raise AuroraSessionsError(f"GET /v1/sessions failed: {exc}") from exc
+    cache_key = (aurora_cp_url(), tuple(sorted((k, str(v)) for k, v in params.items())))
+
+    def _fetch_list_bytes() -> bytes:
+        try:
+            resp = _get_client().get("/v1/sessions", params=params)
+            resp.raise_for_status()
+            return encode_json_bytes(resp.json())
+        except Exception as exc:
+            raise AuroraSessionsError(f"GET /v1/sessions failed: {exc}") from exc
+
+    raw_bytes = _LIST_READ_CACHE.get_or_fetch(
+        cache_key,
+        _fetch_list_bytes,
+        ttl_s=_READ_CACHE_TTL_S,
+    )
+    data = decode_json_bytes(raw_bytes)
 
     now_ts = time.time() if now is None else now
     rows = [
@@ -617,16 +648,31 @@ def get_session(
 ) -> Optional[dict[str, Any]]:
     """Fetch a single session detail row (including ``_lineage_ids``) from Aurora, or None on 404."""
     params: dict[str, Any] = {}
+    prof_scope = ""
     if profile_name and profile_name != "all":
         params["profile_name"] = profile_name
-    try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}", params=params)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        raise AuroraSessionsError(f"GET /v1/sessions/{session_id} failed: {exc}") from exc
+        prof_scope = str(profile_name)
+    cache_key = (aurora_cp_url(), str(session_id), prof_scope)
+
+    def _fetch_session_bytes() -> Optional[bytes]:
+        try:
+            resp = _get_client().get(f"/v1/sessions/{session_id}", params=params)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return encode_json_bytes(resp.json())
+        except Exception as exc:
+            raise AuroraSessionsError(f"GET /v1/sessions/{session_id} failed: {exc}") from exc
+
+    raw_bytes = _SESSION_READ_CACHE.get_or_fetch(
+        cache_key,
+        _fetch_session_bytes,
+        ttl_s=_READ_CACHE_TTL_S,
+        should_cache=lambda val: val is not None,
+    )
+    if raw_bytes is None:
+        return None
+    data = decode_json_bytes(raw_bytes)
 
     raw = data.get("session")
     if not isinstance(raw, dict):
@@ -749,6 +795,7 @@ def sync_upsert_session(session_id: str, **fields: Any) -> bool:
             timeout=_write_timeout(),
         )
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return True
     except Exception as exc:
         logger.warning(
@@ -833,6 +880,7 @@ def sync_append_message(
             timeout=_write_timeout(),
         )
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return True
     except Exception as exc:
         logger.warning(
@@ -854,6 +902,7 @@ def sync_delete_session(session_id: str) -> bool:
             timeout=_write_timeout(),
         )
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return True
     except Exception as exc:
         logger.warning(
@@ -915,6 +964,7 @@ def primary_upsert_session(session_id: str, **fields: Any) -> dict[str, Any]:
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         data = resp.json()
         return data.get("session") or {}
     except AuroraRuntimeRefusal:
@@ -998,6 +1048,7 @@ def primary_append_message(
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         msg = resp.json().get("message") or {}
         return int(msg.get("id") or 0)
     except AuroraRuntimeRefusal:
@@ -1014,6 +1065,7 @@ def primary_delete_session(session_id: str) -> bool:
             timeout=_read_timeout(),
         )
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return bool(resp.json().get("deleted"))
     except Exception as exc:
         raise AuroraSessionsError(f"DELETE /v1/sessions/{session_id} failed: {exc}") from exc
@@ -1070,6 +1122,7 @@ def mutate_session_atomic(
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()
     except AuroraRuntimeRefusal:
         raise
@@ -1111,6 +1164,7 @@ def create_admission(
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()["admission"]
     except AuroraRuntimeRefusal:
         raise
@@ -1157,6 +1211,7 @@ def _patch_admission_raw(
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache()
         return resp.json()
     except AuroraRuntimeRefusal:
         raise
@@ -1269,6 +1324,7 @@ def claim_admission(
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         data = resp.json()
         if data.get("head_changed"):
             return False
@@ -1312,6 +1368,7 @@ def recover_runtime(*, epoch: int, profile_name: str = "default") -> int:
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
+        invalidate_session_cache()
         return int(resp.json().get("recovered") or 0)
     except AuroraRuntimeRefusal:
         raise
@@ -1375,6 +1432,7 @@ def update_session_usage(
             timeout=_read_timeout() if strict else _write_timeout(),
         )
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()
     except Exception as exc:
         if strict:
@@ -1499,6 +1557,7 @@ def set_session_outcome(
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()
     except Exception as exc:
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/outcome failed: {exc}") from exc
@@ -1522,6 +1581,7 @@ def refresh_session_outcome(
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()
     except Exception as exc:
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/refresh-outcome failed: {exc}") from exc
@@ -1544,6 +1604,7 @@ def mute_session(
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
+        invalidate_session_cache(session_id)
         return resp.json()
     except Exception as exc:
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/mute failed: {exc}") from exc
@@ -1574,6 +1635,7 @@ def delete_empty_sessions(*, profile_name: Optional[str] = None) -> int:
     try:
         resp = _get_client().delete("/v1/sessions/empty", params=params, timeout=_read_timeout())
         resp.raise_for_status()
+        invalidate_session_cache()
         return int(resp.json().get("deleted") or 0)
     except Exception as exc:
         raise AuroraSessionsError(f"DELETE /v1/sessions/empty failed: {exc}") from exc

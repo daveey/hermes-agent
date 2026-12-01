@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import os
 from pathlib import Path
+import time
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -259,6 +260,29 @@ def _session_digest(conn, available: set, mtime) -> tuple:
     return (fields, digest.digest())
 
 
+def _aurora_session_sig_rows(rows) -> tuple:
+    """Stable Aurora session signature rows.
+
+    ``last_active`` / ``last_activity_at`` is omitted and rows are sorted by id
+    (same invariant as ``_SESSION_SIGNATURE_FIELDS``): heartbeat restamps that
+    reorder ``last_activity_at`` must not re-fire ``sessions.changed`` (#98005).
+    """
+    return tuple(
+        sorted(
+            (
+                str(r.get("id") or ""),
+                str(r.get("profile_name") or r.get("profile") or "default"),
+                int(r.get("message_count") or 0),
+                str(r.get("title") or ""),
+                bool(r.get("archived")),
+                bool(r.get("pinned")),
+                bool(r.get("hidden")),
+            )
+            for r in (rows or ())
+        )
+    )
+
+
 def _session_db_content_sig(db_path: Path):
     """Read the transactional projection revision, or digest a legacy store.
 
@@ -276,27 +300,31 @@ def _session_db_content_sig(db_path: Path):
     )
     if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
         profile = profile_name_for_state_path(db_path)
+        cache_key = f"aurora:{profile}"
+        cached = _sessions_db_sig_cache.get(cache_key)
+        now = time.monotonic()
+        if (
+            cached is not None
+            and cached[1] is not None
+            and SESSION_DIGEST_MIN_S > 0
+            and now - _sessions_digest_at.get(cache_key, -SESSION_DIGEST_MIN_S) < SESSION_DIGEST_MIN_S
+        ):
+            return cached[1]
         try:
             res = list_sessions(profile_name=profile, limit=5, order="last_activity", archived="all")
-            rows = (res or {}).get("sessions") or []
-            return (
+            sig = (
                 "aurora",
                 profile,
                 int((res or {}).get("total") or 0),
-                tuple(
-                    (
-                        str(r.get("id") or ""),
-                        r.get("last_active") or r.get("last_activity_at"),
-                        int(r.get("message_count") or 0),
-                        str(r.get("title") or ""),
-                        bool(r.get("archived")),
-                        bool(r.get("pinned")),
-                    )
-                    for r in rows
-                ),
+                _aurora_session_sig_rows((res or {}).get("sessions") or ()),
             )
+            _sessions_db_sig_cache[cache_key] = ("aurora", sig)
+            _sessions_digest_at[cache_key] = now
+            return sig
         except (RuntimeError, OSError, ValueError, TypeError):
             logger.debug("aurora session sig failed profile=%s", profile, exc_info=True)
+            if cached is not None and cached[1] is not None:
+                return cached[1]
             return None
     from tui_gateway import watch_store
 
@@ -365,6 +393,39 @@ def _sessions_sig():
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
     """
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, list_sessions
+    if is_aurora_primary_enabled():
+        cache_key = "aurora:all"
+        cached = _sessions_db_sig_cache.get(cache_key)
+        now = time.monotonic()
+        if (
+            cached is not None
+            and cached[1] is not None
+            and SESSION_DIGEST_MIN_S > 0
+            and now - _sessions_digest_at.get(cache_key, -SESSION_DIGEST_MIN_S) < SESSION_DIGEST_MIN_S
+        ):
+            return cached[1]
+        try:
+            # Collapse per-profile fan-out (13 HTTP calls / 0.5s) into one
+            # cross-profile poll throttled to SESSION_DIGEST_MIN_S.
+            res = list_sessions(profile_name=None, limit=20, order="last_activity", archived="all")
+            totals = tuple(
+                sorted((str(k), int(v)) for k, v in ((res or {}).get("profile_totals") or {}).items())
+            )
+            sig = (
+                "aurora-all",
+                totals,
+                int((res or {}).get("total") or 0),
+                _aurora_session_sig_rows((res or {}).get("sessions") or ()),
+            )
+            _sessions_db_sig_cache[cache_key] = ("aurora-all", sig)
+            _sessions_digest_at[cache_key] = now
+            return sig
+        except (RuntimeError, OSError, ValueError, TypeError):
+            logger.debug("aurora all-sessions sig failed", exc_info=True)
+            if cached is not None and cached[1] is not None:
+                return cached[1]
+            return None
     return tuple(
         _session_db_content_sig(root / "state.db")
         for root in _watched_homes()

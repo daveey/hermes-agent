@@ -29,8 +29,29 @@ import urllib.request
 
 _log = logging.getLogger(__name__)
 
+from hermes_cli.aurora_read_cache import (
+    SingleFlightTTLCache,
+    decode_json_bytes,
+    encode_json_bytes,
+)
+
 DEFAULT_CP_URL = "http://127.0.0.1:8780"
 TAILSCALE_CP_URL = "http://100.104.201.88:8780"
+_KANBAN_READ_CACHE_TTL_S = 2.5
+_CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
+_CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
+
+
+def invalidate_kanban_cache(card_id: str | None = None) -> None:
+    """Evict cached Aurora kanban reads immediately after a write."""
+    global _OPEN_CARDS_CACHE
+    _CARD_LIST_CACHE.invalidate()
+    if card_id:
+        cid = str(card_id)
+        _CARD_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+    else:
+        _CARD_DETAIL_CACHE.invalidate()
+    _OPEN_CARDS_CACHE = None
 
 # Exact left-to-right column order matching ``hermes_cli.kanban_workflow.DEFAULT_WORKFLOW``.
 BOARD_COLUMNS: tuple[str, ...] = (
@@ -291,6 +312,9 @@ class AuroraKanbanClient:
     def metrics(self) -> dict[str, Any]:
         return self._request("GET", "/v1/metrics")
 
+    def _cache_scope(self) -> str:
+        return self.base_url if type(self) is AuroraKanbanClient else f"sub:{id(self)}"
+
     def list_cards(
         self,
         *,
@@ -300,22 +324,44 @@ class AuroraKanbanClient:
         include_terminal: bool = False,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        payload = self._request(
-            "GET",
-            "/v1/cards",
-            query={
-                "status": status,
-                "lane": lane,
-                "owning_session_id": owning_session_id,
-                "include_terminal": include_terminal,
-                "limit": max(1, min(int(limit), 500)),
-            },
+        clamped_limit = max(1, min(int(limit), 500))
+        cache_key = (
+            self._cache_scope(),
+            status or "",
+            lane or "",
+            owning_session_id or "",
+            bool(include_terminal),
+            clamped_limit,
         )
-        cards = payload.get("cards")
-        return list(cards) if isinstance(cards, list) else []
+
+        def _fetch_bytes() -> bytes:
+            payload = self._request(
+                "GET",
+                "/v1/cards",
+                query={
+                    "status": status,
+                    "lane": lane,
+                    "owning_session_id": owning_session_id,
+                    "include_terminal": include_terminal,
+                    "limit": clamped_limit,
+                },
+            )
+            cards = payload.get("cards")
+            return encode_json_bytes(list(cards) if isinstance(cards, list) else [])
+
+        raw = _CARD_LIST_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
+        return decode_json_bytes(raw)
 
     def get_card(self, card_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}")
+        cid = str(card_id)
+        cache_key = (self._cache_scope(), cid)
+
+        def _fetch_bytes() -> bytes:
+            payload = self._request("GET", f"/v1/cards/{urllib.parse.quote(cid, safe='')}")
+            return encode_json_bytes(payload)
+
+        raw = _CARD_DETAIL_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
+        return decode_json_bytes(raw)
 
     def get_wait_history(
         self,
@@ -335,23 +381,33 @@ class AuroraKanbanClient:
         )
 
     def create_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/v1/cards", body=payload)
+        res = self._request("POST", "/v1/cards", body=payload)
+        invalidate_kanban_cache()
+        return res
 
     def update_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self._request("PATCH", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}", body=payload)
+        res = self._request("PATCH", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}", body=payload)
+        invalidate_kanban_cache(card_id)
+        return res
 
     def add_dependency(self, parent_id: str, child_id: str) -> dict[str, Any]:
-        return self._request(
+        res = self._request(
             "POST",
             f"/v1/cards/{urllib.parse.quote(parent_id, safe='')}/dependencies",
             body={"child_id": child_id},
         )
+        invalidate_kanban_cache(parent_id)
+        invalidate_kanban_cache(child_id)
+        return res
 
     def remove_dependency(self, parent_id: str, child_id: str) -> dict[str, Any]:
-        return self._request(
+        res = self._request(
             "DELETE",
             f"/v1/cards/{urllib.parse.quote(parent_id, safe='')}/dependencies/{urllib.parse.quote(child_id, safe='')}",
         )
+        invalidate_kanban_cache(parent_id)
+        invalidate_kanban_cache(child_id)
+        return res
 
     def card_action(
         self,
@@ -366,18 +422,22 @@ class AuroraKanbanClient:
         body: dict[str, Any] = {"actor": actor}
         if note is not None:
             body["note"] = note
-        return self._request(
+        res = self._request(
             "POST",
             f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/{action}",
             body=body,
         )
+        invalidate_kanban_cache(card_id)
+        return res
 
     def add_comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
-        return self._request(
+        res = self._request(
             "POST",
             f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/comments",
             body={"author": author, "body": body},
         )
+        invalidate_kanban_cache(card_id)
+        return res
 
     def list_lanes(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/lanes")
@@ -385,7 +445,9 @@ class AuroraKanbanClient:
         return list(lanes) if isinstance(lanes, list) else []
 
     def upsert_lane(self, lane_name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self._request("PUT", f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}", body=payload)
+        res = self._request("PUT", f"/v1/lanes/{urllib.parse.quote(lane_name, safe='')}", body=payload)
+        invalidate_kanban_cache()
+        return res
 
     def list_workers(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/workers")
@@ -397,6 +459,7 @@ class AuroraKanbanClient:
 
     def claim_leases(self, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         payload_out = self._request("POST", "/v1/leases/claim", body=payload)
+        invalidate_kanban_cache()
         leases = payload_out.get("leases")
         return list(leases) if isinstance(leases, list) else []
 

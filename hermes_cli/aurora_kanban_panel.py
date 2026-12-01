@@ -682,8 +682,32 @@ def session_tasks_for_panel(
     seen: set[str] = set()
     raw_by_id: dict[str, Mapping[str, Any]] = {}
     rows: list[dict[str, Any]] = []
-    for sid in dict.fromkeys(str(s).strip() for s in session_ids if str(s).strip()):
-        cards = cli.list_cards(owning_session_id=sid, include_terminal=include_terminal, limit=200)
+    unique_sids = list(dict.fromkeys(str(s).strip() for s in session_ids if str(s).strip()))
+    if not unique_sids:
+        return rows
+
+    cards_by_sid: dict[str, list[Mapping[str, Any]]] | None = None
+    if not include_terminal and len(unique_sids) > 1:
+        # Collapse N per-session open-card queries into one shared cached open-board
+        # read when the open board fits within one page (< 500 cards).
+        open_cards = cli.list_cards(include_terminal=False, limit=500)
+        if len(open_cards) < 500:
+            sid_set = set(unique_sids)
+            cards_by_sid = {sid: [] for sid in unique_sids}
+            for card in open_cards:
+                cid = str(card.get("id") or "")
+                if cid:
+                    raw_by_id[cid] = card
+                owner = str(card.get("owning_session_id") or "").strip()
+                if owner in sid_set:
+                    cards_by_sid[owner].append(card)
+
+    for sid in unique_sids:
+        cards = (
+            cards_by_sid[sid]
+            if cards_by_sid is not None
+            else cli.list_cards(owning_session_id=sid, include_terminal=include_terminal, limit=200)
+        )
         for card in cards:
             cid = str(card.get("id") or "")
             if not cid or cid in seen:

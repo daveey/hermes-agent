@@ -1,0 +1,443 @@
+"""Regression tests for Aurora session/kanban poller storm fixes.
+
+Covers:
+1. Short-TTL + single-flight coalescing cache in ``hermes_cli.aurora_sessions``
+   (>10x fewer HTTP requests on repeated/concurrent reads, immediate write
+   invalidation, generation fencing, pinned & multi-profile isolation).
+2. ``tui_gateway.change_watcher._sessions_sig`` cross-profile coalescing and
+   throttle (13 profiles x 6 ticks -> 1 HTTP call instead of 78) plus
+   heartbeat ``last_activity_at`` exclusion.
+3. ``hermes_cli.aurora_kanban`` + ``aurora_kanban_panel`` card read caching,
+   single-flight coalescing, write invalidation, and multi-session open-board
+   collapse in ``session_tasks_for_panel``.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import threading
+from typing import Any
+
+import httpx
+import pytest
+
+from hermes_cli import aurora_kanban as ak
+from hermes_cli import aurora_sessions
+from tui_gateway import server as tui_server
+
+
+class _CountingSessionsCP:
+    """Thread-safe in-memory Aurora control plane for cache & coalescing tests."""
+
+    def __init__(self, *, hold_list: threading.Event | None = None) -> None:
+        self.lock = threading.Lock()
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.hold_list = hold_list
+        self.list_entered = threading.Event()
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        method = request.method
+        path = request.url.path
+        params = dict(request.url.params)
+        with self.lock:
+            self.requests.append((method, path, params))
+
+        if method == "GET" and path == "/v1/sessions":
+            with self.lock:
+                rows = [dict(r) for r in self.sessions.values()]
+            self.list_entered.set()
+            if self.hold_list is not None:
+                self.hold_list.wait(timeout=5.0)
+            prof = params.get("profile_name")
+            if prof and prof != "all":
+                rows = [r for r in rows if r.get("profile_name") == prof]
+            archived = params.get("archived", "exclude")
+            if archived == "exclude":
+                rows = [r for r in rows if not r.get("archived")]
+            elif archived == "only":
+                rows = [r for r in rows if r.get("archived")]
+            inc_pinned = params.get("include_pinned", "true").lower() == "true"
+            if not inc_pinned:
+                rows = [r for r in rows if not r.get("pinned")]
+            profile_totals: dict[str, int] = {}
+            for r in rows:
+                p = str(r.get("profile_name") or "default")
+                profile_totals[p] = profile_totals.get(p, 0) + 1
+            rows.sort(key=lambda r: (bool(r.get("pinned")), r.get("last_activity_at") or ""), reverse=True)
+            limit = int(params.get("limit", "20"))
+            return httpx.Response(
+                200,
+                json={
+                    "sessions": rows[:limit],
+                    "total": len(rows),
+                    "profile_totals": profile_totals,
+                    "limit": limit,
+                    "offset": int(params.get("offset", "0")),
+                },
+            )
+
+        if path.startswith("/v1/sessions/"):
+            sid = path.split("/v1/sessions/", 1)[1].split("/", 1)[0]
+            if method == "GET" and path == f"/v1/sessions/{sid}":
+                with self.lock:
+                    row = self.sessions.get(sid)
+                    snap = dict(row) if row is not None else None
+                if snap is None:
+                    return httpx.Response(404, json={"detail": "not found"})
+                return httpx.Response(200, json={"session": snap, "lineage_ids": [sid]})
+            if method == "PUT" and path == f"/v1/sessions/{sid}":
+                body = request.read()
+                patch = httpx.Response(200, content=body).json() if body else {}
+                with self.lock:
+                    row = self.sessions.setdefault(
+                        sid,
+                        {
+                            "id": sid,
+                            "profile_name": patch.get("profile_name") or "default",
+                            "source": "desktop",
+                            "title": "",
+                            "started_at": "2026-12-01T00:00:00+00:00",
+                            "last_activity_at": "2026-12-01T00:00:00+00:00",
+                            "message_count": 0,
+                            "archived": False,
+                            "pinned": False,
+                        },
+                    )
+                    row.update(patch)
+                    snap = dict(row)
+                return httpx.Response(200, json={"session": snap})
+            if method == "POST" and path == f"/v1/sessions/{sid}/messages":
+                with self.lock:
+                    row = self.sessions[sid]
+                    row["message_count"] = int(row.get("message_count") or 0) + 1
+                return httpx.Response(200, json={"message": {"id": 42}})
+            if method == "DELETE" and path == f"/v1/sessions/{sid}":
+                with self.lock:
+                    existed = self.sessions.pop(sid, None) is not None
+                return httpx.Response(200, json={"deleted": existed})
+
+        return httpx.Response(404, json={"detail": f"unhandled {method} {path}"})
+
+
+@pytest.fixture
+def _sessions_cp(monkeypatch):
+    cp = _CountingSessionsCP()
+    client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(cp.handler))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
+    aurora_sessions.set_http_client_for_tests(client)
+    try:
+        yield cp
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+        client.close()
+
+
+def test_list_and_get_session_cache_reduces_http_by_more_than_10x(_sessions_cp):
+    cp = _sessions_cp
+    cp.sessions["s-1"] = {
+        "id": "s-1",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Alpha",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 3,
+        "archived": False,
+        "pinned": True,
+    }
+
+    for _ in range(20):
+        res = aurora_sessions.list_sessions(profile_name="default", limit=5, order="last_activity", archived="all")
+        assert len(res["sessions"]) == 1
+        # Mutating caller copy must not leak into subsequent cache hits.
+        res["sessions"][0]["title"] = "MUTATED"
+
+    list_calls = [r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]
+    assert len(list_calls) == 1
+    fresh = aurora_sessions.list_sessions(profile_name="default", limit=5, order="last_activity", archived="all")
+    assert fresh["sessions"][0]["title"] == "Alpha"
+
+    for _ in range(20):
+        row = aurora_sessions.get_session("s-1", profile_name="default")
+        assert row is not None and row["title"] == "Alpha"
+        row["title"] = "MUTATED"
+
+    get_calls = [r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions/s-1"]
+    assert len(get_calls) == 1
+
+
+def test_concurrent_list_sessions_single_flight_coalesces(monkeypatch):
+    release = threading.Event()
+    cp = _CountingSessionsCP(hold_list=release)
+    cp.sessions["s-1"] = {
+        "id": "s-1",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Coalesced",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 1,
+        "archived": False,
+        "pinned": False,
+    }
+    client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(cp.handler))
+    aurora_sessions.set_http_client_for_tests(client)
+    try:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [
+                pool.submit(
+                    aurora_sessions.list_sessions,
+                    profile_name="default",
+                    limit=20,
+                    order="last_activity",
+                    archived="exclude",
+                )
+                for _ in range(12)
+            ]
+            assert cp.list_entered.wait(timeout=3.0)
+            release.set()
+            results = [f.result(timeout=5.0) for f in futs]
+
+        assert all(r["total"] == 1 and r["sessions"][0]["id"] == "s-1" for r in results)
+        list_calls = [r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]
+        assert len(list_calls) == 1
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+        client.close()
+
+
+def test_writes_invalidate_session_and_list_cache_immediately(_sessions_cp):
+    cp = _sessions_cp
+    cp.sessions["s-1"] = {
+        "id": "s-1",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Before",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 1,
+        "archived": False,
+        "pinned": False,
+    }
+
+    assert aurora_sessions.get_session("s-1")["title"] == "Before"
+    assert aurora_sessions.list_sessions(profile_name="default")["sessions"][0]["title"] == "Before"
+
+    # Upsert must invalidate both get_session and list_sessions immediately.
+    aurora_sessions.primary_upsert_session("s-1", title="After", pinned=True)
+    assert aurora_sessions.get_session("s-1")["title"] == "After"
+    listed = aurora_sessions.list_sessions(profile_name="default")["sessions"]
+    assert listed[0]["title"] == "After" and listed[0]["pinned"] is True
+
+    # Message append invalidates immediately.
+    aurora_sessions.primary_append_message("s-1", role="user", content="hello")
+    assert aurora_sessions.get_session("s-1")["message_count"] == 2
+
+    # Delete invalidates immediately; 404 is not negatively cached.
+    assert aurora_sessions.primary_delete_session("s-1") is True
+    assert aurora_sessions.get_session("s-1") is None
+    aurora_sessions.primary_upsert_session("s-1", title="Recreated")
+    assert aurora_sessions.get_session("s-1")["title"] == "Recreated"
+
+
+def test_generation_fence_blocks_stale_inflight_read_after_write():
+    release = threading.Event()
+    cp = _CountingSessionsCP(hold_list=release)
+    cp.sessions["s-1"] = {
+        "id": "s-1",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Old",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 1,
+        "archived": False,
+        "pinned": False,
+    }
+    client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(cp.handler))
+    aurora_sessions.set_http_client_for_tests(client)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stale_fut = pool.submit(aurora_sessions.list_sessions, profile_name="default")
+            assert cp.list_entered.wait(timeout=3.0)
+            # Write completes while the old list_sessions HTTP call is still in flight.
+            aurora_sessions.primary_upsert_session("s-1", title="New")
+            release.set()
+            assert stale_fut.result(timeout=5.0)["sessions"][0]["title"] == "Old"
+
+        # Next read must NOT receive the stale pre-write response from cache.
+        fresh = aurora_sessions.list_sessions(profile_name="default")
+        assert fresh["sessions"][0]["title"] == "New"
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+        client.close()
+
+
+def test_pinned_and_multi_profile_queries_keep_distinct_cache_keys(_sessions_cp):
+    cp = _sessions_cp
+    cp.sessions["s-def-pin"] = {
+        "id": "s-def-pin",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Pinned default",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 2,
+        "archived": False,
+        "pinned": True,
+    }
+    cp.sessions["s-def-norm"] = {
+        "id": "s-def-norm",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Normal default",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T02:00:00+00:00",
+        "message_count": 2,
+        "archived": False,
+        "pinned": False,
+    }
+    cp.sessions["s-work"] = {
+        "id": "s-work",
+        "profile_name": "work",
+        "source": "desktop",
+        "title": "Work thread",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T03:00:00+00:00",
+        "message_count": 5,
+        "archived": False,
+        "pinned": False,
+    }
+
+    with_pin = aurora_sessions.list_sessions(profile_name="default", include_pinned=True)
+    without_pin = aurora_sessions.list_sessions(profile_name="default", include_pinned=False)
+    work_only = aurora_sessions.list_sessions(profile_name="work", include_pinned=True)
+    all_profs = aurora_sessions.list_sessions(profile_name=None, include_pinned=True)
+
+    assert [s["id"] for s in with_pin["sessions"]] == ["s-def-pin", "s-def-norm"]
+    assert [s["id"] for s in without_pin["sessions"]] == ["s-def-norm"]
+    assert [s["id"] for s in work_only["sessions"]] == ["s-work"]
+    assert all_profs["profile_totals"] == {"default": 2, "work": 1}
+
+
+def test_change_watcher_aurora_collapses_13_profiles_and_ignores_heartbeats(tmp_path, monkeypatch, _sessions_cp):
+    cp = _sessions_cp
+    cp.sessions["s-1"] = {
+        "id": "s-1",
+        "profile_name": "default",
+        "source": "desktop",
+        "title": "Initial",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:00:00+00:00",
+        "message_count": 1,
+        "archived": False,
+        "pinned": False,
+    }
+    cp.sessions["s-2"] = {
+        "id": "s-2",
+        "profile_name": "profile-07",
+        "source": "desktop",
+        "title": "Other profile",
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": "2026-12-01T01:05:00+00:00",
+        "message_count": 4,
+        "archived": False,
+        "pinned": False,
+    }
+
+    homes = [tmp_path] + [tmp_path / "profiles" / f"profile-{i:02d}" for i in range(1, 13)]
+    monkeypatch.setattr(tui_server, "_watcher_home", lambda: homes[0])
+    monkeypatch.setattr(tui_server, "_served_profile_homes", homes[1:])
+    monkeypatch.setattr(tui_server, "SESSION_DIGEST_MIN_S", 3.0)
+    tui_server._sessions_db_sig_cache.clear()
+    tui_server._sessions_digest_at.clear()
+
+    clock = [1000.0]
+    monkeypatch.setattr(tui_server.time, "monotonic", lambda: clock[0])
+
+    # 6 ticks at 0.5s intervals across 13 profiles: previously 78 HTTP requests, now 1.
+    sig0 = tui_server._sessions_sig()
+    for _ in range(5):
+        clock[0] += 0.5
+        assert tui_server._sessions_sig() == sig0
+
+    list_calls = [r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]
+    assert len(list_calls) == 1
+    assert "profile_name" not in list_calls[0][2]
+
+    # Heartbeat-only last_activity_at bump after throttle window must NOT change sig.
+    cp.sessions["s-1"]["last_activity_at"] = "2026-12-01T02:00:00+00:00"
+    aurora_sessions.invalidate_session_cache()
+    clock[0] += 3.5
+    assert tui_server._sessions_sig() == sig0
+    assert len([r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]) == 2
+
+    # Real metadata change (title / message_count / pinned) DOES move sig on next window.
+    aurora_sessions.primary_upsert_session("s-1", title="Renamed")
+    clock[0] += 3.5
+    assert tui_server._sessions_sig() != sig0
+
+
+def test_aurora_kanban_panel_collapses_open_session_fanout_and_caches_card_detail():
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    cards = [
+        {
+            "id": "t_parent",
+            "title": "Parent task",
+            "status": "running",
+            "lane": "hermes",
+            "owning_session_id": "sess-0",
+            "unmet_dependencies": 0,
+        },
+        {
+            "id": "t_child",
+            "title": "Child waiting on parent",
+            "status": "ready",
+            "lane": "hermes",
+            "owning_session_id": "sess-1",
+            "unmet_dependencies": 1,
+        },
+    ]
+
+    class CountingKanbanClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(query or {})))
+            if method == "GET" and path == "/v1/cards":
+                return {"cards": [dict(c) for c in cards]}
+            if method == "GET" and path == "/v1/cards/t_child":
+                return {"card": dict(cards[1]), "runs": [], "comments": [], "dependencies": ["t_parent"]}
+            if method == "GET" and path == "/v1/cards/t_parent":
+                return {"card": dict(cards[0]), "runs": [], "comments": [], "dependencies": []}
+            if method == "PATCH" and path == "/v1/cards/t_child":
+                cards[1]["title"] = body["title"]
+                return {"card": dict(cards[1])}
+            return {}
+
+    cli = CountingKanbanClient()
+    sids = [f"sess-{i}" for i in range(10)]
+
+    # 10 sessions in one call -> 1 open-board list call + 1 detail call for unmet dep
+    # (parent t_parent is resolved from open_cards without an extra GET /v1/cards/t_parent).
+    rows = ak.session_tasks_for_panel(sids, ["ready", "running", "blocked"], client=cli)
+    assert {r["id"] for r in rows} == {"t_parent", "t_child"}
+    child = next(r for r in rows if r["id"] == "t_child")
+    assert child["upstream"]["id"] == "t_parent"
+    assert len([c for c in calls if c[0] == "GET" and c[1] == "/v1/cards"]) == 1
+    assert len([c for c in calls if c[0] == "GET" and c[1] == "/v1/cards/t_parent"]) == 0
+
+    # 15 repeated detail reads hit cache (0 additional HTTP calls for t_child).
+    for _ in range(15):
+        det = ak.session_card_detail_for_panel("t_child", client=cli)
+        assert det is not None and det["detail"]["task"]["title"] == "Child waiting on parent"
+    assert len([c for c in calls if c[0] == "GET" and c[1] == "/v1/cards/t_child"]) == 1
+
+    # Write immediately invalidates cached card detail.
+    cli.update_card("t_child", {"title": "Child updated"})
+    det2 = ak.session_card_detail_for_panel("t_child", client=cli)
+    assert det2 is not None and det2["detail"]["task"]["title"] == "Child updated"
+    assert len([c for c in calls if c[0] == "GET" and c[1] == "/v1/cards/t_child"]) == 2
