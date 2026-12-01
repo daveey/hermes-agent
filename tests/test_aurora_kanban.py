@@ -1359,3 +1359,81 @@ def test_non_object_metadata_refuses() -> None:
     out = json.loads(ak.try_tool_dispatch("kanban_complete", {"metadata": "approve"}, client=c, env=_complete_meta_env()) or "{}")
     assert out["ok"] is False
     assert c.calls == []
+
+
+class _OwnerClient(ak.AuroraKanbanClient):
+    """Serves parent cards in the real ``GET /v1/cards/{id}`` envelope shape."""
+
+    def __init__(self, owners: dict[str, str | None]) -> None:
+        super().__init__("http://127.0.0.1:8780", api_token="tok-local")
+        self.owners = owners
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+        self.calls.append((method, path, dict(body) if body else None))
+        if method == "GET" and path.startswith("/v1/cards/"):
+            cid = path.split("/")[-1]
+            return {"card": {"id": cid, "status": "running", "owning_session_id": self.owners.get(cid)},
+                    "runs": [], "comments": [], "dependencies": []}
+        if method == "POST" and path == "/v1/cards":
+            return {"created": True, "card": {"id": "t_child", "title": body["title"], "status": "ready",
+                                              "lane": "default", "owning_session_id": body.get("owning_session_id")}}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+def _no_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from gateway import session_context
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "")
+
+
+def test_create_owning_session_unwraps_get_card_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_session_env(monkeypatch)
+    fc = _OwnerClient({"t_parent": "sess_owner"})
+    assert ak._resolve_create_owning_session(None, default_tid="t_parent", src_env={}, client=fc) == "sess_owner"
+    # A bare (unwrapped) card dict still works.
+    class _Bare(_OwnerClient):
+        def get_card(self, card_id: str) -> dict:
+            return {"id": card_id, "owning_session_id": "sess_bare"}
+    assert ak._resolve_create_owning_session(None, default_tid="t_p", src_env={}, client=_Bare({})) == "sess_bare"
+    # Explicit session id still wins over the parent.
+    assert ak._resolve_create_owning_session("sess_x", default_tid="t_parent", src_env={}, client=fc) == "sess_x"
+
+
+@pytest.mark.parametrize("synthetic", ["needs_you_inbox", "kanban_owner_needs_you", "kanban_owner_hermes"])
+def test_create_owning_session_skips_synthetic_parent_owners(monkeypatch: pytest.MonkeyPatch, synthetic: str) -> None:
+    _no_session_env(monkeypatch)
+    fc = _OwnerClient({"t_parent": synthetic})
+    assert ak._resolve_create_owning_session(None, default_tid="t_parent", src_env={}, client=fc) is None
+    assert ak._resolve_create_owning_session(
+        None, default_tid="t_parent", src_env={"HERMES_SESSION_ID": "sess_env"}, client=fc) == "sess_env"
+
+    class _Bare(_OwnerClient):
+        def get_card(self, card_id: str) -> dict:
+            return {"id": card_id, "owning_session_id": synthetic}
+    assert ak._resolve_create_owning_session(None, default_tid="t_p", src_env={}, client=_Bare({})) is None
+
+
+def test_tool_create_prefers_control_plane_card_over_kanban_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_session_env(monkeypatch)
+    fc = _OwnerClient({"t_cp": "sess_cp", "t_legacy": "sess_legacy"})
+    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780",
+           "HERMES_CONTROL_PLANE_CARD_ID": "t_cp", "HERMES_KANBAN_TASK": "t_legacy"}
+    out = json.loads(ak.try_tool_dispatch("kanban_create", {"title": "Child"}, client=fc, env=env) or "{}")
+    assert ("GET", "/v1/cards/t_cp", None) in fc.calls
+    assert not any(path == "/v1/cards/t_legacy" for _m, path, _b in fc.calls)
+    posted = [b for m, path, b in fc.calls if m == "POST" and path == "/v1/cards"]
+    assert posted and posted[0]["owning_session_id"] == "sess_cp", out
+
+
+def test_cli_create_prefers_control_plane_card_over_kanban_task(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import argparse
+    from hermes_cli import aurora_kanban_dispatch as akd
+    _no_session_env(monkeypatch)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_cp")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_legacy")
+    fc = _OwnerClient({"t_cp": "sess_cp", "t_legacy": "sess_legacy"})
+    assert akd._cli_create(argparse.Namespace(title="Child", body="b"), fc, True) == 0
+    posted = [b for m, path, b in fc.calls if m == "POST" and path == "/v1/cards"]
+    assert posted and posted[0]["owning_session_id"] == "sess_cp"
+    assert not any(path == "/v1/cards/t_legacy" for _m, path, _b in fc.calls)

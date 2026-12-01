@@ -1004,9 +1004,15 @@ def _resolve_create_owning_session(
         return explicit_sid.strip()
     if default_tid and client is not None:
         try:
-            parent_card = client.get_card(default_tid)
-            parent_sid = parent_card.get("owning_session_id")
-            if isinstance(parent_sid, str) and parent_sid.strip():
+            raw = client.get_card(default_tid)
+            parent_card = raw.get("card") if isinstance(raw, Mapping) and isinstance(raw.get("card"), Mapping) else raw
+            parent_sid = parent_card.get("owning_session_id") if isinstance(parent_card, Mapping) else None
+            if (
+                isinstance(parent_sid, str)
+                and parent_sid.strip()
+                and parent_sid.strip() != "needs_you_inbox"
+                and not parent_sid.strip().startswith("kanban_owner_")
+            ):
                 return parent_sid.strip()
         except (AuroraKanbanError, OSError, ValueError, TypeError, AttributeError):
             _log.debug("aurora_kanban: parent card %s owning session lookup failed", default_tid, exc_info=True)

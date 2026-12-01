@@ -117,7 +117,7 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
     skills = ak._parse_caps_arg(getattr(args, "skills", None) or getattr(args, "skill", None))
     ws_kind = str(getattr(args, "workspace_kind", None) or getattr(args, "workspace", None) or "scratch")
     cp_card_id = os.environ.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- worker control-plane card id injected by worker daemon
-    default_tid = str(os.environ.get("HERMES_KANBAN_TASK") or cp_card_id or "").strip()
+    default_tid = str(cp_card_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     owning_sid = ak._resolve_create_owning_session(
         getattr(args, "session_id", None),
         default_tid=default_tid,
@@ -977,7 +977,7 @@ def try_tool_dispatch(
 
     cli = client or ak.AuroraKanbanClient(env=src_env)
     a = dict(args or {})
-    default_tid = str(src_env.get("HERMES_KANBAN_TASK") or src_env.get("HERMES_CONTROL_PLANE_CARD_ID") or "").strip()
+    default_tid = str(src_env.get("HERMES_CONTROL_PLANE_CARD_ID") or src_env.get("HERMES_KANBAN_TASK") or "").strip()
     tid = str(a.get("task_id") or a.get("id") or default_tid).strip()
     actor = str(a.get("author") or src_env.get("HERMES_PROFILE") or "agent").strip() or "agent"
 
