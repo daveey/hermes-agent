@@ -98,6 +98,9 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
     if body_error:
         print(body_error, file=sys.stderr)
         return 2
+    # Stdin is now drained: if Aurora fails below, try_cli_dispatch returns None and the SQLite fallback
+    # re-reads the body from args. Hand it the text we already read instead of an empty stdin.
+    args.body, args.body_file = body_in, None
     body = str(body_in or "")
     lane = str(getattr(args, "board", None) or getattr(args, "tenant", None) or "default")
     raw_st = getattr(args, "status", None) or getattr(args, "initial_status", None)

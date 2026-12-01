@@ -85,3 +85,20 @@ def test_unreadable_body_file_is_refused_without_creating(tmp_path):
     cli = _CreateClient()
     assert try_cli_dispatch("create", _args(body_file=str(tmp_path / "missing.md")), client=cli) == 2
     assert cli.posted == []
+
+
+class _FailingClient(_CreateClient):
+    def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+        if method == "POST" and path == "/v1/cards":
+            raise ak.AuroraKanbanError(409, "HTTP 409 request_id_conflict")
+        return super()._request(method, path, query=query, body=body)
+
+
+def test_aurora_failure_leaves_the_stdin_body_for_the_sqlite_fallback(monkeypatch):
+    """Stdin is read once; when Aurora fails the SQLite create must still see the body."""
+    from hermes_cli.kanban_cli_body import read_body
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("full body"))
+    args = _args(body_file="-")
+    assert try_cli_dispatch("create", args, client=_FailingClient()) is None
+    assert read_body(args) == ("full body", None)
