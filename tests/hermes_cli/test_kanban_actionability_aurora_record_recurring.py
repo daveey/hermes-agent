@@ -38,7 +38,7 @@ def new_episode(c, status):
 
 @pytest.mark.parametrize('status', ['triage', 'review', 'todo', 'ready', 'running'])
 def test_public_cli_rejects_unapplied_preview_from_previous_episode(env, tmp_path, capsys, status):
-    c, path, value = prepare(env, tmp_path, capsys, status)
+    c, path, _value = prepare(env, tmp_path, capsys, status)
     new_episode(c, status)
     rc = cli('apply', path)
     assert rc != 0, f'{status}: stale preview applied after another run: {capsys.readouterr().out}'
@@ -47,7 +47,7 @@ def test_public_cli_rejects_unapplied_preview_from_previous_episode(env, tmp_pat
 
 @pytest.mark.parametrize('status', ['triage', 'review', 'todo', 'ready', 'running'])
 def test_public_cli_rejects_escalation_from_previous_episode(env, tmp_path, capsys, status):
-    c, path, value = prepare(env, tmp_path, capsys, status)
+    c, path, _value = prepare(env, tmp_path, capsys, status)
     assert cli('apply', path) == 0
     capsys.readouterr()
     assert h.record.recorded(c.cards['t_1'])
@@ -60,7 +60,7 @@ def test_public_cli_rejects_escalation_from_previous_episode(env, tmp_path, caps
 
 
 def test_review_census_does_not_reuse_previous_review_deadline(env, tmp_path, capsys):
-    c, path, value = prepare(env, tmp_path, capsys, 'review')
+    c, path, _value = prepare(env, tmp_path, capsys, 'review')
     assert cli('apply', path) == 0
     capsys.readouterr()
     assert h.aurora.report(c, now=h.NOW)['rows'][0]['escalation']['at'] == h.NOW + 3600
@@ -71,7 +71,7 @@ def test_review_census_does_not_reuse_previous_review_deadline(env, tmp_path, ca
 
 @pytest.mark.parametrize('status', ['triage', 'review', 'todo', 'ready', 'running'])
 def test_unchanged_episode_replay_and_escalation_control(env, tmp_path, capsys, status):
-    c, path, value = prepare(env, tmp_path, capsys, status)
+    c, path, _value = prepare(env, tmp_path, capsys, status)
     assert cli('apply', path) == 0
     capsys.readouterr()
     assert cli('apply', path) == 0
