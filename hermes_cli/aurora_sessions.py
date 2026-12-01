@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Iterable, Optional
 
 import httpx
@@ -259,9 +259,9 @@ def _iso_to_epoch(val: Any) -> Optional[float]:
         except ValueError:
             pass
         try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(raw)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt.timestamp()
         except ValueError:
             return None
@@ -300,10 +300,14 @@ def aurora_session_to_desktop_row(
     ended_ts = _iso_to_epoch(raw.get("ended_at"))
     last_read_ts = _iso_to_epoch(raw.get("last_read_at"))
     profile_name = str(raw.get("profile_name") or "default")
-    billing_provider = raw.get("billing_provider") or meta.get("billing_provider")
-    model_provider = raw.get("model_provider") or meta.get("model_provider") or billing_provider
-
     mc = meta.get("model_config") if isinstance(meta.get("model_config"), dict) else {}
+    billing_provider = raw.get("billing_provider") or meta.get("billing_provider")
+    model_provider = (
+        raw.get("model_provider")
+        or meta.get("model_provider")
+        or (mc.get("provider") if isinstance(mc.get("provider"), str) and mc.get("provider") else None)
+        or billing_provider
+    )
     is_internal_child = bool(
         raw.get("is_internal_child")
         or raw.get("source") == "subagent"
@@ -1377,6 +1381,29 @@ def set_session_outcome(
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/outcome failed: {exc}") from exc
 
 
+def refresh_session_outcome(
+    session_id: str,
+    *,
+    trigger: str = "derived",
+    profile_name: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    body: dict[str, Any] = {"trigger": trigger}
+    if profile_name and profile_name != "all":
+        body["profile_name"] = profile_name
+    try:
+        resp = _get_client().post(
+            f"/v1/sessions/{session_id}/refresh-outcome",
+            json=body,
+            timeout=_read_timeout(),
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/refresh-outcome failed: {exc}") from exc
+
+
 def mute_session(
     session_id: str,
     muted: bool,
@@ -1573,8 +1600,7 @@ def get_distinct_session_cwds(
             agg[cwd] = {"cwd": cwd, "sessions": 1, "last_active": last_active}
         else:
             entry["sessions"] += 1
-            if last_active > entry["last_active"]:
-                entry["last_active"] = last_active
+            entry["last_active"] = max(entry["last_active"], last_active)
     return sorted(agg.values(), key=lambda x: (-x["last_active"], x["cwd"]))
 
 
