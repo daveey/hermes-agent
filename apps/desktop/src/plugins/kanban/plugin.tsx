@@ -1,6 +1,6 @@
 /**
  * Kanban — the founding plugin use case, now pure SDK-consumer work: a
- * first-class `/kanban` board page + sidebar nav row + a live statusbar count,
+ * first-class `/kanban` board page + sidebar nav row + blocked-tasks section,
  * all reusing the existing `plugins/kanban/dashboard/plugin_api.py` REST router
  * through `ctx.rest` (namespace-scoped to `/api/plugins/kanban`). No new
  * backend, no core edits.
@@ -12,8 +12,6 @@
 import './kanban.css'
 
 import {
-  cn,
-  Codicon,
   type HermesPlugin,
   host,
   type KeybindContribution,
@@ -25,78 +23,21 @@ import {
   SIDEBAR_NAV_AREA,
   SIDEBAR_SECTIONS_AREA,
   type SidebarNavContribution,
-  STATUSBAR_AREAS,
-  Tip,
-  useQuery,
   useValue
 } from '@hermes/plugin-sdk'
 
-import { $boardSlug, bindApi, boardPoll, boardPollMs, fetchBoard, rememberTaskOwner, useKanbanScope } from './api'
+import { bindApi, rememberTaskOwner } from './api'
 import { $blockedSectionOpen, BlockedTasksSection } from './blocked-section'
 import { KanbanBoardPage } from './board'
 import { $cardSet, CardSetBoard, installCardSetHook } from './card-set'
-import { chipClickOpensBoard } from './chip-click'
 import { KANBAN_LOCALES } from './i18n'
 import { $openTaskRequest, installOpenTaskHook } from './open-task'
-import { meterCounts, meterTotal, TaskMeter } from './status-meter'
-import { $newTaskLane, useKanban } from './ui'
-import { useExternalRunClock } from './use-external-run-clock'
-
-// Live task pill — a bar of open cards by state (status-meter.tsx) plus their
-// count, one glance at fleet activity from anywhere; clicks through to the board unless a plugin takes the click
-// over (chip-click.ts). Shares the board query (one cache, one poll with
-// the page); hidden when nothing is in flight (or unloaded).
-function KanbanCount() {
-  const k = useKanban()
-  const scope = useKanbanScope()
-  const slug = useValue($boardSlug)
-
-  // Socket-invalidated like the page (same cache); slow socketless heartbeat.
-  const { data: board } = useQuery({
-    ...boardPoll(scope, slug, false, boardPollMs(false)),
-    queryFn: () => fetchBoard(false)
-  })
-
-  const nowSeconds = useExternalRunClock(board)
-
-  if (!board) {
-    return null
-  }
-
-  // [daveey] A bar of every open card (running/ready/not ready/blocked), not just in-flight.
-  const counts = meterCounts(board, nowSeconds)
-  const total = meterTotal(counts)
-
-  if (total === 0) {
-    return null
-  }
-
-  return (
-    <Tip label={k.countTip(counts)}>
-      <button
-        className={cn(
-          'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
-          'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
-        )}
-        onClick={() => {
-          if (chipClickOpensBoard()) {
-            host.navigate('/kanban')
-          }
-        }}
-        type="button"
-      >
-        <Codicon name="project" size="0.7rem" />
-        <TaskMeter counts={counts} />
-        <span>{total}</span>
-      </button>
-    </Tip>
-  )
-}
+import { $newTaskLane } from './ui'
 
 const plugin: HermesPlugin = {
   id: 'kanban',
   name: 'Kanban',
-  description: 'Multi-agent task board — board page, sidebar entry, and a live in-flight count in the status bar.',
+  description: 'Multi-agent task board — board page, sidebar entry, and blocked-tasks section.',
   defaultEnabled: false,
   register(ctx) {
     ctx.i18n.register(KANBAN_LOCALES)
@@ -152,12 +93,6 @@ const plugin: HermesPlugin = {
         area: SIDEBAR_SECTIONS_AREA,
         order: 10,
         render: () => <BlockedTasksSection />
-      },
-      {
-        id: 'count',
-        area: STATUSBAR_AREAS.right,
-        order: 80,
-        render: () => <KanbanCount />
       }
     ])
 
