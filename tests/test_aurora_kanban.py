@@ -1442,3 +1442,179 @@ def test_cli_create_prefers_control_plane_card_over_kanban_task(monkeypatch: pyt
     posted = [b for m, path, b in fc.calls if m == "POST" and path == "/v1/cards"]
     assert posted and posted[0]["owning_session_id"] == "sess_cp"
     assert not any(path == "/v1/cards/t_legacy" for _m, path, _b in fc.calls)
+
+
+def test_pytest_guard_blocks_live_aurora_env_and_prod_port(monkeypatch, tmp_path) -> None:
+    from pathlib import Path as _Path
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_aurora_kanban.py::test_pytest_guard")
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+
+    # Never fall back to ~/.hermes/aurora-cp.env inside pytest (unset or explicit ~/.hermes)
+    assert ak._load_aurora_env_file() == {}
+    monkeypatch.setenv("HERMES_HOME", str(_Path.home() / ".hermes"))
+    assert ak._load_aurora_env_file() == {}
+
+    # Temp HERMES_HOME with its own test aurora-cp.env IS allowed
+    (tmp_path / "aurora-cp.env").write_text("HERMES_CP_API_TOKEN=test-isolated\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert ak._load_aurora_env_file() == {"HERMES_CP_API_TOKEN": "test-isolated"}
+
+    # Refuses live HTTP requests targeting port 8780, port-less localhost, non-loopback, or malformed ports
+    for bad_url in (
+        "http://127.0.0.1:8780",
+        "http://localhost",
+        "http://[::1]:8780",
+        "http://100.104.201.88:8780",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:99999",
+    ):
+        assert ak._is_live_control_plane_url(bad_url) is True
+        cli = ak.AuroraKanbanClient(bad_url, api_token="tok")
+        with pytest.raises(ak.AuroraKanbanError, match="Refusing live Aurora Control Plane call"):
+            cli.list_lanes()
+
+    # Ephemeral loopback ports are allowed for local test servers
+    assert ak._is_live_control_plane_url("http://127.0.0.1:18780") is False
+    assert ak._is_live_control_plane_url("http://[::1]:18780") is False
+
+    # Opt-in override disables the pytest guard
+    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+    assert ak._pytest_live_aurora_blocked() is False
+
+
+def test_lanes_view_held_and_card_detail_surface_daily_cap_holds() -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, body))
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {
+                            "name": "babybear",
+                            "target_share_pct": 50,
+                            "daily_card_cap": 17,
+                            "distinct_cards_today": 74,
+                            "capped": True,
+                            "cap_resets_at": "2026-12-02T00:00:00+00:00",
+                            "paused": False,
+                            "require_human_approval": False,
+                        },
+                        {
+                            "name": "hermes",
+                            "target_share_pct": 15,
+                            "daily_card_cap": 50,
+                            "daily_cards_used": 50,
+                            "paused": False,
+                            "require_human_approval": False,
+                        },
+                    ]
+                }
+            if path == "/v1/cards":
+                return {
+                    "cards": [
+                        {
+                            "id": "t_cap_1",
+                            "title": "Capped ready card",
+                            "status": "ready",
+                            "lane": "babybear",
+                            "human_approved": True,
+                            "unmet_dependencies": 0,
+                            "queue_reason": "lane babybear hit daily card cap (74/17, resets 00:00Z)",
+                        },
+                        {
+                            "id": "t_cap_2",
+                            "title": "Hermes daily_cards_used cap",
+                            "status": "ready",
+                            "lane": "hermes",
+                            "human_approved": True,
+                            "unmet_dependencies": 0,
+                        },
+                        {
+                            "id": "t_dep_1",
+                            "title": "Waiting on dep",
+                            "status": "ready",
+                            "lane": "babybear",
+                            "human_approved": True,
+                            "unmet_dependencies": 1,
+                        },
+                    ]
+                }
+            if path == "/v1/cards/t_cap_1":
+                return {
+                    "card": {
+                        "id": "t_cap_1",
+                        "title": "Capped ready card",
+                        "status": "ready",
+                        "lane": "babybear",
+                        "queue_reason": "lane babybear hit daily card cap (74/17, resets 00:00Z)",
+                    },
+                    "runs": [],
+                    "comments": [],
+                    "dependencies": [],
+                }
+            if path == "/v1/cards/t_cap_2":
+                return {
+                    "card": {
+                        "id": "t_cap_2",
+                        "title": "Hermes daily_cards_used cap",
+                        "status": "ready",
+                        "lane": "hermes",
+                        "admission_hold": {"summary": "lane hermes hit daily cap (50/50)"},
+                    },
+                    "runs": [],
+                    "comments": [],
+                    "dependencies": [],
+                }
+            if path == "/v1/workers":
+                return {"workers": [{"worker_id": "worker-a3", "status": "online", "max_slots": 16, "active_slots": 2}]}
+            if method == "PUT" and path == "/v1/lanes/nope":
+                raise ak.AuroraKanbanError(404, "HTTP 404 PUT /v1/lanes/nope", detail={"detail": "unknown lane: nope"})
+            return {}
+
+    fc = FakeClient()
+    view = ak.get_lanes_view(client=fc)
+    assert view["lanes"]["babybear"]["capped"] is True
+    assert view["lanes"]["babybear"]["held"] == 1
+    assert view["lanes"]["babybear"]["ready"] == 0
+    assert view["lanes"]["babybear"]["admitted_today"] == 74
+    # Fallback to daily_cards_used without explicit capped flag
+    assert view["lanes"]["hermes"]["capped"] is True
+    assert view["lanes"]["hermes"]["held"] == 1
+    assert view["lanes"]["hermes"]["admitted_today"] == 50
+    assert view["totals"]["held"] == 2
+    assert view["governors"]["state"] == "held"
+    assert {g["lane"]: g["kind"] for g in view["gates"]} == {"babybear": "lane_cap", "hermes": "lane_cap"}
+
+    held = ak.get_lanes_held(client=fc)
+    held_by_id = {c["id"]: c for c in held["cards"]}
+    assert set(held_by_id) == {"t_cap_1", "t_cap_2"}
+    assert "74/17" in held_by_id["t_cap_1"]["reason"]
+    assert "50/50" in held_by_id["t_cap_2"]["reason"]
+
+    detail = ak.get_card_detail("t_cap_1", client=fc)
+    assert detail["task"]["queue_reason"] == "lane babybear hit daily card cap (74/17, resets 00:00Z)"
+    assert detail["queue_note"] == "lane babybear hit daily card cap (74/17, resets 00:00Z)"
+
+    # Panel detail mirrors queue_note and supports admission_hold.summary fallback
+    from hermes_cli import aurora_kanban_panel as akp
+
+    panel_detail = akp.session_card_detail_for_panel("t_cap_2", client=fc)
+    assert panel_detail["detail"]["queue_note"] == "lane hermes hit daily cap (50/50)"
+
+    # update_lane_from_plugin sends actor="lanes-plugin" and maps 404 -> ValueError
+    ak.update_lane_from_plugin("babybear", {"share": 55}, client=fc)
+    put_call = [c for c in calls if c[0] == "PUT" and c[1] == "/v1/lanes/babybear"][-1]
+    assert put_call[2]["actor"] == "lanes-plugin"
+    assert put_call[2]["target_share_pct"] == 55
+
+    with pytest.raises(ValueError, match="unknown lane: nope"):
+        ak.update_lane_from_plugin("nope", {"share": 1}, client=fc)

@@ -384,12 +384,47 @@ _LANE_STATUS_KEYS: tuple[str, ...] = (
 )
 
 
+def _lane_used_today(meta: Mapping[str, Any]) -> int | None:
+    raw = meta.get("distinct_cards_today")
+    if raw is None:
+        raw = meta.get("daily_cards_used")
+    return int(raw) if raw is not None else None
+
+
+def _lane_is_capped(meta: Mapping[str, Any]) -> bool:
+    if bool(meta.get("capped")):
+        return True
+    cap = meta.get("daily_card_cap")
+    used = _lane_used_today(meta)
+    return cap is not None and used is not None and used >= int(cap)
+
+
+def _lane_hold_reason(meta: Mapping[str, Any], card: Mapping[str, Any], lane_name: str) -> str | None:
+    if card.get("queue_reason"):
+        return str(card["queue_reason"])
+    hold = card.get("admission_hold")
+    if isinstance(hold, Mapping) and hold.get("summary"):
+        return str(hold["summary"])
+    if bool(meta.get("paused", False)):
+        return f"lane {lane_name} is paused"
+    if bool(meta.get("require_human_approval", False)) and not card.get("human_approved", True):
+        return f"lane {lane_name} requires human approval"
+    if _lane_is_capped(meta):
+        cap = meta.get("daily_card_cap")
+        used = _lane_used_today(meta)
+        if cap is not None and used is not None:
+            return f"lane {lane_name} hit daily card cap ({used}/{int(cap)}, resets 00:00Z)"
+        return f"lane {lane_name} hit daily card cap (resets 00:00Z)"
+    return None
+
+
 def _classify_lane_card(
     card: Mapping[str, Any],
     *,
     lane_name: str,
     paused: bool,
     req_approval: bool,
+    capped: bool = False,
     gw: str,
     prof: str,
 ) -> tuple[str, str, dict[str, Any] | None]:
@@ -420,10 +455,10 @@ def _classify_lane_card(
         }
         return "you", "blocked", attn
     if st == "ready":
-        if paused or (req_approval and not card.get("human_approved", True)):
-            return "gate", "held", None
         if int(card.get("unmet_dependencies") or 0) > 0:
             return "dep", "not_ready", None
+        if paused or capped or (req_approval and not card.get("human_approved", True)):
+            return "gate", "held", None
         return "worker", "ready", None
     if st == "triage":
         return "triage", "not_ready", None
@@ -450,6 +485,9 @@ def _summarize_lane(
     req_approval = bool(meta.get("require_human_approval", False))
     share_pct = int(meta.get("target_share_pct") or 0)
     cap_day = meta.get("daily_card_cap")
+    admitted_today = _lane_used_today(meta) or 0
+    capped = _lane_is_capped(meta)
+    cap_resets_at = meta.get("cap_resets_at")
     l_status = dict.fromkeys(_LANE_STATUS_KEYS, 0)
     counts = {"running": 0, "ready": 0, "blocked": 0, "held": 0, "not_ready": 0}
 
@@ -459,6 +497,7 @@ def _summarize_lane(
             lane_name=name,
             paused=paused,
             req_approval=req_approval,
+            capped=capped,
             gw=gw,
             prof=prof,
         )
@@ -476,14 +515,16 @@ def _summarize_lane(
     if running_n == 0 and ready_n == 0:
         idle_lanes.append(name)
     if held_n > 0:
+        gate_kind = "lane_paused" if paused else ("lane_gate" if req_approval else ("lane_cap" if capped else "lane_gate"))
         gates_out.append({
             "lane": name,
-            "kind": "lane_paused" if paused else "lane_gate",
+            "kind": gate_kind,
             "count": held_n,
             "linked": 0,
             "unlinked": {},
-            "admitted_today": 0,
+            "admitted_today": admitted_today,
             "admit_per_day": cap_day,
+            "cap_resets_at": cap_resets_at,
         })
 
     fair_cap = max(1, round(fleet_cap * (share_pct / 100.0))) if fleet_cap and share_pct else fleet_cap
@@ -491,8 +532,11 @@ def _summarize_lane(
         "name": name,
         "share": share_pct,
         "paused": paused,
-        "gated": paused or req_approval,
+        "capped": capped,
+        "gated": paused or capped or req_approval,
+        "admitted_today": admitted_today,
         "admit_per_day": cap_day,
+        "cap_resets_at": cap_resets_at,
         "daily_token_cap": meta.get("daily_token_cap"),
         "require_human_approval": req_approval,
         "running": running_n,
@@ -600,14 +644,17 @@ def get_lanes_view(
         },
         "governors": {
             "available": True,
-            "state": "healthy",
+            "state": "held" if sum(l["held"] for l in lanes_out.values()) > 0 else "healthy",
             "source": "aurora",
             "held_total": sum(l["held"] for l in lanes_out.values()),
             "rows": [
                 {
                     "lane": l["name"],
                     "paused": l["paused"],
+                    "capped": l["capped"],
+                    "admitted_today": l["admitted_today"],
                     "admit_per_day": l["admit_per_day"],
+                    "cap_resets_at": l["cap_resets_at"],
                     "require_human_approval": l["require_human_approval"],
                     "running": l["running"],
                     "ready": l["ready"],
@@ -631,15 +678,25 @@ def get_lanes_held(lane: str | None = None, *, client: AuroraKanbanClient | None
     cards = cli.list_cards(status="ready", lane=lane, include_terminal=False, limit=200)
     held_rows: list[dict[str, Any]] = []
     for c in cards:
+        if int(c.get("unmet_dependencies") or 0) > 0:
+            continue
         ln = str(c.get("lane") or "default")
         meta = lanes_by_name.get(ln, {})
-        if meta.get("paused") or (meta.get("require_human_approval") and not c.get("human_approved", True)):
-            held_rows.append({
+        if (
+            meta.get("paused")
+            or _lane_is_capped(meta)
+            or (meta.get("require_human_approval") and not c.get("human_approved", True))
+        ):
+            row_out: dict[str, Any] = {
                 "id": c["id"],
                 "title": c.get("title") or "",
                 "lane": ln,
                 "created_at": ak._parse_iso_epoch_s(c.get("created_at")),
-            })
+            }
+            reason = _lane_hold_reason(meta, c, ln)
+            if reason:
+                row_out["reason"] = reason
+            held_rows.append(row_out)
     return {"cards": held_rows, "source": "aurora"}
 
 
@@ -662,7 +719,13 @@ def update_lane_from_plugin(
         else:
             payload["daily_card_cap"] = int(body["admit_per_day"])
     if payload:
-        cli.upsert_lane(lane, payload)
+        payload.setdefault("actor", "lanes-plugin")
+        try:
+            cli.upsert_lane(lane, payload)
+        except ak.AuroraKanbanError as exc:
+            if exc.status_code == 404:
+                raise ValueError(f"unknown lane: {lane}") from exc
+            raise
     return get_lanes_view(client=cli)
 
 

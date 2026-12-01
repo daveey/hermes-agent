@@ -160,9 +160,54 @@ class AuroraKanbanError(RuntimeError):
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 
 
+def _pytest_live_aurora_blocked(env: Mapping[str, str] | None = None) -> bool:
+    """Return True inside pytest unless ``HERMES_AURORA_ALLOW_IN_PYTEST=1``."""
+    src = os.environ if env is None else env
+    if not src.get("PYTEST_CURRENT_TEST"):
+        return False
+    return str(src.get("HERMES_AURORA_ALLOW_IN_PYTEST") or "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_live_control_plane_url(base_url: str) -> bool:
+    """Return True when *base_url* targets the live production CP (port 8780, non-loopback, or malformed)."""
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return True
+    if not host:
+        return True
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback:
+        return True
+    return port in (None, 8780)
+
+
 def _load_aurora_env_file() -> dict[str, str]:
     """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime)."""
-    hermes_home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")  # health: allow HX001 -- standalone stdlib fallback when HERMES_HOME is unset
+    default_home = Path.home() / ".hermes"  # health: allow HX001 -- standalone stdlib fallback when HERMES_HOME is unset
+    raw_home = (os.environ.get("HERMES_HOME") or "").strip()
+    if _pytest_live_aurora_blocked():
+        if not raw_home:
+            return {}
+        default_abs = Path(os.path.abspath(str(default_home)))
+        if Path(os.path.abspath(raw_home)) == default_abs:
+            return {}
+        try:
+            if Path(raw_home).resolve() == default_abs:
+                return {}
+            candidate_env = Path(raw_home) / "aurora-cp.env"
+            if candidate_env.exists() and candidate_env.resolve() == (default_abs / "aurora-cp.env"):
+                return {}
+        except OSError:
+            return {}
+    hermes_home = raw_home or str(default_home)
     env_path = Path(hermes_home) / "aurora-cp.env"
     key = str(env_path)
     try:
@@ -314,6 +359,12 @@ class AuroraKanbanClient:
         query: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if _pytest_live_aurora_blocked() and _is_live_control_plane_url(self.base_url):
+            raise AuroraKanbanError(
+                None,
+                f"Refusing live Aurora Control Plane call ({method} {self.base_url}{path}) inside pytest. "
+                "Mock the client, bind a test server on an ephemeral port, or set HERMES_AURORA_ALLOW_IN_PYTEST=1.",
+            )
         url = f"{self.base_url}{path}"
         if query:
             params = {
@@ -740,6 +791,11 @@ def translate_card(
         "latest_summary": latest_summary,
         "link_counts": {"parents": unmet_deps, "children": 0},
         "unmet_dependencies": unmet_deps,
+        "queue_reason": (
+            card.get("queue_reason")
+            or (card.get("admission_hold").get("summary") if isinstance(card.get("admission_hold"), Mapping) else None)
+            or None
+        ),
         "comment_count": int(meta.get("comment_count") or 0),
         "progress": None,
         "age": _card_age(created_s, started_s, completed_s, now),
@@ -972,7 +1028,7 @@ def get_card_detail(
         }
         for c in comments_raw
     ]
-    return {
+    detail_out: dict[str, Any] = {
         "task": task_d,
         "runs": runs_out,
         "comments": comments_out,
@@ -982,6 +1038,9 @@ def get_card_detail(
         "attachments": [],
         "source": "aurora",
     }
+    if task_d.get("queue_reason"):
+        detail_out["queue_note"] = task_d["queue_reason"]
+    return detail_out
 
 
 def _resolve_create_owning_session(

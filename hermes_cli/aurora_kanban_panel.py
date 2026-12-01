@@ -831,6 +831,8 @@ def session_card_detail_for_panel(
         "links": {"parents": deps, "children": []},
         "link_tasks": link_tasks,
     }
+    if task_d.get("queue_reason"):
+        slim_detail["queue_note"] = task_d["queue_reason"]
     return {"detail": slim_detail, "board": lane}
 
 
