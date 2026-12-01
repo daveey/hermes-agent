@@ -237,3 +237,73 @@ class TestTitledSessionCreatePolicyForwarding:
         main_mod._apply_in_dir(args)
         main_mod._resolve_continue_arg(args, use_tui=False)
         assert captured["kwargs"]["row_cwd"] == str(sub.resolve())
+
+    def test_silenced_when_remote_gateway_url_env_set(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_ALLOW_LOCAL_GATEWAY", raising=False)
+        monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+        _write_registry(tmp_path, {
+            "version": 2,
+            "primary": "hermes-hub",
+            "launchMode": "primary",
+            "lastUsed": "hermes-hub",
+            "connections": [
+                {"id": "local", "kind": "local", "label": "This device"},
+                {"id": "hermes-hub", "kind": "ssh", "label": "hub (EC2)", "host": "100.104.201.88", "user": "ubuntu"},
+            ],
+        })
+        monkeypatch.setenv("HERMES_TUI_GATEWAY_URL", "ws://100.104.201.88:9148")
+        assert guard.remote_gateway_warning(source="cli") is None
+
+    def test_remote_url_entry_strips_userinfo_credentials(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_ALLOW_LOCAL_GATEWAY", raising=False)
+        monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
+        monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+        _write_registry(tmp_path, {
+            "version": 2,
+            "primary": "cloud-box",
+            "launchMode": "primary",
+            "lastUsed": "cloud-box",
+            "connections": [
+                {"id": "local", "kind": "local", "label": "This device"},
+                {
+                    "id": "cloud-box",
+                    "kind": "remote",
+                    "label": "Cloud Box",
+                    "url": "https://alice:topsecret@hub.example.com:8443/api",
+                },
+            ],
+        })
+        msg = guard.remote_gateway_warning(source="cli")
+        assert msg is not None
+        assert "Cloud Box" in msg
+        assert "hub.example.com:8443" in msg
+        assert "alice" not in msg
+        assert "topsecret" not in msg
+
+    def test_titled_create_kwargs_empty_for_plain_parser_args_and_preserves_zero_max_turns(self):
+        from hermes_cli._parser import build_top_level_parser
+
+        parser, _subparsers, _chat_parser = build_top_level_parser()
+        plain = parser.parse_args(["chat", "-c", "X", "--create-if-missing", "--source", "tool", "-q", "hi"])
+        assert gss.titled_create_kwargs(plain) == {}
+
+        zero = parser.parse_args(["chat", "-c", "X", "--create-if-missing", "--max-turns", "0", "-m", "gemini-4-neon"])
+        kw = gss.titled_create_kwargs(zero)
+        assert kw == {"launch": {"model": "gemini-4-neon", "max_turns": 0}}
+
+    def test_create_titled_session_policy_passes_check_resume_launch(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("HERMES_ALLOW_LOCAL_GATEWAY", raising=False)
+        launch = {
+            "model": "gemini-4-neon",
+            "provider": "gemini",
+            "reasoning": "high",
+            "max_turns": 0,
+            "toolsets": ["terminal", "file"],
+            "yolo": True,
+        }
+        policy = gss._creation_policy(launch)
+        snapshot = {"info": {"launch_request": policy, "cwd": str(tmp_path)}}
+        gss._check_resume_launch(launch, snapshot)
