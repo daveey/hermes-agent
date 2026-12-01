@@ -27,11 +27,15 @@ it('ignores empty identities rather than retaining an anonymous clock', () => {
 
 it('retains only running and blocked cards in the memo itself', () => {
   vi.useFakeTimers({ now: NOW })
-  rememberRowTimers(known({ kanban_timed_cards: [
-    ...cards,
-    { id: 'blocked', title: 'Blocked', state: 'blocked', since: NOW / 1000 },
-    { id: 'waiting', title: 'Waiting', state: 'waiting', since: NOW / 1000 }
-  ] }))
+  rememberRowTimers(
+    known({
+      kanban_timed_cards: [
+        ...cards,
+        { id: 'blocked', title: 'Blocked', state: 'blocked', since: NOW / 1000 },
+        { id: 'waiting', title: 'Waiting', state: 'waiting', since: NOW / 1000 }
+      ]
+    })
+  )
   expect(rowTimers(unknown()).cards.map(c => c.state)).toEqual(['running', 'blocked'])
 })
 
@@ -46,6 +50,24 @@ it('known zero deletes evidence without allocating an empty retained entry', () 
 
 it('fresh cards are returned directly before any confirmation effect', () => {
   expect(rowTimers(known({ kanban_timed_more: 3 }))).toEqual({ cards, more: 3, confirmedAt: 0 })
+})
+
+it('drops fresh non-deploy waiting cards and clears overflow when none remain', () => {
+  vi.useFakeTimers({ now: NOW })
+
+  expect(
+    rowTimers(
+      row({
+        kanban_observed_at: NOW / 1000,
+        kanban_timed_more: 2,
+        kanban_timed_cards: [
+          { id: 'ci', title: 'CI', state: 'waiting', wait_kind: 'ci', since: NOW / 1000 - 60 },
+          { id: 'clock', title: 'Timer', state: 'waiting', wait_kind: 'clock', since: NOW / 1000 - 60 },
+          { id: 'plain', title: 'Review', state: 'waiting', since: NOW / 1000 - 60 }
+        ]
+      })
+    )
+  ).toEqual({ cards: [], more: 0, confirmedAt: 0 })
 })
 
 it('old observations shorten retention while nonfinite observations use receipt time', () => {

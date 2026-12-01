@@ -50,8 +50,6 @@ it.each([
   ['waiting', 'deploy', false, false, 'text-[#a371f7]'],
   ['waiting', 'deploy', true, false, 'text-[#a371f7]'],
   ['waiting', 'deploy', false, true, 'text-[#a371f7]'],
-  ['waiting', 'ci', false, false, 'text-sky-400'],
-  ['waiting', 'clock', false, false, 'text-sky-400'],
   ['running', 'deploy', false, false, 'text-sky-400'],
   ['running', 'deploy', true, false, 'text-sky-400'],
   ['running', 'deploy', false, true, 'text-sky-400'],
@@ -160,7 +158,7 @@ it('retains only bounded last-confirmed deploy clocks, not other waiting categor
   rememberRowTimers(fresh)
   expect(rowTimers({ ...fresh, kanban_unknown: true, kanban_timed_cards: undefined }).cards).toEqual([cards[0]])
   expect(rowTimers({ ...fresh, kanban_external_unknown: 1 }).confirmedAt).toBe(NOW * 1000)
-  expect(rowTimers({ ...fresh, kanban_external_unknown: 1 }).cards).toEqual(cards)
+  expect(rowTimers({ ...fresh, kanban_external_unknown: 1 }).cards).toEqual([cards[0]])
 
   for (const age of [900, -1]) {
     expect(rowTimers({ ...fresh, kanban_unknown: true, kanban_observed_at: NOW - age }).cards).toEqual([])

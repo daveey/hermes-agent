@@ -10,42 +10,115 @@ import { compactElapsed } from './session-row-card-timers'
 
 const NOW = 1_800_000_000
 
-it('shows a fresh producer park elapsed without claiming a running executor', () => {
+it.each([undefined, 'ci', 'clock'] as const)(
+  'omits non-deploy waiting cards (%s) from elapsed timers so only running/blocked/deploy show',
+  waitKind => {
+    vi.useFakeTimers({ now: NOW * 1000 })
+
+    const { container } = draw(
+      {
+        kanban_observed_at: NOW,
+        kanban_timed_cards: [
+          {
+            id: 'wait',
+            title: 'External wait',
+            state: 'waiting',
+            since: NOW - 720,
+            ...(waitKind ? { wait_kind: waitKind } : {})
+          }
+        ],
+        kanban_external_cards: waitKind
+          ? [
+              {
+                task_id: 'wait',
+                external: { service: 'CI', health: 'ok', job: 'running' },
+                eta: { wait_kind: waitKind, waited_since: NOW - 720, expected_s: 1800 }
+              }
+            ]
+          : undefined
+      },
+      waitKind ? 'external' : null
+    )
+
+    expect(container.querySelector('[data-card-timer]')).toBeNull()
+    expect(container.querySelector('[data-testid="session-row-card-timers"]')).toBeNull()
+
+    if (waitKind) {
+      expect(container.querySelector('[data-testid="session-row-eta"]')).not.toBeNull()
+    } else {
+      expect(
+        flatRowCardMarks(
+          {
+            kanban_observed_at: NOW,
+            kanban_timed_cards: [{ id: 'wait', title: 'External wait', state: 'waiting', since: NOW - 720 }]
+          } as SessionInfo,
+          0,
+          null
+        )
+      ).toBeNull()
+    }
+  }
+)
+
+it('keeps running, blocked, and deploy timers while dropping ci/clock waits on a mixed row', () => {
   vi.useFakeTimers({ now: NOW * 1000 })
 
-  const { container } = draw({
-    kanban_observed_at: NOW,
-    kanban_timed_cards: [{ id: 'owner', title: 'Review producer', state: 'waiting', since: NOW - 720 }]
-  })
+  const { container, getByTestId } = draw(
+    {
+      kanban_observed_at: NOW,
+      kanban_timed_cards: [
+        { id: 'run', title: 'Active worker', state: 'running', since: NOW - 120 },
+        { id: 'ci', title: 'PR checks', state: 'waiting', wait_kind: 'ci', since: NOW - 180 },
+        { id: 'clock', title: 'Wake timer', state: 'waiting', wait_kind: 'clock', since: NOW - 240 },
+        { id: 'deploy', title: 'Hub deploy', state: 'waiting', wait_kind: 'deploy', since: NOW - 300 },
+        { id: 'ask', title: 'Needs input', state: 'blocked', since: NOW - 360 }
+      ],
+      kanban_external_cards: [
+        {
+          task_id: 'clock',
+          external: { service: 'timer', adapter: 'clock', health: 'ok', job: 'unknown' },
+          eta: { wait_kind: 'clock', waited_since: NOW - 240, expected_s: 3600 }
+        }
+      ]
+    },
+    'external'
+  )
 
-  expect(container.querySelector('[data-card-timer="waiting"]')?.textContent).toBe('12m')
-  expect(container.querySelector('[data-card-timer="waiting"]')?.className).toContain('text-sky-400')
-  expect(container.querySelector('[data-card-timer="running"]')).toBeNull()
+  expect(getByTestId('session-row-eta')).not.toBeNull()
+  const timers = [...container.querySelectorAll('[data-card-timer]')]
+  expect(
+    timers.map(el => [el.getAttribute('data-card-timer'), el.getAttribute('data-wait-kind'), el.textContent])
+  ).toEqual([
+    ['waiting', 'deploy', '5m'],
+    ['running', null, '2m'],
+    ['blocked', null, '6m']
+  ])
 })
 
-it('refuses a future producer park clock even with a fresh observation', () => {
+it('refuses a future deploy wait clock even with a fresh observation', () => {
   vi.useFakeTimers({ now: NOW * 1000 })
 
   const { container } = draw({
     kanban_observed_at: NOW,
-    kanban_timed_cards: [{ id: 'owner', title: 'Future park', state: 'waiting', since: NOW + 1 }]
+    kanban_timed_cards: [{ id: 'owner', title: 'Future deploy', state: 'waiting', wait_kind: 'deploy', since: NOW + 1 }]
   })
 
   expect(container.querySelector('[data-card-timer]')).toBeNull()
 })
 
 it.each([
-  { kanban_observed_at: NOW - 181 },
+  { kanban_observed_at: NOW - 901 },
   { kanban_observed_at: undefined },
   { kanban_observed_at: NOW + 1 },
-  { kanban_observed_at: NOW, kanban_unknown: true },
   { kanban_observed_at: NOW, offline_cached: true }
-])('never shows an unverified producer-wait clock: %j', fields => {
+])('never shows an unverified deploy-wait clock: %j', fields => {
   vi.useFakeTimers({ now: NOW * 1000 })
 
   const { container } = draw({
     ...fields,
-    kanban_timed_cards: [{ id: 'owner', title: 'Waiting on review', state: 'waiting', since: NOW - 720 }]
+    kanban_timed_cards: [
+      { id: 'owner', title: 'Waiting on deploy', state: 'waiting', wait_kind: 'deploy', since: NOW - 720 }
+    ]
   })
 
   expect(container.querySelector('[data-card-timer]')).toBeNull()

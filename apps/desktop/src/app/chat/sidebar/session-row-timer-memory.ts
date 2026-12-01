@@ -8,6 +8,9 @@ const MAX_AGE_MS = 15 * 60 * 1000
 const MAX_ROWS = 2000
 const key = (s: SessionInfo) => JSON.stringify([s.connection_id ?? null, s.profile ?? 'default', s.id])
 
+const isDisplayedTimer = (c: Cards[number]) =>
+  c.state === 'running' || c.state === 'blocked' || (c.state === 'waiting' && c.wait_kind === 'deploy')
+
 /** Commit authoritative evidence only; display ticks and unavailable/offline rows cannot renew it. */
 export function rememberRowTimers(session: SessionInfo): void {
   if (session.offline_cached || session.kanban_unknown || !session.id) {
@@ -16,9 +19,7 @@ export function rememberRowTimers(session: SessionInfo): void {
 
   const id = key(session)
 
-  const cards = (session.kanban_timed_cards ?? []).filter(
-    c => c.state === 'running' || c.state === 'blocked' || (c.state === 'waiting' && c.wait_kind === 'deploy')
-  )
+  const cards = (session.kanban_timed_cards ?? []).filter(isDisplayedTimer)
 
   retained.delete(id)
 
@@ -63,14 +64,12 @@ export function rowTimers(session: SessionInfo): ConfirmedTimers {
 
     const cards = session.kanban_timed_cards.filter(
       c =>
-        !uncertain ||
-        c.state !== 'waiting' ||
-        (c.wait_kind === 'deploy' && age >= 0 && age < MAX_AGE_MS && observed > 0)
+        isDisplayedTimer(c) && (!uncertain || c.state !== 'waiting' || (age >= 0 && age < MAX_AGE_MS && observed > 0))
     )
 
     return {
       cards,
-      more: session.kanban_timed_more ?? 0,
+      more: cards.length ? (session.kanban_timed_more ?? 0) : 0,
       confirmedAt: (uncertain || unknownDeploy) && cards.some(c => c.state === 'waiting') ? observed : 0
     }
   }

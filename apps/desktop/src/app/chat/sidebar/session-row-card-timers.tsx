@@ -46,8 +46,8 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
         (c.state === 'running' ||
           c.state === 'blocked' ||
           (c.state === 'waiting' &&
-            ((hasFreshKanbanObservation(session) && !session.kanban_unknown) ||
-              (c.wait_kind === 'deploy' && timers.confirmedAt > 0)) &&
+            c.wait_kind === 'deploy' &&
+            ((hasFreshKanbanObservation(session) && !session.kanban_unknown) || timers.confirmedAt > 0) &&
             c.since <= Date.now() / 1000))
     )
     .sort(
@@ -99,7 +99,7 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
       .map(c =>
         uncertain(c) && c.state === 'blocked'
           ? `${c.title} · ${text(c)}`
-          : `${c.title} · ${c.state === 'waiting' ? (c.wait_kind === 'deploy' ? t.sidebar.row.cardColours.deploy : t.sidebar.row.outcomeWaiting) : t.sidebar.row.cardColours[c.state === 'running' ? 'blue' : 'red']} · ${text(c)}`
+          : `${c.title} · ${t.sidebar.row.cardColours[c.state === 'waiting' ? 'deploy' : c.state === 'running' ? 'blue' : 'red']} · ${text(c)}`
       )
       .join('\n')
 
