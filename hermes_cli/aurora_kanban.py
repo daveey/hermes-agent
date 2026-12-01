@@ -531,11 +531,17 @@ class AuroraKanbanClient:
         invalidate_kanban_cache(card_id)
         return res
 
-    def add_comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
+    def add_comment(self, card_id: str, body: str, *, author: str = "user",
+                    idempotency_key: str | None = None, expected_version: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"author": author, "body": body}
+        if idempotency_key is not None:
+            payload['idempotency_key'] = idempotency_key
+        if expected_version is not None:
+            payload['expected_version'] = expected_version
         res = self._request(
             "POST",
             f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/comments",
-            body={"author": author, "body": body},
+            body=payload,
         )
         invalidate_kanban_cache(card_id)
         return res

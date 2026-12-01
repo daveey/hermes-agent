@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 import types
@@ -23,21 +24,36 @@ class Client(support.FakeClient):
     def __init__(self, cards, **kw):
         super().__init__(cards, **kw)
         self.patches, self.comments = [], {}
+        self.comment_keys = {}
+        for c in self.cards.values():
+            c.setdefault('version', 0)
 
     def get_card(self, cid):
         out = super().get_card(cid)
         out['comments'] = list(self.comments.get(cid, []))
-        return out
+        out['actionability_fence_version'] = 1
+        return copy.deepcopy(out)
 
     def update_card(self, cid, body):
-        self.patches.append((cid, json.loads(json.dumps(body))))
         c = self.cards[cid]
+        if body.get('expected_version', c['version']) != c['version']:
+            raise ValueError('card_version_conflict')
+        self.patches.append((cid, json.loads(json.dumps(body))))
         c['metadata'] = {**(c.get('metadata') or {}), **body.get('metadata', {})}
-        return {'card': c}
+        c['version'] += 1
+        return {'card': copy.deepcopy(c), 'actionability_fence_version': 1}
 
-    def add_comment(self, cid, body, *, author='user'):
+    def add_comment(self, cid, body, *, author='user', idempotency_key=None, expected_version=None):
+        key = (cid, idempotency_key)
+        if idempotency_key and key in self.comment_keys:
+            assert self.comment_keys[key] == (body, author)
+            return {'replayed': True, 'actionability_fence_version': 1}
+        if expected_version is not None and self.cards[cid]['version'] != expected_version:
+            raise ValueError('card_version_conflict')
         self.comments.setdefault(cid, []).append({'author': author, 'body': body})
-        return {'ok': True}
+        if idempotency_key:
+            self.comment_keys[key] = (body, author)
+        return {'ok': True, 'replayed': False, 'actionability_fence_version': 1}
 
 
 @pytest.fixture

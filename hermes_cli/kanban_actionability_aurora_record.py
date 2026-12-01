@@ -43,9 +43,10 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
     """What a contract is recorded for; a later park, reassignment or new wake is another episode."""
     raw = card.get('metadata')
     meta: Mapping[str, Any] = raw if isinstance(raw, dict) else {}
+    from hermes_cli.kanban_actionability_aurora import _wake_at
     return {'status': card.get('status'), 'assignee': card.get('assignee') or None,
             'owning_session_id': card.get('owning_session_id') or None,
-            'scheduled_until': _epoch(meta.get('scheduled_until')) if card.get('status') == 'scheduled' else None,
+            'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
             'blocked_at': _epoch(card.get('blocked_at')) if card.get('status') == 'blocked' else None}
 
 
@@ -109,6 +110,23 @@ def _card(client, task_id: str) -> dict:
     if not isinstance(card, dict) or card.get('id') != task_id:
         raise ValueError(f'Aurora card {task_id} unavailable')
     return card
+
+
+def _write_snapshot(client, task_id: str) -> tuple[dict, dict]:
+    """Refuse old servers before sending a mutation they could silently execute unfenced."""
+    raw = client.get_card(task_id) or {}
+    card = raw.get('card')
+    if not isinstance(card, dict) or card.get('id') != task_id:
+        raise ValueError(f'Aurora card {task_id} unavailable')
+    authorize(card)
+    if raw.get('actionability_fence_version') != 1 or type(card.get('version')) is not int:
+        raise ValueError('Aurora actionability fencing unavailable; upgrade the control plane before writing')
+    return raw, card
+
+
+def _ack(response: Mapping[str, Any]) -> None:
+    if response.get('actionability_fence_version') != 1:
+        raise ValueError('Aurora actionability fence not acknowledged; read the card before retrying')
 
 
 def _request(card: Mapping[str, Any], obligation: Mapping[str, Any], now: int) -> dict:
@@ -179,8 +197,7 @@ def _frozen(op_id: str, sha: str) -> dict:
 def apply(client, op_id: str, sha: str, *, now: int | None = None, actor: str = 'cli') -> dict:
     """Write the frozen contract onto the card; an identical recorded contract is a no-op replay."""
     request = _frozen(op_id, sha)
-    card = _card(client, request['task_id'])
-    authorize(card)
+    _, card = _write_snapshot(client, request['task_id'])
     current = recorded(card)
     if current and current.get('op_id') == op_id and current.get('request_sha256') == sha:
         return {'op_id': op_id, 'request_sha256': sha, 'state': 'recorded', 'replayed': True,
@@ -194,8 +211,9 @@ def apply(client, op_id: str, sha: str, *, now: int | None = None, actor: str = 
               'task_id': request['task_id'], 'facts': request['facts'], 'owner': request['owner'],
               'deadline_at': request['deadline_at'],
               'recorded_at': int(time.time()) if now is None else now, 'execution_authority': False}
-    from hermes_cli import aurora_kanban as ak
-    ak.patch_card(request['task_id'], {'metadata': {KEY: record}}, actor=actor, client=client)
+    response = client.update_card(request['task_id'], {'metadata': {KEY: record}, 'actor': actor,
+                                                       'expected_version': card['version']})
+    _ack(response)
     back = recorded(_card(client, request['task_id']))
     if not back or back.get('op_id') != op_id:
         raise ValueError('contract write was not read back; replay apply with the same op_id')
@@ -208,11 +226,7 @@ def escalate(client, op_id: str, sha: str, *, now: int | None = None, actor: str
     now = int(time.time()) if now is None else now
     request = _frozen(op_id, sha)
     task_id = request['task_id']
-    raw = client.get_card(task_id) or {}
-    card = raw.get('card')
-    if not isinstance(card, dict) or card.get('id') != task_id:
-        raise ValueError(f'Aurora card {task_id} unavailable')
-    authorize(card)
+    raw, card = _write_snapshot(client, task_id)
     current = recorded(card)
     if not current or current.get('op_id') != op_id or current.get('request_sha256') != sha:
         raise ValueError('recovery contract must be recorded on the card before escalation')
@@ -228,6 +242,12 @@ def escalate(client, op_id: str, sha: str, *, now: int | None = None, actor: str
             f"{current['deadline_at']} has passed.\nAction: {request['action']}: {request['instruction']}\n"
             f"Waiting on: {blocker['prerequisite']}\nTrigger: {blocker['trigger']}\n"
             'Record a new deadline or re-park the card; this notice releases nothing and retries nothing.')
-    client.add_comment(task_id, body, author=actor)
-    return {'op_id': op_id, 'state': 'escalated', 'replayed': False, 'owner': request['owner'],
+    response = client.add_comment(task_id, body, author=actor, idempotency_key='actionability:' + op_id,
+                                  expected_version=card['version'])
+    _ack(response)
+    comments = (client.get_card(task_id) or {}).get('comments') or []
+    if not any(isinstance(c, dict) and c.get('body') == body for c in comments):
+        raise ValueError('escalation was not read back; replay with the same op_id')
+    return {'op_id': op_id, 'state': 'escalated', 'replayed': response.get('replayed') is True,
+            'owner': request['owner'],
             'execution_authority': False}
