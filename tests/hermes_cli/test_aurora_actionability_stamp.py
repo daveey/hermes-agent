@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 from copy import deepcopy
+import re
 
 import pytest
 
@@ -15,6 +16,12 @@ from hermes_cli.kanban_actionability import project
 
 def _epoch(text: str) -> int:
     return int(datetime.fromisoformat(text).timestamp())
+
+
+def _time_phrase(question) -> str | None:
+    """owning_session.normalize_block_intent: a human/time block naming SCHEDULED_UNTIL=<iso> is a timer wait."""
+    m = re.search(r'SCHEDULED_UNTIL=(\S+?Z)', str(question or ''))
+    return m.group(1) if m else None
 
 
 class StatefulCP(ak.AuroraKanbanClient):
@@ -41,8 +48,13 @@ class StatefulCP(ak.AuroraKanbanClient):
             blocked_at = datetime.now(UTC).isoformat() if status == 'blocked' else None
             if status in ('ready', 'todo') and set(body.get('depends_on') or ()) - self.done:
                 status, kind, blocked_at = 'blocked', 'dependency', datetime.now(UTC).isoformat()
-            self.cards[cid] = {'id': cid, 'status': status, 'lane': 'default', 'assignee': body.get('assignee'),
-                               'metadata': dict(body.get('metadata') or {}), 'block_kind': kind,
+            meta = dict(body.get('metadata') or {})
+            if status == 'blocked' and (until := _time_phrase(body.get('blocking_question'))):
+                # routes/cards.py create_card: a blocked create with a time phrase lands as a timed park.
+                status, kind, blocked_at = 'scheduled', None, None
+                meta.update(scheduled_until=until, schedule_reason=body.get('blocking_question'))
+            self.cards[cid] = {'id': cid, 'version': 1, 'status': status, 'lane': 'default', 'assignee': body.get('assignee'),
+                               'metadata': meta, 'block_kind': kind,
                                'blocking_question': body.get('blocking_question'), 'blocked_at': blocked_at,
                                'created_at': '2026-12-01T00:00:00+00:00'}
             return {'created': True, 'card': dict(self.cards[cid])}
@@ -50,6 +62,13 @@ class StatefulCP(ak.AuroraKanbanClient):
             return {'comment': {'id': 1}}
         if method == 'POST' and path.startswith('/v1/leases/') and path.endswith('/block'):
             c = self.cards['t_park']
+            if until := _time_phrase(body['question']):
+                # leases.py block_run: a time-phrase block is released into a scheduled park.
+                c.update(status='scheduled', block_kind=None, blocking_question=None, current_run_id=None,
+                         blocked_at=None)
+                c['metadata'].update(scheduled_until=until, schedule_reason=body['question'])
+                c['version'] += 1
+                return {'ok': True, 'card': deepcopy(c)} if self.lease_card else {'ok': True}
             c.update(status='blocked', block_kind=body['block_kind'], blocking_question=body['question'],
                      current_run_id=None, blocked_at=datetime.now(UTC).isoformat())
             c['version'] += 1
@@ -76,7 +95,10 @@ class StatefulCP(ak.AuroraKanbanClient):
                     c['metadata'].update(v)
                 elif k not in ('actor', 'expected_version'):
                     c[k] = v
-            if body.get('status') == 'blocked':
+            if body.get('status') == 'blocked' and (until := _time_phrase(body.get('blocking_question'))):
+                c['status'] = 'scheduled'  # routes/cards.py patch_card: the same normalization
+                c['metadata'].update(scheduled_until=until, schedule_reason=body.get('blocking_question'))
+            elif body.get('status') == 'blocked':
                 c['blocked_at'] = datetime.now(UTC).isoformat()
             c['version'] += 1
             return {'card': deepcopy(c), 'actionability_fence_version': 1}
@@ -593,3 +615,78 @@ def test_epoch_reads_naive_text_as_utc_in_any_local_zone(monkeypatch):
 def test_wake_backstop_keeps_valid_clock_only():
     assert stamp.wake_backstop('2026-12-01T00:00:00Z', now=NOW) == '2026-12-01T00:00:00Z'
     assert stamp.wake_backstop('garbage', now=NOW) == stamp.iso(NOW + 86400)
+
+
+TIMED_Q = 'Waiting on the merge train SCHEDULED_UNTIL=2026-12-02T03:00:00Z'
+TIMED_WAKE = _epoch('2026-12-02T03:00:00+00:00')
+
+
+def _assert_timed_park(card: dict, kind: str) -> None:
+    assert card['status'] == 'scheduled' and card['metadata']['scheduled_until'] == '2026-12-02T03:00:00Z'
+    rec = card['metadata'][stamp.KEY]
+    assert rec['policy'] == 'scheduled-wake-grace-v1' and rec['status'] == 'scheduled' and rec['source_kind'] == kind
+    assert rec['wake_at'] == TIMED_WAKE and rec['deadline_at'] == TIMED_WAKE + stamp.SCHEDULE_GRACE_S
+    facts = aurora.facts(card, deps=[], deps_unknown=False, now=TIMED_WAKE - 3600)
+    assert facts['deadline_at'] == TIMED_WAKE + stamp.SCHEDULE_GRACE_S
+    row = project(facts, now=TIMED_WAKE - 3600)
+    assert not {'escalation_deadline_missing', 'scheduled_wake_missing'} & set(row['violations'])
+    assert row['escalation']['at'] == TIMED_WAKE + stamp.SCHEDULE_GRACE_S
+
+
+@pytest.mark.parametrize('lease', [True, False])
+def test_time_phrase_block_the_cp_parks_is_stamped_from_its_landed_wake(lease):
+    """t_a964a1c87eb0422b: the CP turns a SCHEDULED_UNTIL block into a scheduled park; stamp that park's clock."""
+    cp = StatefulCP()
+    env = ENV if lease else {k: v for k, v in ENV.items() if 'LEASE' not in k and 'RUN_ID' not in k}
+    _dispatch(cp, 'kanban_block', {'task_id': 't_park', 'reason': TIMED_Q}, env=env)
+    assert any('/leases/' in p for _, p, _ in cp.calls) is lease
+    _assert_timed_park(cp.cards['t_park'], 'blocked')
+
+
+def test_cli_time_phrase_block_is_stamped_from_its_landed_wake(monkeypatch):
+    import argparse
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+    cp = StatefulCP()
+    assert ak.try_cli_dispatch('block', argparse.Namespace(task_id='t_park', reason=[TIMED_Q], json=True),
+                               client=cp) == 0
+    _assert_timed_park(cp.cards['t_park'], 'blocked')
+
+
+def test_time_phrase_blocked_create_is_stamped_from_its_landed_wake():
+    cp = StatefulCP()
+    _dispatch(cp, 'kanban_create', {'title': 'wait', 'assignee': 'default', 'status': 'blocked', 'reason': TIMED_Q})
+    _assert_timed_park(cp.cards['t_new'], 'created')
+    patches = [(p, b) for m, p, b in cp.calls if m == 'PATCH']
+    assert len(patches) == 1 and patches[0][0] == '/v1/cards/t_new'  # one restamp of the landed park
+
+
+def test_landed_wake_reads_metadata_then_top_level_clock():
+    from hermes_cli.aurora_kanban_dispatch import _landed_wake_at
+    assert _landed_wake_at({'metadata': {'scheduled_until': '2026-12-02T03:00:00Z'},
+                            'scheduled_until': '2026-12-03T03:00:00Z'}) == TIMED_WAKE
+    assert _landed_wake_at({'metadata': {}, 'scheduled_until': '2026-12-02T03:00:00Z'}) == TIMED_WAKE
+    assert _landed_wake_at({'metadata': 'x', 'scheduled_until': '2026-12-02T03:00:00Z'}) == TIMED_WAKE
+    assert _landed_wake_at({'metadata': {'scheduled_until': 'soon'}}) is None
+
+
+def test_scheduled_landing_without_a_clock_still_writes_no_deadline():
+    """No clock on the landed park: nothing is invented (the census keeps reporting it as missing)."""
+    from hermes_cli.aurora_kanban_dispatch import _stamp_landed
+    cp = StatefulCP()
+    _stamp_landed(cp, 't_park', {'card': {'status': 'scheduled', 'metadata': {}}}, kind='blocked', actor='a')
+    assert cp.calls == []
+
+
+def test_stamp_created_leaves_other_landings_and_current_stamps_alone():
+    from hermes_cli.aurora_kanban_dispatch import _stamp_created
+    cp = StatefulCP()
+    timed = {'id': 't_park', 'version': 1, 'status': 'scheduled',
+             'metadata': {'scheduled_until': '2026-12-02T03:00:00Z'}}
+    for res in (None, {'card': 'x'}, {'card': {**timed, 'status': 'blocked'}}, {'card': {**timed, 'id': ''}}):
+        _stamp_created(cp, res, actor='a')
+    assert cp.calls == []
+    current = stamp.policy('scheduled', kind='created', now=NOW, wake_at=TIMED_WAKE)
+    _stamp_created(cp, {'card': {**timed, 'metadata': {**timed['metadata'], stamp.KEY: current}}}, actor='a')
+    assert cp.calls == []  # its own park's stamp is never renewed
+    _stamp_created(cp, {'card': timed}, actor='a')
+    assert cp.cards['t_park']['metadata'][stamp.KEY]['wake_at'] == TIMED_WAKE

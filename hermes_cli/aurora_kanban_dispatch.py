@@ -268,17 +268,41 @@ def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, act
     card = (res or {}).get("card") if isinstance(res, Mapping) else None
     status = card.get("status") if isinstance(card, Mapping) else None
     if isinstance(status, str) and isinstance(card, Mapping):
-        blocked_at = stamp.epoch(card.get("blocked_at"))
-        if blocked_at is not None:
-            stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=blocked_at,
-                        parents=parents, expected_version=card.get("version"))
+        wake_at = _landed_wake_at(card) if status == "scheduled" else None
+        parked_at = int(datetime.now(UTC).timestamp()) if status == "scheduled" else stamp.epoch(card.get("blocked_at"))
+        if parked_at is not None:
+            stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=parked_at,
+                        wake_at=wake_at, parents=parents, expected_version=card.get("version"))
+
+
+def _landed_wake_at(card: Mapping[str, Any]) -> int | None:
+    """The clock of a park the control plane chose itself: a block or blocked create whose question names
+    ``SCHEDULED_UNTIL=<iso>`` lands ``scheduled`` with that wake in ``metadata.scheduled_until``
+    (t_a964a1c87eb0422b). Read from the landed card, never re-parsed from the question."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    meta = card.get("metadata")
+    wake = stamp.epoch(meta.get("scheduled_until")) if isinstance(meta, Mapping) else None
+    return wake or stamp.epoch(card.get("scheduled_until"))
+
+
+def _stamp_created(cli: AuroraKanbanClient, res: Any, *, actor: str) -> None:
+    """A create the control plane landed as a timed ``scheduled`` park carries a stamp for the status it asked
+    for (blocked), which the census rightly ignores; stamp the landed park once, bound to its own wake."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    card = (res or {}).get("card") if isinstance(res, Mapping) else None
+    if not isinstance(card, Mapping) or card.get("status") != "scheduled" or not card.get("id"):
+        return
+    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    if stamp.read(card, meta) is not None:
+        return
+    _stamp_landed(cli, str(card["id"]), res, kind="created", actor=actor)
 
 
 def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
     """Creation metadata carrying the deadline for the status the card lands in, in the create request itself.
     The control plane lands a ready/todo card with open parents as ``blocked``/``dependency`` (blocked_at = now);
-    if every parent is already done it lands ``ready`` and the census ignores the mismatched stamp, as it does for
-    a blocked create the control plane turns into a timed ``scheduled`` park."""
+    if every parent is already done it lands ``ready`` and the census ignores the mismatched stamp. A blocked create
+    the control plane turns into a timed ``scheduled`` park is restamped from its reply by ``_stamp_created``."""
     from hermes_cli import aurora_actionability_stamp as stamp
     landing = "blocked" if status == "blocked" or (parents and status in ("ready", "todo")) else status
     rec = stamp.policy(landing, kind=actor_kind, now=int(datetime.now(UTC).timestamp()),
@@ -606,6 +630,7 @@ def _tool_create(
         metadata=create_meta or None,
         client=cli,
     )
+    _stamp_created(cli, res, actor=actor)
     return json.dumps({"ok": True, "task_id": res["card"]["id"], **res})
 
 
