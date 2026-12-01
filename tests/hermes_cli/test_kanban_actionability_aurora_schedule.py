@@ -66,16 +66,27 @@ def test_census_and_escalate_use_same_explicit_deadline(env, deadline):
     assert row['action'] == before['action']
 
 
-def test_same_producer_and_unrelated_metadata_keep_replay(env):
+def test_wake_observation_requires_fresh_preview_without_changing_schedule(env):
     client = Client([scheduled()])
     value = record.preview(client, 't_1', now=NOW, **obligation())
     record.apply(client, value['op_id'], value['request_sha256'], now=NOW)
     client.update_card('t_1', {'metadata': {'last_wake_rc': 1}})
-    assert record.recorded(client.cards['t_1'])
-    assert record.apply(client, value['op_id'], value['request_sha256'], now=NOW)['replayed']
+    # The CP has no schedule generation separate from version. Conservatively invalidate any
+    # PATCH, including an ordinary observation; do not guess that the schedule never recurred.
+    assert record.recorded(client.cards['t_1']) is None
+    with pytest.raises(ValueError, match='stale'):
+        record.apply(client, value['op_id'], value['request_sha256'], now=NOW)
+    with pytest.raises(ValueError, match='recorded on the card'):
+        record.escalate(client, value['op_id'], value['request_sha256'], now=NOW + 3600)
+    fresh = record.preview(client, 't_1', now=NOW, **obligation())
+    assert fresh['op_id'] != value['op_id']
+    record.apply(client, fresh['op_id'], fresh['request_sha256'], now=NOW)
+    assert record.apply(client, fresh['op_id'], fresh['request_sha256'], now=NOW)['replayed']
     for _ in range(2):
-        assert record.escalate(client, value['op_id'], value['request_sha256'], now=NOW + 3600)['state'] == 'escalated'
+        assert record.escalate(client, fresh['op_id'], fresh['request_sha256'], now=NOW + 3600)['state'] == 'escalated'
     assert len(client.comments['t_1']) == 1
+    assert client.cards['t_1']['metadata']['last_wake_rc'] == 1
+    assert client.cards['t_1']['metadata']['scheduled_until'] == NOW + 7 * 86400
 
 
 def test_unrecorded_schedule_keeps_inferred_wake_deadline(env):

@@ -23,7 +23,7 @@ KEY = 'actionability_contract'
 MARKER = '[actionability-escalation {op_id}]'
 MAX_AHEAD_S = 14 * 86400  # the SQLite path's canonical 14-day bound
 TERMINAL = frozenset({'done', 'archived', 'cancelled'})
-REVISION_BOUND = frozenset({'triage', 'review', 'todo', 'ready', 'running'})
+REVISION_BOUND = frozenset({'triage', 'review', 'todo', 'ready', 'running', 'scheduled'})
 _AGENT_ENV = ('HERMES_SESSION_KEY', 'HERMES_SESSION_ID', 'HERMES_SESSION_SOURCE', 'HERMES_RPC_SOCKET',
               'HERMES_KERNEL_SENTINEL')
 
@@ -48,8 +48,10 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
     from hermes_cli.kanban_actionability_aurora import _wake_at
     return {'status': card.get('status'), 'assignee': card.get('assignee') or None,
             'owning_session_id': card.get('owning_session_id') or None,
-            # These statuses have no durable park timestamp/episode token in Aurora. A later return
-            # to the same status must not resurrect an obligation from a previous attempt.
+            # These statuses have no durable park timestamp/episode token in Aurora. Even a
+            # scheduled wake/producer can repeat after a successor run. Bind the revision
+            # conservatively: any later PATCH (including wake observations) needs a fresh
+            # owner preview, whereas comments and unchanged-snapshot replays remain valid.
             'episode_revision': card.get('version') if card.get('status') in REVISION_BOUND else None,
             'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
             'scheduled_wait': json.loads(canonical({key: meta.get(key) for key in
