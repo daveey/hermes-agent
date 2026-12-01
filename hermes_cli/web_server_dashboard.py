@@ -1231,7 +1231,7 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
     if _plugin_api_mounted(app, plugin.get("name", "")):
         return False
     if plugin.get("name") in getattr(app.state, "plugin_api_refused", ()):
-        # Its router lifespan failed in the deferred startup sweep and its handle was stopped:
+        # Its router lifespan failed at startup (eager or deferred) and its handle was stopped:
         # a later hot mount would start it again and publish routes whose lifespan never ran.
         _log.debug("Plugin %s: skipping API mount (router lifespan failed at startup)", plugin.get("name", ""))
         return False
@@ -1283,6 +1283,7 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
         from hermes_cli.fact_plugin_mount import include_router
         include_router(
             app, mod, api_path, deferred_routes=deferred_routes,
+            plugin_name=plugin["name"],
             prefix=f"/api/plugins/{plugin['name']}",
             dependencies=[Depends(_plugin_route_secret_scope)],
         )

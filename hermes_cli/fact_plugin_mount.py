@@ -7,9 +7,13 @@ Hosted plugins must install this registry inside their own isolated ASGI app.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from collections.abc import Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+import logging
 from pathlib import Path
 import threading
+
+_log = logging.getLogger(__name__)
 
 
 class PluginLifecycles:
@@ -124,7 +128,74 @@ async def lifespan(app):
             await asyncio.to_thread(registry.close)
 
 
-def include_router(app, module, api_path, *, deferred_routes=None, **kwargs):
+def _merge_lifespan(original_context, nested_context):
+    @asynccontextmanager
+    async def merged(target_app):
+        async with original_context(target_app) as maybe_original_state:
+            async with nested_context(target_app) as maybe_nested_state:
+                if maybe_nested_state is None and maybe_original_state is None:
+                    yield None
+                else:
+                    yield {**(maybe_nested_state or {}), **(maybe_original_state or {})}
+
+    return merged
+
+
+def _isolated_plugin_lifespan(plugin_name, api_path, added_routes, plugin_lifespan):
+    """Wrap an eager plugin router lifespan so its failure isolates only that plugin. [daveey]"""
+    label = plugin_name or Path(api_path).parent.name
+    failed = False
+
+    @asynccontextmanager
+    async def isolated(target_app):
+        nonlocal failed
+        refused = getattr(target_app.state, "plugin_api_refused", None)
+        if failed or (plugin_name and refused and plugin_name in refused):
+            yield None
+            return
+        stack = AsyncExitStack()
+        entered = False
+        state = None
+        try:
+            state = await stack.enter_async_context(plugin_lifespan(target_app))
+            if state is not None and not isinstance(state, Mapping):
+                raise TypeError(f"plugin router lifespan must yield a mapping or None, got {type(state).__name__}")
+            entered = True
+        except Exception:  # health: allow BLE001 -- third-party lifespan failure must not crash the app or other plugins
+            failed = True
+            state = None
+            _log.warning("Failed to enter plugin %s router lifespan", label, exc_info=True)
+            if plugin_name:
+                if not hasattr(target_app.state, "plugin_api_refused"):
+                    target_app.state.plugin_api_refused = set()
+                target_app.state.plugin_api_refused.add(plugin_name)
+            added_ids = {id(route) for route in added_routes}
+            target_app.router.routes[:] = [route for route in target_app.router.routes if id(route) not in added_ids]
+            target_app.openapi_schema = None
+            try:
+                await stack.aclose()
+            except Exception:  # health: allow BLE001 -- unwinding a rejected plugin lifespan must not abort startup
+                _log.warning("Failed to exit rejected plugin %s router lifespan", label, exc_info=True)
+            registry = getattr(target_app.state, "fact_plugin_lifecycles", None)
+            if registry is not None:
+                try:
+                    # close() is the plugin's own blocking code: keep it off the event loop.
+                    await asyncio.to_thread(registry.stop, api_path)
+                except Exception:  # health: allow BLE001 -- third-party close() failure must not abort startup
+                    _log.warning("Failed to stop plugin %s after its router lifespan failed", label, exc_info=True)
+        try:
+            yield state
+        finally:
+            if entered:
+                try:
+                    await stack.aclose()
+                except Exception:  # health: allow BLE001 -- third-party shutdown failure must not block other plugins' shutdown
+                    _log.warning("Failed to exit plugin %s router lifespan", label, exc_info=True)
+
+    return isolated
+
+
+def include_router(app, module, api_path, *, deferred_routes=None, plugin_name=None, **kwargs):
     """Start before route publication; on publication failure drain this handle."""
     registry = getattr(app.state, "fact_plugin_lifecycles", None)
     if registry is None and getattr(module, "start_legacy", None) is not None:
@@ -133,18 +204,33 @@ def include_router(app, module, api_path, *, deferred_routes=None, **kwargs):
         registry.start(api_path, module)
     routes = list(app.router.routes)
     original_lifespan = app.router.lifespan_context
+    original_on_startup = list(app.router.on_startup)
+    original_on_shutdown = list(app.router.on_shutdown)
     try:
         app.include_router(module.router, **kwargs)
+        fresh = list(app.router.routes[len(routes):])
         if deferred_routes is not None:
-            fresh = app.router.routes[len(routes):]
             app.router.routes[:] = routes
             app.router.lifespan_context = original_lifespan
+            app.router.on_startup[:] = original_on_startup
+            app.router.on_shutdown[:] = original_on_shutdown
             deferred_routes.append((api_path, fresh, module.router.lifespan_context))
+        elif app.router.lifespan_context is not original_lifespan:
+            plugin_lifespan = getattr(module.router, "lifespan_context", None)
+            if plugin_lifespan is not None:
+                app.router.on_startup[:] = original_on_startup
+                app.router.on_shutdown[:] = original_on_shutdown
+                app.router.lifespan_context = _merge_lifespan(
+                    original_lifespan,
+                    _isolated_plugin_lifespan(plugin_name, api_path, fresh, plugin_lifespan),
+                )
     except BaseException:
         # The mount caller serializes router edits. FastAPI may append several
         # routes before a later one fails, or compose a router lifespan.
         app.router.routes[:] = routes
         app.router.lifespan_context = original_lifespan
+        app.router.on_startup[:] = original_on_startup
+        app.router.on_shutdown[:] = original_on_shutdown
         if registry is not None:
             registry.stop(api_path)
         raise

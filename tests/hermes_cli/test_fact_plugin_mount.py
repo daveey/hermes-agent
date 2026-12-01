@@ -154,3 +154,182 @@ def test_failed_drain_cannot_be_restarted_by_reentry(tmp_path):
                 pytest.fail('failed drain served')
     asyncio.run(run())
     assert started == [True]
+
+
+def test_eager_broken_router_lifespan_isolates_plugin_and_keeps_dashboard_healthy(monkeypatch, tmp_path, caplog):
+    from contextlib import asynccontextmanager
+    import sys
+    import threading
+    from fastapi import APIRouter, Request
+    from fastapi.testclient import TestClient
+    from hermes_cli import fact_plugin_mount, plugin_isolation, plugins_cmd
+
+    events = []
+    loop_thread = None
+
+    @asynccontextmanager
+    async def broken_lifespan(target_app):
+        nonlocal loop_thread
+        loop_thread = threading.get_ident()
+        events.append('broken:enter')
+        raise ModuleNotFoundError("No module named 'psycopg'")
+        yield
+
+    @asynccontextmanager
+    async def non_mapping_lifespan(target_app):
+        events.append('bad_state:enter')
+        try:
+            yield 123
+        finally:
+            events.append('bad_state:exit')
+
+    @asynccontextmanager
+    async def good_lifespan(target_app):
+        events.append('good:enter')
+        yield {'good_flag': 42}
+        events.append('good:exit')
+
+    broken_router = APIRouter(lifespan=broken_lifespan)
+    broken_router.add_api_route('/ping', lambda: {'broken': True})
+
+    bad_state_router = APIRouter(lifespan=non_mapping_lifespan)
+    bad_state_router.add_api_route('/ping', lambda: {'bad_state': True})
+
+    def read_state(request: Request):
+        return {'flag': getattr(request.state, 'good_flag', None)}
+
+    good_router = APIRouter(lifespan=good_lifespan)
+    good_router.add_api_route('/state', read_state)
+
+    class BrokenHandle:
+        def close(self):
+            events.append(
+                'broken:close-off-loop'
+                if loop_thread is not None and threading.get_ident() != loop_thread
+                else 'broken:close-on-loop'
+            )
+
+    modules = {
+        'broken': SimpleNamespace(
+            router=broken_router,
+            start_legacy=lambda: (events.append('broken:start'), BrokenHandle())[1],
+        ),
+        'bad_state': SimpleNamespace(router=bad_state_router),
+        'good': SimpleNamespace(router=good_router),
+    }
+
+    app = FastAPI(lifespan=fact_plugin_mount.lifespan)
+    app.add_api_route('/api/health', lambda: {'status': 'ok'})
+    monkeypatch.setitem(
+        sys.modules,
+        'hermes_cli.web_server',
+        SimpleNamespace(
+            app=app,
+            _get_dashboard_plugins=lambda **kw: (_ for _ in ()).throw(AssertionError('must not rescan refused plugin')),
+        ),
+    )
+    monkeypatch.setattr(plugins_cmd, '_get_enabled_set', lambda: set(modules))
+    monkeypatch.setattr(plugins_cmd, '_get_disabled_set', lambda: set())
+    monkeypatch.setattr(plugin_isolation, 'import_user_code', lambda path, _name: modules[path.parent.name])
+    monkeypatch.setattr(dashboard, '_plugin_api_mount_skip_reason', lambda *args: None)
+    monkeypatch.setattr(dashboard, '_plugin_route_secret_scope', lambda: None)
+
+    for name in ('broken', 'bad_state', 'good'):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / 'plugin_api.py').touch()
+        plugin = {'name': name, 'source': 'bundled', '_dir': str(folder), '_api_file': 'plugin_api.py'}
+        assert dashboard._mount_one_plugin_api(app, plugin, set(modules), set())
+    dashboard._register_plugin_api_fallback(app)
+
+    with caplog.at_level('WARNING'):
+        with TestClient(app) as client:
+            assert client.get('/api/health').status_code == 200
+            assert client.get('/api/plugins/good/state').json() == {'flag': 42}
+            assert client.get('/api/plugins/broken/ping').status_code == 404
+            assert client.get('/api/plugins/bad_state/ping').status_code == 404
+            assert {'broken', 'bad_state'} <= app.state.plugin_api_refused
+            assert not dashboard._plugin_api_mounted(app, 'broken')
+            assert not dashboard._plugin_api_mounted(app, 'bad_state')
+        # Second app entry must not re-enter refused plugins or restart their legacy handles.
+        with TestClient(app) as client:
+            assert client.get('/api/health').status_code == 200
+            assert client.get('/api/plugins/good/state').json() == {'flag': 42}
+
+    assert loop_thread is not None
+    assert events == [
+        'broken:start',
+        'broken:enter',
+        'broken:close-off-loop',
+        'bad_state:enter',
+        'bad_state:exit',
+        'good:enter',
+        'good:exit',
+        'good:enter',
+        'good:exit',
+    ]
+    assert 'Failed to enter plugin broken router lifespan' in caplog.text
+    assert 'Failed to enter plugin bad_state router lifespan' in caplog.text
+
+
+def test_eager_router_on_startup_failure_and_exit_failure_are_isolated(monkeypatch, tmp_path, caplog):
+    from contextlib import asynccontextmanager
+    from fastapi import APIRouter
+    from fastapi.testclient import TestClient
+    from hermes_cli import plugin_isolation
+
+    events = []
+
+    async def bad_startup():
+        events.append('bad_startup')
+        raise RuntimeError('startup boom')
+
+    @asynccontextmanager
+    async def bad_exit_lifespan(target_app):
+        events.append('bad_exit:enter')
+        yield
+        events.append('bad_exit:exit')
+        raise RuntimeError('exit boom')
+
+    @asynccontextmanager
+    async def sibling_lifespan(target_app):
+        events.append('sibling:enter')
+        yield
+        events.append('sibling:exit')
+
+    bad_start_router = APIRouter(on_startup=[bad_startup])
+    bad_start_router.add_api_route('/ping', lambda: {'ok': True})
+
+    bad_exit_router = APIRouter(lifespan=bad_exit_lifespan)
+    bad_exit_router.add_api_route('/ping', lambda: {'ok': True})
+
+    sibling_router = APIRouter(lifespan=sibling_lifespan)
+    sibling_router.add_api_route('/ping', lambda: {'ok': True})
+
+    modules = {
+        'bad_start': SimpleNamespace(router=bad_start_router),
+        'bad_exit': SimpleNamespace(router=bad_exit_router),
+        'sibling': SimpleNamespace(router=sibling_router),
+    }
+
+    app = FastAPI()
+    monkeypatch.setattr(plugin_isolation, 'import_user_code', lambda path, _name: modules[path.parent.name])
+    monkeypatch.setattr(dashboard, '_plugin_api_mount_skip_reason', lambda *args: None)
+    monkeypatch.setattr(dashboard, '_plugin_route_secret_scope', lambda: None)
+
+    for name in ('bad_start', 'bad_exit', 'sibling'):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / 'plugin_api.py').touch()
+        plugin = {'name': name, 'source': 'bundled', '_dir': str(folder), '_api_file': 'plugin_api.py'}
+        assert dashboard._mount_one_plugin_api(app, plugin, set(modules), set())
+
+    with caplog.at_level('WARNING'):
+        with TestClient(app) as client:
+            assert client.get('/api/plugins/bad_start/ping').status_code == 404
+            assert client.get('/api/plugins/bad_exit/ping').status_code == 200
+            assert client.get('/api/plugins/sibling/ping').status_code == 200
+
+    assert events == ['bad_startup', 'bad_exit:enter', 'sibling:enter', 'sibling:exit', 'bad_exit:exit']
+    assert 'Failed to enter plugin bad_start router lifespan' in caplog.text
+    assert 'Failed to exit plugin bad_exit router lifespan' in caplog.text
