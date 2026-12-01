@@ -28,14 +28,6 @@ def commit_local_session(db, *, epoch, receipt):
     receipt = json.loads(encoded)
     sid, route = receipt['session_id'], receipt['route']
     key = POLICY_PREFIX + sid
-    if getattr(db, '_aurora_primary', False):
-        try:
-            return _commit_local_session_primary(db, sid=sid, route=route, key=key, receipt=receipt,
-                                                 request=request, on_create=on_create)
-        except BaseException:
-            if on_create is not None:
-                on_create.withdraw()
-            raise
     def write(conn):
         _epoch(conn, epoch)
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
@@ -99,104 +91,6 @@ def commit_local_session(db, *, epoch, receipt):
         if on_create is not None:
             on_create.withdraw()  # only this attempt's own snapshot, never another winner's
         raise
-
-
-def _primary_commit_lock(db):
-    """One lock per SessionDB serializing primary-mode receipt commits (check, then write)."""
-    lock = db.__dict__.get('_aurora_local_commit_lock')
-    if lock is None:
-        lock = db.__dict__.setdefault('_aurora_local_commit_lock', threading.Lock())
-    return lock
-
-
-def primary_receipt_raw(db, session_id):
-    """*session_id*'s stored receipt bytes under Aurora primary: the SessionDB's state_meta store
-    (``get_meta``), which is where primary keeps state_meta. None when there is none."""
-    return db.get_meta(POLICY_PREFIX + session_id)
-
-
-def _same_receipt(saved, receipt, request):
-    try:
-        same = all(saved[k] == receipt[k] for k in (
-            'profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
-        return same and same_create_retry(saved['policy'], receipt['policy']['request_json'], request)
-    except (ValueError, TypeError, KeyError) as exc:
-        raise RuntimeStoreError('storage_unavailable') from exc
-
-
-def _commit_local_session_primary(db, *, sid, route, key, receipt, request, on_create):
-    """``commit_local_session`` when Aurora/Postgres is the sole store (HERMES_AURORA_PRIMARY=1).
-
-    The SQLite path reserves the sessions row, the route and the receipt in one state.db
-    transaction. Under primary there is no state.db transaction (``_execute_write`` hands the
-    callback a null connection whose ``in_transaction`` is always False, so ``store_receipt``
-    refused every cron fire with ``runtime_coordination_required``). Here the row and the route
-    go to the control plane and the receipt to the SessionDB's state_meta store (``set_meta``),
-    always inline (no interned config blobs). One lock per SessionDB serializes the checks and
-    writes; an exact retry returns the stored receipt. A row/route left by an earlier attempt of
-    this same deterministic id that failed before its receipt was stored is adopted, not refused,
-    so a transient control-plane failure cannot wedge that request id."""
-    from hermes_cli.aurora_sessions import (
-        AuroraRuntimeRefusal, AuroraSessionsError, load_gateway_routing, primary_upsert_session,
-        save_gateway_routing,
-    )
-    from hermes_state_mutation_retirement import RETIRED_PREFIX
-    from hermes_state_policy_config import _decode
-    with _primary_commit_lock(db):
-        old = db.get_meta(key)
-        if old is not None:
-            saved = _decode(old, lambda digest: None)
-            if not _same_receipt(saved, receipt, request):
-                raise RuntimeStoreError('invalid_params')
-            return saved
-        if db.get_meta(RETIRED_PREFIX + sid) is not None:
-            raise RuntimeStoreError('not_found')
-        if 'legacy_session_id' in receipt:
-            # Legacy adoption binds an existing state.db row; there is none under primary.
-            raise RuntimeStoreError('storage_unavailable', detail='legacy local adoption needs state.db')
-        policy, entry = receipt['policy'], receipt['entry']
-        try:
-            row = db.get_session(sid)
-            routed = load_gateway_routing(scope='').get(route)
-        except AuroraSessionsError as exc:
-            raise RuntimeStoreError('storage_unavailable') from exc
-        if routed is not None:
-            try:
-                routed_sid = json.loads(routed).get('session_id')
-            except (TypeError, ValueError, AttributeError):
-                routed_sid = None
-            if routed_sid != sid:
-                raise RuntimeStoreError('admission_conflict')
-        if row is not None and (row.get('session_key'), row.get('chat_id'), row.get('user_id')) != (
-                route, entry['origin']['chat_id'], receipt['principal_id']):
-            raise RuntimeStoreError('storage_unavailable')
-        from datetime import datetime
-        started = datetime.fromisoformat(entry['created_at']).timestamp()
-        from gateway.session_policy import created_surface
-        created = created_surface(policy['source'])
-        creation = json.loads(policy['request_json'])
-        meta = {'user_id': receipt['principal_id'], 'session_key': route,
-                'chat_id': entry['origin']['chat_id'], 'chat_type': 'dm',
-                'origin_json': _json(entry['origin'])}
-        if created is not None:
-            meta['created_source'] = created
-        if creation.get('agent_cli') is True:
-            meta['model_config'] = _json({'_agent_cli': True})
-        if on_create is not None:
-            on_create.publish()  # before the row is visible, so no reader lazy-loads around it
-        try:
-            primary_upsert_session(
-                sid, source=policy['source'],
-                profile_name=db._aurora_profile_name(), model=policy['model'], cwd=_row_cwd(policy),
-                started_at=started, last_activity_at=started, hidden=bool(creation.get('hidden', False)),
-                metadata=meta)
-            save_gateway_routing(route, _json(entry), scope='')
-        except AuroraRuntimeRefusal as exc:
-            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
-        except AuroraSessionsError as exc:
-            raise RuntimeStoreError('storage_unavailable') from exc
-        db.set_meta(key, _json(receipt))
-        return receipt
 
 
 def client_request(request_json, derived=None):
@@ -512,12 +406,6 @@ def local_receipt(db, session_id):
         from hermes_state_local_aurora import local_receipt_aurora
         return local_receipt_aurora(db, session_id)
     from hermes_state_policy_config import load_receipt
-    if getattr(db, '_aurora_primary', False):
-        from hermes_state_policy_config import _decode
-        raw = primary_receipt_raw(db, session_id)
-        if raw is None:
-            raise RuntimeStoreError('storage_unavailable')
-        return _decode(raw, lambda digest: None)  # primary stores receipts inline only
     with db._read_ctx() as conn:
         return load_receipt(conn, session_id)
 
