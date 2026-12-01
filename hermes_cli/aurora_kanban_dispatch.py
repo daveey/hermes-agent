@@ -272,7 +272,8 @@ def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, act
         parked_at = int(datetime.now(UTC).timestamp()) if status == "scheduled" else stamp.epoch(card.get("blocked_at"))
         if parked_at is not None:
             stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=parked_at,
-                        wake_at=wake_at, parents=parents, expected_version=card.get("version"))
+                        wake_at=wake_at, parents=parents, expected_version=card.get("version"),
+                        extra={"scheduled_until": stamp.iso(wake_at)} if wake_at else None)
 
 
 def _landed_wake_at(card: Mapping[str, Any]) -> int | None:
