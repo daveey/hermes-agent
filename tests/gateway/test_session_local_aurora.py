@@ -20,7 +20,7 @@ from gateway.session_policy import build_policy
 from hermes_cli import aurora_sessions
 from hermes_state import SessionDB
 from hermes_state_keys import local_identity
-from hermes_state_local import commit_local_session, end_idle_local_session, local_receipt
+from hermes_state_local import POLICY_PREFIX, commit_local_session, end_idle_local_session, local_receipt
 from hermes_state_mutation_retirement import RETIRED_PREFIX
 from hermes_state_runtime import RuntimeStoreError, admit_session_input, begin_runtime_epoch
 from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane
@@ -54,6 +54,10 @@ class _FakeSessionStore:
     def _generate_session_key(source):
         prof = getattr(source, "profile", None) or "main"
         return f"agent:{prof}:local:dm:{source.chat_id}"
+
+
+class _TrackedReceipt(dict):
+    pass
 
 
 def _make_receipt(profile_id: str, principal_id: str, request_id: str, *, cwd: str, model: str = "gemini-4-neon"):
@@ -92,9 +96,11 @@ def _authority(db, profile_id="owned"):
 
 def test_aurora_get_session_quotes_spaces_and_special_chars(monkeypatch):
     raw_paths = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         raw_paths.append(request.url.raw_path.decode("ascii"))
         return httpx.Response(404, json={"detail": "not found"})
+
     client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(handler))
     aurora_sessions.set_http_client_for_tests(client)
     monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
@@ -118,18 +124,30 @@ def test_commit_restore_resolve_and_end_local_session_under_aurora_primary(auror
 
     authority = _authority(db)
     actor = SessionActor("human", "owned", frozenset({"session:create", "session:read", "session:control"}), "cli")
-    receipt = _make_receipt("owned", "human", "req-1", cwd=str(tmp_path))
+    receipt = _TrackedReceipt(_make_receipt("owned", "human", "req-1", cwd=str(tmp_path)))
     sid = receipt["session_id"]
 
-    # Commit succeeds without hitting _AuroraNullConn.in_transaction refusal.
+    events = []
+
+    class _Hook:
+        def read(self): events.append("read")
+        def publish(self): events.append("publish")
+        def withdraw(self): events.append("withdraw")
+
+    receipt.on_create = _Hook()
+
+    # Commit succeeds without hitting _AuroraNullConn.in_transaction refusal, publishing on_create once.
     committed = commit_local_session(db, epoch=authority.epoch, receipt=receipt)
     assert committed["session_id"] == sid
+    assert events == ["read", "publish"]
     assert sid in cp.sessions
     assert cp.sessions[sid]["model"] == "gemini-4-neon"
     assert receipt["route"] in db.load_gateway_routing_entries(scope="")
 
-    # Exact retry is idempotent; mismatched retry is refused with invalid_params.
+    # Exact retry is idempotent (no second publish); mismatched retry refuses with invalid_params.
+    events.clear()
     assert commit_local_session(db, epoch=authority.epoch, receipt=receipt)["session_id"] == sid
+    assert events == ["read"]
     mismatched = _make_receipt("owned", "human", "req-1", cwd=str(tmp_path), model="claude-opus-5-5")
     with pytest.raises(RuntimeStoreError, match="invalid_params"):
         commit_local_session(db, epoch=authority.epoch, receipt=mismatched)
@@ -166,9 +184,22 @@ def test_commit_restore_resolve_and_end_local_session_under_aurora_primary(auror
     assert end_idle_local_session(db, epoch=authority.epoch, session_id=sid, target_id=sid, reason="idle") == 0
 
 
-def test_commit_local_session_aurora_refuses_retired_duplicate_and_withdraws_on_error(aurora_env, tmp_path):
+def test_commit_local_session_aurora_refuses_legacy_retired_duplicate_and_rolls_back_mid_failure(
+    aurora_env, tmp_path, monkeypatch,
+):
+    cp = aurora_env
     db = SessionDB(db_path=tmp_path / "unused-state.db")
     authority = _authority(db)
+
+    # Legacy adoption receipt is refused fail-closed before mutating Aurora or routing.
+    db.create_session("legacy-1", source="desktop", model="claude-opus-5-5")
+    legacy = _make_receipt("owned", "human", "req-legacy", cwd=str(tmp_path))
+    legacy["session_id"] = "legacy-1"
+    legacy["legacy_session_id"] = "legacy-1"
+    with pytest.raises(RuntimeStoreError, match="storage_unavailable"):
+        commit_local_session(db, epoch=authority.epoch, receipt=legacy)
+    assert cp.sessions["legacy-1"]["source"] == "desktop"
+    assert legacy["route"] not in db.load_gateway_routing_entries(scope="")
 
     # Retired session id refuses with not_found.
     retired = _make_receipt("owned", "human", "req-retired", cwd=str(tmp_path))
@@ -181,13 +212,11 @@ def test_commit_local_session_aurora_refuses_retired_duplicate_and_withdraws_on_
     db.create_session(dup["session_id"], source="cli")
 
     events = []
+
     class _Hook:
         def read(self): events.append("read")
         def publish(self): events.append("publish")
         def withdraw(self): events.append("withdraw")
-
-    class _TrackedReceipt(dict):
-        pass
 
     tracked = _TrackedReceipt(dup)
     tracked.on_create = _Hook()
@@ -200,3 +229,64 @@ def test_commit_local_session_aurora_refuses_retired_duplicate_and_withdraws_on_
     db.save_gateway_routing_entry(dup_route["route"], json.dumps(dup_route["entry"]), scope="")
     with pytest.raises(RuntimeStoreError, match="admission_conflict"):
         commit_local_session(db, epoch=authority.epoch, receipt=dup_route)
+
+    # Mid-commit routing failure rolls back the newly inserted Aurora session so an exact retry succeeds.
+    flaky = _TrackedReceipt(_make_receipt("owned", "human", "req-flaky", cwd=str(tmp_path)))
+    flaky_events = []
+
+    class _FlakyHook:
+        def read(self): flaky_events.append("read")
+        def publish(self): flaky_events.append("publish")
+        def withdraw(self): flaky_events.append("withdraw")
+
+    flaky.on_create = _FlakyHook()
+    orig_save = db.save_gateway_routing_entry
+    attempts = {"n": 0}
+
+    def _fail_once(route, entry_json, *, scope="", patience_s=None):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise aurora_sessions.AuroraSessionsError("transient 503")
+        return orig_save(route, entry_json, scope=scope, patience_s=patience_s)
+
+    monkeypatch.setattr(db, "save_gateway_routing_entry", _fail_once)
+    with pytest.raises(aurora_sessions.AuroraSessionsError, match="transient 503"):
+        commit_local_session(db, epoch=authority.epoch, receipt=flaky)
+    assert flaky["session_id"] not in cp.sessions
+    assert db.get_meta(POLICY_PREFIX + flaky["session_id"]) is None
+    assert flaky_events == ["read", "withdraw"]
+
+    flaky_events.clear()
+    committed = commit_local_session(db, epoch=authority.epoch, receipt=flaky)
+    assert committed["session_id"] == flaky["session_id"]
+    assert flaky["session_id"] in cp.sessions
+    assert flaky_events == ["read", "publish"]
+
+
+def test_resolve_local_target_aurora_enforces_lineage_and_end_idle_handles_404(aurora_env, tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "unused-state.db")
+    authority = _authority(db)
+    actor = SessionActor("human", "owned", frozenset({"session:create", "session:read", "session:control"}), "cli")
+
+    receipt = _make_receipt("owned", "human", "req-lineage", cwd=str(tmp_path))
+    sid = receipt["session_id"]
+    commit_local_session(db, epoch=authority.epoch, receipt=receipt)
+
+    # A row with copied chat_id=sid that is NOT in the receipt lineage must be refused.
+    db.create_session("forged-child", source="cli", chat_id=sid, user_id="human")
+    with pytest.raises(RuntimeStoreError, match="storage_unavailable"):
+        resolve_local_target(authority, actor, "forged-child")
+
+    # A legitimate child present in receipt["lineage"] passes _aurora_local_bound.
+    from gateway.session_local_migration import _aurora_local_bound
+    db.create_session("valid-child", source="cli", chat_id=sid, user_id="human")
+    updated = dict(receipt, lineage=[sid, "valid-child"])
+    db.set_meta(POLICY_PREFIX + sid, json.dumps(updated))
+    assert _aurora_local_bound(db, db.get_session("valid-child"), "valid-child") is True
+
+    # end_idle_local_session returns 0 cleanly when Aurora admissions returns 404 not_found.
+    def _raise_404(*_a, **_k):
+        raise aurora_sessions.AuroraRuntimeRefusal("not_found", detail="deleted")
+
+    monkeypatch.setattr("hermes_state_runtime.list_session_admissions", _raise_404)
+    assert end_idle_local_session(db, epoch=authority.epoch, session_id=sid, target_id=sid, reason="idle") == 0
