@@ -44,7 +44,7 @@ def _read_sources(path: str, todo: list[str]) -> tuple[dict[str, Optional[str]],
                 row = get_session(sid, profile_name=profile)
                 if row is not None:
                     found[sid] = session_creation_source(row)
-        except Exception:
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return {}, False
         return found, True
     if not Path(path).exists():

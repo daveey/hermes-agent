@@ -1,7 +1,7 @@
 """Unit and HTTP integration tests for hermes_cli.aurora_kanban (Stage B Kanban + Workers adapter)."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -11,7 +11,7 @@ import pytest
 
 from hermes_cli import aurora_kanban as ak
 
-NOW_DT = datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc)
+NOW_DT = datetime(2026, 11, 30, 8, 0, 0, tzinfo=UTC)
 NOW_S = int(NOW_DT.timestamp())
 NOW_MS = NOW_S * 1000
 

@@ -593,7 +593,7 @@ def tui_chat_reachable(chat_id: str) -> bool:
     if is_aurora_primary_enabled():
         try:
             info = get_session(chat_id)
-        except Exception:
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
             return False
         if not isinstance(info, dict):
             return False

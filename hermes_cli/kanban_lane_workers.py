@@ -86,9 +86,11 @@ def drop_full(conn, rows):
     for name, spec in pol.lanes.items():
         if spec.max_workers is None or counts[name] < spec.max_workers:
             continue
-        if spec.max_workers == 0 or not pol.work_conserving:
-            full.add(name)
-        elif _other_claimable_lane_exists(conn, pol, name, counts):
+        if (
+            spec.max_workers == 0
+            or not pol.work_conserving
+            or _other_claimable_lane_exists(conn, pol, name, counts)
+        ):
             full.add(name)
     from hermes_cli.kanban_lane_samples import rejected
     for name in full:

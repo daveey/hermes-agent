@@ -83,9 +83,8 @@ def start_board_prewarm(api) -> Optional[threading.Thread]:
 
         if _ak.is_primary() or _ak.is_enabled():
             return None
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return None
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        log.debug("aurora_kanban check failed during board prewarm", exc_info=True)
     with _lifecycle:
         if _boot_thread[0] is not None:
             return _boot_thread[0]

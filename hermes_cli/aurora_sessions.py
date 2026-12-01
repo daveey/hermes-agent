@@ -7,6 +7,7 @@ over a thread-safe keep-alive ``httpx.Client`` pool. Gated by
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -62,7 +63,7 @@ _SQLITE_SESSION_DB_NAMES = frozenset({
 
 def is_aurora_primary_enabled() -> bool:
     """Return True when Postgres/Aurora is the sole primary store (zero SQLite state.db)."""
-    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY
+    return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY  # health: allow HX002 -- Aurora primary store cutover flag
 
 
 def is_sqlite_session_db_path(path: Any) -> bool:
@@ -89,8 +90,8 @@ def profile_name_for_state_path(path: Any) -> str:
             p = p.parent
         if p.parent.name == "profiles" and p.name:
             return p.name
-    except Exception:
-        pass
+    except (TypeError, ValueError, OSError):
+        logger.debug("Failed to infer profile name from state path %r", path, exc_info=True)
     return "default"
 
 
@@ -98,12 +99,12 @@ def is_aurora_sessions_enabled() -> bool:
     """Return True when Aurora session reads/write-through (or primary mode) are enabled via env."""
     if is_aurora_primary_enabled():
         return True
-    return os.environ.get("HERMES_AURORA_SESSIONS", "").strip().lower() in _TRUTHY
+    return os.environ.get("HERMES_AURORA_SESSIONS", "").strip().lower() in _TRUTHY  # health: allow HX002 -- Aurora session store write-through/read flag
 
 
 def aurora_cp_url() -> str:
     """Return the configured control-plane base URL (without trailing slash)."""
-    raw = os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+    raw = os.environ.get("HERMES_AURORA_CP_URL", "").strip()  # health: allow HX002 -- Aurora control-plane endpoint URL
     return (raw or DEFAULT_AURORA_CP_URL).rstrip("/")
 
 
@@ -143,7 +144,7 @@ def _read_local_cp_env_token() -> str:
             return _ENV_TOKEN_CACHE[2]
         token = ""
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
                     s = line.strip()
                     if not s or s.startswith("#") or "=" not in s:
@@ -165,14 +166,14 @@ def _read_local_cp_env_token() -> str:
 
 def _aurora_cp_token() -> str:
     return (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
+        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()  # health: allow HX002 -- Aurora control-plane auth token
+        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()  # health: allow HX002 -- control-plane API auth token alias
         or _read_local_cp_env_token()
     )
 
 
 def _read_timeout() -> float:
-    raw = os.environ.get("HERMES_AURORA_CP_TIMEOUT_S", "").strip()
+    raw = os.environ.get("HERMES_AURORA_CP_TIMEOUT_S", "").strip()  # health: allow HX002 -- Aurora control-plane read timeout override
     if raw:
         try:
             return max(0.2, float(raw))
@@ -182,7 +183,7 @@ def _read_timeout() -> float:
 
 
 def _write_timeout() -> float:
-    raw = os.environ.get("HERMES_AURORA_CP_WRITE_TIMEOUT_S", "").strip()
+    raw = os.environ.get("HERMES_AURORA_CP_WRITE_TIMEOUT_S", "").strip()  # health: allow HX002 -- Aurora control-plane write timeout override
     if raw:
         try:
             return max(0.2, float(raw))
@@ -206,8 +207,8 @@ def close_client() -> None:
     if client is not None:
         try:
             client.close()
-        except Exception:
-            pass
+        except (httpx.HTTPError, OSError, RuntimeError):
+            logger.debug("Error closing Aurora HTTP client", exc_info=True)
 
 
 def _get_client() -> httpx.Client:
@@ -239,8 +240,8 @@ def _get_client() -> httpx.Client:
     if old is not None:
         try:
             old.close()
-        except Exception:
-            pass
+        except (httpx.HTTPError, OSError, RuntimeError):
+            logger.debug("Error closing replaced Aurora HTTP client", exc_info=True)
     return _SHARED_CLIENT
 
 
@@ -456,7 +457,7 @@ def aurora_message_to_conversation_row(
             return val
         try:
             return json.dumps(val, ensure_ascii=False)
-        except Exception:
+        except (TypeError, ValueError):
             return None
 
     content = _pick("content")
@@ -722,7 +723,9 @@ def sync_upsert_session(session_id: str, **fields: Any) -> bool:
         resp.raise_for_status()
         return True
     except Exception as exc:
-        logger.warning("Aurora write-through PUT /v1/sessions/%s failed: %s", session_id, exc)
+        logger.warning(
+            "Aurora write-through PUT /v1/sessions/%s failed: %s", session_id, exc, exc_info=True
+        )
         return False
 
 
@@ -804,7 +807,12 @@ def sync_append_message(
         resp.raise_for_status()
         return True
     except Exception as exc:
-        logger.warning("Aurora write-through POST /v1/sessions/%s/messages failed: %s", session_id, exc)
+        logger.warning(
+            "Aurora write-through POST /v1/sessions/%s/messages failed: %s",
+            session_id,
+            exc,
+            exc_info=True,
+        )
         return False
 
 
@@ -820,7 +828,12 @@ def sync_delete_session(session_id: str) -> bool:
         resp.raise_for_status()
         return True
     except Exception as exc:
-        logger.warning("Aurora write-through DELETE /v1/sessions/%s failed: %s", session_id, exc)
+        logger.warning(
+            "Aurora write-through DELETE /v1/sessions/%s failed: %s",
+            session_id,
+            exc,
+            exc_info=True,
+        )
         return False
 
 
@@ -857,8 +870,8 @@ def _raise_if_refusal(resp: httpx.Response) -> None:
                     "admission_conflict", "queue_full", "not_found", "invalid_params",
                 ):
                     reason = det
-        except Exception:
-            pass
+        except (ValueError, TypeError, AttributeError, httpx.HTTPError):
+            logger.debug("Failed to parse Aurora refusal body (status=%s)", resp.status_code, exc_info=True)
         raise AuroraRuntimeRefusal(reason, detail=detail_msg, status_code=resp.status_code)
 
 
@@ -1579,8 +1592,8 @@ def get_distinct_session_cwds(
         resp = _get_client().get("/v1/sessions/cwds", params=params, timeout=_read_timeout())
         if resp.status_code == 200:
             return list(resp.json().get("cwds") or [])
-    except Exception:
-        pass
+    except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError):
+        logger.debug("Aurora /v1/sessions/cwds unavailable; falling back to list_sessions", exc_info=True)
     # Graceful fallback for older servers/test fakes without /v1/sessions/cwds.
     res = list_sessions(
         profile_name=profile_name,

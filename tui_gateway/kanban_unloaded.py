@@ -993,9 +993,8 @@ def start_kanban_unloaded_sweeper() -> Optional[threading.Event]:
 
         if _ak.is_primary() or _ak.is_enabled():
             return None
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return None
+    except (ImportError, RuntimeError):
+        logger.debug("aurora_kanban check skipped in start_kanban_unloaded_sweeper", exc_info=True)
     if _env_float("HERMES_KANBAN_UNLOADED_SWEEP_S", INTERVAL_S) <= 0:
         return None
     with _sweeper_lock:

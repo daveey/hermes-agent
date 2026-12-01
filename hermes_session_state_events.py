@@ -370,10 +370,12 @@ class UserStepsWatcher(_Watched):
 
     def __call__(self) -> None:
         rows = None
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+        from hermes_cli.aurora_sessions import _aurora_cp_token, aurora_cp_url, is_aurora_primary_enabled
+
+        if is_aurora_primary_enabled():
             try:
-                from hermes_cli.aurora_sessions import aurora_cp_url, _aurora_cp_token
-                import json, urllib.request
+                import json
+                import urllib.request
                 url = f"{aurora_cp_url()}/v1/stores/pg-schema/user_steps/exec"
                 headers = {"Content-Type": "application/json", "Accept": "application/json"}
                 tok = _aurora_cp_token()

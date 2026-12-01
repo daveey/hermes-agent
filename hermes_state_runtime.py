@@ -6,9 +6,12 @@ SessionDB transaction owner, including its inode guard and SQLite retry policy.
 import contextvars
 import heapq
 import json
+import logging
 import time
 import uuid
 from typing import NamedTuple, Optional
+
+logger = logging.getLogger(__name__)
 
 from agent.conversation_compression_archive import ABSORBED_ROW_IDS
 from agent.message_metadata import (
@@ -154,8 +157,8 @@ def _db_profile_name(db) -> str:
     if db is not None and hasattr(db, "_aurora_profile_name"):
         try:
             return db._aurora_profile_name()
-        except Exception:
-            pass
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug("Failed to resolve Aurora profile name from db", exc_info=True)
     return "default"
 
 
@@ -802,7 +805,7 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
                         cwd=r.get('cwd'),
                     )
     except Exception:
-        pass
+        logger.debug("Aurora write-through after runtime session mutation failed", exc_info=True)
     if event is not None:
         from hermes_state_common import emit_session_deleted
         emit_session_deleted(db, event.session_ids, reason=event.reason, primary=session_id)

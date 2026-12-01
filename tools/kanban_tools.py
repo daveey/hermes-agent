@@ -56,7 +56,6 @@ KANBAN_LIST_MAX_LIMIT = 200
 
 def _profile_has_kanban_toolset() -> bool:
     from tools.kanban_toolset_context import kanban_toolset_requested
-
     requested = kanban_toolset_requested()
     if requested:
         return True
@@ -71,12 +70,9 @@ def _profile_has_kanban_toolset() -> bool:
         # Offer-time skill discovery has no platform selection. A saved opt-in
         # makes the playbook relevant; actual schemas still use the scope above.
         from hermes_cli.tools_config import _get_platform_tools
-
         platforms = config.get("platform_toolsets") or {}
-        return any(
-            "kanban" in _get_platform_tools(config, platform, include_default_mcp_servers=False)
-            for platform, names in platforms.items() if isinstance(names, list)
-        )
+        return any("kanban" in _get_platform_tools(config, platform, include_default_mcp_servers=False)
+                   for platform, names in platforms.items() if isinstance(names, list))
     except Exception:
         return False
 
@@ -105,7 +101,8 @@ def _visible(*, to_env_worker: bool) -> bool:
     (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
     if _is_delegated_child_context():
         return False
-    if os.environ.get("HERMES_AURORA_KANBAN") == "1" and os.environ.get("HERMES_CONTROL_PLANE_CARD_ID"):
+    from hermes_cli import aurora_kanban as _ak
+    if _ak.is_enabled() and os.environ.get("HERMES_CONTROL_PLANE_CARD_ID"):  # health: allow HX002 -- worker-scoped control-plane card id
         return True
     if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker():
         return to_env_worker
@@ -216,8 +213,7 @@ def _kanban_handler(tool_name: str, *, classify_rejections: bool = False) -> Cal
         @functools.wraps(fn)
         def wrapper(args: dict, **kw) -> str:
             from hermes_cli import aurora_kanban as _ak
-            _aurora_res = _ak.try_tool_dispatch(tool_name, args)
-            if _aurora_res is not None:
+            if (_aurora_res := _ak.try_tool_dispatch(tool_name, args)) is not None:
                 return _aurora_res
             try:
                 # Reject typos before a handoff can succeed without its artifacts.
@@ -1996,11 +1992,7 @@ _TOOLS = (
     ("kanban_archive", KANBAN_ARCHIVE_SCHEMA, _handle_archive, "🗄"))
 
 for _name, _sch, _handler, _emoji in _TOOLS:
-    if _name == "kanban_unblock":
-        _gate = _check_kanban_unblock
-    elif _name in _ORCHESTRATOR_TOOLS:
-        _gate = _check_kanban_orchestrator_mode
-    else:
-        _gate = _check_kanban_mode
+    _gate = (_check_kanban_unblock if _name == "kanban_unblock"
+             else _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode)
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji, check_fn=_gate,  # handler rejects unknown keys, words its own missing-field errors
                       compat_args=_UNDECLARED_ARGS.get(_name, ()), self_checked_args=_sch["parameters"].get("required", ()))

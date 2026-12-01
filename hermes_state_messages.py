@@ -419,29 +419,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
         self._stamp_tool_call_uids(msg, tool_calls, {})
         uid_val = msg.get("message_uid")
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli.aurora_sessions import primary_append_message
-
-            return primary_append_message(
-                session_id,
-                role=role,
-                content=content,
-                message_uid=uid_val,
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                tool_calls=tool_calls,
-                token_count=token_count,
-                finish_reason=finish_reason,
-                timestamp=message_timestamp,
-                display_kind=display_kind,
-                display_metadata=display_metadata if isinstance(display_metadata, dict) else None,
-                reasoning=reasoning,
-                reasoning_content=reasoning_content,
-                platform_message_id=platform_message_id,
-                observed=bool(observed),
-                compressed_summary=bool(_compressed_summary),
-                profile_name=self._aurora_profile_name(),
-            )
         params = self._message_row_params(
             session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=True)
         sub_id = display_metadata.get("submission_id") if isinstance(display_metadata, dict) else None
@@ -455,31 +432,7 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
             return msg_id
         # THE critical write (failure aborts the turn): long patience so a sibling legitimately
         # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
-        msg_id = self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
-        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_append_message
-
-        if is_aurora_sessions_enabled():
-            sync_append_message(
-                session_id,
-                role=role,
-                content=content,
-                message_uid=uid_val,
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                tool_calls=tool_calls,
-                token_count=token_count,
-                finish_reason=finish_reason,
-                timestamp=message_timestamp,
-                display_kind=display_kind,
-                display_metadata=display_metadata if isinstance(display_metadata, dict) else None,
-                reasoning=reasoning,
-                reasoning_content=reasoning_content,
-                platform_message_id=platform_message_id,
-                observed=bool(observed),
-                compressed_summary=bool(_compressed_summary),
-                profile_name=self._aurora_profile_name(),
-            )
-        return msg_id
+        return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
     def append_kanban_notice(self, session_id: str, content: str, metadata: dict[str, Any]) -> int:
         """Persist a kanban completion notice into a session nobody has loaded, exactly once, and mark the row
@@ -505,24 +458,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         if not msg.get("message_uid"):
             stamp_message_uid(msg)
         ts = float(msg.get("timestamp") or time.time())
-        if getattr(self, "_aurora_primary", False):
-            for existing in self.get_messages(session_id, limit=50, latest=True):
-                meta = existing.get("display_metadata")
-                if isinstance(meta, dict) and meta.get("notice_id") == notice_id:
-                    return int(existing.get("id") or 0), False
-            from hermes_cli.aurora_sessions import primary_append_message
-
-            msg_id = primary_append_message(
-                session_id,
-                role="user",
-                content=content,
-                message_uid=msg.get("message_uid"),
-                timestamp=ts,
-                display_kind="kanban_notice",
-                display_metadata=metadata if isinstance(metadata, dict) else None,
-                profile_name=self._aurora_profile_name(),
-            )
-            return int(msg_id or 0), True
         params = self._message_row_params(session_id, "user", msg, None, ts, keep_reasoning=True)
         keys = [str(k) for k in metadata.get("kanban_event_keys") or () if k]
         from hermes_state_sessions import _LINEAGE_CTE_SQL  # watermark is lineage-stamped
@@ -549,22 +484,7 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
                          "AND id IN (SELECT id FROM lineage)", (session_id, session_id, ts - 0.001))
             return msg_id, True
 
-        msg_id, inserted = self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
-        if inserted:
-            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_append_message
-
-            if is_aurora_sessions_enabled():
-                sync_append_message(
-                    session_id,
-                    role="user",
-                    content=content,
-                    message_uid=msg.get("message_uid"),
-                    timestamp=ts,
-                    display_kind="kanban_notice",
-                    display_metadata=metadata if isinstance(metadata, dict) else None,
-                    profile_name=self._aurora_profile_name(),
-                )
-        return msg_id, inserted
+        return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
 
     def append_messages_batch(
         self, session_id: str, messages: list[dict[str, Any]], compression_lock_holder: Optional[str] = None,
@@ -574,38 +494,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         count. ``chunk_rows`` bounds txn size for LARGE copies (branch seeds; FTS triggers run per row)."""
         if not messages:
             return 0
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli.aurora_sessions import primary_append_message
-
-            prof = self._aurora_profile_name()
-            count = 0
-            for m in messages:
-                if not isinstance(m, dict):
-                    continue
-                if not m.get("message_uid"):
-                    stamp_message_uid(m)
-                primary_append_message(
-                    session_id,
-                    role=str(m.get("role") or "user"),
-                    content=m.get("content"),
-                    message_uid=m.get("message_uid"),
-                    tool_name=m.get("tool_name"),
-                    tool_call_id=m.get("tool_call_id"),
-                    tool_calls=_parse_tool_calls(m.get("tool_calls")),
-                    token_count=m.get("token_count"),
-                    finish_reason=m.get("finish_reason"),
-                    timestamp=m.get("timestamp"),
-                    display_kind=m.get("display_kind"),
-                    display_metadata=m.get("display_metadata") if isinstance(m.get("display_metadata"), dict) else None,
-                    reasoning=m.get("reasoning"),
-                    reasoning_content=m.get("reasoning_content"),
-                    platform_message_id=m.get("platform_message_id") or m.get("message_id"),
-                    observed=bool(m.get("observed")),
-                    compressed_summary=bool(m.get("_compressed_summary")),
-                    profile_name=prof,
-                )
-                count += 1
-            return count
         if chunk_rows is not None and len(messages) > chunk_rows:
             tool_uid_index: dict[str, str] = {}
             for msg in messages:  # each chunk indexes only its own rows: pair results across chunk boundaries
@@ -614,39 +502,10 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
                     compression_lock_holder=compression_lock_holder, turn_lease_holder=turn_lease_holder,
                     turn_lease_ttl_seconds=turn_lease_ttl_seconds)
                 for start in range(0, len(messages), chunk_rows))
-        inserted = self._execute_transcript_write(lambda conn: self._append_messages_in_transaction(
+        return self._execute_transcript_write(lambda conn: self._append_messages_in_transaction(
             conn, session_id, messages, compression_lock_holder=compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds, reject_parked_turn=True),
             messages, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
-        if inserted > 0:
-            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_append_message
-
-            if is_aurora_sessions_enabled():
-                prof = self._aurora_profile_name()
-                for m in messages:
-                    if not isinstance(m, dict):
-                        continue
-                    sync_append_message(
-                        session_id,
-                        role=str(m.get("role") or "user"),
-                        content=m.get("content"),
-                        message_uid=m.get("message_uid"),
-                        tool_name=m.get("tool_name"),
-                        tool_call_id=m.get("tool_call_id"),
-                        tool_calls=_parse_tool_calls(m.get("tool_calls")),
-                        token_count=m.get("token_count"),
-                        finish_reason=m.get("finish_reason"),
-                        timestamp=m.get("timestamp"),
-                        display_kind=m.get("display_kind"),
-                        display_metadata=m.get("display_metadata") if isinstance(m.get("display_metadata"), dict) else None,
-                        reasoning=m.get("reasoning"),
-                        reasoning_content=m.get("reasoning_content"),
-                        platform_message_id=m.get("platform_message_id") or m.get("message_id"),
-                        observed=bool(m.get("observed")),
-                        compressed_summary=bool(m.get("_compressed_summary")),
-                        profile_name=prof,
-                    )
-        return inserted
 
     def _append_messages_in_transaction(self, conn, session_id, messages, *,
             compression_lock_holder=None, turn_lease_holder=None, turn_lease_ttl_seconds=300.0, reject_parked_turn=False):
@@ -704,8 +563,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         producer provenance survives without classifying by content at render time."""
         if not session_id or not content or not display_kind:
             return False
-        if getattr(self, "_aurora_primary", False):
-            return False
         def _do(conn):
             row = conn.execute("SELECT id FROM messages WHERE session_id = ? AND role = ? "
                 "AND content = ? AND active = 1 ORDER BY id DESC LIMIT 1",
@@ -729,8 +586,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         ``None`` for a row outside the session's visible resume lineage (see ``_reaction_row_query``)."""
         if not session_id or message_row_id is None:
             return None
-        if getattr(self, "_aurora_primary", False):
-            return []
         sql, params = self._reaction_row_query(session_id, message_row_id)
         def _do(conn):
             row = conn.execute(sql, params).fetchone()
@@ -754,8 +609,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         """Reaction list persisted on one message row (never ``None``)."""
         if not session_id or message_row_id is None:
             return []
-        if getattr(self, "_aurora_primary", False):
-            return []
         row = self._read_one(*self._reaction_row_query(session_id, message_row_id))
         return self._reaction_list(self._decode_display_metadata(row[0])) if row is not None else []
 
@@ -772,8 +625,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         NEXT user turn (never by rewriting the reacted message: cache-safe); ``seen`` makes it exactly once.
         Include compaction-archived history that remains visible, but exclude rewound/superseded rows."""
         if not session_id:
-            return []
-        if getattr(self, "_aurora_primary", False):
             return []
         lineage = self._resume_lineage_ids(session_id)
         def _do(conn):
@@ -809,16 +660,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         skips rows without plain-text content so "the latest message" never resolves to an invisible bubble."""
         if not session_id or role not in {"user", "assistant"} or offset < 0:
             return None
-        if getattr(self, "_aurora_primary", False):
-            msgs = self.get_messages(session_id, limit=max(50, int(offset) + 20), latest=True)
-            matched = []
-            for m in reversed(msgs):
-                if m.get("role") != role or not m.get("active", 1):
-                    continue
-                if require_text and not str(m.get("content") or "").strip():
-                    continue
-                matched.append(m.get("id"))
-            return int(matched[offset]) if offset < len(matched) and matched[offset] is not None else None
         text_filter = "AND content IS NOT NULL AND TRIM(content) != '' " if require_text else ""
         row = self._read_one("SELECT id FROM messages WHERE session_id = ? AND role = ? "
             f"AND active = 1 {text_filter}ORDER BY id DESC LIMIT 1 OFFSET ?",
@@ -829,9 +670,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         """Role of the newest active user/assistant/tool row, or ``None``. ``session_meta`` /
         ``system`` rows are transcript bookkeeping stripped before the model sees history, so
         they must not hide an open user tail from the failed-turn boundary check."""
-        if getattr(self, "_aurora_primary", False):
-            tail = self.latest_conversation_tail(session_id)
-            return tail["role"] if tail else None
         row = self._read_one(
             "SELECT role FROM messages WHERE session_id = ? AND active = 1 "
             "AND role NOT IN ('session_meta', 'system') ORDER BY id DESC LIMIT 1", (session_id,))
@@ -843,17 +681,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         ``session.resume``'s unanswered-message check before the transcript hydrates."""
         if not session_id:
             return None
-        if getattr(self, "_aurora_primary", False):
-            msgs = self.get_messages(session_id, limit=25, latest=True)
-            for m in reversed(msgs):
-                if m.get("active", 1) and m.get("role") not in ("session_meta", "system"):
-                    return {
-                        "id": m.get("id"),
-                        "role": m.get("role"),
-                        "content": m.get("content"),
-                        "display_kind": m.get("display_kind"),
-                    }
-            return None
         row = self._read_one(
             "SELECT id, role, content, display_kind FROM messages WHERE session_id = ? AND active = 1 "
             "AND role NOT IN ('session_meta', 'system') ORDER BY id DESC LIMIT 1", (session_id,))
@@ -864,12 +691,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
     def get_message_role(self, session_id: str, row_id: int) -> Optional[str]:
         """Role of the active message at *row_id* in *session_id*, or ``None``."""
         if not session_id:
-            return None
-        if getattr(self, "_aurora_primary", False):
-            msgs = self.get_messages(session_id)
-            for m in msgs:
-                if m.get("id") == int(row_id) and m.get("active", 1):
-                    return m.get("role")
             return None
         row = self._read_one("SELECT role FROM messages WHERE id = ? AND session_id = ? AND active = 1", (int(row_id), session_id))
         return row[0] if row else None
@@ -992,11 +813,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
             self.replace_messages_in_transaction(
                 conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
                 reject_active_turn_lease=reject_active_turn_lease)
-        if getattr(self, "_aurora_primary", False):
-            # Postgres primary mode: append any new messages idempotently via append_messages_batch.
-            if messages:
-                self.append_messages_batch(session_id, messages)
-            return
         self._execute_transcript_write(_do, messages)
 
     def replace_messages_in_transaction(self, conn, session_id: str, messages: list[dict[str, Any]], *,
@@ -1074,8 +890,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         (they pass ``active_only=True`` unconditionally — a probe can fail open or race a concurrent
         ``archive_and_compact``, #80216); kept for tests and diagnostics.
         """
-        if getattr(self, "_aurora_primary", False):
-            return any(not m.get("active", 1) for m in self.get_messages(session_id, include_inactive=True))
         return self._read_one(
             "SELECT 1 FROM messages WHERE session_id = ? AND active = 0 LIMIT 1", (session_id,)) is not None
 
@@ -1084,9 +898,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         arrived concurrently and must survive compaction verbatim."""
         if not session_id:
             return 0
-        if getattr(self, "_aurora_primary", False):
-            msgs = self.get_messages(session_id, limit=1, latest=True)
-            return int(msgs[-1]["id"]) if msgs and msgs[-1].get("id") is not None else 0
         return int(self._read_one(
             "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ? AND active = 1", (session_id,))[0])
 
@@ -1304,8 +1115,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
     def set_user_message_content(self, session_id: str, row_id: int, content: Any,
                                  display_metadata: Optional[dict[str, Any]] = None) -> int:
         """Rewrite one active user row, merge-patching display metadata and clearing its API sidecar."""
-        if getattr(self, "_aurora_primary", False):
-            return 0
         from hermes_state_message_content import set_user_message_content
         return set_user_message_content(self, session_id, row_id, content, display_metadata)
 
@@ -1316,8 +1125,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         early row active would put two user rows before that reply and the alternation repair would
         glue the two turns into one. The durable row is preserved (inactive), never deleted."""
         if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-            return 0
-        if getattr(self, "_aurora_primary", False):
             return 0
         return self._write_rowcount(
             "UPDATE messages SET active = 0 WHERE id = ? AND session_id = ?",
@@ -1330,12 +1137,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         A caller holding a row id across a compaction (the queued-prompt envelope) re-resolves it here
         before deactivating or rewriting the row (#123675)."""
         if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-            return None
-        if getattr(self, "_aurora_primary", False):
-            msgs = self.get_messages(session_id)
-            for m in msgs:
-                if m.get("id") == int(row_id) and m.get("active", 1):
-                    return int(row_id)
             return None
         origin = self._read_one("SELECT active FROM messages WHERE id = ? AND session_id = ?", (row_id, session_id))
         if origin is None:
@@ -1357,8 +1158,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         deleted — the same contract as :meth:`deactivate_message`, keyed by class instead of by id.
         """
         if not session_id or not display_kind:
-            return 0
-        if getattr(self, "_aurora_primary", False):
             return 0
         return self._write_rowcount(
             "UPDATE messages SET active = 0 WHERE session_id = ? AND display_kind = ? AND active = 1",
@@ -1621,9 +1420,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         """Rows a display read of this segment paints: one per ``display_order`` group of
         ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
         backfills them), so the count is zero exactly when the read paints nothing."""
-        if getattr(self, "_aurora_primary", False):
-            sess = self.get_session(session_id)
-            return int(sess.get("message_count") or 0) if sess else 0
         row = self._read_one(
             "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE session_id = ?"
             f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
@@ -1702,20 +1498,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
             raise ValueError("after_id is incompatible with include_compacted (deduped display reads use offset paging)")
         if after_id is not None and include_ancestors:
             raise ValueError("after_id is incompatible with include_ancestors (merged-lineage reads use offset paging)")
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli import aurora_sessions
-
-            res = aurora_sessions.get_messages(
-                session_id,
-                profile_name=self._aurora_profile_name(),
-                limit=500 if limit is None else limit,
-                offset=offset,
-                order="latest" if latest else "oldest",
-                after_id=after_id,
-                channel="all",
-                include_ancestors=include_ancestors,
-            )
-            return list(res["messages"]) if res is not None else []
         active_clause = self._active_clause(include_inactive, include_compacted)
         # Ancestor expansion uses the resume lineage (explicit /branch copies stay single-session).
         session_ids = self._resume_lineage_ids(session_id) if include_ancestors else [session_id]
@@ -1765,13 +1547,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
     def find_pr_url_messages(self, session_ids: list[str]) -> list[dict[str, Any]]:
         """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
         ids = [s for s in session_ids if s]
-        if getattr(self, "_aurora_primary", False):
-            out: list[dict[str, Any]] = []
-            for sid in ids:
-                for m in self.get_messages(sid, limit=500):
-                    if m.get("role") == "tool" and "/pull/" in str(m.get("content") or ""):
-                        out.append({"session_id": sid, "content": m.get("content")})
-            return out
         chunks = (ids[start : start + 900] for start in range(0, len(ids), 900))  # SQLite's bound-variable ceiling.
         return [{"session_id": row[0], "content": row[1]} for chunk in chunks for row in self._read_all(
                 f"""SELECT session_id, content FROM messages
@@ -1784,29 +1559,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         """Up to *window* messages either side of an anchor id (ascending). ``messages_before``/``_after`` count
         strictly around the anchor (fewer than *window* = session boundary). Empty for a foreign anchor."""
         window = max(window, 0)
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli import aurora_sessions as _aurora
-
-            data = _aurora.get_session_messages_around(
-                session_id,
-                row_id=int(around_message_id),
-                limit=max(1, window * 2 + 1),
-                profile_name=self._aurora_profile_name(),
-            )
-            if not data:
-                return {"window": [], "messages_before": 0, "messages_after": 0}
-            msgs = list(data.get("messages") or [])
-            anchor_idx = next((i for i, m in enumerate(msgs) if int(m.get("id") or 0) == int(around_message_id)), None)
-            if anchor_idx is None:
-                return {"window": [], "messages_before": 0, "messages_after": 0}
-            lo = max(0, anchor_idx - window)
-            hi = min(len(msgs), anchor_idx + window + 1)
-            sliced = msgs[lo:hi]
-            return {
-                "window": sliced,
-                "messages_before": anchor_idx - lo,
-                "messages_after": (hi - 1) - anchor_idx,
-            }
         with self._read_ctx() as conn:
             if not conn.execute("SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
                                 (around_message_id, session_id)).fetchone():
@@ -1839,32 +1591,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
             session_id = self.get_compression_tip(session_id) or session_id
         except Exception:
             pass
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli import aurora_sessions as _aurora
-
-            current = session_id
-            seen = {current}
-            best = None
-            for _ in range(32):
-                sess = self.get_session(current)
-                if sess and int(sess.get("message_count") or 0) > 0:
-                    best = current
-                children = _aurora.list_child_sessions(current, profile_name=self._aurora_profile_name())
-                valid = [
-                    c for c in children
-                    if not self._is_explicit_fork_child_row(c, include_reset=True)
-                    and not c.get("is_internal_child")
-                    and (c.get("source") or "") not in ("tool", "subagent")
-                ]
-                if not valid:
-                    break
-                valid.sort(key=lambda c: (float(c.get("started_at") or 0.0), str(c.get("id") or "")), reverse=True)
-                nxt = str(valid[0].get("id") or "")
-                if not nxt or nxt in seen:
-                    break
-                current = nxt
-                seen.add(current)
-            return best if best is not None else session_id
         with self._read_ctx() as conn:
             current = session_id
             seen = {current}
@@ -1896,41 +1622,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         ignored) with the ``compacted`` column, plus the removed rows' identities for ``drop_removed``.
 
         Storage interface: port as ``conversation_rows`` (``with_compacted`` reads ``display_set``)."""
-        if getattr(self, "_aurora_primary", False):
-            from hermes_cli import aurora_sessions as _aurora
-
-            rows: list[dict[str, Any]] = []
-            only_active = (not with_compacted) and ("active = 1" in (active_clause or ""))
-            for sid in session_ids:
-                if not sid:
-                    continue
-                offset = 0
-                page_limit = 2000
-                while True:
-                    data = _aurora.get_messages(
-                        sid,
-                        profile_name=self._aurora_profile_name(),
-                        limit=page_limit,
-                        offset=offset,
-                        order="oldest",
-                        include_ancestors=False,
-                    )
-                    if not data:
-                        break
-                    batch = data.get("messages") or ()
-                    for raw_msg in batch:
-                        row = _aurora.aurora_message_to_conversation_row(raw_msg, session_id=sid)
-                        if with_compacted:
-                            if not (row["active"] or row["compacted"]):
-                                continue
-                        elif only_active and not row["active"]:
-                            continue
-                        rows.append(row)
-                    if len(batch) < page_limit:
-                        break
-                    offset += len(batch)
-            rows.sort(key=lambda r: int(r.get("id") or 0))
-            return rows
         sql = (f"SELECT {'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
                f"{self._CONVERSATION_ROW_COLUMNS} "
                f"FROM messages WHERE session_id IN ({_placeholders(session_ids)})"
@@ -1963,19 +1654,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         rewind, undo, compaction or rewrite moves it, so a payload derived from the transcript can be
         reused while it holds."""
         ids = self._resume_lineage_ids(session_id) if include_ancestors else [session_id]
-        if getattr(self, "_aurora_primary", False):
-            total_count = 0
-            max_id = 0
-            rev_sum = 0
-            for sid in ids:
-                sess = self.get_session(sid)
-                if sess:
-                    total_count += int(sess.get("message_count") or 0)
-                    rev_sum += int(sess.get("transcript_revision") or 0)
-                tail = self.get_messages(sid, limit=1, latest=True)
-                if tail and tail[-1].get("id") is not None:
-                    max_id = max(max_id, int(tail[-1]["id"]))
-            return (tuple(ids), total_count, max_id, rev_sum)
         marks = _placeholders(ids)
         row = self._read_one(
             f"SELECT COUNT(*), COALESCE(MAX(id), 0), (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions"
@@ -2162,13 +1840,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
     def get_resume_message_count(self, session_id: str, *, tip_only: bool = False) -> int:
         """Count the rows a resume would materialize (see ``_resume_count_scope``)."""
         session_ids, active_clause = self._resume_count_scope(session_id, tip_only)
-        if getattr(self, "_aurora_primary", False):
-            total = 0
-            for sid in session_ids:
-                sess = self.get_session(sid)
-                if sess:
-                    total += int(sess.get("message_count") or 0)
-            return total
         return int(self._read_one(
             f"SELECT COUNT(*) FROM messages WHERE session_id IN ({_placeholders(session_ids)}) AND {active_clause}",
             tuple(session_ids))[0])
@@ -2184,12 +1855,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
             raise ValueError("max_messages must be non-negative")
         if max_messages == 0:
             return 0
-        if getattr(self, "_aurora_primary", False):
-            message_count = self.get_resume_message_count(session_id, tip_only=tip_only)
-            if message_count > max_messages:
-                raise SessionResumeTooLargeError(
-                    message_count, max_messages, scope="in its tip segment" if tip_only else "across its lineage")
-            return message_count
         session_ids, active_clause = self._resume_count_scope(session_id, tip_only)
         message_count = int(self._read_one("SELECT COUNT(*) FROM ("
             f"SELECT 1 FROM messages WHERE session_id IN ({_placeholders(session_ids)}) "
@@ -2268,8 +1933,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
     # =========================================================================
     def get_active_message_ids(self, session_id: str) -> list[int]:
         """Ordered physical active ids for rewind CAS checks (includes legacy harness rows projections omit)."""
-        if getattr(self, "_aurora_primary", False):
-            return [int(m["id"]) for m in self.get_messages(session_id) if m.get("active", 1) and m.get("id") is not None]
         return [int(row[0]) for row in self._read_all(_ACTIVE_IDS_SQL, (session_id,))]
 
     @staticmethod
@@ -2328,25 +1991,11 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
 
     def message_count(self, session_id: str | None = None) -> int:
         """Count messages, optionally for a specific session."""
-        if getattr(self, "_aurora_primary", False):
-            if session_id:
-                sess = self.get_session(session_id)
-                return int(sess.get("message_count") or 0) if sess else 0
-            from hermes_cli import aurora_sessions as _aurora
-
-            stats = _aurora.get_session_stats(profile_name=self._aurora_profile_name())
-            return int(stats.get("messages") or 0)
         sql = "SELECT COUNT(*) FROM messages" + (" WHERE session_id = ?" if session_id else "")
         return self._read_one(sql, (session_id,) if session_id else ())[0]
 
     def has_gateway_input_owner(self, session_id: str, owner: str) -> bool:
         """Probe the accepted-input marker without allocating message bodies or archives."""
-        if getattr(self, "_aurora_primary", False):
-            for m in self.get_messages(session_id, limit=50, latest=True):
-                meta = m.get("display_metadata")
-                if isinstance(meta, dict) and meta.get("gateway_input_owner") == owner:
-                    return True
-            return False
         return self._read_one(
             "SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' "
             "AND observed = 0 AND (active = 1 OR compacted = 1) "
@@ -2361,11 +2010,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         transient-failure dedupe guard (#47237) to skip re-persisting a user message that was already saved
         on a prior retry of the same inbound platform message.
         """
-        if getattr(self, "_aurora_primary", False):
-            for m in self.get_messages(session_id, limit=100, latest=True):
-                if m.get("platform_message_id") == platform_message_id:
-                    return True
-            return False
         return self._read_one(
             "SELECT 1 FROM messages WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
             (session_id, platform_message_id)) is not None
@@ -2378,26 +2022,17 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         if session.get("source") == "tool":
             return True
         cfg = session.get("model_config")
-        if isinstance(cfg, str):
-            try:
-                cfg = json.loads(cfg)
-            except json.JSONDecodeError:
-                cfg = None
-        meta = session.get("metadata")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta)
-            except json.JSONDecodeError:
-                meta = None
-        if not isinstance(cfg, dict):
-            cfg = meta.get("model_config") if isinstance(meta, dict) and isinstance(meta.get("model_config"), dict) else {}
-        markers = [cfg.get("_branched_from"), cfg.get("_delegate_from")]
-        if isinstance(meta, dict):
-            markers.extend((meta.get("_branched_from"), meta.get("_delegate_from")))
-        if include_reset:
-            markers.append(cfg.get("_reset_from"))
-            if isinstance(meta, dict):
-                markers.append(meta.get("_reset_from"))
+        def _load_dict(val: Any) -> dict[str, Any]:
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except json.JSONDecodeError:
+                    return {}
+            return val if isinstance(val, dict) else {}
+        meta = _load_dict(session.get("metadata"))
+        cfg = _load_dict(cfg) or (meta.get("model_config") if isinstance(meta.get("model_config"), dict) else {})
+        keys = ("_branched_from", "_delegate_from", "_reset_from") if include_reset else ("_branched_from", "_delegate_from")
+        markers = [d.get(k) for d in (cfg, meta) for k in keys]
         parent_id = session.get("parent_session_id")
         return parent_id in markers if parent_id else any(m is not None for m in markers)
 
@@ -2418,8 +2053,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         prompt-cache bucket, never crosses an identity)."""
         if not session_key or not source:
             return None
-        if getattr(self, "_aurora_primary", False):
-            return None
         row = self._read_one(
             "SELECT generation FROM conversation_generations WHERE source = ? AND session_key = ?",
             (source, session_key))
@@ -2428,8 +2061,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
 
     def clear_messages(self, session_id: str) -> None:
         """Delete all messages for a session and reset its counters."""
-        if getattr(self, "_aurora_primary", False):
-            return
         def _do(conn):
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute(_RESET_COUNTERS_SQL, (session_id,))

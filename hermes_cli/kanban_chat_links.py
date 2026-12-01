@@ -275,7 +275,7 @@ def _compressed_away(rows: list[dict[str, Any]], want: dict[str, dict[str, Any]]
                 try:
                     desc = get_latest_descendant(sid, profile_name=prof_name)
                     tip = desc.get("session_id") if isinstance(desc, dict) else desc
-                except Exception:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                     chat_key.degrade()
                     continue
                 if tip and tip != sid and tip in linked[(r["task_id"], r["chat_profile"])]:

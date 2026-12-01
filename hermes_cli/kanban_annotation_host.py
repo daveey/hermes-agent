@@ -86,9 +86,8 @@ def enabled() -> bool:
 
         if _ak.is_primary() or _ak.is_enabled():
             return False
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return False
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        log.debug("aurora_kanban check failed in kanban_annotation_host.enabled", exc_info=True)
     return _disk.enabled() and os.environ.get(KILL_SWITCH_ENV, "").strip() != "0"
 
 

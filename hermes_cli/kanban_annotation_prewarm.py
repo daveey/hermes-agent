@@ -78,9 +78,8 @@ def _prewarm_annotation() -> bool:
 
         if _ak.is_primary() or _ak.is_enabled():
             return True
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return True
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        log.debug("aurora_kanban check failed during annotation prewarm", exc_info=True)
     try:
         from hermes_cli import kanban_session_activity as ksa
 

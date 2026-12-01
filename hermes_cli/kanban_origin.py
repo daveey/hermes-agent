@@ -92,8 +92,8 @@ def _aurora_kanban_enabled() -> bool:
         from hermes_cli import aurora_kanban as _ak
 
         return bool(_ak.is_primary() or _ak.is_enabled())
-    except Exception:
-        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return False
 
 
 def _hub_db() -> Optional[Path]:

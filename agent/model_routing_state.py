@@ -30,7 +30,7 @@ def _read_env_file(path: Path) -> dict[str, str]:
         return cached[1]
     parsed: dict[str, str] = {}
     try:
-        with path.open("r", encoding="utf-8") as fh:
+        with path.open("r", encoding="utf-8-sig") as fh:
             for line in fh:
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
@@ -53,7 +53,7 @@ def _is_live_hermes_path(path: Path) -> tuple[bool, str]:
     env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
         roots.append(Path(env_home).expanduser().resolve())
-    default_home = (Path.home() / ".hermes").resolve()
+    default_home = (Path.home() / ".hermes").resolve()  # health: allow HX001 -- checks default ~/.hermes root alongside HERMES_HOME
     if default_home not in roots:
         roots.append(default_home)
     for root in roots:
@@ -70,25 +70,25 @@ def _is_live_hermes_path(path: Path) -> tuple[bool, str]:
 
 def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
     """Return (cp_url, token, namespace) when Postgres CP routing store should be used."""
-    explicit_off = os.environ.get("HERMES_AURORA_MODEL_ROUTING", "").strip().lower()
+    explicit_off = os.environ.get("HERMES_AURORA_MODEL_ROUTING", "").strip().lower()  # health: allow HX002 -- Aurora Postgres routing store cutover flag
     if explicit_off in _FALSY:
         return None
     force = (
         explicit_off in _TRUTHY
-        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY
+        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY  # health: allow HX002 -- Aurora Postgres stores force override for tests/ops
     )
     is_live, namespace = _is_live_hermes_path(path)
     if not force and not is_live:
         return None
-    custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
+    custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()  # health: allow HX002 -- Aurora Postgres routing store namespace override
     if custom_ns:
         namespace = custom_ns
 
-    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
+    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()  # health: allow HX001 -- resolves root dir holding .env and aurora-cp.env
     dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
     primary_raw = (
-        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
-        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
+        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()  # health: allow HX002 -- Aurora primary store cutover mode flag
+        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()  # health: allow HX002 -- Aurora auxiliary stores cutover mode flag
         or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
         or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
     )
@@ -96,14 +96,14 @@ def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
         return None
 
     cp_url = (
-        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        os.environ.get("HERMES_AURORA_CP_URL", "").strip()  # health: allow HX002 -- Aurora control-plane endpoint URL
         or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
         or _DEFAULT_CP_URL
     ).rstrip("/")
     token = (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
-        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
+        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()  # health: allow HX002 -- Aurora control-plane auth token
+        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()  # health: allow HX002 -- control-plane API auth token alias
+        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()  # health: allow HX002 -- legacy control-plane auth token alias
     )
     if not token:
         cp_env = _read_env_file(hermes_root / "aurora-cp.env")
@@ -131,7 +131,7 @@ def _cp_post(base_url: str, token: str, endpoint: str, payload: dict, timeout: f
         try:
             body = json.loads(exc.read().decode("utf-8"))
             detail = body.get("detail", "")
-        except Exception:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
             detail = str(exc)
         raise _CPHTTPError(exc.code, detail) from exc
 

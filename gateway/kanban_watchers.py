@@ -152,8 +152,8 @@ class GatewayKanbanWatchersMixin:
             if _ak.is_enabled():
                 logger.info("kanban notifier: disabled (HERMES_AURORA_KANBAN=1)")
                 return
-        except Exception:
-            pass
+        except (ImportError, RuntimeError):
+            logger.debug("kanban notifier: aurora_kanban check skipped", exc_info=True)
 
         from gateway.config import Platform as _Platform
         try:
@@ -556,8 +556,8 @@ class GatewayKanbanWatchersMixin:
             if _ak.is_enabled():
                 logger.info("kanban sync watcher: disabled (HERMES_AURORA_KANBAN=1)")
                 return
-        except Exception:
-            pass
+        except (ImportError, RuntimeError):
+            logger.debug("kanban sync watcher: aurora_kanban check skipped", exc_info=True)
         from hermes_cli import kanban_db_sync as _sync
         if not _sync.sync_enabled():
             return

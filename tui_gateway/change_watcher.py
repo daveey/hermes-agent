@@ -295,7 +295,8 @@ def _session_db_content_sig(db_path: Path):
                     for r in rows
                 ),
             )
-        except Exception:
+        except (RuntimeError, OSError, ValueError, TypeError):
+            logger.debug("aurora session sig failed profile=%s", profile, exc_info=True)
             return None
     from tui_gateway import watch_store
 

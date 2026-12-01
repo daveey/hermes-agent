@@ -247,6 +247,16 @@ def _last_assistant_text(conn: sqlite3.Connection, ids: list[str]) -> str:
     return str(hit[0]) if hit and hit[0] else ""
 
 
+def _last_assistant_text_aurora(sids: Iterable[str], get_messages) -> str:
+    for sid in sids:
+        res = get_messages(sid, limit=20)
+        msgs = (res or {}).get("messages") or []
+        for m in reversed(msgs):
+            if m.get("role") == "assistant" and (m.get("content") or "").strip():
+                return str(m.get("content"))
+    return ""
+
+
 def _row_prs(rows: Iterable[dict[str, Any]]) -> dict[int, list[tuple[str, str, int]]]:
     """PR keys per row (by list position), reading only rows that changed."""
     out: dict[int, list[tuple[str, str, int]]] = {}
@@ -266,21 +276,11 @@ def _row_prs(rows: Iterable[dict[str, Any]]) -> dict[int, list[tuple[str, str, i
             pending.setdefault(path, []).append((i, row, sig))
     from hermes_cli.aurora_sessions import get_messages, is_aurora_primary_enabled
     if is_aurora_primary_enabled():
-        for path, items in pending.items():
+        for _path, items in pending.items():
             for i, row, sig in items:
                 try:
-                    last_text = ""
-                    for sid in _row_ids(row):
-                        res = get_messages(sid, limit=20)
-                        msgs = (res or {}).get("messages") or []
-                        for m in reversed(msgs):
-                            if m.get("role") == "assistant" and (m.get("content") or "").strip():
-                                last_text = str(m.get("content"))
-                                break
-                        if last_text:
-                            break
-                    keys = pr_keys(last_text)
-                except Exception:
+                    keys = pr_keys(_last_assistant_text_aurora(_row_ids(row), get_messages))
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                     continue
                 with _lock:
                     _msg_cache[str(row["id"])] = (sig, keys)

@@ -178,7 +178,7 @@ def profile_sessions(candidates: set[str]) -> set[str]:
                 rows = (res or {}).get("sessions") or []
                 known = {str(r.get("id")) for r in rows if r.get("id")}
                 found.update(sid for sid in ids if sid in known)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                 return found & set(candidates)
             checked.update(ids)
             stats["session_reads"] += 1

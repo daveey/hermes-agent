@@ -157,15 +157,15 @@ def _resolve_aurora_flags(
 
     if aurora_primary is not None:
         primary_on = bool(aurora_primary)
-    elif environ.get("HERMES_AURORA_PRIMARY", "").strip() != "":
-        primary_on = _is_truthy(environ.get("HERMES_AURORA_PRIMARY"))
+    elif (raw_primary := environ.get("HERMES_AURORA_PRIMARY", "")).strip() != "":  # health: allow HX002 -- inspect candidate process Aurora deployment env flags
+        primary_on = _is_truthy(raw_primary)
     else:
         primary_on = _is_truthy(_from_proc("HERMES_AURORA_PRIMARY"))
 
     if aurora_kanban is not None:
         kanban_on = bool(aurora_kanban)
-    elif environ.get("HERMES_AURORA_KANBAN", "").strip() != "":
-        kanban_on = _is_truthy(environ.get("HERMES_AURORA_KANBAN"))
+    elif (raw_kanban := environ.get("HERMES_AURORA_KANBAN", "")).strip() != "":  # health: allow HX002 -- inspect candidate process Aurora deployment env flags
+        kanban_on = _is_truthy(raw_kanban)
     elif primary_on:
         kanban_on = True
     else:
@@ -550,6 +550,39 @@ def _check_no_empty_red_sessions(
     )
 
 
+def _validate_external_card_eta(
+    sid: str,
+    idx: int,
+    entry: Any,
+    failures: list[str],
+) -> None:
+    if not isinstance(entry, dict):
+        failures.append(
+            f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}] is not an object"
+        )
+        return
+    eta = entry.get("eta")
+    if eta is None:
+        return
+    if not isinstance(eta, dict):
+        failures.append(
+            f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta is not an object"
+        )
+        return
+    wk = eta.get("wait_kind")
+    if wk not in VALID_WAIT_KINDS:
+        failures.append(
+            f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta "
+            f"has invalid wait_kind={wk!r}"
+        )
+    ws = eta.get("waited_since")
+    if not _is_positive_finite(ws):
+        failures.append(
+            f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta "
+            f"has invalid waited_since={ws!r}"
+        )
+
+
 def _check_timers_and_eta(
     *,
     sessions: Optional[Sequence[dict[str, Any]]],
@@ -603,31 +636,7 @@ def _check_timers_and_eta(
             elif len(ext_cards) > 0:
                 external_checked += 1
                 for idx, entry in enumerate(ext_cards):
-                    if not isinstance(entry, dict):
-                        failures.append(
-                            f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}] is not an object"
-                        )
-                        continue
-                    eta = entry.get("eta")
-                    if eta is not None:
-                        if not isinstance(eta, dict):
-                            failures.append(
-                                f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta "
-                                f"is not an object"
-                            )
-                        else:
-                            wk = eta.get("wait_kind")
-                            if wk not in VALID_WAIT_KINDS:
-                                failures.append(
-                                    f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta "
-                                    f"has invalid wait_kind={wk!r}"
-                                )
-                            ws = eta.get("waited_since")
-                            if not _is_positive_finite(ws):
-                                failures.append(
-                                    f"timers_and_eta_invariants: session {sid} kanban_external_cards[{idx}].eta "
-                                    f"has invalid waited_since={ws!r}"
-                                )
+                    _validate_external_card_eta(sid, idx, entry, failures)
 
                 ext_down = _int_or_zero(row.get("kanban_external_down"))
                 muted = bool(row.get("muted"))

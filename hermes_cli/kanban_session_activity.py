@@ -133,19 +133,19 @@ def _origin_scope() -> tuple[str, ...]:
 def _aurora_kanban_enabled() -> bool:
     try:
         from hermes_cli import aurora_kanban as _ak
-
         return bool(_ak.is_primary() or _ak.is_enabled())
-    except Exception:
-        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        _log.debug("aurora_kanban availability check failed", exc_info=True)
+        return False
 
 
 def _aurora_primary_enabled() -> bool:
     try:
         from hermes_cli import aurora_kanban as _ak
-
         return bool(_ak.is_primary())
-    except Exception:
-        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        _log.debug("aurora_kanban primary check failed", exc_info=True)
+        return False
 
 
 def _board_db_paths() -> list[Path]:
@@ -1881,7 +1881,7 @@ def annotate_kanban_activity(rows: list[dict[str, Any]], *, display: bool = Fals
         from hermes_cli import aurora_kanban as _ak
         if _ak.is_enabled() or aurora_primary:
             return _ak.annotate_kanban_activity_aurora(rows)
-    except Exception:
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError, TypeError, KeyError):
         if aurora_primary:
             _log.error(
                 "aurora_kanban annotate_kanban_activity failed under HERMES_AURORA_PRIMARY=1; "

@@ -138,6 +138,40 @@ function stripeGlyphs(
   return { doneWatch, glyph: listed || doneCron || doneWatch, mainGlyph }
 }
 
+function resolveStripeTip(
+  session: SessionInfo,
+  statusStripe: SessionStatusStripe,
+  outcomeKind: string | undefined,
+  pausedIds: readonly string[],
+  needsYouTip: string | null,
+  nowSeconds: number,
+  rowStrings: ReturnType<typeof useI18n>['t']['sidebar']['row']
+): string | null {
+  if (statusStripe === 'stuck' && stuckOnPausedQueue(session.id, pausedIds, $sessions.get())) {
+    return rowStrings.pausedQueue
+  }
+
+  if (outcomeKind) {
+    return outcomeTooltip(session.outcome, rowStrings)
+  }
+
+  if (statusStripe === 'stuck' && needsYouTip !== null) {
+    return needsYouTip || rowStrings.outcomeDecision
+  }
+
+  if (statusStripe === 'blocked') {
+    return rowStrings.outcomeMuted
+  }
+
+  return sessionExternalStripeTip(session, statusStripe, nowSeconds)
+}
+
+function stripeDeployStyle(session: SessionInfo, statusStripe: SessionStatusStripe): CSSProperties | undefined {
+  return statusStripe === 'external' && allDeployWaits(session)
+    ? ({ '--session-status-color': DEPLOY_COLOUR } as CSSProperties)
+    : undefined
+}
+
 /** [daveey] The stripe itself, with the stored outcome's explanation on hover: the summary, the open questions, what
  *  it waits on, or why it is unresolved. */
 export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }: SessionRowStatusStripeProps) {
@@ -152,18 +186,7 @@ export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }
   }
 
   const outcomeKind = outcomePainted ? session.outcome?.kind : undefined
-  const pausedQueue = statusStripe === 'stuck' && stuckOnPausedQueue(session.id, pausedIds, $sessions.get())
-
-  const tipText = pausedQueue
-    ? t.sidebar.row.pausedQueue
-    : outcomeKind
-      ? outcomeTooltip(session.outcome, t.sidebar.row)
-      : statusStripe === 'stuck' && needsYouTip !== null
-        ? needsYouTip || t.sidebar.row.outcomeDecision
-        : statusStripe === 'blocked'
-          ? t.sidebar.row.outcomeMuted
-          : sessionExternalStripeTip(session, statusStripe, nowSeconds)
-
+  const tipText = resolveStripeTip(session, statusStripe, outcomeKind, pausedIds, needsYouTip, nowSeconds, t.sidebar.row)
   const unknownCloud = unknownExternalCloud(session, statusStripe, nowSeconds)
 
   const { doneWatch, glyph, mainGlyph } = stripeGlyphs(
@@ -190,11 +213,7 @@ export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }
         data-slot="session-status-stripe"
         data-status-stripe={statusStripe}
         role={tipText ? 'img' : undefined}
-        style={
-          statusStripe === 'external' && allDeployWaits(session)
-            ? ({ '--session-status-color': DEPLOY_COLOUR } as CSSProperties)
-            : undefined
-        }
+        style={stripeDeployStyle(session, statusStripe)}
       >
         {/* `periodic`: a live cron job, it recurs so it is never "done". `waiting`: open kanban cards hold it — the
             card glyph (amber when `stalled`). A finished chat's cron keeps the loop glyph, in the green of `done`.

@@ -68,7 +68,7 @@ def _children(path, now, parents):
                         and float(s.get("started_at") or 0) >= cutoff
                     )
                 ]
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                 rows = None
             _cache[key] = (mono + 3, rows)
             _cache.move_to_end(key)

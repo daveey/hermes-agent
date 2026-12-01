@@ -550,9 +550,8 @@ def ensure_holder(role: str) -> None:
 
         if _ak.is_primary() or _ak.is_enabled():
             return
-    except Exception:
-        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
-            return
+    except (ImportError, RuntimeError):
+        logger.debug("aurora_kanban check skipped in ensure_holder", exc_info=True)
     try:
         if os.path.realpath(get_hermes_home()) != os.path.realpath(get_default_hermes_root()):
             return
