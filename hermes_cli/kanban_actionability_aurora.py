@@ -263,6 +263,11 @@ def facts(card: dict, *, deps: list[dict], deps_unknown: bool, now: int) -> dict
             out['run'] = {'status': 'running', 'ended_at': None}
     if deps_unknown:
         out['unknown'] = True
+    from hermes_cli.kanban_actionability_aurora_record import recorded
+    contract = recorded(card)  # an owner-recorded obligation still bound to this park [daveey]
+    if contract:
+        out['deadline_at'] = max(out.get('deadline_at') or 0, contract['deadline_at'])
+        out['source_refs'].append(f"aurora:/v1/cards/{card['id']}#actionability_contract={contract['op_id']}")
     return out
 
 

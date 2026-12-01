@@ -401,13 +401,14 @@ def test_summary_blocker_is_unknown_without_a_recorded_blocker(adapter):
     assert row['summary']['blocker'] == 'UNKNOWN'
 
 
-def test_record_actionability_refuses_under_aurora(adapter, board_home, monkeypatch, capsys, tmp_path):
+def test_record_actionability_under_aurora_never_opens_legacy_board(adapter, board_home, monkeypatch, capsys,
+                                                                      tmp_path):
     from hermes_cli import kanban_actionability_recovery_cli as rec
     monkeypatch.setattr(aurora, 'client_if_enabled', lambda: object())
-    monkeypatch.setattr(rec, '_connection', lambda: pytest.fail('refusal opened the legacy board'))
+    monkeypatch.setattr(rec, '_connection', lambda: pytest.fail('Aurora request opened the legacy board'))
     args = argparse.Namespace(operation='preview', request_file=str(tmp_path / 'missing.json'))
-    assert rec.command(args) == 2
-    assert 'Nothing was written' in capsys.readouterr().err
+    assert rec.command(args) == 1
+    assert 'record-actionability' in capsys.readouterr().err
 
 
 def test_record_actionability_refuses_when_adapter_missing(board_home, monkeypatch, capsys, tmp_path):

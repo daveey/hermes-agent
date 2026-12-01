@@ -42,20 +42,40 @@ def _request(args):
     return data
 
 
+def _aurora_command(args, client):
+    """Aurora is canonical: the same request JSON, recorded into the card's control-plane metadata. [daveey]"""
+    from hermes_cli import kanban_actionability_aurora_record as record
+    try:
+        data = _request(args)
+        if args.operation == 'preview':
+            task_id = data.pop('task_id')
+            result = record.preview(client, task_id, **data)
+        else:
+            method = record.apply if args.operation == 'apply' else record.escalate
+            result = method(client, data['op_id'], data['request_sha256'])
+    except PermissionError as exc:
+        print(f'kanban record-actionability: refused: {exc}', file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        # RuntimeError covers AuroraKanbanError (HTTP/transport). Nothing is retried implicitly.
+        print(f'kanban record-actionability: {exc}', file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True, ensure_ascii=False))
+    return 0
+
+
 def command(args):
     """No lifecycle init/refresh, automatic deadline policy or implicit application."""
     from hermes_cli import kanban_actionability_aurora as aurora
     try:
-        aurora_board = aurora.client_if_enabled() is not None
+        client = aurora.client_if_enabled()
     except aurora.AuroraCensusError as exc:
-        aurora_board, reason = True, str(exc)
-    else:
-        reason = 'Aurora is the canonical board'
-    if aurora_board:
         # Obligations recorded into the legacy board would describe non-canonical cards. [daveey]
-        print(f'kanban record-actionability: refused: {reason}; the legacy SQLite board is not canonical and '
-              'Aurora has no recorded-obligation endpoint. Nothing was written.', file=sys.stderr)
+        print(f'kanban record-actionability: refused: {exc}; the legacy SQLite board is not canonical. '
+              'Nothing was written.', file=sys.stderr)
         return 2
+    if client is not None:
+        return _aurora_command(args, client)
     from hermes_cli import kanban_db_sync as sync
     from hermes_cli.kanban_sync_client import HubError, Resync, SyncUnavailable
     try:
