@@ -1111,6 +1111,10 @@ def create_card_from_fields(
     owning_session_id: str | None = None,
     depends_on: list[str] | None = None,
     idempotency_key: str | None = None,
+    block_kind: str | None = None,
+    blocking_question: str | None = None,
+    blocking_choices: list[dict[str, Any]] | None = None,
+    human_request: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
     client: AuroraKanbanClient | None = None,
 ) -> dict[str, Any]:
@@ -1118,6 +1122,8 @@ def create_card_from_fields(
     cli = client or AuroraKanbanClient()
     meta = dict(metadata or {})
     meta.setdefault("aurora_native", True)
+    if isinstance(human_request, Mapping) and human_request:
+        meta["human_request"] = dict(human_request)
     payload: dict[str, Any] = {
         "title": title.strip(),
         "body": body or "",
@@ -1139,6 +1145,14 @@ def create_card_from_fields(
         "idempotency_key": idempotency_key,
         "metadata": meta,
     }
+    if block_kind is not None:
+        payload["block_kind"] = block_kind
+    if blocking_question is not None:
+        payload["blocking_question"] = blocking_question
+    if blocking_choices:
+        payload["blocking_choices"] = list(blocking_choices)
+    if isinstance(human_request, Mapping) and human_request:
+        payload["human_request"] = dict(human_request)
     resp = cli.create_card(payload)
     card = resp.get("card") or {}
     return {
@@ -1766,6 +1780,13 @@ def try_tool_dispatch(
             create_meta = dict(a.get("metadata") or {}) if isinstance(a.get("metadata"), Mapping) else {}
             if create_hr is not None:
                 create_meta["human_request"] = create_hr
+            create_choices = _extract_choices_from_hr(a.get("choices") or a.get("blocking_choices"), create_hr)
+            create_bk: str | None = None
+            create_bq: str | None = None
+            if status == "blocked":
+                create_bk = str(a.get("block_kind") or a.get("kind") or ("needs_input" if create_hr else "human")).strip()
+                hr_q = str(create_hr.get("action") or create_hr.get("question") or "").strip() if create_hr else ""
+                create_bq = str(a.get("blocking_question") or a.get("reason") or hr_q or title).strip()
             res = create_card_from_fields(
                 title=title,
                 body=str(a.get("body") or ""),
@@ -1784,26 +1805,13 @@ def try_tool_dispatch(
                 owning_session_id=owning_sid,
                 depends_on=parents,
                 idempotency_key=a.get("idempotency_key"),
+                block_kind=create_bk,
+                blocking_question=create_bq,
+                blocking_choices=create_choices or None,
+                human_request=create_hr,
                 metadata=create_meta or None,
                 client=cli,
             )
-            if status == "blocked" and create_hr is not None and res.get("card", {}).get("id"):
-                hr_choices = _extract_choices_from_hr(a.get("choices"), create_hr)
-                patch_fields: dict[str, Any] = {
-                    "status": "blocked",
-                    "block_kind": str(a.get("block_kind") or a.get("kind") or "needs_input"),
-                    "blocking_question": str(a.get("reason") or create_hr.get("action") or create_hr.get("question") or title).strip(),
-                    "human_request": create_hr,
-                }
-                if hr_choices:
-                    patch_fields["blocking_choices"] = hr_choices
-                try:
-                    patched = patch_card(res["card"]["id"], patch_fields, actor=actor, client=cli)
-                    if patched.get("card"):
-                        res["card"] = patched["card"]
-                        res["task"] = patched.get("task") or res.get("task")
-                except AuroraKanbanError:
-                    pass
             return json.dumps({"ok": True, "task_id": res["card"]["id"], **res})
 
         if tool_name == "kanban_comment":

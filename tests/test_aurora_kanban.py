@@ -983,3 +983,154 @@ def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
     assert by_id["t_stale_ready"]["status"] == "todo"
     assert by_id["t_stale_ready"]["upstream"]["id"] == "t_time_1"
     assert by_id["t_stale_ready"]["blocked_upstream"]["id"] == "t_time_1"
+
+
+def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
+    """kanban_block must forward human_request and extract choices from human_request['choices']."""
+    calls: list[tuple[str, str, dict]] = []
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(body or {})))
+            return {"ok": True, "card": {"id": "t_hr_1", "status": "blocked"}}
+
+    hr = {
+        "action": "Pick how to proceed with BB CI production reuse",
+        "why_human": "Tried: measured releases #137-#139. Only you can: choose scope.",
+        "interaction": "reply",
+        "scope": (
+            "Situation: PR #1033 landed, but train validates only changed packages.\n"
+            "Options:\n"
+            "A) Close card with PR #1033 landed.\n"
+            "B) Redesign CI workflow.\n"
+            "C) Split out AudioBridgeHandoffTests fix first.\n"
+            "Recommend: C - smallest blast radius."
+        ),
+        "choices": [
+            {"label": "A: Close with PR #1033 landed", "value": "A"},
+            {"label": "B: Redesign CI workflow", "value": "B"},
+            {"label": "C: Split and fix red test first (recommended)", "value": "C"},
+        ],
+    }
+    fc = FakeClient()
+    env = {
+        "HERMES_AURORA_KANBAN": "1",
+        "HERMES_KANBAN_TASK": "t_hr_1",
+        "HERMES_CONTROL_PLANE_RUN_ID": "run-123",
+        "HERMES_CONTROL_PLANE_LEASE_TOKEN": "tok-456",
+    }
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_block",
+            {
+                "task_id": "t_hr_1",
+                "reason": "1) Read Situation and Options.\n2) Reply A, B or C.",
+                "kind": "needs_input",
+                "human_request": hr,
+            },
+            env=env,
+            client=fc,
+        ) or "{}"
+    )
+    assert out["ok"] is True
+    assert len(calls) == 1
+    method, path, body = calls[0]
+    assert method == "POST" and path == "/v1/leases/run-123/block"
+    assert body["human_request"] == hr
+    assert [c["value"] for c in body["choices"]] == ["A", "B", "C"]
+
+
+def test_aurora_panel_human_request_prefers_stored_metadata_brief() -> None:
+    """When metadata.human_request is present, _aurora_panel_human_request must preserve it verbatim."""
+    stored_hr = {
+        "action": "Choose how to handle red BB releases",
+        "why_human": "Tried: inspected #137-#139. Only you can: change card scope.",
+        "interaction": "reply",
+        "scope": "Situation: PR #1033 landed.\nOptions:\nA) Close.\nB) Expand.\nRecommend: A - fastest.",
+        "evidence": "Runs 46484609847, 46516232508, 46549730882.",
+        "choices": [
+            {"label": "A: Close (recommended)", "value": "A"},
+            {"label": "B: Expand", "value": "B"},
+        ],
+    }
+    card = {
+        "id": "t_stored_1",
+        "title": "BB CI reuse",
+        "status": "blocked",
+        "lane": "babybear",
+        "red": True,
+        "block_kind": "needs_input",
+        "blocking_question": "Choose how to handle red BB releases",
+        "blocking_choices": stored_hr["choices"],
+        "metadata": {"human_request": stored_hr},
+    }
+    hr = ak._aurora_panel_human_request(card)
+    assert hr is not None
+    assert hr["why_human"] == stored_hr["why_human"]
+    assert "Situation: PR #1033 landed." in hr["scope"]
+    assert [c["value"] for c in hr["choices"]] == ["A", "B"]
+    translated = ak.translate_card(card)
+    assert translated["human_request"]["scope"] == stored_hr["scope"]
+
+
+def test_kanban_create_blocked_sends_human_request_and_choices_atomically() -> None:
+    """kanban_create(initial_status='blocked', human_request=...) must send block fields in POST /v1/cards."""
+    calls: list[tuple[str, str, dict]] = []
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(body or {})))
+            return {
+                "created": True,
+                "card": {
+                    "id": "t_blocked_create_1",
+                    "title": (body or {}).get("title", ""),
+                    "status": "blocked",
+                    "block_kind": (body or {}).get("block_kind"),
+                    "blocking_question": (body or {}).get("blocking_question"),
+                    "blocking_choices": (body or {}).get("blocking_choices") or [],
+                    "red": True,
+                    "metadata": (body or {}).get("metadata") or {},
+                },
+            }
+
+    hr = {
+        "action": "Say ready when you and Mini 1 are set for the BB-212 drop-in video test",
+        "why_human": "Tried: verified cameras and consent on both Macs. Only you can: speak the voice trigger and accept/decline on Mini 1.",
+        "interaction": "reply",
+        "scope": "Situation: Setup is ready.\nOptions:\nA) Ready for drop-in.\nB) Skip test.\nRecommend: A - completes BB-212.",
+        "choices": [
+            {"label": "A: Ready for drop-in (recommended)", "value": "ready"},
+            {"label": "B: Skip test", "value": "skip"},
+        ],
+    }
+    fc = FakeClient()
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_create",
+            {
+                "title": "BB-212 live drop-in AV test",
+                "initial_status": "blocked",
+                "human_request": hr,
+                "session_id": "sess_dropin",
+            },
+            env={"HERMES_AURORA_KANBAN": "1"},
+            client=fc,
+        ) or "{}"
+    )
+    assert out["ok"] is True
+    assert len(calls) == 1
+    method, path, body = calls[0]
+    assert method == "POST" and path == "/v1/cards"
+    assert body["status"] == "blocked"
+    assert body["block_kind"] == "needs_input"
+    assert body["blocking_question"] == hr["action"]
+    assert [c["value"] for c in body["blocking_choices"]] == ["ready", "skip"]
+    assert body["human_request"] == hr
+    assert body["metadata"]["human_request"] == hr
