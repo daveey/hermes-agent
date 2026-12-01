@@ -1038,8 +1038,8 @@ def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
         ) or "{}"
     )
     assert out["ok"] is True
-    # The lease block, then its park-time escalation deadline (t_98fddbcad25344d6).
-    assert len(calls) == 2 and calls[1][0] == "PATCH" and set(calls[1][2]["metadata"]) == {"actionability_deadline"}
+    # This legacy-shaped reply has no exact transition version: never send an unfenced deadline PATCH.
+    assert len(calls) == 1
     method, path, body = calls[0]
     assert method == "POST" and path == "/v1/leases/run-123/block"
     assert body["human_request"] == hr

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+from copy import deepcopy
 
 import pytest
 
@@ -27,7 +28,7 @@ class StatefulCP(ak.AuroraKanbanClient):
         self.lease_card = lease_card
         self.calls: list[tuple[str, str, dict | None]] = []
         self.cards: dict[str, dict] = {'t_park': {
-            'id': 't_park', 'status': status, 'lane': 'default', 'assignee': 'default', 'current_run_id': 'run-1',
+            'id': 't_park', 'version': 1, 'status': status, 'lane': 'default', 'assignee': 'default', 'current_run_id': 'run-1',
             'created_at': '2026-12-01T00:00:00+00:00', 'metadata': {'aurora_native': True, 'keep': 1}}}
 
     def _request(self, method, path, *, query=None, body=None):  # type: ignore[override]
@@ -51,13 +52,14 @@ class StatefulCP(ak.AuroraKanbanClient):
             c = self.cards['t_park']
             c.update(status='blocked', block_kind=body['block_kind'], blocking_question=body['question'],
                      current_run_id=None, blocked_at=datetime.now(UTC).isoformat())
-            return {'card': dict(c)} if self.lease_card else {'ok': True}
+            c['version'] += 1
+            return {'card': deepcopy(c)} if self.lease_card else {'ok': True}
         if method == 'POST' and path.endswith('/dependencies'):
             # routes/cards.py add_dependency: an open prerequisite blocks a ready/todo dependent (card_id).
             c = self.cards[parts[3]]
             if body['child_id'] not in self.done and c['status'] in ('ready', 'todo'):
                 c.update(status='blocked', block_kind='dependency', blocked_at=datetime.now(UTC).isoformat())
-            return {'card': dict(c)}
+            return {'card': deepcopy(c)}
         if method == 'POST' and path.endswith('/schedule'):
             c = self.cards[parts[3]]
             c.update(status='scheduled', current_run_id=None)
@@ -65,18 +67,22 @@ class StatefulCP(ak.AuroraKanbanClient):
             return {'ok': True, 'card': dict(c)}
         if method == 'PATCH':
             c = self.cards[parts[3]]
-            if 'metadata' in body and self.fail_metadata and set(body) <= {'actor', 'metadata'}:
+            if body.get('expected_version', c['version']) != c['version']:
+                raise ak.AuroraKanbanError(409, 'card_version_conflict')
+            if 'metadata' in body and self.fail_metadata and set(body) <= {'actor', 'metadata', 'expected_version'}:
                 raise ak.AuroraKanbanError(503, 'down')
             for k, v in body.items():
                 if k == 'metadata':
                     c['metadata'].update(v)
-                elif k != 'actor':
+                elif k not in ('actor', 'expected_version'):
                     c[k] = v
             if body.get('status') == 'blocked':
                 c['blocked_at'] = datetime.now(UTC).isoformat()
-            return {'card': dict(c)}
+            c['version'] += 1
+            return {'card': deepcopy(c), 'actionability_fence_version': 1}
         if method == 'GET' and path.startswith('/v1/cards/'):
-            return {'card': dict(self.cards[parts[3]]), 'runs': [], 'comments': [], 'dependencies': []}
+            return {'card': deepcopy(self.cards[parts[3]]), 'actionability_fence_version': 1,
+                    'runs': [], 'comments': [], 'dependencies': []}
         raise AssertionError(f'unexpected {method} {path}')
 
 
@@ -168,6 +174,44 @@ def test_continue_probe_park_gets_backstop_and_deadline():
     assert not {'scheduled_wake_missing', 'escalation_deadline_missing'} & set(row['violations'])
 
 
+@pytest.mark.parametrize('mode', ['lease_block', 'patch_block', 'link'])
+@pytest.mark.parametrize('via_cli', [False, True])
+@pytest.mark.parametrize('new_status', ['scheduled', 'blocked'])
+def test_delayed_block_or_link_reply_cannot_overwrite_a_newer_park(mode, via_cli, new_status, monkeypatch):
+    import argparse
+
+    class ReparkCP(StatefulCP):
+        def _request(self, method, path, *, query=None, body=None):
+            result = super()._request(method, path, query=query, body=body)
+            is_transition = (method == 'POST' and path.endswith(('/block', '/dependencies'))) or (
+                method == 'PATCH' and body.get('status') == 'blocked')
+            if is_transition:
+                # Commit B while A's transition response (and its exact version) is still in flight.
+                self.new_wake = int(datetime.now(UTC).timestamp()) + 7200
+                self.new_record = stamp.policy(new_status, kind='scheduled', now=self.new_wake - 7200,
+                                               wake_at=self.new_wake)
+                c = self.cards['t_park']
+                c.update(status=new_status, version=c['version'] + 1)
+                c['metadata'].update(scheduled_until=stamp.iso(self.new_wake),
+                                     actionability_deadline=self.new_record)
+            return result
+
+    cp = ReparkCP(status='ready' if mode == 'link' else 'running')
+    if via_cli:
+        monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+        args = (argparse.Namespace(parent_id='t_parent', child_id='t_park', json=True) if mode == 'link' else
+                argparse.Namespace(task_id='t_park', reason=['decision'], kind='human', json=True))
+        assert ak.try_cli_dispatch('link' if mode == 'link' else 'block', args, client=cp) == 0
+    elif mode == 'link':
+        _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    else:
+        env = ENV if mode == 'lease_block' else {k: v for k, v in ENV.items() if 'LEASE' not in k and 'RUN_ID' not in k}
+        _dispatch(cp, 'kanban_block', {'task_id': 't_park', 'reason': 'decision'}, env=env)
+    c = cp.cards['t_park']
+    assert c['metadata'][stamp.KEY] == cp.new_record
+    assert stamp.read(c, c['metadata']) == cp.new_record['deadline_at']
+
+
 @pytest.mark.parametrize('args', [{'resume_after_seconds': 1200}, {'wake_check': 'probe'}])
 def test_continue_cannot_overwrite_a_newer_park(args):
     class ReparkCP(StatefulCP):
@@ -190,6 +234,122 @@ def test_continue_cannot_overwrite_a_newer_park(args):
     assert not any(method == 'PATCH' for method, _, _ in cp.calls)
 
 
+@pytest.mark.parametrize('version', [None, True, -1, '1', 1.0])
+def test_stamp_without_exact_transition_version_never_writes(version):
+    cp = StatefulCP()
+    assert stamp.stamp(cp, 't_park', 'blocked', kind='blocked', actor='a', now=NOW,
+                       expected_version=version) is None
+    assert cp.calls == []
+
+
+@pytest.mark.parametrize('capability', [None, True, '1', 2, 0])
+def test_stamp_requires_advertised_cas_before_any_write(capability):
+    class OldCP(StatefulCP):
+        def _request(self, method, path, *, query=None, body=None):
+            result = super()._request(method, path, query=query, body=body)
+            if method == 'GET':
+                result['actionability_fence_version'] = capability
+            return result
+
+    cp = OldCP()
+    assert stamp.stamp(cp, 't_park', 'blocked', kind='blocked', actor='a', now=NOW,
+                       expected_version=1) is None
+    assert [m for m, _, _ in cp.calls] == ['GET']
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+
+
+@pytest.mark.parametrize('status', [409, 503])
+def test_stamp_failed_capability_read_does_not_write_or_retry(status):
+    class UnavailableCP(StatefulCP):
+        def _request(self, method, path, *, query=None, body=None):
+            assert method == 'GET'
+            self.calls.append((method, path, body))
+            raise ak.AuroraKanbanError(status, 'unavailable')
+
+    cp = UnavailableCP()
+    assert stamp.stamp(cp, 't_park', 'blocked', kind='blocked', actor='a', now=NOW,
+                       expected_version=1) is None
+    assert len(cp.calls) == 1
+
+
+def test_stamp_is_fixed_to_transition_time_not_response_time(monkeypatch):
+    from hermes_cli import aurora_kanban_dispatch as dispatch
+    cp = StatefulCP(status='blocked')
+    c = cp.cards['t_park']
+    c['blocked_at'] = stamp.iso(NOW)
+    dispatch._stamp_landed(cp, 't_park', {'card': deepcopy(c)}, kind='blocked', actor='a')
+    rec = c['metadata'][stamp.KEY]
+    assert rec['stamped_at'] == NOW and rec['deadline_at'] == NOW + stamp.ADMIN_REVIEW_S
+    write = next(b for m, _, b in cp.calls if m == 'PATCH')
+    assert write['expected_version'] == 1
+
+
+def test_stamp_cas_catches_repark_after_capability_read():
+    class ReparkAtWriteCP(StatefulCP):
+        def _request(self, method, path, *, query=None, body=None):
+            if method == 'PATCH':
+                self.cards['t_park']['version'] += 1
+                self.cards['t_park']['metadata'][stamp.KEY] = {'newer': True}
+            return super()._request(method, path, query=query, body=body)
+
+    cp = ReparkAtWriteCP(status='blocked')
+    assert stamp.stamp(cp, 't_park', 'blocked', kind='blocked', actor='a', now=NOW,
+                       expected_version=1) is None
+    assert cp.cards['t_park']['metadata'][stamp.KEY] == {'newer': True}
+    assert [m for m, _, _ in cp.calls] == ['GET', 'PATCH']
+
+
+def test_stamp_real_http_preserves_exact_version_and_metadata():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(('GET', self.path, None))
+            self.reply({'actionability_fence_version': 1, 'card': {'version': 99}})
+
+        def do_PATCH(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append(('PATCH', self.path, payload))
+            self.reply({'actionability_fence_version': 1, 'card': {}})
+
+        def reply(self, payload):
+            data = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        cp = ak.AuroraKanbanClient(f'http://127.0.0.1:{server.server_port}', api_token='tok-local')
+        rec = stamp.stamp(cp, 't_park', 'blocked', kind='blocked', actor='agent', now=NOW,
+                          expected_version=7)
+        assert rec is not None
+        assert [(m, p) for m, p, _ in requests] == [('GET', '/v1/cards/t_park'), ('PATCH', '/v1/cards/t_park')]
+        payload = requests[1][2]
+        assert payload == {'actor': 'agent', 'expected_version': 7, 'metadata': {stamp.KEY: rec}}
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+    assert not thread.is_alive()
+
+
+def test_landed_block_without_its_own_clock_cannot_invent_one():
+    from hermes_cli import aurora_kanban_dispatch as dispatch
+    cp = StatefulCP()
+    dispatch._stamp_landed(cp, 't_park', {'card': {'status': 'blocked', 'version': 1}}, kind='blocked', actor='a')
+    assert cp.calls == []
+
+
 def test_continue_delayed_resume_keeps_its_own_clock():
     cp = StatefulCP()
     before = int(datetime.now(UTC).timestamp())
@@ -199,11 +359,12 @@ def test_continue_delayed_resume_keeps_its_own_clock():
     assert cp.cards['t_park']['metadata'][stamp.KEY]['deadline_at'] == wake + stamp.SCHEDULE_GRACE_S
 
 
-def test_lease_block_reply_without_card_still_stamps():
+def test_lease_block_reply_without_card_cannot_authorize_a_stamp():
     cp = StatefulCP(lease_card=False)
     out = _dispatch(cp, 'kanban_block', {'task_id': 't_park', 'reason': 'Need a decision'})
     assert out['ok'] is True
-    assert cp.cards['t_park']['metadata'][stamp.KEY]['policy'] == 'blocked-admin-review-v1'
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+    assert not any(m == 'PATCH' for m, _, _ in cp.calls)
 
 
 def test_stamp_writes_nothing_for_a_runnable_status():
@@ -326,7 +487,7 @@ def test_stamp_link_ignores_replies_without_a_blocked_dependency_card():
     assert cp.calls == []
     # A dependency block whose reply carries no metadata mapping is still stamped once.
     dispatch._stamp_link(cp, 't_park', {'card': {'status': 'blocked', 'block_kind': 'dependency',
-                                                 'blocked_at': fresh, 'metadata': None}}, actor='a')
+                                                 'blocked_at': fresh, 'metadata': None, 'version': 1}}, actor='a')
     assert cp.cards['t_park']['metadata'][stamp.KEY]['policy'] == 'dependency-wait-v1'
 
 

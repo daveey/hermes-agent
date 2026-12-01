@@ -267,9 +267,11 @@ def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, act
     from hermes_cli import aurora_actionability_stamp as stamp
     card = (res or {}).get("card") if isinstance(res, Mapping) else None
     status = card.get("status") if isinstance(card, Mapping) else None
-    if isinstance(status, str):
-        stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=int(datetime.now(UTC).timestamp()),
-                    parents=parents)
+    if isinstance(status, str) and isinstance(card, Mapping):
+        blocked_at = stamp.epoch(card.get("blocked_at"))
+        if blocked_at is not None:
+            stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=blocked_at,
+                        parents=parents, expected_version=card.get("version"))
 
 
 def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
@@ -298,7 +300,8 @@ def _stamp_link(cli: AuroraKanbanClient, tid: str, res: Any, *, actor: str) -> N
     meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
     if stamp.read(card, meta) is not None:
         return
-    stamp.stamp(cli, tid, "blocked", kind="linked", actor=actor, now=now, parents=True)
+    stamp.stamp(cli, tid, "blocked", kind="linked", actor=actor, now=blocked_at, parents=True,
+                expected_version=card.get("version"))
 
 
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
@@ -742,8 +745,7 @@ def _tool_block(
                 f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
                 body=block_body,
             )
-            _stamp_landed(cli, tid, resp if isinstance((resp or {}).get("card"), Mapping) else
-                          {"card": {"status": "blocked"}}, kind="blocked", actor=actor)
+            _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
             return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
         except ak.AuroraKanbanError:
             _log.debug("aurora_kanban: lease block fallback to patch for %s", tid, exc_info=True)

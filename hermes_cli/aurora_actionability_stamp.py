@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import logging
+import urllib.parse
 from typing import Any, Mapping
 
 _log = logging.getLogger(__name__)
@@ -64,15 +65,24 @@ def policy(status: str, *, kind: str, now: int, wake_at: int | None = None, pare
 
 
 def stamp(cli, tid: str, status: str, *, kind: str, actor: str, now: int, wake_at: int | None = None,
-          parents: bool = False, extra: Mapping[str, Any] | None = None) -> dict | None:
-    """Write the park's deadline once (plus any ``extra`` park metadata). A failed write is logged, never fatal:
-    the park already landed, and the census then reports the deadline as missing rather than inventing one."""
+          parents: bool = False, extra: Mapping[str, Any] | None = None,
+          expected_version: Any = None) -> dict | None:
+    """CAS the transition reply's exact version, never a later GET's version. A delayed reply cannot clobber a
+    newer park. Older servers without the advertised fence, missing transition versions and failed/conflicting
+    writes leave the deadline missing; no blind fallback or renewed deadline is permitted."""
     record = policy(status, kind=kind, now=now, wake_at=wake_at, parents=parents)
-    if record is None:
+    if record is None or type(expected_version) is not int or expected_version < 0:
         return None
     from hermes_cli import aurora_kanban as ak
     try:
-        ak.patch_card(tid, {'metadata': {**(extra or {}), KEY: record}}, actor=actor, client=cli)
+        # Do not send an optional field an old server silently ignores. GET is only capability negotiation:
+        # its current card/version MUST NOT replace the immutable version from the transition response.
+        capability = cli._request('GET', f"/v1/cards/{urllib.parse.quote(tid, safe='')}")
+        if type(capability.get('actionability_fence_version')) is not int or capability['actionability_fence_version'] != 1:
+            _log.warning('aurora: escalation deadline fence unavailable for %s', tid)
+            return None
+        cli.update_card(tid, {'actor': actor, 'expected_version': expected_version,
+                              'metadata': {**(extra or {}), KEY: record}})
     except ak.AuroraKanbanError:
         _log.warning('aurora: escalation deadline not recorded for %s', tid, exc_info=True)
         return None
