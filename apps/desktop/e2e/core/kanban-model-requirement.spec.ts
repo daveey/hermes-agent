@@ -48,7 +48,7 @@ const nonce = Math.random()
 const LEGACY_TITLE = `Legacy pinned ${nonce}`
 const NEW_TITLE = `Routed card ${nonce}`
 const LEGACY_PIN = { model: 'gpt-6-luna', provider: 'openai-codex' }
-const CLASSES = ['class:fast', 'class:standard', 'class:deep', 'class:carbon']
+const CLASSES = ['class:fast', 'class:standard', 'class:deep', 'class:carbon', 'class:neon']
 
 // English copy of the Kanban plugin (src/plugins/kanban/i18n.ts); the sandbox has no locale override.
 const COPY = {
