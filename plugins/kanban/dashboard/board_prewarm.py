@@ -78,6 +78,14 @@ def start_board_prewarm(api) -> Optional[threading.Thread]:
     """Run ``prewarm_boards`` on a daemon thread (not under the test harness)."""
     if os.environ.get("HERMES_TEST_ISOLATION"):
         return None
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return None
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return None
     with _lifecycle:
         if _boot_thread[0] is not None:
             return _boot_thread[0]

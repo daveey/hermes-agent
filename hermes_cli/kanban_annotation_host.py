@@ -81,6 +81,14 @@ class _Unportable(Exception):
 
 
 def enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return False
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return False
     return _disk.enabled() and os.environ.get(KILL_SWITCH_ENV, "").strip() != "0"
 
 

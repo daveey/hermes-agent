@@ -116,10 +116,15 @@ async def standalone_lifespan(app: "FastAPI"):
     # with those callers. Skipped under the test harness so a TestClient
     # lifespan does not spawn a sweeper into the suite sandbox. [daveey]
     if not os.environ.get("HERMES_TEST_ISOLATION"):
+        # [daveey] Deliver kanban notifications for unloaded sessions (tui_gateway.kanban_unloaded).
+        # Skipped when Aurora Kanban is enabled (zero SQLite board/replica opens).
         try:
-            from tui_gateway.kanban_unloaded import start_kanban_unloaded_sweeper
+            from hermes_cli import aurora_kanban as _ak
 
-            start_kanban_unloaded_sweeper()
+            if not (_ak.is_primary() or _ak.is_enabled()):
+                from tui_gateway.kanban_unloaded import start_kanban_unloaded_sweeper
+
+                start_kanban_unloaded_sweeper()
         except Exception:
             logger.warning("kanban unloaded-session sweeper start failed", exc_info=True)
         # [daveey] Cold unrouted chats holding a trusted producer completion (tui_gateway.producer_admission).
@@ -141,10 +146,11 @@ async def standalone_lifespan(app: "FastAPI"):
         logger.warning("kanban annotation prewarm did not start", exc_info=True)
     # One process per home keeps the published annotation current for the others (kanban_annotation_host). [daveey]
     try:
+        from hermes_cli import aurora_kanban as _ak
         from hermes_cli.kanban_annotation_host import start_holder
         from hermes_cli.process_identity import is_desktop_owned_backend as _desktop_owned
 
-        if getattr(app.state, 'annotation_facts', None) is None:
+        if getattr(app.state, 'annotation_facts', None) is None and not (_ak.is_primary() or _ak.is_enabled()):
             start_holder("serve" if _desktop_owned() else "dashboard")
     except Exception:
         logger.warning("kanban annotation holder did not start", exc_info=True)

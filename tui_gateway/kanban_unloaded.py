@@ -988,6 +988,14 @@ def _loop(stop: threading.Event) -> None:
 def start_kanban_unloaded_sweeper() -> Optional[threading.Event]:
     """Start the once-per-process sweeper thread. ``HERMES_KANBAN_UNLOADED_SWEEP_S=0`` disables it."""
     global _sweeper_started
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return None
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return None
     if _env_float("HERMES_KANBAN_UNLOADED_SWEEP_S", INTERVAL_S) <= 0:
         return None
     with _sweeper_lock:

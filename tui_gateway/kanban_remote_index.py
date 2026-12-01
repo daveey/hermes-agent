@@ -546,6 +546,14 @@ def ensure_holder(role: str) -> None:
     if os.environ.get("PYTEST_CURRENT_TEST") or fcntl is None:
         return
     try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return
+    try:
         if os.path.realpath(get_hermes_home()) != os.path.realpath(get_default_hermes_root()):
             return
         hub, ledger = hub_db_path(), ledger_path()

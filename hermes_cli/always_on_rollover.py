@@ -63,6 +63,7 @@ ROLLER_UNIT = aod.SYSTEMD_UNIT
 BACKEND_UNIT_RE = re.compile(r"hermes-always-on-backend@(\d+)\.service")
 BACKEND_PORTS = (9148, 9149, 9150, 9151)
 ENV_BACKEND = "HERMES_ALWAYS_ON_BACKEND"
+ENV_SKIP_CANARY = "HERMES_ROLLOVER_SKIP_CANARY"
 ACTIVE_NAME = "active.json"
 ACTIVE_SCHEMA = 1
 # Control-plane GETs a busy superseded backend may fetch from the active successor (never writes/prompts).
@@ -528,14 +529,17 @@ class Roller:
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, loop_watch: Optional[Path] = None,
                  ports: tuple[int, ...] = BACKEND_PORTS, boot_timeout_s: float = BOOT_TIMEOUT_S,
-                 warm_cap_s: float = WARM_CAP_S):
+                 warm_cap_s: float = WARM_CAP_S, canary: Optional[Callable] = None):
         self.token, self.checkout, self.marker, self.home = token, checkout, marker, home
         self.systemctl, self.clock, self.sleep, self.ports = systemctl, clock, sleep, ports
+        self._custom_get = get is not None
+        self._custom_post = post is not None
         self.get = get or self._http_get
         self.post = post or self._http_post
         self.wall = wall
         self.loop_watch = loop_watch
         self.boot_timeout_s, self.warm_cap_s = boot_timeout_s, warm_cap_s
+        self.canary = canary
 
     # -- probes --
     def _http_get(self, port: int, path: str, timeout: float) -> tuple[Optional[int], float, Optional[dict]]:
@@ -714,13 +718,64 @@ class Roller:
         body = self.health(port) if self.unit_active(port) else None  # it may have died while it warmed
         if body is None:
             log(f"roll: backend :{port} stopped answering while it warmed; keeping :{active_port or '-'}")
-            self._abandon(port, active_port)
+            self._abandon(port, active_port, may_have_served=adopted or active_port is None)
             return False
-        write_active(port, home=self.home, pid=self.unit_pid(port), commit=body.get("commit") or "",
+        pid = self.unit_pid(port)
+        canary_ok, _canary_report = self._run_pre_switch_canary(port, pid)
+        if not canary_ok:
+            log(f"roll: backend :{port} aborted before switch due to canary failure; keeping :{active_port or '-'}")
+            self._abandon(port, active_port, may_have_served=adopted or active_port is None)
+            return False
+        write_active(port, home=self.home, pid=pid, commit=body.get("commit") or "",
                      reason=reason, warm=warm)
         log(f"roll: switched to :{port} (commit {str(body.get('commit') or '?')[:10]}); warm {warm};"
             f" :{active_port or '-'} retires when idle")
         return True
+
+    def _run_pre_switch_canary(self, port: int, pid: int) -> tuple[bool, Optional[dict]]:
+        """Run the read-only Desktop invariant canary before switching :9147 traffic to *port*.
+
+        Skipped only when ``HERMES_ROLLOVER_SKIP_CANARY=1`` is set. Always runs in production
+        (default loopback HTTP transport), whenever ``canary=`` is provided, or when both ``get``
+        and ``post`` test doubles are provided.
+        """
+        if os.environ.get(ENV_SKIP_CANARY, "").strip() == "1":
+            log(f"roll: backend :{port} skipping pre-switch canary ({ENV_SKIP_CANARY}=1)")
+            return True, {"ok": True, "skipped": True}
+        if self.canary is None and self._custom_get and not self._custom_post:
+            return True, None
+        canary_pid = pid if isinstance(pid, int) and pid > 0 else None
+        try:
+            if self.canary is not None:
+                report = self.canary(port=port, token=self.token, pid=canary_pid)
+            else:
+                try:
+                    from hermes_cli import desktop_invariant_canary as _canary_mod
+                except ImportError:
+                    import desktop_invariant_canary as _canary_mod  # type: ignore[no-redef]
+                if self._custom_get and self._custom_post:
+                    report = _canary_mod.run_canary(port=port, token=self.token, pid=canary_pid,
+                                                    get=self.get, post=self.post)
+                else:
+                    report = _canary_mod.run_canary(port=port, token=self.token, pid=canary_pid)
+        except Exception as exc:  # health: allow BLE001 -- fail closed on canary crash before switch
+            log(f"roll: backend :{port} pre-switch canary raised {type(exc).__name__}: {exc}\n"
+                f"{traceback.format_exc()}")
+            return False, {"ok": False, "failures": [f"{type(exc).__name__}: {exc}"]}
+        if not isinstance(report, dict):
+            log(f"roll: backend :{port} pre-switch canary returned malformed result: {report!r}")
+            return False, None
+        for warning in report.get("warnings") or ():
+            log(f"roll: backend :{port} canary warning: {warning}")
+        if not report.get("ok"):
+            failures = list(report.get("failures") or ("unknown canary failure",))
+            log(f"roll: backend :{port} pre-switch canary FAILED ({len(failures)}): "
+                + "; ".join(str(item) for item in failures))
+            return False, report
+        elapsed = report.get("elapsed_s")
+        suffix = f" in {elapsed:.2f}s" if isinstance(elapsed, (int, float)) else ""
+        log(f"roll: backend :{port} pre-switch canary passed{suffix}")
+        return True, report
 
     def _abandon(self, port: int, active_port: Optional[int], *, may_have_served: bool = False) -> None:
         if active_port is not None:

@@ -15,7 +15,7 @@ or standalone worker tooling without pulling in extra runtime dependencies.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 import json
 import os
 from pathlib import Path
@@ -113,18 +113,37 @@ def _env_lookup(keys: tuple[str, ...], env: Mapping[str, str] | None = None) -> 
     return ""
 
 
+def is_primary(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``HERMES_AURORA_PRIMARY=1`` makes Aurora the sole primary store (no SQLite fallback)."""
+    src = os.environ if env is None else env
+    raw = src.get("HERMES_AURORA_PRIMARY")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    if env is not None:
+        return False
+    file_env = _load_aurora_env_file()
+    raw_file = str(file_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
+    return raw_file in ("1", "true", "yes", "on")
+
+
 def is_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when Aurora control-plane adapter is enabled via env or ``aurora-cp.env``."""
     src = os.environ if env is None else env
     explicit = src.get("HERMES_AURORA_KANBAN")
     if explicit is not None and str(explicit).strip() != "":
         return str(explicit).strip().lower() in ("1", "true", "yes", "on")
+    primary = src.get("HERMES_AURORA_PRIMARY")
+    if primary is not None and str(primary).strip() != "":
+        if str(primary).strip().lower() in ("1", "true", "yes", "on"):
+            return True
     if env is not None:
         return False
     file_env = _load_aurora_env_file()
     raw = str(file_env.get("HERMES_AURORA_KANBAN") or "").strip().lower()
     if raw:
         return raw in ("1", "true", "yes", "on")
+    if str(file_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
     # If aurora-cp.env is present with a control-plane token (hub/worker), default to Aurora on.
     return bool(
         file_env.get("HERMES_CONTROL_PLANE_TOKEN")
@@ -269,6 +288,23 @@ class AuroraKanbanClient:
     def get_card(self, card_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}")
 
+    def get_wait_history(
+        self,
+        *,
+        kind: str | None = None,
+        target: str | None = None,
+        limit_per_target: int = 20,
+    ) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/v1/cards/wait-history",
+            query={
+                "kind": kind,
+                "target": target,
+                "limit_per_target": int(limit_per_target),
+            },
+        )
+
     def create_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/cards", body=payload)
 
@@ -348,9 +384,9 @@ def _parse_iso_epoch_s(value: Any) -> int | None:
         if not text:
             return None
         try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(text)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return int(dt.timestamp())
         except ValueError:
             return None
@@ -367,9 +403,9 @@ def _parse_iso_epoch_ms(value: Any) -> int | None:
         if not text:
             return None
         try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(text)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return int(dt.timestamp() * 1000)
         except ValueError:
             return None
@@ -386,6 +422,49 @@ def _card_age(created_s: int | None, started_s: int | None, completed_s: int | N
             else None
         ),
     }
+
+
+def _parse_human_request_arg(raw: Any) -> dict[str, Any] | None:
+    """Normalize a ``human_request`` dict or JSON-object string; return ``None`` if absent/invalid."""
+    if isinstance(raw, Mapping):
+        out = dict(raw)
+        return out if out else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
+def _extract_choices_from_hr(explicit_choices: Any, hr: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Return normalized choice dicts from explicit ``choices`` or ``human_request['choices']``."""
+    raw: list[Any] = list(explicit_choices) if isinstance(explicit_choices, (list, tuple)) and explicit_choices else []
+    if not raw and isinstance(hr, Mapping) and isinstance(hr.get("choices"), list):
+        raw = list(hr["choices"])
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, ch in enumerate(raw):
+        if isinstance(ch, Mapping):
+            lbl = str(ch.get("label") or "").strip()
+            val = str(ch.get("value") or ch.get("id") or (f"choice-{idx}" if lbl else "")).strip()
+            if lbl and val and val not in seen:
+                seen.add(val)
+                entry: dict[str, Any] = {"id": str(ch.get("id") or val), "label": lbl, "value": val}
+                for extra in ("explain", "recommended", "consequence"):
+                    if extra in ch and ch[extra] is not None:
+                        entry[extra] = ch[extra]
+                out.append(entry)
+        elif isinstance(ch, str) and ch.strip():
+            s = ch.strip()
+            if s not in seen:
+                seen.add(s)
+                out.append({"id": s, "label": s, "value": s})
+    return out
 
 
 def translate_card(
@@ -413,8 +492,16 @@ def translate_card(
     caps = list(card.get("required_capabilities") or ())
     blocking_q = card.get("blocking_question")
     blocking_choices = card.get("blocking_choices")
+    stored_hr = _parse_human_request_arg(meta.get("human_request"))
     human_request = None
-    if blocking_q or card.get("red"):
+    if stored_hr is not None and (card.get("status") in ("blocked", "triage") or card.get("red")):
+        human_request = dict(stored_hr)
+        if not human_request.get("choices") and blocking_choices:
+            human_request["choices"] = list(blocking_choices)
+        if not human_request.get("question") and blocking_q:
+            human_request["question"] = blocking_q
+        human_request.setdefault("kind", card.get("block_kind") or "human")
+    elif blocking_q or card.get("red"):
         human_request = {
             "question": blocking_q or card.get("last_error") or f"Card {card.get('id')} needs input",
             "choices": list(blocking_choices or ()),
@@ -471,6 +558,8 @@ def translate_card(
         "claim_expires": lease_expires_ms,
         "current_run_id": card.get("current_run_id") or None,
         "current_run_started_at": started_s if card.get("status") == "running" else None,
+        "run_machine": card.get("lease_owner") or card.get("assigned_worker") or None,
+        "run_model": card.get("model_override") or card.get("model_tier") or None,
         "latest_summary": latest_summary,
         "link_counts": {"parents": unmet_deps, "children": 0},
         "unmet_dependencies": unmet_deps,
@@ -836,7 +925,7 @@ def translate_fleet(
     me: str | None = None,
 ) -> dict[str, Any]:
     """Build the complete ``GET /api/plugins/runners/v1/fleet`` payload from Aurora data."""
-    now_dt = datetime.fromtimestamp((now_ms / 1000.0) if now_ms is not None else time.time(), tz=timezone.utc)
+    now_dt = datetime.fromtimestamp((now_ms / 1000.0) if now_ms is not None else time.time(), tz=UTC)
     return {
         "contract_version": 1,
         "profile": profile,
@@ -1115,7 +1204,6 @@ def patch_card(
         "completion_contract": "completion_contract",
         "block_kind": "block_kind",
         "blocking_question": "blocking_question",
-        "human_request": "blocking_question",
         "blocking_choices": "blocking_choices",
         "result": "result",
         "metadata": "metadata",
@@ -1126,6 +1214,20 @@ def patch_card(
             if dst_k == "blocking_question" and isinstance(val, dict):
                 val = val.get("action") or val.get("question") or json.dumps(val)
             body[dst_k] = val
+    if "human_request" in fields and fields["human_request"] is not None:
+        hr_dict = _parse_human_request_arg(fields["human_request"])
+        if hr_dict is not None:
+            body["human_request"] = hr_dict
+            if "blocking_question" not in body:
+                q_fallback = str(hr_dict.get("action") or hr_dict.get("question") or "").strip()
+                if q_fallback:
+                    body["blocking_question"] = q_fallback
+            if "blocking_choices" not in body:
+                hr_choices = _extract_choices_from_hr(None, hr_dict)
+                if hr_choices:
+                    body["blocking_choices"] = hr_choices
+        elif isinstance(fields["human_request"], str) and fields["human_request"].strip() and "blocking_question" not in body:
+            body["blocking_question"] = fields["human_request"].strip()
     resp = cli.update_card(card_id, body)
     card = resp.get("card") or {}
     return {
@@ -1301,7 +1403,7 @@ def try_cli_dispatch(action: str, args: Any, *, client: AuroraKanbanClient | Non
             else:
                 print(f"Board: {lane or 'default'} (source: aurora, {len(cards)} cards)")
                 for c in cards:
-                    print(f"▶ {c['id']}  {str(c.get('status') or ''):9s}  {str(c.get('lane') or 'default'):10s}  {c.get('title', '')}")
+                    print(f"▶ {c['id']}  {c.get('status') or ''!s:9s}  {c.get('lane') or 'default'!s:10s}  {c.get('title', '')}")
             return 0
         if action == "show":
             tid = str(getattr(args, "task_id", None) or getattr(args, "id", "") or "").strip()
@@ -1581,7 +1683,7 @@ def try_cli_dispatch(action: str, args: Any, *, client: AuroraKanbanClient | Non
             else:
                 print(f"Aurora Governors ({cfg['control_plane_url']}, {cfg['online_workers']} online workers / {cfg['fleet_max_slots']} slots):")
                 for l in cfg["lanes"]:
-                    print(f"  {l['name']:12s} paused={str(l['paused']):5s} approval={str(l['require_human_approval']):5s} cap={str(l['daily_card_cap']):4s} running={l['running']} ready={l['ready']} blocked={l['blocked']}")
+                    print(f"  {l['name']:12s} paused={l['paused']!s:5s} approval={l['require_human_approval']!s:5s} cap={l['daily_card_cap']!s:4s} running={l['running']} ready={l['ready']} blocked={l['blocked']}")
             return 0
     except AuroraKanbanError:
         return None
@@ -1660,6 +1762,10 @@ def try_tool_dispatch(
                 src_env=src_env,
                 client=cli,
             )
+            create_hr = _parse_human_request_arg(a.get("human_request"))
+            create_meta = dict(a.get("metadata") or {}) if isinstance(a.get("metadata"), Mapping) else {}
+            if create_hr is not None:
+                create_meta["human_request"] = create_hr
             res = create_card_from_fields(
                 title=title,
                 body=str(a.get("body") or ""),
@@ -1678,8 +1784,26 @@ def try_tool_dispatch(
                 owning_session_id=owning_sid,
                 depends_on=parents,
                 idempotency_key=a.get("idempotency_key"),
+                metadata=create_meta or None,
                 client=cli,
             )
+            if status == "blocked" and create_hr is not None and res.get("card", {}).get("id"):
+                hr_choices = _extract_choices_from_hr(a.get("choices"), create_hr)
+                patch_fields: dict[str, Any] = {
+                    "status": "blocked",
+                    "block_kind": str(a.get("block_kind") or a.get("kind") or "needs_input"),
+                    "blocking_question": str(a.get("reason") or create_hr.get("action") or create_hr.get("question") or title).strip(),
+                    "human_request": create_hr,
+                }
+                if hr_choices:
+                    patch_fields["blocking_choices"] = hr_choices
+                try:
+                    patched = patch_card(res["card"]["id"], patch_fields, actor=actor, client=cli)
+                    if patched.get("card"):
+                        res["card"] = patched["card"]
+                        res["task"] = patched.get("task") or res.get("task")
+                except AuroraKanbanError:
+                    pass
             return json.dumps({"ok": True, "task_id": res["card"]["id"], **res})
 
         if tool_name == "kanban_comment":
@@ -1711,7 +1835,10 @@ def try_tool_dispatch(
         if tool_name == "kanban_block":
             if not tid:
                 return json.dumps({"ok": False, "error": "task_id is required"})
-            question = str(a.get("reason") or a.get("question") or a.get("human_request") or "Blocked").strip()
+            hr = _parse_human_request_arg(a.get("human_request"))
+            hr_action = str(hr.get("action") or hr.get("question") or "").strip() if hr else ""
+            question = str(a.get("reason") or a.get("question") or hr_action or "Blocked").strip()
+            choices = _extract_choices_from_hr(a.get("choices"), hr)
             block_kind = str(a.get("block_kind") or a.get("kind") or "human")
             if block_kind == "human" and _SCHEDULED_UNTIL_RE.search(question):
                 block_kind = "time"
@@ -1719,15 +1846,32 @@ def try_tool_dispatch(
             lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
             if run_id and lease_tok and tid == default_tid:
                 try:
+                    block_body: dict[str, Any] = {
+                        "lease_token": lease_tok,
+                        "block_kind": block_kind,
+                        "question": question,
+                        "choices": choices,
+                    }
+                    if hr is not None:
+                        block_body["human_request"] = hr
                     resp = cli._request(
                         "POST",
                         f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
-                        body={"lease_token": lease_tok, "block_kind": block_kind, "question": question, "choices": list(a.get("choices") or ())},
+                        body=block_body,
                     )
                     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
                 except AuroraKanbanError:
                     pass
-            res = patch_card(tid, {"status": "blocked", "block_kind": block_kind, "blocking_question": question}, actor=actor, client=cli)
+            patch_fields: dict[str, Any] = {
+                "status": "blocked",
+                "block_kind": block_kind,
+                "blocking_question": question,
+            }
+            if choices:
+                patch_fields["blocking_choices"] = choices
+            if hr is not None:
+                patch_fields["human_request"] = hr
+            res = patch_card(tid, patch_fields, actor=actor, client=cli)
             return json.dumps({"task_id": tid, **res})
 
         if tool_name == "kanban_schedule":
@@ -1813,19 +1957,28 @@ def _aurora_panel_human_request(card: Mapping[str, Any]) -> dict[str, Any] | Non
         return None
     q = str(card.get("blocking_question") or card.get("last_error") or "").strip()
     title = str(card.get("title") or f"Card {card.get('id')} needs input").strip()
+    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    stored_hr = _parse_human_request_arg(meta.get("human_request"))
+    if stored_hr is not None and any(
+        str(stored_hr.get(k) or "").strip() for k in ("action", "scope", "why_human", "question")
+    ):
+        norm_choices = _extract_choices_from_hr(stored_hr.get("choices"), None) or _extract_choices_from_hr(
+            card.get("blocking_choices"), None
+        )
+        hr_out: dict[str, Any] = dict(stored_hr)
+        hr_out["action"] = str(stored_hr.get("action") or stored_hr.get("question") or q or title).strip()
+        hr_out["question"] = str(stored_hr.get("question") or q or hr_out["action"]).strip()
+        hr_out["kind"] = stored_hr.get("kind") or card.get("block_kind") or "human"
+        hr_out["interaction"] = str(
+            stored_hr.get("interaction") or ("approval" if 2 <= len(norm_choices) <= 6 else "reply")
+        ).strip()
+        if norm_choices:
+            hr_out["choices"] = norm_choices
+        return hr_out
+
     first_sentence = re.split(r"(?<=[.!?])\s+|\n+", q, maxsplit=1)[0].strip() if q else ""
     action = (first_sentence or title)[:200]
-    raw_choices = card.get("blocking_choices") if isinstance(card.get("blocking_choices"), list) else []
-    norm_choices: list[dict[str, str]] = []
-    seen_vals: set[str] = set()
-    for ch in raw_choices:
-        if not isinstance(ch, Mapping):
-            continue
-        lbl = str(ch.get("label") or "").strip()[:60]
-        val = str(ch.get("value") or ch.get("id") or lbl).strip()[:120]
-        if lbl and val and val not in seen_vals:
-            seen_vals.add(val)
-            norm_choices.append({"label": lbl, "value": val})
+    norm_choices = _extract_choices_from_hr(card.get("blocking_choices"), None)
     hr: dict[str, Any] = {
         "question": q or title,
         "kind": card.get("block_kind") or "human",
@@ -1840,6 +1993,201 @@ def _aurora_panel_human_request(card: Mapping[str, Any]) -> dict[str, Any] | Non
     return hr
 
 
+_CI_WAKE_RE = re.compile(
+    r"\bgh\s+(?:run|pr\s+checks|workflow)\b|\bhermes-core-wt-land\b|actions/runs|/check-runs|/statuses\b",
+    re.IGNORECASE,
+)
+_DEPLOY_TEXT_RE = re.compile(
+    r"\bdeploy(?:ment)?\b|\brollout\b|\brollover\b|\bmerge-base\b|\bcore-update\b",
+    re.IGNORECASE,
+)
+_GITHUB_URL_REPO_RE = re.compile(r"github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?(?:[/#?]|$)")
+_WAIT_HIST_CACHE: dict[str, tuple[float, dict[str, list[float]]]] = {}
+_WAIT_HIST_TTL_S = 300.0
+
+
+def _aurora_wait_history_samples(kind: str, target: str) -> list[float]:
+    """Read-only, 5-min cached historical CI/deploy wait durations (seconds) from Aurora control-plane."""
+    if kind not in ("ci", "deploy") or not target:
+        return []
+    now_m = time.monotonic()
+    hit = _WAIT_HIST_CACHE.get(kind)
+    if hit is None or (now_m - hit[0]) >= _WAIT_HIST_TTL_S:
+        captured: dict[str, list[float]] = {}
+        try:
+            resp = AuroraKanbanClient(timeout_s=2.0).get_wait_history(kind=kind)
+            raw_samples = resp.get("samples") if isinstance(resp, Mapping) else None
+            if isinstance(raw_samples, Mapping):
+                for raw_tgt, raw_vals in raw_samples.items():
+                    if not isinstance(raw_tgt, str) or not isinstance(raw_vals, list):
+                        continue
+                    vals = [float(v) for v in raw_vals if isinstance(v, (int, float)) and float(v) > 0]
+                    if vals:
+                        captured[raw_tgt] = vals
+        except Exception:
+            captured = {}
+        _WAIT_HIST_CACHE[kind] = (now_m, captured)
+        hit = _WAIT_HIST_CACHE[kind]
+    return list(hit[1].get(target) or ())
+
+
+def _aurora_waited_since(card: Mapping[str, Any], meta: Mapping[str, Any]) -> float | None:
+    """Best epoch-second timestamp for when a scheduled/blocked Aurora card entered its current wait."""
+    for key in ("parked_at", "scheduled_at"):
+        ts = _parse_iso_epoch_s(meta.get(key))
+        if ts is not None:
+            return ts
+    blocked_ts = _parse_iso_epoch_s(card.get("blocked_at"))
+    if blocked_ts is not None:
+        return blocked_ts
+    updated_ts = _parse_iso_epoch_s(card.get("updated_at"))
+    wake_check_ts = _parse_iso_epoch_s(meta.get("last_wake_check_at"))
+    # wake-runner updates `updated_at` every ~1-2m when recording `last_wake_check_at`; do not
+    # reset the displayed wait duration to 0s on every probe tick.
+    wake_bumped = (
+        updated_ts is not None
+        and wake_check_ts is not None
+        and abs(updated_ts - wake_check_ts) <= 30.0
+    )
+    if wake_bumped:
+        for cand in (meta.get("woken_at"), card.get("started_at"), card.get("created_at")):
+            ts = _parse_iso_epoch_s(cand)
+            if ts is not None:
+                return ts
+    return updated_ts or _parse_iso_epoch_s(card.get("started_at")) or _parse_iso_epoch_s(card.get("created_at"))
+
+
+def _aurora_scheduled_until(card: Mapping[str, Any], meta: Mapping[str, Any], reason_text: str) -> tuple[float | None, str | None, str | None]:
+    """Return ``(due_epoch_s, date_s, hhmm_s)`` for a card's scheduled deadline, if any."""
+    for raw in (card.get("scheduled_until"), meta.get("scheduled_until")):
+        ts = _parse_iso_epoch_s(raw)
+        if ts is not None:
+            gm = time.gmtime(ts)
+            return ts, time.strftime("%Y-%m-%d", gm), time.strftime("%H:%M", gm)
+    m_until = _SCHEDULED_UNTIL_RE.search(reason_text)
+    if m_until:
+        date_s, hhmm_s, sec_s = m_until.group(1), m_until.group(2), m_until.group(3) or "00"
+        due = _parse_iso_epoch_s(f"{date_s}T{hhmm_s}:{sec_s}Z")
+        return due, date_s, hhmm_s
+    return None, None, None
+
+
+def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Classify a scheduled Aurora card into a delivery wait (``ci`` / ``deploy`` / ``clock``) with ETA + external info."""
+    if str(card.get("status") or "") != "scheduled":
+        return None
+    from hermes_cli import kanban_wait_info as _kwi
+
+    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    ext_meta = meta.get("external_watch") if isinstance(meta.get("external_watch"), Mapping) else {}
+    blocking_q = str(card.get("blocking_question") or "").strip()
+    schedule_reason = str(meta.get("schedule_reason") or "").strip()
+    wake_check = str(meta.get("wake_check") or "").strip()
+    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
+    reason_text = blocking_q or schedule_reason
+    waited_since = _aurora_waited_since(card, meta)
+    observed_at = _parse_iso_epoch_s(meta.get("last_wake_check_at")) or _parse_iso_epoch_s(card.get("updated_at"))
+
+    adapter = str(ext_meta.get("adapter") or "").strip().lower()
+    job_raw = str(ext_meta.get("job") or "").strip().lower()
+    health_raw = str(ext_meta.get("service") or "ok").strip().lower() or "ok"
+    ext_url = str(ext_meta.get("url") or "").strip()
+    ext_scope = str(ext_meta.get("scope") or "").strip()
+    ext_detail = str(ext_meta.get("detail") or "").strip()
+
+    # 1. CI wait (GitHub PR checks / Actions run / hermes-core-wt-land)
+    is_ci = adapter in ("github_pr_checks", "github_run") or bool(_CI_WAKE_RE.search(wake_check))
+    if is_ci:
+        repo = ext_scope
+        if not repo and ext_url:
+            m_r = _GITHUB_URL_REPO_RE.search(ext_url)
+            if m_r:
+                repo = m_r.group(1)
+        if not repo and wake_check:
+            m_r = _GH_REPO_RE.search(wake_check)
+            if m_r:
+                repo = m_r.group(1)
+        target = _kwi.wait_target("ci", repo or ext_url)
+        samples = _aurora_wait_history_samples("ci", target)
+        eta = _kwi.eta_fields("ci", waited_since, samples=samples, target=target)
+        job = job_raw if job_raw in ("queued", "running", "succeeded", "failed", "cancelled", "unknown") else "running"
+        if job in ("succeeded", "failed", "cancelled"):
+            job = "unknown"
+        ext_state = "external_down" if health_raw in ("down", "unreachable", "auth_failed", "probe_broken", "host_silent", "watch_missing") else (
+            "external_running" if job in ("running", "queued") else "external_unknown"
+        )
+        external = {
+            "service": "GitHub Actions",
+            "adapter": adapter or "github_pr_checks",
+            "job": job,
+            "health": health_raw,
+            "reason": ext_detail or schedule_reason[:160],
+            "url": ext_url or None,
+            "observed_at": observed_at,
+            "next_due_at": None,
+            "state": ext_state,
+        }
+        waiting_on = f"CI {ext_url or repo}".strip()
+        return {"wait_kind": "ci", "waited_since": waited_since, "eta": eta, "external": external, "waiting_on": waiting_on}
+
+    # Skip pure card-dependency waits when checking deploy/clock classification, unless it is a pure clock wait.
+    has_card_wake = bool(str(wake_on_card.get("card_id") or "").strip()) or bool(_WAKE_CARD_RE.search(wake_check))
+
+    # 2. Deploy wait
+    if not has_card_wake and _DEPLOY_TEXT_RE.search(f"{schedule_reason} {wake_check}"):
+        repo = ext_scope
+        if not repo and ext_url:
+            m_r = _GITHUB_URL_REPO_RE.search(ext_url)
+            if m_r:
+                repo = m_r.group(1)
+        target = _kwi.wait_target("deploy", repo or ext_url or schedule_reason[:80])
+        samples = _aurora_wait_history_samples("deploy", target)
+        eta = _kwi.eta_fields("deploy", waited_since, samples=samples, target=target)
+        ext_state = "external_down" if health_raw in ("down", "unreachable", "auth_failed", "probe_broken", "host_silent", "watch_missing") else "external_running"
+        external = {
+            "service": "deploy",
+            "adapter": "deploy",
+            "job": "running" if job_raw in ("", "unknown") else job_raw,
+            "health": health_raw,
+            "reason": ext_detail or schedule_reason[:160],
+            "url": ext_url or None,
+            "observed_at": observed_at,
+            "next_due_at": None,
+            "state": ext_state,
+        }
+        waiting_on = f"deploy {ext_url or repo or 'hub'}".strip()
+        return {"wait_kind": "deploy", "waited_since": waited_since, "eta": eta, "external": external, "waiting_on": waiting_on}
+
+    # 3. Clock wait (`scheduled_until` or `SCHEDULED_UNTIL=...`)
+    due, date_s, hhmm_s = _aurora_scheduled_until(card, meta, reason_text)
+    if due is not None and not has_card_wake:
+        eta = _kwi.eta_fields("clock", waited_since, wake_at=due)
+        external = {
+            "service": "timer",
+            "adapter": "clock",
+            "job": "unknown",
+            "health": "ok",
+            "reason": str(eta.get("estimate_source") or ""),
+            "url": None,
+            "observed_at": None,
+            "next_due_at": None,
+            "state": "scheduled",
+        }
+        waiting_on = f"the clock until {date_s} {hhmm_s} UTC"
+        return {
+            "wait_kind": "clock",
+            "waited_since": waited_since,
+            "due": due,
+            "date_s": date_s,
+            "hhmm_s": hhmm_s,
+            "eta": eta,
+            "external": external,
+            "waiting_on": waiting_on,
+        }
+
+    return None
+
+
 def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
     """Translate Aurora's ``blocking_question`` / ``metadata`` wait fields into ``session-panel`` ``wait`` shape."""
     status = str(card.get("status") or "")
@@ -1847,7 +2195,7 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
     block_kind = str(card.get("block_kind") or "").strip().lower()
-    waiting_since = _parse_iso_epoch_s(card.get("blocked_at")) or _parse_iso_epoch_s(card.get("updated_at"))
+    waiting_since = _aurora_waited_since(card, meta)
 
     if card.get("red") and status in ("blocked", "triage") and block_kind not in _NONHUMAN_BLOCK_KINDS:
         out: dict[str, Any] = {"wait_state": "human"}
@@ -1868,6 +2216,21 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
         w.update(extra)
         return w
 
+    # 0. Delivery waits (CI / deploy) carry structured ETA + external state
+    delivery = _aurora_delivery_wait(card)
+    if delivery is not None and delivery["wait_kind"] in ("ci", "deploy"):
+        eta = delivery["eta"]
+        return _base(
+            delivery["waiting_on"],
+            wait_kind=delivery["wait_kind"],
+            waited_since=eta.get("waited_since"),
+            expected_s=eta.get("expected_s"),
+            estimate_source=eta.get("estimate_source"),
+            external=delivery["external"],
+            **({"prerequisite": schedule_reason[:200]} if schedule_reason else {}),
+            next_actor="CI" if delivery["wait_kind"] == "ci" else "deploy",
+        )
+
     # 1. Explicit card wake (wake_on_card or `hermes kanban wait-check task t_...`)
     target_cid = str(wake_on_card.get("card_id") or "").strip()
     if not target_cid and wake_check:
@@ -1876,13 +2239,11 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
             target_cid = m_wc.group(1)
     if target_cid and target_cid != str(card.get("id") or ""):
         extra: dict[str, Any] = {"watching": [target_cid], "next_actor": f"card {target_cid}"}
-        m_until = _SCHEDULED_UNTIL_RE.search(reason_text)
-        if m_until:
-            due = _parse_iso_epoch_s(f"{m_until.group(1)}T{m_until.group(2)}:{m_until.group(3) or '00'}Z")
+        due, _d, _h = _aurora_scheduled_until(card, meta, reason_text)
+        if due is not None:
             prereq = _SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
             extra["prerequisite"] = (prereq or f"waiting on {target_cid}")[:200]
-            if due is not None:
-                extra["backstop_at"] = due
+            extra["backstop_at"] = due
         return _base(f"producer card {target_cid}", **extra)
 
     # 2. GitHub PR wake_check (`gh pr view <N> --repo <owner/repo>`)
@@ -1901,11 +2262,9 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
             label = f"PR #{pr_num} {url}".strip()
             return _base(label, external=external)
 
-    # 3. Canonical clock wait or backstop (`SCHEDULED_UNTIL=YYYY-MM-DDTHH:MM:SSZ`)
-    m_until = _SCHEDULED_UNTIL_RE.search(reason_text)
-    if m_until:
-        date_s, hhmm_s, sec_s = m_until.group(1), m_until.group(2), m_until.group(3) or "00"
-        due = _parse_iso_epoch_s(f"{date_s}T{hhmm_s}:{sec_s}Z")
+    # 3. Canonical clock wait or backstop (`scheduled_until` / `SCHEDULED_UNTIL=YYYY-MM-DDTHH:MM:SSZ`)
+    due, date_s, hhmm_s = _aurora_scheduled_until(card, meta, reason_text)
+    if due is not None and date_s and hhmm_s:
         prereq = _SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
         first_part = re.split(r"(?<=[.!?])\s+|\n+", prereq, maxsplit=1)[0].strip() if prereq else ""
         prereq_short = (first_part or prereq or "scheduled check")[:200]
@@ -1922,11 +2281,18 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
             elif wake_check:
                 next_actor = "wake check"
                 is_backstop = True
+        from hermes_cli import kanban_wait_info as _kwi
+
+        clock_eta = _kwi.eta_fields("clock", waiting_since, wake_at=due)
         clock_fields: dict[str, Any] = {
             "prerequisite": prereq_short,
             "next_actor": next_actor,
+            "wait_kind": "clock",
+            "waited_since": clock_eta.get("waited_since"),
+            "expected_s": clock_eta.get("expected_s"),
+            "estimate_source": clock_eta.get("estimate_source"),
         }
-        if is_backstop and due is not None:
+        if is_backstop:
             clock_fields["backstop_at"] = due
         return _base(f"the clock until {date_s} {hhmm_s} UTC", **clock_fields)
 
@@ -1963,6 +2329,57 @@ def _enrich_panel_task(
         translated["human_request"] = hr
     elif str(card.get("block_kind") or "").strip().lower() in _NONHUMAN_BLOCK_KINDS:
         translated["human_request"] = None
+    if translated.get("status") == "running" and not translated.get("execution_observations"):
+        try:
+            from hermes_cli.execution_observations import project as _project_obs
+
+            now_s = time.time()
+            obs_at = float(translated.get("updated_at") or translated.get("current_run_started_at") or now_s)
+            lease_exp_ms = translated.get("lease_expires")
+            valid_until = (
+                float(lease_exp_ms) / 1000.0
+                if isinstance(lease_exp_ms, (int, float)) and lease_exp_ms > 0
+                else obs_at + 180.0
+            )
+            if valid_until <= obs_at:
+                valid_until = obs_at + 180.0
+            cid = str(translated.get("id") or "")
+            rev = f"aurora/{cid}/updated_at/{int(obs_at)}"
+            obs = _project_obs(
+                {
+                    "version": 1,
+                    "identity": {
+                        "kind": "card",
+                        "work_id": cid,
+                        "gateway": gateway,
+                        "profile": profile,
+                        "board": str(translated.get("board") or "default"),
+                        **({"run_id": str(translated["current_run_id"])} if translated.get("current_run_id") else {}),
+                    },
+                    "owner": {
+                        "gateway": gateway,
+                        "profile": profile,
+                        "session": str(translated.get("session_id") or translated.get("session") or ""),
+                    },
+                    "state": "running",
+                    "source": "kanban.card",
+                    "source_revision": rev,
+                    "evidence_refs": [rev],
+                    "observed_at": obs_at,
+                    "valid_until": valid_until,
+                    "last_activity": obs_at,
+                    "last_activity_kind": "heartbeat",
+                    "last_progress": None,
+                    "last_progress_kind": None,
+                    "last_progress_ref": None,
+                    "wait": None,
+                },
+                now=obs_at,
+                source_class="sidebar",
+            )
+            translated["execution_observations"] = [obs]
+        except Exception:
+            pass
     return translated
 
 
@@ -2172,17 +2589,27 @@ _OPEN_CARDS_CACHE_TTL_S = 3.0
 
 
 def _resolve_gateway_profile() -> tuple[str, str]:
-    """Resolve the local canonical ``(gateway, profile)`` scope matching Desktop session identities."""
-    gw: str | None = None
-    prof: str | None = None
-    try:
-        from pathlib import Path
-        from hermes_cli.kanban_execution_observations import card_scope
-        from hermes_constants import get_hermes_home
+    """Resolve the local canonical ``(gateway, profile)`` scope without opening any SQLite DB."""
+    gw: str | None = (os.environ.get("HERMES_GATEWAY_NAME") or "").strip() or None
+    prof: str | None = (os.environ.get("HERMES_PROFILE") or "").strip() or None
+    if not gw:
+        try:
+            from hermes_cli import kanban_db_sync as _kds
 
-        gw, prof = card_scope(Path(get_hermes_home()) / "kanban.db")
-    except Exception:
-        pass
+            cand = _kds.sync_config().get("gateway")
+            if isinstance(cand, str) and cand.strip():
+                gw = cand.strip()
+        except Exception:
+            pass
+    if not gw:
+        try:
+            mail_cfg = Path(os.environ.get("HERMES_MAIL_CONFIG") or Path.home() / ".config" / "hermes-mail" / "config.json")
+            if mail_cfg.is_file():
+                cand = json.loads(mail_cfg.read_text(encoding="utf-8-sig")).get("gateway")
+                if isinstance(cand, str) and cand.strip():
+                    gw = cand.strip()
+        except Exception:
+            pass
     if not prof:
         try:
             from hermes_cli.profiles import current_profile_name
@@ -2400,7 +2827,7 @@ def get_lanes_view(
         "planner": {
             "source": "aurora",
             "mode": "control-plane",
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         },
         "hours": hours,
         "window": window,
@@ -2451,6 +2878,167 @@ def get_lanes_view(
     }
 
 
+_CARD_ONLY_STUCK_REASONS: frozenset[str] = frozenset({
+    "needs_you",
+    "triage_overdue",
+    "linked_work_open",
+    "linked_work_running",
+    "linked_work_retained",
+    "linked_work_unsuccessful",
+    "external_down",
+})
+
+_NON_RETAINED_CARD_STUCK_REASONS: frozenset[str] = frozenset({
+    "needs_you",
+    "triage_overdue",
+    "linked_work_open",
+    "linked_work_running",
+    "external_down",
+})
+
+
+def _is_explicit_card_ask_item(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("card_id"):
+        return True
+    if str(item.get("id") or "").startswith("card:"):
+        return True
+    if item.get("kind") == "card":
+        return True
+    return False
+
+
+def _is_card_ask_item(item: Any) -> bool:
+    """True for a Kanban card ask or its paired user-steps mirror (choices with ``card-*`` values)."""
+    if _is_explicit_card_ask_item(item):
+        return True
+    if not isinstance(item, Mapping):
+        return False
+    choices = item.get("choices")
+    if isinstance(choices, list) and choices:
+        if all(
+            isinstance(ch, Mapping)
+            and str(ch.get("value") or ch.get("id") or "").startswith("card-")
+            for ch in choices
+        ):
+            return True
+    return False
+
+
+def _reconcile_stale_card_stuck_outcome(
+    row: dict[str, Any],
+    *,
+    owned: list[dict[str, Any]],
+    running_cards: list[dict[str, Any]],
+    ext_down: int,
+    gw: str,
+    prof: str,
+) -> None:
+    """Clear a stale card-driven ``stuck``/``decision`` outcome when Aurora Kanban has zero blocked cards.
+
+    Preserves ``muted``, active own-turn ``running``, ``coverage.state == 'unknown'``, non-card
+    ``unresolved`` failures, genuine open chat-level asks, and live ``triage`` / ``external_down`` waits.
+    """
+    outcome = row.get("outcome")
+    if not isinstance(outcome, dict):
+        return
+    existing_st = outcome.get("status")
+    if not isinstance(existing_st, dict):
+        return
+    cov = existing_st.get("coverage") if isinstance(existing_st.get("coverage"), dict) else {}
+    if cov.get("state") == "unknown":
+        return
+
+    existing_kind = existing_st.get("kind")
+    existing_pres = existing_st.get("presentation") if isinstance(existing_st.get("presentation"), dict) else {}
+    existing_stripe = existing_pres.get("stripe")
+    existing_reasons = (
+        [str(r) for r in existing_pres.get("reason_codes") or ()]
+        if isinstance(existing_pres.get("reason_codes"), list)
+        else []
+    )
+    if existing_kind == "muted":
+        return
+    if existing_kind == "running" and "linked_work_running" not in existing_reasons:
+        return
+    if existing_stripe != "stuck" and existing_kind != "decision":
+        return
+
+    existing_items = (
+        list(existing_st.get("items") or ())
+        if isinstance(existing_st.get("items"), list)
+        else (list(outcome.get("items") or ()) if isinstance(outcome.get("items"), list) else [])
+    )
+
+    should_clear = False
+    is_decision = existing_kind == "decision" or "needs_you" in existing_reasons or "human_ask" in existing_reasons
+    if is_decision:
+        if existing_items:
+            remaining_items = [it for it in existing_items if not _is_card_ask_item(it)]
+            has_explicit_card = any(_is_explicit_card_ask_item(it) for it in existing_items)
+            if not remaining_items and (has_explicit_card or set(existing_reasons) <= {"needs_you"}):
+                should_clear = True
+            elif len(remaining_items) < len(existing_items):
+                # Mixed asks: drop only the settled card asks, keep non-card asks red.
+                new_outcome = dict(outcome)
+                new_st = dict(existing_st)
+                new_st["items"] = remaining_items
+                if isinstance(new_outcome.get("items"), list):
+                    new_outcome["items"] = [it for it in new_outcome["items"] if not _is_card_ask_item(it)]
+                new_outcome["status"] = new_st
+                row["outcome"] = new_outcome
+                return
+        elif set(existing_reasons) == {"needs_you"}:
+            should_clear = True
+    elif existing_reasons and set(existing_reasons) <= _CARD_ONLY_STUCK_REASONS:
+        triage_cards = [c for c in owned if c.get("status") == "triage"]
+        if "triage_overdue" in existing_reasons and triage_cards:
+            return
+        if "external_down" in existing_reasons and ext_down > 0:
+            return
+        if not owned or set(existing_reasons) <= _NON_RETAINED_CARD_STUCK_REASONS:
+            should_clear = True
+
+    if not should_clear:
+        return
+
+    existing_id = existing_st.get("identity") if isinstance(existing_st.get("identity"), dict) else {}
+    rev = existing_st.get("revision")
+    gen = existing_st.get("generation")
+    lineage_root = str(row.get("_lineage_root_id") or row.get("id") or "aurora")
+    if not owned:
+        new_kind, new_stripe, new_reasons = "done", "done", ["work_settled"]
+    elif running_cards:
+        new_kind, new_stripe, new_reasons = "running", "waiting", ["linked_work_running"]
+    else:
+        new_kind, new_stripe, new_reasons = "waiting", "waiting", ["linked_work_open"]
+
+    new_st = {
+        **existing_st,
+        "status_version": 1,
+        "kind": new_kind,
+        "revision": rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 1,
+        "generation": gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 1,
+        "identity": {
+            "gateway": str(existing_id.get("gateway") or gw),
+            "profile": str(existing_id.get("profile") or row.get("profile") or prof),
+            "session_id": str(existing_id.get("session_id") or row.get("id") or ""),
+            "owner_epoch": str(existing_id.get("owner_epoch") or f"lineage:{lineage_root}"),
+        },
+        "coverage": {"state": "complete", "reasons": []},
+        "presentation": {"stripe": new_stripe, "reason_codes": new_reasons},
+    }
+    new_st.pop("items", None)
+    if not owned:
+        new_st.pop("on", None)
+    new_outcome = {**outcome, "kind": new_kind, "status": new_st}
+    new_outcome.pop("items", None)
+    if not owned:
+        new_outcome.pop("on", None)
+    row["outcome"] = new_outcome
+
+
 def annotate_kanban_activity_aurora(
     rows: list[dict[str, Any]],
     *,
@@ -2470,7 +3058,16 @@ def annotate_kanban_activity_aurora(
         prof = profile
 
     by_sid: dict[str, list[dict[str, Any]]] = {}
+    cards_by_id: dict[str, dict[str, Any]] = {}
+    delivery_by_id: dict[str, dict[str, Any]] = {}
     for c in cards:
+        cid = str(c.get("id") or "")
+        if cid:
+            cards_by_id[cid] = c
+            if c.get("status") == "scheduled":
+                dw = _aurora_delivery_wait(c)
+                if dw is not None:
+                    delivery_by_id[cid] = dw
         for sid in _card_linked_sessions(c):
             by_sid.setdefault(sid, []).append(c)
 
@@ -2515,6 +3112,107 @@ def annotate_kanban_activity_aurora(
             row["kanban_running"] = len(running_cards)
         else:
             row.pop("kanban_running", None)
+
+        # Per-card detached sidebar timers (running, open human-ask blocked, delivery/producer waits)
+        # and external-wait ETA readouts (`waited / expected  left`).
+        timed_list: list[dict[str, Any]] = []
+        ext_cards: list[dict[str, Any]] = []
+        ext_count = 0
+        ext_unknown = 0
+        ext_down = 0
+        for c in owned:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            st = str(c.get("status") or "")
+            board = _card_board_slug(c)
+            title = str(c.get("title") or "")
+            meta = c.get("metadata") if isinstance(c.get("metadata"), Mapping) else {}
+            if st == "running":
+                since = _parse_iso_epoch_s(c.get("started_at")) or _parse_iso_epoch_s(c.get("updated_at"))
+                if since is not None and since > 0:
+                    timed_list.append({
+                        "id": f"{board}/{cid}",
+                        "title": title,
+                        "state": "running",
+                        "since": since,
+                    })
+            elif _is_human_ask_card(c):
+                since = _parse_iso_epoch_s(c.get("blocked_at")) or _parse_iso_epoch_s(c.get("updated_at"))
+                if since is not None and since > 0:
+                    timed_list.append({
+                        "id": f"{board}/{cid}",
+                        "title": title,
+                        "state": "blocked",
+                        "since": since,
+                    })
+            elif st == "scheduled":
+                dw = delivery_by_id.get(cid)
+                if dw is not None:
+                    ext = dw["external"]
+                    ext_state = ext.get("state")
+                    if ext_state == "external_down":
+                        ext_down += 1
+                    else:
+                        ext_count += 1
+                        if ext_state == "external_unknown" or ext.get("job") == "unknown":
+                            ext_unknown += 1
+                    ext_cards.append({
+                        "task_id": cid,
+                        "title": title,
+                        "external": ext,
+                        "eta": dw["eta"],
+                    })
+                    since = dw.get("waited_since")
+                    if since is not None and since > 0:
+                        timed_list.append({
+                            "id": f"{board}/{cid}",
+                            "title": title,
+                            "state": "waiting",
+                            "since": since,
+                            "wait_kind": dw["wait_kind"],
+                        })
+                else:
+                    # Scheduled waiting on a running producer card
+                    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
+                    target_cid = str(wake_on_card.get("card_id") or "").strip()
+                    if not target_cid:
+                        m_wc = _WAKE_CARD_RE.search(str(meta.get("wake_check") or ""))
+                        if m_wc:
+                            target_cid = m_wc.group(1)
+                    prod = cards_by_id.get(target_cid) if target_cid else None
+                    if prod and prod.get("status") in ("running", "review"):
+                        since = _aurora_waited_since(c, meta)
+                        if since is not None and since > 0:
+                            timed_list.append({
+                                "id": f"{board}/{cid}",
+                                "title": title,
+                                "state": "waiting",
+                                "since": since,
+                            })
+
+        timed_list.sort(key=lambda item: (item["state"] != "running", item["since"], item["id"]))
+        if timed_list:
+            row["kanban_timed_cards"] = timed_list[:6]
+            row["kanban_timed_more"] = max(0, len(timed_list) - 6)
+        else:
+            row.pop("kanban_timed_cards", None)
+            row.pop("kanban_timed_more", None)
+
+        for field, count_val in (
+            ("kanban_external", ext_count),
+            ("kanban_external_unknown", ext_unknown),
+            ("kanban_external_down", ext_down),
+        ):
+            if count_val:
+                row[field] = count_val
+            else:
+                row.pop(field, None)
+        if ext_cards:
+            ext_cards.sort(key=lambda item: (item["external"].get("observed_at") or 0, item["task_id"]), reverse=True)
+            row["kanban_external_cards"] = ext_cards[:10]
+        else:
+            row.pop("kanban_external_cards", None)
 
         if blocked_cards:
             row["kanban_blocked"] = len(blocked_cards)
@@ -2570,6 +3268,44 @@ def annotate_kanban_activity_aurora(
         else:
             row.pop("kanban_blocked", None)
             row.pop("needs_you", None)
+            _reconcile_stale_card_stuck_outcome(
+                row,
+                owned=owned,
+                running_cards=running_cards,
+                ext_down=ext_down,
+                gw=gw,
+                prof=prof,
+            )
+            if ext_cards and not running_cards:
+                outcome = row.get("outcome")
+                if not isinstance(outcome, dict):
+                    outcome = {}
+                    row["outcome"] = outcome
+                existing_st = outcome.get("status") if isinstance(outcome.get("status"), dict) else {}
+                existing_kind = existing_st.get("kind")
+                if existing_kind not in ("muted", "decision", "running"):
+                    existing_id = existing_st.get("identity") if isinstance(existing_st.get("identity"), dict) else {}
+                    rev = existing_st.get("revision")
+                    gen = existing_st.get("generation")
+                    lineage_root = str(row.get("_lineage_root_id") or row.get("id") or "aurora")
+                    outcome["status"] = {
+                        **existing_st,
+                        "status_version": 1,
+                        "kind": "waiting",
+                        "revision": rev if isinstance(rev, int) and rev >= 0 else 1,
+                        "generation": gen if isinstance(gen, int) and gen >= 0 else 1,
+                        "identity": {
+                            "gateway": str(existing_id.get("gateway") or gw),
+                            "profile": str(existing_id.get("profile") or row.get("profile") or prof),
+                            "session_id": str(existing_id.get("session_id") or row.get("id") or ""),
+                            "owner_epoch": str(existing_id.get("owner_epoch") or f"lineage:{lineage_root}"),
+                        },
+                        "coverage": {"state": "complete", "reasons": []},
+                        "presentation": {
+                            "stripe": "stuck" if ext_down else "external",
+                            "reason_codes": ["external_down" if ext_down else "external_wait"],
+                        },
+                    }
     return rows
 
 

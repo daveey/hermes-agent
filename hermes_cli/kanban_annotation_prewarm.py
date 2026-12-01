@@ -74,6 +74,14 @@ def prewarm_annotation() -> bool:
 
 def _prewarm_annotation() -> bool:
     try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return True
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    try:
         from hermes_cli import kanban_session_activity as ksa
 
         return ksa._annotation_snapshot() is not None

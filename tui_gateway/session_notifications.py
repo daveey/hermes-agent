@@ -1309,6 +1309,14 @@ def _kb_owner_refusal(sid: str, session: dict):
 
 
 def _notif_collect_kanban(session: dict, *, remote_only=False) -> tuple:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        if _ak.is_primary() or _ak.is_enabled():
+            return [], []
+    except Exception:
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            return [], []
     claims: list = []
     texts = []
     if time.monotonic() >= float(session.get("_kanban_refused_until") or 0):

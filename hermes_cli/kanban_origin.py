@@ -87,7 +87,18 @@ def ambient_origin_ref() -> str:
     return (os.environ.get(ENV) or "").strip()
 
 
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _hub_db() -> Optional[Path]:
+    if _aurora_kanban_enabled():
+        return None
     base = os.environ.get("HERMES_HUB_STATE") or str(Path.home() / ".local" / "state" / "hermes-hub")
     p = Path(base) / "hub.db"
     return p if p.is_file() else None

@@ -130,7 +130,27 @@ def _origin_scope() -> tuple[str, ...]:
             os.environ.get('HERMES_MAIL_CONFIG', str(Path.home() / '.config/hermes-mail/config.json')))
 
 
+def _aurora_kanban_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        return bool(_ak.is_primary() or _ak.is_enabled())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _aurora_primary_enabled() -> bool:
+    try:
+        from hermes_cli import aurora_kanban as _ak
+
+        return bool(_ak.is_primary())
+    except Exception:
+        return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _board_db_paths() -> list[Path]:
+    if _aurora_kanban_enabled():
+        return []
     from hermes_cli import kanban_db
 
     paths: list[Path] = []
@@ -382,6 +402,8 @@ def _unseen_on(conn: sqlite3.Connection) -> dict[str, int]:
 # children inherit their own origin subscription/receipt; dependency children may
 # be unrelated downstream work and MUST NOT be walked. Ledger release stays strict.
 def _hub_db_path() -> Path | None:
+    if _aurora_kanban_enabled():
+        return None
     base = os.environ.get("HERMES_HUB_STATE") or str(Path.home() / ".local" / "state" / "hermes-hub")
     path = Path(base) / "hub.db"
     return path if path.is_file() else None
@@ -779,6 +801,8 @@ def _owner_evidence_of(task: dict[str, Any]) -> dict[str, Any]:
 def _replica_paths() -> list[Path]:
     """The board replicas the counts read when ``kanban.sync.links_reader`` is ``replica`` (else none), so a pull
     that changes a chat's cards invalidates the cached counts like a local board write does. [daveey]"""
+    if _aurora_kanban_enabled():
+        return []
     try:
         from hermes_cli import kanban_db_sync as _sync
         if _sync.sync_config().get("links_reader") != "replica":
@@ -931,6 +955,8 @@ def _remote_links(stale_ok: bool = False) -> list[dict[str, Any]]:
 
 
 def _links_entry(stale_ok: bool, *, with_rows: bool = False):
+    if _aurora_kanban_enabled():
+        return ([], []) if with_rows else []
     from hermes_cli.fact_remote_links import _current
     binding = _current.get()
     if stale_ok:
@@ -1637,6 +1663,8 @@ def _remote_cards(ids: list[str] | None, statuses: tuple[str, ...], stale_ok: bo
     """Cards on other gateways linked to these chats (``ids`` None = every chat): from the synced chat links in the
     replicas when ``kanban.sync.links_reader`` is ``replica`` (RFC phase 5), else from the origin-ledger projection.
     The sidebar counts and ``session_tasks`` both read this, so they are one projection in either mode. [daveey]"""
+    if _aurora_kanban_enabled():
+        return []
     from hermes_cli import kanban_db_sync as _sync
     if _sync.sync_config().get("links_reader") == "replica":
         from hermes_cli.kanban_origin_obligations import selected_remote_cards
@@ -1660,6 +1688,16 @@ def session_tasks(session_ids: Iterable[str], statuses: tuple[str, ...] = LISTED
     ids = [s for s in dict.fromkeys(str(s) for s in session_ids if s)]
     if not ids:
         return []
+    if _aurora_kanban_enabled():
+        try:
+            from hermes_cli import aurora_kanban as _ak
+
+            return _ak.session_tasks_for_panel(ids, tuple(statuses))
+        except Exception:
+            if _aurora_primary_enabled():
+                _log.error("aurora_kanban session_tasks failed under HERMES_AURORA_PRIMARY=1", exc_info=True)
+                raise
+            _log.debug("aurora_kanban session_tasks fallback to SQLite", exc_info=True)
     out: list[dict[str, Any]] = []
     deadline = _busy.request_deadline()  # one busy-retry budget for the whole request, not per board
     for path in _board_db_paths():
@@ -1838,11 +1876,19 @@ def annotate_kanban_activity(rows: list[dict[str, Any]], *, display: bool = Fals
     render without them."""
     if not rows:
         return rows
+    aurora_primary = _aurora_primary_enabled()
     try:
         from hermes_cli import aurora_kanban as _ak
-        if _ak.is_enabled():
+        if _ak.is_enabled() or aurora_primary:
             return _ak.annotate_kanban_activity_aurora(rows)
     except Exception:
+        if aurora_primary:
+            _log.error(
+                "aurora_kanban annotate_kanban_activity failed under HERMES_AURORA_PRIMARY=1; "
+                "refusing SQLite fallback and marking rows kanban_unknown",
+                exc_info=True,
+            )
+            return _mark_kanban_unknown(rows)
         _log.debug("aurora_kanban annotate_kanban_activity fallback to SQLite", exc_info=True)
     # Conservative lower bound: counts may come from the short monotonic cache.
     # Never re-date a cached zero as a new owner observation.
