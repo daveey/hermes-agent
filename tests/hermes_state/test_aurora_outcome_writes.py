@@ -71,4 +71,5 @@ def test_aurora_refresh_outcome_delegates_to_control_plane(monkeypatch: pytest.M
     mock_refresh.assert_called_once()
     assert mock_refresh.call_args.args == ("s2",)
     assert mock_refresh.call_args.kwargs["trigger"] == "turn_end"
-    assert set(mock_refresh.call_args.kwargs["process_evidence"]) & {"processes", "processes_error"}
+    evidence = mock_refresh.call_args.kwargs["process_evidence"]
+    assert set(evidence) & {"processes", "processes_error"} and evidence["process_source"]

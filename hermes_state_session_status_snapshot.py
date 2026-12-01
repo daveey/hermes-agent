@@ -186,19 +186,39 @@ def _process_items(db: Any, tip: str) -> list[dict]:
     return items
 
 
+def _process_source(db: Any) -> str:
+    """Which inventory a process reading is: this host plus the checkpoint file it read (one per Hermes home,
+    resolved under the chat owner's home like the reading itself)."""
+    import socket
+    from tools.process_registry import _checkpoint_path
+
+    with _so()._owner_scope(db):
+        path = str(_checkpoint_path().absolute())
+    host = "-".join(socket.gethostname().split())[:120] or "unknown-host"
+    return f"{host}:{hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}"
+
+
 def process_evidence(db: Any, sid: str) -> dict[str, Any]:
     """This host's process reading for the Aurora control plane's refresh, which cannot see the registry or
-    checkpoint of the gateway owning the chat (without it a chat whose background processes still run read as
-    ``done``). ``{"processes": [...]}`` is a complete reading; a raising reader is ``{"processes_error": ...}``,
-    never an empty list."""
+    checkpoint of the gateway owning the chat (without it a chat whose background processes still ran read as
+    ``done``). ``{"processes": [...]}`` is the complete inventory of ``process_source`` only (this host + home),
+    never of the session: an Aurora chat can be refreshed from a host that does not run its processes, and the
+    control plane replaces just that source's items. A raising reader is ``{"processes_error": ...}``, never an
+    empty list; a source that cannot be named sends no reading at all."""
+    try:
+        with _so()._db_scope(db) as handle:
+            source = _process_source(handle)
+    except Exception:  # health: allow BLE001 -- an unnamed source asserts nothing; prior evidence is kept
+        logger.warning("session status: process source unavailable for %s (aurora refresh)", sid, exc_info=True)
+        return {}
     try:
         with _so()._db_scope(db) as handle:
             items = _process_items(handle, _so()._tip(handle, sid))
     except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
         logger.warning("session status: processes unreadable for %s (aurora refresh)", sid, exc_info=True)
-        return {"processes_error": f"process_read_failed:{type(exc).__name__}"}
+        return {"process_source": source, "processes_error": f"process_read_failed:{type(exc).__name__}"}
     keep = ("id", "state", "at", "acknowledged", "label")
-    return {"processes": [{k: item[k] for k in keep if k in item} for item in items]}
+    return {"process_source": source, "processes": [{k: item[k] for k in keep if k in item} for item in items]}
 
 
 def _goal_items(db: Any, ids: list[str]) -> list[dict]:

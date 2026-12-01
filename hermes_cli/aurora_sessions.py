@@ -1748,8 +1748,8 @@ def refresh_session_outcome(
     profile_name: Optional[str] = None,
     process_evidence: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    """``process_evidence`` (``processes`` or ``processes_error``) is the calling host's process reading: the
-    control plane has no process registry of its own."""
+    """``process_evidence`` (``process_source`` with ``processes`` or ``processes_error``) is the calling host's
+    own process reading: the control plane has no process registry and keeps one inventory per source."""
     body: dict[str, Any] = {"trigger": trigger, **(process_evidence or {})}
     if profile_name and profile_name != "all":
         body["profile_name"] = profile_name

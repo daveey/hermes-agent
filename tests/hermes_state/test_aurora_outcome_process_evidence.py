@@ -88,6 +88,64 @@ def test_checkpoint_only_process_is_sent_running(db, control_plane, sleeper, tmp
     assert _running(control_plane[-1]) == ["process:proc_foreign"]
 
 
+def test_a_reading_names_its_own_source_so_another_host_or_home_cannot_speak_for_the_owner(
+        db, control_plane, sleeper, tmp_path, monkeypatch):
+    """An Aurora chat can be refreshed (``hermes sessions outcome --refresh``) from a host or Hermes home that
+    does not run its processes. That reader's inventory is empty while the owner's sleeper still runs, so every
+    reading carries the source it is the complete inventory OF, and the control plane replaces only that
+    source's items (its tests: another source's ``[]`` keeps the owner's running process)."""
+    owner, other = tmp_path / "owner-home" / "processes.json", tmp_path / "other-home" / "processes.json"
+    owner.parent.mkdir()
+    owner.write_text(json.dumps([{
+        "session_id": "proc_on_owner", "parent_session_id": "chat", "pid": sleeper.pid,
+        "host_start_time": registry_module.process_registry._safe_host_start_time(sleeper.pid),
+        "pid_scope": "host", "command": "sleep 60"}]))
+    fixtures.turn(db)
+
+    def refresh(checkpoint, host, trigger="manual"):
+        monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+        monkeypatch.setattr("socket.gethostname", lambda: host)
+        so.refresh_outcome("chat", trigger, db=db)
+        return control_plane[-1]
+
+    first = refresh(owner, "host-a", "turn_end")
+    assert _running(first) == ["process:proc_on_owner"]
+    other_home = refresh(other, "host-a")
+    other_host = refresh(owner.parent / "absent.json", "host-b")
+    same_path_other_host = refresh(owner, "host-b")
+    assert sleeper.poll() is None
+    assert other_home["processes"] == [] and other_host["processes"] == []
+    sources = [body["process_source"] for body in (first, other_home, other_host, same_path_other_host)]
+    assert len(set(sources)) == 4, sources
+    assert all(src and not any(ch.isspace() for ch in src) and len(src) <= 200 for src in sources)
+    assert sources[0].startswith("host-a:") and str(tmp_path) not in "".join(sources)
+    # The same host and home is one source across refreshes and triggers: its own later reading settles it.
+    again = refresh(owner, "host-a", "notice")
+    assert again["process_source"] == first["process_source"]
+
+
+def test_an_unreadable_inventory_still_names_its_source(db, control_plane, tmp_path, monkeypatch):
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    source = control_plane[-1]["process_source"]
+    checkpoint.write_text("{not json")
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert "processes" not in control_plane[-1]
+    assert control_plane[-1]["process_source"] == source
+
+
+def test_a_source_that_cannot_be_named_sends_no_reading(db, control_plane, monkeypatch):
+    def boom():
+        raise OSError("no home")
+
+    monkeypatch.setattr(registry_module, "_checkpoint_path", boom)
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert control_plane[-1] == {"trigger": "turn_end"}
+
+
 def test_other_owner_and_no_process_send_a_complete_empty_reading(db, control_plane):
     registry_module.process_registry._running["proc_other"] = ProcessSession(
         id="proc_other", command="sleep 60", cwd="/", task_id="task", parent_session_id="other")
@@ -95,6 +153,7 @@ def test_other_owner_and_no_process_send_a_complete_empty_reading(db, control_pl
     so.refresh_outcome("chat", "turn_end", db=db)
     assert control_plane[-1]["processes"] == []
     assert control_plane[-1]["trigger"] == "turn_end"
+    assert control_plane[-1]["process_source"]
 
 
 def test_unreadable_processes_are_an_error_never_an_empty_list(db, control_plane, tmp_path, monkeypatch):
