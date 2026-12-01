@@ -5,7 +5,27 @@ administrative obligation. It does **not** promote, unblock, resume, retry, sati
 a dependency, approve spend, clear a safety refusal, or attest live eligibility.
 The unchanged `stranded` report remains a diagnostic, not an admission gate.
 
-## Supported custody
+## Aurora control-plane custody
+
+On Aurora the same preview/apply/escalate commands and obligation JSON record
+`metadata.actionability_contract` directly on the card. Use its existing assignee
+or, for an unassigned card, `{"kind":"owning_session","refs":["<owning session>"]}`.
+Only an owning chat, its assignee profile or an operator may record it; worker
+shells remain fenced. The control plane must advertise actionability fencing;
+apply and comment creation use atomic card-version checks and escalation uses
+an idempotency key derived from `op_id`.
+
+The frozen obligation binds the status, owner, blocked clock and scheduled wait
+(wake time, reason, producer card/statuses and probe). Changing that wait makes
+an unapplied preview stale and invalidates a recorded contract. Unrelated wake
+observations do not renew it. The census and escalation use the exact recorded
+deadline, even before a scheduled wake; that administrative deadline changes
+neither execution admission nor the wake clock. An overdue escalation posts one
+owner-addressed comment, never releases a hold or retries work. Historical cards
+without an owner-supplied deadline stay explicit residuals: notify the existing
+owner to record a real obligation or re-park, rather than inventing a deadline.
+
+## SQLite / synced Board custody
 
 Run on the task's primary home board, using that home's authenticated gateway.
 The command reads the complete canonical execution inventory and all canonical

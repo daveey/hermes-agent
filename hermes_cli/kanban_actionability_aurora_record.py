@@ -47,6 +47,9 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
     return {'status': card.get('status'), 'assignee': card.get('assignee') or None,
             'owning_session_id': card.get('owning_session_id') or None,
             'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
+            'scheduled_wait': json.loads(canonical({key: meta.get(key) for key in
+                               ('schedule_reason', 'wake_on_card', 'wake_check')}))
+                              if card.get('status') == 'scheduled' else None,
             'blocked_at': _epoch(card.get('blocked_at')) if card.get('status') == 'blocked' else None}
 
 

@@ -224,6 +224,9 @@ def project(facts: dict, *, now: int, frozen: bool = False) -> dict:
     if task['status'] == 'scheduled' and wake and not invalid_creation and not any(
             facts.get(k) for k in ('pending_command', 'stop', 'containment', 'human_step', 'dependencies')):
         deadline = max(deadline or 0, wake + 600)
+    # An accepted owner obligation is an administrative deadline, not a wake/admission clock.
+    # Keep it exact (including before the scheduled wake), as the escalation writer does.
+    deadline = positive_time(facts.get('recorded_deadline_at')) or deadline
     row = {'version': 1, 'task_id': task['id'], 'status': task['status'], 'contract_key': key,
            'evidence_state': 'unknown' if facts.get('unknown') else 'known',
            'owner': facts.get('administrative_owner') or owner(task.get('assignee')),
