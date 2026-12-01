@@ -1,31 +1,86 @@
 """Pure review policy for already repository-scoped Hermes changes.
 
 This does not authorize shipping: automated still requires CI and a diff check.
+Mandatory full independent exact-head review is restricted strictly to high-risk
+boundaries (security/auth, money/spend, DB schema/cutover/migrations, live
+deploy/infra/CI) plus review/merge policy and checkout guards.
 Callers must supply complete, trusted Git patches, not truncated API previews.
 """
 
+from __future__ import annotations
 
-import io
 import re
-import tokenize
 from collections.abc import Sequence
 from pathlib import PurePosixPath
 
 
-# Apply before the test allowlist, including to tests of these subsystems.
-_SENSITIVE = re.compile(
-    r"dispatch|schedul|selfwork|admission|kanban|credential|auth|secret|password|token|"
-    r"api.?key|quota|pac(?:ing|er)|budget|bill|money|cost|pricing|payment|spend|"
-    r"rate.?limit|account|usage|backoff|throttl|capacity|reservation",
+# High-risk boundaries (+ review/merge policy & checkout guard self-protection).
+# Applied before routine allowlisting, including to tests of these boundaries.
+_SECURITY_AUTH = re.compile(
+    r"(?:^|[/_.-])(?:security|auth|authn|authz|oauth|kms|vault|rbac|acl|jwt|tls|ssl|csrf|"
+    r"passwd|keychain|keyring|privkey)(?:[/_.-]|$)|"
+    r"authenticat|authoriz|credential|secret|password|crypto|cipher|encrypt|decrypt|"
+    r"signing|signer|signature|permission|token.?broker|api.?key|private.?key|access.?control|"
+    r"(?:auth|access|refresh|bearer|api|secret|csrf|session|id|oauth)[_.-]?token",
     re.IGNORECASE,
 )
-_SHARED = re.compile(
-    r"conftest|fixture|helper|support|harness|runner|run_tests|(?:^|[/_.-])ci(?:[/_.-]|$)|"
-    r"workflow|build|config|setup|bootstrap|plugin|pytest|tox|nox|makefile|"
-    r"docker|lockfile|package|requirements|pyproject",
+
+_MONEY_SPEND = re.compile(
+    r"(?:^|[/_.-])(?:money|spend|spending|bill|billing|budget|cost|costs|pricing|price|"
+    r"payment|payments|quota|quotas|rental|rentals|invoice|invoices|stripe|paywall)(?:[/_.-]|$)|"
+    r"compute.?rental|gpu.?rental|spend.?limit|cost.?track|bill(?:ing|able)",
     re.IGNORECASE,
 )
+
+_DB_SCHEMA_PATH = re.compile(
+    r"(?:^|/)(?:sql|migrations|alembic)/|\.sql$|"
+    r"schema|migration|cutover",
+    re.IGNORECASE,
+)
+
+_HERMES_STATE_PY = re.compile(r"(?:^|/)hermes_state[^/]*\.py$", re.IGNORECASE)
+
+_SQL_DDL = re.compile(
+    r"\b(?:CREATE|ALTER|DROP)\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+|TEMP(?:ORARY)?\s+)?"
+    r"(?:TABLE|INDEX|VIEW|TRIGGER|SCHEMA|SEQUENCE|TYPE|EXTENSION|DATABASE|FUNCTION|PROCEDURE)\b|"
+    r"\bALTER\s+TABLE\b|\bADD\s+COLUMN\b|\bDROP\s+COLUMN\b|\bRENAME\s+(?:TO|COLUMN)\b|"
+    r"\bSCHEMA_VERSION\b|\bMIGRATION_VERSION\b",
+    re.IGNORECASE,
+)
+
+_DEPLOY_INFRA_CI = re.compile(
+    r"^\.github/(?:workflows|actions)/|"
+    r"(?:^|/)(?:scripts/ci|hosts|deploy|infra|terraform|docker|systemd|launchd)/|"
+    r"(?:^|/)Dockerfile(?:[._-].*)?$|"
+    r"(?:^|/)(?:docker-)?compose[^/]*\.ya?ml$|"
+    r"\.(?:tf|tfvars|service|timer|plist)$|"
+    r"hermes[-_]sync|"
+    r"(?:^|/)hermes_cli/update(?:_[^/]*)?\.py$|"
+    r"(?:^|/)tests/hermes_cli/test_update(?:_[^/]*)?\.py$",
+    re.IGNORECASE,
+)
+
+_POLICY_AND_GUARDS = re.compile(
+    r"kanban[_-]selfwork[_-](?:risk|sampling)|"
+    r"ship[_-]only[_-]guard|"
+    r"push[_-]guard|"
+    r"live[_-]checkout[_-]guard|"
+    r"hermes[_-]core[_-]wt[_-]land|"
+    r"(?:^|/)lefthook\.ya?ml$",
+    re.IGNORECASE,
+)
+
+_PATH_BOUNDARIES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (_SECURITY_AUTH, "security, auth, secrets, crypto, signing, or permissions boundary"),
+    (_MONEY_SPEND, "money, spend, billing, budget, cost, pricing, quota, or compute rental boundary"),
+    (_DB_SCHEMA_PATH, "DB schema, migration, cutover, or SQL DDL boundary"),
+    (_DEPLOY_INFRA_CI, "live-deploy, infra, CI workflow, or updater boundary"),
+    (_POLICY_AND_GUARDS, "review/merge policy or checkout guard boundary"),
+)
+
 _HUNK = re.compile(r"@@ -([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@(?: .*)?")
+_DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".txt"})
+_UI_PREFIXES = ("apps/desktop/", "web/", "desktop-plugins/", "ui-tui/", "apps/shared/")
 
 
 def _valid_path(path):
@@ -98,47 +153,30 @@ def _patch_hunks(patch, path):
     return hunks if hunks and changed else None
 
 
-def _comment_tokens(source):
-    """Tokenize a known file prefix, never an arbitrary hunk interior."""
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError):
-        return None
-    if any(token.type == tokenize.ERRORTOKEN for token in tokens):
-        return None
-    return tokens
+def _boundary_reason(path: str) -> str | None:
+    for pattern, reason in _PATH_BOUNDARIES:
+        if pattern.search(path):
+            return reason
+    return None
 
 
-def _guard_comments_only(hunks):
-    # Starting at line one establishes lexical state: '# prose' inside an unseen
-    # triple-quoted string is NOT a comment. Gaps destroy that proof.
-    old, new, edits = [], [], []
-    for old_start, new_start, old_lines, new_lines, changed in hunks:
-        if old_start != len(old) + 1 or new_start != len(new) + 1:
-            return False
-        old.extend(old_lines)
-        new.extend(new_lines)
-        edits.extend(changed)
-    for _, text in edits:
-        if not re.fullmatch(r"[ \t]*# [A-Za-z0-9 .,()'/-]+\n", text):
-            return False
-        # Tool directives are executable configuration, not wording. Keep this
-        # allowlist intentionally narrow; unfamiliar punctuation stays full.
-        if re.search(r"coding|noqa|type|fmt|health|pragma|doctest|ruff|pylint|mypy|pyright|isort|nosec|bandit|coverage|yapf|black", text, re.IGNORECASE):
-            return False
-    old_tokens = _comment_tokens("".join(old))
-    new_tokens = _comment_tokens("".join(new))
-    if old_tokens is None or new_tokens is None:
-        return False
-    # The edits must actually be comment tokens, not strings or continuations.
-    for lines, tokens, prefix in ((old, old_tokens, "-"), (new, new_tokens, "+")):
-        comment_lines = {token.start[0] for token in tokens if token.type == tokenize.COMMENT}
-        edited_text = {text for side, text in edits if side == prefix}
-        if any(number not in comment_lines for number, text in enumerate(lines, 1) if text in edited_text):
-            return False
-    ignored = {tokenize.COMMENT, tokenize.NL}
-    return ([(token.type, token.string) for token in old_tokens if token.type not in ignored]
-            == [(token.type, token.string) for token in new_tokens if token.type not in ignored])
+def _has_sql_ddl(hunks) -> bool:
+    for _, _, _, _, edits in hunks:
+        for _, text in edits:
+            if _SQL_DDL.search(text):
+                return True
+    return False
+
+
+def _routine_reason(path_str: str) -> str:
+    path = PurePosixPath(path_str)
+    if path_str.startswith(("tests/", "tests-js/")):
+        return "ordinary test-only change"
+    if path.suffix.lower() in _DOC_SUFFIXES or path_str.startswith(("docs/", "website/docs/")):
+        return "ordinary documentation change"
+    if path_str.startswith(_UI_PREFIXES):
+        return "ordinary UI change"
+    return "ordinary routine change"
 
 
 def _change_reason(change):
@@ -157,21 +195,15 @@ def _change_reason(change):
         return "invalid repository-relative path", False
     if old != new:
         return "path change requires full review", False
-    if _SENSITIVE.search(old):
-        return "dispatcher, credentials, quota, pacing or money area", False
-    if _SHARED.search(old):
-        return "shared test infrastructure, CI, build or configuration area", False
+    boundary = _boundary_reason(old)
+    if boundary is not None:
+        return boundary, False
     hunks = _patch_hunks(change["patch"], old)
     if hunks is None:
         return "missing, malformed or unsafe patch", False
-    path = PurePosixPath(old)
-    if old.startswith("tests/") and path.name.startswith("test_") and path.suffix == ".py":
-        return "ordinary Python test-only change", True
-    if (change["status"] == "M" and path.parts[0] in {"hermes_cli", "agent", "gateway", "tools", "cron"}
-            and path.suffix == ".py" and re.search(r"(?:^|_)guards?(?:_|$)", path.stem)
-            and _guard_comments_only(hunks)):
-        return "lexically proven guard comment-only wording", True
-    return "unrecognized production change requires full review", False
+    if _HERMES_STATE_PY.search(old) and _has_sql_ddl(hunks):
+        return "DB schema, migration, cutover, or SQL DDL boundary", False
+    return _routine_reason(old), True
 
 
 def classify_diff(changes):
@@ -191,14 +223,9 @@ def classify_diff(changes):
 
 
 def requires_full_check(changes):
-    """Sampling differs from review: ordinary runtime fixes may be sampled.
+    """High-risk boundaries and invalid/incomplete evidence always require a full check.
 
-    Sensitive paths and unknown/incomplete evidence always get a post-merge
-    check. Reuse the same complete-patch validation rather than trust a title.
+    Ordinary routine bug fixes, UI tweaks, tests, and docs may be sampled.
+    Reuse the same complete-patch validation rather than trust a title.
     """
-    verdict = classify_diff(changes)
-    sampleable = {
-        "ordinary Python test-only change", "lexically proven guard comment-only wording",
-        "unrecognized production change requires full review",
-    }
-    return any(reason not in sampleable for reason in verdict['reasons'])
+    return classify_diff(changes)["risk"] != "automated"

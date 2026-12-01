@@ -542,6 +542,14 @@ def test_nightly_workflow_is_dispatch_only_and_calls_the_gates_e2e_job():
     assert gate["uses"] == call["uses"] and gate["with"]["e2e"] is True
 
 
+def test_upstream_sync_workflow_is_dispatch_only():
+    wf = _wf("upstream-sync.yml")
+    triggers = wf.get("on", wf.get(True))
+    assert set(triggers) == {"workflow_dispatch"}, (
+        "legacy 3-way fork-merge push trigger is retired; manual workflow_dispatch only"
+    )
+
+
 def test_python_input_defaults_on_and_gates_only_the_python_lanes():
     tests = _wf("tests.yml")
     assert tests["on"]["workflow_call"]["inputs"]["python"]["default"] is True

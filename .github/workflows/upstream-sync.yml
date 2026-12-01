@@ -1,19 +1,15 @@
 name: Upstream sync full suite
 
-# The evidence scripts/ci/upstream_sync.py requires before an upstream sync may reach main:
-# the full suite (all eight Python slices + e2e) on the fork's own self-hosted runners, at exactly
-# the candidate's head. The gate stages each candidate on sync/upstream-<sha>; nothing else
-# should push these branches.
+# Legacy 3-way fork merges into `main` (and their automatic `push: branches: ['sync/upstream-*']`
+# CI trigger) are retired in favor of Track 4's clean `realign/upstream-v2` checkout per
+# `strangle_fig_upstream_realignment_plan.md`. Keep this workflow as manual `workflow_dispatch`
+# only so the full-suite job definition remains callable on demand.
 on:
-  push:
-    branches: ['sync/upstream-*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Every candidate has its own immutable SHA branch. A main push, another sync,
-# or a rerun cannot supersede this evidence before publication (main's busy-branch
-# concurrency cancelled both push runs of the 10-29 sync).
 concurrency:
   group: upstream-sync-${{ github.run_id }}
   cancel-in-progress: false

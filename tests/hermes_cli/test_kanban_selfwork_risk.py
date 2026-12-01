@@ -4,7 +4,7 @@ import difflib
 
 import pytest
 
-from hermes_cli.kanban_selfwork_risk import classify_diff
+from hermes_cli.kanban_selfwork_risk import classify_diff, requires_full_check
 
 
 def change(path="tests/hermes_cli/test_render.py", before="assert 1\n", after="assert 2\n", **extra):
@@ -15,30 +15,163 @@ def change(path="tests/hermes_cli/test_render.py", before="assert 1\n", after="a
     return item
 
 
-def test_ordinary_test_edit_is_automated():
-    result = classify_diff([change()])
+@pytest.mark.parametrize("path", [
+    # Routine runtime / CLI bug fixes
+    "hermes_cli/render.py",
+    "hermes_cli/kanban_dispatch.py",
+    "hermes_cli/context_switch_guard.py",
+    "agent/tokenizer.py",
+    "tools/file_search.py",
+    "hermes_state_sessions.py",
+    # UI tweaks
+    "apps/desktop/src/App.tsx",
+    "apps/desktop/src/components/TokenCounter.tsx",
+    "web/src/components/Sidebar.tsx",
+    "desktop-plugins/kanban/index.tsx",
+    "ui-tui/src/panel.tsx",
+    "apps/shared/src/format.ts",
+    # Ordinary tests
+    "tests/hermes_cli/test_render.py",
+    "tests/hermes_cli/test_kanban_dispatch.py",
+    "tests/cron/test_scheduler.py",
+    "tests/conftest.py",
+    "tests-js/desktop/sidebar.test.ts",
+    # Docs
+    "README.md",
+    "docs/authors.md",
+    "website/docs/getting-started.mdx",
+])
+def test_routine_bug_fixes_ui_tests_and_docs_are_automated(path):
+    result = classify_diff([change(path)])
     assert result["risk"] == "automated"
     assert result["reasons"] and all(isinstance(reason, str) for reason in result["reasons"])
+    assert requires_full_check([change(path)]) is False
 
 
 @pytest.mark.parametrize("path", [
-    "hermes_cli/kanban_dispatch.py", "tests/hermes_cli/test_kanban_dispatch.py",
-    "tests/hermes_cli/test_kanban_selfwork_risk.py", "tests/cron/test_scheduler.py",
-    "tests/test_credentials.py", "tests/test_auth.py", "tests/test_secrets.py",
-    "tests/test_oauth.py", "tests/test_token_broker.py", "tests/test_api_key.py",
-    "tests/test_quota.py", "tests/test_pacing.py", "tests/test_budget.py",
-    "tests/test_billing.py", "tests/test_money.py", "tests/test_cost.py",
-    "tests/test_rate_limit.py", "tests/test_account_usage.py",
-    "tests/conftest.py", "tests/helpers/conftest.py", "tests/fixtures/data.py",
-    "tests/test_fixtures.py", "tests/run_tests.py", "tests/test_runner.py",
-    "tests/ci/test_docs.py", ".github/workflows/test.yml", "scripts/run_tests.sh",
-    "tests/pytest.ini", "tests/package.json", "tests/pyproject.toml",
-    "tests/test_build.py", "tests/test_config.py", "tests/test_setup.py",
-    "tests/test_shell.sh", "tests/test_payload.json", "tests/__init__.py",
-    "hermes_cli/render.py", "README.md",
+    "hermes_cli/auth_guard.py",
+    "hermes_cli/oauth_flow.py",
+    "hermes_cli/token_broker.py",
+    "hermes_cli/vault_client.py",
+    "agent/secret_scope.py",
+    "tools/kms_signer.py",
+    "hermes_cli/crypto_utils.py",
+    "hermes_cli/signing.py",
+    "agent/permissions.py",
+    "hermes_cli/security_policy.py",
+    "hermes_cli/bearer_token.py",
+    "tests/test_credentials.py",
+    "tests/test_auth.py",
+    "tests/test_secrets.py",
+    "tests/test_oauth.py",
+    "tests/test_token_broker.py",
+    "tests/test_api_key.py",
 ])
-def test_sensitive_shared_configuration_and_unknown_paths_are_full(path):
-    assert classify_diff([change(path)])["risk"] == "full"
+def test_security_and_auth_boundary_is_full(path):
+    result = classify_diff([change(path)])
+    assert result["risk"] == "full"
+    assert requires_full_check([change(path)]) is True
+
+
+@pytest.mark.parametrize("path", [
+    "hermes_cli/quota_guard.py",
+    "hermes_cli/money_guard.py",
+    "hermes_cli/billing.py",
+    "hermes_cli/budget_guard.py",
+    "hermes_cli/pricing_table.py",
+    "hermes_cli/payment_flow.py",
+    "hermes_cli/spend_tracker.py",
+    "tools/compute_rentals.py",
+    "tests/test_quota.py",
+    "tests/test_budget.py",
+    "tests/test_billing.py",
+    "tests/test_money.py",
+    "tests/test_cost.py",
+])
+def test_money_spend_and_quota_boundary_is_full(path):
+    result = classify_diff([change(path)])
+    assert result["risk"] == "full"
+    assert requires_full_check([change(path)]) is True
+
+
+@pytest.mark.parametrize("path", [
+    "sql/001_init.sql",
+    "migrations/2026_add_sessions.py",
+    "alembic/versions/001_initial.py",
+    "hermes_state_schema.py",
+    "hermes_cli/aurora_schema.py",
+    "hermes_cli/persistence_schema.py",
+    "hermes_cli/db_migration.py",
+    "scripts/aurora_cutover.py",
+    "db/query.sql",
+])
+def test_db_schema_migration_and_cutover_paths_are_full(path):
+    result = classify_diff([change(path)])
+    assert result["risk"] == "full"
+    assert requires_full_check([change(path)]) is True
+
+
+@pytest.mark.parametrize("before,after", [
+    ("conn.execute('SELECT 1')\n", "conn.execute('ALTER TABLE sessions ADD COLUMN note TEXT')\n"),
+    ("conn.execute('SELECT 1')\n", "conn.execute('CREATE TABLE foo (id INTEGER PRIMARY KEY)')\n"),
+    ("conn.execute('SELECT 1')\n", "conn.execute('CREATE UNIQUE INDEX idx_foo ON sessions(id)')\n"),
+    ("conn.execute('DROP TABLE old_cache')\n", "conn.execute('SELECT 1')\n"),
+    ("SCHEMA_VERSION = 12\n", "SCHEMA_VERSION = 13\n"),
+])
+def test_hermes_state_sql_ddl_edits_are_full(before, after):
+    item = change("hermes_state_sessions.py", before=before, after=after)
+    assert classify_diff([item])["risk"] == "full"
+    assert requires_full_check([item]) is True
+
+
+def test_hermes_state_non_ddl_bug_fix_near_ddl_context_is_automated():
+    before = "CREATE_SQL = 'CREATE TABLE sessions (id TEXT)'\nlimit = 10\nreturn rows[:limit]\n"
+    after = "CREATE_SQL = 'CREATE TABLE sessions (id TEXT)'\nlimit = 25\nreturn rows[:limit]\n"
+    item = change("hermes_state_sessions.py", before=before, after=after)
+    assert classify_diff([item])["risk"] == "automated"
+    assert requires_full_check([item]) is False
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/tests.yml",
+    ".github/workflows/upstream-sync.yml",
+    ".github/actions/setup/action.yml",
+    "scripts/ci/upstream_sync.py",
+    "hosts/hermes-hub/setup.sh",
+    "deploy/rollout.py",
+    "infra/ec2.tf",
+    "terraform/main.tf",
+    "docker/Dockerfile",
+    "Dockerfile",
+    "docker-compose.yml",
+    "systemd/hermes-gateway.service",
+    "launchd/com.hermes.gateway.plist",
+    "scripts/hermes-sync",
+    "hermes_cli/update_cmd.py",
+    "hermes_cli/update_stage.py",
+    "tests/hermes_cli/test_update_cmd.py",
+])
+def test_live_deploy_infra_ci_and_updater_boundary_is_full(path):
+    result = classify_diff([change(path)])
+    assert result["risk"] == "full"
+    assert requires_full_check([change(path)]) is True
+
+
+@pytest.mark.parametrize("path", [
+    "hermes_cli/kanban_selfwork_risk.py",
+    "tests/hermes_cli/test_kanban_selfwork_risk.py",
+    "hermes_cli/kanban_selfwork_sampling.py",
+    "home/bin/ship-only-guard",
+    "scripts/push-guard",
+    "scripts/live_checkout_guard_hook.py",
+    "tests/scripts/test_live_checkout_guard_hook.py",
+    "home/bin/hermes-core-wt-land",
+    "lefthook.yml",
+])
+def test_review_merge_policy_and_checkout_guards_are_full(path):
+    result = classify_diff([change(path)])
+    assert result["risk"] == "full"
+    assert requires_full_check([change(path)]) is True
 
 
 @pytest.mark.parametrize("changes", [None, {}, "tests", [], [None], [{}]])
@@ -87,11 +220,16 @@ def test_mismatched_hunk_counts_or_header_paths_are_full():
 
 
 def test_all_paths_must_qualify_without_mutating_inputs():
-    items = [change(), change("hermes_cli/render.py")]
+    items = [change("apps/desktop/src/App.tsx"), change("hermes_cli/auth_guard.py")]
     original = [dict(item) for item in items]
     assert classify_diff(items)["risk"] == "full"
     assert items == original
-    assert classify_diff(tuple([change(), change("tests/test_output.py")]))["risk"] == "automated"
+    assert classify_diff(tuple([
+        change("hermes_cli/render.py"),
+        change("apps/desktop/src/App.tsx"),
+        change("tests/test_output.py"),
+        change("README.md"),
+    ]))["risk"] == "automated"
 
 
 @pytest.mark.parametrize("old,new", [
@@ -109,47 +247,15 @@ def test_diagnostics_do_not_echo_patch_contents():
     assert "secret-value" not in str(result)
 
 
-def test_proven_guard_comment_wording_is_automated():
-    item = change("hermes_cli/context_switch_guard.py", "# Refuse stale context.\nvalue = 1\n",
-                  "# Refuse outdated context.\nvalue = 1\n")
-    assert classify_diff([item])["risk"] == "automated"
-
-
-@pytest.mark.parametrize("before,after", [
-    ("value = 1\n", "value = 2\n"),
-    ('"""Old wording."""\n', '"""New wording."""\n'),
-    ('message = """\n# Old wording.\n"""\n', 'message = """\n# New wording.\n"""\n'),
-    ("# coding: utf-8\n", "# coding: latin-1\n"),
-    ("# ordinary text\n", "#!/usr/bin/python\n"),
-    ("# ordinary text\n", "# type: ignore\n"),
-    ("# ordinary text\n", "# noqa\n"),
-    ("# ordinary text\n", "# fmt off\n"),
-    ("# ordinary text\n", "# health allow HX001\n"),
-    ("# ordinary text\n", "# pragma no cover\n"),
-    ("# ordinary text\n", "# doctest SKIP\n"),
-    ("# ordinary text\n", "# ruff ignore\n"),
-    ("value = 1 # old wording\n", "value = 1 # new wording\n"),
-    ("# Old wording.\nvalue = (\n", "# New wording.\nvalue = (\n"),
+@pytest.mark.parametrize("path", [
+    "hermes_cli/auth_guard.py",
+    "hermes_cli/quota_guard.py",
+    "hermes_cli/money_guard.py",
+    "hermes_cli/kanban_selfwork_risk.py",
+    "scripts/live_checkout_guard_hook.py",
 ])
-def test_unproven_or_executable_guard_wording_is_full(before, after):
-    assert classify_diff([change("hermes_cli/context_switch_guard.py", before, after)])["risk"] == "full"
-
-
-def test_guard_comment_patch_without_known_lexical_prefix_is_full():
-    patch = "@@ -20 +20 @@\n-# Old wording.\n+# New wording.\n"
-    assert classify_diff([change("hermes_cli/context_switch_guard.py", patch=patch)])["risk"] == "full"
-
-
-@pytest.mark.parametrize("path", ["hermes_cli/kanban_dispatch_guard.py", "hermes_cli/auth_guard.py",
-                                  "hermes_cli/quota_guard.py", "hermes_cli/money_guard.py",
-                                  "other/guard.py", "hermes_cli/render.py"])
-def test_comment_proof_never_overrides_sensitive_or_unknown_area(path):
+def test_comment_only_edits_never_bypass_high_risk_boundaries(path):
     assert classify_diff([change(path, "# Old wording.\n", "# New wording.\n")])["risk"] == "full"
-
-
-def test_comment_looking_lines_in_tests_do_not_need_production_proof():
-    assert classify_diff([change(before='x = """\n# Old\n"""\n',
-                                 after='x = """\n# New\n"""\n')])["risk"] == "automated"
 
 
 @pytest.mark.parametrize("patch", [
@@ -161,17 +267,11 @@ def test_invalid_patch_coordinates_or_unmarked_truncation_are_full(patch):
     assert classify_diff([change(patch=patch)])["risk"] == "full"
 
 
-@pytest.mark.parametrize("path", ["tests/helpers/test_render.py", "tests/support/test_render.py",
-                                  "tests/test_harness.py", "tests/test_kanban.py"])
-def test_shared_helpers_and_ambiguous_dispatcher_tests_are_full(path):
-    assert classify_diff([change(path)])["risk"] == "full"
-
-
 @pytest.mark.parametrize("before,after,status,absent", [
     ("", "assert True\n", "A", "old_path"),
     ("assert True\n", "", "D", "new_path"),
 ])
-def test_regular_test_additions_and_deletions(before, after, status, absent):
+def test_regular_routine_additions_and_deletions(before, after, status, absent):
     item = change(before=before, after=after, status=status, **{absent: None})
     assert classify_diff([item])["risk"] == "automated"
 
@@ -185,4 +285,4 @@ def test_git_regular_file_metadata_is_accepted_but_symlink_and_executable_are_fu
 
 
 def test_title_metadata_cannot_reduce_risk():
-    assert classify_diff([change("tests/test_auth.py", title="test-only guard wording")])["risk"] == "full"
+    assert classify_diff([change("tests/test_auth.py", title="test-only wording")])["risk"] == "full"

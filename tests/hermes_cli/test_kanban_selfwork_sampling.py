@@ -40,7 +40,8 @@ def test_hash_identity_is_repo_case_normalized_and_unambiguous():
 
 
 @pytest.mark.parametrize("changes", [None, [], [change("tests/test_auth.py")],
-    [change("hermes_cli/kanban_dispatch.py")], [change("hermes_cli/quota_guard.py")],
+    [change("hermes_cli/kanban_selfwork_risk.py")], [change("hermes_cli/quota_guard.py")],
+    [change("hermes_state_schema.py")], [change(".github/workflows/tests.yml")],
     [change("tests/test_money.py")], [change(patch="truncated")]])
 def test_risky_or_unknown_changes_are_always_selected(changes):
     receipt = decide(repository="example/hermes", merged_sha="a" * 40,
