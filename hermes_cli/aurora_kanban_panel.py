@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -532,7 +533,163 @@ def _enrich_panel_task(
         translated["human_request"] = None
     if translated.get("status") == "running" and not translated.get("execution_observations"):
         _attach_running_observation(translated, gateway=gateway, profile=profile)
+    elif (
+        translated.get("status") == "ready"
+        and translated.get("current_run_id") is None
+        and not translated.get("execution_observations")
+        and isinstance(card.get("admission_hold"), Mapping)
+    ):
+        _attach_ready_admission_observation(card, translated, gateway=gateway, profile=profile)
     return translated
+
+
+_ADMISSION_MAX_FUTURE_SKEW_S = 120.0
+
+
+def _parse_admission_epoch(value: Any) -> float | None:
+    """Parse finite nonnegative epoch seconds (rejecting bools/huge ints), or return None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if not (0 <= value <= 8.64e12):
+            return None
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            ts = float(raw)
+        except (ValueError, OverflowError):
+            return None
+        return ts if (math.isfinite(ts) and 0.0 <= ts <= 8.64e12) else None
+    return None
+
+
+def _attach_ready_admission_observation(
+    card: Mapping[str, Any],
+    translated: dict[str, Any],
+    *,
+    gateway: str,
+    profile: str,
+) -> None:
+    """Attach a schema-valid v1 non-running observation from Aurora CP ``admission_hold``."""
+    hold = card.get("admission_hold")
+    if not isinstance(hold, Mapping):
+        return
+    try:
+        from hermes_cli.execution_observations import WHITESPACE as _obs_ws
+    except ImportError:
+        _obs_ws = None
+
+    def _clean(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        return val.strip(_obs_ws) if _obs_ws is not None else val.strip()
+
+    def _is_ident(val: Any) -> bool:
+        return isinstance(val, str) and bool(val) and val == _clean(val)
+
+    if not _is_ident(gateway) or not _is_ident(profile):
+        return
+
+    code = _clean(hold.get("code"))
+    family = _clean(hold.get("family"))
+    disposition = _clean(hold.get("disposition"))
+    actor = _clean(hold.get("actor"))
+    summary = _clean(hold.get("summary"))
+    next_action = _clean(hold.get("next_action"))
+    if (
+        not code
+        or not family
+        or disposition not in ("waiting", "blocked")
+        or not actor
+        or not summary
+        or not next_action
+    ):
+        return
+
+    cid = _clean(translated.get("id"))
+    if not cid:
+        return
+    board = _clean(translated.get("board") or translated.get("lane")) or "default"
+
+    now_s = time.time()
+    raw_obs_at = _parse_admission_epoch(hold.get("observed_at"))
+    if raw_obs_at is None:
+        return
+
+    if "valid_until" not in hold:
+        raw_valid_until = raw_obs_at + 180.0
+    else:
+        raw_valid_until = _parse_admission_epoch(hold.get("valid_until"))
+        if raw_valid_until is None:
+            return
+
+    # Reject inverted producer clocks before any future-skew clamping.
+    if raw_valid_until < raw_obs_at:
+        return
+
+    ttl_s = min(raw_valid_until - raw_obs_at, 180.0)
+    if raw_obs_at > now_s:
+        if (raw_obs_at - now_s) > _ADMISSION_MAX_FUTURE_SKEW_S:
+            return
+        obs_at = now_s
+        valid_until = now_s + ttl_s
+    else:
+        obs_at = raw_obs_at
+        valid_until = raw_obs_at + ttl_s
+
+    src_rev = _clean(hold.get("source_revision")) or f"aurora/cp/admission/{cid}/{int(obs_at)}"
+    ev_ref = _clean(hold.get("evidence_ref")) or f"aurora/cp/admission/{cid}/{code}"
+    if "freshness" not in hold:
+        freshness = "current"
+    else:
+        freshness = _clean(hold.get("freshness")) or "unknown"
+    observer = _clean(hold.get("observer")) or gateway
+    scope = _clean(hold.get("scope")) or "task"
+
+    reason: dict[str, Any] = {
+        "code": code,
+        "family": family,
+        "disposition": disposition,
+        "actor": actor,
+        "summary": summary,
+        "next_action": next_action,
+        "freshness": freshness,
+        "observed_at": obs_at,
+        "valid_until": valid_until,
+        "observer": observer,
+        "scope": scope,
+        "source_revision": src_rev,
+        "evidence_ref": ev_ref,
+    }
+    translated["execution_observations"] = [
+        {
+            "version": 1,
+            "identity": {
+                "kind": "card",
+                "work_id": cid,
+                "gateway": gateway,
+                "profile": profile,
+                "board": board,
+            },
+            "owner": {
+                "gateway": gateway,
+                "profile": profile,
+                "session": str(translated.get("session_id") or translated.get("session") or ""),
+            },
+            "state": "unknown",
+            "source": "kanban.card",
+            "source_revision": src_rev,
+            "evidence_refs": [ev_ref],
+            "observed_at": obs_at,
+            "valid_until": valid_until,
+            "non_running_reason": reason,
+        }
+    ]
 
 
 def _attach_running_observation(
@@ -666,6 +823,12 @@ def _hydrate_panel_upstream(
                 # present it as dependency-waiting rather than falsely READY.
                 row["status"] = "todo"
                 row["blocked_upstream"] = ref
+                obs = row.get("execution_observations")
+                if isinstance(obs, list) and all(
+                    isinstance(o, Mapping) and o.get("state") == "unknown" and "non_running_reason" in o
+                    for o in obs
+                ):
+                    row.pop("execution_observations", None)
             break
 
 

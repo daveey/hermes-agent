@@ -805,6 +805,8 @@ def translate_card(
     }
     if body_truncated:
         translated["body_truncated"] = True
+    if isinstance(card.get("admission_hold"), Mapping):
+        translated["admission_hold"] = dict(card["admission_hold"])
     return translated
 
 
