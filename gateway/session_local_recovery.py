@@ -492,6 +492,8 @@ def release_handed_off_receipts(db, *, epoch):
 
 
 def local_receipt_ids(authority):
+    if getattr(authority.db, '_aurora_primary', False):
+        return [key[len(POLICY_PREFIX):] for key, _ in authority.db.list_meta_prefix(POLICY_PREFIX)]
     from gateway.session_viewer_close import CLOSE_PREFIX
     start = len(POLICY_PREFIX) + 1
     with authority.db._read_ctx() as conn:

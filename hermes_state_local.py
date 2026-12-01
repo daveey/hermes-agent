@@ -83,6 +83,9 @@ def commit_local_session(db, *, epoch, receipt):
             on_create.publish()  # before the row is visible, so no reader lazy-loads around it
         return receipt
     try:
+        if getattr(db, '_aurora_primary', False):
+            from hermes_state_local_aurora import commit_local_session_aurora
+            return commit_local_session_aurora(db, receipt, request, on_create)
         return db._execute_write(write)
     except BaseException:
         if on_create is not None:
@@ -399,6 +402,9 @@ def annotate_local_lineages(sessions, heads):
 
 
 def local_receipt(db, session_id):
+    if getattr(db, '_aurora_primary', False):
+        from hermes_state_local_aurora import local_receipt_aurora
+        return local_receipt_aurora(db, session_id)
     from hermes_state_policy_config import load_receipt
     with db._read_ctx() as conn:
         return load_receipt(conn, session_id)
@@ -409,6 +415,9 @@ def end_idle_local_session(db, *, epoch, session_id, target_id, reason):
 
     The idle check and the stamp share one owner write txn, so an admission committed first keeps
     the row open; one committed after is reopened by the drain (``reopen_local_session``)."""
+    if getattr(db, '_aurora_primary', False):
+        from hermes_state_local_aurora import end_idle_local_session_aurora
+        return end_idle_local_session_aurora(db, session_id=session_id, target_id=target_id, reason=reason)
     def write(conn):
         _epoch(conn, epoch)
         if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')",

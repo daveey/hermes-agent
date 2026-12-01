@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Iterable, Iterator, Optional
+from urllib.parse import quote as _url_quote
 
 import httpx
 
@@ -657,7 +658,7 @@ def get_session(
 
     def _fetch_session_bytes() -> Optional[bytes]:
         try:
-            resp = _get_client().get(f"/v1/sessions/{session_id}", params=params)
+            resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}", params=params)
             if resp.status_code == 404:
                 return None
             resp.raise_for_status()
@@ -715,7 +716,7 @@ def get_messages(
         params["profile_name"] = profile_name
 
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/messages", params=params)
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/messages", params=params)
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -797,7 +798,7 @@ def sync_upsert_session(session_id: str, **fields: Any) -> bool:
     payload = {k: v for k, v in fields.items() if v is not None}
     try:
         resp = _get_client().put(
-            f"/v1/sessions/{session_id}",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
             json=payload,
             timeout=_write_timeout(),
         )
@@ -882,7 +883,7 @@ def sync_append_message(
 
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/messages",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/messages",
             json=body,
             timeout=_write_timeout(),
         )
@@ -905,7 +906,7 @@ def sync_delete_session(session_id: str) -> bool:
         return False
     try:
         resp = _get_client().delete(
-            f"/v1/sessions/{session_id}",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
             timeout=_write_timeout(),
         )
         resp.raise_for_status()
@@ -965,7 +966,7 @@ def primary_upsert_session(session_id: str, **fields: Any) -> dict[str, Any]:
     payload = {k: v for k, v in fields.items() if v is not None}
     try:
         resp = _get_client().put(
-            f"/v1/sessions/{session_id}",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
             json=payload,
             timeout=_read_timeout(),
         )
@@ -1049,7 +1050,7 @@ def primary_append_message(
 
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/messages",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/messages",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1068,7 +1069,7 @@ def primary_delete_session(session_id: str) -> bool:
     """Primary-mode idempotent session deletion."""
     try:
         resp = _get_client().delete(
-            f"/v1/sessions/{session_id}",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
             timeout=_read_timeout(),
         )
         resp.raise_for_status()
@@ -1123,7 +1124,7 @@ def mutate_session_atomic(
 
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/mutate",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/mutate",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1165,7 +1166,7 @@ def create_admission(
 
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/admissions",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/admissions",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1212,7 +1213,7 @@ def _patch_admission_raw(
 
     try:
         resp = _get_client().patch(
-            f"/v1/admissions/{admission_id}",
+            f"/v1/admissions/{_url_quote(str(admission_id), safe='')}",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1297,7 +1298,7 @@ def list_admissions(
         params["status"] = status
     try:
         resp = _get_client().get(
-            f"/v1/sessions/{session_id}/admissions",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/admissions",
             params=params,
             timeout=_read_timeout(),
         )
@@ -1325,7 +1326,7 @@ def claim_admission(
         body["head_admission_id"] = head_admission_id
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/admissions/claim",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/admissions/claim",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1348,7 +1349,7 @@ def get_admission(admission_id: str) -> Optional[dict[str, Any]]:
         return None
     try:
         resp = _get_client().get(
-            f"/v1/admissions/{admission_id}",
+            f"/v1/admissions/{_url_quote(str(admission_id), safe='')}",
             timeout=_read_timeout(),
         )
         if resp.status_code == 404:
@@ -1434,7 +1435,7 @@ def update_session_usage(
         body["source"] = source
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/usage",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/usage",
             json=body,
             timeout=_read_timeout() if strict else _write_timeout(),
         )
@@ -1479,7 +1480,7 @@ def get_session_timeline(
     if profile_name and profile_name != "all":
         params["profile_name"] = profile_name
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/timeline", params=params, timeout=_read_timeout())
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/timeline", params=params, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1499,7 +1500,7 @@ def get_session_messages_around(
     if profile_name and profile_name != "all":
         params["profile_name"] = profile_name
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/messages/around", params=params, timeout=_read_timeout())
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/messages/around", params=params, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1530,7 +1531,7 @@ def get_session_events(
     if profile_name and profile_name != "all":
         params["profile_name"] = profile_name
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/events", params=params, timeout=_read_timeout())
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/events", params=params, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1544,7 +1545,7 @@ def get_session_outcome(
 ) -> Optional[dict[str, Any]]:
     params = {"profile_name": profile_name} if (profile_name and profile_name != "all") else {}
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/outcome", params=params, timeout=_read_timeout())
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/outcome", params=params, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1560,7 +1561,7 @@ def set_session_outcome(
     if profile_name and profile_name != "all":
         body["profile_name"] = profile_name
     try:
-        resp = _get_client().post(f"/v1/sessions/{session_id}/outcome", json=body, timeout=_read_timeout())
+        resp = _get_client().post(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/outcome", json=body, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1581,7 +1582,7 @@ def refresh_session_outcome(
         body["profile_name"] = profile_name
     try:
         resp = _get_client().post(
-            f"/v1/sessions/{session_id}/refresh-outcome",
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/refresh-outcome",
             json=body,
             timeout=_read_timeout(),
         )
@@ -1607,7 +1608,7 @@ def mute_session(
     if profile_name and profile_name != "all":
         body["profile_name"] = profile_name
     try:
-        resp = _get_client().post(f"/v1/sessions/{session_id}/mute", json=body, timeout=_read_timeout())
+        resp = _get_client().post(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/mute", json=body, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -1653,7 +1654,7 @@ def get_latest_descendant(
 ) -> Optional[dict[str, Any]]:
     params = {"profile_name": profile_name} if (profile_name and profile_name != "all") else {}
     try:
-        resp = _get_client().get(f"/v1/sessions/{session_id}/latest-descendant", params=params, timeout=_read_timeout())
+        resp = _get_client().get(f"/v1/sessions/{_url_quote(str(session_id), safe='')}/latest-descendant", params=params, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()

@@ -50,22 +50,41 @@ def require_history_claim(authority, conn, actor, sid):
         raise RuntimeStoreError('permission_denied')
 
 
+def _aurora_local_bound(db, row, sid):
+    from hermes_state_local import POLICY_PREFIX
+    from hermes_state_local_migration import LEGACY_PREFIX
+    owner_id = row.get('chat_id') or sid
+    raw_policy = db.get_meta(POLICY_PREFIX + owner_id)
+    bound = raw_policy is not None or db.get_meta(LEGACY_PREFIX + owner_id) is not None
+    if bound and row.get('chat_id') and row['chat_id'] != sid:
+        try:
+            lineage = json.loads(raw_policy).get('lineage') if raw_policy else None
+        except (TypeError, ValueError, AttributeError):
+            lineage = None
+        if not (isinstance(lineage, list) and sid in lineage):
+            raise RuntimeStoreError('storage_unavailable')
+    return bound
+
+
 def resolve_local_target(authority, actor, sid):
     """Resolve physical history IDs without silently adopting canonical corruption."""
     db = authority.db
     row = db.get_session(sid)
     if row is None:
         raise RuntimeStoreError('not_found')
-    from hermes_state_local import POLICY_PREFIX
-    with db._read_ctx() as conn:
-        from hermes_state_local_migration import LEGACY_PREFIX
-        bound = conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
-            (POLICY_PREFIX + (row.get('chat_id') or sid), LEGACY_PREFIX + (row.get('chat_id') or sid))).fetchone()
-        if bound and row.get('chat_id'):
-            from hermes_state_local import local_lineage_owner
-            # A copied chat_id is not evidence that this row belongs to the owner's lineage.
-            if local_lineage_owner(conn, sid) != row['chat_id']:
-                raise RuntimeStoreError('storage_unavailable')
+    if getattr(db, '_aurora_primary', False):
+        bound = _aurora_local_bound(db, row, sid)
+    else:
+        from hermes_state_local import POLICY_PREFIX
+        with db._read_ctx() as conn:
+            from hermes_state_local_migration import LEGACY_PREFIX
+            bound = conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
+                (POLICY_PREFIX + (row.get('chat_id') or sid), LEGACY_PREFIX + (row.get('chat_id') or sid))).fetchone()
+            if bound and row.get('chat_id'):
+                from hermes_state_local import local_lineage_owner
+                # A copied chat_id is not evidence that this row belongs to the owner's lineage.
+                if local_lineage_owner(conn, sid) != row['chat_id']:
+                    raise RuntimeStoreError('storage_unavailable')
     if bound or str(row.get('chat_id') or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row['chat_id'])
         authority.authorize(actor, ref, 'session:read')
