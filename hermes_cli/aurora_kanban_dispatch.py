@@ -274,12 +274,31 @@ def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, act
 
 def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
     """Creation metadata carrying the deadline for the status the card lands in, in the create request itself.
-    With parents the control plane lands the card in ``todo``; the census ignores a stamp whose status the card
-    did not actually land in, so a mismatch reads as missing rather than borrowed."""
+    The control plane lands a ready/todo card with open parents as ``blocked``/``dependency`` (blocked_at = now);
+    if every parent is already done it lands ``ready`` and the census ignores the mismatched stamp, as it does for
+    a blocked create the control plane turns into a timed ``scheduled`` park."""
     from hermes_cli import aurora_actionability_stamp as stamp
-    landing = "blocked" if status == "blocked" else "todo" if parents and status in ("ready", "todo") else status
-    rec = stamp.policy(landing, kind=actor_kind, now=int(datetime.now(UTC).timestamp()), parents=bool(parents))
+    landing = "blocked" if status == "blocked" or (parents and status in ("ready", "todo")) else status
+    rec = stamp.policy(landing, kind=actor_kind, now=int(datetime.now(UTC).timestamp()),
+                       parents=bool(parents) and status != "blocked")
     return {stamp.KEY: rec} if rec else {}
+
+
+def _stamp_link(cli: AuroraKanbanClient, tid: str, res: Any, *, actor: str) -> None:
+    """A link that moved the dependent card into blocked/dependency stamps that new park once. A card the link did
+    not move (already blocked, running, scheduled) keeps its own park's deadline: nothing is renewed here."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    card = (res or {}).get("card") if isinstance(res, Mapping) else None
+    if not isinstance(card, Mapping) or card.get("status") != "blocked" or card.get("block_kind") != "dependency":
+        return
+    now = int(datetime.now(UTC).timestamp())
+    blocked_at = stamp.epoch(card.get("blocked_at"))
+    if not blocked_at or blocked_at < now - stamp.BLOCK_SLACK_S:
+        return
+    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    if stamp.read(card, meta) is not None:
+        return
+    stamp.stamp(cli, tid, "blocked", kind="linked", actor=actor, now=now, parents=True)
 
 
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
@@ -393,6 +412,7 @@ def _cli_link(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
     if not parent_id or not child_id:
         return None
     res = ak.link_cards(parent_id, child_id, client=cli)
+    _stamp_link(cli, child_id, res, actor="cli")
     if as_json:
         print(json.dumps(res, indent=2))
     else:
@@ -912,7 +932,9 @@ def _tool_link(
     child_id = str(a.get("child_id") or a.get("child") or "").strip()
     if not parent_id or not child_id:
         return json.dumps({"ok": False, "error": "parent_id and child_id are required"})
-    return json.dumps(ak.link_cards(parent_id, child_id, client=cli))
+    res = ak.link_cards(parent_id, child_id, client=cli)
+    _stamp_link(cli, child_id, res, actor=actor)
+    return json.dumps(res)
 
 
 def _tool_unlink(

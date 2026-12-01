@@ -53,8 +53,10 @@ def policy(status: str, *, kind: str, now: int, wake_at: int | None = None, pare
         if not wake_at:
             return None
         deadline, name = wake_at + SCHEDULE_GRACE_S, 'scheduled-wake-grace-v1'
-    elif status == 'blocked' or (status == 'todo' and parents):
-        deadline, name = now + ADMIN_REVIEW_S, 'blocked-admin-review-v1' if status == 'blocked' else 'dependency-wait-v1'
+    elif status == 'blocked':
+        # The control plane lands a card with unmet parents as blocked/dependency (create and link alike); it never
+        # lands one in todo, so a todo stamp could only be borrowed by a later, unrelated todo episode.
+        deadline, name = now + ADMIN_REVIEW_S, 'dependency-wait-v1' if parents else 'blocked-admin-review-v1'
     else:
         return None
     return {'version': 1, 'policy': name, 'status': status, 'source_kind': kind, 'stamped_at': now,

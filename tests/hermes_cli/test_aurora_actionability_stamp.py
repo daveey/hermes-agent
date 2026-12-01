@@ -19,9 +19,12 @@ def _epoch(text: str) -> int:
 class StatefulCP(ak.AuroraKanbanClient):
     """A control plane that keeps cards and shallow-merges PATCHed metadata, as /v1/cards does."""
 
-    def __init__(self, *, status: str = 'running', fail_metadata: bool = False) -> None:
+    def __init__(self, *, status: str = 'running', fail_metadata: bool = False, done: tuple = (),
+                 lease_card: bool = True) -> None:
         super().__init__('http://127.0.0.1:8780', api_token='tok-local')
         self.fail_metadata = fail_metadata
+        self.done = set(done)
+        self.lease_card = lease_card
         self.calls: list[tuple[str, str, dict | None]] = []
         self.cards: dict[str, dict] = {'t_park': {
             'id': 't_park', 'status': status, 'lane': 'default', 'assignee': 'default', 'current_run_id': 'run-1',
@@ -32,10 +35,14 @@ class StatefulCP(ak.AuroraKanbanClient):
         parts = path.split('/')
         if method == 'POST' and path == '/v1/cards':
             cid = 't_new'
-            status = 'todo' if body.get('depends_on') else body.get('status', 'ready')
+            # routes/cards.py create_card: a ready/todo card with an open parent lands blocked/dependency.
+            status, kind = body.get('status', 'ready'), body.get('block_kind')
+            blocked_at = datetime.now(UTC).isoformat() if status == 'blocked' else None
+            if status in ('ready', 'todo') and set(body.get('depends_on') or ()) - self.done:
+                status, kind, blocked_at = 'blocked', 'dependency', datetime.now(UTC).isoformat()
             self.cards[cid] = {'id': cid, 'status': status, 'lane': 'default', 'assignee': body.get('assignee'),
-                               'metadata': dict(body.get('metadata') or {}), 'block_kind': body.get('block_kind'),
-                               'blocking_question': body.get('blocking_question'),
+                               'metadata': dict(body.get('metadata') or {}), 'block_kind': kind,
+                               'blocking_question': body.get('blocking_question'), 'blocked_at': blocked_at,
                                'created_at': '2026-12-01T00:00:00+00:00'}
             return {'created': True, 'card': dict(self.cards[cid])}
         if method == 'POST' and path.endswith('/comments'):
@@ -44,6 +51,12 @@ class StatefulCP(ak.AuroraKanbanClient):
             c = self.cards['t_park']
             c.update(status='blocked', block_kind=body['block_kind'], blocking_question=body['question'],
                      current_run_id=None, blocked_at=datetime.now(UTC).isoformat())
+            return {'card': dict(c)} if self.lease_card else {'ok': True}
+        if method == 'POST' and path.endswith('/dependencies'):
+            # routes/cards.py add_dependency: an open prerequisite blocks a ready/todo dependent (card_id).
+            c = self.cards[parts[3]]
+            if body['child_id'] not in self.done and c['status'] in ('ready', 'todo'):
+                c.update(status='blocked', block_kind='dependency', blocked_at=datetime.now(UTC).isoformat())
             return {'card': dict(c)}
         if method == 'POST' and path.endswith('/schedule'):
             c = self.cards[parts[3]]
@@ -153,6 +166,28 @@ def test_continue_probe_park_gets_backstop_and_deadline():
     assert not {'scheduled_wake_missing', 'escalation_deadline_missing'} & set(row['violations'])
 
 
+def test_continue_delayed_resume_keeps_its_own_clock():
+    cp = StatefulCP()
+    before = int(datetime.now(UTC).timestamp())
+    out = _dispatch(cp, 'kanban_continue', {'checkpoint': 'c', 'resume_after_seconds': 1200})
+    wake = _epoch(out['wake_at'])
+    assert before + 1200 <= wake <= before + 1205  # not the 24 h backstop
+    assert cp.cards['t_park']['metadata'][stamp.KEY]['deadline_at'] == wake + stamp.SCHEDULE_GRACE_S
+
+
+def test_lease_block_reply_without_card_still_stamps():
+    cp = StatefulCP(lease_card=False)
+    out = _dispatch(cp, 'kanban_block', {'task_id': 't_park', 'reason': 'Need a decision'})
+    assert out['ok'] is True
+    assert cp.cards['t_park']['metadata'][stamp.KEY]['policy'] == 'blocked-admin-review-v1'
+
+
+def test_stamp_writes_nothing_for_a_runnable_status():
+    cp = StatefulCP()
+    assert stamp.stamp(cp, 't_park', 'ready', kind='k', actor='a', now=NOW) is None
+    assert cp.calls == []
+
+
 def test_continue_now_writes_no_deadline():
     cp = StatefulCP()
     _dispatch(cp, 'kanban_continue', {'checkpoint': 'c'})
@@ -163,9 +198,12 @@ def test_create_with_parents_stamps_dependency_wait_but_plain_create_does_not():
     cp = StatefulCP()
     _dispatch(cp, 'kanban_create', {'title': 'child', 'parents': ['t_parent'], 'assignee': 'default'})
     rec = cp.cards['t_new']['metadata'][stamp.KEY]
-    assert rec['status'] == 'todo' and rec['policy'] == 'dependency-wait-v1'
+    assert cp.cards['t_new']['status'] == 'blocked' and cp.cards['t_new']['block_kind'] == 'dependency'
+    assert rec['status'] == 'blocked' and rec['policy'] == 'dependency-wait-v1'
+    assert stamp.read(cp.cards['t_new'], cp.cards['t_new']['metadata']) == rec['deadline_at']
     row = _row(cp.cards['t_new'], rec['stamped_at'])
     assert 'escalation_deadline_missing' not in row['violations']
+    assert row['escalation']['at'] == rec['deadline_at']
     assert [m for m, _, _ in cp.calls].count('PATCH') == 0  # carried in the create request itself
     cp2 = StatefulCP()
     _dispatch(cp2, 'kanban_create', {'title': 'plain', 'assignee': 'default'})
@@ -175,6 +213,80 @@ def test_create_with_parents_stamps_dependency_wait_but_plain_create_does_not():
     _dispatch(cp3, 'kanban_create', {'title': 'ask', 'assignee': 'default', 'status': 'blocked', 'reason': 'q'})
     assert cp3.cards['t_new']['metadata'][stamp.KEY]['policy'] == 'blocked-admin-review-v1'
     assert 'escalation_deadline_missing' not in _row(cp3.cards['t_new'], NOW)['violations']
+    cp4 = StatefulCP()  # a blocked create naming parents is still an admin-review block, not a dependency wait
+    _dispatch(cp4, 'kanban_create', {'title': 'ask', 'assignee': 'default', 'status': 'blocked', 'reason': 'q',
+                                     'parents': ['t_parent']})
+    assert cp4.cards['t_new']['metadata'][stamp.KEY]['policy'] == 'blocked-admin-review-v1'
+
+
+@pytest.mark.parametrize('status', ['ready'])
+def test_create_whose_parents_are_done_lands_runnable_and_needs_no_deadline(status):
+    cp = StatefulCP(done=('t_parent',))
+    _dispatch(cp, 'kanban_create', {'title': 'c', 'parents': ['t_parent'], 'assignee': 'default', 'status': status})
+    card = cp.cards['t_new']
+    assert card['status'] == status
+    assert stamp.read(card, card['metadata']) is None  # the blocked stamp is not borrowed by the runnable card
+    assert 'escalation_deadline_missing' not in project(
+        aurora.facts(card, deps=[], deps_unknown=False, now=NOW), now=NOW)['violations']
+
+
+def test_cli_create_with_parents_carries_the_stamp(monkeypatch):
+    import argparse
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+    cp = StatefulCP()
+    args = argparse.Namespace(title='child', body='', parent=['t_parent'], assignee='default', json=True)
+    assert ak.try_cli_dispatch('create', args, client=cp) == 0
+    create = next(b for m, p, b in cp.calls if m == 'POST' and p == '/v1/cards')
+    assert create['metadata'][stamp.KEY]['policy'] == 'dependency-wait-v1'
+    assert create['metadata'][stamp.KEY]['status'] == 'blocked'
+    card = cp.cards['t_new']
+    assert stamp.read(card, card['metadata']) == create['metadata'][stamp.KEY]['deadline_at']
+    cp2 = StatefulCP()
+    args = argparse.Namespace(title='plain', body='', assignee='default', json=True)
+    assert ak.try_cli_dispatch('create', args, client=cp2) == 0
+    assert stamp.KEY not in (next(b for m, p, b in cp2.calls if p == '/v1/cards').get('metadata') or {})
+
+
+@pytest.mark.parametrize('via_cli', [False, True])
+def test_link_that_blocks_a_ready_card_stamps_its_dependency_wait(via_cli, monkeypatch):
+    import argparse
+    cp = StatefulCP(status='ready')
+    now = int(datetime.now(UTC).timestamp())
+    if via_cli:
+        monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+        assert ak.try_cli_dispatch('link', argparse.Namespace(parent_id='t_parent', child_id='t_park', json=True),
+                                   client=cp) == 0
+    else:
+        _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    card = cp.cards['t_park']
+    rec = card['metadata'][stamp.KEY]
+    assert card['status'] == 'blocked' and rec['policy'] == 'dependency-wait-v1' and rec['source_kind'] == 'linked'
+    assert now + 86400 <= rec['deadline_at'] <= now + 86405
+    assert 'escalation_deadline_missing' not in _row(card, now)['violations']
+
+
+def test_link_never_renews_or_invents_a_deadline():
+    cp = StatefulCP(status='running')  # a running card is not moved by a link
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+    cp = StatefulCP(status='ready', done=('t_parent',))  # a done prerequisite does not block
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+    old = stamp.iso(int(datetime.now(UTC).timestamp()) - 3 * 86400)
+    cp = StatefulCP(status='blocked')  # an older block episode keeps its own (here missing) deadline
+    cp.cards['t_park'].update(block_kind='dependency', blocked_at=old)
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+    cp = StatefulCP(status='blocked')  # a human block is not a dependency wait
+    cp.cards['t_park'].update(block_kind='human', blocked_at=stamp.iso(int(datetime.now(UTC).timestamp())))
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    assert stamp.KEY not in cp.cards['t_park']['metadata']
+    cp = StatefulCP(status='ready')  # an already stamped current episode is not renewed
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_parent', 'child_id': 't_park'})
+    first = dict(cp.cards['t_park']['metadata'][stamp.KEY])
+    _dispatch(cp, 'kanban_link', {'parent_id': 't_other', 'child_id': 't_park'})
+    assert cp.cards['t_park']['metadata'][stamp.KEY] == first
+    assert [m for m, _, _ in cp.calls].count('PATCH') == 1
 
 
 def test_failed_stamp_never_fails_the_landed_block():
@@ -195,7 +307,7 @@ def _rec(status, *, deadline=NOW + 86400, stamped=NOW, wake=None, version=1):
 @pytest.mark.parametrize('card, expected', [
     ({'status': 'blocked', 'blocked_at': NOW}, NOW + 86400),
     ({'status': 'blocked'}, NOW + 86400),
-    ({'status': 'todo'}, NOW + 86400),
+    ({'status': 'todo', 'blocked_at': NOW + 3600}, NOW + 86400),  # only a blocked park is bound to blocked_at
 ])
 def test_read_accepts_the_current_park(card, expected):
     assert stamp.read(card, {stamp.KEY: _rec(card['status'])}) == expected
@@ -212,6 +324,8 @@ def test_read_accepts_the_current_park(card, expected):
     ({'status': 'blocked'}, {stamp.KEY: _rec('blocked', deadline=0)}),
     ({'status': 'blocked'}, {stamp.KEY: _rec('blocked', stamped=None)}),
     ({'status': 'blocked'}, {stamp.KEY: _rec('blocked', stamped=True)}),
+    ({'status': 'blocked'}, {stamp.KEY: _rec('blocked', stamped=0)}),
+    ({'status': 'blocked'}, {stamp.KEY: _rec('blocked', deadline=-1)}),
     ({'status': 'blocked'}, {stamp.KEY: 'x'}),
     ({'status': 'blocked'}, {}),
 ])
@@ -233,11 +347,17 @@ def test_blocked_reblock_within_slack_is_same_episode():
 @pytest.mark.parametrize('status, kw, expected', [
     ('ready', {}, None), ('running', {}, None), ('todo', {}, None), ('scheduled', {}, None),
     ('scheduled', {'wake_at': NOW + 10}, NOW + 610), ('blocked', {}, NOW + 86400),
-    ('todo', {'parents': True}, NOW + 86400),
+    ('todo', {'parents': True}, None), ('ready', {'parents': True}, None),
+    ('blocked', {'parents': True}, NOW + 86400),
 ])
 def test_policy(status, kw, expected):
     rec = stamp.policy(status, kind='k', now=NOW, **kw)
     assert (rec and rec['deadline_at']) == expected
+
+
+def test_policy_names_dependency_waits_apart_from_admin_review():
+    assert stamp.policy('blocked', kind='k', now=NOW, parents=True)['policy'] == 'dependency-wait-v1'
+    assert stamp.policy('blocked', kind='k', now=NOW)['policy'] == 'blocked-admin-review-v1'
 
 
 @pytest.mark.parametrize('value, expected', [
@@ -246,6 +366,17 @@ def test_policy(status, kw, expected):
 ])
 def test_epoch(value, expected):
     assert stamp.epoch(value) == expected
+
+
+def test_epoch_reads_naive_text_as_utc_in_any_local_zone(monkeypatch):
+    import time
+    monkeypatch.setenv('TZ', 'America/New_York')
+    time.tzset()
+    try:
+        assert stamp.epoch('2026-12-01T00:00:00') == 1796083200
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_wake_backstop_keeps_valid_clock_only():
