@@ -73,6 +73,8 @@ def recorded(card: Mapping[str, Any]) -> dict | None:
     request = record.get('request')
     if not isinstance(request, dict) or digest(canonical(request)) != record.get('request_sha256'):
         return None
+    if any(record.get(key) != request.get(key) for key in ('task_id', 'facts', 'owner', 'deadline_at')):
+        return None
     return record
 
 
@@ -165,6 +167,8 @@ def _frozen(op_id: str, sha: str) -> dict:
     if not path.is_file():
         raise ValueError('recovery preview unavailable')
     frozen = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(frozen, dict):
+        raise ValueError('recovery frozen preview must be an object')
     request = frozen.get('request')
     if (frozen.get('op_id') != op_id or frozen.get('request_sha256') != sha or not isinstance(request, dict)
             or digest(canonical(request)) != sha):

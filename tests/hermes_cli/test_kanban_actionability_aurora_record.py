@@ -205,6 +205,47 @@ def test_census_ignores_contract_from_a_previous_park(env):
     assert record.recorded(client.cards['t_1']) is None
 
 
+@pytest.mark.parametrize('field,value', [
+    ('deadline_at', NOW + 10 ** 7),
+    ('facts', {'status': 'ready'}),
+    ('owner', {'kind': 'assignee', 'refs': ['other']}),
+    ('task_id', 't_other'),
+])
+def test_census_rejects_record_fields_not_bound_to_request(env, field, value):
+    client = Client([blocked()])
+    a = record.preview(client, 't_1', now=NOW, **obligation())
+    record.apply(client, a['op_id'], a['request_sha256'], now=NOW)
+    contract = client.cards['t_1']['metadata'][record.KEY]
+    # Keep the top-level fields valid for this card so only request binding rejects it.
+    contract['request'][field] = value
+    contract['request_sha256'] = record.digest(record.canonical(contract['request']))
+    assert record.recorded(client.cards['t_1']) is None
+    row = aurora.report(client, now=NOW)['rows'][0]
+    assert 'escalation_deadline_missing' in row['violations']
+
+
+def test_census_rejects_tampered_top_level_deadline(env):
+    client = Client([blocked()])
+    a = record.preview(client, 't_1', now=NOW, **obligation())
+    record.apply(client, a['op_id'], a['request_sha256'], now=NOW)
+    client.cards['t_1']['metadata'][record.KEY]['deadline_at'] = NOW + 10 ** 7
+    assert record.recorded(client.cards['t_1']) is None
+    assert 'escalation_deadline_missing' in aurora.report(client, now=NOW)['rows'][0]['violations']
+
+
+@pytest.mark.parametrize('frozen', [[1], None, 1, 'preview'])
+def test_non_object_frozen_preview_returns_cli_error(env, tmp_path, capsys, frozen):
+    client = Client([blocked()])
+    env.setattr(aurora, 'client_if_enabled', lambda: client)
+    a = record.preview(client, 't_1', now=NOW, **obligation())
+    (record._store() / f"{a['op_id']}.json").write_text(json.dumps(frozen))
+    path = tmp_path / 'req.json'
+    path.write_text(json.dumps({'op_id': a['op_id'], 'request_sha256': a['request_sha256']}))
+    assert cli('apply', path) == 1
+    assert 'frozen' in capsys.readouterr().err
+    assert not client.patches
+
+
 def test_escalate_requires_recorded_contract(env):
     client = Client([blocked()])
     a = record.preview(client, 't_1', now=NOW, **obligation())
