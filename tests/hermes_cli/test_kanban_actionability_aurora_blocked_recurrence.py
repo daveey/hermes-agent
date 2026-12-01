@@ -54,7 +54,7 @@ def test_stale_blocked_preview_refused(env, tmp_path, capsys, kind):
 
 @pytest.mark.parametrize('kind', ['repark', 'question'])
 def test_stale_blocked_contract_not_in_census(env, tmp_path, capsys, kind):
-    c, path = prepare(env, tmp_path, capsys, True)
+    c, _path = prepare(env, tmp_path, capsys, True)
     change(c, kind)
     row = h.aurora.report(c, now=h.NOW)['rows'][0]
     assert not any('#actionability_contract=' in ref for ref in row['source_refs']), row
