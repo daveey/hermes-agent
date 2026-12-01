@@ -88,9 +88,10 @@ def test_terminal_record_is_ignored_even_with_matching_signed_facts(env):
     assert h.record.recorded(c) is None
 
 
+@pytest.mark.parametrize('status', ['triage', 'review', 'todo', 'ready', 'running'])
 @pytest.mark.parametrize('version', [None, True, '1'])
-def test_triage_contract_requires_a_canonical_integer_revision(env, version):
-    client = h.Client([h.card('t_1', 'triage')])
+def test_episode_contract_requires_a_canonical_integer_revision(env, version, status):
+    client = h.Client([h.card('t_1', status)])
     value = h.record.preview(client, 't_1', now=h.NOW, **h.obligation())
     h.record.apply(client, value['op_id'], value['request_sha256'], now=h.NOW)
     client.cards['t_1']['version'] = version

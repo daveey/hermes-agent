@@ -23,6 +23,7 @@ KEY = 'actionability_contract'
 MARKER = '[actionability-escalation {op_id}]'
 MAX_AHEAD_S = 14 * 86400  # the SQLite path's canonical 14-day bound
 TERMINAL = frozenset({'done', 'archived', 'cancelled'})
+REVISION_BOUND = frozenset({'triage', 'review', 'todo', 'ready', 'running'})
 _AGENT_ENV = ('HERMES_SESSION_KEY', 'HERMES_SESSION_ID', 'HERMES_SESSION_SOURCE', 'HERMES_RPC_SOCKET',
               'HERMES_KERNEL_SENTINEL')
 
@@ -47,9 +48,9 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
     from hermes_cli.kanban_actionability_aurora import _wake_at
     return {'status': card.get('status'), 'assignee': card.get('assignee') or None,
             'owning_session_id': card.get('owning_session_id') or None,
-            # Triage has no durable park timestamp/episode token in Aurora. A later return to triage
-            # (even with the same question) must not resurrect an old decision obligation.
-            'triage_revision': card.get('version') if card.get('status') == 'triage' else None,
+            # These statuses have no durable park timestamp/episode token in Aurora. A later return
+            # to the same status must not resurrect an obligation from a previous attempt.
+            'episode_revision': card.get('version') if card.get('status') in REVISION_BOUND else None,
             'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
             'scheduled_wait': json.loads(canonical({key: meta.get(key) for key in
                                ('schedule_reason', 'wake_on_card', 'wake_check')}))
@@ -79,12 +80,13 @@ def recorded(card: Mapping[str, Any]) -> dict | None:
     if isinstance(deadline, bool) or not isinstance(deadline, int) or deadline <= 0:
         return None
     facts = bound_facts(card)
-    if card.get('status') == 'triage':
+    if card.get('status') in REVISION_BOUND:
         if type(card.get('version')) is not int:
             return None
         # Applying the contract increments the version exactly once under expected_version CAS.
-        # Any further triage revision is conservatively a new decision snapshot, not this contract.
-        facts['triage_revision'] = card['version'] - 1
+        # Any further revision is conservatively a new snapshot, not this contract. Comments do
+        # not increment the card revision, so discussion and escalation replay remain valid.
+        facts['episode_revision'] = card['version'] - 1
     if record.get('facts') != facts or record.get('owner') != current_owner(card):
         return None
     request = record.get('request')
