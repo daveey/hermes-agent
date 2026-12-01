@@ -1175,26 +1175,19 @@ def _titled_session_source(explicit: Optional[str] = None) -> str:
     return "cli"
 
 
-def _create_titled_session(title: str, source: Optional[str] = None) -> Optional[str]:
+def _create_titled_session(title: str, source: Optional[str] = None, **kwargs) -> Optional[str]:
     """Create a fresh titled session (``chat -c <title> --create-if-missing``).
 
     ``source`` (from ``--source``) labels the row; see :func:`_titled_session_source`. [daveey]
 
     The gateway is the single writer: it creates the session and records the title with user
     provenance, so auto-titling never overwrites it (gateway_session_store.create_titled_session).
-
-    Used by ``chat -c <title> --create-if-missing`` (#86794): programmatic callers (plugins, scripts) that
-    want "send to this named thread, making it if needed" get a deterministic outcome instead of a silent
-    no-op.
     """
     try:
         from hermes_cli.gateway_session_store import create_titled_session
-        return create_titled_session(title, source=_titled_session_source(source))
+        return create_titled_session(title, source=_titled_session_source(source), **kwargs)
     except Exception:
-        # Programmatic callers rely on --create-if-missing being deterministic;
-        # swallow the failure but log the cause so it lands in errors.log
-        # (DB lock, I/O error, import error — all otherwise invisible).
-        # See #86794.
+        # Programmatic callers rely on --create-if-missing being deterministic; log to errors.log (#86794).
         logger.exception("Failed to create titled session %r", title)
         return None
 
@@ -1216,17 +1209,13 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
             if resolved:
                 args.resume = resolved
             elif getattr(args, "create_if_missing", False):
-                # "send to this named thread, making it if needed" — without it
-                # a quiet send to a not-yet-existing session silently no-ops.
-                # --create-if-missing: no session matches the title — create a new session with that title
-                # and proceed. See #86794. The classic CLI's gateway writes it (the single writer);
-                # the TUI keeps main's local row.
+                from hermes_cli.gateway_session_store import create_titled_session, titled_create_kwargs
+                extra = titled_create_kwargs(args)
                 if use_tui:
-                    new_sid = _create_titled_session(continue_val, source=getattr(args, "source", None))
+                    new_sid = _create_titled_session(continue_val, source=getattr(args, "source", None), **extra)
                 else:
-                    from hermes_cli.gateway_session_store import create_titled_session
                     new_sid = create_titled_session(
-                        continue_val, source=_titled_session_source(getattr(args, "source", None)))
+                        continue_val, source=_titled_session_source(getattr(args, "source", None)), **extra)
                 if new_sid:
                     args.resume = new_sid
                 else:
@@ -1296,6 +1285,7 @@ def _apply_in_dir(args) -> None:
     except OSError as e:
         print(f"Error: cannot enter --in directory {in_dir}: {e}")
         sys.exit(1)
+    args._resolved_in_dir = os.path.realpath(_target_dir)
     # Every cwd consumer (resolve_agent_cwd -> Codex app-server thread cwd, the
     # terminal tool, context-file discovery) prefers TERMINAL_CWD over the process
     # cwd, so a value inherited from a parent surface, the shell or .env outlives

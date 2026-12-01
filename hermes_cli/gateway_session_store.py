@@ -206,6 +206,8 @@ class GatewaySessionStore:
         if title:
             params["title"] = title
         params.update(self.client_env())
+        from hermes_cli.local_gateway_guard import warn_if_remote_gateway_primary
+        warn_if_remote_gateway_primary(source=params["source"])
         snapshot = self.call("session.create", request_id=uuid.uuid4().hex, **params)
         warning = (snapshot.get("info") or {}).get("config_warning")
         if warning:
@@ -516,6 +518,9 @@ def _creation_policy(launch):
     policy = _requested_policy(argparse.Namespace(**fields, source=None))
     policy.pop("source", None)
     policy.update(_classic_only_policy(launch))
+    for key in ("yolo", "safe_mode", "ignore_user_config", "accept_hooks"):
+        if launch.get(key):
+            policy[key] = True
     policy.update(env_launch_flags())
     return policy
 
@@ -586,18 +591,47 @@ def session_store():
     return GatewaySessionStore()
 
 
-def create_titled_session(title, source=None):
+_TITLED_EXTRA_LAUNCH_KEYS = ("run_budget", "verbose", "yolo", "safe_mode", "ignore_user_config", "accept_hooks")
+
+
+def titled_create_kwargs(args) -> dict:
+    """Explicit launch flags and ``--in``/``--visible`` to forward to ``create_titled_session``. [daveey]"""
+    launch = {
+        key: value
+        for key in (*_LAUNCH_POLICY, *_TITLED_EXTRA_LAUNCH_KEYS)
+        if (value := getattr(args, key, None)) is not None and value is not False
+    }
+    kwargs: dict = {}
+    if launch:
+        kwargs["launch"] = launch
+    resolved_in_dir = getattr(args, "_resolved_in_dir", None)
+    if resolved_in_dir:
+        kwargs["row_cwd"] = resolved_in_dir
+    elif in_dir := getattr(args, "in_dir", None):
+        from tools.environments.local import _msys_to_windows_path
+        kwargs["row_cwd"] = os.path.realpath(os.path.abspath(os.path.expanduser(_msys_to_windows_path(in_dir))))
+    if getattr(args, "visible", False):
+        kwargs["visible"] = True
+    return kwargs
+
+
+def create_titled_session(title, source=None, *, launch=None, row_cwd=None, visible=False):
     """``chat -c <title> --create-if-missing`` for the classic CLI: the gateway's ``session.create``
     with ``title`` (it resolves-or-creates under one owner lock), so this process writes no row.
     Main's ``_create_titled_session`` minted the id and wrote the row itself, with no cwd stamp
-    (``row_cwd`` ""). Returns the id, or None when the gateway refused (the caller prints main's
-    "could not be created" copy)."""
-    params = _creation_policy({})
+    (``row_cwd`` "") unless ``--in`` pinned a workspace. Returns the id, or None when the gateway
+    refused (the caller prints main's "could not be created" copy)."""
+    params = _creation_policy(launch or {})
     params["cwd"] = _launch_cwd()
     # main's titled row is `cli`; [daveey] ``--source`` / an inherited automation label wins
     # (hermes_cli.main._titled_session_source).
     params["source"] = source or "cli"
-    params["row_cwd"] = ""
+    params["row_cwd"] = row_cwd if row_cwd is not None else ""
+    if visible:
+        from hermes_cli.chat_visibility import creation_visibility
+        params.update(creation_visibility(visible=True))
+    from hermes_cli.local_gateway_guard import warn_if_remote_gateway_primary
+    warn_if_remote_gateway_primary(source=params["source"])
     try:
         store = session_store()
         params.update(store.client_env())

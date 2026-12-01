@@ -291,6 +291,9 @@ async def _open_session(client, args, oneshot, oneshot_prompt, *, request_id=Non
         missing = sorted(set(policy) - set(parameters))
         if missing:
             raise GatewayClientError("Gateway does not support creation options: " + ", ".join(missing))
+        if not isinstance(oneshot_prompt, str) and not getattr(args, "quiet", False):
+            from hermes_cli.local_gateway_guard import warn_if_remote_gateway_primary
+            warn_if_remote_gateway_primary(source=source)
         snapshot = await client.rpc("session.create", request_id=request_id or uuid.uuid4().hex, source=source, **policy)
         if (warning := (snapshot.get("info") or {}).get("config_warning")) and not isinstance(oneshot_prompt, str):
             print(f"Warning: {warning}", file=sys.stderr)
