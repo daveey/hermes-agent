@@ -217,9 +217,9 @@ def test_canary_passes_end_to_end_via_http_and_cli(tmp_path, capsys):
         tmp_path,
         pid=4321,
         fd_targets=[
-            "/home/ubuntu/.hermes/cron/executions.db",
-            "/home/ubuntu/.hermes/async-delegations.db",
-            "/home/ubuntu/.hermes/account_usage_selection.sqlite3",
+            "/srv/fake-home/.hermes/cron/executions.db",
+            "/srv/fake-home/.hermes/async-delegations.db",
+            "/srv/fake-home/.hermes/account_usage_selection.sqlite3",
             "socket:[12345]",
         ],
         environ_map={"HERMES_AURORA_PRIMARY": "1", "HERMES_AURORA_KANBAN": "1"},
@@ -393,15 +393,15 @@ def test_canary_does_not_false_positive_on_running_or_external_down_sessions():
 @pytest.mark.parametrize(
     "leaked_path",
     [
-        "/home/ubuntu/.hermes/state.db",
-        "/home/ubuntu/.hermes/state.db-wal",
-        "/home/ubuntu/.hermes/kanban.db",
-        "/home/ubuntu/.hermes/kanban/boards/bb/kanban.db",
-        "/home/ubuntu/.hermes/kanban/boards/bb/kanban.db-shm",
-        "/home/ubuntu/.hermes/kanban/sync-shadow/default.db",
-        "/home/ubuntu/.hermes/kanban/sync-shadow/runners.db-wal",
-        "/home/ubuntu/.hermes/kanban/origin-ledger.db",
-        "/home/ubuntu/.hermes/kanban.db (deleted)",
+        "/srv/fake-home/.hermes/state.db",
+        "/srv/fake-home/.hermes/state.db-wal",
+        "/srv/fake-home/.hermes/kanban.db",
+        "/srv/fake-home/.hermes/kanban/boards/bb/kanban.db",
+        "/srv/fake-home/.hermes/kanban/boards/bb/kanban.db-shm",
+        "/srv/fake-home/.hermes/kanban/sync-shadow/default.db",
+        "/srv/fake-home/.hermes/kanban/sync-shadow/runners.db-wal",
+        "/srv/fake-home/.hermes/kanban/origin-ledger.db",
+        "/srv/fake-home/.hermes/kanban.db (deleted)",
     ],
 )
 def test_canary_fails_on_leaked_sqlite_fd_under_aurora_primary(tmp_path, leaked_path):
@@ -409,8 +409,8 @@ def test_canary_fails_on_leaked_sqlite_fd_under_aurora_primary(tmp_path, leaked_
         tmp_path,
         pid=9999,
         fd_targets=[
-            "/home/ubuntu/.hermes/cron/executions.db",
-            "/home/ubuntu/.hermes/async-delegations.db",
+            "/srv/fake-home/.hermes/cron/executions.db",
+            "/srv/fake-home/.hermes/async-delegations.db",
             leaked_path,
         ],
     )
@@ -428,7 +428,7 @@ def test_canary_fails_on_leaked_sqlite_fd_under_aurora_primary(tmp_path, leaked_
 
 
 def test_canary_skips_sqlite_fd_check_when_aurora_primary_disabled(tmp_path):
-    proc_root = _make_fake_proc(tmp_path, pid=9999, fd_targets=["/home/ubuntu/.hermes/kanban.db"])
+    proc_root = _make_fake_proc(tmp_path, pid=9999, fd_targets=["/srv/fake-home/.hermes/kanban.db"])
     get, post = _make_doubles()
     report = canary.run_canary(
         port=9149,
