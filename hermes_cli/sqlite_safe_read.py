@@ -527,6 +527,9 @@ def _release_profile_pread_fds_locked(home, path_is_under, inodes_with_other_des
 
 def _pread_fd(path: Path | str) -> Optional[tuple[int, os.stat_result]]:
     global _PREAD_NEXT_SWEEP
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+        return None
     key = str(path)
     try:
         st = os.stat(key)

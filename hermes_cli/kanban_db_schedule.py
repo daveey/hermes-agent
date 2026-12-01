@@ -59,7 +59,7 @@ def schedule_task(
             return noted.keep(kaw.escalate(conn, task_id, record=rp.record, reason=reason,
                                            expected_run_id=expected_run_id) is not None)
         wake_check, clock_only = kaw.park_probe(conn, task_id, record, wake_check, clock_only)
-        why = kaw.park_cycle_error(conn, task_id, record, wake_check)
+        why = kaw.park_cycle_error(conn, task_id, record, wake_check, reason=reason)
         if why:
             raise kaw.AwaitingError(kaw.INVALID_AWAITING, why)
         from hermes_cli import kanban_deploy_window as kdw
@@ -79,7 +79,8 @@ def schedule_task(
             payload["watch"] = True
         wake_check, check_every = kwc.validate_park(
             wake_at=payload["wake_at"], wake_check=wake_check,
-            check_every=check_every, clock_only=clock_only)
+            check_every=check_every, clock_only=clock_only,
+            reason=reason, awaiting=record)
         from hermes_cli import kanban_owner_reassessment as kor
         reassess = None
         if owner_reassessment is not None:

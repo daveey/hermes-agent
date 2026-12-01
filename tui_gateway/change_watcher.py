@@ -215,6 +215,9 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
     after a good answer keeps it and leaves the cached key stale so the next pass re-reads (answer -> fallback ->
     answer would broadcast twice); otherwise the answer is ``fallback(DB/WAL mtime)``. Session stores use
     :func:`_session_db_content_sig` (projection revision + digest throttle) instead. [daveey]"""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
+        return None
     from tui_gateway import watch_store
     cache_key = str(db_path)
     cached = cache.get(cache_key)
@@ -265,6 +268,35 @@ def _session_db_content_sig(db_path: Path):
     identity distinguishes replacements whose counters happen to be equal.
     Stores without the complete trigger capability retain the content fallback.
     """
+    from hermes_cli.aurora_sessions import (
+        is_aurora_primary_enabled,
+        is_sqlite_session_db_path,
+        list_sessions,
+        profile_name_for_state_path,
+    )
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
+        profile = profile_name_for_state_path(db_path)
+        try:
+            res = list_sessions(profile_name=profile, limit=5, order="last_activity", archived="all")
+            rows = (res or {}).get("sessions") or []
+            return (
+                "aurora",
+                profile,
+                int((res or {}).get("total") or 0),
+                tuple(
+                    (
+                        str(r.get("id") or ""),
+                        r.get("last_active") or r.get("last_activity_at"),
+                        int(r.get("message_count") or 0),
+                        str(r.get("title") or ""),
+                        bool(r.get("archived")),
+                        bool(r.get("pinned")),
+                    )
+                    for r in rows
+                ),
+            )
+        except Exception:
+            return None
     from tui_gateway import watch_store
 
     cache_key = str(db_path)
@@ -549,6 +581,9 @@ def _moved_sessions(home: Path, start: int, end: int) -> list[dict]:
     ``{id, profile, message_count, activity, last_message_id, parent_session_id}``. ``activity`` is the hub
     listing's own definition (``COALESCE(last_activity_at, started_at)``) so a cache stamped from a push and the
     listing agree."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return []
     from tui_gateway import watch_store
     with watch_store.observed(home / "state.db") as (_key, conn):
         conn.execute("BEGIN")

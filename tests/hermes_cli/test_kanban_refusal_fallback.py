@@ -26,7 +26,26 @@ kanban_home = transport.kanban_home
 svc = transport.svc
 live = transport.live
 UNSERVED: set = set()
-CHILD = fixtures._CHILD  # pristine: each refusal rebuilds its child from it
+_FIXTURE_EPOCH = 'fixture-refusal-epoch'
+_EPOCH_ENV = 'HERMES_TEST_FIXTURE_INSTANTIATION_EPOCH'
+_PIN_CHILD_EPOCH = (
+    'import os as _fixture_os\n'
+    'import gateway.drain_control as _fixture_drain_control\n'
+    f'_fixture_epoch = _fixture_os.environ.get({_EPOCH_ENV!r})\n'
+    'if _fixture_epoch:\n'
+    '    _fixture_drain_control.current_instantiation_epoch = lambda: _fixture_epoch\n'
+)
+CHILD = _PIN_CHILD_EPOCH + fixtures._CHILD  # pristine: each refusal rebuilds its child from it
+
+
+@pytest.fixture(autouse=True)
+def instantiation_epoch(monkeypatch):
+    """Pin one instantiation epoch on hosts without Linux boot_id (macOS), matching test_kanban_failed_result_runtime."""
+    from gateway import drain_control
+    epoch = drain_control.current_instantiation_epoch() or _FIXTURE_EPOCH
+    monkeypatch.setattr(drain_control, 'current_instantiation_epoch', lambda: epoch)
+    monkeypatch.setenv(_EPOCH_ENV, epoch)
+    return epoch
 
 
 @pytest.fixture

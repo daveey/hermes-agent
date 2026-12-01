@@ -100,6 +100,7 @@ class Policy:
     default: str
     priority_cap: Optional[int]
     shadow: bool = False
+    work_conserving: bool = True
 
     def lane_of(self, tenant) -> str:
         return tenant if tenant in self.lanes else self.default
@@ -198,7 +199,10 @@ def parse(admission: dict) -> Optional[Policy]:
     shadow = admission.get("lane_shadow", False)
     if type(shadow) is not bool:
         raise ValueError("kanban.admission.lane_shadow must be true or false")
-    return Policy(lanes, default, cap, shadow)
+    work_conserving = admission.get("work_conserving", True)
+    if type(work_conserving) is not bool:
+        raise ValueError("kanban.admission.work_conserving must be true or false")
+    return Policy(lanes, default, cap, shadow, work_conserving)
 
 
 def policy() -> Optional[Policy]:

@@ -32,6 +32,8 @@ class SessionApiContentMixin:
         instead — it addresses the exact row and cannot land on a neighbour.
         """
         from hermes_state_messages import _scrub_surrogates
+        if getattr(self, "_aurora_primary", False):
+            return 0
         return self._write_rowcount(
             "UPDATE messages SET api_content = ? WHERE id = (SELECT id FROM messages "
             "WHERE session_id = ? AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1"
@@ -60,6 +62,8 @@ class SessionApiContentMixin:
         """
         from hermes_state_messages import _scrub_surrogates
         if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
+            return 0
+        if getattr(self, "_aurora_primary", False):
             return 0
         return self._write_rowcount(
             "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "

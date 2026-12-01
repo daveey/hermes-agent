@@ -20,6 +20,13 @@ def _has_work(conn):
 
 def ledger_quiet(path):
     """Fail open on missing/unreadable stores; never create or migrate a ledger."""
+    from pathlib import Path
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    path = Path(path)
+    if is_aurora_primary_enabled() and path.name == "state.db":
+        path = path.with_name("async-delegations.db")
+        if not path.exists():
+            return True
     readers = getattr(_readers, "entries", None)
     if readers is None:
         readers = _readers.entries = OrderedDict()

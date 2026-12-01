@@ -415,8 +415,15 @@ class HostedRoomAttachmentStore:
         )
 
     def _connect(self) -> sqlite3.Connection:
+        from hermes_cli.sqlite_util import _aurora_shared_memory_uri
         from hermes_state_wal import apply_wal_with_fallback
 
+        mem_uri = _aurora_shared_memory_uri(Path(self.db_path))
+        if mem_uri is not None:
+            conn = sqlite3.connect(mem_uri, uri=True, timeout=10)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            return conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row

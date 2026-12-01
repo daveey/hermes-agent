@@ -30,7 +30,23 @@ def session_creation_source(row) -> Optional[str]:
 
 def _read_sources(path: str, todo: list[str]) -> tuple[dict[str, Optional[str]], Optional[bool]]:
     """``(found, readable)`` from one state.db; ``readable`` is None when the file does not exist."""
+    from hermes_cli.aurora_sessions import (
+        get_session,
+        is_aurora_primary_enabled,
+        is_sqlite_session_db_path,
+        profile_name_for_state_path,
+    )
     found: dict[str, Optional[str]] = {}
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+        profile = profile_name_for_state_path(path)
+        try:
+            for sid in todo:
+                row = get_session(sid, profile_name=profile)
+                if row is not None:
+                    found[sid] = session_creation_source(row)
+        except Exception:
+            return {}, False
+        return found, True
     if not Path(path).exists():
         return found, None
     try:

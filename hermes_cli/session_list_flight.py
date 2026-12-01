@@ -39,6 +39,9 @@ _SHM_HEADER = 48  # one WalIndexHdr copy; the second copy follows at offset 48
 
 def data_stamp(db_path: os.PathLike | str) -> Optional[tuple]:
     """Fingerprint that changes with every committed write to *db_path* (WAL mode), else ``None``."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
+        return None
     db = Path(db_path)
     # Never open()/close() the -shm here: SQLite keeps its WAL locks (the writer lock included) as POSIX
     # locks on that file, and close() on ANY descriptor for it cancels them all for this process. A list

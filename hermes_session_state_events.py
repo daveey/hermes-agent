@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 from contextlib import closing
@@ -289,6 +290,9 @@ class StateWatcher(_Watched):
         self._outcome_at = None  # last seen sessions.outcome_at
 
     def __call__(self) -> None:
+        from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+        if is_aurora_primary_enabled():
+            return
         if not self._moved(self.path):
             return
         try:
@@ -365,24 +369,47 @@ class UserStepsWatcher(_Watched):
         self._digests: Optional[dict[str, str]] = None
 
     def __call__(self) -> None:
-        if not self.path.is_file():
-            # Absent means known-empty: when the store first appears, every request in it is new and is emitted
-            # (a None baseline would swallow the first requests until an unrelated event or reconciliation).
-            previous, self._digests = self._digests, {}
-            for sid in previous or {}:
-                self.store.emit_session(sid, "user_steps")
-            return
-        if not self._moved(self.path):
-            return
-        try:
-            with closing(_open_ro(self.path)) as conn:
-                rows = conn.execute("SELECT session, namespace, id, revision, state, resolution FROM requests"
-                                    ).fetchall()
-        except sqlite3.Error:
-            self._stamps.pop(str(self.path), None)
-            self._retry()
-            logger.debug("session state: user-steps store unreadable", exc_info=True)
-            return
+        rows = None
+        if os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in ("1", "true", "yes", "on"):
+            try:
+                from hermes_cli.aurora_sessions import aurora_cp_url, _aurora_cp_token
+                import json, urllib.request
+                url = f"{aurora_cp_url()}/v1/stores/pg-schema/user_steps/exec"
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                tok = _aurora_cp_token()
+                if tok:
+                    headers["Authorization"] = f"Bearer {tok}"
+                body = json.dumps({
+                    "read_only": True,
+                    "statements": [{"sql": "SELECT session, namespace, id, revision, state, resolution FROM requests"}],
+                }).encode("utf-8")
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                rows = (payload.get("results") or [{}])[0].get("rows", [])
+            except Exception:
+                self._retry()
+                logger.debug("session state: Aurora user-steps store unreadable", exc_info=True)
+                return
+        if rows is None:
+            if not self.path.is_file():
+                # Absent means known-empty: when the store first appears, every request in it is new and is emitted
+                # (a None baseline would swallow the first requests until an unrelated event or reconciliation).
+                previous, self._digests = self._digests, {}
+                for sid in previous or {}:
+                    self.store.emit_session(sid, "user_steps")
+                return
+            if not self._moved(self.path):
+                return
+            try:
+                with closing(_open_ro(self.path)) as conn:
+                    rows = conn.execute("SELECT session, namespace, id, revision, state, resolution FROM requests"
+                                        ).fetchall()
+            except sqlite3.Error:
+                self._stamps.pop(str(self.path), None)
+                self._retry()
+                logger.debug("session state: user-steps store unreadable", exc_info=True)
+                return
         grouped: dict[str, list] = {}
         for session, *rest in rows:
             if session:

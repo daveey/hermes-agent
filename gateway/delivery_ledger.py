@@ -173,6 +173,9 @@ def _db_path():
     # under that profile's home override, but the boot sweep reads from the launch context, so both
     # must open the one shared store (adapter_profile tells the bots apart). No get_hermes_home()
     # fallback for an unset HERMES_HOME: a default gateway run in the foreground has none.
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return get_process_hermes_home() / "delivery-ledger.db"
     return get_process_hermes_home() / "state.db"
 
 

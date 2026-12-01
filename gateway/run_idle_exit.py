@@ -126,10 +126,20 @@ def _ledger_busy(runner) -> str | None:
     from gateway.session_authorities import all_authorities
     for authority in all_authorities(runner):
         db = authority.db
-        if db._read_all("SELECT 1 FROM session_admissions WHERE status IN ('queued','started') LIMIT 1"):
-            return f"admissions pending in {authority.profile_id}"
-        if db._read_all("SELECT 1 FROM worker_executions WHERE status != 'terminal' LIMIT 1"):
-            return f"managed worker live in {authority.profile_id}"
+        if getattr(db, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            if _aurora.list_profile_admissions(
+                profile_name=db._aurora_profile_name(),
+                statuses=["queued", "started"],
+                limit=1,
+            ):
+                return f"admissions pending in {authority.profile_id}"
+        else:
+            if db._read_all("SELECT 1 FROM session_admissions WHERE status IN ('queued','started') LIMIT 1"):
+                return f"admissions pending in {authority.profile_id}"
+            if db._read_all("SELECT 1 FROM worker_executions WHERE status != 'terminal' LIMIT 1"):
+                return f"managed worker live in {authority.profile_id}"
         service = getattr(authority, "hosted_room_service", None)
         if service is not None:
             status = service.status()

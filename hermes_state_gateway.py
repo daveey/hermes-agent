@@ -327,6 +327,23 @@ class SessionGatewayMixin:
         """
         if not session_id or not session_key:
             return
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            meta = {
+                k: v for k, v in (
+                    ("session_key", session_key), ("user_id", user_id), ("chat_id", chat_id),
+                    ("chat_type", chat_type), ("thread_id", thread_id), ("display_name", display_name),
+                    ("origin_json", origin_json), ("transport_profile", transport_profile),
+                ) if v is not None
+            }
+            primary_upsert_session(
+                session_id,
+                source=source,
+                profile_name=self._aurora_profile_name(),
+                metadata=meta,
+            )
+            return
         identity = (
             session_key, source, user_id, chat_id, chat_type, thread_id, display_name, origin_json,
             transport_profile)
@@ -387,6 +404,11 @@ class SessionGatewayMixin:
         ``patience_s`` overrides the write-lock patience (short while the gateway exits)."""
         if not session_key or not entry_json:
             return
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import save_gateway_routing
+
+            save_gateway_routing(session_key, entry_json, scope=scope)
+            return
         from hermes_state_mutation_retirement import ROUTE_RETIRED_SQL, route_retired_params
         self._write_sql(
             f"""INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at)
@@ -404,6 +426,11 @@ class SessionGatewayMixin:
         """Atomically replace the routing index for *scope* (keys absent from *entries*
         are removed); other scopes untouched. Returns the keys skipped as retired routes, which
         the sessions.json mirror must leave out too."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import replace_gateway_routing
+
+            replace_gateway_routing(entries, scope=scope)
+            return set()
         from hermes_state_mutation_retirement import ROUTE_RETIRED_SQL, route_retired_params
         now = time.time()
         rows = [{'scope': scope, 'key': k, **route_retired_params(k, v, now)} for k, v in entries.items() if k and v]
@@ -420,6 +447,10 @@ class SessionGatewayMixin:
 
     def load_gateway_routing_entries(self, *, scope: str = "") -> dict[str, str]:
         """Load routing entries for *scope* as {session_key: entry_json}."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import load_gateway_routing
+
+            return load_gateway_routing(scope=scope)
         rows = self._read_all("SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
 
@@ -467,6 +498,16 @@ class SessionGatewayMixin:
     def gateway_routing_entry_for_session(self, session_id: str) -> Optional[dict[str, Any]]:
         """The routing entry (any scope) whose current owner is *session_id*, or None. The id lives
         only inside ``entry_json``, so matching is done in Python; an archived/rotated row has none."""
+        if getattr(self, "_aurora_primary", False):
+            entries = self.load_gateway_routing_entries()
+            for raw in entries.values():
+                try:
+                    entry = json.loads(raw or "{}")
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                if isinstance(entry, dict) and entry.get("session_id") == session_id:
+                    return entry
+            return None
         for row in self._read_all("SELECT entry_json FROM gateway_routing"):
             try:
                 entry = json.loads(row["entry_json"] or "{}")
@@ -603,6 +644,18 @@ class SessionGatewayMixin:
         """
         if not session_key:
             return None
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import find_gateway_peer
+
+            return find_gateway_peer(
+                source=source,
+                session_key=session_key,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                user_id=user_id,
+                thread_id=thread_id,
+                profile_name=self._aurora_profile_name(),
+            )
         with self._read_ctx() as conn:
             row = conn.execute(_PEER_BY_KEY_SQL, (session_key, source)).fetchone()
             if row is not None:
@@ -990,6 +1043,8 @@ class SessionGatewayMixin:
         whose previous run died is not mistaken for a freshly-spawned sibling."""
         if not backend_id:
             return
+        if getattr(self, "_aurora_primary", False):
+            return
         ts = time.time() if last_heartbeat is None else float(last_heartbeat)
         self._write_sql(
             "INSERT INTO gateway_heartbeats (backend_id, pid, started_at, last_heartbeat, profile, host)"
@@ -1003,6 +1058,8 @@ class SessionGatewayMixin:
         backend's row is reclaimed later by ``prune_stale_heartbeats``."""
         if not backend_id:
             return False
+        if getattr(self, "_aurora_primary", False):
+            return True
         return self._write_rowcount(
             "DELETE FROM gateway_heartbeats WHERE backend_id = ?", (str(backend_id),)) > 0
 
@@ -1029,6 +1086,10 @@ class SessionGatewayMixin:
         gateway's key 4007s and the client routes to its owner. Idempotent; prunes stale records."""
         if not session_id:
             return
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                self._aurora_minted_keys.add(str(session_id))
+            return
         now = time.time()
 
         def _do(conn):
@@ -1042,6 +1103,9 @@ class SessionGatewayMixin:
         """True iff ``record_minted_session_key`` recorded *session_id* in this store."""
         if not session_id:
             return False
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                return str(session_id) in self._aurora_minted_keys
         return self._read_one("SELECT 1 FROM minted_session_keys WHERE id = ?", (str(session_id),)) is not None
 
     def list_backend_heartbeats(self) -> list[dict[str, Any]]:
@@ -1055,6 +1119,13 @@ class SessionGatewayMixin:
         """Mark a session pending handoff to *platform*; False if a handoff is already in flight.
         ``_guard(conn)`` raises to refuse inside the same write transaction (the owner's durable
         execution fence, ``gateway.session_handoff.require_settled``)."""
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                cur = self._aurora_handoffs.get(session_id)
+                if cur and cur.get("state") not in (None, "completed", "failed"):
+                    return False
+                self._aurora_handoffs[session_id] = {"state": "pending", "platform": platform, "error": None}
+                return True
         def _do(conn):
             if _guard is not None:
                 _guard(conn)
@@ -1066,6 +1137,10 @@ class SessionGatewayMixin:
 
     def get_handoff_state(self, session_id: str) -> Optional[dict[str, Any]]:
         """Return ``{"state", "platform", "error"}`` or None if the session has no handoff record."""
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                rec = self._aurora_handoffs.get(session_id)
+                return dict(rec) if rec else {"state": None, "platform": None, "error": None}
         try:
             row = self._read_one(
                 "SELECT handoff_state, handoff_platform, handoff_error FROM sessions WHERE id = ?",
@@ -1116,6 +1191,16 @@ class SessionGatewayMixin:
         (split-brain: the handoff delivered and ``switch_session`` re-pointed the session). The watcher
         fails its OWN claimed row unconditionally."""
         states = tuple(only_states) if only_states else ()
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                rec = self._aurora_handoffs.get(session_id)
+                if not rec:
+                    return False
+                if states and rec.get("state") not in states:
+                    return False
+                rec["state"] = "failed"
+                rec["error"] = error[:500]
+                return True
         sql = _HANDOFF_FAIL_SQL + "id = ?" + (
             f" AND handoff_state IN ({', '.join('?' for _ in states)})" if states else "")
         return self._write_rowcount(sql, (error[:500], session_id, *states)) > 0

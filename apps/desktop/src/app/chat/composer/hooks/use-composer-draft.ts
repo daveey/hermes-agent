@@ -379,6 +379,9 @@ export function useComposerDraft({
     stashSessionDraft(scope, text, attachments)
   }
 
+  const stashAtRef = useRef(stashAt)
+  stashAtRef.current = stashAt
+
   // The automatic saves (debounce, session switch, HUD flush): a draft this
   // window has not edited since it loaded or saved it is left to the stash,
   // which may hold a newer value (or none, once sent) from another window.
@@ -482,8 +485,17 @@ export function useComposerDraft({
   }
 
   const clearDraft = useCallback(() => {
+    window.clearTimeout(draftPersistTimerRef.current)
+    pendingDraftPersistRef.current = null
+
+    if (!queueEditRef.current) {
+      stashAtRef.current(draftScopeRef.current, '', [])
+    }
+
     setComposerText('')
     draftRef.current = ''
+    window.clearTimeout(draftPersistTimerRef.current)
+    pendingDraftPersistRef.current = null
 
     if (editorRef.current) {
       renderComposerContents(editorRef.current, '')
@@ -499,7 +511,7 @@ export function useComposerDraft({
         placeCaretEnd(editorRef.current)
       }
     }
-  }, [setComposerText, target])
+  }, [queueEditRef, setComposerText, target])
 
   // Schedule the debounced per-session stash of `text`. Browsing history /
   // editing a queued prompt suppress it so recalled text never clobbers the
@@ -901,6 +913,8 @@ export function useComposerDraft({
 
     if (
       !refused ||
+      state?.busy ||
+      state?.awaitingResponse ||
       inputDisabled ||
       queueEditStateRef.current?.sessionKey === scope ||
       isBrowsingHistory(runtimeId) ||
@@ -984,7 +998,7 @@ export function useComposerDraft({
       }
 
       pendingDraftPersistRef.current = null
-      stashAt(scope, latestText)
+      stashAtRef.current(scope, latestText)
     }
 
     window.addEventListener('beforeunload', flushPendingDraftPersist)

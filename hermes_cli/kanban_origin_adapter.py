@@ -39,6 +39,20 @@ def _resolve_session(path: Path, session: str, conn: sqlite3.Connection | None =
     # the UI convenience get_compression_chain intentionally truncates both.
     # [daveey] ``conn``: a caller's read-only connection to ``path``, reused across lookups (a projection resolves
     # ~24 sessions; one open of the large state.db each cost ~1 ms). Left open, its read transaction ended.
+    from hermes_cli.aurora_sessions import (
+        get_latest_descendant,
+        get_session,
+        is_aurora_primary_enabled,
+        is_sqlite_session_db_path,
+        profile_name_for_state_path,
+    )
+    if conn is None and is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+        profile = profile_name_for_state_path(path)
+        if get_session(session, profile_name=profile) is None:
+            raise ValueError('origin_session_missing')
+        desc = get_latest_descendant(session, profile_name=profile)
+        tip = desc.get("session_id") if isinstance(desc, dict) else desc
+        return str(tip or session)
     from hermes_state_compression import _CHAIN_CAP, _CHAIN_STEP_SQL
     db = _ro(path) if conn is None else conn
     try:

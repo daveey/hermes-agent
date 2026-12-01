@@ -79,6 +79,8 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
 
 
 def _rows(db, sql: str, cutoff: float) -> list[dict[str, Any]]:
+    if getattr(db, "_aurora_primary", False) or getattr(db, "_conn", None) is None:
+        return []
     return [dict(r) for r in db._conn.execute(sql, (cutoff,)).fetchall()]
 
 

@@ -10,6 +10,8 @@ _MAX_READERS = 32
 
 def rows(db: Any, sql: str) -> list[Any]:
     """Reuse rows only on the same reader and committed revision, never in a transaction."""
+    if getattr(db, "_aurora_primary", False):
+        return []
     read = getattr(db, '_read_retrying_ioerr', None)
     if not callable(read):
         return db._read_all(sql)

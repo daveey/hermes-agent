@@ -1,11 +1,14 @@
 import type { CSSProperties } from 'react'
 
 import { type Translations, useI18n } from '@/i18n'
+import { type OptimisticParkStatus, resolveOptimisticParkStatus } from '@/lib/optimistic-park-status'
 import { canonicalOutcomeStatus } from '@/lib/session-outcome'
 import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
+import { useFreshMuteWrite } from '@/lib/use-session-parked'
 import { cn } from '@/lib/utils'
 import { useCommittedStripe } from '@/store/committed-stripe-report'
 import type { BackgroundDotLabel, SessionDotState } from '@/store/session-dot-state'
+import { useSessionNeedsYou } from '@/store/session-needs-you'
 import type { SessionInfo } from '@/types/hermes'
 import type { SessionOutcome } from '@/types/session-outcome'
 
@@ -95,13 +98,16 @@ export const sessionDotClassName = (state: SessionDotState): string => DOT_VARIA
 export const sessionDotVariant = (
   _state: SessionDotState,
   outcome?: null | SessionOutcome,
-  _backgroundLabel: BackgroundDotLabel = 'running'
+  _backgroundLabel: BackgroundDotLabel = 'running',
+  override?: Pick<OptimisticParkStatus, 'localOverride' | 'parkPending' | 'stripe'>
 ): DotVariant => {
   const status = canonicalOutcomeStatus(outcome)
-  const stripe = status.stripe
+  const stripe = override ? override.stripe : status.stripe
+  const overridden = Boolean(override?.localOverride)
+  const parkPending = Boolean(override?.parkPending)
 
   const label = (r: Translations['sidebar']['row']) =>
-    status.status === 'unknown'
+    !overridden && status.status === 'unknown'
       ? r.backgroundUnknown
       : stripe === 'done'
         ? r.outcomeDone
@@ -123,18 +129,22 @@ export const sessionDotVariant = (
                     : r.outcomeWaiting
                   : r.draftSession
 
+  const isRunning = stripe === 'waiting' && outcome?.status?.kind === 'running'
+
   return {
     ariaLabel: label,
     className: cn(
       DOT_BASE,
-      stripe === 'done'
-        ? 'bg-(--ui-success)'
-        : stripe === 'waiting' && outcome?.status?.kind === 'running'
-          ? 'bg-(--ui-accent)'
-          : stripe
-            ? 'bg-(--session-status-color)'
-            : 'border border-(--ui-text-quaternary)',
-      sessionStatusStripeColor(stripe)
+      parkPending && isRunning
+        ? 'border border-(--color-zinc-400) dark:border-(--color-zinc-500) bg-(--ui-accent)/40'
+        : stripe === 'done'
+          ? 'bg-(--ui-success)'
+          : isRunning
+            ? 'bg-(--ui-accent)'
+            : stripe
+              ? 'bg-(--session-status-color)'
+              : 'border border-(--ui-text-quaternary)',
+      stripe ? sessionStatusStripeColor(stripe) : undefined
     ),
     role: 'status',
     style: stripe === 'external' ? { backgroundColor: '#38bdf8' } : undefined,
@@ -152,7 +162,8 @@ export interface SessionStatusDotProps {
    *  and no turn behind it, which is the draft state by definition. */
   storedSessionId: null | string
   /** The session row supplies outcome and execution evidence on every surface. */
-  session?: null | Pick<SessionInfo, 'id' | 'profile' | 'connection_id' | 'outcome' | 'archived' | 'kanban_unknown'>
+  session?: null | (Pick<SessionInfo, 'id' | 'profile' | 'connection_id' | 'outcome' | 'archived' | 'kanban_unknown'> &
+    Partial<Pick<SessionInfo, 'needs_you'>>)
   /** Sidebar-only activity; other surfaces retain their agent-only presentation. */
   runningCardCount?: number
   /** TUI-style tree stem for a branched session (`└─ ` / `├─ `). */
@@ -180,15 +191,24 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
       ? undefined
       : session?.outcome
 
+  const sessionId = session?.id ?? storedSessionId
+  const muteWrite = useFreshMuteWrite(session?.archived ? null : sessionId)
+  const needsYou = useSessionNeedsYou(session?.archived ? null : session, session?.archived ? null : sessionId)
   const status = canonicalOutcomeStatus(outcome)
-  const variant = sessionDotVariant('idle', outcome)
+
+  const resolved = session?.archived
+    ? { localOverride: null, outcomePainted: status.status === 'canonical', parkPending: false, stripe: status.stripe }
+    : resolveOptimisticParkStatus(outcome, muteWrite, status, undefined, needsYou !== null)
+
+  const variant = sessionDotVariant('idle', outcome, 'running', resolved)
 
   useCommittedStripe(
-    { connection_id: session?.connection_id, id: session?.id ?? storedSessionId ?? '', profile: session?.profile },
+    { connection_id: session?.connection_id, id: sessionId ?? '', profile: session?.profile },
     session?.outcome,
     'dot',
-    status.stripe,
-    Boolean(session) && !session?.archived
+    resolved.stripe,
+    Boolean(session) && !session?.archived,
+    resolved.localOverride
   )
 
   return (
@@ -201,7 +221,8 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
       <span
         aria-label={variant.ariaLabel?.(r)}
         className={variant.className}
-        data-session-status-dot={status.stripe ?? 'none'}
+        data-park-pending={resolved.parkPending ? 'true' : undefined}
+        data-session-status-dot={resolved.stripe ?? 'none'}
         role={variant.role}
         style={variant.style}
         title={variant.title?.(r)}

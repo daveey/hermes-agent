@@ -70,13 +70,50 @@ def test_non_worker_callers_keep_the_full_payload(card, monkeypatch):
     assert out["task"]["body"] == BODY and _kinds(out).count("heartbeat") == 8
 
 
-def test_a_body_worker_context_truncates_stays_in_task(card):
+def test_oversized_body_points_to_verbose_when_brief_requires_full_read(card):
     long_body = "x" * (20 * 1024)
     with kbc.connect() as conn:
         conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (long_body, card))
     out = json.loads(kt._handle_show({}))
     assert long_body not in out["worker_context"]
-    assert out["task"]["body"] == long_body
+    assert "Full context required before execution" in out["worker_context"]
+    assert out["task"]["body"] == kanban_show._OMITTED_IN_COMPACT
+    full = json.loads(kt._handle_show({"verbose": True}))
+    assert full["task"]["body"] == long_body
+
+
+def test_compact_bounds_large_comment_run_and_event_histories(card):
+    with kbc.connect() as conn:
+        with kb.write_txn(conn):
+            for idx in range(30):
+                kb.add_comment(conn, card, f"worker-{idx}", f"historical comment {idx}: " + ("c" * 1500))
+            for idx in range(15):
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, summary, metadata) "
+                    "VALUES (?, 'default', 'done', ?, ?, 'continued', ?, ?)",
+                    (card, 1000 + idx * 100, 1090 + idx * 100,
+                     f"run {idx} summary: " + ("s" * 2000),
+                     json.dumps({"notes": "m" * 2000, "idx": idx})),
+                )
+            for idx in range(25):
+                kb._append_event(conn, card, f"custom_event_{idx}", {"blob": "e" * 1000, "idx": idx})
+            human_req = {"question": "Approve deploy window", "options": ["yes", "no"]}
+            conn.execute("UPDATE tasks SET human_request = ? WHERE id = ?", (json.dumps(human_req), card))
+    full = json.loads(kt._handle_show({"verbose": True}))
+    out = json.loads(kt._handle_show({}))
+    full_size = len(json.dumps(full))
+    compact_size = len(json.dumps(out))
+    assert full_size > 100_000
+    assert compact_size < 16_000
+    assert full["task"]["human_request"] == human_req
+    assert out["task"]["human_request"] == human_req
+    assert len(out["comments"]) == kanban_show._COMPACT_MAX_COMMENTS
+    assert len(out["runs"]) == kanban_show._COMPACT_MAX_RUNS
+    assert len(out["events"]) <= kanban_show._COMPACT_MAX_EVENTS
+    assert out["history_omitted"]["comments"] == len(full["comments"]) - len(out["comments"])
+    assert out["history_omitted"]["runs"] == len(full["runs"]) - len(out["runs"])
+    assert out["history_omitted"]["events"] > 0
+    assert "verbose=true" in out["history_omitted"]["full"]
 
 
 def test_texts_worker_context_carries_are_pointed_and_others_kept(card):

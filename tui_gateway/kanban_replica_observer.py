@@ -38,6 +38,9 @@ def fingerprint(path) -> Optional[Fingerprint]:
     Equal keys mean no commit was published between them. A missing, replaced or failing replica closes its
     observer; the next call opens a new one (a new generation, so its keys never equal the old ones).
     """
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
+        return None
     try:
         real = os.path.realpath(path)
     except (OSError, ValueError):

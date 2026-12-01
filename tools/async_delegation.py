@@ -134,10 +134,13 @@ def _connect() -> sqlite3.Connection:
 def open_state_db(path: Path, db_label: str) -> sqlite3.Connection:
     """A short-lived writer connection to a profile's ``state.db`` that never resurrects a removed named profile
     (#123265) and keeps the file and its sidecars owner-only (0600, as ``hermes_state.SessionDB`` does)."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     from hermes_cli.sqlite_util import open_db
     from hermes_constants import mkdir_under_hermes_home
     from hermes_state import _secure_state_db_files
 
+    if is_aurora_primary_enabled() and Path(path).name == "state.db":
+        path = Path(path).with_name("async-delegations.db")
     mkdir_under_hermes_home(path.parent)
     _secure_state_db_files(path, create_main=True)
     identity = _db_identity(path)

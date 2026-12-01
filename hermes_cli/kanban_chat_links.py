@@ -261,7 +261,26 @@ def _compressed_away(rows: list[dict[str, Any]], want: dict[str, dict[str, Any]]
         sessions = linked.get((r["task_id"], r["chat_profile"]))
         if r["status"] not in TERMINAL_STATUSES and sessions and str(r["chat_session"]) not in sessions:
             candidates.setdefault(r["chat_profile"], []).append(r)
+    from hermes_cli.aurora_sessions import (
+        get_latest_descendant,
+        is_aurora_primary_enabled,
+        profile_name_for_state_path,
+    )
     out: set[str] = set()
+    if is_aurora_primary_enabled():
+        for profile, group in candidates.items():
+            prof_name = str(profile or "default")
+            for r in group:
+                sid = str(r["chat_session"])
+                try:
+                    desc = get_latest_descendant(sid, profile_name=prof_name)
+                    tip = desc.get("session_id") if isinstance(desc, dict) else desc
+                except Exception:
+                    chat_key.degrade()
+                    continue
+                if tip and tip != sid and tip in linked[(r["task_id"], r["chat_profile"])]:
+                    out.add(r["uid"])
+        return out
     for profile, group in candidates.items():
         for home in _local_homes(profile):
             path = home / "state.db"

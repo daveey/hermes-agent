@@ -240,8 +240,23 @@ def _unexpired(expires_at: Any, now: float) -> bool:
 
 def _collect(now: float) -> frozenset[str]:
     global _leases
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     live: set[str] = set()
     leases: dict[str, list[dict[str, Any]]] = {}
+    if is_aurora_primary_enabled():
+        try:
+            from hermes_constants import get_hermes_home
+            home = Path(get_hermes_home())
+            homes = [home]
+            profiles_dir = home / "profiles"
+            if profiles_dir.is_dir():
+                homes.extend(sorted(p for p in profiles_dir.iterdir() if p.is_dir()))
+            for prof_home in homes:
+                live.update(_update_paused_tui_turns(prof_home, now))
+        except OSError:
+            _log.debug("paused tui turns scan failed", exc_info=True)
+        _leases = leases
+        return frozenset(live)
     paths = _state_db_paths()
     with _store_lock:
         for gone in _store_reads.keys() - set(paths):

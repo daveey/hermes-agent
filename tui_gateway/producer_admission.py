@@ -262,6 +262,9 @@ def sweep_once() -> list[dict]:
     """One pass over every profile store: wake each cold chat that holds an undelivered completion, then deliver.
     Returns one record per owner it acted on. Never raises. A store whose commit key is unchanged since a pass
     that found nothing pending is skipped without opening it (see ``_observers``)."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return []
     server = _server()
     out: list[dict] = []
     profiles = [(profile, _profile_home(profile)) for profile in server._readopt_wake_profiles()]

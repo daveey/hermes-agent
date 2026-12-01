@@ -182,6 +182,11 @@ def kanban_command(args: argparse.Namespace) -> int:
     if bridged is not None:
         return bridged
 
+    from hermes_cli import aurora_kanban
+    aurora_rc = aurora_kanban.try_cli_dispatch(action, args)
+    if aurora_rc is not None:
+        return aurora_rc
+
     # Origin obligations are profile-local, not current-board state; do not
     # auto-initialize a board or route by a worker's inherited board override.
     if module := _ORIGIN_COMMANDS.get(action):

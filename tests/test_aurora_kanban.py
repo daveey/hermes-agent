@@ -1,0 +1,985 @@
+"""Unit and HTTP integration tests for hermes_cli.aurora_kanban (Stage B Kanban + Workers adapter)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
+from typing import Any
+
+import pytest
+
+from hermes_cli import aurora_kanban as ak
+
+NOW_DT = datetime(2026, 11, 30, 8, 0, 0, tzinfo=timezone.utc)
+NOW_S = int(NOW_DT.timestamp())
+NOW_MS = NOW_S * 1000
+
+
+def _iso(offset_s: int = 0) -> str:
+    return (NOW_DT + timedelta(seconds=offset_s)).isoformat()
+
+
+def _sample_lanes() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "default",
+            "target_share_pct": 80,
+            "daily_card_cap": None,
+            "daily_token_cap": None,
+            "paused": False,
+            "require_human_approval": False,
+            "running": 1,
+            "ready": 2,
+            "blocked": 1,
+            "updated_at": _iso(-60),
+        },
+        {
+            "name": "hermes",
+            "target_share_pct": 20,
+            "daily_card_cap": 10,
+            "daily_token_cap": None,
+            "paused": False,
+            "require_human_approval": True,
+            "running": 0,
+            "ready": 1,
+            "blocked": 0,
+            "updated_at": _iso(-60),
+        },
+        {
+            "name": "paused-lane",
+            "target_share_pct": 0,
+            "daily_card_cap": None,
+            "daily_token_cap": None,
+            "paused": True,
+            "require_human_approval": False,
+            "running": 0,
+            "ready": 1,
+            "blocked": 0,
+            "updated_at": _iso(-60),
+        },
+    ]
+
+
+def _sample_cards() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "t_run_1",
+            "title": "Running on worker-a1",
+            "body": "Active work",
+            "lane": "default",
+            "tenant": "default",
+            "project_id": None,
+            "status": "running",
+            "priority": 10,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux", "pool:worker"],
+            "skills": ["git"],
+            "model_tier": "fast",
+            "model_override": None,
+            "provider_override": None,
+            "reasoning_effort": None,
+            "workspace_kind": "scratch",
+            "branch_name": "card/t_run_1",
+            "max_runtime_seconds": 2700,
+            "max_retries": 2,
+            "consecutive_failures": 0,
+            "last_error": None,
+            "result": None,
+            "owning_session_id": "sess_1",
+            "block_kind": None,
+            "blocking_question": None,
+            "blocking_choices": [],
+            "blocked_at": None,
+            "unmet_dependencies": 0,
+            "red": False,
+            "current_run_id": "run_uuid_1",
+            "lease_owner": "worker-a1",
+            "lease_expires_at": _iso(90),
+            "last_heartbeat_at": _iso(-10),
+            "started_at": _iso(-120),
+            "completed_at": None,
+            "available_actions": ["release", "archive"],
+            "metadata": {},
+            "version": 2,
+            "created_at": _iso(-300),
+            "updated_at": _iso(-10),
+        },
+        {
+            "id": "t_ready_pool",
+            "title": "Claimable pool card",
+            "body": "x" * 260,
+            "lane": "default",
+            "tenant": "default",
+            "project_id": None,
+            "status": "ready",
+            "priority": 5,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux", "pool:worker"],
+            "skills": [],
+            "workspace_kind": "scratch",
+            "max_runtime_seconds": 2700,
+            "max_retries": 2,
+            "consecutive_failures": 0,
+            "owning_session_id": "sess_1",
+            "unmet_dependencies": 0,
+            "red": False,
+            "lease_owner": None,
+            "available_actions": ["release", "archive"],
+            "metadata": {},
+            "created_at": _iso(-200),
+            "updated_at": _iso(-200),
+        },
+        {
+            "id": "t_sched_1",
+            "title": "Scheduled CI wait",
+            "body": "Waiting on CI",
+            "lane": "default",
+            "tenant": "default",
+            "status": "scheduled",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux", "pool:worker"],
+            "unmet_dependencies": 0,
+            "red": False,
+            "lease_owner": None,
+            "metadata": {"wait": "ci in 5m"},
+            "created_at": _iso(-150),
+            "updated_at": _iso(-150),
+        },
+        {
+            "id": "t_dep_wait",
+            "title": "Ready but unmet dep",
+            "body": "Blocked on parent",
+            "lane": "default",
+            "tenant": "default",
+            "status": "ready",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux"],
+            "unmet_dependencies": 1,
+            "red": False,
+            "lease_owner": None,
+            "metadata": {},
+            "created_at": _iso(-140),
+            "updated_at": _iso(-140),
+        },
+        {
+            "id": "t_paused_1",
+            "title": "In paused lane",
+            "body": "Paused",
+            "lane": "paused-lane",
+            "tenant": "paused-lane",
+            "status": "ready",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux"],
+            "unmet_dependencies": 0,
+            "red": False,
+            "lease_owner": None,
+            "metadata": {},
+            "created_at": _iso(-130),
+            "updated_at": _iso(-130),
+        },
+        {
+            "id": "t_hermes_unapproved",
+            "title": "Needs human approval",
+            "body": "Self-work",
+            "lane": "hermes",
+            "tenant": "hermes",
+            "status": "ready",
+            "priority": 0,
+            "created_by": "agent",
+            "human_approved": False,
+            "assignee": "default",
+            "required_capabilities": ["linux"],
+            "unmet_dependencies": 0,
+            "red": False,
+            "lease_owner": None,
+            "available_actions": ["release", "archive", "approve"],
+            "metadata": {},
+            "created_at": _iso(-120),
+            "updated_at": _iso(-120),
+        },
+        {
+            "id": "t_paced_1",
+            "title": "LLM paced card",
+            "body": "Held by pacing",
+            "lane": "default",
+            "tenant": "default",
+            "status": "ready",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": ["linux"],
+            "unmet_dependencies": 0,
+            "red": False,
+            "lease_owner": None,
+            "metadata": {"hold_reason": "llm_paced"},
+            "created_at": _iso(-110),
+            "updated_at": _iso(-110),
+        },
+        {
+            "id": "t_blocked_human",
+            "title": "Needs David input",
+            "body": "Choose deployment target",
+            "lane": "default",
+            "tenant": "default",
+            "status": "blocked",
+            "priority": 10,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "required_capabilities": [],
+            "block_kind": "human",
+            "blocking_question": "Ship Stage B now?",
+            "blocking_choices": [{"id": "yes", "label": "Yes"}],
+            "blocked_at": _iso(-50),
+            "unmet_dependencies": 0,
+            "red": True,
+            "lease_owner": None,
+            "available_actions": ["release", "archive", "retry"],
+            "metadata": {},
+            "created_at": _iso(-100),
+            "updated_at": _iso(-50),
+        },
+        {
+            "id": "t_done_old",
+            "title": "Older done",
+            "body": "ok",
+            "lane": "default",
+            "tenant": "default",
+            "status": "done",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "started_at": _iso(-900),
+            "completed_at": _iso(-800),
+            "result": "done old",
+            "unmet_dependencies": 0,
+            "red": False,
+            "metadata": {},
+            "created_at": _iso(-1000),
+            "updated_at": _iso(-800),
+        },
+        {
+            "id": "t_done_new",
+            "title": "Newer done",
+            "body": "ok",
+            "lane": "default",
+            "tenant": "default",
+            "status": "done",
+            "priority": 0,
+            "created_by": "user",
+            "human_approved": True,
+            "assignee": "default",
+            "started_at": _iso(-400),
+            "completed_at": _iso(-300),
+            "result": "done new",
+            "unmet_dependencies": 0,
+            "red": False,
+            "metadata": {},
+            "created_at": _iso(-500),
+            "updated_at": _iso(-300),
+        },
+    ]
+
+
+def _sample_workers() -> list[dict[str, Any]]:
+    return [
+        {
+            "worker_id": "hub",
+            "host_type": "hub",
+            "instance_id": None,
+            "capabilities": ["linux", "machine:hub"],
+            "max_slots": 7,
+            "active_slots": 0,
+            "status": "online",
+            "last_seen_at": _iso(-15),
+            "metadata": {
+                "metrics": {
+                    "cpu_load1": 1.2,
+                    "cpus": 8,
+                    "mem_used_pct": 42.0,
+                    "disk_free_gb": 120.5,
+                    "disk_total_gb": 400.0,
+                    "at": _iso(-15),
+                }
+            },
+        },
+        {
+            "worker_id": "worker-a1",
+            "host_type": "ec2-asg",
+            "instance_id": "i-0123456789abcdef0",
+            "capabilities": ["linux", "git", "pytest", "pool:worker"],
+            "max_slots": 16,
+            "active_slots": 1,
+            "status": "online",
+            "last_seen_at": _iso(-5),
+            "metadata": {},
+        },
+        {
+            "worker_id": "worker-drain",
+            "host_type": "ec2-asg",
+            "instance_id": "i-0fedcba9876543210",
+            "capabilities": ["linux", "pool:worker"],
+            "max_slots": 16,
+            "active_slots": 0,
+            "status": "draining",
+            "last_seen_at": _iso(-20),
+            "metadata": {"hold_reason": "scale-in"},
+        },
+    ]
+
+
+def test_env_helpers_and_tailscale_worker_daemon_env() -> None:
+    assert ak.is_enabled({"HERMES_AURORA_KANBAN": "1"}) is True
+    assert ak.is_enabled({"HERMES_AURORA_KANBAN": "true"}) is True
+    assert ak.is_enabled({"HERMES_AURORA_KANBAN": "0"}) is False
+    assert ak.is_enabled({}) is False
+
+    assert ak.control_plane_url({}) == "http://127.0.0.1:8780"
+    assert ak.control_plane_url({"HERMES_AURORA_CP_URL": "http://100.104.201.88:8780/"}) == "http://100.104.201.88:8780"
+    assert ak.control_plane_token({"HERMES_CP_API_TOKEN": "secret-tok"}) == "secret-tok"
+
+    wenv = ak.worker_daemon_env(
+        cp_url="http://100.104.201.88:8780",
+        api_token="tok-ts",
+        max_slots=16,
+        capabilities=("linux", "git", "pytest", "pool:worker"),
+    )
+    assert wenv["HERMES_CONTROL_PLANE_URL"] == "http://100.104.201.88:8780"
+    assert wenv["HERMES_CP_API_TOKEN"] == "tok-ts"
+    assert wenv["HERMES_CONTROL_PLANE_TOKEN"] == "tok-ts"
+    assert wenv["HERMES_WORKER_MAX_SLOTS"] == "16"
+    assert wenv["HERMES_WORKER_CAPABILITIES"] == "linux,git,pytest,pool:worker"
+
+
+def test_translate_boards_matches_desktop_shape() -> None:
+    out = ak.translate_boards(_sample_lanes(), _sample_cards(), current="default")
+    assert out["current"] == "default"
+    by_slug = {b["slug"]: b for b in out["boards"]}
+    assert set(by_slug) == {"default", "hermes", "paused-lane"}
+    assert by_slug["default"]["is_current"] is True
+    assert by_slug["default"]["counts"]["running"] == 1
+    assert by_slug["default"]["counts"]["ready"] == 5
+    assert by_slug["default"]["counts"]["done"] == 2
+    assert by_slug["default"]["total"] == 10
+    assert by_slug["paused-lane"]["paused"] is True
+    assert by_slug["hermes"]["require_human_approval"] is True
+
+
+def test_translate_board_matches_desktop_columns_done_limit_and_card_fields() -> None:
+    out = ak.translate_board(_sample_cards(), _sample_lanes(), board="default", done_limit=1, now_s=NOW_S)
+    assert [c["name"] for c in out["columns"]] == list(ak.BOARD_COLUMNS)
+    assert out["source"] == "aurora"
+    assert out["now"] == NOW_S
+    cols = {c["name"]: c for c in out["columns"]}
+
+    # Done column ordered newest-completed-first and trimmed with total/omitted.
+    assert cols["done"]["total"] == 2
+    assert cols["done"]["omitted"] == 1
+    assert [t["id"] for t in cols["done"]["tasks"]] == ["t_done_new"]
+
+    # Ready body > 200 chars is preview-truncated just like board_read.py.
+    ready_pool = next(t for t in cols["ready"]["tasks"] if t["id"] == "t_ready_pool")
+    assert len(ready_pool["body"]) == 200
+    assert ready_pool["body_truncated"] is True
+    assert ready_pool["runs_on"] == ["linux", "pool:worker"]
+    assert ready_pool["age"]["created_age_seconds"] == 200
+
+    # Blocked human card carries synthesized human_request and red=True.
+    blocked = cols["blocked"]["tasks"][0]
+    assert blocked["red"] is True
+    assert blocked["human_request"]["question"] == "Ship Stage B now?"
+    assert blocked["human_request"]["choices"] == [{"id": "yes", "label": "Yes"}]
+
+    # Lane-filtered board shows only that lane's cards.
+    hermes_board = ak.translate_board(_sample_cards(), _sample_lanes(), board="hermes", now_s=NOW_S)
+    hermes_ready = next(c for c in hermes_board["columns"] if c["name"] == "ready")["tasks"]
+    assert [t["id"] for t in hermes_ready] == ["t_hermes_unapproved"]
+
+
+def test_translate_fleet_enforces_waiting_parked_held_and_hub_note() -> None:
+    fleet = ak.translate_fleet(_sample_workers(), _sample_cards(), _sample_lanes(), now_ms=NOW_MS, me="hub")
+    assert fleet["contract_version"] == 1
+    gw = fleet["gateways"]
+    assert gw["state"] == "ready"
+    assert gw["source"] == "aurora"
+    # Only t_ready_pool is truly claimable right now!
+    assert gw["waiting"] == 1
+    assert gw["parked"] == 2
+    assert {p["task"]: p["wait"] for p in gw["parked_cards"]} == {
+        "t_sched_1": "ci in 5m",
+        "t_dep_wait": "dependency_wait",
+    }
+    assert gw["held"] == 3
+    assert {h["task"]: h["hold_reason"] for h in gw["held_cards"]} == {
+        "t_paused_1": "lane_paused",
+        "t_hermes_unapproved": "awaiting_approval",
+        "t_paced_1": "llm_paced",
+    }
+
+    by_name = {m["name"]: m for m in gw["machines"]}
+    assert by_name["worker-a1"]["slots"] == 16
+    assert by_name["worker-a1"]["waiting"] == 1
+    assert by_name["worker-a1"]["ineligible"] == 0
+    assert [r["task"] for r in by_name["worker-a1"]["running"]] == ["t_run_1"]
+
+    assert by_name["hub"]["me"] is True
+    assert by_name["hub"]["slots"] == 7
+    assert by_name["hub"]["waiting"] == 0
+    assert by_name["hub"]["ineligible"] == 1
+    assert by_name["hub"]["ineligible_pool_worker"] == 1
+    assert by_name["hub"]["ineligible_note"] == "pool:worker cards run on workers, not the hub"
+    assert by_name["hub"]["load"]["cpu_load1"] == 1.2
+    assert by_name["hub"]["load"]["stale"] is False
+
+    assert by_name["worker-drain"]["state"] == "draining"
+    assert by_name["worker-drain"]["hold_reason"] == "scale-in"
+
+
+def test_aurora_client_http_roundtrip_auth_and_actions() -> None:
+    seen: list[tuple[str, str, str | None, dict[str, Any] | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args) -> None:
+            pass
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            seen.append(("GET", self.path, self.headers.get("Authorization"), None))
+            if self.path == "/healthz":
+                self._send(200, {"ok": True, "service": "hermes-control-plane"})
+            elif self.path.startswith("/v1/cards"):
+                self._send(200, {"cards": _sample_cards()})
+            elif self.path == "/v1/lanes":
+                self._send(200, {"lanes": _sample_lanes()})
+            elif self.path == "/v1/workers":
+                self._send(200, {"workers": _sample_workers()})
+            else:
+                self._send(404, {"detail": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+            if self.path == "/v1/cards/t_blocked_human/release":
+                self._send(200, {"card": {"id": "t_blocked_human", "status": "ready"}})
+            elif self.path == "/v1/cards/t_missing/archive":
+                self._send(404, {"detail": "Card t_missing not found"})
+            else:
+                self._send(404, {"detail": "unknown"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cli = ak.AuroraKanbanClient(f"http://127.0.0.1:{port}", api_token="cp-tok-123")
+        assert cli.health()["ok"] is True
+
+        boards = ak.get_boards(cli)
+        assert boards["current"] == "default"
+        assert len(boards["boards"]) == 3
+
+        board = ak.get_board(cli, board="default", done_limit=1)
+        assert board["source"] == "aurora"
+
+        fleet = ak.get_fleet(cli, profile="default", me="hub")
+        assert fleet["gateways"]["waiting"] == 1
+
+        res = ak.perform_card_action("t_blocked_human", "release", actor="david", note="go ahead", client=cli)
+        assert res["card"]["status"] == "ready"
+
+        with pytest.raises(ValueError, match="unsupported card action"):
+            ak.perform_card_action("t_blocked_human", "explode", client=cli)
+
+        with pytest.raises(ak.AuroraKanbanError) as exc_info:
+            ak.perform_card_action("t_missing", "archive", client=cli)
+        assert exc_info.value.status == 404
+
+        assert all(auth == "Bearer cp-tok-123" for _, _, auth, _ in seen)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_aurora_tool_and_cli_secondary_verbs_dispatch() -> None:
+    calls: list[tuple[str, str, dict | None]] = []
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780", api_token="tok-local")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(body) if body else None))
+            if method == "POST" and path == "/v1/cards":
+                return {"created": True, "card": {"id": "t_new1", "title": body["title"], "status": body.get("status", "ready"), "lane": body.get("lane", "default")}}
+            if method == "PATCH" and path.startswith("/v1/cards/"):
+                return {"card": {"id": path.split("/")[-1], "title": body.get("title", "T"), "status": body.get("status", "ready"), "lane": "default"}, "unblocked_parents": []}
+            if method == "POST" and path.endswith("/dependencies"):
+                return {"card": {"id": path.split("/")[3], "status": "blocked"}}
+            if method == "DELETE" and "/dependencies/" in path:
+                return {"card": {"id": path.split("/")[3], "status": "ready"}, "removed": True}
+            if method == "POST" and path.endswith("/comments"):
+                return {"comment": {"id": 1, "author": body["author"], "body": body["body"]}}
+            if method == "GET" and path == "/v1/lanes":
+                return {"lanes": [{"name": "default", "paused": False, "require_human_approval": False, "daily_card_cap": None, "target_share_pct": 100, "running": 1, "ready": 2, "blocked": 0}]}
+            if method == "GET" and path == "/v1/workers":
+                return {"workers": [{"worker_id": "worker-a1", "status": "online", "max_slots": 16, "active_slots": 1}]}
+            if method == "GET" and path == "/v1/cards":
+                return {"cards": [{"id": "t_new1", "title": "Test", "status": "ready", "lane": "default"}]}
+            if method == "GET" and path.startswith("/v1/cards/"):
+                return {"card": {"id": path.split("/")[-1], "title": "Test", "status": "ready", "lane": "default"}, "runs": [], "comments": [], "dependencies": []}
+            return {"ok": True, "card": {"id": "t_new1", "status": "ready"}}
+
+    fc = FakeClient()
+    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780", "HERMES_KANBAN_TASK": "t_new1"}
+
+    c_out = json.loads(ak.try_tool_dispatch("kanban_create", {"title": "New Aurora Card", "runs_on": ["pool:worker"]}, client=fc, env=env) or "{}")
+    assert c_out["ok"] is True and c_out["source"] == "aurora" and c_out["task_id"] == "t_new1"
+    assert json.loads(ak.try_tool_dispatch("kanban_comment", {"task_id": "t_new1", "body": "Progress note"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_move", {"task_id": "t_new1", "status": "review"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_link", {"parent_id": "t_new1", "child_id": "t_dep1"}, client=fc, env=env) or "{}")["ok"] is True
+    assert ("POST", "/v1/cards/t_dep1/dependencies", {"child_id": "t_new1"}) in calls
+    assert json.loads(ak.try_tool_dispatch("kanban_unlink", {"parent_id": "t_new1", "child_id": "t_dep1"}, client=fc, env=env) or "{}")["removed"] is True
+    assert ("DELETE", "/v1/cards/t_dep1/dependencies/t_new1", None) in calls
+    assert json.loads(ak.try_tool_dispatch("kanban_block", {"task_id": "t_new1", "reason": "Need review"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_schedule", {"task_id": "t_new1", "reason": "Wait for CI"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_complete", {"task_id": "t_new1", "result": "All green"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_show", {"task_id": "t_new1"}, client=fc, env=env) or "{}")["source"] == "aurora"
+    assert json.loads(ak.try_tool_dispatch("kanban_list", {"status": "ready"}, client=fc, env=env) or "{}")["source"] == "aurora"
+    assert json.loads(ak.try_tool_dispatch("kanban_archive", {"task_id": "t_new1"}, client=fc, env=env) or "{}")["ok"] is True
+
+    gov = ak.get_governors_config(client=fc)
+    assert gov["source"] == "aurora" and gov["fleet_max_slots"] == 16 and gov["online_workers"] == 1
+    bulk = ak.bulk_cards("release", ["t_new1"], client=fc)
+    assert bulk["ok"] is True and bulk["applied"] == 1
+    assert ak.try_tool_dispatch("kanban_create", {"title": "Ignored"}, client=fc, env={"HERMES_AURORA_KANBAN": "0"}) is None
+
+
+def test_session_panel_aurora_tasks_and_detail() -> None:
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            if method == "GET" and path == "/v1/cards":
+                return {
+                    "cards": [
+                        {
+                            "id": "t_sess_blk",
+                            "title": "Blocked on human",
+                            "status": "blocked",
+                            "lane": "hermes",
+                            "owning_session_id": "sess-1",
+                            "block_kind": "human",
+                            "blocking_question": "Ship now?",
+                            "red": True,
+                        },
+                        {
+                            "id": "t_sess_done",
+                            "title": "Already finished",
+                            "status": "done",
+                            "lane": "default",
+                            "owning_session_id": "sess-1",
+                        },
+                    ]
+                }
+            if method == "GET" and path == "/v1/cards/t_sess_blk":
+                return {
+                    "card": {"id": "t_sess_blk", "title": "Blocked on human", "status": "blocked", "lane": "hermes"},
+                    "runs": [],
+                    "comments": [{"id": 1, "author": "worker", "body": "Waiting"}],
+                    "dependencies": ["t_dep_1"],
+                }
+            return {}
+
+    fc = FakeClient()
+    rows = ak.session_tasks_for_panel(["sess-1"], ["ready", "running", "blocked"], client=fc)
+    assert [r["id"] for r in rows] == ["t_sess_blk"]
+    assert rows[0]["source"] == "aurora"
+    assert rows[0]["key"] == "hermes/t_sess_blk"
+    assert rows[0]["red"] is True
+
+    detail = ak.session_card_detail_for_panel("t_sess_blk", client=fc)
+    assert detail is not None
+    assert detail["board"] == "hermes"
+    assert detail["detail"]["links"]["parents"] == ["t_dep_1"]
+    assert detail["detail"]["source"] == "aurora"
+
+
+def test_lanes_view_aurora_translation() -> None:
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            if path == "/v1/lanes":
+                return {
+                    "lanes": [
+                        {"name": "babybear", "target_share_pct": 50, "daily_card_cap": None, "paused": False, "require_human_approval": False},
+                        {"name": "hermes", "target_share_pct": 15, "daily_card_cap": 50, "paused": True, "require_human_approval": False},
+                    ]
+                }
+            if path == "/v1/cards":
+                return {
+                    "cards": [
+                        {"id": "t_1", "title": "Run", "status": "running", "lane": "babybear"},
+                        {"id": "t_2", "title": "Held", "status": "ready", "lane": "hermes", "human_approved": True},
+                    ]
+                }
+            if path == "/v1/workers":
+                return {"workers": [{"worker_id": "worker-a1", "status": "online", "max_slots": 16, "active_slots": 1}]}
+            return {}
+
+    fc = FakeClient()
+    view = ak.get_lanes_view(client=fc)
+    assert view["configured"] is True and view["source"] == "aurora"
+    assert view["lanes"]["babybear"]["running"] == 1
+    assert view["lanes"]["hermes"]["held"] == 1
+    assert view["totals"]["fleet_cap"] == 16
+    held = ak.get_lanes_held(client=fc)
+    assert [c["id"] for c in held["cards"]] == ["t_2"]
+
+
+def test_lanes_attention_and_session_ask_coverage() -> None:
+    """Verify Aurora lanes attention rows + session annotations satisfy Desktop plugin.js uncoveredAsks == 0."""
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            if path == "/v1/lanes":
+                return {"lanes": [{"name": "default", "target_share_pct": 100, "paused": False, "require_human_approval": False}]}
+            if path == "/v1/workers":
+                return {"workers": [{"worker_id": "worker-a1", "status": "online", "max_slots": 16, "active_slots": 1}]}
+            if path == "/v1/cards":
+                return {
+                    "cards": [
+                        {
+                            "id": "t_ask_linked",
+                            "title": "Needs David approval",
+                            "status": "blocked",
+                            "lane": "default",
+                            "block_kind": "human",
+                            "blocking_question": "Approve rollout?",
+                            "owning_session_id": "sess_root_1",
+                            "metadata": {"board": "default"},
+                        },
+                        {
+                            "id": "t_ask_dep",
+                            "title": "Waiting on dep (not a human ask)",
+                            "status": "blocked",
+                            "lane": "default",
+                            "block_kind": "dependency",
+                            "unmet_dependencies": 1,
+                            "owning_session_id": "sess_root_1",
+                        },
+                        {
+                            "id": "t_ask_unlinked",
+                            "title": "Orphan blocked card",
+                            "status": "blocked",
+                            "lane": "default",
+                            "block_kind": "human",
+                            "owning_session_id": None,
+                            "metadata": {"board": "default"},
+                        },
+                        {
+                            "id": "t_running_1",
+                            "title": "Running card",
+                            "status": "running",
+                            "lane": "default",
+                            "owning_session_id": "sess_clean",
+                        },
+                    ]
+                }
+            return {}
+
+    fc = FakeClient()
+    view = ak.get_lanes_view(client=fc, gateway="hub", profile="default")
+    assert view["totals"]["blocked_on_you"] == 2
+    assert view["attention"]["available"] is True
+    att_by_id = {r["id"]: r for r in view["attention"]["rows"]}
+    assert set(att_by_id) == {"t_ask_linked", "t_ask_unlinked"}
+    assert att_by_id["t_ask_linked"]["unlinked"] is False
+    assert att_by_id["t_ask_linked"]["links"] == [
+        {"chat_gateway": "hub", "chat_profile": "default", "chat_session": "sess_root_1"}
+    ]
+    assert att_by_id["t_ask_linked"]["target"] == {"gateway": "hub", "profile": "default", "board": "default"}
+    assert att_by_id["t_ask_unlinked"]["unlinked"] is True
+
+    # Simulate compressed session whose current id differs from _lineage_root_id
+    sessions = [
+        {
+            "id": "sess_tip_2",
+            "_lineage_root_id": "sess_root_1",
+            "_lineage_ids": ["sess_root_1", "sess_tip_2"],
+            "profile": "default",
+            "archived": False,
+            "muted": False,
+        },
+        {
+            "id": "sess_clean",
+            "profile": "default",
+            "archived": False,
+            "muted": False,
+            "needs_you": [{"kind": "card", "ref": "default/stale_card"}],
+            "kanban_blocked": 1,
+        },
+    ]
+    ak.annotate_kanban_activity_aurora(sessions, client=fc, gateway="hub", profile="default")
+
+    s_linked, s_clean = sessions
+    assert s_linked["kanban_blocked"] == 1
+    assert s_linked["kanban_active"] == 2  # t_ask_linked + t_ask_dep
+    assert s_linked["needs_you"] == [{"kind": "card", "ref": "default/t_ask_linked", "question": "Approve rollout?"}]
+    st = s_linked["outcome"]["status"]
+    assert st["status_version"] == 1
+    assert st["kind"] == "decision"
+    assert st["presentation"]["stripe"] == "stuck"
+    assert st["identity"] == {
+        "gateway": "hub",
+        "profile": "default",
+        "session_id": "sess_tip_2",
+        "owner_epoch": "lineage:sess_root_1",
+    }
+    assert any(it["card_id"] == "t_ask_linked" and it["state"] == "open" for it in st["items"])
+
+    # Clean session has stale needs_you/kanban_blocked cleared, running stamped
+    assert "needs_you" not in s_clean
+    assert "kanban_blocked" not in s_clean
+    assert s_clean["kanban_running"] == 1
+
+    # Mirror desktop-plugins/lanes/plugin.js uncoveredAsks() predicate
+    def has_red_ask_coverage(sess: dict) -> bool:
+        if sess.get("archived") or sess.get("offline_cached") or sess.get("muted"):
+            return False
+        s = (sess.get("outcome") or {}).get("status") or {}
+        ident = s.get("identity") or {}
+        return bool(
+            s.get("status_version") == 1
+            and s.get("kind") in ("done", "unresolved", "muted", "decision", "waiting", "running")
+            and isinstance(s.get("revision"), int) and s["revision"] >= 0
+            and isinstance(s.get("generation"), int) and s["generation"] >= 0
+            and all(isinstance(ident.get(k), str) and ident[k] for k in ("gateway", "profile", "session_id", "owner_epoch"))
+            and (s.get("coverage") or {}).get("state") in ("complete", "unknown")
+            and isinstance((s.get("coverage") or {}).get("reasons"), list)
+            and (s.get("presentation") or {}).get("stripe") == "stuck"
+            and isinstance((s.get("presentation") or {}).get("reason_codes"), list)
+        )
+
+    def is_ask_owner(row: dict, sess: dict) -> bool:
+        links = row.get("links") or []
+        if not links:
+            return True
+        ident = ((sess.get("outcome") or {}).get("status") or {}).get("identity")
+        if not ident:
+            return False
+        ids = {sess.get("id"), sess.get("_lineage_root_id"), *(sess.get("_lineage_ids") or ())}
+        return any(
+            lk.get("chat_session") in ids
+            and lk.get("chat_gateway") == ident.get("gateway")
+            and (lk.get("chat_profile") or "default") == ident.get("profile")
+            for lk in links
+        )
+
+    def is_ask_ref(row: dict, sess: dict, ask: dict) -> bool:
+        if ask.get("kind") != "card":
+            return False
+        target = row.get("target") or {}
+        local = f"{target.get('board') or 'default'}/{row['id']}"
+        ident = ((sess.get("outcome") or {}).get("status") or {}).get("identity") or {}
+        return ask.get("ref") == local and (
+            not target.get("gateway")
+            or (target["gateway"] == ident.get("gateway") and (target.get("profile") or "default") == ident.get("profile"))
+        )
+
+    def outcome_has_ask(row: dict, sess: dict) -> bool:
+        s = (sess.get("outcome") or {}).get("status") or {}
+        ident = s.get("identity") or {}
+        target = row.get("target") or {}
+        return any(it.get("card_id") == row["id"] and it.get("state") == "open" for it in (s.get("items") or ())) and (
+            not target.get("gateway")
+            or (target["gateway"] == ident.get("gateway") and (target.get("profile") or "default") == ident.get("profile"))
+        )
+
+    uncovered = [
+        r for r in view["attention"]["rows"]
+        if not any(
+            is_ask_owner(r, s)
+            and has_red_ask_coverage(s)
+            and (any(is_ask_ref(r, s, a) for a in (s.get("needs_you") or ())) or outcome_has_ask(r, s))
+            for s in sessions
+        )
+    ]
+    # Only the genuinely unlinked card remains uncovered; the linked ask has 0 uncovered gaps!
+    assert [r["id"] for r in uncovered] == ["t_ask_unlinked"]
+
+
+def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
+    """Aurora panel adapter emits structured wait, upstream/blocked_upstream, link_tasks, and valid red asks."""
+    cards = {
+        "t_human_1": {
+            "id": "t_human_1",
+            "title": "BB-1416 build",
+            "status": "blocked",
+            "lane": "babybear",
+            "red": True,
+            "block_kind": "human",
+            "blocked_at": "2026-11-30T19:39:11+00:00",
+            "blocking_question": "Waiting for ring custody prerequisite. Parent not landed yet.",
+            "blocking_choices": [],
+            "unmet_dependencies": 0,
+            "owning_session_id": "sess-bb",
+        },
+        "t_time_1": {
+            "id": "t_time_1",
+            "title": "BB-1458 build",
+            "status": "blocked",
+            "lane": "babybear",
+            "red": False,
+            "block_kind": "time",
+            "blocked_at": "2026-11-30T23:18:04+00:00",
+            "blocking_question": "Waiting for the merge queue to land PR #1154. SCHEDULED_UNTIL=2026-12-01T11:20:00Z",
+            "unmet_dependencies": 0,
+            "owning_session_id": "sess-bb",
+        },
+        "t_pr_1": {
+            "id": "t_pr_1",
+            "title": "BB-212 drop-in part 4",
+            "status": "scheduled",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 0,
+            "owning_session_id": "sess-bb",
+            "metadata": {
+                "wake_check": 'test "$(gh pr view 1164 --repo softmax-universe/babybear --json state --jq .state)" = CLOSED',
+            },
+        },
+        "t_wake_card_1": {
+            "id": "t_wake_card_1",
+            "title": "Burn-down g-8b4508d3",
+            "status": "scheduled",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 0,
+            "owning_session_id": "sess-bb",
+            "metadata": {
+                "wake_on_card": {"card_id": "t_01a194b9de51e620", "until_statuses": ["done"]},
+                "schedule_reason": "SCHEDULED_UNTIL=2026-12-10T12:00:00Z — waiting on retention card",
+            },
+        },
+        "t_01a194b9de51e620": {
+            "id": "t_01a194b9de51e620",
+            "title": "BB privacy: 3-day retention",
+            "status": "scheduled",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 0,
+        },
+        "t_clock_1": {
+            "id": "t_clock_1",
+            "title": "Retry move-babybear-domains",
+            "status": "scheduled",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 0,
+            "owning_session_id": "sess-bb",
+            "metadata": {
+                "schedule_reason": "SCHEDULED_UNTIL=2026-12-18T02:00:00Z — Clock-only wait until 2026-12-17 18:00 PT for domain lock.",
+            },
+        },
+        "t_todo_child": {
+            "id": "t_todo_child",
+            "title": "BB-1423 child",
+            "status": "todo",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 1,
+            "owning_session_id": "sess-bb",
+        },
+        "t_stale_ready": {
+            "id": "t_stale_ready",
+            "title": "BB-1478 stale ready with open parent",
+            "status": "ready",
+            "lane": "babybear",
+            "red": False,
+            "unmet_dependencies": 1,
+            "owning_session_id": "sess-bb",
+        },
+    }
+    deps_by_id = {
+        "t_todo_child": ["t_human_1"],
+        "t_stale_ready": ["t_time_1"],
+    }
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            if path == "/v1/cards":
+                return {"cards": [c for c in cards.values() if c.get("owning_session_id") == "sess-bb"]}
+            if path.startswith("/v1/cards/"):
+                cid = path.split("/")[-1]
+                if cid in cards:
+                    return {"card": cards[cid], "runs": [], "comments": [], "dependencies": deps_by_id.get(cid, [])}
+            return {}
+
+    fc = FakeClient()
+    rows = ak.session_tasks_for_panel(["sess-bb"], ["todo", "ready", "blocked", "scheduled"], client=fc)
+    by_id = {r["id"]: r for r in rows}
+
+    # Red human ask carries wait_state='human' and validated human_request fields (no empty choices=[])
+    assert by_id["t_human_1"]["wait"]["wait_state"] == "human"
+    hr = by_id["t_human_1"]["human_request"]
+    assert hr["action"] and hr["why_human"] and hr["interaction"] == "reply" and hr["scope"] and hr["evidence"]
+    assert "choices" not in hr
+
+    # Non-human blocked(time) clears human_request and emits canonical clock wait with merge-queue prerequisite
+    assert by_id["t_time_1"]["human_request"] is None
+    assert by_id["t_time_1"]["wait"]["waiting_on"] == "the clock until 2026-12-01 11:20 UTC"
+    assert by_id["t_time_1"]["wait"]["next_actor"] == "merge queue"
+    assert "PR #1154" in by_id["t_time_1"]["wait"]["prerequisite"]
+
+    # PR wake_check emits PR label + GitHub URL
+    assert "PR #1164" in by_id["t_pr_1"]["wait"]["waiting_on"]
+    assert by_id["t_pr_1"]["wait"]["external"]["url"] == "https://github.com/softmax-universe/babybear/pull/1164"
+
+    # wake_on_card emits producer card target and detail hydrates it into link_tasks
+    assert by_id["t_wake_card_1"]["wait"]["waiting_on"] == "producer card t_01a194b9de51e620"
+    wake_detail = ak.session_card_detail_for_panel("t_wake_card_1", client=fc)
+    assert wake_detail is not None
+    assert wake_detail["detail"]["owner"]
+    assert [lt["id"] for lt in wake_detail["detail"]["link_tasks"]] == ["t_01a194b9de51e620"]
+
+    # Clock-only wait emits canonical clock without backstop_at
+    assert by_id["t_clock_1"]["wait"]["waiting_on"] == "the clock until 2026-12-18 02:00 UTC"
+    assert "backstop_at" not in by_id["t_clock_1"]["wait"]
+
+    # Dependency-blocked todo and stale-ready carry upstream/blocked_upstream
+    assert by_id["t_todo_child"]["upstream"]["id"] == "t_human_1"
+    assert by_id["t_stale_ready"]["status"] == "todo"
+    assert by_id["t_stale_ready"]["upstream"]["id"] == "t_time_1"
+    assert by_id["t_stale_ready"]["blocked_upstream"]["id"] == "t_time_1"

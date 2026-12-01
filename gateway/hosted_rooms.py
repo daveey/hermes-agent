@@ -508,7 +508,10 @@ def _read_store_ready(conn: sqlite3.Connection, path: Path, identity: tuple[int,
 
 def _read_connection(db_path: DbPath) -> sqlite3.Connection:
     """Open the room store without steady-state journal or migration writes."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     path = Path(db_path).resolve()
+    if is_aurora_primary_enabled() and path.name == "shared-state.db":
+        return _connect(path)
     if not path.is_file():
         _connect(path).close()
     # Capture before opening: replacement must never label an old connection with a new inode.
@@ -1259,6 +1262,15 @@ def append_event(
 
 def _probe(path: Path, table: str, query: str, params: tuple[Any, ...], unavailable: str) -> bool:
     """Non-blocking existence probe: short timeout, no schema creation or migration."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled() and path.name == "shared-state.db":
+        try:
+            with closing(open_sqlite(path, timeout=0.05)) as conn:
+                table_row = conn.execute(
+                    f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{table}' LIMIT 1").fetchone()
+                return table_row is not None and conn.execute(query, params).fetchone() is not None
+        except sqlite3.Error as exc:
+            raise RoomProbeUnavailableError(unavailable) from exc
     if not path.is_file():
         return False
     try:

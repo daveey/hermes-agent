@@ -386,6 +386,9 @@ def replica_key(hub: Path) -> object:
 
 def state_key(path: Path) -> object:
     """state.db's retained-observer ``(ident, generation, data_version)``; None when absent, UNKNOWN when unreadable."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return UNKNOWN
     if not path.is_file():
         return None
     from tui_gateway.kanban_replica_observer import fingerprint

@@ -399,6 +399,8 @@ def _aux_usage_rows(db, cutoff: float) -> list[dict[str, Any]]:
 
     See #23270.
     """
+    if getattr(db, "_aurora_primary", False) or getattr(db, "_conn", None) is None:
+        return []
     try:
         cur = db._conn.execute("""
             SELECT u.model,

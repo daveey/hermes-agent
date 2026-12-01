@@ -386,3 +386,39 @@ def test_action_commit_before_ack_is_replayed_idempotently(db, monkeypatch):
     assert [r["task_id"] for r in nf.card_change_pass(session_db=opener)] == [tid]
     assert db.get_messages(helpers.CHAT) == before_messages
     assert nf.card_change_pass(session_db=opener) == []
+
+
+def test_card_change_pass_noops_when_aurora_kanban_enabled(db, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    called = []
+    monkeypatch.setattr(nf, "_board_slugs", lambda _kb: called.append("boards") or ["default"])
+    monkeypatch.setattr(nf, "_remote_change_pass", lambda _sdb: called.append("remote"))
+    with caplog.at_level("WARNING", logger=nf.__name__):
+        res = nf.card_change_pass(session_db=helpers._opener(db))
+    assert list(res) == []
+    assert res.quiet is True
+    assert called == []
+    assert caplog.records == []
+
+
+def test_board_regression_warning_is_rate_limited_and_backs_off(db, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    nf._board_warn_state.clear()
+    helpers._card(done=False)
+    nf.card_change_pass(session_db=helpers._opener(db))
+    ident = str(kb.kanban_db_path().resolve())
+    before = state.get_cursor(ident)
+    assert before is not None and before > 0
+    with contextlib.closing(kbc.connect()) as conn:
+        conn.execute("DELETE FROM task_events")
+        conn.commit()
+    with caplog.at_level("WARNING", logger=nf.__name__):
+        r1 = nf.card_change_pass(session_db=helpers._opener(db))
+        r2 = nf.card_change_pass(session_db=helpers._opener(db))
+        r3 = nf.card_change_pass(session_db=helpers._opener(db))
+    warnings = [rec for rec in caplog.records if "card-change outcome pass failed" in rec.message]
+    assert len(warnings) == 1
+    assert not r1.quiet and not r2.quiet and not r3.quiet
+    assert r1.next_deadline is not None
+    state.forget_memory_for_tests()
+    assert state.get_cursor(ident) == before

@@ -120,32 +120,73 @@ def compact_view(args: dict) -> bool:
     return not is_truthy_value(args.get("verbose"), default=False) and bool(owned_kanban_task())
 
 
+_IN_CONTEXT = "(in worker_context)"
+_OMITTED_IN_COMPACT = "(omitted from compact payload; kanban_show(verbose=true) for exact text)"
+_MIN_POINTED_BYTES = 64  # shorter texts cost less than the pointer is worth
+_MAX_COMPACT_FIELD_BYTES = 512
+_COMPACT_MAX_COMMENTS = 5
+_COMPACT_MAX_RUNS = 3
+_COMPACT_MAX_EVENTS = 10
+_FULL_READ_MARKER = "## Full context required before execution"
+
+
 def compact(out: dict) -> dict:
-    """The worker-facing payload: capacity/observation diagnostics dropped (``capacity_note`` keeps
-    the one-line reading), runs of repeated bookkeeping events collapsed, ``_``-prefixed internal
-    payload keys stripped, and every long text ``worker_context`` already carries verbatim (the body,
-    comment bodies, run summaries/errors/metadata) replaced by a pointer: a text the context caps or
-    tail-drops stays. ``kanban_show(verbose=true)`` returns everything."""
+    """The worker-facing payload: diagnostics dropped, history arrays tailed to recent entries with
+    exact omitted counts, oversized unrendered texts/payloads replaced with explicit verbose pointers,
+    and texts already verbatim in ``worker_context`` pointed there. Authoritative fields (including
+    ``human_request``, ``worker_context``, ``actionability``, dependencies, and wakes) stay intact.
+    ``kanban_show(verbose=true)`` returns everything."""
     out = {k: v for k, v in out.items() if k not in _DIAGNOSTIC_FIELDS}
     context = out.get("worker_context") or ""
+    requires_full = _FULL_READ_MARKER in context
     if isinstance(out.get("task"), dict):
-        out["task"] = _point(out["task"], ("body",), context)
-    out["comments"] = [_point(c, ("body",), context) if isinstance(c, dict) else c
-                       for c in out.get("comments") or []]
-    out["runs"] = [_point(r, ("summary", "error", "metadata"), context) if isinstance(r, dict) else r
-                   for r in out.get("runs") or []]
-    out["events"] = collapse_events(out.get("events") or [])
-    out["compact"] = ("diagnostics and repeated events omitted, texts shown in worker_context not repeated; "
-                      "kanban_show(verbose=true) for the full payload")
+        human_req = out["task"].get("human_request")
+        task_row = _point(out["task"], ("body", "result"), context,
+                          omit_unrendered=requires_full, max_unrendered_bytes=_MAX_COMPACT_FIELD_BYTES)
+        # Never hide an actual human action request.
+        task_row["human_request"] = human_req
+        out["task"] = task_row
+    all_comments = list(out.get("comments") or [])
+    shown_comments = all_comments[-_COMPACT_MAX_COMMENTS:]
+    out["comments"] = [
+        _point(c, ("body",), context, max_unrendered_bytes=_MAX_COMPACT_FIELD_BYTES)
+        if isinstance(c, dict) else c
+        for c in shown_comments
+    ]
+    all_runs = list(out.get("runs") or [])
+    shown_runs = all_runs[-_COMPACT_MAX_RUNS:]
+    out["runs"] = [
+        _point(r, ("summary", "error", "metadata"), context, max_unrendered_bytes=_MAX_COMPACT_FIELD_BYTES)
+        if isinstance(r, dict) else r
+        for r in shown_runs
+    ]
+    collapsed_events = collapse_events(out.get("events") or [])
+    shown_events = collapsed_events[-_COMPACT_MAX_EVENTS:]
+    out["events"] = [_cap_event_payload(e, _MAX_COMPACT_FIELD_BYTES) for e in shown_events]
+    out["history_omitted"] = {
+        "comments": max(0, len(all_comments) - len(shown_comments)),
+        "runs": max(0, len(all_runs) - len(shown_runs)),
+        "events": max(0, len(collapsed_events) - len(shown_events)),
+        "full": "kanban_show(verbose=true)",
+    }
+    out["compact"] = ("diagnostics and older history omitted, repeated events collapsed, texts shown in "
+                      "worker_context not repeated; kanban_show(verbose=true) for the full payload")
     return out
 
 
-_IN_CONTEXT = "(in worker_context)"
-_MIN_POINTED_BYTES = 64  # shorter texts cost less than the pointer is worth
+def _cap_event_payload(event: dict, max_bytes: int) -> dict:
+    payload = event.get("payload")
+    if isinstance(payload, dict) and payload:
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()
+        if len(encoded) > max_bytes:
+            return {**event, "payload": {"omitted": _OMITTED_IN_COMPACT}}
+    return event
 
 
-def _point(row: dict, keys: tuple[str, ...], context: str) -> dict:
-    """``row`` with each of ``keys`` whose rendering appears verbatim in ``context`` replaced by a pointer."""
+def _point(row: dict, keys: tuple[str, ...], context: str, *,
+           omit_unrendered: bool = False, max_unrendered_bytes: int | None = None) -> dict:
+    """``row`` with each of ``keys`` whose rendering appears verbatim in ``context`` replaced by a pointer,
+    and oversized unrendered fields pointed to ``verbose=true`` when bounded."""
     out = dict(row)
     for key in keys:
         value = row.get(key)
@@ -153,8 +194,11 @@ def _point(row: dict, keys: tuple[str, ...], context: str) -> dict:
             text = json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, dict) and value else ""
         else:
             text = value.strip() if isinstance(value, str) else ""
-        if len(text.encode()) >= _MIN_POINTED_BYTES and text in context:
+        encoded_len = len(text.encode())
+        if encoded_len >= _MIN_POINTED_BYTES and text in context:
             out[key] = _IN_CONTEXT
+        elif encoded_len > 0 and (omit_unrendered or (max_unrendered_bytes is not None and encoded_len > max_unrendered_bytes)):
+            out[key] = _OMITTED_IN_COMPACT
     return out
 
 

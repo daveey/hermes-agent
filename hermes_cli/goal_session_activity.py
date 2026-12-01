@@ -141,6 +141,9 @@ def one_goal_read() -> Iterator[None]:
 
 def _active_goal_sessions() -> tuple[frozenset[str], bool]:
     """``(active ids, every store read cleanly)``."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return frozenset(), True
     certified = True
     with _cache_lock:
         paths = _state_db_paths()

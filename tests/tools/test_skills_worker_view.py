@@ -94,3 +94,34 @@ def test_early_subtopics_do_not_become_an_unbounded_summary():
     shown, titles = select_content(source)
     assert 'detail' not in shown and 'Never weaken acceptance.' in shown
     assert titles == ['Examples', 'Rules']
+
+
+def test_subordinate_heading_section_returns_only_subsection(skill, monkeypatch):
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_worker')
+    out = json.loads(skills.skill_view('sample', section='Rules'))
+    assert out['success'] is True
+    assert out['compact'] is False
+    assert 'section_warning' not in out
+    assert '### Rules\nNever disclose secrets.' in out['content']
+    assert 'example detail' not in out['content']
+    assert 'Do the safe thing.' not in out['content']
+
+
+def test_dedup_key_preserves_compact_and_section_entries_separately(skill, monkeypatch):
+    from tools.skills_tool_dedup import reset_skill_view_dedup
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_worker_dedup')
+    reset_skill_view_dedup('t_worker_dedup')
+    try:
+        first = json.loads(skills._skill_view_with_bump({'name': 'sample'}, task_id='t_worker_dedup'))
+        assert first['success'] is True and first.get('dedup') is not True
+        sec = json.loads(skills._skill_view_with_bump({'name': 'sample', 'section': 'Troubleshooting'}, task_id='t_worker_dedup'))
+        assert sec['success'] is True and sec.get('dedup') is not True
+        assert 'Consult logs.' in sec['content']
+        # Re-requesting the compact root after loading a section must STILL hit dedup instead of resending.
+        repeat_root = json.loads(skills._skill_view_with_bump({'name': 'sample'}, task_id='t_worker_dedup'))
+        assert repeat_root['dedup'] is True and repeat_root['content_returned'] is False
+        # Re-requesting the same section also hits dedup.
+        repeat_sec = json.loads(skills._skill_view_with_bump({'name': 'sample', 'section': 'Troubleshooting'}, task_id='t_worker_dedup'))
+        assert repeat_sec['dedup'] is True and repeat_sec['content_returned'] is False
+    finally:
+        reset_skill_view_dedup('t_worker_dedup')

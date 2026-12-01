@@ -147,6 +147,13 @@ class GatewayKanbanWatchersMixin:
         if not kanban_cfg.get("notify_in_gateway", True):
             logger.info("kanban notifier: disabled via config kanban.notify_in_gateway=false")
             return
+        try:
+            from hermes_cli import aurora_kanban as _ak
+            if _ak.is_enabled():
+                logger.info("kanban notifier: disabled (HERMES_AURORA_KANBAN=1)")
+                return
+        except Exception:
+            pass
 
         from gateway.config import Platform as _Platform
         try:
@@ -544,6 +551,13 @@ class GatewayKanbanWatchersMixin:
         """Central Kanban sync (``kanban.sync.enabled``): pull the Board service's feed and push the outbox every
         ``kanban.sync.interval_seconds`` in a worker thread. One gateway per host (advisory lock), like the
         dispatcher. [daveey]"""
+        try:
+            from hermes_cli import aurora_kanban as _ak
+            if _ak.is_enabled():
+                logger.info("kanban sync watcher: disabled (HERMES_AURORA_KANBAN=1)")
+                return
+        except Exception:
+            pass
         from hermes_cli import kanban_db_sync as _sync
         if not _sync.sync_enabled():
             return

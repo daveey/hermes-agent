@@ -70,7 +70,11 @@ def _open_session_db(path: Path) -> SessionDB:
 
 def _usable(kept: _Kept) -> bool:
     db = kept.db
-    if kept.retired or getattr(db, "_conn", None) is None or getattr(db, "_db_corrupt", False):
+    if kept.retired or getattr(db, "_db_corrupt", False):
+        return False
+    if getattr(db, "_aurora_primary", False):
+        return True
+    if getattr(db, "_conn", None) is None:
         return False
     if _stat_db_file_identity(kept.path) != kept.identity:
         return False
@@ -219,8 +223,12 @@ def _schema_cookie(db) -> Optional[int]:
 def _lendable(lent: _Lent) -> bool:
     """True while *lent* reads exactly what a fresh open of its path would."""
     db = lent.db
+    if getattr(db, "_db_corrupt", False):
+        return False
+    if getattr(db, "_aurora_primary", False):
+        return True
     conn = getattr(db, "_conn", None)
-    if conn is None or getattr(db, "_db_corrupt", False) or lent.identity is None:
+    if conn is None or lent.identity is None:
         return False
     try:
         if conn.in_transaction:

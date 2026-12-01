@@ -87,14 +87,17 @@ class SessionEventsMixin:
         """True when ``session_id`` is a human-facing interactive session (TUI/Desktop/CLI/local)."""
         if not session_id:
             return False
-        try:
-            with self._read_ctx() as conn:
-                row = conn.execute(
-                    "SELECT source, created_source, session_key FROM sessions WHERE id = ? LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-        except sqlite3.Error:
-            return False
+        if getattr(self, "_aurora_primary", False):
+            row = self.get_session(session_id)
+        else:
+            try:
+                with self._read_ctx() as conn:
+                    row = conn.execute(
+                        "SELECT source, created_source, session_key FROM sessions WHERE id = ? LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+            except sqlite3.Error:
+                return False
         if row is None:
             return False
         src = str(row["source"] or "").strip().lower()
@@ -133,6 +136,8 @@ class SessionEventsMixin:
         meta_json = json.dumps(meta, ensure_ascii=False) if meta is not None else None
         notice_id = str(meta.get("notice_id") or "") if meta else ""
         keys = [str(k) for k in (meta.get("kanban_event_keys") or ()) if k] if meta else []
+        if getattr(self, "_aurora_primary", False):
+            return 0
 
         def _do(conn):
             if event_kind == "kanban_notice" and (notice_id or keys):
@@ -161,6 +166,18 @@ class SessionEventsMixin:
         include_ancestors: bool = True,
     ) -> list[dict[str, Any]]:
         """Read non-transcript sideband events recorded for ``session_id`` (optionally across compression lineage)."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            data = _aurora.get_session_events(
+                session_id,
+                event_kind=event_kind,
+                after_id=after_id,
+                limit=limit,
+                include_ancestors=include_ancestors,
+                profile_name=self._aurora_profile_name(),
+            )
+            return list((data or {}).get("events") or [])
         from hermes_state_sessions import _LINEAGE_CTE_SQL
 
         params: list[Any] = []
@@ -208,6 +225,8 @@ class SessionEventsMixin:
         upto_id: Optional[int] = None,
     ) -> int:
         """Mark sideband events as acknowledged."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         def _do(conn):
             if event_ids:
                 ids = [int(i) for i in event_ids]
@@ -252,6 +271,8 @@ class SessionEventsMixin:
         session's compression lineage across both transcript notices and ``session_events``. [daveey]"""
         wanted = {str(k) for k in keys or () if k}
         if not wanted:
+            return set()
+        if getattr(self, "_aurora_primary", False):
             return set()
         from hermes_state_sessions import _LINEAGE_CTE_SQL
         with self._read_ctx() as conn:

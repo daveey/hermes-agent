@@ -967,6 +967,13 @@ def declare_outcome(sid: str, outcome: dict, *, db: Any = None) -> dict[str, Any
     """Validate and store the agent's own outcome for its current turn (``source="declared"``).
     Raises ``ValueError`` on an invalid outcome or an unknown session."""
     declared = {**validate_declaration(outcome), "source": "declared", "at": time.time()}
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, set_session_outcome
+
+    if getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled():
+        res = set_session_outcome(sid, declared)
+        if res is None:
+            raise ValueError(f"unknown session {sid}")
+        return res["outcome"]
     with _db_scope(db) as handle:
         tip = _tip(handle, sid)
         if _row(handle, tip) is None:
@@ -1048,6 +1055,22 @@ def refresh_outcome(sid: str, trigger: str, *, db: Any = None,
     evidence is not a live turn; any other live turn derives ``running``."""
     if trigger not in TRIGGERS:
         raise ValueError(f"unknown outcome trigger {trigger!r}")
+    from hermes_cli.aurora_sessions import get_session_outcome, is_aurora_primary_enabled, set_session_outcome
+
+    if getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled():
+        cur = get_session_outcome(sid)
+        if cur is None:
+            raise ValueError(f"unknown session {sid}")
+        if cur.get("muted"):
+            outcome = {"kind": "muted", "source": trigger, "at": time.time()}
+            set_session_outcome(sid, outcome)
+            return outcome
+        existing = cur.get("outcome")
+        if isinstance(existing, dict) and existing.get("kind") in OUTCOME_KINDS:
+            return existing
+        outcome = {"kind": "done", "summary": "", "source": trigger, "at": time.time()}
+        set_session_outcome(sid, outcome)
+        return outcome
     from hermes_state_session_status_snapshot import refresh
 
     with _db_scope(db) as handle:  # [daveey] also reduces and fence-publishes the canonical ``status`` envelope
@@ -1070,6 +1093,11 @@ def refresh_outcome(sid: str, trigger: str, *, db: Any = None,
 
 def get_outcome(sid: str, *, db: Any = None) -> Optional[dict[str, Any]]:
     """The stored outcome of the chat's live tip, or None when none was stored yet."""
+    from hermes_cli.aurora_sessions import get_session_outcome, is_aurora_primary_enabled
+
+    if getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled():
+        res = get_session_outcome(sid)
+        return _parse(res.get("outcome")) if res else None
     with _db_scope(db) as handle:
         row = _row(handle, _tip(handle, sid))
         return _parse(row.get("outcome_json")) if row else None
@@ -1078,6 +1106,13 @@ def get_outcome(sid: str, *, db: Any = None) -> Optional[dict[str, Any]]:
 def set_muted(sid: str, muted: bool, *, db: Any = None) -> dict[str, Any]:
     """Set the server-side mute flag on the whole compression lineage, then refresh (``trigger="mute"``).
     Raises ``ValueError`` for an unknown session."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, mute_session
+
+    if getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled():
+        res = mute_session(sid, bool(muted))
+        if res is None:
+            raise ValueError(f"unknown session {sid}")
+        return res.get("outcome") or {"kind": "muted" if muted else "done", "source": "mute", "at": time.time()}
     with _db_scope(db) as handle:
         if not handle._set_lineage_column("muted", sid, int(bool(muted))):
             raise ValueError(f"unknown session {sid}")

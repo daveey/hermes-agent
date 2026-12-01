@@ -24,7 +24,9 @@ import { notify } from '@/store/notifications'
 import { isOnboardingChat } from '@/store/onboarding-session'
 import { answerParkedCard, skipParkedCards, yieldParkedCardsToMessage } from '@/store/parked-card-answers'
 import { hasBlockingPromptRequest } from '@/store/prompts'
+import { tailUserTurn } from '@/store/refused-sends'
 import { $sessions, setUnlistedSessionOwnerRows } from '@/store/session'
+import { $sessionStates } from '@/store/session-states'
 
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { onComposerSubmitRequest } from '../focus'
@@ -46,6 +48,35 @@ function stashStillHoldsSent(scope: string | null, text: string, attachments: Co
     (stashed.text === text || pathifyRefs(stashed.text) === text) &&
     stashed.attachments.every(attachment => attachments.some(sent => sameOccurrence(sent, attachment)))
   )
+}
+
+// Whether the live session already accepted and is actively running this exact prompt.
+// A late RPC timeout/rejection after the hub already admitted the turn (and pushed
+// busy=true + the non-refused user row) must not paint the sent words back into the composer.
+function sessionAlreadyAcceptedSend(
+  scope: string | null,
+  runtimeId: string | null | undefined,
+  text: string
+): boolean {
+  const states = $sessionStates.get()
+
+  const state =
+    (runtimeId ? states[runtimeId] : undefined) ??
+    (scope ? Object.values(states).find(candidate => candidate.storedSessionId === scope) : undefined)
+
+  if (!state || (!state.busy && !state.awaitingResponse)) {
+    return false
+  }
+
+  const tail = tailUserTurn(state.messages)
+
+  if (!tail || tail.refused) {
+    return false
+  }
+
+  const normalized = text.trim()
+
+  return tail.text === normalized || tail.text === pathifyRefs(text).trim()
 }
 
 // A first send's chat exists only in this window until the hub admits its prompt, so the server list
@@ -183,6 +214,14 @@ export function useComposerSubmit({
       : journalOutgoingSend(submittedScope, draftRetry(submissionId, text, submittedAttachments))
 
     const restore = () => {
+      if (sessionAlreadyAcceptedSend(restoreScope, sessionId, text)) {
+        if (stashStillHoldsSent(restoreScope, text, submittedAttachments)) {
+          stashAt(restoreScope, '', [])
+        }
+
+        return
+      }
+
       stashAt(restoreScope, text, submittedAttachments)
       // Restored with its identity: Enter on this exact draft retries the same send.
       rememberDraftRetry?.(restoreScope, draftRetry(submissionId, text, submittedAttachments))

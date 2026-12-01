@@ -430,7 +430,8 @@ def _project_tree_row(r: dict, automated_sources: list[str] | None = None) -> di
         # [daveey] The stored outcome + mute, as list_sessions_rich stamped them on the list rows. Without them a
         # tree row painted green from idleness while the list row painted amber (`unresolved`), and the sidebar
         # stripe flapped done<->attention on every refresh depending on which source wrote last.
-        outcome=r.get("outcome"), muted=bool(r.get("muted")))
+        outcome=r.get("outcome"), muted=bool(r.get("muted")),
+        is_internal_child=bool(r.get("is_internal_child")))
     return row
 
 

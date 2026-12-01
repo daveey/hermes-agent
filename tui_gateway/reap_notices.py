@@ -56,6 +56,26 @@ def killed_subagents(db: Any, swept: Iterable[str]) -> list[dict]:
     ids = [s for s in dict.fromkeys(swept) if s]
     if not ids:
         return []
+    if getattr(db, "_aurora_primary", False):
+        out: list[dict] = []
+        for sid in ids:
+            sess = db.get_session(sid)
+            if not sess or not sess.get("parent_session_id"):
+                continue
+            mc = sess.get("model_config")
+            is_delegate = isinstance(mc, dict) and mc.get("_delegate_from") is not None
+            if not is_delegate and isinstance(mc, str) and "_delegate_from" in mc:
+                is_delegate = True
+            if sess.get("source") != "subagent" and not is_delegate:
+                continue
+            last_role = db.latest_conversation_role(sid)
+            if last_role in ("tool", "user"):
+                out.append({
+                    "id": str(sess["id"]),
+                    "title": sess.get("title") or "subagent",
+                    "parent": str(sess["parent_session_id"]),
+                })
+        return out
     sql = _CHILDREN_SQL.format(marks=",".join("?" * len(ids)),
                                delegate=_sql_json_extract("s.model_config", "$._delegate_from"))
     return [{"id": str(r["id"]), "title": r["title"] or "subagent", "parent": str(r["parent_session_id"])}
@@ -65,6 +85,12 @@ def killed_subagents(db: Any, swept: Iterable[str]) -> list[dict]:
 def _delivered(db: Any, tip: str, notice_id: str) -> bool:
     """True when the parent lineage already holds ``notice_id``, read on the kept read-only store. Only a
     :class:`NoticeSessionStore` is asked; any other handle answers the same question inside ``record_kanban_notice``."""
+    if getattr(db, "_aurora_primary", False):
+        for m in db.get_messages(tip, limit=50, latest=True):
+            meta = m.get("display_metadata")
+            if isinstance(meta, dict) and meta.get("notice_id") == notice_id:
+                return True
+        return False
     if not isinstance(db, NoticeSessionStore):
         return False
     from hermes_state_common import _NOTICE_BY_ID_SQL
@@ -154,8 +180,29 @@ def retry_pending_killed_notices(db: Any, *, now: Optional[float] = None) -> lis
         return []
     now = time.time() if now is None else now
     try:
-        reaped = {str(r["id"]): r for r in db._read_all(
-            _REAPED_SQL, (now - RETRY_WINDOW_S,))}
+        if getattr(db, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            cutoff = now - RETRY_WINDOW_S
+            listed = _aurora.list_sessions(
+                profile_name=db._aurora_profile_name(),
+                archived="include",
+                include_hidden=True,
+                include_pinned=False,
+                include_children=True,
+                limit=200,
+                full=True,
+            ).get("sessions") or []
+            reaped = {
+                str(r["id"]): r
+                for r in listed
+                if r.get("parent_session_id")
+                and r.get("end_reason") == "startup_orphan_reap"
+                and float(r.get("ended_at") or 0.0) >= cutoff
+            }
+        else:
+            reaped = {str(r["id"]): r for r in db._read_all(
+                _REAPED_SQL, (now - RETRY_WINDOW_S,))}
         children = killed_subagents(db, list(reaped))
     except Exception:
         logger.warning("killed-subagent notice retry: lookup failed", exc_info=True)

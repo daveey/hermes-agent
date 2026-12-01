@@ -511,6 +511,47 @@ def _foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
 # process, so slow transactions were otherwise anonymous. [daveey]
 _WRITE_HOLD_WARN_S = 5.0
 
+class _AuroraNullCursor:
+    """Empty read-only cursor returned by SessionDB._read_ctx() in HERMES_AURORA_PRIMARY=1 mode
+    so un-migrated legacy SQLite table probes never open state.db or crash on None."""
+
+    rowcount = 0
+    lastrowid = None
+    description: list[Any] = []
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def fetchmany(self, size=None):
+        return []
+
+    def __iter__(self):
+        return iter(())
+
+
+class _AuroraNullConn:
+    """No-op read-only connection stub for HERMES_AURORA_PRIMARY=1 defense-in-depth."""
+
+    _is_aurora_null = True
+    in_transaction = False
+    total_changes = 0
+
+    def execute(self, sql, params=()):
+        return _AuroraNullCursor()
+
+    def executemany(self, sql, seq_of_params):
+        return _AuroraNullCursor()
+
+    def set_authorizer(self, authorizer):
+        return None
+
+
+_AURORA_NULL_CONN = _AuroraNullConn()
+
+
 class SessionDB(
     SessionSessionsMixin, SessionFtsSetupMixin, SessionSearchMixin, SessionSchemaMixin,
     SessionPortabilityMixin, SessionTelegramTopicsMixin, SessionCompressionMixin,
@@ -636,8 +677,57 @@ class SessionDB(
 
     def __init__(self, db_path: str | os.PathLike[str] | None = None, read_only: bool = False):
         self.db_path = Path(db_path or _default_db_path())
-        _ensure_test_isolation(self.db_path)  # before any connection/pragma/mkdir
         self.read_only = read_only
+        self._aurora_primary = False
+        from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+        if is_aurora_primary_enabled():
+            # Stage C: Postgres/Aurora is the sole primary store — never open or create state.db on disk.
+            # Initialize all standard SessionDB diagnostic/health flags so no caller hits AttributeError.
+            self._aurora_primary = True
+            self._creation_site = "aurora_primary"
+            self._lock = threading.Lock()
+            self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=_READ_POOL_MAX)
+            self._read_budget = _read_budget_for(self.db_path)
+            self._read_permits = self._read_budget.permits
+            self._read_conns_lock = threading.Lock()
+            self._read_conns_closed = True
+            self._read_conn_leases = {}
+            self._read_open_failed_at = 0.0
+            self._wal_active = False
+            self._write_count = 0
+            self._db_file_identity = None
+            self._db_file_application_id = 0
+            self._db_sidecar_identity = {}
+            self._db_replaced = False
+            self._db_wal_generation_lost = False
+            self._retired_generation_capture = None
+            self._retired_capture_lock = threading.Lock()
+            self._retire_connection = None
+            self._connection_pinned = False
+            self._wal_lock_guard = {}
+            self._db_corrupt = False
+            self._db_corrupt_reason = ""
+            self._fts_usermerge_floor_applied = False
+            self._fts_enabled = False
+            self._fts_stale = False
+            self._trigram_available = False
+            self._fts_unavailable_warned = False
+            self._conn = None
+            self._token_queue = deque()
+            self._token_queue_cond = threading.Condition(threading.Lock())
+            self._token_writer_thread = None
+            self._token_writer_stop = False
+            self._token_writer_busy = False
+            self._token_atexit_hook = None
+            self._shared_registry_owned = False
+            self._profile_lease = None
+            self._aurora_meta: dict[str, str] = {}
+            self._aurora_turn_leases: dict[str, dict[str, Any]] = {}
+            self._aurora_compression_locks: dict[str, dict[str, Any]] = {}
+            self._aurora_minted_keys: set[str] = set()
+            self._aurora_handoffs: dict[str, dict[str, Any]] = {}
+            return
+        _ensure_test_isolation(self.db_path)  # before any connection/pragma/mkdir
         # Keep only the opening call site, never a frame (which pins caller locals).
         self._creation_site = "unknown"
         caller = None
@@ -1012,6 +1102,9 @@ class SessionDB(
         writer (an optional reader must not hold a home that is being deleted). Inside this thread's
         ``transcript_read_snapshot``: its connection, so every read there sees one generation.
         ``pooled_only``: None instead of the writer connection when no pooled reader is available."""
+        if getattr(self, "_aurora_primary", False):
+            yield None if pooled_only else cast(sqlite3.Connection, _AURORA_NULL_CONN)
+            return
         pinned = self._pinned_read_conn()
         if pinned is not None:
             yield pinned
@@ -1105,6 +1198,8 @@ class SessionDB(
         BEGIN IMMEDIATE takes the WAL write lock up front so contention surfaces
         immediately; on locked/busy the Python lock is released, a jitter slept,
         and the WHOLE callback retried — *fn* must stay idempotent under retry."""
+        if getattr(self, "_aurora_primary", False):
+            return fn(cast(sqlite3.Connection, _AURORA_NULL_CONN))
         if patience_s is None:
             patience_s = self._WRITE_PATIENCE_S
         deadline = time.monotonic() + patience_s
@@ -1244,6 +1339,8 @@ class SessionDB(
         self, sql: str, params: Any = (), *, many: bool = False, patience_s: Optional[float] = None,
     ) -> None:
         """Run one INSERT/UPDATE/DELETE through ``_execute_write``."""
+        if getattr(self, "_aurora_primary", False):
+            return
         def _do(conn):
             (conn.executemany if many else conn.execute)(sql, params)
         self._execute_write(_do, patience_s=patience_s)
@@ -1251,6 +1348,8 @@ class SessionDB(
     def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None) -> int:
         """Run one UPDATE/DELETE through ``_execute_write``; return rows changed
         (``SELECT changes()`` when the driver reports None / negative)."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         def _do(conn):
             rowcount = conn.execute(sql, params).rowcount
             if rowcount is None or rowcount < 0:
@@ -1260,10 +1359,14 @@ class SessionDB(
 
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
+        if getattr(self, "_aurora_primary", False):
+            return None
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchone())
 
     def _read_all(self, sql: str, params: Any = ()) -> list[sqlite3.Row]:
         """``fetchall()`` of one read-only statement via ``_read_ctx``."""
+        if getattr(self, "_aurora_primary", False):
+            return []
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchall())
 
     def _read_retrying_ioerr(self, fn: Callable[[sqlite3.Connection], T]) -> T:
@@ -1276,6 +1379,8 @@ class SessionDB(
         the statement is replayed on the SAME connection within the read-only IOERR budget -- never
         closed and reopened (close() cancels this process's POSIX locks for every sibling connection),
         never quarantined (busy is not broken). A persistent IOERR exhausts the budget and propagates."""
+        if getattr(self, "_aurora_primary", False):
+            return fn(cast(sqlite3.Connection, _AURORA_NULL_CONN))
         ioerr_attempts = 0
         first_corrupt: Optional[BaseException] = None
         while True:
@@ -1757,6 +1862,8 @@ class SessionDB(
         if self._shared_registry_owned:
             self._shared_registry_release(self)
             return
+        if getattr(self, "_aurora_primary", False):
+            return
         self._stop_token_writer()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:
@@ -1872,18 +1979,30 @@ class SessionDB(
 
     def route_switch_intent(self, session_id: str) -> Optional[str]:
         """The committed model-switch intent for ``session_id`` (``agent.model_routing_switch_intent``)."""
+        if getattr(self, "_aurora_primary", False):
+            return self._aurora_meta.get(f"route_switch_intent:{session_id}")
         from agent.model_routing_switch_intent import read_on_conn
         with self._lock:
             return read_on_conn(self._conn, session_id)
 
     def consume_route_switch_intent(self, session_id: str, raw: str) -> bool:
         """Compare-and-delete the intent this build honoured; a newer switch survives."""
+        if getattr(self, "_aurora_primary", False):
+            key = f"route_switch_intent:{session_id}"
+            with self._lock:
+                if self._aurora_meta.get(key) == raw:
+                    self._aurora_meta.pop(key, None)
+                    return True
+                return False
         from agent.model_routing_switch_intent import consume_on_conn
         return self._execute_write(lambda conn: consume_on_conn(conn, session_id, raw))
 
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
         write transaction and a WAL reader would not see it."""
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                return self._aurora_meta.get(key)
         with self._lock:
             row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
@@ -1891,6 +2010,10 @@ class SessionDB(
     def set_meta(self, key: str, value: str, *, cursor: Optional[sqlite3.Cursor] = None) -> None:
         """Upsert state_meta[key]; with ``cursor`` the write is inline (the caller already holds a
         transaction — nesting BEGIN IMMEDIATE would deadlock)."""
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                self._aurora_meta[key] = value
+            return
         sql = (
             "INSERT INTO state_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -1903,6 +2026,8 @@ class SessionDB(
     def retag_kanban_worker_sessions(self, workspaces_root: str) -> int:
         """Retag legacy kanban worker rows from ``cli`` to ``kanban`` by cwd under the board's workspaces
         root; gated once per root via state_meta. Returns rows retagged."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         prefix = str(workspaces_root).rstrip("/\\")
         if not prefix:
             return 0
@@ -1939,6 +2064,12 @@ class SessionDB(
         lineage = self._resume_lineage_ids(session_id)
         if not lineage:
             return False
+        if getattr(self, "_aurora_primary", False):
+            for sid in lineage:
+                row = self.get_session(sid)
+                if row and (row.get("source") == "kanban" or row.get("created_source") == "kanban"):
+                    return True
+            return False
         rows = self._read_all(
             f"SELECT 1 FROM sessions WHERE id IN ({_placeholders(lineage)}) "
             "AND (source = 'kanban' OR created_source = 'kanban') LIMIT 1",
@@ -1950,10 +2081,72 @@ class SessionDB(
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
         if not prefix:
             return []
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                return [(k, v) for k, v in self._aurora_meta.items() if k.startswith(prefix)]
         rows = self._read_all(
             "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
         )
         return [(row[0], row[1]) for row in rows]
+
+    def _aurora_profile_name(self, explicit: Optional[str] = None) -> str:
+        """Profile name stamped on Aurora control-plane write-through requests."""
+        if explicit and explicit.strip():
+            return explicit.strip()
+        own = self._own_profile_name()
+        return own or "default"
+
+    def _set_session_title(self, session_id: str, title: str, *, source: str) -> bool:
+        """Write title to Postgres (primary mode) or local SQLite + Aurora write-through."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            cleaned = self.sanitize_title(title)
+            if cleaned:
+                primary_upsert_session(
+                    session_id,
+                    profile_name=self._aurora_profile_name(),
+                    title=cleaned,
+                    metadata={"title_source": source},
+                )
+            else:
+                primary_upsert_session(
+                    session_id,
+                    profile_name=self._aurora_profile_name(),
+                    clear_title=True,
+                )
+            return True
+        changed = super()._set_session_title(session_id, title, source=source)
+        if changed:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+            if is_aurora_sessions_enabled():
+                cleaned = self.sanitize_title(title)
+                if cleaned:
+                    sync_upsert_session(
+                        session_id,
+                        profile_name=self._aurora_profile_name(),
+                        title=cleaned,
+                        metadata={"title_source": source},
+                    )
+                else:
+                    sync_upsert_session(
+                        session_id,
+                        profile_name=self._aurora_profile_name(),
+                        clear_title=True,
+                    )
+        return changed
+
+    def get_session_title(self, session_id: str) -> Optional[str]:
+        if getattr(self, "_aurora_primary", False):
+            row = self.get_session(session_id)
+            return row.get("title") if row else None
+        return super().get_session_title(session_id)
+
+    def flush_for_read(self) -> bool:
+        if getattr(self, "_aurora_primary", False):
+            return True
+        return super().flush_for_read()
 
 
 class AsyncSessionDB:

@@ -45,22 +45,36 @@ def settle_recovered_unattended(db, epoch) -> int:
     from gateway.session_ingress_media import release_admission_media
     from gateway.session_results import close_discarded_turn
     from hermes_state_runtime import RuntimeStoreError, _row, resolve_unknown_session_input
-    with db._read_ctx() as conn:
-        rows = [_row(r) for r in conn.execute(
-            "SELECT * FROM session_admissions WHERE status='unknown' ORDER BY seq").fetchall()]
+    if getattr(db, "_aurora_primary", False):
+        from hermes_cli import aurora_sessions as _aurora
+
+        rows = _aurora.list_profile_admissions(
+            profile_name=db._aurora_profile_name(),
+            statuses=["unknown"],
+        )
+    else:
+        with db._read_ctx() as conn:
+            rows = [_row(r) for r in conn.execute(
+                "SELECT * FROM session_admissions WHERE status='unknown' ORDER BY seq").fetchall()]
     settled = 0
     for row in _unattended_unknown(rows):
         try:
-            resolve_unknown_session_input(
-                db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
-                _terminal_write=lambda conn, lost: close_discarded_turn(db, conn, lost, AUTOMATION_INTERRUPTED_NOTICE))
+            if getattr(db, "_aurora_primary", False):
+                resolve_unknown_session_input(
+                    db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
+                )
+            else:
+                resolve_unknown_session_input(
+                    db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
+                    _terminal_write=lambda conn, lost: close_discarded_turn(db, conn, lost, AUTOMATION_INTERRUPTED_NOTICE))
         except RuntimeStoreError as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
-        release_admission_media(db, row['admission_id'])
+        if not getattr(db, "_aurora_primary", False):
+            release_admission_media(db, row['admission_id'])
         settled += 1
         logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
-                    row['admission_id'], row['target_session_id'])
+                    row['admission_id'], row.get('target_session_id') or row.get('session_id'))
     return settled
 
 

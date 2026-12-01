@@ -4,15 +4,30 @@ import { $sessions } from '@/store/session'
 import {
   $blockedSessionIds,
   $muteWriteGuard,
+  isFreshMuteWrite,
   isSessionBlocked,
   MUTE_WRITE_GUARD_MS,
   type MuteRow,
+  type MuteWrite,
   muteWriteFor,
   rememberParkRow,
   resolveSessionParked
 } from '@/store/session-blocked'
 
 import { useStoresSelector } from './use-session-slice'
+
+/** [daveey] Fresh ⌘B write for `id` (within its guard/ack window), or `undefined`. Subscribes only to this row's write. */
+export function useFreshMuteWrite(id: null | string | undefined): MuteWrite | undefined {
+  return useStoresSelector([$muteWriteGuard, $sessions], () => {
+    if (!id) {
+      return undefined
+    }
+
+    const write = muteWriteFor(id)
+
+    return isFreshMuteWrite(write) ? write : undefined
+  })
+}
 
 /** [daveey] Whether a row is parked (⌘B): a fresh ⌘B write, else the backend's `row.muted`, else the local list.
  *  Selects this session's park boolean and write lifecycle, not unrelated rows' writes. */

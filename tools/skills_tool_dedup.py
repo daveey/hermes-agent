@@ -22,24 +22,29 @@ _SKILL_VIEW_DEDUP_MESSAGE = (
     "returns the full content again.)")
 
 
-def dedup_skill_view(task_id, name, file_path, payload: dict, result: str) -> str | None:
+def dedup_skill_view(
+    task_id, name, file_path, payload: dict, result: str, *, section: str | None = None
+) -> str | None:
     """The "unchanged" stub when this task was already served exactly ``result`` for this skill
-    file; otherwise record ``result``'s digest and return None (serve the full result)."""
+    file (and optional section); otherwise record ``result``'s digest and return None (serve the full result)."""
     # Never dedup setup-needed views: readiness depends on config/env state that
     # changes without the file changing; the model must see the refreshed status.
     if (not task_id or payload.get("setup_needed")
             or payload.get("readiness_status") == "setup_needed"):
         return None
     resolved = str(payload.get("name") or name)
-    key = (resolved, file_path or "")
+    key = (resolved, file_path or "", section or "")
     digest = hashlib.sha256(result.encode("utf-8")).hexdigest()
     with _skill_view_tracker_lock:
         cache = _skill_view_tracker.setdefault(str(task_id), {})
         if cache.get(key) == digest:
-            return json.dumps({
+            stub = {
                 "success": True, "status": "unchanged", "name": resolved,
                 "file": file_path or "SKILL.md", "dedup": True, "content_returned": False,
-                "message": _SKILL_VIEW_DEDUP_MESSAGE}, ensure_ascii=False)
+                "message": _SKILL_VIEW_DEDUP_MESSAGE}
+            if section:
+                stub["section"] = section
+            return json.dumps(stub, ensure_ascii=False)
         cache.pop(key, None)  # re-insert at the end: FIFO eviction keeps the recently served
         cache[key] = digest
         while len(cache) > _SKILL_VIEW_DEDUP_CAP:  # FIFO eviction

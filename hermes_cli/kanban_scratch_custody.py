@@ -83,6 +83,9 @@ def _state(path):
 
 def _sessions_idle(path):
     """A live same-tree session, admission or ancestor turn lease vetoes removal."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return True
     for db in _state_paths():
         with _state(db) as state:
             for session in state.execute("SELECT id, cwd, ended_at FROM sessions WHERE cwd IS NOT NULL"):

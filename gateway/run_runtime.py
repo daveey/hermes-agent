@@ -222,8 +222,18 @@ def release_unknown_turn_markers(runner):
         return
     for authority in _authorities(runner):
         with owner_scope(authority):
-            unknown = {row['target_session_id'] for row in authority.db._read_all(
-                "SELECT DISTINCT target_session_id FROM session_admissions WHERE status='unknown'")}
+            if getattr(authority.db, "_aurora_primary", False):
+                from hermes_cli import aurora_sessions as _aurora
+
+                adms = _aurora.list_profile_admissions(
+                    profile_name=authority.db._aurora_profile_name(),
+                    statuses=["unknown"],
+                )
+                unknown = {str(a.get("target_session_id") or a.get("session_id") or "") for a in adms if a}
+                unknown.discard("")
+            else:
+                unknown = {row['target_session_id'] for row in authority.db._read_all(
+                    "SELECT DISTINCT target_session_id FROM session_admissions WHERE status='unknown'")}
             if not unknown:
                 continue
             for entry in store.list_sessions():
@@ -701,9 +711,25 @@ def _pending_native_routes(runner, authority):
     so callers run it in a worker thread. Routes are resolved only when some FIFO is pending."""
     from hermes_state_update_pause import get_session_checkpoint
     from gateway.session_native_recovery_routes import recovered_native_source
-    rows = authority.db._read_all(
-        "SELECT DISTINCT target_session_id,status FROM session_admissions "
-        "WHERE status IN ('queued','unknown','started')")
+    if getattr(authority.db, "_aurora_primary", False):
+        from hermes_cli import aurora_sessions as _aurora
+
+        adms = _aurora.list_profile_admissions(
+            profile_name=authority.db._aurora_profile_name(),
+            statuses=["queued", "unknown", "started"],
+        )
+        rows = [
+            {
+                "target_session_id": str(a.get("target_session_id") or a.get("session_id") or ""),
+                "status": str(a.get("status") or ""),
+            }
+            for a in adms
+            if a.get("target_session_id") or a.get("session_id")
+        ]
+    else:
+        rows = authority.db._read_all(
+            "SELECT DISTINCT target_session_id,status FROM session_admissions "
+            "WHERE status IN ('queued','unknown','started')")
     # Old executions recover unknown; only a validated update receipt makes a
     # still-started admission safe to wake (never replay an ordinary live turn).
     checkpoints = {row['target_session_id'] for row in rows if row['status'] == 'started'

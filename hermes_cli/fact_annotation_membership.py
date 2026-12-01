@@ -27,6 +27,9 @@ class MembershipCapture:
 
 
 def _goals(path, budget):
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return {'active': ()}
     from hermes_state import _connect_tracked_db
     from hermes_state_holders import read_only_db_uri
     deadline = time.monotonic() + budget.max_seconds

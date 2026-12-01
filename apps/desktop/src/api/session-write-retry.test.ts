@@ -95,9 +95,9 @@ it('offers Retry exactly while the intent is still retained', async () => {
   // A definitive refusal drops the identity, so the next try would be a NEW edit: no button.
   const conflict = new Error('409: {"detail":"revision_conflict"}')
   const seen = owner(2, [conflict])
-  await expect(setSessionArchived('chat', true, 'work')).rejects.toBe(conflict)
+  await expect(renameSession('chat', 'Renamed', 'work')).rejects.toBe(conflict)
   expect(sessionWriteRetryAction(conflict, 'Retry', () => {})).toBeUndefined()
-  await setSessionArchived('chat', true, 'work')
+  await renameSession('chat', 'Renamed', 'work')
   expect(seen.reads()).toBe(2)
   expect(seen.writes[1].body.request_id).not.toBe(seen.writes[0].body.request_id)
 })

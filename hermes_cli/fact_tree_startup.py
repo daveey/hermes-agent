@@ -62,9 +62,15 @@ class TreeRuntime:
         self.closed = self.drained = False
         self._previous = None
         self.handle = None
-        bindings = [ContentBinding(SourceId(self.scope, 'sessions.content', name), home / 'state.db')
-                    for name, home in self.targets if (home / 'state.db').exists()]
-        paths = [path for _name, home in self.targets for path in (home, home / 'state.db', home / 'projects.db')]
+        from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+        aurora_primary = is_aurora_primary_enabled()
+        bindings = [] if aurora_primary else [
+            ContentBinding(SourceId(self.scope, 'sessions.content', name), home / 'state.db')
+            for name, home in self.targets if (home / 'state.db').exists()]
+        paths = [
+            path for _name, home in self.targets
+            for path in ((home, home / 'projects.db') if aurora_primary else (home, home / 'state.db', home / 'projects.db'))
+        ]
         self.owner = ViewOwner(self.scope, partial(fact_tree_inputs.capture, self.targets, self.source_id),
             fact_tree_inputs.project, ('tree', 'project_sessions'), paths=paths, bindings=bindings, consumer='projects',
             input_options={'valid_seconds': TREE_INPUT_VALID_SECONDS, 'max_capture_seconds': TREE_CAPTURE_SECONDS,

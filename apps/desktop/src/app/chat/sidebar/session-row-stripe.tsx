@@ -7,10 +7,11 @@ import { Tip } from '@/components/ui/tooltip'
 import { reportSessionCommittedStripeRemote, reportSessionStripeRemote, type SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { boundDiagnosticSender } from '@/lib/bounded-diagnostic-sender'
+import { resolveOptimisticParkStatus } from '@/lib/optimistic-park-status'
 import { canonicalOutcomeStatus, outcomeHasCrons, outcomeHasWatches, outcomeTooltip } from '@/lib/session-outcome'
 import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
 import { useExecutionObservationClock } from '@/lib/use-execution-observation-clock'
-import { useSessionParked } from '@/lib/use-session-parked'
+import { useFreshMuteWrite, useSessionParked } from '@/lib/use-session-parked'
 import { cn } from '@/lib/utils'
 import { setCommittedStripeReporter, useCommittedStripe } from '@/store/committed-stripe-report'
 import { stuckOnPausedQueue } from '@/store/owner-queue-landed'
@@ -23,6 +24,7 @@ import {
   type SessionStatusStripe,
   setStripeReasonReporter
 } from '@/store/session-dot-state'
+import { useSessionNeedsYou } from '@/store/session-needs-you'
 import { useRenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 
 import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
@@ -70,8 +72,12 @@ export function useSessionRowStripe(
   live: boolean
 ): { outcomePainted: boolean; statusStripe: null | SessionStatusStripe; userBlocked: boolean } {
   const userBlocked = useSessionParked(session.id, session)
+  const muteWrite = useFreshMuteWrite(live ? session.id : null)
+  const needsYou = useSessionNeedsYou(live ? session : null, live ? session.id : null)
   const canonical = canonicalOutcomeStatus(session.outcome)
-  const statusStripe = live ? canonical.stripe : null
+  const resolved = live ? resolveOptimisticParkStatus(session.outcome, muteWrite, canonical, undefined, needsYou !== null) : null
+  const statusStripe = resolved ? resolved.stripe : null
+  const localOverride = resolved ? resolved.localOverride : null
 
   // [daveey] desktop.log trace of every stripe change with the row inputs that fed it (`stripe-transition <sid>`),
   // so the next "green while work is queued" report has the payload. Change-only and capped inside. A red row whose
@@ -84,9 +90,9 @@ export function useSessionRowStripe(
     recordStripeTransition(session, statusStripe, dotState, Date.now(), live)
   }, [session, statusStripe, dotState, promptInputsKey, live])
 
-  useCommittedStripe(session, session.outcome, 'row', statusStripe, live)
+  useCommittedStripe(session, session.outcome, 'row', statusStripe, live, localOverride)
 
-  const outcomePainted = live && canonical.status === 'canonical'
+  const outcomePainted = Boolean(resolved?.outcomePainted)
 
   return { outcomePainted, statusStripe, userBlocked }
 }
@@ -138,6 +144,7 @@ export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }
   useRenderedSidebarSession(session, statusStripe)
   const { t } = useI18n()
   const pausedIds = useStore($pausedQueueSessionIds)
+  const needsYouTip = useSessionNeedsYou(statusStripe === 'stuck' ? session : null, statusStripe === 'stuck' ? session.id : null)
   const nowSeconds = useExecutionObservationClock(session)
 
   if (!statusStripe) {
@@ -151,7 +158,11 @@ export function SessionRowStatusStripe({ session, statusStripe, outcomePainted }
     ? t.sidebar.row.pausedQueue
     : outcomeKind
       ? outcomeTooltip(session.outcome, t.sidebar.row)
-      : sessionExternalStripeTip(session, statusStripe, nowSeconds)
+      : statusStripe === 'stuck' && needsYouTip !== null
+        ? needsYouTip || t.sidebar.row.outcomeDecision
+        : statusStripe === 'blocked'
+          ? t.sidebar.row.outcomeMuted
+          : sessionExternalStripeTip(session, statusStripe, nowSeconds)
 
   const unknownCloud = unknownExternalCloud(session, statusStripe, nowSeconds)
 

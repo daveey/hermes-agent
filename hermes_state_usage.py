@@ -93,6 +93,20 @@ class SessionUsageMixin:
 
         See #48173, #48248.
         """
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                metadata={
+                    "billing_provider": provider,
+                    "model_provider": provider,
+                    "billing_base_url": base_url,
+                    **({"billing_mode": billing_mode} if billing_mode else {}),
+                },
+            )
+            return
         # Barrier against queued token deltas — see update_session_model.
         self.flush_token_counts()
 
@@ -108,6 +122,9 @@ class SessionUsageMixin:
         """Enqueue a token/cost delta for the background writer (same kwargs as
         :meth:`update_token_counts`). After close() stopped the writer, falls back to the
         synchronous path and may raise."""
+        if getattr(self, "_aurora_primary", False):
+            self.update_token_counts(session_id, **kwargs)
+            return
         with self._token_queue_cond:
             thread = self._token_writer_thread
             writer_alive = thread is not None and thread.is_alive()
@@ -158,6 +175,8 @@ class SessionUsageMixin:
         return self.flush_token_counts(timeout=0.0)
 
     def flush_token_counts(self, timeout: float = 5.0) -> bool:
+        if getattr(self, "_aurora_primary", False):
+            return True
         """Block until every queued token delta has been applied. False on timeout (callers
         then read totals stale by the queued deltas). Never raises."""
         # Lock-free fast path: reads queue-then-busy (see ordering notes below).
@@ -321,6 +340,29 @@ class SessionUsageMixin:
         values.pop('self')
         values.pop('session_id')
         values.pop('source')
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import update_session_usage
+
+            update_session_usage(
+                session_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                reasoning_tokens=reasoning_tokens,
+                estimated_cost_usd=estimated_cost_usd,
+                actual_cost_usd=actual_cost_usd,
+                api_call_count=api_call_count,
+                model=model,
+                billing_provider=billing_provider,
+                billing_base_url=billing_base_url,
+                billing_mode=billing_mode,
+                absolute=absolute,
+                profile_name=self._aurora_profile_name(),
+                source=source,
+                strict=True,
+            )
+            return
         # Ensure the row exists: under concurrent load create_session() may have failed on
         # locking, and the UPDATE would silently affect 0 rows. When this guard is the first
         # writer it must carry the agent's real source: the turn lease treats an existing row as
@@ -328,6 +370,28 @@ class SessionUsageMixin:
         # ``unknown`` placeholder and the session stays a phantom for life (#111999).
         self._insert_session_row(session_id, source or "unknown", model=model)
         self._execute_write(lambda conn: self._update_token_counts_in_transaction(conn, session_id, **values))
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, update_session_usage
+
+        if is_aurora_sessions_enabled():
+            update_session_usage(
+                session_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                reasoning_tokens=reasoning_tokens,
+                estimated_cost_usd=estimated_cost_usd,
+                actual_cost_usd=actual_cost_usd,
+                api_call_count=api_call_count,
+                model=model,
+                billing_provider=billing_provider,
+                billing_base_url=billing_base_url,
+                billing_mode=billing_mode,
+                absolute=absolute,
+                profile_name=self._aurora_profile_name(),
+                source=source,
+                strict=False,
+            )
 
     def _update_token_counts_in_transaction(
         self, conn, session_id: str, input_tokens: int=0, output_tokens: int=0, model: str | None=None, cache_read_tokens: int=0,
@@ -477,6 +541,15 @@ class SessionUsageMixin:
     def usage_totals(self, *, min_message_count: int = 1, include_archived: bool = False) -> dict[str, float]:
         """Tokens and spend across the whole store (one scan), so the sidebar total does not
         shrink with paging. Spend prefers the billed figure over the estimate."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import get_usage_totals
+
+            res = get_usage_totals(
+                profile_name=self._aurora_profile_name(),
+                min_messages=min_message_count,
+                include_archived=include_archived,
+            )
+            return {"tokens": int(res.get("tokens") or 0), "cost_usd": float(res.get("cost_usd") or 0.0)}
         where = ["parent_session_id IS NULL", "message_count >= ?"]
         params: list[Any] = [min_message_count]
         if not include_archived:

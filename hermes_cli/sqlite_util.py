@@ -9,10 +9,30 @@ until GC, exhausting ``RLIMIT_NOFILE`` on long-running gateways) and at least on
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Iterator
+
+_SHARED_MEM_LOCK = threading.Lock()
+_SHARED_MEM_KEEPERS: dict[str, sqlite3.Connection] = {}
+
+
+def _aurora_shared_memory_uri(path: Path) -> str | None:
+    """In HERMES_AURORA_PRIMARY=1, keep hosted-room coordination (shared-state.db) in a
+    process-scoped shared-cache in-memory SQLite DB so zero shared-state.db FDs are held on disk."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if not is_aurora_primary_enabled() or path.name != "shared-state.db":
+        return None
+    digest = hashlib.sha256(str(path.resolve(strict=False)).encode("utf-8")).hexdigest()[:16]
+    uri = f"file:hermes_shared_state_{os.getpid()}_{digest}?mode=memory&cache=shared"
+    with _SHARED_MEM_LOCK:
+        if uri not in _SHARED_MEM_KEEPERS:
+            _SHARED_MEM_KEEPERS[uri] = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    return uri
 
 
 def open_db(
@@ -41,11 +61,16 @@ def open_db(
     from hermes_state_wal import apply_wal_with_fallback
 
     path = Path(path)
-    # A detached reader can retain this path after profile rename/delete. Never
-    # recursively reconstruct a named home retired while its capture was pending.
-    mkdir_under_hermes_home(path.parent)
-    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
-    conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
+    mem_uri = _aurora_shared_memory_uri(path)
+    if mem_uri is not None:
+        conn = sqlite3.connect(mem_uri, uri=True, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
+        wal = False
+    else:
+        # A detached reader can retain this path after profile rename/delete. Never
+        # recursively reconstruct a named home retired while its capture was pending.
+        mkdir_under_hermes_home(path.parent)
+        # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
+        conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:
         conn.row_factory = row_factory
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")

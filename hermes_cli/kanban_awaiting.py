@@ -74,7 +74,7 @@ KINDS = ("card", "ci", "deploy", "external", "clock", "human", "resource", "chat
 CHAT = "chat"
 RESOURCE = "resource"
 # A repeat resource park doubles its probe cadence per park in a row on the same gate, up to this.
-RESOURCE_BACKOFF_MAX_SECONDS = 3600
+RESOURCE_BACKOFF_MAX_SECONDS = 900
 AGENT_ACTION_WAIT = "agent_action_wait"
 HUMAN_WAIT = "human_wait"
 INVALID_AWAITING = "invalid_awaiting"
@@ -346,12 +346,31 @@ def dependency_cycle_reason(conn: sqlite3.Connection, task_id: str, ref: str) ->
 
 
 def park_cycle_error(conn: sqlite3.Connection, task_id: str, record: Optional[dict],
-                     wake_check: Optional[str]) -> Optional[str]:
-    """Refusal text when this park's producer or wake probe would cycle, else None."""
+                     wake_check: Optional[str], *, reason: Optional[str] = None) -> Optional[str]:
+    """Refusal text when this park's producer, wake probe, or wait reason would cycle, else None.
+
+    Circular-wait deadlock guard: a card A may NEVER park waiting on any direct or transitive
+    descendant B (where B depends on A), regardless of awaiting.kind, gateway qualifier, or
+    whether B is named in awaiting.ref, awaiting.why, wake_check, or reason.
+    """
     from hermes_cli.kanban_origin_forward_wait import rejected_wait
     lost = rejected_wait(conn, task_id, wake_check)  # a key whose creation this run saw refused
     if lost:
         return lost
+    descendants = _descendant_ids(conn, task_id)
+    if descendants:
+        # Check awaiting.ref (any kind, even if gateway-qualified), wake_check, awaiting.why, and reason
+        # for any direct or transitive descendant of task_id.
+        probe_sources = [wake_check or ""]
+        if isinstance(record, dict):
+            probe_sources.append(str(record.get("ref") or ""))
+            probe_sources.append(str(record.get("why") or ""))
+        if reason:
+            probe_sources.append(str(reason))
+        for text in probe_sources:
+            for ref in _TASK_ID.findall(text):
+                if ref in descendants:
+                    return dependency_cycle_reason(conn, task_id, ref)
     from hermes_cli.kanban_awaiting_board import other_board_path
     refs: list[str] = []
     foreign_ref = record.get("ref") if record and other_board_path(conn, record) else None
@@ -468,6 +487,8 @@ def _check_card(conn: sqlite3.Connection, task_id: str, awaiting: dict, text: st
             raise AwaitingError(INVALID_AWAITING, why)
     if ref == task_id and not other_board:
         raise AwaitingError(INVALID_AWAITING, "a card cannot wait on itself")
+    if ref in _descendant_ids(conn, task_id):
+        raise AwaitingError(INVALID_AWAITING, dependency_cycle_reason(conn, task_id, ref))
     gateway = awaiting.get("gateway")
     if not gateway and not other_board:
         why = dependency_cycle_reason(conn, task_id, ref)
@@ -566,8 +587,21 @@ def tui_chat_reachable(chat_id: str) -> bool:
     """A ``tui`` chat the unloaded sweeper would wake: present in a session store, not archived, not moved away,
     and not a worker transcript (``tui_gateway.notice_fanout``'s rules, read-only here). A chat whose
     ``end_reason`` is an orphan reap is still reachable: the sweeper resumes it. Unreadable = unreachable."""
+    from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled
     from hermes_cli.kanban_session_provenance import (
         _HEADLESS_SESSION, _INTERACTIVE_SOURCES, MACHINE_SESSION_SOURCES, session_creation_source)
+    if is_aurora_primary_enabled():
+        try:
+            info = get_session(chat_id)
+        except Exception:
+            return False
+        if not isinstance(info, dict):
+            return False
+        if info.get("archived") or str(info.get("end_reason") or "").startswith(_MOVED_PREFIX):
+            return False
+        source = session_creation_source(info)
+        return not (source in MACHINE_SESSION_SOURCES
+                    or (_HEADLESS_SESSION.fullmatch(chat_id) and source not in _INTERACTIVE_SOURCES))
     for path in _session_stores():
         try:
             from hermes_cli.sqlite_safe_read import connect_tracked  # state.db is byte-probed: tracked fd

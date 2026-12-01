@@ -3,12 +3,144 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from contextlib import closing
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+_DEFAULT_CP_URL = "http://127.0.0.1:8780"
+_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    cached = _ENV_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    parsed: dict[str, str] = {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and v:
+                    parsed[k] = v
+    except OSError:
+        return {}
+    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return parsed
+
+
+def _is_live_hermes_path(path: Path) -> tuple[bool, str]:
+    """Return (is_live_home_path, namespace) for a model-routing path."""
+    resolved = path.expanduser().resolve()
+    roots: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    if env_home:
+        roots.append(Path(env_home).expanduser().resolve())
+    default_home = (Path.home() / ".hermes").resolve()
+    if default_home not in roots:
+        roots.append(default_home)
+    for root in roots:
+        if resolved == root / "model-routing.sqlite3":
+            return True, "default"
+        try:
+            rel = resolved.relative_to(root / "profiles")
+        except ValueError:
+            continue
+        if len(rel.parts) == 2 and rel.parts[1] == "model-routing.sqlite3":
+            return True, f"profile:{rel.parts[0]}"
+    return False, "default"
+
+
+def _aurora_routing_config(path: Path) -> tuple[str, str, str] | None:
+    """Return (cp_url, token, namespace) when Postgres CP routing store should be used."""
+    explicit_off = os.environ.get("HERMES_AURORA_MODEL_ROUTING", "").strip().lower()
+    if explicit_off in _FALSY:
+        return None
+    force = (
+        explicit_off in _TRUTHY
+        or os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY
+    )
+    is_live, namespace = _is_live_hermes_path(path)
+    if not force and not is_live:
+        return None
+    custom_ns = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip()
+    if custom_ns:
+        namespace = custom_ns
+
+    hermes_root = Path(os.environ.get("HERMES_HOME", "").strip() or (Path.home() / ".hermes")).expanduser()
+    dot_env = _read_env_file(hermes_root / ".env") if is_live else {}
+    primary_raw = (
+        os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or os.environ.get("HERMES_AURORA_STORES", "").strip().lower()
+        or dot_env.get("HERMES_AURORA_PRIMARY", "").strip().lower()
+        or dot_env.get("HERMES_AURORA_STORES", "").strip().lower()
+    )
+    if not force and primary_raw not in _TRUTHY:
+        return None
+
+    cp_url = (
+        os.environ.get("HERMES_AURORA_CP_URL", "").strip()
+        or dot_env.get("HERMES_AURORA_CP_URL", "").strip()
+        or _DEFAULT_CP_URL
+    ).rstrip("/")
+    token = (
+        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()
+        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()
+        or os.environ.get("HERMES_CONTROL_PLANE_TOKEN", "").strip()
+    )
+    if not token:
+        cp_env = _read_env_file(hermes_root / "aurora-cp.env")
+        token = (
+            cp_env.get("HERMES_AURORA_CP_TOKEN", "")
+            or cp_env.get("HERMES_CP_API_TOKEN", "")
+            or cp_env.get("HERMES_CONTROL_PLANE_TOKEN", "")
+            or dot_env.get("HERMES_AURORA_CP_TOKEN", "")
+            or dot_env.get("HERMES_CP_API_TOKEN", "")
+        )
+    return cp_url, token, namespace
+
+
+def _cp_post(base_url: str, token: str, endpoint: str, payload: dict, timeout: float = 10.0) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"{base_url}{endpoint}", data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            detail = body.get("detail", "")
+        except Exception:
+            detail = str(exc)
+        raise _CPHTTPError(exc.code, detail) from exc
+
+
+class _CPHTTPError(RuntimeError):
+    def __init__(self, status: int, detail: str):
+        self.status = status
+        self.detail = detail
+        super().__init__(detail or f"HTTP {status}")
 
 # SQLite's busy handler is the only retry: it re-attempts a lock until this deadline, before any
 # allocation work or ``prepare`` runs. A whole-transaction retry after ``prepare`` would repeat its
@@ -25,7 +157,9 @@ SLOW_WRITE_WARNING_SECONDS = 5.0
 class RoutingState:
     def __init__(self, path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._aurora = _aurora_routing_config(self.path)
+        if self._aurora is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self):
         """Writer connection in WAL mode, so readers never block a commit (nor a commit, readers).
@@ -80,6 +214,20 @@ class RoutingState:
         failover, pin, replacement) still runs ``prepare`` before COMMIT, so a failed credential/client
         never becomes visible.
         """
+        if self._aurora is not None:
+            return self._allocate_aurora(
+                session_id,
+                parent_session_id,
+                level,
+                candidates,
+                version,
+                excluded,
+                prepare=prepare,
+                exact_pin=exact_pin,
+                replace=replace,
+                pin_source=pin_source,
+                walled_from=walled_from,
+            )
         if not replace and walled_from is None:
             previous = self._sticky(session_id, level, candidates, excluded)
             if previous is not None:
@@ -126,8 +274,104 @@ class RoutingState:
             return None
         return previous
 
+    def _allocate_aurora(
+        self,
+        session_id,
+        parent_session_id,
+        level,
+        candidates,
+        version,
+        excluded,
+        prepare=None,
+        exact_pin=False,
+        replace: bool | str = False,
+        pin_source=None,
+        walled_from=None,
+    ):
+        from agent.model_routing import ModelRoutingError
+
+        base_url, token, namespace = self._aurora
+        excluded_list = [[p, m] for p, m in excluded]
+
+        if not replace and walled_from is None:
+            previous = self.peek(session_id, level)
+            if previous is not None and _reusable(previous, candidates, excluded):
+                if prepare is not None:
+                    prepare(previous)
+                return previous
+
+        payload = {
+            "namespace": namespace,
+            "session_id": session_id,
+            "parent_session_id": parent_session_id,
+            "level": level,
+            "candidates": list(candidates),
+            "version": version,
+            "excluded": excluded_list,
+            "exact_pin": bool(exact_pin),
+            "replace": replace,
+            "pin_source": pin_source,
+            "walled_from": dict(walled_from) if walled_from is not None else None,
+            "dry_run": prepare is not None,
+        }
+
+        if prepare is None:
+            try:
+                res = _cp_post(base_url, token, "/v1/stores/model-routing/allocate", payload)
+            except _CPHTTPError as exc:
+                if exc.status in (409, 422):
+                    raise ModelRoutingError(exc.detail) from exc
+                raise
+            return res["metadata"]
+
+        for attempt in range(4):
+            try:
+                plan = _cp_post(base_url, token, "/v1/stores/model-routing/allocate", payload)
+            except _CPHTTPError as exc:
+                if exc.status in (409, 422):
+                    raise ModelRoutingError(exc.detail) from exc
+                raise
+            metadata = plan["metadata"]
+            prepare(metadata)
+            if not plan.get("changed"):
+                return metadata
+            commit_payload = {
+                "namespace": namespace,
+                "session_id": session_id,
+                "parent_session_id": parent_session_id,
+                "root": plan["root"],
+                "level": level,
+                "metadata": metadata,
+                "pool": plan.get("pool"),
+                "expected_position": plan.get("expected_position"),
+                "new_position": plan.get("new_position"),
+                "fence": plan.get("fence"),
+                "had_existing_route": bool(plan.get("had_existing_route")),
+                "prev_metadata": plan.get("prev_metadata"),
+            }
+            try:
+                _cp_post(base_url, token, "/v1/stores/model-routing/commit", commit_payload)
+                return metadata
+            except _CPHTTPError as exc:
+                if exc.status == 409 and attempt < 3:
+                    # Another build raced on the exact same lineage/class; re-read/re-plan.
+                    continue
+                if exc.status in (409, 422):
+                    raise ModelRoutingError(exc.detail) from exc
+                raise
+        raise ModelRoutingError("Model routing commit conflict after retries")
+
     def peek(self, session, level):
         """Read the latest lineage selection without creating state or advancing it."""
+        if self._aurora is not None:
+            base_url, token, namespace = self._aurora
+            res = _cp_post(
+                base_url,
+                token,
+                "/v1/stores/model-routing/peek",
+                {"namespace": namespace, "session": session, "level": level},
+            )
+            return res.get("metadata")
         if not self.path.exists():
             return None
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True,
@@ -145,6 +389,21 @@ class RoutingState:
         Existing independent allocations cannot be merged retroactively.
         """
         from agent.model_routing import ModelRoutingError
+
+        if self._aurora is not None:
+            base_url, token, namespace = self._aurora
+            try:
+                _cp_post(
+                    base_url,
+                    token,
+                    "/v1/stores/model-routing/link",
+                    {"namespace": namespace, "session": session, "parent": parent},
+                )
+            except _CPHTTPError as exc:
+                if exc.status in (404, 409):
+                    raise ModelRoutingError(exc.detail) from exc
+                raise
+            return
 
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")

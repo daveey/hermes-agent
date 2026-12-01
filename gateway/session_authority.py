@@ -231,10 +231,16 @@ class SessionAuthority:
             if row is None:
                 raise RuntimeStoreError('not_found')
             from hermes_state_local import POLICY_PREFIX
-            with self.db._read_ctx() as conn:
-                from hermes_state_local_migration import LEGACY_PREFIX
-                local = conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
-                    (POLICY_PREFIX + ref.session_id, LEGACY_PREFIX + ref.session_id)).fetchone()
+            from hermes_state_local_migration import LEGACY_PREFIX
+            if getattr(self.db, "_aurora_primary", False):
+                local = bool(
+                    self.db.get_meta(POLICY_PREFIX + ref.session_id)
+                    or self.db.get_meta(LEGACY_PREFIX + ref.session_id)
+                )
+            else:
+                with self.db._read_ctx() as conn:
+                    local = conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
+                        (POLICY_PREFIX + ref.session_id, LEGACY_PREFIX + ref.session_id)).fetchone()
             if local or str(row.get('chat_id') or '').startswith('local-'):
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)

@@ -55,8 +55,17 @@ def start(home: Any = None, *, tick_s: float = 0.1) -> Optional[Any]:
         finally:
             db.close()
         raise
-    rows = db._read_all("SELECT id FROM sessions WHERE outcome_at > ? ORDER BY outcome_at DESC LIMIT ?",
-                        (time.time() - SEED_WINDOW_S, SEED_LIMIT))
+    if getattr(db, "_aurora_primary", False):
+        from hermes_cli import aurora_sessions as _aurora
+
+        rows = _aurora.list_sessions(
+            profile_name=db._aurora_profile_name(),
+            archived="exclude",
+            limit=SEED_LIMIT,
+        ).get("sessions") or []
+    else:
+        rows = db._read_all("SELECT id FROM sessions WHERE outcome_at > ? ORDER BY outcome_at DESC LIMIT ?",
+                            (time.time() - SEED_WINDOW_S, SEED_LIMIT))
     for row in rows:
         store.emit_session(str(row["id"]), "seed")
     install(store)

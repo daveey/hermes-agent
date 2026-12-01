@@ -29,6 +29,30 @@ def _session_rows(conn) -> tuple:
 
 
 def key(path: Path) -> tuple:
+    from hermes_cli.aurora_sessions import (
+        is_aurora_primary_enabled,
+        list_sessions,
+        profile_name_for_state_path,
+    )
+    if is_aurora_primary_enabled():
+        profile = profile_name_for_state_path(path)
+        res = list_sessions(profile_name=profile, limit=5000, archived="all")
+        rows = (res or {}).get("sessions") or []
+        by_parent: dict[str, list[str]] = {}
+        ids: list[str] = []
+        compressed: set[str] = set()
+        for row in rows:
+            sid = str(row.get("id") or "")
+            if not sid:
+                continue
+            ids.append(sid)
+            if row.get("end_reason") == "compression":
+                compressed.add(sid)
+            parent = row.get("parent_session_id")
+            if parent:
+                by_parent.setdefault(str(parent), []).append(sid)
+        edges = {p: sorted(children)[0] for p, children in by_parent.items() if p in compressed and children}
+        return tuple(sorted(ids)), tuple(sorted(edges.items()))
     from hermes_cli.kanban_session_activity import cached_ro
     from hermes_state_compression import _CHAIN_CAP, _CHAIN_STEP_SQL
 

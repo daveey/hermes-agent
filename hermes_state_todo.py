@@ -28,6 +28,23 @@ class SessionTodoResultMixin:
             from tools.todo_tool import MAX_TODO_RESULT_CHARS
             max_chars = MAX_TODO_RESULT_CHARS
         session_ids = self._resume_lineage_ids(session_id)
+        if getattr(self, "_aurora_primary", False):
+            for sid in reversed(session_ids):
+                msgs = self.get_messages(sid, limit=200, latest=True)
+                for m in reversed(msgs):
+                    if m.get("role") != "tool" or m.get("tool_name") not in ("todo_list", "todo"):
+                        continue
+                    content = m.get("content")
+                    if not isinstance(content, str) or len(content) > max_chars:
+                        continue
+                    try:
+                        data = json.loads(content)
+                        if isinstance(data, dict) and isinstance(data.get("todos"), list):
+                            int(data.get("revision") or 0)
+                            return content
+                    except (ValueError, TypeError):
+                        continue
+            return None
         with self._read_ctx() as conn:
             removed = self._removed_todo_copies(conn, session_ids)
             for sid in reversed(session_ids):

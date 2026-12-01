@@ -268,7 +268,18 @@ def get_board(
 
 
 def _get_board_uncached(tenant, include_archived, board, workflow_template_id, current_step_key, done_limit=_BOARD_DONE_LIMIT):
-    """Retained SQL rows with fresh clock/config/profile/shadow projection."""
+    """Retained SQL rows with fresh clock/config/profile/shadow projection (or Aurora when HERMES_AURORA_KANBAN=1)."""
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled() and not workflow_template_id and not current_step_key:
+        try:
+            return aurora_kanban.get_board(
+                board=board or kanban_db.get_current_board(),
+                tenant=tenant,
+                include_archived=bool(include_archived),
+                done_limit=int(done_limit),
+            )
+        except Exception as exc:
+            log.warning("aurora_kanban get_board fallback to SQLite: %s", exc)
     return board_live.read(sys.modules[__name__], tenant, include_archived, board,
                            workflow_template_id, current_step_key, done_limit)
 
@@ -365,6 +376,12 @@ def get_task(
         raise HTTPException(status_code=400, detail="run_state_type and run_state_name must be passed together or omitted")
     if run_state_type not in (None, "status", "outcome"):
         raise HTTPException(status_code=400, detail="run_state_type must be 'status' or 'outcome'")
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            return aurora_kanban.get_card_detail(task_id)
+        except Exception as exc:
+            log.warning("aurora_kanban get_task fallback to SQLite for %s: %s", task_id, exc)
     from hermes_cli import kanban_foreign_card as kfc
     from hermes_cli.kanban_wait_live import owner_proof
     with _board_conn(board) as (board, conn):
@@ -469,6 +486,31 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     from hermes_cli.kanban_model_neutral import validate_update_flags
     with _value_error_400():
         validate_update_flags(payload)  # Reject before board/overlap writes; flags never become DB kwargs.
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            fields = payload.model_dump()
+            res = aurora_kanban.create_card_from_fields(
+                title=payload.title,
+                body=fields.get("body") or "",
+                lane=(board or fields.get("tenant") or "default"),
+                status=fields.get("status") or "ready",
+                priority=int(fields.get("priority") or 0),
+                created_by="dashboard",
+                assignee=fields.get("assignee"),
+                required_capabilities=fields.get("runs_on") or fields.get("requires") or [],
+                skills=fields.get("skills") or [],
+                model_override=fields.get("model_override"),
+                provider_override=fields.get("provider_override"),
+                reasoning_effort=fields.get("reasoning_effort"),
+                workspace_kind=fields.get("workspace_kind") or "scratch",
+                branch_name=fields.get("branch_name"),
+                depends_on=list(fields.get("parents") or ()),
+                idempotency_key=fields.get("idempotency_key"),
+            )
+            return {"task": res["task"], "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban create_task fallback to SQLite: %s", exc)
     with _board_conn(board) as (board, conn), _value_error_400():
         fields = payload.model_dump()
         overlap_args = {"body": fields.get("body"), "idempotency_key": fields.get("idempotency_key"),
@@ -793,6 +835,13 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None), request: Request = None):
     _validate_request_entry(payload)
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            fields = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+            return aurora_kanban.patch_card(task_id, fields, actor="dashboard")
+        except Exception as exc:
+            log.warning("aurora_kanban update_task fallback to SQLite for %s: %s", task_id, exc)
     from plugins.kanban.dashboard.plugin_api_human_request import classification_actor
 
     actor = classification_actor(request) if payload.metadata_only else ""
@@ -839,8 +888,15 @@ class ReleaseTaskBody(BaseModel):
 
 @router.post("/tasks/{task_id}/release")
 def release_task_endpoint(task_id: str, payload: Optional[ReleaseTaskBody] = None, board: Optional[str] = Query(None)):
+    from hermes_cli import aurora_kanban
     from plugins.kanban.dashboard.plugin_api_release import execute_release_task
     body = payload or ReleaseTaskBody()
+    if aurora_kanban.is_enabled():
+        try:
+            res = aurora_kanban.perform_card_action(task_id, "release", actor="dashboard", note=body.note or body.reason)
+            return {"ok": True, "source": "aurora", **res}
+        except Exception as exc:
+            log.warning("aurora_kanban release fallback to SQLite for %s: %s", task_id, exc)
     with _board_conn(board if isinstance(board, str) else None) as (_board, conn):
         _foreign_card_409(conn, task_id)
         _require_task(conn, task_id)
@@ -852,6 +908,13 @@ def release_task_endpoint(task_id: str, payload: Optional[ReleaseTaskBody] = Non
 
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            aurora_kanban.perform_card_action(task_id, "archive", actor="dashboard")
+            return {"deleted": True, "task_id": task_id, "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban delete_task fallback to SQLite for %s: %s", task_id, exc)
     with _board_conn(board) as (board, conn):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
@@ -932,6 +995,13 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            aurora_kanban.post_card_comment(task_id, payload.body, author=payload.author or "dashboard")
+            return {"ok": True, "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban add_comment fallback to SQLite for %s: %s", task_id, exc)
     writer_kind, writer_session = comment_writer(payload, request.scope)
     relayed_human = comment_relay(payload, writer_kind)
     with _board_conn(board) as (board, conn):
@@ -950,6 +1020,13 @@ class LinkBody(BaseModel):
 
 @router.post("/links")
 def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            res = aurora_kanban.link_cards(payload.parent_id, payload.child_id)
+            return {"ok": True, "gated": (res.get("card") or {}).get("status") == "blocked", "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban add_link fallback to SQLite: %s", exc)
     with _board_conn(board) as (board, conn), _value_error_400():
         gated = kanban_db.link_tasks(conn, payload.parent_id, payload.child_id)
         return {"ok": True, "gated": gated}
@@ -957,6 +1034,13 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
 
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            aurora_kanban.unlink_cards(parent_id, child_id)
+            return {"ok": True, "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban delete_link fallback to SQLite: %s", exc)
     with _board_conn(board) as (board, conn):
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
@@ -1018,6 +1102,13 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None), reque
     ids = [i for i in (payload.ids or []) if i]
     if not ids:
         raise HTTPException(status_code=400, detail="ids is required")
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            action = "archive" if getattr(payload, "status", None) == "archived" else ("move" if getattr(payload, "status", None) else "release")
+            return aurora_kanban.bulk_cards(action, ids, status=getattr(payload, "status", None), actor=actor or "dashboard")
+        except Exception as exc:
+            log.warning("aurora_kanban bulk_update fallback to SQLite: %s", exc)
     results: list[dict] = []
     with _board_conn(board) as (board, conn):
         for tid in ids:
@@ -1166,6 +1257,13 @@ class ReclaimBody(BaseModel):
 def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[str] = Query(None)):
     """Release an active worker claim without waiting for the claim TTL
     (``hermes kanban reclaim <task_id> --reason ...``)."""
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            aurora_kanban.perform_card_action(task_id, "reclaim", actor="dashboard", note=payload.reason)
+            return {"ok": True, "task_id": task_id, "source": "aurora"}
+        except Exception as exc:
+            log.warning("aurora_kanban reclaim fallback to SQLite for %s: %s", task_id, exc)
     with _board_conn(board) as (board, conn):
         refuse_live_lease(conn, task_id, "reclaim")
         if not kanban_db.reclaim_task(conn, task_id, reason=payload.reason):
@@ -1307,13 +1405,20 @@ def _load_config_or_empty() -> dict:
 
 @router.get("/config")
 def get_config():
-    """Kanban dashboard preferences from the ``dashboard.kanban`` config section."""
+    """Kanban dashboard preferences from the ``dashboard.kanban`` config section (plus Aurora governors)."""
     k_cfg = (_load_config_or_empty().get("dashboard") or {}).get("kanban") or {}
-    return {
+    out = {
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
         "render_markdown": bool(k_cfg.get("render_markdown", True))}
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            out.update(aurora_kanban.get_governors_config())
+        except Exception as exc:
+            log.warning("aurora_kanban get_config governors fallback: %s", exc)
+    return out
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------
@@ -1546,7 +1651,13 @@ def list_kanban_projects():
 @board_fact_views.route("boards")
 @_la.accounted("route/kanban.boards")
 def list_boards(include_archived: bool = Query(False)):
-    """Every board on disk with task counts and the active slug."""
+    """Every board on disk with task counts and the active slug (or Aurora lanes when HERMES_AURORA_KANBAN=1)."""
+    from hermes_cli import aurora_kanban
+    if aurora_kanban.is_enabled():
+        try:
+            return aurora_kanban.get_boards(current=kanban_db.get_current_board())
+        except Exception as exc:
+            log.warning("aurora_kanban get_boards fallback to SQLite: %s", exc)
     boards = kanban_db.list_boards(include_archived=include_archived)
     current = kanban_db.get_current_board()
     # The switcher polls this: open the projects db only when a listed board is project-scoped.

@@ -57,35 +57,38 @@ def read_json(path, budget, *, absent):
 
 def turns(path, budget, *, profile, gateway, now):
     from hermes_cli import turn_session_activity as turns
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     from hermes_cli.turn_process_execution_observations import holder_digest
     from tui_gateway.turn_marker import auto_continue_bounds
     from hermes_cli.config_effective import load_profile_config_effective
     due = [now + 30]
-    with read_state(path, budget) as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
-                  " AND name IN ('session_turn_leases','state_meta','session_admissions','messages')")}
-        leases = limited(conn.execute(
-            'SELECT conversation_id,holder,acquired_at,expires_at FROM session_turn_leases'
-            ' WHERE expires_at > ? LIMIT ?', (now, budget.max_keys + 1)), budget) if 'session_turn_leases' in tables else []
-        live = set()
-        if {'state_meta', 'session_admissions', 'messages'} <= tables:
-            pauses = limited(conn.execute(
-                'SELECT a.target_session_id,m.value FROM state_meta m CROSS JOIN session_admissions a'
-                " ON a.admission_id=substr(m.key,?) WHERE m.key>=? AND m.key<? AND a.status='started' LIMIT ?",
-                (len(turns._GATEWAY_CHECKPOINT_PREFIX) + 1, turns._GATEWAY_CHECKPOINT_PREFIX,
-                 turns._GATEWAY_CHECKPOINT_END, budget.max_keys + 1)), budget)
-            for sid, raw in pauses:
-                try:
-                    receipt = json.loads(raw)
-                    message_id = int(receipt['max_message_id'])
-                except (ValueError, TypeError, KeyError):
-                    continue
-                stamp = conn.execute('SELECT timestamp FROM messages WHERE id=?', (message_id,)).fetchone()
-                if sid and stamp and stamp[0] is not None:
-                    expires = float(stamp[0]) + turns._GATEWAY_PAUSE_FRESH_S
-                    if now <= expires:
-                        live.add(str(sid))
-                        due.append(expires)
+    leases = []
+    live = set()
+    if not is_aurora_primary_enabled():
+        with read_state(path, budget) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
+                      " AND name IN ('session_turn_leases','state_meta','session_admissions','messages')")}
+            leases = limited(conn.execute(
+                'SELECT conversation_id,holder,acquired_at,expires_at FROM session_turn_leases'
+                ' WHERE expires_at > ? LIMIT ?', (now, budget.max_keys + 1)), budget) if 'session_turn_leases' in tables else []
+            if {'state_meta', 'session_admissions', 'messages'} <= tables:
+                pauses = limited(conn.execute(
+                    'SELECT a.target_session_id,m.value FROM state_meta m CROSS JOIN session_admissions a'
+                    " ON a.admission_id=substr(m.key,?) WHERE m.key>=? AND m.key<? AND a.status='started' LIMIT ?",
+                    (len(turns._GATEWAY_CHECKPOINT_PREFIX) + 1, turns._GATEWAY_CHECKPOINT_PREFIX,
+                     turns._GATEWAY_CHECKPOINT_END, budget.max_keys + 1)), budget)
+                for sid, raw in pauses:
+                    try:
+                        receipt = json.loads(raw)
+                        message_id = int(receipt['max_message_id'])
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    stamp = conn.execute('SELECT timestamp FROM messages WHERE id=?', (message_id,)).fetchone()
+                    if sid and stamp and stamp[0] is not None:
+                        expires = float(stamp[0]) + turns._GATEWAY_PAUSE_FRESH_S
+                        if now <= expires:
+                            live.add(str(sid))
+                            due.append(expires)
     data = read_json(Path(path).parent / 'desktop/interrupted_turns.json', budget, absent={})
     def bounds():
         return auto_continue_bounds(load_profile_config_effective(Path(path).parent / 'config.yaml'))
@@ -111,7 +114,10 @@ def turns(path, budget, *, profile, gateway, now):
 
 
 def children(path, budget, *, profile, gateway, now):
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     from hermes_cli.subagent_session_activity import _WINDOW
+    if is_aurora_primary_enabled():
+        return {'by_profile': {profile: ([], None)}, 'gateway': gateway}, now + 30
     with read_state(path, budget) as conn:
         rows = limited(conn.execute(
             "SELECT id,parent_session_id,last_activity_at,started_at FROM sessions"
@@ -174,9 +180,12 @@ def processes(path, budget, *, profile, gateway, now):
 
 def reviews(path, budget, *, ids, now):
     from hermes_cli import review_session_activity as review
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     messages, keys = {}, set()
     if len(ids) > budget.max_keys:
         raise CaptureBudgetExceeded('review lineage exceeds capture key budget')
+    if is_aurora_primary_enabled():
+        return {'messages': messages, 'reviews': []}, now + 30
     size = 0
     with read_state(path, budget) as conn:
         for sid in sorted(ids):

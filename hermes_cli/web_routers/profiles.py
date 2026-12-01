@@ -230,11 +230,17 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
     gets the missing declared tables/columns ONCE from the open helper, and only while no gateway
     owns it; an owned store is reported in ``errors`` with the restart remedy (#140315)."""
     db_path = Path(home) / "state.db"
-    if not db_path.exists():
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    primary_mode = is_aurora_primary_enabled()
+    if not primary_mode and not db_path.exists():
         return None
     db = None
     try:
-        db = _open_session_db_at_path(db_path, read_only=True)
+        if primary_mode:
+            from hermes_state import SessionDB
+            db = SessionDB(db_path=db_path, read_only=True)
+        else:
+            db = _open_session_db_at_path(db_path, read_only=True)
         return fn(db)
     except Exception as exc:
         # An open that dies on a damaged file never reaches SessionDB's read helpers.
@@ -456,6 +462,55 @@ def get_profiles_sessions(
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
 
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        scope_profile = (profile or "all").strip() or "all"
+        try:
+            aurora_res = aurora_sessions.list_sessions(
+                profile_name=None if scope_profile == "all" else scope_profile,
+                archived=archived,
+                order=order,
+                offset=offset,
+                limit=limit,
+                min_messages=max(0, min_messages),
+                source=source or None,
+                sources=_csv_list(sources) or None,
+                exclude_sources=_csv_list(exclude_sources) or None,
+                include_children=False,
+                include_subagents=False,
+                full=full,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            _log.warning("GET /api/profiles/sessions Aurora read failed, falling back to SQLite: %s", exc)
+        else:
+            rows = aurora_res["sessions"]
+            profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions")}
+            auto_cache: dict[str, Any] = {}
+            filtered_rows: list[dict[str, Any]] = []
+            for row in rows:
+                pname = str(row.get("profile") or row.get("profile_name") or "default")
+                if pname not in auto_cache:
+                    home = profile_homes.get(pname)
+                    auto_cache[pname] = automated_session_sources(home) if home is not None else ()
+                stamp_automated([row], automated_sources=auto_cache[pname])
+                if automated == "exclude" and row.get("automated"):
+                    continue
+                filtered_rows.append(row)
+            if not full:
+                from hermes_cli.web_server_gateway import _strip_session_list_rows
+                _strip_session_list_rows(filtered_rows)
+            annotate_kanban_activity(filtered_rows, display=True)
+            annotate_goal_activity(filtered_rows)
+            annotate_cron_activity(filtered_rows)
+            annotate_background_activity(filtered_rows)
+            annotate_turn_activity(filtered_rows)
+            annotate_subagent_activity(filtered_rows)
+            annotate_review_wait(filtered_rows)
+            return sessions_projection.assemble_sessions(
+                filtered_rows, aurora_res["profile_totals"], limit, offset, [], {},
+            )
+
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
@@ -559,6 +614,26 @@ def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile:
     from hermes_state_outcome import stamp_outcome_rows
 
     wanted = list(dict.fromkeys(s.strip() for s in ids.split(",") if s.strip()))[:100]
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        scope_prof = (profile or "default").strip() or "default"
+        try:
+            rows = []
+            for sid in wanted:
+                row = aurora_sessions.get_session(sid, profile_name=scope_prof)
+                if row is not None:
+                    rows.append(row)
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/profiles/sessions/stamps Aurora failed, falling back to SQLite: %s", exc)
+        else:
+            base = [set(row) for row in rows]
+            annotate_subagent_activity(rows)
+            annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
+                annotate_goal_activity(annotate_kanban_activity(rows, display=True))))))
+            return sessions_projection.assemble_stamps(rows, base, scope_prof)
     name, home = _cron_profile_home(profile or "default")
     now = time.time()
 
@@ -617,6 +692,71 @@ def get_profiles_sessions_sidebar(
             recents_limit=min(max(recents_limit, 1), 500), cron_limit=min(max(cron_limit, 1), 500),
             messaging_limit=min(max(messaging_limit, 1), 500),
             recents_exclude=recents_exclude, messaging_exclude=messaging_exclude)
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        recents_scope = (recents_profile or "all").strip() or "all"
+        prof_filter = None if recents_scope == "all" else recents_scope
+        recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
+        messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
+        cap = {
+            "recents": min(max(recents_limit, 1), 500),
+            "cron": min(max(cron_limit, 1), 500),
+            "messaging": min(max(messaging_limit, 1), 500),
+        }
+        try:
+            rec_res = aurora_sessions.list_sessions(
+                profile_name=prof_filter, archived="exclude", order="recent",
+                limit=cap["recents"], min_messages=1, exclude_sources=recents_exclude_list or None,
+                include_children=False, include_subagents=False,
+            )
+            cron_res = aurora_sessions.list_sessions(
+                profile_name=prof_filter, archived="exclude", order="recent",
+                limit=cap["cron"], min_messages=1, source="cron",
+                include_children=False, include_subagents=False,
+            )
+            msg_res = aurora_sessions.list_sessions(
+                profile_name=prof_filter, archived="exclude", order="recent",
+                limit=cap["messaging"], min_messages=1, exclude_sources=messaging_exclude_list or None,
+                include_children=False, include_subagents=False,
+            )
+            usage_res = aurora_sessions.get_usage_totals(profile_name=prof_filter, min_messages=1, include_archived=False)
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/profiles/sessions/sidebar Aurora failed, falling back to SQLite: %s", exc)
+        else:
+            def _window_aurora(win: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                annotate_subagent_activity(win)
+                return annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
+                    annotate_goal_activity(annotate_kanban_activity(win, display=True))))))
+
+            slice_rows = {
+                "recents": rec_res["sessions"],
+                "cron": cron_res["sessions"],
+                "messaging": msg_res["sessions"],
+            }
+            with one_annotation_snapshot():
+                windows = {
+                    key: _window_aurora(sessions_projection.select_sidebar_window(slice_rows[key], cap[key]))
+                    for key in sessions_projection.SIDEBAR_SLICES
+                }
+            prof_totals_rec = rec_res.get("profile_totals") or {}
+            scanned_names = sorted(prof_totals_rec.keys()) or ([recents_scope] if recents_scope != "all" else ["default"])
+            recents_truncated = {name: int(prof_totals_rec.get(name, 0)) > cap["recents"] for name in scanned_names}
+            profile_usage = usage_res.get("by_profile") or {}
+            return sessions_projection.assemble_sidebar(
+                windows,
+                recents_scope=recents_scope,
+                errors=[],
+                retryable=[],
+                storage={},
+                scanned=scanned_names,
+                contributed=set(scanned_names),
+                truncated=recents_truncated,
+                usage=profile_usage,
+                messaging_total=int(msg_res.get("total") or len(msg_res["sessions"])),
+            )
     targets = _profile_targets("GET /api/profiles/sessions/sidebar")
 
     recents_scope = (recents_profile or "all").strip() or "all"
@@ -812,8 +952,13 @@ def _profile_project_tree(gateway_server, name, home, failed, preview_limit, ses
                 return gateway_server.project_tree_rows(db, session_limit)
         return _read_profile_db(name, home, failed, read)
 
-    with _PROJECT_TREE_SCAN_LOCK:
-        rows = _PROJECT_TREE_SCAN_CACHE.read(home, key, scan, clone=_clone_tree_rows)
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+
+    if is_aurora_primary_enabled():
+        rows = scan()
+    else:
+        with _PROJECT_TREE_SCAN_LOCK:
+            rows = _PROJECT_TREE_SCAN_CACHE.read(home, key, scan, clone=_clone_tree_rows)
     if rows is None:  # no state.db yet (an empty tree), or the read failed (``failed`` says so)
         return None
     try:

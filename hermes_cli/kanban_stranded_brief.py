@@ -48,6 +48,93 @@ def context(conn, row, entry):
     return summary, reason(entry), source is not None
 
 
+_STOP_ON_RE = re.compile(r'\[stop_on=([a-z_]+)\]')
+_SAFETY_CAUSES = frozenset({'safety_refusal', 'provider_safety_refusal'})
+_STOP_EVENT_KINDS = frozenset({
+    'decision_retained',
+    'spend_budget_triaged',
+    'scope_stopped',
+    'gave_up',
+    'safety_refused',
+    'blocked',
+})
+_RESET_EVENT_KINDS = frozenset({
+    'done',
+    'completed',
+    'replan_completed',
+    'replan_applied',
+    'replan_requested',
+    'auto_replan_requested',
+})
+
+
+def _stop_signals(conn, target_id, entry):
+    """Inspect stop_on, cause, and consecutive non-converging stop count for ``target_id``."""
+    stop_on = None
+    cause = None
+    texts = []
+    if isinstance(entry, dict):
+        p = entry.get('payload') if isinstance(entry.get('payload'), dict) else {}
+        disp = p.get('disposition') if isinstance(p.get('disposition'), dict) else {}
+        stop_on = p.get('stop_on') or disp.get('stop_on')
+        cause = p.get('cause') or disp.get('reason') or (entry.get('kind') if entry.get('kind') in ('scope_stopped', 'safety_refused') else None)
+        texts.extend(x for x in (disp.get('summary'), p.get('summary'), p.get('reason'), p.get('error')) if isinstance(x, str))
+
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(task_events)').fetchall()}
+    run_col = 'run_id' if 'run_id' in cols else 'NULL AS run_id'
+    ts_col = 'created_at' if 'created_at' in cols else 'NULL AS created_at'
+    rows = conn.execute(
+        f"SELECT id, kind, payload, {run_col}, {ts_col} FROM task_events "
+        "WHERE task_id=? ORDER BY id DESC LIMIT 100",
+        (target_id,),
+    ).fetchall()
+    episodes = []
+    seen = set()
+    last_ts = None
+    for row in rows:
+        eid, kind, raw, run_id, ts = row[0], row[1], row[2], row[3], row[4]
+        if kind in _RESET_EVENT_KINDS:
+            break
+        if kind not in _STOP_EVENT_KINDS:
+            continue
+        p = _data(raw)
+        disp = p.get('disposition') if isinstance(p.get('disposition'), dict) else {}
+        if not stop_on:
+            stop_on = p.get('stop_on') or disp.get('stop_on')
+        if not cause:
+            cause = p.get('cause') or disp.get('reason') or (kind if kind in ('scope_stopped', 'safety_refused') else None)
+        if len(episodes) == 0:
+            texts.extend(x for x in (disp.get('summary'), p.get('summary'), p.get('reason'), p.get('error')) if isinstance(x, str))
+        if kind == 'blocked' and p.get('block_kind') == 'lane_gate':
+            continue
+        ep_key = p.get('episode_uid') or p.get('episode') or (f'run:{run_id}' if run_id is not None else None)
+        if ep_key:
+            if ep_key in seen:
+                continue
+            seen.add(ep_key)
+            episodes.append(ep_key)
+        else:
+            if last_ts is not None and ts is not None and abs(float(last_ts) - float(ts)) <= 5.0:
+                continue
+            episodes.append(f'event:{eid}')
+        last_ts = ts
+
+    if not stop_on:
+        for t in texts:
+            m = _STOP_ON_RE.search(t)
+            if m:
+                stop_on = m.group(1)
+                break
+            if 'needs_david_physically' in t:
+                stop_on = 'needs_david_physically'
+                break
+    return (
+        str(stop_on).strip().lower() if stop_on else None,
+        str(cause).strip().lower() if cause else None,
+        len(episodes),
+    )
+
+
 def request(conn, row, entry, age, evidence):
     from hermes_cli.kanban_spend_decision import execution_restricted, pending
     from hermes_cli.kanban_human_request import validate_human_request
@@ -60,6 +147,9 @@ def request(conn, row, entry, age, evidence):
     waiting, runs = kanban_release.held(conn, tid), kanban_release.default_runs()
     from hermes_cli.kanban_refusal_receipt import restricted as safety_restricted
     unsafe = bool(waiting) and safety_restricted(conn, waiting)
+    stop_on, cause, consecutive_stops = _stop_signals(conn, waiting or tid, entry)
+    if cause in _SAFETY_CAUSES or stop_on in _SAFETY_CAUSES:
+        unsafe = True
     # The offer is stamped on the ask below; the click releases only an ask that carries it (kanban_release.offered).
     offer = None if unsafe else kanban_release.offer(conn, tid)
     stopped = waiting if unsafe else (offer or {}).get('task')
@@ -71,10 +161,22 @@ def request(conn, row, entry, age, evidence):
         drop = ('Dismiss this decision notice; source work stays stopped with no further spend; reopen to reconsider.'
                 if administrative else
                 'Archive this card and leave its work unfinished; no further spend; reopen to reconsider.')
-        # A scope or budget stop is a pause on work that already ran, not a finding against it: finishing is the
-        # default. Only a provider safety hold keeps the cautious line.
-        recommendation = ('B - avoid authorizing more work without a bounded proposal.' if unsafe else
-                          'A - release it to finish; the stop was a scope or budget stop, not a safety hold.')
+        # Never blindly recommend Release when the stop requires David physically, hit a scope boundary,
+        # hit a provider safety refusal, or looped >= 2 consecutive non-converging stops.
+        if unsafe:
+            recommendation = 'B - avoid authorizing more work without a bounded proposal.'
+        elif stop_on == 'needs_david_physically':
+            recommendation = (
+                'B - this work needs David physically before an agent can progress; do not blindly release '
+                'another run (complete the physical step first, replan around it, or archive).'
+            )
+        elif cause == 'scope_stopped' or consecutive_stops >= 2:
+            recommendation = (
+                'B - replan with a bounded proposal or archive; releasing unchanged after a scope stop or '
+                f'{max(1, consecutive_stops)} non-converging stops is unlikely to finish.'
+            )
+        else:
+            recommendation = 'A - release it to finish; the stop was an ordinary budget pause, not a scope/physical/safety hold.'
     elif administrative:
         resume = ('Return the decision to an agent to record your direction; source work stays stopped, '
                   'with no further spend until separately authorized.')

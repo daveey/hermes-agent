@@ -237,6 +237,15 @@ class SessionCompressionMixin:
         lock that makes the host's registry claim atomic with its teardown (#54878 on the routing table)."""
         if not session_id:
             return None
+        if getattr(self, "_aurora_primary", False):
+            sess = self.get_session(session_id)
+            if not sess or sess.get("ended_at") is None:
+                return None
+            reason = sess.get("end_reason")
+            if reason in ("compression", "session_reset", "new_session"):
+                return None
+            self.reopen_session(session_id)
+            return reason or "closed"
 
         def _do(conn):
             row = conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()
@@ -681,6 +690,13 @@ class SessionCompressionMixin:
         if not session_id or not holder:
             return False
         expires_at = time.time() + ttl_seconds
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                rec = self._aurora_compression_locks.get(session_id)
+                if rec and rec.get("holder") == holder:
+                    rec["expires_at"] = expires_at
+                    return True
+                return False
         try:
             return self._write_rowcount(
                 "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",
@@ -698,6 +714,16 @@ class SessionCompressionMixin:
             return False
         now = time.time()
         expires_at = now + ttl_seconds
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                rec = self._aurora_compression_locks.get(session_id)
+                if rec and rec.get("holder") != holder:
+                    if rec.get("expires_at", 0.0) >= now and not _compression_lock_holder_process_is_dead(rec.get("holder", "")):
+                        return False
+                self._aurora_compression_locks[session_id] = {
+                    "session_id": session_id, "holder": holder, "acquired_at": now, "expires_at": expires_at,
+                }
+                return True
         def _do(conn):
             return _claim_lease_row(
                 conn, "compression_locks", "session_id", session_id, holder, now, expires_at,
@@ -717,6 +743,12 @@ class SessionCompressionMixin:
     def release_compression_lock(self, session_id: str, holder: str) -> None:
         """Release the compression lock iff we own it; idempotent when gone/reclaimed."""
         if not session_id:
+            return
+        if getattr(self, "_aurora_primary", False):
+            with self._lock:
+                rec = self._aurora_compression_locks.get(session_id)
+                if rec and rec.get("holder") == holder:
+                    self._aurora_compression_locks.pop(session_id, None)
             return
         self._write_sql_logged(
             "release_compression_lock", session_id,
@@ -754,6 +786,9 @@ class SessionCompressionMixin:
         write paths resolve it inside their own txn). Does not swallow lock errors."""
         if not session_id:
             return session_id
+        if getattr(self, "_aurora_primary", False):
+            lineage = self._resume_lineage_ids(session_id)
+            return str(lineage[0]) if lineage else session_id
         with self._read_ctx() as conn:
             return self._session_turn_lease_key_on_conn(conn, session_id)
 
@@ -770,6 +805,24 @@ class SessionCompressionMixin:
             return False
         now = time.time()
         expires_at = now + max(0.1, float(ttl_seconds))
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and rec.get("holder") != holder:
+                    if not (
+                        _compression_lock_holder_process_is_dead(rec.get("holder", ""))
+                        or lapsed_row_reclaimable(rec.get("holder", ""), rec.get("expires_at", 0.0), now)
+                    ):
+                        return False
+                self._aurora_turn_leases[conv_id] = {
+                    "conversation_id": conv_id,
+                    "holder": holder,
+                    "acquired_at": now,
+                    "expires_at": expires_at,
+                    "end_requested": False,
+                }
+                return True
         db_path = getattr(self, "db_path", None)
         def _do(conn):
             # Sweep rows that expired long ago: a holder that died without releasing leaves its row
@@ -859,6 +912,13 @@ class SessionCompressionMixin:
     def session_turn_lease_owner(self, session_id: str) -> Optional[dict[str, Any]]:
         """Inspect the actual writer at the compression root, without reclaiming its row."""
         from hermes_state import _compression_lock_holder_process_is_dead
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if not rec or _compression_lock_holder_process_is_dead(rec.get("holder", "")):
+                    return None
+                return dict(rec)
         with self._read_ctx() as conn:
             row = conn.execute(
                 "SELECT * FROM session_turn_leases WHERE conversation_id = ?",
@@ -876,6 +936,15 @@ class SessionCompressionMixin:
         True when recorded. One request per conversation (a later one replaces it)."""
         if not session_id or not holder:
             return False
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and rec.get("holder") == holder:
+                    rec["end_requested"] = True
+                    rec["end_reason"] = str(reason or "")[:200]
+                    return True
+                return False
 
         def _do(conn):
             key = self._session_turn_lease_key_on_conn(conn, session_id)
@@ -889,6 +958,11 @@ class SessionCompressionMixin:
         """Whether an end request names ``holder`` for this session. A store without the table answers False."""
         if not session_id or not holder:
             return False
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                return bool(rec and rec.get("holder") == holder and rec.get("end_requested"))
         try:
             with self._read_ctx() as conn:
                 row = conn.execute(
@@ -902,6 +976,13 @@ class SessionCompressionMixin:
         """Committed ``expires_at`` of ``holder``'s turn lease, or None when it does not hold it."""
         if not session_id or not holder:
             return None
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and rec.get("holder") == holder:
+                    return float(rec.get("expires_at") or 0.0)
+                return None
         with self._read_ctx() as conn:
             row = conn.execute(
                 "SELECT expires_at FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
@@ -917,6 +998,14 @@ class SessionCompressionMixin:
         if not session_id or not holder:
             return False
         expires_at = time.time() + max(0.1, float(ttl_seconds))
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and rec.get("holder") == holder:
+                    rec["expires_at"] = expires_at
+                    return True
+                return False
         def _do(conn):
             conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
             changed = conn.execute(
@@ -939,6 +1028,13 @@ class SessionCompressionMixin:
         from hermes_state import classify_persistence_error
         if not session_id or not holder:
             return
+        if getattr(self, "_aurora_primary", False):
+            conv_id = self._session_turn_lease_key(session_id)
+            with self._lock:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and rec.get("holder") == holder:
+                    self._aurora_turn_leases.pop(conv_id, None)
+            return
         db_path = getattr(self, "db_path", None)
         def _do(conn):
             conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
@@ -955,6 +1051,13 @@ class SessionCompressionMixin:
         """Current (non-expired) holder for ``session_id``, or None. Diagnostic only."""
         if not session_id:
             return None
+        if getattr(self, "_aurora_primary", False):
+            now = time.time()
+            with self._lock:
+                rec = self._aurora_compression_locks.get(session_id)
+                if rec and rec.get("expires_at", 0.0) >= now:
+                    return rec.get("holder")
+                return None
         row = self._read_one(
             "SELECT holder FROM compression_locks WHERE session_id = ? AND expires_at >= ?", (session_id, time.time()))
         return None if row is None else row[0]
@@ -966,6 +1069,8 @@ class SessionCompressionMixin:
 
         Fix for #20001.
         """
+        if getattr(self, "_aurora_primary", False):
+            return 0
         cutoff = time.time() - 604800  # 7 days
         return self._write_rowcount(
                 """
@@ -999,6 +1104,40 @@ class SessionCompressionMixin:
         written, while a stale websocket later creates a sibling that passes it). Instead exclude
         branch/delegate/tool children and prefer children that continue the chain or are still live over
         stale closed siblings such as ``ws_orphan_reap``."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            chain: list[str] = []
+            seen: set[str] = set()
+            current = session_id
+            while current and current not in seen and len(chain) < 100:
+                chain.append(current)
+                seen.add(current)
+                sess = self.get_session(current)
+                if not sess or sess.get("end_reason") != "compression":
+                    break
+                children = _aurora.list_child_sessions(current, profile_name=self._aurora_profile_name())
+                candidates = [
+                    c for c in children
+                    if not self._is_explicit_fork_child_row(c, include_reset=True)
+                    and not c.get("is_internal_child")
+                    and (c.get("source") or "") not in ("tool", "subagent")
+                ]
+                if not candidates:
+                    break
+                # Prefer live continuations or further-compressed continuations over stale reaped siblings.
+                candidates.sort(
+                    key=lambda c: (
+                        0 if c.get("end_reason") == "compression" else (1 if c.get("ended_at") is None else 2),
+                        -float(c.get("started_at") or 0.0),
+                    )
+                )
+                nxt = candidates[0].get("id")
+                if not nxt or nxt in seen:
+                    break
+                current = str(nxt)
+            return chain or ([session_id] if session_id else [])
+
         def step(current: str):
             with self._read_ctx() as conn:
                 return conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
@@ -1040,13 +1179,21 @@ class SessionCompressionMixin:
         seen = {root["id"]}
         current = root
         while current.get("end_reason") == "compression":
-            rows = self._read_all(
-                """
-                SELECT * FROM sessions
-                WHERE parent_session_id = ?
-                ORDER BY started_at ASC
-                """, (current["id"],))
-            next_child = next((dict(row) for row in rows if self._is_compression_child_row(dict(row))), None)
+            if getattr(self, "_aurora_primary", False):
+                from hermes_cli import aurora_sessions as _aurora
+
+                child_dicts = _aurora.list_child_sessions(
+                    current["id"], profile_name=self._aurora_profile_name()
+                )
+                next_child = next((c for c in child_dicts if self._is_compression_child_row(c)), None)
+            else:
+                rows = self._read_all(
+                    """
+                    SELECT * FROM sessions
+                    WHERE parent_session_id = ?
+                    ORDER BY started_at ASC
+                    """, (current["id"],))
+                next_child = next((dict(row) for row in rows if self._is_compression_child_row(dict(row))), None)
             if not next_child or next_child["id"] in seen:
                 break
             lineage.append(next_child["id"])

@@ -93,6 +93,8 @@ def _json(value):
 
 
 def _epoch(conn, epoch):
+    if getattr(conn, '_is_aurora_null', False):
+        return
     row = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()
     if type(epoch) is not int or row is None or row[0] != epoch:
         raise RuntimeStoreError('stale_epoch')
@@ -142,9 +144,31 @@ def _row(row):
     return result
 
 
+def _use_aurora_primary(db) -> bool:
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+
+    return bool(getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled())
+
+
+def _db_profile_name(db) -> str:
+    if db is not None and hasattr(db, "_aurora_profile_name"):
+        try:
+            return db._aurora_profile_name()
+        except Exception:
+            pass
+    return "default"
+
+
 def begin_runtime_epoch(db, *, instance_id: str) -> int:
     """Caller MUST hold the profile ownership lock, not merely an endpoint ticket."""
     _text(instance_id)
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, allocate_runtime_epoch
+
+        try:
+            return allocate_runtime_epoch(profile_name=_db_profile_name(db), instance_id=instance_id)
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
@@ -172,6 +196,21 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
     if intent not in ('queue', 'steer', 'redirect'):
         raise RuntimeStoreError('invalid_params')
     encoded = _json(payload)
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, create_admission
+
+        try:
+            return create_admission(
+                session_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                principal_id=principal_id,
+                request_id=request_id,
+                intent=intent,
+                payload=json.loads(encoded),
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     from hermes_state_terminal import retry_terminal_admission
     retired = retry_terminal_admission(db, epoch=epoch, principal_id=principal_id, session_id=session_id,
         request_id=request_id, payload=payload, intent=intent)
@@ -221,6 +260,10 @@ def find_session_admission(db, *, principal_id: str, session_id: str, request_id
 
 
 def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -> list[dict]:
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import list_admissions
+
+        return list_admissions(session_id, pending_only=pending_only)
     with db._read_ctx() as conn:
         # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
         # bound the (target, status, seq) index, so every probe scanned the session's history.
@@ -236,6 +279,15 @@ def latest_session_admission(db, *, session_id: str, accept) -> dict | None:
     """The newest admission whose payload ``accept`` takes, stopping at the first match: a restored
     lane needs only its latest envelope, not the session's whole history. One newest-first stream
     per status, merged by ``seq``, so each walks the (target, status, seq) index with no sort."""
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import list_admissions
+
+        rows = sorted(
+            list_admissions(session_id, pending_only=False),
+            key=lambda r: int(r.get("seq") or 0),
+            reverse=True,
+        )
+        return next((row for row in rows if accept(row.get("payload") or {})), None)
     sql = "SELECT * FROM session_admissions WHERE target_session_id=? AND status=? ORDER BY seq DESC"
     with db._read_ctx() as conn:
         cursors = [conn.execute(sql, (session_id, status)) for status in _ADMISSION_STATUSES]
@@ -256,6 +308,18 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
     ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing
     queued); if the head is another row by the time this write runs, nothing is claimed and False
     tells the caller to re-read and validate the row that is now first."""
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, claim_admission
+
+        try:
+            return claim_admission(
+                session_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                head_admission_id=None if head is _ANY_HEAD else head,
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         _epoch(conn, epoch)
         if _guard is not None:
@@ -297,6 +361,21 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
     not commit, may run again on SQLite retry, and raising rolls the settlement back."""
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
         raise RuntimeStoreError('invalid_params')
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+
+        try:
+            return patch_admission(
+                admission_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                status="terminal",
+                outcome=outcome,
+                expected_status="started",
+                expected_generation=generation,
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     from hermes_state_terminal import compact_result, encode_result
     def write(conn):
         _epoch(conn, epoch)
@@ -328,6 +407,20 @@ _CANCEL_QUEUED = "UPDATE session_admissions SET status='terminal',outcome='cance
 
 
 def cancel_session_input(db, *, epoch: int, admission_id: str) -> dict:
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+
+        try:
+            return patch_admission(
+                admission_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                status="terminal",
+                outcome="cancelled",
+                expected_status="queued",
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
@@ -367,6 +460,21 @@ def steer_session_input(db, *, epoch: int, admission_id: str, generation: int) -
     bound to ``generation`` in one write, only while ``generation`` is the started claim this owner
     holds, so the drain can never also claim it. ``(row, True)`` when this call committed the
     transfer, ``(row, False)`` for an exact retry of one already committed (never delivered twice)."""
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+
+        try:
+            row = patch_admission(
+                admission_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                status="terminal",
+                outcome=STEERING,
+                expected_status="queued",
+            )
+            return row, True
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
@@ -527,6 +635,13 @@ def recover_session_inputs(db, *, epoch: int) -> int:
 
     Live worker adoption remains a separate explicit operation.
     """
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, recover_runtime
+
+        try:
+            return recover_runtime(epoch=epoch, profile_name=_db_profile_name(db))
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         _epoch(conn, epoch)
         from hermes_state_update_pause import recover_checkpointed_inputs
@@ -585,15 +700,32 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
         raise RuntimeStoreError('invalid_params')
     # Snapshot caller data before waiting for the writer lock.
     payload = json.loads(_json(payload))
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, mutate_session_atomic
+
+        try:
+            return mutate_session_atomic(
+                session_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                principal_id=principal_id,
+                request_id=request_id,
+                expected_revision=expected_revision,
+                operation=operation,
+                payload=payload,
+                expected_generation=expected_generation,
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     key, digest = mutation_receipt_key(principal_id, session_id, request_id, operation=operation, payload=payload,
                                        expected_revision=expected_revision, expected_generation=expected_generation)
 
-    def write(conn) -> tuple[dict, Optional[SessionGoneEvent]]:
+    def write(conn) -> tuple[dict, Optional[SessionGoneEvent], list[dict]]:
         """The receipt result plus the on_session_delete event this commit owes (None on replay)."""
         _epoch(conn, epoch)
         replay = replay_mutation_receipt(conn, key, digest)
         if replay is not None:
-            return replay, None
+            return replay, None, []
         session = conn.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
         if session is None and operation != 'import':
             raise RuntimeStoreError('not_found')
@@ -615,7 +747,7 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
                 # The branch commit's own idle rule (queued input too), before the owner starts servers.
                 from hermes_state_mutation_guards import require_idle
                 require_idle(db, conn, list({session_id, snapshot['target']}))
-            return {'snapshot': snapshot}, None
+            return {'snapshot': snapshot}, None, []
         affected, projection = apply_action(db, conn, session_id, operation, payload, prepared=_prepared)
         event = None
         if operation == 'delete':
@@ -625,13 +757,52 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
         conn.executemany('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',
                          [(target,) for target in affected])
         updated = conn.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
+        sync_rows = []
+        if operation != 'delete':
+            sync_ids = sorted(set(affected) | ({session_id} if updated is not None else set()))
+            for target_id in sync_ids:
+                row = conn.execute('SELECT * FROM sessions WHERE id=?', (target_id,)).fetchone()
+                if row is not None:
+                    sync_rows.append(dict(row))
         result = {'session_id': session_id, 'revision': updated['runtime_revision'] if updated else expected_revision + 1,
                   'execution_generation': updated['runtime_generation'] if updated else expected_generation,
                   'operation': operation, **projection}
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _json({'digest': digest, 'result': result})))
-        return result, event
-    result, event = db._execute_write(write)
+        return result, event, sync_rows
+    result, event, sync_rows = db._execute_write(write)
+    try:
+        from hermes_cli.aurora_sessions import (
+            is_aurora_sessions_enabled,
+            sync_delete_sessions,
+            sync_upsert_session,
+        )
+        if is_aurora_sessions_enabled():
+            if operation == 'delete':
+                deleted_ids = result.get('deleted_ids') or (session_id,)
+                sync_delete_sessions(deleted_ids)
+            elif sync_rows:
+                prof = db._aurora_profile_name() if hasattr(db, '_aurora_profile_name') else 'default'
+                for r in sync_rows:
+                    sid = str(r.get('id') or '')
+                    if not sid:
+                        continue
+                    sync_upsert_session(
+                        sid,
+                        profile_name=prof,
+                        title=r.get('title'),
+                        model=r.get('model'),
+                        archived=bool(r.get('archived')),
+                        pinned=bool(r.get('pinned')),
+                        hidden=bool(r.get('hidden')),
+                        muted=bool(r.get('muted')) if 'muted' in r else False,
+                        ended_at=r.get('ended_at'),
+                        last_read_at=r.get('last_read_at'),
+                        parent_session_id=r.get('parent_session_id'),
+                        cwd=r.get('cwd'),
+                    )
+    except Exception:
+        pass
     if event is not None:
         from hermes_state_common import emit_session_deleted
         emit_session_deleted(db, event.session_ids, reason=event.reason, primary=session_id)
@@ -741,6 +912,26 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
     ``_captured=(outcome, stored_result)`` is the exact result this owner captured for the turn
     before its settlement write failed; it commits with the resolution (only for an ``unknown``
     row stamped by this same owner epoch), so the finished answer is not thrown away."""
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+
+        outcome = 'interrupted'
+        if _captured is not None:
+            cand_outcome = _captured[0]
+            if cand_outcome not in ('completed', 'interrupted', 'failed'):
+                raise RuntimeStoreError('invalid_params')
+            outcome = cand_outcome
+        try:
+            return patch_admission(
+                admission_id,
+                epoch=epoch,
+                status='terminal',
+                outcome=outcome,
+                expected_status='unknown',
+                expected_generation=generation,
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     from hermes_state_terminal import RESULT_PREFIX
     def write(conn):
         _epoch(conn, epoch)

@@ -152,11 +152,41 @@ def profile_sessions(candidates: set[str]) -> set[str]:
     (deletion is rare); an id not found is looked up again after ``_SESSION_NEGATIVE_TTL_S`` (a card can name a chat
     before its session row lands; the holder's forced renewal covers that window)."""
     from hermes_constants import get_hermes_home
+    from hermes_cli.aurora_sessions import (
+        is_aurora_primary_enabled,
+        list_sessions,
+        profile_name_for_state_path,
+    )
     from hermes_cli.kanban_session_activity import cached_ro
 
-    db = get_hermes_home() / "state.db"
     if not candidates:
         return set()
+    db = get_hermes_home() / "state.db"
+    if is_aurora_primary_enabled():
+        profile = profile_name_for_state_path(db)
+        cache_key = f"aurora:{profile}"
+        now = time.monotonic()
+        with _lock:
+            hit = _sessions_memo.get(cache_key)
+        if hit is None or now - hit[1] > _SESSION_NEGATIVE_TTL_S:
+            hit = (profile, now, frozenset(), frozenset())
+        found, checked = set(hit[2]), set(hit[3])
+        ids = sorted(set(candidates) - checked)
+        if ids:
+            try:
+                res = list_sessions(profile_name=profile, limit=5000, archived="all")
+                rows = (res or {}).get("sessions") or []
+                known = {str(r.get("id")) for r in rows if r.get("id")}
+                found.update(sid for sid in ids if sid in known)
+            except Exception:
+                return found & set(candidates)
+            checked.update(ids)
+            stats["session_reads"] += 1
+            with _lock:
+                _sessions_memo[cache_key] = (profile, hit[1], frozenset(found), frozenset(checked))
+                while len(_sessions_memo) > 64:
+                    del _sessions_memo[next(iter(_sessions_memo))]
+        return found & set(candidates)
     try:
         st = db.stat()
     except FileNotFoundError:

@@ -414,7 +414,16 @@ export function mutateSessionFenced<T>(key: string, read: () => Promise<SessionM
   })
 }
 
-function mutateSessionHttp<T>(id: string, method: 'PATCH' | 'DELETE', payload: Record<string, unknown>, profile?: ProfileScope, onSend?: () => void): Promise<T> {
+const REVISION_CONFLICT_PATTERN = /\brevision_conflict\b/
+
+function mutateSessionHttp<T>(
+  id: string,
+  method: 'PATCH' | 'DELETE',
+  payload: Record<string, unknown>,
+  profile?: ProfileScope,
+  onSend?: () => void,
+  options?: { retryRevisionConflict?: boolean }
+): Promise<T> {
   // Null is the window's v1 route (its primary, local or remote); defaulting it to
   // the registry's 'local' source would pin a remote primary's edits to this machine.
   const scope = { connectionId: getApiRequestConnection(), ...sessionScoped(profile) }
@@ -439,7 +448,7 @@ function mutateSessionHttp<T>(id: string, method: 'PATCH' | 'DELETE', payload: R
   }
 
   // A reconnect (hub restart, tunnel reset) replays the same intent with its retained identity.
-  return withSessionWriteReconnect(remainingMs => {
+  return withSessionWriteReconnect(async remainingMs => {
     const deadline = Date.now() + remainingMs
 
     const timeout = () => {
@@ -451,9 +460,35 @@ function mutateSessionHttp<T>(id: string, method: 'PATCH' | 'DELETE', payload: R
       return Math.min(30_000, remaining)
     }
 
-    return mutateSessionFenced(key,
-      () => hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}`, timeoutMs: timeout() }),
-      identity => send(identity, timeout()))
+    const readSnapshot = () =>
+      hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}`, timeoutMs: timeout() })
+
+    let firstSnapshot: SessionMutationSnapshot | null = null
+
+    try {
+      return await mutateSessionFenced(key, async () => {
+        firstSnapshot = await readSnapshot()
+
+        return firstSnapshot
+      }, identity => send(identity, timeout()))
+    } catch (error) {
+      // Commutative sidebar flag mutations (archive, pin, unread) can collide with a
+      // concurrent background update bumping runtime_revision between mutation-snapshot
+      // and PATCH. Since revision_conflict is a definitive refusal (nothing was applied
+      // and the stale identity was already dropped), re-read once and retry only if the
+      // snapshot's revision/generation actually advanced.
+      if (options?.retryRevisionConflict && firstSnapshot && REVISION_CONFLICT_PATTERN.test(String(error))) {
+        const freshSnapshot = await readSnapshot().catch(() => null)
+
+        if (freshSnapshot
+          && (freshSnapshot.runtime_revision !== firstSnapshot.runtime_revision
+            || freshSnapshot.runtime_generation !== firstSnapshot.runtime_generation)) {
+          return mutateSessionFenced(key, async () => freshSnapshot, identity => send(identity, timeout()))
+        }
+      }
+
+      throw error
+    }
   }, { label: `${method} ${id}` })
 }
 
@@ -468,15 +503,15 @@ export function setSessionArchived(id: string, archived: boolean, profile?: Prof
       ? { ...profile, profile: sessionWriteProfile(profile.profile) ?? null }
       : sessionWriteProfile(profile)
 
-  return mutateSessionHttp(id, 'PATCH', { archived, ...(archived ? { pinned: false } : {}) }, owner, onSend)
+  return mutateSessionHttp(id, 'PATCH', { archived, ...(archived ? { pinned: false } : {}) }, owner, onSend, { retryRevisionConflict: true })
 }
 
 export function setSessionPinnedRemote(id: string, pinned: boolean, profile?: string | null): Promise<{ ok: boolean }> {
-  return mutateSessionHttp(id, 'PATCH', { pinned }, sessionWriteProfile(profile))
+  return mutateSessionHttp(id, 'PATCH', { pinned }, sessionWriteProfile(profile), undefined, { retryRevisionConflict: true })
 }
 
 export function setSessionUnreadRemote(id: string, unread: boolean, profile?: string | null): Promise<{ ok: boolean }> {
-  return mutateSessionHttp(id, 'PATCH', { unread }, sessionWriteProfile(profile))
+  return mutateSessionHttp(id, 'PATCH', { unread }, sessionWriteProfile(profile), undefined, { retryRevisionConflict: true })
 }
 
 /** [daveey] Persist a ⌘B park (session-outcome contract: `POST /api/sessions/{id}/mute`). The backend stores

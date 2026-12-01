@@ -475,6 +475,8 @@ def release_handed_off_receipts(db, *, epoch):
     restores from its route like any other platform session, and move the rest of its conversation
     there with it (``hand_off_conversations``). Only receipts whose CURRENT target a messaging lane
     now holds: any other refused receipt stays as it is, logged when it is touched."""
+    if getattr(db, "_aurora_primary", False):
+        return
     from gateway.session_route_recovery import _messaging_platform
     from hermes_state_local import hand_off_conversations, moved_receipts
     from hermes_state_runtime import _epoch

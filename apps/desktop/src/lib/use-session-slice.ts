@@ -98,5 +98,7 @@ export function useStoresSelector<S>(stores: readonly ReadableStore<unknown>[], 
     [stable]
   )
 
-  return useSyncExternalStore(subscribe, () => selectRef.current())
+  const getSnapshot = () => selectRef.current()
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

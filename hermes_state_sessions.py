@@ -399,6 +399,34 @@ class SessionSessionsMixin:
         sidebar even though its transcript is intact (#99222). Stores outside the profile tree (explicit
         ``db_path`` in tests, ad-hoc copies) derive nothing and keep NULL — never guess.
         """
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            meta: dict[str, Any] = {}
+            for k, v in (
+                ("git_repo_root", git_repo_root), ("user_id", user_id), ("session_key", session_key),
+                ("chat_id", chat_id), ("chat_type", chat_type), ("thread_id", thread_id),
+                ("display_name", display_name),
+            ):
+                if v is not None:
+                    meta[k] = v
+            parsed_mc = _parse_model_config(model_config)
+            for marker in ("_delegate_from", "_branched_from", "_reset_from"):
+                if parsed_mc.get(marker) is not None:
+                    meta[marker] = parsed_mc[marker]
+            now_ts = time.time()
+            primary_upsert_session(
+                session_id,
+                parent_session_id=parent_session_id,
+                source=source,
+                profile_name=self._aurora_profile_name(profile_name),
+                model=model,
+                cwd=cwd,
+                started_at=now_ts,
+                last_activity_at=now_ts,
+                metadata=meta or None,
+            )
+            return
         from hermes_state_worker_lifecycle import insert_session_row_in_transaction
         params = dict(session_id=session_id, source=source, model=model, model_config=model_config,
                       system_prompt=system_prompt, user_id=user_id, session_key=session_key,
@@ -408,6 +436,33 @@ class SessionSessionsMixin:
                       transport_profile=transport_profile)
         self._execute_write(lambda conn: insert_session_row_in_transaction(self, conn, **params),
                             patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+        if is_aurora_sessions_enabled():
+            meta: dict[str, Any] = {}
+            for k, v in (
+                ("git_repo_root", git_repo_root), ("user_id", user_id), ("session_key", session_key),
+                ("chat_id", chat_id), ("chat_type", chat_type), ("thread_id", thread_id),
+                ("display_name", display_name),
+            ):
+                if v is not None:
+                    meta[k] = v
+            parsed_mc = _parse_model_config(model_config)
+            for marker in ("_delegate_from", "_branched_from", "_reset_from"):
+                if parsed_mc.get(marker) is not None:
+                    meta[marker] = parsed_mc[marker]
+            now_ts = time.time()
+            sync_upsert_session(
+                session_id,
+                parent_session_id=parent_session_id,
+                source=source,
+                profile_name=self._aurora_profile_name(profile_name),
+                model=model,
+                cwd=cwd,
+                started_at=now_ts,
+                last_activity_at=now_ts,
+                metadata=meta or None,
+            )
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
         """Create (upsert) a session record. Returns the session_id."""
@@ -473,10 +528,31 @@ class SessionSessionsMixin:
     def end_session(self, session_id: str, end_reason: str) -> None:
         """Mark a session ended; the first end_reason wins (a compression split must keep
         ``'compression'`` even if a stale end_session() lands later); reopen_session() to re-end."""
-        self._execute_write(lambda conn: self._end_and_bump(
+        now_ts = time.time()
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                ended_at=now_ts,
+                metadata={"end_reason": end_reason},
+            )
+            return
+        changed = self._execute_write(lambda conn: self._end_and_bump(
             conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
-            (time.time(), end_reason, session_id), session_id, end_reason,
+            (now_ts, end_reason, session_id), session_id, end_reason,
         ))
+        if changed:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+            if is_aurora_sessions_enabled():
+                sync_upsert_session(
+                    session_id,
+                    profile_name=self._aurora_profile_name(),
+                    ended_at=now_ts,
+                    metadata={"end_reason": end_reason},
+                )
 
     def _end_and_bump(self, conn, sql: str, params: tuple, session_id: str, reason: str) -> int:
         """Run an end-stamp UPDATE; only a boundary this call actually wrote advances the
@@ -509,6 +585,8 @@ class SessionSessionsMixin:
         after a restart the marked row would otherwise stay active and visible on every
         mount until the next send. Idempotent; returns the number of rows retired.
         """
+        if getattr(self, "_aurora_primary", False):
+            return 0
         return self._execute_write(
             lambda conn: self._retire_undrained_queue_rows_conn(conn, session_id))
 
@@ -517,7 +595,26 @@ class SessionSessionsMixin:
         children, skipping explicit fork/delegate provenance and children that predate the parent itself.
         The guard compares against the parent's started_at, not its current ended_at: a parent that was
         reopened and re-ended later still owns reset children from its earlier boundaries."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                clear_ended_at=True,
+                last_activity_at=time.time(),
+            )
+            return
         self._execute_write(lambda conn: self._reopen_session_conn(conn, session_id))
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+        if is_aurora_sessions_enabled():
+            sync_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                clear_ended_at=True,
+                last_activity_at=time.time(),
+            )
 
     def _reopen_session_conn(self, conn, session_id: str) -> None:
         """Reopen on the caller's transaction, preserving queue and lineage invariants."""
@@ -583,6 +680,17 @@ class SessionSessionsMixin:
             return None
         branch = (git_branch or "").strip()
         repo_root = (git_repo_root or "").strip()
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                cwd=cwd,
+                git_branch=branch or None,
+                metadata={"git_repo_root": repo_root} if repo_root else None,
+            )
+            return 1
         def _do(conn):
             current = conn.execute("SELECT cwd FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if current is None:
@@ -602,7 +710,19 @@ class SessionSessionsMixin:
                 "SELECT git_metadata_generation FROM sessions WHERE id = ?", (session_id,),
             ).fetchone()
             return None if row is None else int(row[0])
-        return self._execute_write(_do)
+        gen = self._execute_write(_do)
+        if gen is not None:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+            if is_aurora_sessions_enabled():
+                sync_upsert_session(
+                    session_id,
+                    profile_name=self._aurora_profile_name(),
+                    cwd=cwd,
+                    git_branch=branch or None,
+                    metadata={"git_repo_root": repo_root} if repo_root else None,
+                )
+        return gen
 
     def publish_session_git_metadata(
         self, session_id: str, cwd: str, generation: int, git_branch: Optional[str] = None,
@@ -619,6 +739,18 @@ class SessionSessionsMixin:
         ]
         if not fields:
             return False
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            kwargs = dict(fields)
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                cwd=cwd,
+                git_branch=kwargs.get("git_branch"),
+                metadata={"git_repo_root": kwargs["git_repo_root"]} if "git_repo_root" in kwargs else None,
+            )
+            return True
         return self._write_rowcount(
             f"UPDATE sessions SET {', '.join(f'{col} = ?' for col, _ in fields)} "
             "WHERE id = ? AND cwd = ? AND git_metadata_generation = ?",
@@ -627,6 +759,8 @@ class SessionSessionsMixin:
 
     def backfill_repo_roots(self, cwd_to_root: dict[str, str]) -> None:
         """Backfill git repo roots for cwds without one; never clobbers a recorded root."""
+        if getattr(self, "_aurora_primary", False):
+            return
         pairs = [(root, cwd) for cwd, root in cwd_to_root.items() if root and cwd]
         if pairs:
             self._write_sql(
@@ -648,6 +782,19 @@ class SessionSessionsMixin:
         if not session_id:
             return
         when = float(ts if ts is not None else time.time())
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                last_activity_at=when,
+                metadata={
+                    "last_activity_description": bound_activity_description(description),
+                    "last_activity_provenance": normalize_activity_provenance(provenance).value,
+                },
+            )
+            return
         self._write_sql(
             "UPDATE sessions SET last_activity_at = ?, "
             "last_activity_description = ?, last_activity_provenance = ? "
@@ -658,6 +805,18 @@ class SessionSessionsMixin:
             ),
             patience_s=self._ACTIVITY_WRITE_PATIENCE_S,
         )
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+        if is_aurora_sessions_enabled():
+            sync_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                last_activity_at=when,
+                metadata={
+                    "last_activity_description": bound_activity_description(description),
+                    "last_activity_provenance": normalize_activity_provenance(provenance).value,
+                },
+            )
 
     # Observation-only write: never let it ride the full routine write-patience budget (#76354 review S1).
     # Under contention a heartbeat that waits ~20s would delay the response-critical path it is merely
@@ -693,6 +852,16 @@ class SessionSessionsMixin:
         self, session_id: str, model_config_json: str, model: Optional[str] = None,
     ) -> None:
         """Update model_config and (COALESCE) optionally model."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                model=model,
+                metadata={"model_config": model_config_json},
+            )
+            return
         self.flush_token_counts()  # barrier against queued token deltas — see update_session_model
         self._write_sql(
             "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
@@ -701,6 +870,15 @@ class SessionSessionsMixin:
 
     def update_system_prompt(self, session_id: str, system_prompt: Optional[str]) -> None:
         """Store the full assembled system prompt snapshot."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                metadata={"system_prompt": system_prompt},
+            )
+            return
         def _do(conn):
             conn.execute(
                 "UPDATE sessions SET system_prompt_hash = ?, system_prompt = NULL WHERE id = ?",
@@ -714,6 +892,15 @@ class SessionSessionsMixin:
         same bytes; ``None`` clears. The array repeats across sessions like a system prompt does, so it
         is stored in the same content-addressed ``system_prompts`` table and the column holds its hash
         (legacy rows: an inline JSON name list); ``get_session`` resolves either."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                metadata={"tool_names": pin},
+            )
+            return
         payload = json.dumps(pin) if pin is not None else None
         def _do(conn):
             conn.execute("UPDATE sessions SET tool_names = ? WHERE id = ?",
@@ -738,6 +925,16 @@ class SessionSessionsMixin:
         or resume sends the new provider's model to the old host. Callers without provider knowledge
         leave the stored route untouched.
         """
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                model=model or None,
+                metadata={"billing_provider": provider, "model_provider": provider} if provider else None,
+            )
+            return
         # Flush first: a still-queued pre-switch delta applied after this UPDATE would trip the
         # first_accounted_route overwrite and resurrect the old route.
         self.flush_token_counts()
@@ -755,6 +952,15 @@ class SessionSessionsMixin:
             session_id, patch, "UPDATE sessions SET model = ?, model_config = ? WHERE id = ?",
             lambda merged: (model, merged, session_id),
         )
+        from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+        if is_aurora_sessions_enabled():
+            sync_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                model=model or None,
+                metadata={"billing_provider": provider, "model_provider": provider} if provider else None,
+            )
 
     def _write_model_config_patch(
         self, session_id: str, patch: dict[str, Any],
@@ -763,6 +969,24 @@ class SessionSessionsMixin:
     ) -> None:
         """Merge ``patch`` into model_config then run ``sql`` with ``params(merged)`` in one write
         transaction; no-op when the row doesn't exist."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            sess = self.get_session(session_id)
+            if not sess:
+                return
+            cfg = _parse_model_config(sess.get("model_config"))
+            for key, value in patch.items():
+                if value is None:
+                    cfg.pop(key, None)
+                else:
+                    cfg[key] = value
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                metadata={"model_config": json.dumps(cfg) if cfg else None},
+            )
+            return
         def _do(conn):
             merged = self._merge_model_config_json(conn, session_id, patch)
             if merged is _MODEL_CONFIG_ROW_MISSING:
@@ -798,6 +1022,17 @@ class SessionSessionsMixin:
 
     def seed_session_model_config(self, session_id: str, defaults: dict[str, Any]) -> None:
         """Add the ``defaults`` keys the row's model_config lacks, atomically (existing keys win)."""
+        if getattr(self, "_aurora_primary", False):
+            if not session_id or not defaults:
+                return
+            sess = self.get_session(session_id)
+            if not sess:
+                return
+            cfg = _parse_model_config(sess.get("model_config"))
+            patch = {k: v for k, v in defaults.items() if k not in cfg and v is not None}
+            if patch:
+                self._write_model_config_patch(session_id, patch)
+            return
         from hermes_state_sessions_model_config import seed_session_model_config
         seed_session_model_config(self, session_id, defaults)
 
@@ -809,11 +1044,37 @@ class SessionSessionsMixin:
     def update_conversation_model_config_value(self, session_id: str, key: str,
                                                update: Callable[[Any], Any]) -> Optional[str]:
         """Write ``update(value)`` of a conversation-wide key at the compression tip (one transaction)."""
+        if getattr(self, "_aurora_primary", False):
+            tip = self.get_compression_tip(session_id) or session_id
+            sess = self.get_session(tip)
+            if not sess:
+                return None
+            cfg = _parse_model_config(sess.get("model_config"))
+            new_val = update(cfg.get(key))
+            self._write_model_config_patch(tip, {key: new_val})
+            return tip
         from hermes_state_sessions_model_config import update_conversation_model_config_value
         return update_conversation_model_config_value(self, session_id, key, update)
 
     def session_ids_with_model_config_key(self, key: str) -> list[str]:
         """Ids of the sessions whose model_config carries ``key``, newest first."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            res = _aurora.list_sessions(
+                profile_name=self._aurora_profile_name(),
+                archived="include",
+                include_hidden=True,
+                include_pinned=False,
+                include_children=True,
+                order="created",
+                limit=500,
+                full=True,
+            )
+            return [
+                r["id"] for r in (res.get("sessions") or ())
+                if key in _parse_model_config(r.get("model_config"))
+            ]
         from hermes_state_sessions_model_config import session_ids_with_model_config_key
         return session_ids_with_model_config_key(self, key)
 
@@ -850,6 +1111,10 @@ class SessionSessionsMixin:
 
     def get_session(self, session_id: str) -> Optional[dict[str, Any]]:
         """Get a session by ID (drains queued token deltas first so cost readers see exact totals)."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions
+
+            return aurora_sessions.get_session(session_id, profile_name=self._aurora_profile_name())
         self.flush_for_read()
         row = self._read_one(
             "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
@@ -862,6 +1127,8 @@ class SessionSessionsMixin:
 
     def get_session_list_row(self, session_id: str) -> Optional[dict[str, Any]]:
         """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
+        if getattr(self, "_aurora_primary", False):
+            return self.get_session(session_id)
         row = self._read_one(
             "SELECT id, source, title, started_at, ended_at, message_count, model, hidden, archived "
             "FROM sessions WHERE id = ?",
@@ -876,6 +1143,17 @@ class SessionSessionsMixin:
         highest ``api_call_count`` forever, and /status and /usage would keep calling it current.
         ``rowid DESC`` breaks same-timestamp ties toward the route that first appeared later; without
         it SQLite's temp-sort order is unspecified and the retired route can win."""
+        if getattr(self, "_aurora_primary", False):
+            sess = self.get_session(session_id)
+            if not sess or not sess.get("model"):
+                return None
+            return {
+                "model": sess.get("model"),
+                "billing_provider": sess.get("billing_provider") or sess.get("model_provider") or "",
+                "billing_base_url": None,
+                "billing_mode": None,
+                "api_call_count": 0,
+            }
         self.flush_for_read()
         row = self._read_one(
             """SELECT model, billing_provider, billing_base_url, billing_mode,
@@ -893,6 +1171,9 @@ class SessionSessionsMixin:
 
     def resolve_session_id(self, session_id_or_prefix: str) -> Optional[str]:
         """Exact id, else the single unambiguous prefix match, else None."""
+        if getattr(self, "_aurora_primary", False):
+            row = self.get_session(session_id_or_prefix)
+            return row["id"] if row else None
         exact = self.get_session(session_id_or_prefix)
         if exact:
             return exact["id"]
@@ -912,6 +1193,8 @@ class SessionSessionsMixin:
         — every pre-campaign session becomes unresumable after upgrade (#94724, field report).
         """
         stamp = (profile_name or "").strip()
+        if getattr(self, "_aurora_primary", False):
+            return 0
         if not stamp:
             return 0
         return int(self._write_rowcount(
@@ -945,10 +1228,42 @@ class SessionSessionsMixin:
         """Set one ``sessions`` column across a whole compression lineage: Desktop projects roots
         forward to their tip, so updating only the tip would let the root resurrect it on refresh.
         *extra_set_sql* (trusted literal, ``, col = expr``) rides the same UPDATE."""
-        return bool(self._execute_write(
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            patch: dict[str, Any] = {}
+            if column in ("archived", "pinned", "hidden", "muted"):
+                patch[column] = bool(value)
+            elif column == "last_read_at":
+                if value is None:
+                    patch["clear_last_read_at"] = True
+                else:
+                    patch["last_read_at"] = float(value)
+            if not patch:
+                return False
+            primary_upsert_session(session_id, profile_name=self._aurora_profile_name(), **patch)
+            return True
+        ids = self._execute_write(
             lambda conn: self._set_lineage_column_in_transaction(
                 conn, column, session_id, value, extra_set_sql=extra_set_sql)
-        ))
+        )
+        if ids:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+            if is_aurora_sessions_enabled():
+                patch: dict[str, Any] = {}
+                if column in ("archived", "pinned", "hidden", "muted"):
+                    patch[column] = bool(value)
+                elif column == "last_read_at":
+                    if value is None:
+                        patch["clear_last_read_at"] = True
+                    else:
+                        patch["last_read_at"] = float(value)
+                if patch:
+                    prof = self._aurora_profile_name()
+                    for sid in ids:
+                        sync_upsert_session(str(sid), profile_name=prof, **patch)
+        return bool(ids)
 
     def _set_lineage_column_in_transaction(self, conn, column: str, session_id: str, value: Any, *,
                                            extra_set_sql: str = ""):
@@ -975,6 +1290,15 @@ class SessionSessionsMixin:
         ``notify=False`` is for housekeeping that hides a row whose session lives on elsewhere.
         Archiving the canonical Bot Chat retires its name in the same write
         (:meth:`_retire_canonical_bot_chat_in_transaction`)."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                archived=bool(archived),
+            )
+            return True
         def _do(conn):
             row = conn.execute("SELECT archived FROM sessions WHERE id = ?", (session_id,)).fetchone()
             ids = self._set_lineage_column_in_transaction(
@@ -983,6 +1307,13 @@ class SessionSessionsMixin:
                 self._retire_canonical_bot_chat_in_transaction(conn, session_id)
             return ids, bool(archived and ids and row is not None and not row[0])
         ids, newly_archived = self._execute_write(_do)
+        if ids:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+
+            if is_aurora_sessions_enabled():
+                prof = self._aurora_profile_name()
+                for sid in ids:
+                    sync_upsert_session(str(sid), profile_name=prof, archived=bool(archived))
         if newly_archived and notify:
             emit_session_deleted(self, ids, reason="archive", primary=session_id)
         return bool(ids)
@@ -1056,6 +1387,9 @@ class SessionSessionsMixin:
             return False
         # Clear the accidental end stamp, or a LATER deliberate archive (which never
         # writes end_reason) would auto-resurrect on the next lookup.
+        if getattr(self, "_aurora_primary", False):
+            self.reopen_session(tip["id"])
+            return True
         self._write_sql(
             "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?", (tip["id"],),
         )
@@ -1341,6 +1675,28 @@ class SessionSessionsMixin:
 
         Storage interface: port as ``list_sessions_rich`` (``workspace_key`` is ``session.list``'s
         ``workspace`` filter)."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions
+
+            archived_mode = "only" if archived_only else ("include" if include_archived else "exclude")
+            res = aurora_sessions.list_sessions(
+                profile_name=self._aurora_profile_name(),
+                archived=archived_mode,
+                order="last_activity" if order_by_last_active else "created",
+                offset=offset,
+                limit=limit,
+                min_messages=max(0, int(min_message_count or 0)),
+                source=source,
+                sources=sources,
+                exclude_sources=exclude_sources,
+                cwd_prefix=cwd_prefix,
+                include_hidden=include_hidden,
+                include_pinned=include_pinned,
+                include_children=include_children,
+                include_subagents=include_subagents,
+                full=not compact_rows,
+            )
+            return res["sessions"]
         self.flush_for_read()  # rows carry token/cost totals
         where_clauses, params = _session_filter_where(
             exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
@@ -1491,6 +1847,14 @@ class SessionSessionsMixin:
             return [session_id]
         chain: list[str] = []
         current = session_id
+        if getattr(self, "_aurora_primary", False):
+            while current and current not in chain and len(chain) < 100:
+                chain.append(current)
+                row = self.get_session(current)
+                if row is None:
+                    break
+                current = row.get("parent_session_id")
+            return list(reversed(chain)) or [session_id]
         with self._read_ctx() as conn:
             while current and current not in chain and len(chain) < 100:
                 chain.append(current)
@@ -1511,6 +1875,22 @@ class SessionSessionsMixin:
         so ``hermes -c``/``--resume`` picks its last session. ``source`` may be one label or several.
         ``local_created_sources`` restricts ``source='local'`` rows before LIMIT/OFFSET, and
         ``skip_launch_stubs`` drops empty launch stubs (launch_stub_filter_sql) before it too."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            sources_list = [source] if isinstance(source, str) else (list(source) if source else None)
+            res = _aurora.list_sessions(
+                profile_name=self._aurora_profile_name(),
+                archived="exclude",
+                order="last_activity",
+                sources=sources_list,
+                cwd_prefix=workspace_key,
+                min_messages=1 if skip_launch_stubs else 0,
+                offset=offset,
+                limit=limit,
+                include_pinned=False,
+            )
+            return list(res.get("sessions") or [])
         where_clauses = [launch_stub_filter_sql(self)] if skip_launch_stubs else []
         params: list = []
         if source:
@@ -1539,6 +1919,24 @@ class SessionSessionsMixin:
         exclude_source_pairs: list[tuple[str, str]] | None = None,
     ) -> int:
         """Count sessions with list_sessions_rich's filters so a paired "load more" total matches."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions
+
+            archived_mode = "only" if archived_only else ("include" if include_archived else "exclude")
+            res = aurora_sessions.list_sessions(
+                profile_name=self._aurora_profile_name(),
+                archived=archived_mode,
+                offset=0,
+                limit=0,
+                min_messages=max(0, int(min_message_count or 0)),
+                source=source,
+                sources=sources,
+                exclude_sources=exclude_sources,
+                cwd_prefix=cwd_prefix,
+                include_children=not exclude_children,
+                include_subagents=include_subagents,
+            )
+            return int(res["total"])
         where_clauses, params = _session_filter_where(
             exclude_children=exclude_children, source=source, sources=sources,
             exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
@@ -1555,6 +1953,18 @@ class SessionSessionsMixin:
 
     def session_count_ge(self, n: int = 1) -> bool:
         """At least N sessions exist (archived included); LIMIT short-circuits session_count()'s scan."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            res = _aurora.list_sessions(
+                profile_name=self._aurora_profile_name(),
+                archived="include",
+                include_hidden=True,
+                include_pinned=False,
+                include_children=True,
+                limit=max(1, int(n)),
+            )
+            return int(res.get("total") or len(res.get("sessions") or ())) >= n
         return len(self._read_all("SELECT 1 FROM sessions LIMIT ?", (n,))) >= n
 
     def session_count_by_source(
@@ -1562,6 +1972,11 @@ class SessionSessionsMixin:
         exclude_children: bool = False,
     ) -> dict[str, int]:
         """``{source: count}`` via one GROUP BY; ``exclude_children`` mirrors listing visibility."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            stats = _aurora.get_session_stats(profile_name=self._aurora_profile_name())
+            return {str(k): int(v) for k, v in (stats.get("by_source") or {}).items()}
         where_clauses, params = _session_filter_where(
             exclude_children=exclude_children, archived_only=archived_only,
             include_archived=include_archived,
@@ -1687,6 +2102,10 @@ class SessionSessionsMixin:
         through :meth:`delete_sessions` keeps the chain-aware guard/counting semantics in one
         place; its return value counts the *requested* ids that existed, so ``> 0`` is exactly
         "the session was found"."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_delete_session
+
+            return primary_delete_session(session_id)
         if include_compression_chain:
             return self.delete_sessions(
                 [session_id], sessions_dir=sessions_dir,
@@ -1730,6 +2149,9 @@ class SessionSessionsMixin:
             return True
         deleted = self._execute_write(_do)
         if deleted:
+            from hermes_cli.aurora_sessions import sync_delete_sessions
+
+            sync_delete_sessions(removed_ids)
             emit_session_deleted(self, removed_ids, reason="delete", primary=session_id, sessions_dir=sessions_dir)
         from hermes_state_media import collect_retired_media
         collect_retired_media(self)
@@ -1742,6 +2164,8 @@ class SessionSessionsMixin:
         compensation): remove it WITHOUT the retirement fence so the id can be lazily recreated.
         A row with any admission or worker receipt is a real session and takes the fenced
         :meth:`delete_session` path instead."""
+        if getattr(self, "_aurora_primary", False):
+            return self.delete_session(session_id)
         def _do(conn):
             if conn.execute(
                 "SELECT 1 FROM session_admissions WHERE target_session_id=? UNION ALL "
@@ -1761,6 +2185,15 @@ class SessionSessionsMixin:
         or compression lock is never a candidate: the emptiness predicate reads committed state, so a
         row whose first turn is already leased but not yet flushed would be deleted mid-turn
         (#123583). A guarded row is simply not deleted (returns ``False``), like any non-empty row."""
+        if getattr(self, "_aurora_primary", False):
+            sess = self.get_session(session_id)
+            if not sess or sess.get("title") or int(sess.get("message_count") or 0) > 0:
+                return False
+            from hermes_cli import aurora_sessions as _aurora
+
+            if _aurora.list_child_sessions(session_id, profile_name=self._aurora_profile_name(), limit=1):
+                return False
+            return self.delete_session(session_id, sessions_dir=sessions_dir)
         def _do(conn):
             from hermes_state_local import owned_lineage_ids
             if self._guarded_ids(conn, [session_id]) or owned_lineage_ids(conn, session_id) != [session_id]:
@@ -1792,6 +2225,9 @@ class SessionSessionsMixin:
             return True
         deleted = self._execute_write(_do)
         if deleted:
+            from hermes_cli.aurora_sessions import sync_delete_session
+
+            sync_delete_session(session_id)
             emit_session_deleted(self, [session_id], reason="empty_sweep", sessions_dir=sessions_dir)
         from hermes_state_media import collect_retired_media
         collect_retired_media(self)
@@ -1818,6 +2254,10 @@ class SessionSessionsMixin:
         unique_ids = list({sid for sid in session_ids or () if isinstance(sid, str) and sid})
         if not unique_ids:
             return 0
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_delete_session
+
+            return sum(1 for sid in unique_ids if primary_delete_session(sid))
         removed_ids: list[str] = []
         def _do(conn):
             existing = [row["id"] for chunk in _id_chunks(unique_ids) for row in conn.execute(
@@ -1881,6 +2321,9 @@ class SessionSessionsMixin:
             return len(existing)
         count = self._execute_write(_do)
         if count:
+            from hermes_cli.aurora_sessions import sync_delete_sessions
+
+            sync_delete_sessions(removed_ids)
             emit_session_deleted(self, removed_ids, reason="delete", primary=unique_ids[0] if len(unique_ids) == 1 else None,
                                  sessions_dir=sessions_dir)
         from hermes_state_media import collect_retired_media
@@ -1900,11 +2343,19 @@ class SessionSessionsMixin:
 
     def count_empty_sessions(self) -> int:
         """Count of empty, ended, non-archived sessions; ended_at guards a fresh session's first message."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            return _aurora.count_empty_sessions(profile_name=self._aurora_profile_name())
         return self._read_one(f"SELECT COUNT(*) FROM sessions WHERE {self._EMPTY_SESSION_WHERE}")[0]
 
     def delete_empty_sessions(self, sessions_dir: Optional[Path] = None) -> int:
         """Delete every empty, ended, non-archived session in one transaction, orphaning (not cascading)
         children; transcript files are swept too."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            return _aurora.delete_empty_sessions(profile_name=self._aurora_profile_name())
         removed_ids: list[str] = []
         def _do(conn):
             session_ids = {row["id"] for row in conn.execute(
@@ -1926,6 +2377,9 @@ class SessionSessionsMixin:
             return len(session_ids)
         count = self._execute_write(_do)
         if count:
+            from hermes_cli.aurora_sessions import sync_delete_sessions
+
+            sync_delete_sessions(removed_ids)
             emit_session_deleted(self, removed_ids, reason="empty_sweep", sessions_dir=sessions_dir)
         from hermes_state_media import collect_retired_media
         collect_retired_media(self)

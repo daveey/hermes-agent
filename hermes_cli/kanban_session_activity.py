@@ -1066,19 +1066,24 @@ def _project_remote_links() -> list[dict[str, Any]]:
     # A receipt proves its original and accepted tip aliases. Other aliases
     # require the canonical compression predicate in this origin's state DB.
     # Never lend current-origin provenance to historical cached associations.
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     from hermes_cli.kanban_origin_adapter import _resolve_session
 
     tips: dict[str, str | None] = {}
     state_db = get_hermes_home() / 'state.db'
     tip_conn: list[sqlite3.Connection] = []  # one state.db connection for every lookup in this projection
+    aurora_primary = is_aurora_primary_enabled()
 
     def tip(sid: str) -> str | None:
         if sid not in tips:
             try:
-                if not tip_conn:
-                    from hermes_cli.kanban_origin import _ro
-                    tip_conn.append(_ro(state_db))
-                tips[sid] = _resolve_session(state_db, sid, tip_conn[0])
+                if aurora_primary:
+                    tips[sid] = _resolve_session(state_db, sid, None)
+                else:
+                    if not tip_conn:
+                        from hermes_cli.kanban_origin import _ro
+                        tip_conn.append(_ro(state_db))
+                    tips[sid] = _resolve_session(state_db, sid, tip_conn[0])
             except (OSError, sqlite3.Error, ValueError):
                 tips[sid] = None
         return tips[sid]
@@ -1833,6 +1838,12 @@ def annotate_kanban_activity(rows: list[dict[str, Any]], *, display: bool = Fals
     render without them."""
     if not rows:
         return rows
+    try:
+        from hermes_cli import aurora_kanban as _ak
+        if _ak.is_enabled():
+            return _ak.annotate_kanban_activity_aurora(rows)
+    except Exception:
+        _log.debug("aurora_kanban annotate_kanban_activity fallback to SQLite", exc_info=True)
     # Conservative lower bound: counts may come from the short monotonic cache.
     # Never re-date a cached zero as a new owner observation.
     observed_at = time.time() - _CACHE_TTL_S

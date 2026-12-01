@@ -139,6 +139,9 @@ class SessionStoredReadsMixin:
         tells the two apart. Re-entrant.
 
         Storage interface: port as ``read_snapshot``."""
+        if getattr(self, "_aurora_primary", False):
+            yield _ReadCheck(lambda: True, pinned=False)
+            return
         pins = _pins()
         if id(self) in pins:
             conn = pins[id(self)]
@@ -477,6 +480,27 @@ class SessionStoredReadsMixin:
         (the caller asks one more than it applies to learn whether the page was cut).
 
         Storage interface: port as ``display_rows_after``."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            data = _aurora.get_messages(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                limit=max(0, int(limit)),
+                order="oldest",
+                after_id=int(after_id),
+                include_ancestors=False,
+            )
+            sess = self.get_session(session_id)
+            rev = int(sess.get("transcript_revision") or 0) if sess else None
+            if data is None:
+                return {"anchor_found": False, "fold_conflict": False, "transcript_revision": rev, "messages": []}
+            return {
+                "anchor_found": True,
+                "fold_conflict": False,
+                "transcript_revision": rev,
+                "messages": list(data.get("messages") or []),
+            }
         from hermes_state_compaction_display import not_a_later_tool_copy_sql
         from hermes_state_messages import DISPLAY_VISIBLE_SQL
 

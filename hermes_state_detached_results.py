@@ -47,6 +47,14 @@ class SessionDetachedResultsMixin:
         if message_uid:
             msg["message_uid"] = message_uid
         stamp_message_uid(msg)
+        if getattr(self, "_aurora_primary", False):
+            return self.append_message(
+                session_id,
+                role="user",
+                content=content,
+                display_kind=display_kind,
+                message_uid=msg.get("message_uid"),
+            )
         row = self._message_row_params(session_id, "user", msg, None, time.time(), keep_reasoning=True)
 
         def _do(conn):

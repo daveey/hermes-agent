@@ -37,6 +37,46 @@ def _authorize_import(authority, actor, ref, params):
     return tuple(item['session']['id'] for item in normalized)
 
 
+def _authorize_aurora_cold_control(authority, actor, ref, operation):
+    """Authorize a cold metadata/delete control directly against Aurora primary.
+
+    Under Stage C Aurora primary (``_aurora_primary=True``), ``state_meta`` local/legacy
+    receipts live only in an ephemeral in-memory dict and ``_read_ctx()`` returns the
+    no-op null connection, so ``authority.authorize()`` cannot cold-mount pre-restart
+    sessions (returning ``storage_unavailable`` for ``local-*`` rows and ``not_found`` for
+    legacy timestamp-ID rows). Metadata and delete mutations commit atomically in Postgres
+    via ``mutate_session_atomic`` without requiring a live session mount, so authorize
+    directly against the Aurora session row.
+    """
+    from gateway.session_authorities import require_serving
+    require_serving(authority)
+    if operation in {'delete', 'archive', 'sidebar'} and 'session:read' not in actor.capabilities:
+        raise RuntimeStoreError('permission_denied')
+    row = authority.db.get_session(ref.session_id)
+    if row is None:
+        if operation == 'delete':
+            # Allow mutate_session_atomic to replay a committed delete receipt (or 404).
+            return
+        raise RuntimeStoreError('not_found')
+    own_profile = authority.db._own_profile_name() or 'default'
+    row_profile = (row.get('profile_name') or '').strip()
+    if row_profile and row_profile != own_profile:
+        raise RuntimeStoreError('profile_mismatch')
+    from gateway.owner_identity import same_owner
+    from hermes_state_local_migration import LEGACY_LOCAL_SOURCES, legacy_account_label
+    row_with_source = row if 'source' in row else {**row, 'source': None}
+    is_local_row = (
+        row.get('source') in LEGACY_LOCAL_SOURCES | {'local'}
+        or str(row.get('chat_id') or '').startswith('local-')
+        or ':local:' in str(row.get('session_key') or '')
+    )
+    user_id = row.get('user_id')
+    if (is_local_row and user_id and not legacy_account_label(row_with_source)
+            and not same_owner(user_id, actor.subject)
+            and 'session:operator' not in actor.capabilities):
+        raise RuntimeStoreError('permission_denied')
+
+
 def _authorize_control(authority, actor, ref, params, owner=None):
     """Control authorization; True when the session is cold history the write must claim. *owner* is
     ``_owner_ref``'s answer when the caller already resolved it (one read per mutation, not two)."""
@@ -50,6 +90,12 @@ def _authorize_control(authority, actor, ref, params, owner=None):
     # transaction still verifies the entire digest and current epoch.
     if not has_mutation_receipt(authority.db, actor.subject, ref.session_id, params['request_id']):
         ref = owner or _owner_ref(authority, ref, params)
+        operation = params.get('operation')
+        if (getattr(authority.db, '_aurora_primary', False)
+                and ref.session_id not in authority.sessions
+                and operation in _OWNER_AUTHORIZED):
+            _authorize_aurora_cold_control(authority, actor, ref, operation)
+            return False
         if ref.session_id not in authority.sessions:
             from hermes_state_mutation_binding import authorize_history
             with authority.db._read_ctx() as conn:
@@ -57,7 +103,6 @@ def _authorize_control(authority, actor, ref, params, owner=None):
                 require_history_claim(authority, conn, actor, ref.session_id)
                 cold_history = authorize_history(conn, actor, ref.session_id)
         if not cold_history:
-            operation = params.get('operation')
             if operation in {'delete', 'archive', 'sidebar'}:
                 # The read gate mounts a cold row first, so the checks below see what it is.
                 authority.authorize(actor, ref, 'session:read')

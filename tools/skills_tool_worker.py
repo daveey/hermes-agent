@@ -74,6 +74,25 @@ def _run_in_content(content: str, section: str) -> list[str]:
             for index, _ in matches]
 
 
+def _subordinate_heading_content(content: str, section: str) -> list[str]:
+    """Resolve subordinate Markdown headings (e.g. ### Rules) when no peer heading matches."""
+    lines = content.splitlines(keepends=True)
+    headings = []
+    for index, line in _visible_lines(lines):
+        if match := re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line):
+            headings.append((index, len(match[1]), match[2]))
+    key = section.casefold()
+    matches = [(pos, index, depth, title) for pos, (index, depth, title) in enumerate(headings)
+               if title.casefold() == key]
+    if len(matches) > 1:
+        raise ValueError(f'Ambiguous section {section!r}; matching headings: {[t for _, _, _, t in matches]}')
+    out = []
+    for pos, index, depth, _ in matches:
+        end = next((idx for idx, d, _ in headings[pos + 1:] if d <= depth), len(lines))
+        out.append(''.join(lines[index:end]))
+    return out
+
+
 def select_content(content: str, section: str | None = None) -> tuple[str, list[str]]:
     intro, parts = _sections(content)
     titles = [title for title, _ in parts]
@@ -81,6 +100,8 @@ def select_content(content: str, section: str | None = None) -> tuple[str, list[
         if section == '*':
             return content, titles
         selected = [text for title, text in parts if title.casefold() == section.casefold()]
+        if not selected:
+            selected = _subordinate_heading_content(content, section)
         if not selected:
             selected = _run_in_content(content, section)
         if not selected:

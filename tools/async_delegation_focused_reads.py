@@ -33,6 +33,13 @@ def failure_rows(path, selectors, limit):
     BEFORE querying so a concurrent commit cannot certify older rows as current.
     Bound both connections and scope entries; expiry never relies on a cache TTL.
     """
+    from pathlib import Path
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    path = Path(path)
+    if is_aurora_primary_enabled() and path.name == 'state.db':
+        path = path.with_name('async-delegations.db')
+        if not path.exists():
+            return ()
     readers = getattr(_readers, 'entries', None)
     if readers is None:
         readers = _readers.entries = OrderedDict()

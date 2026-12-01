@@ -105,6 +105,8 @@ def _visible(*, to_env_worker: bool) -> bool:
     (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
     if _is_delegated_child_context():
         return False
+    if os.environ.get("HERMES_AURORA_KANBAN") == "1" and os.environ.get("HERMES_CONTROL_PLANE_CARD_ID"):
+        return True
     if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker():
         return to_env_worker
     # [daveey] A session started for a chat on another gateway (``hermes chat --origin-session``) exists to
@@ -213,6 +215,10 @@ def _kanban_handler(tool_name: str, *, classify_rejections: bool = False) -> Cal
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(args: dict, **kw) -> str:
+            from hermes_cli import aurora_kanban as _ak
+            _aurora_res = _ak.try_tool_dispatch(tool_name, args)
+            if _aurora_res is not None:
+                return _aurora_res
             try:
                 # Reject typos before a handoff can succeed without its artifacts.
                 properties = registry.get_schema(tool_name)["parameters"]["properties"]

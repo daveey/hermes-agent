@@ -52,7 +52,8 @@ class ProfileSessionScanCache:
     def read(self, home, key, scan, clone=copy.deepcopy):
         """``scan()``, or a ``clone`` of its stored result while ``home``'s state.db has not committed since.
         ``clone`` copies everything a caller may mutate, both ways (default: a deep copy)."""
-        if home is None:
+        from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+        if home is None or is_aurora_primary_enabled():
             return scan()
         path = (Path(home) / 'state.db').absolute()
         try:

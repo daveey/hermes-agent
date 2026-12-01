@@ -189,6 +189,9 @@ def counters(root: Optional[Path] = None) -> dict:
 
 def _counters_locked(root):
     global _reader_paths
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return {}
     totals, seen = [0, 0, 0, 0], set()
     models: dict[str, list[int]] = {}
     try:
@@ -224,6 +227,9 @@ def provider_counters(root: Optional[Path] = None, *, clock: Callable[[], float]
     """``{"tokens_by_provider": {provider: [io, cache]}}`` over every ``state.db`` of this host, cached
     :data:`PROVIDER_TTL_S`; ``{}`` when any database is unreadable (a partial sum would read as a drop)."""
     global _provider_cache
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return {}
     with _lock:
         now, key = clock(), str(root)
         if _provider_cache is not None and _provider_cache[0] == key and 0 <= now - _provider_cache[1] < PROVIDER_TTL_S:

@@ -669,6 +669,9 @@ def handoff_all() -> int:
 
 def _has_journal(home: Any) -> bool:
     """Cheap read-only probe: does this profile store hold replay custody at all (never creates the tables)."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        return False
     path = Path(str(home)) / "state.db"
     if not path.is_file():
         return False
@@ -697,7 +700,8 @@ def cancel_durable(home: Any, keys: Any, through: float, *, stop: bool = False) 
                     if not entry.items:
                         _cancel_timer(entry)
                         del _entries[slot]
-    if not home or not (Path(home) / "state.db").is_file():
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if is_aurora_primary_enabled() or not home or not (Path(home) / "state.db").is_file():
         return
     try:
         from tui_gateway.automation_replay_handoff import Journal

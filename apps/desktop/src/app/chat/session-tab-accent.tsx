@@ -1,8 +1,10 @@
 import type { CSSProperties, ReactNode } from 'react'
 
-import { canonicalOutcomeStatus } from '@/lib/session-outcome'
+import { resolveOptimisticParkStatus } from '@/lib/optimistic-park-status'
 import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
+import { useFreshMuteWrite } from '@/lib/use-session-parked'
 import { useCommittedStripe } from '@/store/committed-stripe-report'
+import { useSessionNeedsYou } from '@/store/session-needs-you'
 import type { SessionInfo } from '@/types/hermes'
 
 interface SessionTabAccentProps {
@@ -15,7 +17,14 @@ interface SessionTabAccentProps {
  *  use neutral grey while non-session tabs keep the theme-primary fallback. */
 export function SessionTabAccent({ children, session, storedSessionId }: SessionTabAccentProps) {
   const id = session?.id ?? storedSessionId
-  const stripe = session?.archived ? null : canonicalOutcomeStatus(session?.outcome).stripe
+  const muteWrite = useFreshMuteWrite(session?.archived ? null : id)
+  const needsYou = useSessionNeedsYou(session?.archived ? null : session, session?.archived ? null : id)
+
+  const resolved = session?.archived
+    ? { localOverride: null, outcomePainted: false, parkPending: false, stripe: null }
+    : resolveOptimisticParkStatus(session?.outcome, muteWrite, undefined, undefined, needsYou !== null)
+
+  const stripe = resolved.stripe
   const reports = Boolean(session) && !session?.archived
 
   useCommittedStripe(
@@ -23,7 +32,8 @@ export function SessionTabAccent({ children, session, storedSessionId }: Session
     session?.outcome,
     'tab',
     stripe,
-    reports
+    reports,
+    resolved.localOverride
   )
 
   return (

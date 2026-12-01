@@ -67,7 +67,7 @@ def _run(conn, tid: str, outcome: str = "continued", *, seconds: int = 600, usag
     """One closed past run of ``tid`` (``seconds`` long), with an optional ``worker_result`` usage receipt.
     Runs are laid out back to back, ending before now, so every one is inside the read cutoff."""
     _CLOCK["t"] += seconds + 5
-    end = int(time.time()) - 400_000 + _CLOCK["t"]
+    end = int(time.time()) - 10_000_000 + _CLOCK["t"]
     with kb.write_txn(conn):
         cur = conn.execute(
             "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "

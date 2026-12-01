@@ -45,7 +45,8 @@ def notice_writer(db: Any):
 def session_store(path: Path, sid: str) -> Iterator[tuple[Optional[NoticeSessionStore], Optional[str]]]:
     """``(store, compression tip)`` for chat *sid* in the ``state.db`` at *path*; ``(None, None)`` when the file or
     the session is missing."""
-    if not path.is_file():
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if not is_aurora_primary_enabled() and not path.is_file():
         yield None, None
         return
     from hermes_state_kept_reader import read_only
@@ -66,7 +67,8 @@ def profile_store(path: Path) -> Iterator[Optional[NoticeSessionStore]]:
     """The store of a foreign profile's ``state.db`` at *path* for a notice pass: the kept read-only handle, with
     no writer open and no schema reconcile per pass; writes go through :func:`notice_writer`. ``None`` when the
     file does not exist (a pass never creates another profile's store)."""
-    if not path.is_file():
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
+    if not is_aurora_primary_enabled() and not path.is_file():
         yield None
         return
     from hermes_state_kept_reader import read_only

@@ -235,6 +235,13 @@ class SessionPortabilityMixin:
         """Distinct non-empty session cwds with usage stats, for repo discovery. Aggregates
         across ALL history; children/branches count (a worktree session is a real
         workspace signal)."""
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            return _aurora.get_distinct_session_cwds(
+                profile_name=self._aurora_profile_name(),
+                include_archived=include_archived,
+            )
         where = "cwd IS NOT NULL AND TRIM(cwd) != ''"
         if not include_archived:
             where += " AND archived = 0"

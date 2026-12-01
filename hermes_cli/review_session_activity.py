@@ -264,6 +264,28 @@ def _row_prs(rows: Iterable[dict[str, Any]]) -> dict[int, list[tuple[str, str, i
         path = _db_path(row.get("profile"))
         if path is not None:
             pending.setdefault(path, []).append((i, row, sig))
+    from hermes_cli.aurora_sessions import get_messages, is_aurora_primary_enabled
+    if is_aurora_primary_enabled():
+        for path, items in pending.items():
+            for i, row, sig in items:
+                try:
+                    last_text = ""
+                    for sid in _row_ids(row):
+                        res = get_messages(sid, limit=20)
+                        msgs = (res or {}).get("messages") or []
+                        for m in reversed(msgs):
+                            if m.get("role") == "assistant" and (m.get("content") or "").strip():
+                                last_text = str(m.get("content"))
+                                break
+                        if last_text:
+                            break
+                    keys = pr_keys(last_text)
+                except Exception:
+                    continue
+                with _lock:
+                    _msg_cache[str(row["id"])] = (sig, keys)
+                out[i] = keys
+        return out
     for path, items in pending.items():
         try:
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)

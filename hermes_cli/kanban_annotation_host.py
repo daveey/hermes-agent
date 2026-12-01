@@ -327,10 +327,13 @@ def _watch_paths(scope: tuple[str, ...]) -> tuple[list[str], list[str]]:
     memo = _paths_memo.get(scope)
     if memo is not None and 0 <= memo[0] - now <= _WATCH_PATHS_TTL_S:
         return memo[1], memo[2]
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     hub = _ksa._hub_db_path()
     dbs = ([str(hub)] if hub is not None else []) + [str(p) for p in _ksa._board_db_paths()]
     dbs += [str(p) for p in _ksa._replica_paths()]
-    dbs += [str(get_hermes_home() / "state.db"), str(_narrow._ledger_path())]
+    if not is_aurora_primary_enabled():
+        dbs.append(str(get_hermes_home() / "state.db"))
+    dbs.append(str(_narrow._ledger_path()))
     files = [str(_disk._path(scope).with_suffix(".mutation.json"))]
     while len(_paths_memo) >= 32:
         del _paths_memo[next(iter(_paths_memo))]

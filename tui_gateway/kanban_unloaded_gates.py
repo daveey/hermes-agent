@@ -287,11 +287,23 @@ def _guarantee() -> Inputs:
 
 
 def _session_empty(kind: str) -> Inputs:
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
     from hermes_cli.kanban_reader_retention import reader
     from tools.async_delegation_idle import ledger_quiet
 
     keys = []
+    aurora_primary = is_aurora_primary_enabled()
     for path in _profile_paths():
+        if aurora_primary:
+            if kind == 'delegation':
+                deleg_path = path.with_name('async-delegations.db')
+                if not deleg_path.exists():
+                    keys.append((str(path), None))
+                    continue
+                if not ledger_quiet(deleg_path):
+                    return Inputs()
+            keys.append((str(path), 'quiet'))
+            continue
         # Missing delegation ledgers do not require creation; a new file changes
         # the key. Unreadable/existing-but-incompatible stores fail open.
         if not path.exists():

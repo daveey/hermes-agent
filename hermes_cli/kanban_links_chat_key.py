@@ -150,9 +150,12 @@ def _replay(reads: ChatReads, recorded: dict[tuple, Any]) -> None:
     by_path: dict[tuple[str, str], list[str]] = {}
     for key in (*kinds["source"], *kinds["step"]):
         by_path.setdefault((key[0], key[1]), []).append(key[2])
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
     for (kind, path), sids in by_path.items():
         if kind == "source":
             _local_session_sources(sids, home=Path(path).parent)
+            continue
+        if is_aurora_primary_enabled() and is_sqlite_session_db_path(path):
             continue
         todo = [sid for sid in sids if reads.recall(("step", path, sid)) is _MISSING]
         if not todo:

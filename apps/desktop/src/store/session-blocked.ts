@@ -4,11 +4,20 @@ import { setSessionMutedRemote } from '@/hermes'
 import { translateNow } from '@/i18n'
 import { isMissingRestEndpoint } from '@/lib/gateway-rpc'
 import { Codecs, persistentAtom } from '@/lib/persisted'
+import { canonicalOutcomeStatus, isCanonicalMutedOutcome } from '@/lib/session-outcome'
+import type { SessionStatusStripe } from '@/store/session-dot-state'
 import type { SessionInfo } from '@/types/hermes'
 
 import { notifyError } from './notifications'
 import { $sessions, lineageAliases, setSessions } from './session'
-import { cacheParkRow, type MuteRow, parkLineageRows, parkRows } from './session-park-rows'
+import {
+  cacheParkRow,
+  type MuteRow,
+  parkLineageRows,
+  parkRows,
+  priorMuteStripeForAliases,
+  rememberPriorMuteStripe
+} from './session-park-rows'
 
 export { type MuteRow, resetParkRowsForTests } from './session-park-rows'
 
@@ -36,7 +45,14 @@ export const MUTE_ACK_HOLD_MS = 10 * 60_000
 export interface MuteWrite {
   acked?: boolean
   at: number
+  /** Pre-mute canonical stripe captured before parking, used when unparking before canonical clears `muted`. */
+  priorStripe?: null | SessionStatusStripe
   value: boolean
+}
+
+/** True while a ⌘B write is still inside its guard/hold window. */
+export function isFreshMuteWrite(write: MuteWrite | undefined, now: number = Date.now()): write is MuteWrite {
+  return Boolean(write && now - write.at < (write.acked ? MUTE_ACK_HOLD_MS : MUTE_WRITE_GUARD_MS))
 }
 
 /** [daveey] id → the park value we last wrote and when. Fresh entries outrank `row.muted`. */
@@ -58,11 +74,16 @@ export function rememberParkRow(row: MuteRow): void {
     const write = $muteWriteGuard.get().get(alias)
 
     // Agreement can be our optimistic setRowMuted, not a fresh backend page.
-    // Keep the original stale-page window even after an agreeing render.
+    // Keep the original stale-page window even after an agreeing render, and
+    // hold until canonical `outcome` agrees (or MUTE_ACK_HOLD_MS) so a slow hub
+    // outcome refresh cannot flash the old stripe back.
+    const outcomeAgrees =
+      row.outcome === undefined || isCanonicalMutedOutcome(row.outcome) === write?.value
+
     if (
       write?.acked &&
       Date.now() - write.at >= MUTE_WRITE_GUARD_MS &&
-      (row.muted === write.value || Date.now() - write.at >= MUTE_ACK_HOLD_MS)
+      ((row.muted === write.value && outcomeAgrees) || Date.now() - write.at >= MUTE_ACK_HOLD_MS)
     ) {
       setMuteWrite(alias, null)
     }
@@ -103,7 +124,7 @@ export function resolveSessionParked(
   write: MuteWrite | undefined,
   now: number = Date.now()
 ): boolean {
-  if (write && now - write.at < (write.acked ? MUTE_ACK_HOLD_MS : MUTE_WRITE_GUARD_MS)) {
+  if (isFreshMuteWrite(write, now)) {
     return write.value
   }
 
@@ -194,24 +215,63 @@ export async function writeSessionMuted(
 ): Promise<void> {
   const sessions = $sessions.get()
   const previous = isSessionParked(row.id, row)
+  const listed = sessions.find(entry => entry.id === row.id)
+  const outcome = row.outcome ?? listed?.outcome
+  const aliases = lineageAliases(row.id, parkLineageRows(sessions))
+  let priorStripe: null | SessionStatusStripe | undefined
 
-  setMuteWrite(row.id, { at: Date.now(), value: muted })
+  if (muted) {
+    const canonical = outcome ? canonicalOutcomeStatus(outcome) : undefined
+
+    if (canonical?.status === 'canonical' && !isCanonicalMutedOutcome(outcome)) {
+      priorStripe = canonical.stripe
+      rememberPriorMuteStripe(row.id, canonical.stripe)
+    } else {
+      priorStripe = muteWriteFor(row.id)?.priorStripe ?? priorMuteStripeForAliases(aliases)
+    }
+  } else {
+    priorStripe = muteWriteFor(row.id)?.priorStripe ?? priorMuteStripeForAliases(aliases)
+  }
+
+  const pendingWrite: MuteWrite = {
+    at: Date.now(),
+    value: muted,
+    ...(priorStripe !== undefined ? { priorStripe } : {})
+  }
+
+  setMuteWrite(row.id, pendingWrite)
   setLocalBlocked(row.id, muted, sessions)
 
   try {
     await post(row, muted)
-    setMuteWrite(row.id, { at: Date.now(), value: muted, acked: true })
+
+    if ($muteWriteGuard.get().get(row.id) === pendingWrite) {
+      setMuteWrite(row.id, {
+        acked: true,
+        at: Date.now(),
+        value: muted,
+        ...(priorStripe !== undefined ? { priorStripe } : {})
+      })
+    }
+
     setRowMuted(row.id, muted)
   } catch (error) {
+    const isLatest = $muteWriteGuard.get().get(row.id) === pendingWrite
+
     if (isMissingRestEndpoint(error)) {
       // An older backend: the local list is the only record, exactly as before this endpoint existed.
-      setMuteWrite(row.id, null)
+      if (isLatest) {
+        setMuteWrite(row.id, null)
+      }
 
       return
     }
 
-    setMuteWrite(row.id, null)
-    setLocalBlocked(row.id, previous, $sessions.get())
+    if (isLatest) {
+      setMuteWrite(row.id, null)
+      setLocalBlocked(row.id, previous, $sessions.get())
+    }
+
     notifyError(error, translateNow('sidebar.row.muteFailed'))
   }
 }

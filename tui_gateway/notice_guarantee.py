@@ -158,6 +158,8 @@ def candidates(db: Any, now: float, only: Optional[set[str]] = None) -> list[dic
     from tui_gateway.notice_candidates import rows as candidate_rows
     from tui_gateway.notice_fanout import _decode
     db = reader_of(db)  # the kept handle: a stable cache key (``notice_candidates`` keys on the reader object)
+    if getattr(db, "_aurora_primary", False):
+        return []
     # ``only`` is an indexed lookup of a few chats: the legacy form already seeks them by id.
     sql = (_CANDIDATES_SQL if only is not None else candidates_sql(db)).format(last_active=_sql_session_last_active("s"))
     if only is not None:
@@ -227,6 +229,8 @@ def _attempts(meta: Any, field: str = "attempts") -> int:
 
 
 def started_last_hour(db: Any, sid: str, now: float) -> int:
+    if getattr(db, "_aurora_primary", False):
+        return 0
     from hermes_state_sessions import _LINEAGE_CTE_SQL
     return int(db._read_one(_LINEAGE_CTE_SQL + _STARTED_SQL, (sid, sid, now - 3600.0))[0])
 

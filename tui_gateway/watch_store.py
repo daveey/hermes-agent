@@ -144,6 +144,9 @@ def observed(db_path):
     ``conn`` is autocommit; a caller wanting one snapshot over several statements wraps them in BEGIN/COMMIT and
     must not leave a transaction open. Raises OSError/sqlite3.Error when the store cannot be read; any error
     inside the block drops the connection."""
+    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
+    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
+        raise OSError(f"SQLite watch_store disabled under HERMES_AURORA_PRIMARY=1 for {db_path}")
     path = str(db_path)
     with _lock:
         transient = _transient(path)

@@ -1048,6 +1048,22 @@ def check(conn: sqlite3.Connection, args: dict, *, courier: bool, title: str, se
     distinct = [str(x) for x in (args.get("distinct_from") or [])]
     reason = str(args.get("distinct_reason") or "")
     body = str(args.get("body") or "")
+    # Exact-head PR review dedup: prevent duplicate open or already-approved review cards for the same
+    # (repo, pr, sha40) across custom/missing idempotency keys, unless caller explicitly overrides via distinct_from.
+    from hermes_cli.kanban_review_dedup import guard_duplicate_review
+    dup = guard_duplicate_review(conn, title, body)
+    if dup is not None and dup["task_id"] not in distinct:
+        return json.dumps({
+            "error": "duplicate_exact_head_review",
+            "existing_task_id": dup["task_id"],
+            "existing_status": dup["status"],
+            "reason": dup["reason"],
+            "message": (
+                f"Refused duplicate exact-head review: {dup['task_id']} ({dup['status']}) already covers "
+                f"this exact PR head ({dup['reason']}). Reuse it or pass distinct_from=[{dup['task_id']!r}] "
+                "with distinct_reason for an explicit full re-review."
+            ),
+        }), _no_override
     target_board = args.get("board") or kb.DEFAULT_BOARD
     own = bool(self_tid) and not args.get("board")  # the creator's card is on the board this call opened
     assignee = args.get("assignee") if isinstance(args.get("assignee"), str) else None

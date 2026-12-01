@@ -1336,6 +1336,9 @@ export const $sessionTileEdgeHover = computed(
  */
 function adoptMissingPanes(target: LayoutNode, source: LayoutNode): LayoutNode {
   const have = new Set(allPaneIds(target))
+  const panes = registry.getArea('panes')
+  const placementOf = (paneId: string) =>
+    (panes.find(c => c.id === paneId)?.data as { placement?: string } | undefined)?.placement
   let next = target
 
   for (const paneId of allPaneIds(source)) {
@@ -1343,8 +1346,24 @@ function adoptMissingPanes(target: LayoutNode, source: LayoutNode): LayoutNode {
       continue
     }
 
-    const sibling = findGroupOfPane(source, paneId)?.panes.find(p => have.has(p))
-    const targetId = (sibling ? findGroupOfPane(next, sibling)?.id : undefined) ?? groupLeafIds(next)[0]
+    const sourceGroup = findGroupOfPane(source, paneId)
+    const sibling = sourceGroup?.panes.find(p => have.has(p))
+    // When Single-tab mode persists `grp-main` holding only a session tile (with
+    // `workspace` displaced), `sourceGroup` (`grp-main`) has no sibling in `target`.
+    // Falling straight to `groupLeafIds(next)[0]` would stuff `workspace` into
+    // `grp-sessions` (the left sidebar), causing subsequent session clicks to
+    // hijack the sidebar column. Prefer the matching group id, then a group
+    // hosting the same placement, before falling back to the first leaf.
+    const sameGroup = sourceGroup && findGroup(next, sourceGroup.id) ? sourceGroup.id : undefined
+    const placement = placementOf(paneId)
+    const samePlacement = placement
+      ? allPaneIds(next).find(id => id !== paneId && placementOf(id) === placement)
+      : undefined
+    const targetId =
+      (sibling ? findGroupOfPane(next, sibling)?.id : undefined) ??
+      sameGroup ??
+      (samePlacement ? findGroupOfPane(next, samePlacement)?.id : undefined) ??
+      groupLeafIds(next)[0]
 
     if (targetId) {
       // Silent adoption: don't steal the target zone's active tab (logs).

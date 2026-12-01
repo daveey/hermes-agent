@@ -39,6 +39,45 @@ from tui_gateway.unloaded_diagnostics import Stage, stage_accounted
 
 logger = logging.getLogger(__name__)
 
+_BOARD_WARN_INTERVAL_S = 300.0
+_board_warn_state: dict[tuple[str, str, str], tuple[float, int]] = {}
+
+
+def _aurora_kanban_enabled() -> bool:
+    """True when Aurora control-plane Kanban is active and legacy SQLite board polling should no-op."""
+    try:
+        from hermes_cli import aurora_kanban
+        return bool(aurora_kanban.is_enabled())
+    except Exception:  # health: allow BLE001 -- fail closed to legacy behavior if adapter unavailable
+        return False
+
+
+def _clear_board_warnings(slug: str) -> None:
+    for key in [k for k in _board_warn_state if k[0] == slug]:
+        _board_warn_state.pop(key, None)
+
+
+def _warn_board_failure(slug: str, exc: BaseException) -> None:
+    """Rate-limit identical board-pass failure tracebacks so a stuck board cannot spam 1x/sec."""
+    now = time.monotonic()
+    key = (slug, type(exc).__name__, str(exc))
+    prev = _board_warn_state.get(key)
+    if prev is not None and (now - prev[0]) < _BOARD_WARN_INTERVAL_S:
+        _board_warn_state[key] = (prev[0], prev[1] + 1)
+        return
+    suppressed = prev[1] if prev is not None else 0
+    _board_warn_state[key] = (now, 0)
+    if suppressed:
+        logger.warning(
+            "card-change outcome pass failed on board %s (suppressed %d identical warnings in last %.0fs)",
+            slug,
+            suppressed,
+            _BOARD_WARN_INTERVAL_S,
+            exc_info=True,
+        )
+    else:
+        logger.warning("card-change outcome pass failed on board %s", slug, exc_info=True)
+
 MOVED_PREFIX = "moved_to_gateway:"
 # Task events that can change a card's status (and so a linked chat's outcome). Chatter (heartbeats, comments,
 # attachments, model tiers) is not read: thousands a day.
@@ -74,6 +113,16 @@ def chat_skip_reason(db: Any, chat_id: str) -> Optional[str]:
     """``"archived"`` / ``"moved"`` when no notice or refresh should reach ``chat_id`` here, else None. The row
     and its compression tip are both checked (archive flips a whole lineage; a move ends the tip)."""
     ids = list(dict.fromkeys(i for i in (chat_id, db.get_compression_tip(chat_id)) if i))
+    if getattr(db, "_aurora_primary", False):
+        for sid in ids:
+            row = db.get_session(sid)
+            if not row:
+                continue
+            if str(row.get("end_reason") or "").startswith(MOVED_PREFIX):
+                return "moved"
+            if row.get("archived"):
+                return "archived"
+        return None
     marks = ",".join("?" * len(ids))
     for row in db._read_all(f"SELECT archived, end_reason FROM sessions WHERE id IN ({marks})", tuple(ids)):
         if str(row["end_reason"] or "").startswith(MOVED_PREFIX):
@@ -659,6 +708,8 @@ def card_change_pass(*, session_db: Optional[Callable] = None, slugs: Optional[I
     if hosted is None:
         hosted = ku.chat_hosted_here if session_db is ku.find_session_db else lambda chat: None
     done = FanoutResult()
+    if _aurora_kanban_enabled():
+        return done
     try:
         boards = list(slugs) if slugs is not None else _board_slugs(_kb)
     except Exception:  # health: allow BLE001 -- roster failure is an explicit outstanding action obligation
@@ -669,6 +720,7 @@ def card_change_pass(*, session_db: Optional[Callable] = None, slugs: Optional[I
         try:
             ident = str(_kb.kanban_db_path(slug).resolve())
             if _board_idle(ident, done):
+                _clear_board_warnings(slug)
                 continue
             with contextlib.closing(_kbc.connect(board=slug)) as conn:
                 from tui_gateway import notice_fanout_state as state
@@ -686,9 +738,11 @@ def card_change_pass(*, session_db: Optional[Callable] = None, slugs: Optional[I
                 top = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
                 if top > cursor:
                     local_retry(done, 'top_gt_cursor', 0.0)
-        except Exception:
-            local_retry(done, 'board_error')
-            logger.warning("card-change outcome pass failed on board %s", slug, exc_info=True)
+            _clear_board_warnings(slug)
+        except Exception as exc:  # health: allow BLE001 -- isolate one board pass and rate-limit traceback logging
+            delay = 60.0 if "regressed" in str(exc) else 1.0
+            local_retry(done, 'board_error', delay)
+            _warn_board_failure(slug, exc)
     try:
         done.absorb(_remote_change_pass(session_db))
     except Exception:  # health: allow BLE001 -- isolate the replica source and report failed reads

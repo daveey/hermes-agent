@@ -196,6 +196,9 @@ class SessionTitlesMixin:
 
     def get_session_title_source(self, session_id: str) -> Optional[str]:
         """Get the provenance of a session's title, or None when untitled."""
+        if getattr(self, "_aurora_primary", False):
+            sess = self.get_session(session_id)
+            return sess.get("title_source") if sess and sess.get("title") is not None else None
         row = self._read_one("SELECT title, title_source FROM sessions WHERE id = ?", (session_id,))
         return row["title_source"] if row and row["title"] is not None else None
 
@@ -204,6 +207,18 @@ class SessionTitlesMixin:
         compression rotation keeps the original's authority)."""
         if source not in self._TITLE_SOURCE_RANK:
             raise ValueError(f"invalid title source: {source!r}")
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_upsert_session
+
+            sess = self.get_session(session_id)
+            if not sess or sess.get("title") is None:
+                return False
+            primary_upsert_session(
+                session_id,
+                profile_name=self._aurora_profile_name(),
+                metadata={"title_source": source},
+            )
+            return True
         return self._write_rowcount(
             "UPDATE sessions SET title_source = ? WHERE id = ? AND title IS NOT NULL", (source, session_id)
         ) > 0
@@ -249,13 +264,20 @@ class SessionTitlesMixin:
         Bot Mode mints a fresh one (#139779). Recoverable auto-archives stay visible for #92687
         resurrection. Every other title keeps returning its archived row (``-c``, ``/resume``).
         """
-        row = self._read_one(
-            "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
-            "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-            "WHERE s.title = ?", (title,))
-        if not row:
-            return None
-        session = self._session_row_dict(row)
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli import aurora_sessions as _aurora
+
+            session = _aurora.get_session_by_title(title, profile_name=self._aurora_profile_name())
+            if not session:
+                return None
+        else:
+            row = self._read_one(
+                "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
+                "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
+                "WHERE s.title = ?", (title,))
+            if not row:
+                return None
+            session = self._session_row_dict(row)
         if title != self.CANONICAL_BOT_CHAT_TITLE or not session.get("archived"):
             return session
         tip_id = self.get_compression_tip(session["id"]) or session["id"]

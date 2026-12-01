@@ -81,6 +81,35 @@ export const outcomeStripe = (outcome: null | SessionOutcome | undefined): null 
   return canonicalOutcomeStatus(outcome).stripe
 }
 
+/** True when a canonical outcome is painting a muted/parked verdict. */
+export const isCanonicalMutedOutcome = (outcome: null | SessionOutcome | undefined): boolean => {
+  const canonical = canonicalOutcomeStatus(outcome)
+
+  if (canonical.status !== 'canonical') {
+    return false
+  }
+
+  return (
+    outcome?.status?.kind === 'muted' ||
+    Boolean(outcome?.status?.presentation?.reason_codes?.includes('muted')) ||
+    canonical.stripe === 'blocked'
+  )
+}
+
+/** True when a canonical outcome represents a live own turn (which outranks a ⌘B park). */
+export const isCanonicalLiveOwnTurn = (outcome: null | SessionOutcome | undefined): boolean => {
+  const canonical = canonicalOutcomeStatus(outcome)
+
+  if (canonical.status !== 'canonical') {
+    return false
+  }
+
+  return (
+    outcome?.status?.kind === 'running' &&
+    !outcome.status.presentation?.reason_codes?.includes('linked_work_running')
+  )
+}
+
 /** [daveey] The tone an UNREAD dot takes from the stored outcome. The emerald unread dot means "finished, not yet
  *  seen", and users read it as done; a chat whose outcome is waiting / running / unresolved / decision / muted is not
  *  done, so its unread dot paints that outcome's stripe colour instead (still filled, so it still reads as new).

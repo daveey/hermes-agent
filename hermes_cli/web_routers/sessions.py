@@ -286,6 +286,9 @@ def get_sessions(
     # ``profile`` stays last: the cache key and the payload both read this tuple by position.
     args = (limit, offset, min_messages, archived, order, source, sources, exclude_sources, cwd_prefix, full,
             automated, profile)
+    from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+    if is_aurora_sessions_enabled():
+        return _list_sessions_payload(*args)
     try:
         db_path = _session_db_path_for_profile(profile)
     except HTTPException:  # an unknown profile: the uncached path raises the same 400/404
@@ -304,6 +307,9 @@ _sessions_admitted = coalesced_read(
 
 
 def _peek_sessions(arguments):
+    from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+    if is_aurora_sessions_enabled():
+        return False, None
     try:
         db_path = _session_db_path_for_profile(arguments["profile"])
     except HTTPException:
@@ -330,11 +336,81 @@ async def _sessions_http(*args, **kwargs):
 list_router.add_api_route("/api/sessions", _sessions_http, methods=["GET"])
 
 
+def _list_sessions_aurora(
+    limit, offset, min_messages, archived, order, source, sources, exclude_sources, cwd_prefix, full,
+    automated, profile,
+) -> Optional[dict]:
+    """Serve ``GET /api/sessions`` directly from Aurora control plane (returns None to fall back to SQLite)."""
+    from hermes_cli import aurora_sessions
+    from hermes_cli.session_listing import automated_session_sources
+
+    if not aurora_sessions.is_aurora_sessions_enabled():
+        return None
+    row_profile = _cron_profile_home(profile)[0] if profile else _cron_default_profile()
+    profile_home = _history_profile_home(profile)
+    source_list = _csv(sources) or None
+    exclude_list = _csv(exclude_sources) or []
+    if automated == "exclude":
+        auto_sources = automated_session_sources(profile_home)
+        if auto_sources:
+            exclude_list = sorted({*exclude_list, *auto_sources})
+    include_subagents, scoped_exclude = subagent_listing_scope(
+        profile_home, source=source or None, sources=source_list, exclude_sources=exclude_list or None,
+    )
+    try:
+        res = aurora_sessions.list_sessions(
+            profile_name=row_profile,
+            archived=archived,
+            order=order,
+            offset=offset,
+            limit=limit,
+            min_messages=max(0, min_messages),
+            source=source or None,
+            sources=source_list,
+            exclude_sources=scoped_exclude or None,
+            cwd_prefix=cwd_prefix or None,
+            include_children=False,
+            include_subagents=include_subagents,
+            full=full,
+        )
+    except aurora_sessions.AuroraSessionsError as exc:
+        _log.warning("GET /api/sessions Aurora read failed, falling back to SQLite: %s", exc)
+        return None
+
+    sessions = res["sessions"]
+    for s in sessions:
+        s["profile"] = row_profile
+        s["is_default_profile"] = row_profile == "default"
+    stamp_automated(sessions, profile_home)
+    if not full:
+        _strip_session_list_rows(sessions)
+    annotate_kanban_activity(sessions, display=True)
+    annotate_goal_activity(sessions)
+    annotate_cron_activity(sessions)
+    annotate_background_activity(sessions)
+    annotate_turn_activity(sessions)
+    annotate_subagent_activity(sessions)
+    annotate_review_wait(sessions)
+    return {
+        "sessions": sessions,
+        "total": res["total"],
+        "limit": limit,
+        "offset": offset,
+        "storage": {},
+    }
+
+
 def _list_sessions_payload(
     limit, offset, min_messages, archived, order, source, sources, exclude_sources, cwd_prefix, full,
     automated, profile,
 ) -> dict:
     """The ``GET /api/sessions`` body for already-validated params (uncached)."""
+    aurora_body = _list_sessions_aurora(
+        limit, offset, min_messages, archived, order, source, sources, exclude_sources, cwd_prefix, full,
+        automated, profile,
+    )
+    if aurora_body is not None:
+        return aurora_body
     profile_name = _cron_profile_home(profile)[0] if profile else None
     try:
         db = _open_session_db_for_profile(profile, read_only=True)
@@ -455,6 +531,23 @@ async def search_sessions(
     """
     if not q or not q.strip():
         return {"results": []}
+    from hermes_cli import aurora_sessions
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            row_profile = _serving_profile(profile)
+            safe_limit = max(1, min(int(limit or 20), 100))
+            results = await asyncio.to_thread(
+                aurora_sessions.search_sessions,
+                q,
+                profile_name=row_profile,
+                source=source or None,
+                sources=_csv(sources) or None,
+                exclude_sources=_csv(exclude_sources) or None,
+                limit=safe_limit,
+            )
+            return {"results": results}
+        except aurora_sessions.AuroraSessionsError as exc:
+            _log.warning("GET /api/sessions/search Aurora read failed, falling back to SQLite: %s", exc)
     with http_failure("GET /api/sessions/search failed", 500, detail="Search failed"):
         row_profile = _serving_profile(profile)
 
@@ -670,6 +763,17 @@ async def import_sessions_endpoint(request: Request):
 @manage_router.get("/api/sessions/empty/count")
 async def count_empty_sessions_endpoint(profile: Optional[str] = None):
     """Count of empty, ended, non-archived sessions (the "Delete empty (N)" button)."""
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _serving_profile(profile)
+            count = await asyncio.to_thread(aurora_sessions.count_empty_sessions, profile_name=prof)
+            return {"count": count}
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/empty/count Aurora failed, falling back to SQLite: %s", exc)
     count = await asyncio.to_thread(
         _with_db, profile, lambda db: db.count_empty_sessions(), read_only=True)
     return {"count": count}
@@ -688,6 +792,11 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
     parents are orphaned, not cascade-deleted. See #95868.
     """
     profile = destructive_profile(profile, "DELETE /api/sessions/empty")
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_primary_enabled():
+        deleted = await asyncio.to_thread(aurora_sessions.delete_empty_sessions, profile_name=_serving_profile(profile))
+        return {"ok": True, "deleted": deleted}
     deleted = await asyncio.to_thread(
         _with_db, profile,
         lambda db: db.delete_empty_sessions(sessions_dir=_session_files_dir(profile)), read_only=False)
@@ -697,6 +806,16 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
 @manage_router.get("/api/sessions/stats")
 async def get_session_stats(profile: Optional[str] = None):
     """Session-store statistics (mirrors `hermes sessions stats`)."""
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _serving_profile(profile)
+            return await asyncio.to_thread(aurora_sessions.get_session_stats, profile_name=prof)
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/stats Aurora failed, falling back to SQLite: %s", exc)
     def _stats(db):
         out = {
             # exclude_children=True: the dashboard Sessions page pairs these counts with
@@ -717,6 +836,28 @@ async def get_session_stats(profile: Optional[str] = None):
 
 
 def _session_detail_read(session_id: str, profile: Optional[str] = None):
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            target_profile = _cron_profile_home(profile)[0] if profile else None
+            session = aurora_sessions.get_session(session_id, profile_name=target_profile)
+        except aurora_sessions.AuroraSessionsError as exc:
+            _log.warning("GET /api/sessions/%s Aurora read failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if session is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            row_profile = target_profile or session.get("profile") or _serving_profile(profile)
+            session["profile"] = row_profile
+            session["is_default_profile"] = row_profile == "default"
+            annotate_kanban_activity([session], display=True)
+            from hermes_cli.web_routers.cron import cron_run_scheduler_owned
+
+            owned = cron_run_scheduler_owned(session, profile)
+            if owned is not None:
+                session["scheduler_owned"] = owned
+            return session
+
     def _detail(db):
         sid = _resolve_session_id(db, session_id)
         session = db.get_session(sid) if sid else None
@@ -760,6 +901,14 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
 async def get_session_mutation_snapshot(session_id: str, request: Request, profile: Optional[str] = None):
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_primary_enabled():
+        prof = _cron_profile_home(profile)[0] if profile else None
+        row = await asyncio.to_thread(aurora_sessions.get_session, session_id, profile_name=prof)
+        return {'session_id': session_id, 'exists': row is not None,
+                'runtime_revision': int(row.get('runtime_revision') or 0) if row else 0,
+                'runtime_generation': int(row.get('runtime_generation') or 0) if row else None}
     from hermes_cli.web_server_sessions import _session_mutation_context
     authority, _actor = _session_mutation_context(request, profile)
     if authority is None:  # standalone serve: the counters the offline receipt checks
@@ -775,6 +924,20 @@ async def get_session_mutation_snapshot(session_id: str, request: Request, profi
 
 @manage_router.get("/api/sessions/{session_id}/latest-descendant")
 async def get_session_latest_descendant(session_id: str, profile: Optional[str] = None):
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _cron_profile_home(profile)[0] if profile else None
+            res = await asyncio.to_thread(aurora_sessions.get_latest_descendant, session_id, profile_name=prof)
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/%s/latest-descendant Aurora failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return res
     latest, path = await asyncio.to_thread(
         _with_db, profile, lambda db: _session_latest_descendant(session_id, db), read_only=True)
     if not latest:
@@ -967,6 +1130,47 @@ async def get_session_messages(
         return await _session_messages_after(request, session_id, profile, after_id,
                                              limit if isinstance(limit, int) else None, inline_images)
 
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        default_page = limit is None
+        latest_page = order == "latest" or (order is None and default_page)
+        _limit = 500 if default_page else min(limit, 500)
+        try:
+            target_profile = _cron_profile_home(profile)[0] if profile else None
+            aurora_res = await asyncio.to_thread(
+                aurora_sessions.get_messages,
+                session_id,
+                profile_name=target_profile,
+                limit=_limit,
+                offset=offset,
+                order="latest" if latest_page else "oldest",
+                channel="all",
+                include_ancestors=True,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            _log.warning("GET /api/sessions/%s/messages Aurora read failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if aurora_res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            sid = aurora_res["session_id"]
+            messages = aurora_res["messages"]
+            projected_messages = await asyncio.to_thread(
+                _project_for_display, messages, home=_history_profile_home(profile),
+                inline_images=inline_images)
+            display = request.headers.get(DISPLAY_TRANSCRIPT_HEADER) == "1"
+            if display:
+                projected_messages = _slim_for_display(projected_messages)
+            body = {
+                "session_id": sid,
+                "profile": _serving_profile(profile),
+                "messages": projected_messages,
+                "pagination": {
+                    "limit": _limit, "offset": offset,
+                    "order": order or ("latest" if limit is None else "oldest"),
+                    "returned": len(projected_messages)}}
+            return _display_transcript_response(request, body) if display else body
+
     def _read(db):
         sid = _resolve_session_id(db, session_id)
         if not sid:
@@ -1024,6 +1228,29 @@ async def get_session_events_route(
     _limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 200
     _include_ancestors = include_ancestors if isinstance(include_ancestors, bool) else True
 
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _cron_profile_home(profile)[0] if profile else None
+            res = await asyncio.to_thread(
+                aurora_sessions.get_session_events,
+                session_id,
+                event_kind=_event_kind,
+                after_id=_after_id,
+                limit=_limit,
+                include_ancestors=_include_ancestors,
+                profile_name=prof,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/%s/events Aurora failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return {"session_id": res["session_id"], "profile": _serving_profile(profile), "events": res["events"]}
+
     def _read(db):
         sid = _resolve_session_id(db, session_id)
         if not sid:
@@ -1065,6 +1292,41 @@ async def _session_messages_after(request: Request, session_id: str, profile: Op
     whose key resolved elsewhere (a compression rotation) refetches too. ``delta.transcript_revision`` moves on
     an in-place rewrite of an older row. Bounded like every page: at most 500 rows."""
     _limit = SESSION_MESSAGES_AFTER_DEFAULT_LIMIT if limit is None else min(limit, 500)
+
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            target_profile = _cron_profile_home(profile)[0] if profile else None
+            aurora_res = await asyncio.to_thread(
+                aurora_sessions.get_messages,
+                session_id,
+                profile_name=target_profile,
+                limit=_limit,
+                after_id=after_id,
+                channel="all",
+                include_ancestors=True,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            _log.warning("GET /api/sessions/%s/messages?after_id Aurora read failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if aurora_res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            sid = aurora_res["session_id"]
+            rows = aurora_res["messages"]
+            projected = await asyncio.to_thread(
+                _project_for_display, rows[:_limit], home=_history_profile_home(profile), inline_images=inline_images)
+            if request.headers.get(DISPLAY_TRANSCRIPT_HEADER) == "1":
+                projected = _slim_for_display(projected)
+            body = {
+                "session_id": sid,
+                "profile": _serving_profile(profile),
+                "messages": projected,
+                "delta": {"after_id": after_id, "anchor_found": bool(aurora_res.get("anchor_found", True)),
+                          "fold_conflict": False, "has_more": bool(aurora_res.get("has_more", False)),
+                          "transcript_revision": 0, "limit": _limit,
+                          "returned": len(projected)}}
+            return _delta_response(request, body)
 
     def _read(db):
         sid = _resolve_session_id(db, session_id)
@@ -1113,6 +1375,9 @@ def _timeline_session_id(db, session_id: str, owner: str) -> str:
     # Durable jump addresses are exact ids, never title/prefix guesses. A NULL
     # legacy owner belongs to this profile's store, just like /messages pages.
     def owned(sid):
+        if getattr(db, "_aurora_primary", False):
+            row = db.get_session(sid)
+            return row is not None and row.get("profile_name") in (None, owner)
         row = db._read_one("SELECT profile_name FROM sessions WHERE id = ?", (sid,))
         return row is not None and row["profile_name"] in (None, owner)
 
@@ -1135,8 +1400,28 @@ async def get_session_timeline(
     Entry ``row_id`` addresses the current representative for /messages/around.
     """
     from hermes_state_timeline import get_session_timeline as read_timeline
+    from hermes_cli import aurora_sessions
 
     owner = _serving_profile(profile)
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _cron_profile_home(profile)[0] if profile else None
+            res = await asyncio.to_thread(
+                aurora_sessions.get_session_timeline,
+                session_id,
+                limit=limit,
+                after_row_id=after_row_id,
+                profile_name=prof,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/%s/timeline Aurora failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return {"session_id": res["session_id"], "profile": owner,
+                    "entries": res["entries"], "pagination": res["pagination"]}
 
     def _read(db):
         sid = _timeline_session_id(db, session_id, owner)
@@ -1153,8 +1438,30 @@ async def get_session_messages_around(
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     from hermes_state_timeline import get_session_messages_around as read_around
+    from hermes_cli import aurora_sessions
 
     owner = _serving_profile(profile)
+    if aurora_sessions.is_aurora_sessions_enabled():
+        try:
+            prof = _cron_profile_home(profile)[0] if profile else None
+            res = await asyncio.to_thread(
+                aurora_sessions.get_session_messages_around,
+                session_id,
+                row_id=row_id,
+                limit=limit,
+                profile_name=prof,
+            )
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/%s/messages/around Aurora failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if res is None:
+                raise HTTPException(status_code=404, detail="Prompt not found")
+            projected = await asyncio.to_thread(
+                _project_for_display, res["messages"], home=_history_profile_home(profile))
+            return {"session_id": res["session_id"], "profile": owner,
+                    "messages": projected, "pagination": res["pagination"]}
 
     def _read(db):
         sid = _timeline_session_id(db, session_id, owner)
@@ -1211,6 +1518,9 @@ async def delete_session_endpoint(session_id: str, request: Request, profile: Op
     sessions_dir = _session_files_dir(profile)
     for sid in result.get('deleted_ids') or ():
         await asyncio.to_thread(SessionDB._remove_session_files, sessions_dir, str(sid))
+    from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_delete_sessions
+    if is_aurora_sessions_enabled():
+        await asyncio.to_thread(sync_delete_sessions, result.get('deleted_ids') or [session_id])
     return result
 
 
@@ -1282,9 +1592,27 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
     from hermes_cli.web_server_sessions import _mutate_session_request
     payload = {key: getattr(body, key) for key in ('title', 'archived', 'hidden', 'pinned', 'unread')
                if getattr(body, key) is not None}
-    return await _mutate_session_request(request, body.profile, session_id,
+    result = await _mutate_session_request(request, body.profile, session_id,
         request_id=body.request_id, expected_revision=body.expected_revision,
         expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    from hermes_cli.aurora_sessions import is_aurora_sessions_enabled, sync_upsert_session
+    if is_aurora_sessions_enabled() and payload:
+        patch: dict = {}
+        if 'title' in payload:
+            t = str(payload['title'] or '').strip()
+            if t:
+                patch['title'] = t
+            else:
+                patch['clear_title'] = True
+        for flag in ('archived', 'hidden', 'pinned'):
+            if flag in payload:
+                patch[flag] = bool(payload[flag])
+        if 'unread' in payload:
+            patch['last_read_at'] = 0.0 if payload['unread'] else time.time()
+        if patch:
+            prof = _serving_profile(body.profile)
+            await asyncio.to_thread(sync_upsert_session, session_id, profile_name=prof, **patch)
+    return result
 
 
 def _own_profile_name_for_multiplexer(home: Path, control_home: Optional[str]) -> Optional[str]:
@@ -1389,6 +1717,14 @@ async def _write_on_owner(request: Request, profile: Optional[str], fn: Callable
 @manage_router.post("/api/sessions/{session_id}/mute")
 async def mute_session_endpoint(session_id: str, body: SessionMute, request: Request):
     """[daveey] Server-side mute (Desktop ⌘B park): stored on the lineage and reflected in the outcome."""
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_primary_enabled():
+        prof = _cron_profile_home(body.profile)[0] if body.profile else None
+        res = await asyncio.to_thread(aurora_sessions.mute_session, session_id, bool(body.muted), profile_name=prof)
+        if res is None:
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        return {"ok": True, "muted": bool(body.muted), "outcome": res.get("outcome")}
     from hermes_state_outcome import set_muted
 
     def _mute(db):
@@ -1438,6 +1774,20 @@ async def get_session_outcome_endpoint(session_id: str, request: Request, refres
                                        profile: Optional[str] = None, surfaces: bool = False):
     """[daveey] The chat's stored outcome; ``refresh=1`` re-derives and stores it first. ``surfaces=1`` adds what
     each mounted Desktop surface last painted, compared with the stored status at its exact revision."""
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled() and not surfaces:
+        try:
+            prof = _cron_profile_home(profile)[0] if profile else None
+            res = await asyncio.to_thread(aurora_sessions.get_session_outcome, session_id, profile_name=prof)
+        except aurora_sessions.AuroraSessionsError as exc:
+            if aurora_sessions.is_aurora_primary_enabled():
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            _log.warning("GET /api/sessions/%s/outcome Aurora failed, falling back to SQLite: %s", session_id, exc)
+        else:
+            if res is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return {"session_id": res["session_id"], "outcome": res.get("outcome")}
     from hermes_state_outcome import get_outcome, refresh_outcome
 
     def _read(db):

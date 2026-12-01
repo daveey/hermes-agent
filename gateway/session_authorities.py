@@ -262,6 +262,8 @@ def admission_owner(authority, session_id):
     sid = authority.logical_owner(session_id)
     if not sid:
         return sid
+    if getattr(authority.db, "_aurora_primary", False):
+        return sid
     with authority.db._read_ctx() as conn:
         return local_lineage_owner(conn, sid)
 
@@ -271,6 +273,14 @@ def holds_admission(authority, session_id) -> bool:
     retained (retiring) store that cannot answer counts as holding one: startup auto-resume fails
     closed for that entry instead of stopping the boot or resuming a turn that FIFO may own."""
     try:
+        if getattr(authority.db, "_aurora_primary", False):
+            from hermes_state_runtime import list_session_admissions
+
+            owner = admission_owner(authority, session_id)
+            for sid in dict.fromkeys((session_id, owner)):
+                if sid and list_session_admissions(authority.db, session_id=sid, pending_only=False):
+                    return True
+            return False
         return bool(authority.db._read_one(
             'SELECT 1 FROM session_admissions WHERE target_session_id IN (?,?) LIMIT 1',
             (session_id, admission_owner(authority, session_id))))

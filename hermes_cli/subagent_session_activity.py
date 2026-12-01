@@ -35,6 +35,11 @@ def _profile_paths():
 
 
 def _children(path, now, parents):
+    from hermes_cli.aurora_sessions import (
+        is_aurora_primary_enabled,
+        list_sessions,
+        profile_name_for_state_path,
+    )
     mono = time.monotonic()
     key = (path, tuple(sorted(parents)))
     with _lock:
@@ -42,6 +47,34 @@ def _children(path, now, parents):
         if cached is not None and mono < cached[0]:
             _cache.move_to_end(key)
             return cached[1]
+        if is_aurora_primary_enabled():
+            try:
+                profile = profile_name_for_state_path(path)
+                parent_set = set(key[1])
+                cutoff = now - _WINDOW
+                res = list_sessions(profile_name=profile, source="subagent", limit=500, archived="all")
+                sessions = (res or {}).get("sessions") or []
+                rows = [
+                    (
+                        str(s.get("id") or ""),
+                        str(s.get("parent_session_id") or ""),
+                        s.get("last_activity_at") or s.get("last_active"),
+                        s.get("started_at"),
+                    )
+                    for s in sessions
+                    if (
+                        s.get("ended_at") is None
+                        and str(s.get("parent_session_id") or "") in parent_set
+                        and float(s.get("started_at") or 0) >= cutoff
+                    )
+                ]
+            except Exception:
+                rows = None
+            _cache[key] = (mono + 3, rows)
+            _cache.move_to_end(key)
+            while len(_cache) > 128:
+                _cache.popitem(last=False)
+            return rows
         # URI mode=ro never creates a store or invokes migrations. A read failure is
         # unknown, not a successful empty inventory; do not fall back to mode=rw.
         try:

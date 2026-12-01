@@ -950,13 +950,33 @@ def _session_lineage(session_key: str, limit: int = LINEAGE_LIMIT) -> tuple:
     Every live chat's poller asked for it every 5 s, opening state.db each time (t_01a1cee98b798343). A chat's
     parents are set when it is created and only change on import or deletion repair, so a found chain is reused
     for ``_LINEAGE_TTL_S``; a chat not yet in the store is looked up again on the next poll."""
+    import contextlib
+    import time
+    from pathlib import Path
     from hermes_constants import get_hermes_home
+    from hermes_cli.aurora_sessions import get_session, is_aurora_primary_enabled
     path = Path(get_hermes_home()) / "state.db"
     memo_key, now = (str(path), session_key), time.monotonic()
     if (hit := _lineage_memo.get(memo_key)) is not None and now - hit[0] < _LINEAGE_TTL_S:
         return hit[1]
     out: list = []
     found = False
+    if is_aurora_primary_enabled():
+        with contextlib.suppress(Exception):
+            sid = session_key
+            for _ in range(limit):
+                row = get_session(sid)
+                found = found or (row is not None and sid == session_key)
+                parent = row.get("parent_session_id") if isinstance(row, dict) else None
+                if not parent or str(parent) in out:
+                    break
+                sid = str(parent)
+                out.append(sid)
+        if found:
+            if len(_lineage_memo) >= 256:
+                _lineage_memo.clear()
+            _lineage_memo[memo_key] = (now, tuple(out))
+        return tuple(out)
     with contextlib.suppress(Exception):
         import sqlite3
         if not path.is_file():
