@@ -155,6 +155,8 @@ class SessionMaintenanceMixin:
 
     def prune_empty_ghost_sessions(self, sessions_dir: Optional[Path] = None) -> int:
         """Remove empty TUI ghost sessions (no messages, no title, >24hr old)."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         cutoff = time.time() - 86400
         def _do(conn):
             ids = [r[0] for r in conn.execute("""
@@ -226,7 +228,7 @@ class SessionMaintenanceMixin:
         recoverable. See #60609.
         """
         srcs = tuple(s for s in sources if s)
-        if max_idle_seconds <= 0 or not srcs:
+        if getattr(self, "_aurora_primary", False) or max_idle_seconds <= 0 or not srcs:
             return []
         hb_staleness, hb_grace = heartbeat_staleness_seconds, heartbeat_ownership_grace_seconds
         if not (hb_staleness and hb_staleness > 0):
@@ -275,7 +277,7 @@ class SessionMaintenanceMixin:
         differs from ``startup_orphan_reap`` so the reap's killed-subagent notice is not re-sent hours late to a chat
         that already received the delegation's own result. Write guards, ``exclude_ids`` and ``exclude_pinned``
         spare rows as in the orphan sweep."""
-        if max_idle_seconds <= 0:
+        if getattr(self, "_aurora_primary", False) or max_idle_seconds <= 0:
             return []
         cutoff = time.time() - max_idle_seconds
         pin_scope = f" AND {_not_pinned_sql('sessions')}" if exclude_pinned else ""
@@ -362,6 +364,8 @@ class SessionMaintenanceMixin:
         """Dry-run: sessions a matching prune/archive would touch, oldest first (``older_than_days``
         = inactivity threshold: freshest of ``last_activity_at`` / latest message / ``started_at``)."""
         where, params = self._prune_where(older_than_days, source, filters, whole_lineages=whole_lineages)
+        if getattr(self, "_aurora_primary", False):
+            return []
         return [dict(row) for row in self._read_all(
             f"""SELECT s.id, s.source, s.title, s.model, s.started_at,
                            {_LAST_ACTIVE_SQL} AS last_active,
@@ -376,9 +380,12 @@ class SessionMaintenanceMixin:
         if pinned_only:
             filters["include_pinned"] = True
         where, params = self._prune_where(older_than_days, source, filters)
+        if getattr(self, "_aurora_primary", False):
+            return 0
         if pinned_only:
             where += " AND COALESCE(s.pinned, 0) = 1"
-        return int(self._read_one(f"SELECT COUNT(*) FROM sessions s WHERE {where}", params)[0])
+        row = self._read_one(f"SELECT COUNT(*) FROM sessions s WHERE {where}", params)
+        return int(row[0]) if row is not None else 0
 
     def count_open_prune_matches(self, older_than_days: Optional[float] = None, source: str | None = None,
                                  **filters) -> int:
@@ -387,11 +394,14 @@ class SessionMaintenanceMixin:
         if filters.get("include_open"):
             return 0
         where, params = self._prune_where(older_than_days, source, filters)
+        if getattr(self, "_aurora_primary", False):
+            return 0
         ended_guard = "s.ended_at IS NOT NULL"
         if not where.startswith(ended_guard):
             raise RuntimeError("prune filter lost its ended-session safety guard")
         open_where = f"s.ended_at IS NULL{where[len(ended_guard):]}"
-        return int(self._read_one(f"SELECT COUNT(*) FROM sessions s WHERE {open_where}", params)[0])
+        row = self._read_one(f"SELECT COUNT(*) FROM sessions s WHERE {open_where}", params)
+        return int(row[0]) if row is not None else 0
 
     def archive_stale_sessions(self, idle_days: float, *, exclude_pinned: bool = True) -> int:
         """Archive every session untouched for ``idle_days`` (freshest of ``last_activity_at`` /
@@ -401,7 +411,7 @@ class SessionMaintenanceMixin:
         root with a recent continuation is never matched.  The hidden canonical Bot Chat (same
         predicate as :meth:`set_session_pinned`) is exempt: only a deliberate archive may retire
         it, since archiving releases its registry title to the next Bot open."""
-        if idle_days is None or idle_days < 0:
+        if getattr(self, "_aurora_primary", False) or idle_days is None or idle_days < 0:
             return 0
         cutoff = time.time() - float(idle_days) * 86400.0
         pin_clause = f"AND {_not_pinned_sql()}" if exclude_pinned else ""
@@ -426,6 +436,9 @@ class SessionMaintenanceMixin:
         """Idempotent, non-destructive auto-archive of sessions idle for ``idle_days``; state_meta
         ``last_auto_archive`` gates runs within ``min_interval_hours``. Never raises."""
         result: dict[str, Any] = {"skipped": False, "archived": 0}
+        if getattr(self, "_aurora_primary", False):
+            result["skipped"] = True
+            return result
         try:
             now = time.time()
             try:
@@ -459,6 +472,8 @@ class SessionMaintenanceMixin:
         """Ids of interactive rows that never got a message and were last touched ``older_than_s`` ago
         (read-only, so a read-only handle can ask before anyone opens the store writable). Pinned rows,
         the hidden canonical Bot Chat and compression continuations are exempt."""
+        if getattr(self, "_aurora_primary", False):
+            return []
         cutoff = time.time() - float(older_than_s)
         return [r[0] for r in self._read_all(
             f"""
@@ -477,6 +492,8 @@ class SessionMaintenanceMixin:
 
     def archive_empty_drafts(self, *, older_than_s: float = DRAFT_MAX_AGE_S) -> int:
         """Archive (soft-hide, sweep provenance) the :meth:`empty_draft_ids` rows. Returns rows archived."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         rows = self.empty_draft_ids(older_than_s=older_than_s)
         for row in rows:
             self._auto_archive_lineage(row)
@@ -488,6 +505,8 @@ class SessionMaintenanceMixin:
     def maybe_archive_empty_drafts(self) -> int:
         """:meth:`archive_empty_drafts` at most once per ``DRAFT_SWEEP_INTERVAL_S`` after a sweep
         that archived rows (state_meta ``last_draft_archive``; an empty sweep is read-only). Runs whatever ``sessions.auto_archive`` says. Never raises."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         try:
             from hermes_state_agent_cli import archive_agent_cli
             agent_count = archive_agent_cli(self)
@@ -520,6 +539,8 @@ class SessionMaintenanceMixin:
             # archive-only escape hatch (#139597) must never reach the delete path.
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
         where, where_params = self._prune_where(older_than_days, source, filters, whole_lineages=True)
+        if getattr(self, "_aurora_primary", False):
+            return 0
         removed_ids: list[str] = []
         def _do(conn):
             cursor = conn.execute(f"SELECT s.id FROM sessions s WHERE {where}", where_params)
@@ -555,11 +576,19 @@ class SessionMaintenanceMixin:
 
     def _page_pragmas(self, names: tuple[str, ...], fail_msg: str) -> Optional[list]:
         """Integer PRAGMAs over the existing connection (never a byte probe); None + debug log on failure."""
+        if getattr(self, "_aurora_primary", False):
+            return None
         try:
             with self._read_ctx() as conn:
                 if self._conn is None:
                     return None
-                return [int(conn.execute(f"PRAGMA {name}").fetchone()[0]) for name in names]
+                values: list[int] = []
+                for name in names:
+                    row = conn.execute(f"PRAGMA {name}").fetchone()
+                    if row is None:
+                        return None
+                    values.append(int(row[0]))
+                return values
         except Exception as exc:
             logger.debug(fail_msg, exc)
             return None
@@ -585,6 +614,8 @@ class SessionMaintenanceMixin:
         return None if values is None else (values[1] / values[0] if values[0] > 0 else 0.0)
 
     def _try_checkpoint(self, mode: str, fail_msg: str) -> None:
+        if getattr(self, "_aurora_primary", False) or self._conn is None:
+            return
         try:
             self._conn.execute(f"PRAGMA wal_checkpoint({mode})")
         except Exception as exc:
@@ -598,6 +629,8 @@ class SessionMaintenanceMixin:
         handle (corrupt image, replaced file, lost WAL generation) raises before any rewrite: a
         VACUUM reads every page and commits the result back, turning contained damage into an
         amplified one (#105670). Same guard ``_execute_write`` applies to every write."""
+        if getattr(self, "_aurora_primary", False):
+            return 0
         self._raise_if_db_corrupt()
         optimized = 0
         from hermes_state_fts_online import FtsFreeRefused
@@ -637,6 +670,9 @@ class SessionMaintenanceMixin:
         ``{"skipped", "pruned": {source: n}, "closed": {source: n}}`` plus ``"error"`` on failure."""
         from hermes_state_repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
         result: dict[str, Any] = {"skipped": False, "pruned": {}, "closed": {}}
+        if getattr(self, "_aurora_primary", False):
+            result["skipped"] = True
+            return result
         plan = self._source_retention_plan(source_days)
         if not plan:
             result["skipped"] = True
@@ -713,6 +749,9 @@ class SessionMaintenanceMixin:
         """
         from hermes_state_repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
         result: dict[str, Any] = {"skipped": False, "pruned": 0, "closed": 0, "vacuumed": False}
+        if getattr(self, "_aurora_primary", False):
+            result["skipped"] = True
+            return result
         if retention_days is None or retention_days < 0:
             # A negative retention would build a future cutoff and match every ended
             # session; auto_prune=false is the disable switch, not a negative bound.

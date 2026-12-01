@@ -11,6 +11,7 @@ import os
 import shutil
 import sqlite3
 import sys
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -767,8 +768,27 @@ def _note_pinned_skipped(db, filters, action):
           f"(pin is a keep flag). {optin}")
 
 
+def _report_aurora_primary_maintenance(db, action: str) -> int:
+    """Explain Aurora-primary mode cleanly instead of touching an unopened local SQLite store."""
+    if action == "prune":
+        print("Aurora primary mode is active (HERMES_AURORA_PRIMARY=1): bulk session pruning is not "
+              "supported against the Aurora Control Plane (use `hermes sessions delete <id>` to "
+              "remove individual Aurora sessions).")
+        if db.db_path.exists():
+            print(f"A legacy local SQLite store exists at {db.db_path} ({_size_mb(db.db_path):.1f} MB). "
+                  "Pass `--local-sqlite` to inspect or prune it directly.")
+        else:
+            print("Pass `--local-sqlite` if you need to inspect or prune a legacy local state.db.")
+        return 0
+    print("Aurora primary mode is active (HERMES_AURORA_PRIMARY=1): bulk session archiving is not "
+          "supported against the Aurora Control Plane.")
+    return 0
+
+
 def _cmd_prune_or_archive(db, args, action):
     prune = action == "prune"
+    if getattr(db, "_aurora_primary", False):
+        return _report_aurora_primary_maintenance(db, action)
     if prune and getattr(args, "never_active", False):
         return _prune_never_active_keyed(db, args)
     from hermes_cli.session_filters import build_prune_filters, describe_filters, format_epoch
@@ -1489,46 +1509,62 @@ def cmd_sessions(args, sessions_parser=None):
         and getattr(args, "format", None) in ("md", "qmd")
     )
     observational = action in _OBSERVATIONAL_DB_ACTIONS or (action == "export" and not deleting_export)
+    local_sqlite = action == "prune" and bool(getattr(args, "local_sqlite", False))
     if action == "prune":
-        # The always-on gateway owns the store: this process only reads the preview, the owner
-        # deletes. No gateway: the local prune below, behind the holder scan, as before.
-        from hermes_cli.sessions_owner import live_owner
-        args.owner_endpoint = live_owner()
-        observational = args.owner_endpoint is not None
+        if local_sqlite:
+            # Explicit legacy local state.db maintenance: bypass Aurora primary and live gateway owner.
+            args.owner_endpoint = None
+            observational = bool(getattr(args, "dry_run", False))
+        else:
+            # The always-on gateway owns the store: this process only reads the preview, the owner
+            # deletes. No gateway: the local prune below, behind the holder scan, as before.
+            from hermes_cli.sessions_owner import live_owner
+            args.owner_endpoint = live_owner()
+            observational = args.owner_endpoint is not None
     # A served-profile process has no single default home: pass the store path explicitly.
     path = get_hermes_home() / "state.db"
-    try:
-        db = SessionDB(db_path=path, read_only=observational)
-    except Exception as e:
-        # mode=ro cannot create the store; a reader on a fresh profile reports empty rather than failing.
-        if observational and not path.exists():
-            return _print_empty_store(action, args)
-        print("Could not open your session history database. "
-              "Run: hermes sessions repair to fix it (a backup is made first).")
-        print(f"Details: {e}")
-        return 1
-    try:
-        handler = _DB_HANDLERS.get(action)
-        if handler is None:
-            sessions_parser.print_help()
-            return
-        if (action in _HELD_STORE_ACTIONS and not getattr(args, "dry_run", False) and not getattr(args, "force", False)
-                and getattr(args, "owner_endpoint", None) is None):
-            from hermes_state_holders import held_store_refusal
-            # Same path the SessionDB above opened, so the scan never depends on the db object.
-            refusal = held_store_refusal(path, command=action)
-            if refusal:
-                print(refusal)
-                return 1
+    if local_sqlite and not path.exists():
+        print(f"No local SQLite session database at {path}.")
+        return 0
+    if local_sqlite:
+        from hermes_cli.aurora_sessions import local_sqlite_override
+        scope = local_sqlite_override()
+    else:
+        scope = nullcontext()
+    with scope:
         try:
-            return handler(db, args)
-        except sqlite3.OperationalError as e:
-            from hermes_state_repair import _schema_not_built
-
-            if not observational or not _schema_not_built(e):
-                raise
-            # A read-only opener skips schema migration, so a store from an older release can lack a column.
-            print(f"Error: session database needs migration — run any writing hermes command first ({e})")
+            db = SessionDB(db_path=path, read_only=observational)
+        except Exception as e:
+            # mode=ro cannot create the store; a reader on a fresh profile reports empty rather than failing.
+            if observational and not path.exists():
+                return _print_empty_store(action, args)
+            print("Could not open your session history database. "
+                  "Run: hermes sessions repair to fix it (a backup is made first).")
+            print(f"Details: {e}")
             return 1
-    finally:
-        db.close()
+        try:
+            handler = _DB_HANDLERS.get(action)
+            if handler is None:
+                sessions_parser.print_help()
+                return
+            if (action in _HELD_STORE_ACTIONS and not getattr(args, "dry_run", False) and not getattr(args, "force", False)
+                    and getattr(args, "owner_endpoint", None) is None
+                    and not getattr(db, "_aurora_primary", False)):
+                from hermes_state_holders import held_store_refusal
+                # Same path the SessionDB above opened, so the scan never depends on the db object.
+                refusal = held_store_refusal(path, command=action)
+                if refusal:
+                    print(refusal)
+                    return 1
+            try:
+                return handler(db, args)
+            except sqlite3.OperationalError as e:
+                from hermes_state_repair import _schema_not_built
+
+                if not observational or not _schema_not_built(e):
+                    raise
+                # A read-only opener skips schema migration, so a store from an older release can lack a column.
+                print(f"Error: session database needs migration — run any writing hermes command first ({e})")
+                return 1
+        finally:
+            db.close()

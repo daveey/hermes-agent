@@ -160,29 +160,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_delete.add_argument("session_id", help="Session ID to delete")
     add_yes_flag(sessions_delete, "Skip confirmation")
 
-    sessions_prune = sessions_subparsers.add_parser(
-        "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
-    _add_session_filter_args(
-        sessions_prune, "Delete sessions older than AGE — days if bare number, or a duration "
-        "like '5h'/'2d'/'1w', or an ISO timestamp (bare prune with no filters "
-        "defaults to 90 days; any filter matches all ages)")
-    _flag(sessions_prune, "--include-archived",
-        help="Also delete archived sessions (excluded by default)")
-    _flag(sessions_prune, "--include-pinned",
-        help="Also delete pinned sessions (excluded by default — pin is a keep flag)")
-    _flag(sessions_prune, "--never-active",
-        help="Instead of ended sessions, delete keyed gateway rows that were "
-            "opened and never used (no messages, tokens, tool calls or title) "
-            "and are older than AGE (default 30 days). Ordinary prune can "
-            "never reach these — it only ever selects ended sessions")
-    _flag(sessions_prune, "--force",
-        help="With no gateway running: run even while another Hermes process (Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped. With the gateway running, prune always goes through it")
-
-    sessions_archive = sessions_subparsers.add_parser(
-        "archive", help="Bulk-archive (soft-hide) sessions matching filters — no deletion")
-    _add_session_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
-                             "bare number of days, or ISO timestamp)")
-    _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
+    _add_prune_and_archive_parsers(sessions_subparsers, _add_session_filter_args)
 
     sessions_optimize = sessions_subparsers.add_parser(
         "optimize", help="Reclaim disk space: merge FTS5 segments + VACUUM (no data change)")
@@ -387,6 +365,36 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         return cmd_sessions(_args, sessions_parser=sessions_parser)
 
     sessions_parser.set_defaults(func=_dispatch_sessions)
+
+
+def _add_prune_and_archive_parsers(sessions_subparsers, add_session_filter_args):
+    """`sessions prune` and `sessions archive` (kept out of build_sessions_parser's size cap)."""
+    sessions_prune = sessions_subparsers.add_parser(
+        "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
+    add_session_filter_args(
+        sessions_prune, "Delete sessions older than AGE — days if bare number, or a duration "
+        "like '5h'/'2d'/'1w', or an ISO timestamp (bare prune with no filters "
+        "defaults to 90 days; any filter matches all ages)")
+    _flag(sessions_prune, "--include-archived",
+        help="Also delete archived sessions (excluded by default)")
+    _flag(sessions_prune, "--include-pinned",
+        help="Also delete pinned sessions (excluded by default — pin is a keep flag)")
+    _flag(sessions_prune, "--never-active",
+        help="Instead of ended sessions, delete keyed gateway rows that were "
+            "opened and never used (no messages, tokens, tool calls or title) "
+            "and are older than AGE (default 30 days). Ordinary prune can "
+            "never reach these — it only ever selects ended sessions")
+    _flag(sessions_prune, "--force",
+        help="With no gateway running: run even while another Hermes process (Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped. With the gateway running, prune always goes through it")
+    _flag(sessions_prune, "--local-sqlite",
+        help="Inspect or prune the legacy local SQLite state.db directly even when HERMES_AURORA_PRIMARY=1 is set "
+            "(bypasses Aurora primary mode and live gateway owner without sending deletes to Aurora)")
+
+    sessions_archive = sessions_subparsers.add_parser(
+        "archive", help="Bulk-archive (soft-hide) sessions matching filters — no deletion")
+    add_session_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
+                            "bare number of days, or ISO timestamp)")
+    _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
 
 
 def _add_repair_parsers(sessions_subparsers):

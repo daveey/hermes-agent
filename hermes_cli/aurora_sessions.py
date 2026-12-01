@@ -12,8 +12,9 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 import httpx
 
@@ -61,8 +62,33 @@ _SQLITE_SESSION_DB_NAMES = frozenset({
 })
 
 
+_LOCAL_SQLITE_OVERRIDE = threading.local()
+
+
+@contextmanager
+def local_sqlite_override() -> Iterator[None]:
+    """Temporarily bypass HERMES_AURORA_PRIMARY / HERMES_AURORA_SESSIONS on this thread.
+
+    Used by explicit local-store maintenance commands (e.g. ``hermes sessions prune --local-sqlite``)
+    so operators can inspect or prune a legacy local ``state.db`` even when Aurora primary mode is
+    configured in the environment, without sending write-through mutations to Aurora.
+    """
+    depth = getattr(_LOCAL_SQLITE_OVERRIDE, "depth", 0)
+    _LOCAL_SQLITE_OVERRIDE.depth = depth + 1
+    try:
+        yield
+    finally:
+        _LOCAL_SQLITE_OVERRIDE.depth = max(0, depth)
+
+
+def _is_local_sqlite_override_active() -> bool:
+    return getattr(_LOCAL_SQLITE_OVERRIDE, "depth", 0) > 0
+
+
 def is_aurora_primary_enabled() -> bool:
     """Return True when Postgres/Aurora is the sole primary store (zero SQLite state.db)."""
+    if _is_local_sqlite_override_active():
+        return False
     return os.environ.get("HERMES_AURORA_PRIMARY", "").strip().lower() in _TRUTHY  # health: allow HX002 -- Aurora primary store cutover flag
 
 
@@ -97,6 +123,8 @@ def profile_name_for_state_path(path: Any) -> str:
 
 def is_aurora_sessions_enabled() -> bool:
     """Return True when Aurora session reads/write-through (or primary mode) are enabled via env."""
+    if _is_local_sqlite_override_active():
+        return False
     if is_aurora_primary_enabled():
         return True
     return os.environ.get("HERMES_AURORA_SESSIONS", "").strip().lower() in _TRUTHY  # health: allow HX002 -- Aurora session store write-through/read flag
