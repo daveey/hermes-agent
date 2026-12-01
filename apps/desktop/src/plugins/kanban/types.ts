@@ -15,6 +15,9 @@ export interface KanbanTask {
   /** Profile that created the card (not necessarily a user-visible chat). */
   created_by?: null | string
   latest_summary?: null | string
+  /** Canonical attention verdict from the gateway (`kanban_open_asks.needs_you`): a human is asked something now.
+   *  Absent on gateways that predate the field. */
+  needs_you?: boolean
   comment_count?: number
   link_counts?: { parents: number; children: number }
   /** N-of-M child completion, or null when the task has no children. */

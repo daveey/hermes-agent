@@ -67,6 +67,21 @@ def needs_you(card: dict) -> bool:
     return bool(owner_device_step(park.get("wake_check")))
 
 
+def board_needs_you(card: dict, events: Iterable[Any] = ()) -> bool:
+    """``needs_you`` for one dashboard board row (the ``needs_you`` field of ``GET /board``).
+
+    The board row carries ``status``/``block_kind``/``human_request`` (and ``stale`` when a producer sets it) but not
+    the park history; ``events`` (``kind``/``payload`` rows) is supplied when the caller has it so legacy scheduled
+    device waits agree with the lanes. Rows outside blocked/triage/scheduled never need a human, so their history is
+    not read."""
+    if card.get("status") not in ("blocked", "triage", "scheduled"):
+        return False
+    view = {key: card.get(key) for key in ("status", "block_kind", "human_request", "stale", "wait", "wakes")}
+    if card.get("status") == "scheduled":
+        view["events"] = [{"kind": e["kind"], "payload": e["payload"]} for e in events]
+    return needs_you(view)
+
+
 def open_human_asks(card_refs: Iterable[str], count: int) -> list[dict[str, str]]:
     """``needs_you`` entries for one row: one ``card`` entry per open ask. ``card_refs`` are the owner-qualified
     keys (``<board>/<id>``) of the blocked cards of the row's lineage, from the snapshot that supplies ``count``

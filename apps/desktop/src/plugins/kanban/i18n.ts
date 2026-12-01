@@ -233,6 +233,11 @@ type KanbanMessages = {
   sidebar: {
     blocked: string
     blockedTip: (title: string, reason: string) => string
+    /** Header label while some cards need the user: "Blocked · 3 need you". */
+    blockedNeedYou: (count: number) => string
+    /** Muted sub-row: blocked cards only agents can move (dependency, time, transient, agent-held). */
+    heldByAgents: (count: number) => string
+    heldByAgentsTip: string
     noSession: string
     untitledSession: string
     openSession: (title: string) => string
@@ -490,6 +495,9 @@ export const en: KanbanMessages = {
   sidebar: {
     blocked: 'Blocked',
     blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
+    blockedNeedYou: (count: number) => `Blocked · ${count} need you`,
+    heldByAgents: (count: number) => `${count} held by agents`,
+    heldByAgentsTip: 'Blocked on a dependency, a timer or an agent — nothing is asked of you. Open the board to see them.',
     noSession: 'No session',
     untitledSession: 'Untitled session',
     openSession: (title: string) => `Open ${title}`
@@ -742,6 +750,9 @@ const ja: KanbanMessages = {
   sidebar: {
     blocked: 'ブロック中',
     blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
+    blockedNeedYou: (count: number) => `ブロック中 · ${count} 件があなた待ち`,
+    heldByAgents: (count: number) => `エージェント待ち ${count} 件`,
+    heldByAgentsTip: '依存関係・タイマー・エージェント待ちで、あなたへの依頼はありません。ボードで確認できます。',
     noSession: 'セッションなし',
     untitledSession: '無題のセッション',
     openSession: (title: string) => `${title} を開く`
@@ -992,6 +1003,9 @@ const zh: KanbanMessages = {
   sidebar: {
     blocked: '受阻',
     blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
+    blockedNeedYou: (count: number) => `受阻 · ${count} 项等你处理`,
+    heldByAgents: (count: number) => `${count} 项由代理持有`,
+    heldByAgentsTip: '因依赖、定时或代理而受阻，无需你操作。打开看板查看。',
     noSession: '无会话',
     untitledSession: '未命名会话',
     openSession: (title: string) => `打开 ${title}`
@@ -1241,6 +1255,9 @@ const zhHant: KanbanMessages = {
   sidebar: {
     blocked: '受阻',
     blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
+    blockedNeedYou: (count: number) => `受阻 · ${count} 項等你處理`,
+    heldByAgents: (count: number) => `${count} 項由代理持有`,
+    heldByAgentsTip: '因相依、計時或代理而受阻，無需你操作。開啟看板查看。',
     noSession: '無工作階段',
     untitledSession: '未命名工作階段',
     openSession: (title: string) => `開啟 ${title}`

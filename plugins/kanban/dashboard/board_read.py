@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from hermes_cli import kanban_db
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli import kanban_workflow
+from hermes_cli.kanban_open_asks import board_needs_you
 from plugins.kanban.dashboard.board_diagnostics import _attach_diagnostics
 from plugins.kanban.dashboard.board_run_history import retained_runs
 from plugins.kanban.dashboard.board_event_history import extend as extend_histories
@@ -461,11 +462,12 @@ def project(rows: dict, include_archived, diagnostics_from_inputs: Callable = di
             ages[task.id] = {"created_age_seconds": None, "started_age_seconds": None, "time_to_complete_seconds": None}
     assignees = sorted(set(kanban_db.list_profiles_on_disk()) | rows["task_assignees"])
     return project_captured(rows, include_archived, diagnostics_per_task=diagnostics_per_task,
-                            ages=ages, assignees=assignees, now=int(time.time()))
+                            ages=ages, assignees=assignees, now=int(time.time()),
+                            events_by_task=(rows["diag_inputs"] or (None, {}))[1])
 
 
 def project_captured(rows: dict, include_archived: bool, *, diagnostics_per_task: dict,
-                     ages: dict, assignees: list, now: int) -> dict:
+                     ages: dict, assignees: list, now: int, events_by_task: Optional[dict] = None) -> dict:
     """Pure canonical board projection, shared by legacy and owner reducers.
 
     Inputs are a coherent captured materialization plus explicit diagnostic, age,
@@ -475,10 +477,10 @@ def project_captured(rows: dict, include_archived: bool, *, diagnostics_per_task
     """
     plain = {**rows, "cards": tuple((fields, extra) for _t, fields, extra in rows["cards"])}
     return project_fields(plain, include_archived, diagnostics_per_task=diagnostics_per_task,
-                          ages=ages, assignees=assignees, now=now)
+                          ages=ages, assignees=assignees, now=now, events_by_task=events_by_task)
 
 
-def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assignees, now):
+def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assignees, now, events_by_task=None):
     """Canonical serializer over detached plain fields; no retained Task objects."""
     columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
     if include_archived:
@@ -488,6 +490,9 @@ def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assign
         d["age"] = fresh(ages[fields["id"]])
         d.update(fresh(extra))
         _attach_diagnostics(d, fresh(diagnostics_per_task.get(fields["id"])))
+        # [daveey] The canonical attention verdict (lanes ``you`` / session panel / filter) per row, so the sidebar
+        # Blocked section counts it instead of re-deriving it. Detached projections without history pass no events.
+        d["needs_you"] = board_needs_you(d, (events_by_task or {}).get(fields["id"], ()))
         preview_list_body(d)
         status = fields["status"]
         columns[status if status in columns else "todo"].append(d)

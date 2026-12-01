@@ -1,11 +1,12 @@
 /**
- * [daveey] Left-pane "Blocked" section: every blocked card on every board and
- * gateway, between Pinned and Projects (core's `sidebar.sections` area). This
- * replaces the in-app "task blocked" toast — the card stays visible here until
- * someone unblocks it, instead of a popup that vanishes. Cards are grouped
- * under the chat managing them (header click opens that chat on its own
- * gateway); a card row
- * opens the task's drawer on its own board. Hidden while nothing is blocked.
+ * [daveey] Left-pane "Blocked" section: the cards that ask the user something (the canonical `needs_you`
+ * verdict every gateway stamps on its board rows — the same set as the lanes `you` count, the session panel and
+ * the filter bar) on every board and gateway, between Pinned and Projects (core's `sidebar.sections` area). This
+ * replaces the in-app "task blocked" toast — the card stays visible here until someone unblocks it, instead of a
+ * popup that vanishes. Cards are grouped under the chat managing them (header click opens that chat on its own
+ * gateway); a card row opens the task's drawer on its own board. Blocked cards only agents can move (dependency,
+ * timer, transient, agent-held) collapse into one muted "N held by agents" row that opens the Kanban board.
+ * Hidden while nothing needs the user.
  */
 
 import {
@@ -106,11 +107,14 @@ export function BlockedTasksSection() {
 
   // Socket frames invalidate this key (api.ts onEventsFrame); the poll covers
   // boards without an open socket and the other gateways.
-  const { data: tasks } = useQuery({
+  const { data: all } = useQuery({
     queryFn: fetchBlockedTasks,
     queryKey: blockedKey(scope),
     refetchInterval: POLL_MS
   })
+
+  const tasks = all?.filter(task => task.attention)
+  const held = (all?.length ?? 0) - (tasks?.length ?? 0)
 
   if (!tasks?.length) {
     return null
@@ -129,7 +133,7 @@ export function BlockedTasksSection() {
     <SidebarSection
       count={tasks.length}
       hiddenCount={Math.max(0, tasks.length - visible)}
-      label={k.sidebar.blocked}
+      label={k.sidebar.blockedNeedYou(tasks.length)}
       loadMoreStep={LOAD_STEP}
       onLoadMore={() => setVisible(n => n + LOAD_STEP)}
       onToggle={() => $blockedSectionOpen.set(!open)}
@@ -184,6 +188,15 @@ export function BlockedTasksSection() {
           </Fragment>
         )
       })}
+      {held > 0 && (
+        <SidebarSectionRow
+          icon="circle-slash"
+          label={k.sidebar.heldByAgents(held)}
+          muted
+          onSelect={() => host.navigate('/kanban')}
+          tip={k.sidebar.heldByAgentsTip}
+        />
+      )}
     </SidebarSection>
   )
 }

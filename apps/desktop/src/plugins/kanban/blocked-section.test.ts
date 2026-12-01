@@ -4,7 +4,8 @@ import type { BlockedTask } from './api'
 
 const view = vi.hoisted(() => ({
   tasks: [] as BlockedTask[],
-  rows: [] as { icon: string; label: string; onSelect: () => void }[],
+  rows: [] as { icon: string; label: string; muted?: boolean; onSelect: () => void }[],
+  section: null as null | { count: number; label: string },
   openSession: vi.fn(),
   navigate: vi.fn()
 }))
@@ -12,7 +13,11 @@ const view = vi.hoisted(() => ({
 vi.mock('@hermes/plugin-sdk', async () => ({
   atom: (await import('nanostores')).atom,
   host: { activeConnectionId: () => 'local', navigate: view.navigate, openSession: view.openSession, state: {} },
-  SidebarSection: ({ children }: { children: React.ReactNode }) => children,
+  SidebarSection: (props: { children: React.ReactNode; count: number; label: string }) => {
+    view.section = { count: props.count, label: props.label }
+
+    return props.children
+  },
   SidebarSectionRow: (props: (typeof view.rows)[number]) => {
     view.rows.push(props)
 
@@ -27,6 +32,9 @@ vi.mock('./ui', () => ({
   useKanban: () => ({
     sidebar: {
       blocked: 'Blocked',
+      blockedNeedYou: (count: number) => `Blocked · ${count} need you`,
+      heldByAgents: (count: number) => `${count} held by agents`,
+      heldByAgentsTip: 'held',
       noSession: 'No managing session',
       untitledSession: 'Untitled session',
       openSession: (title: string) => title,
@@ -41,7 +49,7 @@ const { createElement } = await import('react')
 const { renderToStaticMarkup } = await import('react-dom/server')
 
 const card = (id: string, manager: BlockedTask['manager'], gateway?: string): BlockedTask =>
-  ({ board: 'default', gateway, id, manager, status: 'blocked', title: id }) as BlockedTask
+  ({ attention: true, board: 'default', gateway, id, manager, status: 'blocked', title: id }) as BlockedTask
 
 const mgr = (id: string, title: null | string = null, profile: null | string = null) => ({ id, profile, title })
 
@@ -118,6 +126,44 @@ describe('blocked group headers', () => {
       expect(view.navigate).not.toHaveBeenCalled()
     }
   )
+})
+
+describe('needs-you header and held-by-agents row', () => {
+  const held = (id: string): BlockedTask => ({ ...card(id, null), attention: false })
+
+  function renderAll(tasks: BlockedTask[]) {
+    view.tasks = tasks
+    view.rows = []
+    view.section = null
+    view.navigate.mockClear()
+    renderToStaticMarkup(createElement(BlockedTasksSection))
+  }
+
+  it('counts and lists only the cards that ask the user, and says so', () => {
+    renderAll([card('a', mgr('s1')), held('h1'), card('b', mgr('s1')), held('h2'), held('h3')])
+
+    expect(view.section).toEqual({ count: 2, label: 'Blocked · 2 need you' })
+    expect(view.rows.filter(r => !r.muted).map(r => r.label)).toEqual(['a', 'b'])
+  })
+
+  it('collapses agent-held cards into one muted row that opens the board', () => {
+    renderAll([card('a', mgr('s1')), held('h1'), held('h2'), held('h3')])
+
+    const row = view.rows.at(-1)!
+    expect(row.label).toBe('3 held by agents')
+    expect(row.muted).toBe(true)
+    row.onSelect()
+    expect(view.navigate).toHaveBeenCalledWith('/kanban')
+  })
+
+  it('shows no held row when every blocked card needs the user, and no section when none does', () => {
+    renderAll([card('a', mgr('s1'))])
+    expect(view.rows.some(r => /held by agents/.test(r.label))).toBe(false)
+
+    renderAll([held('h1'), held('h2')])
+    expect(view.section).toBeNull()
+    expect(view.rows).toEqual([])
+  })
 })
 
 describe('managingSessionRoute', () => {

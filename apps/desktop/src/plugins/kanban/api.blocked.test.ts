@@ -114,6 +114,73 @@ describe('fetchBlockedTasks', () => {
     ])
   })
 
+  it('lists exactly the cards the gateway stamps needs_you, across blocked/triage/scheduled columns', async () => {
+    registry('local')
+    // One card per kind the lanes `you` set distinguishes; `needs_you` is the gateway's verdict, so the Desktop
+    // must reproduce that id set and nothing else.
+    const verdict = (id: string, needs_you: boolean, status: string) => task(id, { created_at: 1, needs_you, status })
+
+    await bind(call => {
+      if (call.path === '/boards') {
+        return { boards: [{ counts: { blocked: 4, scheduled: 2, triage: 2 }, slug: 'default' }], current: 'default' }
+      }
+
+      return board({
+        blocked: [
+          verdict('human-request', true, 'blocked'),
+          verdict('dependency', false, 'blocked'),
+          verdict('transient', false, 'blocked'),
+          verdict('stale-replica', false, 'blocked')
+        ],
+        scheduled: [verdict('owner-step', true, 'scheduled'), verdict('timer', false, 'scheduled')],
+        triage: [verdict('triage-ask', true, 'triage'), verdict('agent-triage', false, 'triage')]
+      })
+    })
+
+    const tasks = await fetchBlockedTasks()
+
+    expect(tasks.filter(t => t.attention).map(t => t.id).sort()).toEqual(['human-request', 'owner-step', 'triage-ask'])
+    // Held blocked cards stay available to the section's "held by agents" row; held triage/scheduled never list.
+    expect(tasks.filter(t => !t.attention).map(t => t.id).sort()).toEqual(['dependency', 'stale-replica', 'transient'])
+    // The user's own cards sort first.
+    expect(tasks.slice(0, 3).every(t => t.attention)).toBe(true)
+  })
+
+  it('reads a board whose only card is a scheduled owner-step wait', async () => {
+    registry('local')
+    await bind(call => {
+      if (call.path === '/boards') {
+        return { boards: [{ counts: { scheduled: 1 }, slug: 'default' }], current: 'default' }
+      }
+
+      return board({ scheduled: [task('device', { needs_you: true, status: 'scheduled' })] })
+    })
+
+    expect((await fetchBlockedTasks()).map(t => [t.id, t.attention])).toEqual([['device', true]])
+  })
+
+  it('keeps the old every-blocked-card reading for a gateway without the field, and only for that gateway', async () => {
+    registry('local', 'old')
+    await bind(call => {
+      const gw = call.opts?.connectionId ?? 'local'
+
+      if (call.path === '/boards') {
+        return { boards: [{ counts: { blocked: 1, scheduled: 1 }, slug: 'default' }], current: 'default' }
+      }
+
+      return gw === 'old'
+        ? board({ blocked: [task('old-b', { status: 'blocked' })], scheduled: [task('old-s', { status: 'scheduled' })] })
+        : board({ blocked: [task('new-b', { needs_you: false, status: 'blocked' })] })
+    })
+
+    const tasks = await fetchBlockedTasks()
+
+    expect(tasks.map(t => [t.id, t.attention]).sort()).toEqual([
+      ['new-b', false],
+      ['old-b', true]
+    ])
+  })
+
   it('fans out to every gateway, survives a dead one, and routes the drawer to the owner', async () => {
     registry('local', 'mini', 'cloud')
     await bind(call => {

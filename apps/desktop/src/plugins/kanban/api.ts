@@ -1158,6 +1158,8 @@ export function mergeBoardLists(parts: Array<{ gateway: string; boards: BoardsRe
 /** A blocked card plus the board it lives on (the drawer opens it there). */
 export interface BlockedTask extends KanbanTask {
   board: string
+  /** True when the card asks the user something (the lanes `you` set); false = held by agents/time/dependencies. */
+  attention: boolean
   /** Creating profile, used when no visible chat manages this card. */
   creator?: null | string
   /** The chat managing the card, resolved to its live compression tip and
@@ -1178,9 +1180,19 @@ interface BoardsWithCounts extends BoardsResponse {
 const managerId = (task: KanbanTask): null | string =>
   (task.managing_session_id ?? task.session_id ?? '').trim() || null
 
-/** Every `blocked` card on every board of every gateway, highest priority
- *  first, then newest. Boards whose `/boards` counts say they hold no blocked
- *  card are skipped, so an idle fleet costs one `/boards` read per gateway.
+/** Columns that can hold a card asking the user something. */
+const ATTENTION_COLUMNS = ['blocked', 'triage', 'scheduled'] as const
+
+/** Whether a card asks the user something. A gateway stamps the canonical `needs_you` verdict on every board row;
+ *  one that predates the field keeps the old reading for its own cards only: every `blocked` card counts, triage and
+ *  scheduled never do. */
+export function cardNeedsYou(task: Pick<KanbanTask, 'needs_you'>, column: string): boolean {
+  return typeof task.needs_you === 'boolean' ? task.needs_you : column === 'blocked'
+}
+
+/** Every blocked card on every board of every gateway (plus triage/scheduled cards that ask the user something),
+ *  each tagged `attention`, the user's own first, then highest priority, then newest. Boards whose `/boards` counts
+ *  say they hold no such card are skipped, so an idle fleet costs one `/boards` read per gateway.
  *  A gateway that fails contributes nothing; throws only when all fail. */
 export async function fetchBlockedTasks(): Promise<BlockedTask[]> {
   const gateways = boardGateways()
@@ -1191,16 +1203,21 @@ export async function fetchBlockedTasks(): Promise<BlockedTask[]> {
       const { boards } = await read<BoardsWithCounts>('/boards')
 
       const slugs = (boards ?? [])
-        .filter(meta => (meta.counts ? (meta.counts.blocked ?? 0) > 0 : true))
+        .filter(meta => (meta.counts ? ATTENTION_COLUMNS.some(column => (meta.counts?.[column] ?? 0) > 0) : true))
         .map(meta => meta.slug)
 
       const parts = await Promise.allSettled(
         slugs.map(async slug => {
           const board = await read<KanbanBoard>(withSlug('/board', slug))
-          const tasks = board.columns.find(col => col.name === 'blocked')?.tasks ?? []
 
-          return tasks.map(task => ({
+          return ATTENTION_COLUMNS.flatMap(column =>
+            (board.columns.find(col => col.name === column)?.tasks ?? [])
+              .map(task => ({ attention: cardNeedsYou(task, column), task }))
+              // Triage/scheduled cards are listed only when they ask the user something; blocked cards always.
+              .filter(({ attention }) => attention || column === 'blocked')
+          ).map(({ attention, task }) => ({
             ...task,
+            attention,
             board: slug,
             gateway: gateways.length > 1 ? gateway : task.gateway,
             manager: null
@@ -1209,7 +1226,7 @@ export async function fetchBlockedTasks(): Promise<BlockedTask[]> {
       )
 
       const found = parts.flatMap(part => (part.status === 'fulfilled' ? part.value : []))
-      const ids = [...new Set(found.map(managerId).filter((id): id is string => Boolean(id)))]
+      const ids = [...new Set(found.filter(task => task.attention).map(managerId).filter((id): id is string => Boolean(id)))]
       let labels: SessionLabels['sessions'] = {}
       let profile: null | string = null
       let labelsAnswered = false
@@ -1252,7 +1269,12 @@ export async function fetchBlockedTasks(): Promise<BlockedTask[]> {
     rememberTaskOwner(task.id, task.board, task.gateway ?? gateways[0])
   }
 
-  return tasks.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (b.created_at ?? 0) - (a.created_at ?? 0))
+  return tasks.sort(
+    (a, b) =>
+      Number(b.attention) - Number(a.attention) ||
+      (b.priority ?? 0) - (a.priority ?? 0) ||
+      (b.created_at ?? 0) - (a.created_at ?? 0)
+  )
 }
 
 /** The assignee roster of `gateway` (default: the routed one) — profiles are

@@ -64,7 +64,7 @@ vi.mock('@hermes/plugin-sdk', async () => {
  return createElement('div', { 'data-icon': props.icon }, props.label) } }
 })
 vi.mock('@/plugins/kanban/ui', () => ({ ago: () => null, useKanban: () => ({ sidebar: {
-  blocked: 'Blocked', noSession: 'No managing session', untitledSession: 'Untitled session', openSession: (s: string) => s, blockedTip: (s: string) => s } }) }))
+  blocked: 'Blocked', blockedNeedYou: (n: number) => `Blocked · ${n} need you`, heldByAgents: (n: number) => `${n} held by agents`, heldByAgentsTip: 'held', noSession: 'No managing session', untitledSession: 'Untitled session', openSession: (s: string) => s, blockedTip: (s: string) => s } }) }))
 
 import { SessionTabAccent } from '@/app/chat/session-tab-accent'
 import { bindApi, fetchBlockedTasks, resetGatewayCooldowns } from '@/plugins/kanban/api'

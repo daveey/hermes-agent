@@ -769,6 +769,9 @@ def translate_card(
         "available_actions": list(card.get("available_actions") or ()),
         "metadata": meta,
     }
+    from hermes_cli.kanban_open_asks import board_needs_you
+
+    translated["needs_you"] = board_needs_you(translated)
     if body_truncated:
         translated["body_truncated"] = True
     if isinstance(card.get("admission_hold"), Mapping):
