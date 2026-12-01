@@ -148,7 +148,7 @@ def preview(client, task_id: str, *, now: int | None = None, **obligation) -> di
     path = store / f'{op_id}.json'
     frozen = {'op_id': op_id, 'request_sha256': sha, 'request': request}
     if path.exists():
-        if json.loads(path.read_text(encoding='utf-8')) != frozen:
+        if json.loads(path.read_text(encoding='utf-8-sig')) != frozen:
             raise ValueError('recovery preview already frozen with different bytes')
     else:
         tmp = path.with_suffix('.tmp')
@@ -164,7 +164,7 @@ def _frozen(op_id: str, sha: str) -> dict:
     path = _store() / f'{op_id}.json'
     if not path.is_file():
         raise ValueError('recovery preview unavailable')
-    frozen = json.loads(path.read_text(encoding='utf-8'))
+    frozen = json.loads(path.read_text(encoding='utf-8-sig'))
     request = frozen.get('request')
     if (frozen.get('op_id') != op_id or frozen.get('request_sha256') != sha or not isinstance(request, dict)
             or digest(canonical(request)) != sha):
