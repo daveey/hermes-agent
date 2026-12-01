@@ -91,9 +91,9 @@ def resolve_model_tier(
     """``(model, provider, reason)`` for a claimed task. ``model`` is None when the worker keeps whatever it
     would have run on anyway (its own pin or the profile's model); ``reason`` names the rule that decided."""
     cfg = load_tier_config() if cfg is None else cfg
-    from agent.model_routing import is_class_selector
+    from agent.model_routing import EXPLICIT_CLASS_SELECTORS, is_class_selector
     default_model = _str(cfg.get("default_model"))
-    if not is_class_selector(default_model) or default_model == "class:carbon":
+    if not is_class_selector(default_model) or default_model in EXPLICIT_CLASS_SELECTORS:
         default_model = "class:standard"
     from hermes_cli.kanban_review_model import is_review_run
     if is_review_run(conn, task, lane):
@@ -112,10 +112,10 @@ def resolve_model_tier(
         return "class:standard", "auto", "profile_out_of_scope"
     # Class defaults opt into class-preserving routing. Strong work must not
     # fall back to a profile that may itself now default to standard/fast.
-    from agent.model_routing import is_class_selector
+    from agent.model_routing import EXPLICIT_CLASS_SELECTORS, is_class_selector
     strong_model = _str(cfg.get("strong_model"))
     strong: tuple[Optional[str], Optional[str]]
-    if strong_model and is_class_selector(strong_model) and strong_model != "class:carbon":
+    if strong_model and is_class_selector(strong_model) and strong_model not in EXPLICIT_CLASS_SELECTORS:
         # An explicit strong tier names its model, so review/retry work no longer follows whatever the
         # profile's default happens to be (a profile switch once moved 558 strong runs to a GPT).
         strong = (strong_model, "auto")
@@ -399,7 +399,8 @@ def _resolve_dispatch_tier(conn, task, *, lane, cfg=None, collector=None):
 
 def _route_from_base(conn, task, base, *, lane, cfg):
     """:func:`resolve_dispatch_tier` after the tier and ratio choice: the episode, wall and pace moves of *base*."""
-    if base[0] == "class:carbon":
+    from agent.model_routing import EXPLICIT_CLASS_SELECTORS
+    if base[0] in EXPLICIT_CLASS_SELECTORS:
         return base
     from hermes_cli.kanban_quota_episode import active, decision
     _, route = decision(conn, task, lane=lane, cfg=cfg, base=base)

@@ -5,7 +5,7 @@ than acquiring a guessed class; approved native pins retain their exact tuple.
 """
 from copy import deepcopy
 
-from agent.model_routing import ModelRoutingError, eligible_routes, is_class_selector, validate_policy
+from agent.model_routing import EXPLICIT_CLASSES, ModelRoutingError, eligible_routes, is_class_selector, validate_policy
 
 
 class HostRoutingConfigError(ModelRoutingError):
@@ -71,7 +71,7 @@ def allowed_pins(config):
     policy = config["model_routing"]
     return sorted({route["model"] for level in policy.get("routes", {})
                    for route in eligible_routes(policy, level)
-                   if route["billing"] == "subscription" or level == "carbon"})
+                   if route["billing"] == "subscription" or level in EXPLICIT_CLASSES})
 
 
 def pin_policy(model, provider, config):
@@ -79,7 +79,7 @@ def pin_policy(model, provider, config):
     policy = config["model_routing"]
     matches = [(level, route) for level in policy.get("routes", {})
                for route in eligible_routes(policy, level)
-               if (route["billing"] == "subscription" or level == "carbon") and route["model"] == model
+               if (route["billing"] == "subscription" or level in EXPLICIT_CLASSES) and route["model"] == model
                and provider in (None, "", "auto", route["provider"])]
     if len(matches) != 1:
         raise ManagedPinRejectedError(model, provider, allowed_pins(config))
@@ -132,7 +132,7 @@ def resolve_managed_runtime(model, provider, *, config, session_id=None, require
 def verify_selected_route(model, provider, metadata, config):
     """Validate a resolved tuple in its recorded class, not every registry class."""
     if not metadata or (metadata.get("billing_group") != "subscription"
-                        and metadata.get("requested_class") != "carbon"):
+                        and metadata.get("requested_class") not in EXPLICIT_CLASSES):
         raise ModelRoutingError("Managed request lacks verified subscription provenance; recreate runtime")
     if (metadata.get("selected_model"), metadata.get("selected_provider")) != (model, provider):
         raise ModelRoutingError("Managed request changed selected route identity")

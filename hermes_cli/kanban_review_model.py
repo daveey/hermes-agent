@@ -456,10 +456,12 @@ def resolve_review_model(conn, task, cfg, *, collector=None):
     from hermes_cli.kanban_refusal_fallback import refused_providers
     safety_refused = set(refused_providers(conn, task.id))
     override = _override(conn, task)
+    from agent.model_routing import EXPLICIT_CLASS_SELECTORS
     # A card's explicit paid class survives review only when no newer handoff
-    # supersedes it. Ordinary review candidates must never select carbon.
-    if not override and str(getattr(task, "model_override", None) or "").strip() == "class:carbon":
-        return "class:carbon", "auto", "class"
+    # supersedes it. Ordinary review candidates must never select explicit paid classes.
+    task_override = str(getattr(task, "model_override", None) or "").strip()
+    if not override and task_override in EXPLICIT_CLASS_SELECTORS:
+        return task_override, "auto", "class"
     assignee = getattr(task, "assignee", None)
     refusal = registry_refusal(override[0], override[1], assignee) if override else None
     class_override = bool(override and is_class_selector(override[0]))
@@ -469,8 +471,8 @@ def resolve_review_model(conn, task, cfg, *, collector=None):
         why = class_unroutable_reason(override[0], _assignee_config(assignee) or {})
         if why:
             raise ReviewModelUnavailable(f"Review model {override[0]} is unroutable: {why}")
-        if override[0] == "class:carbon":
-            return "class:carbon", "auto", "review_override"
+        if override[0] in EXPLICIT_CLASS_SELECTORS:
+            return override[0], "auto", "review_override"
     # Model attribution is audit-only; distinct execution is enforced by verdict custody.
     from hermes_cli.kanban_llm_pacing_dispatch import held_pools
     now = time.time()

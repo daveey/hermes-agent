@@ -192,8 +192,9 @@ def _strong_fallback(task, base, walls, cfg, now):
         return None
     from hermes_cli.kanban_class_walls import class_wall_routes
     config = load_tier_config() if cfg is None else cfg
+    from agent.model_routing import EXPLICIT_CLASS_SELECTORS
     strong = str(config.get('strong_model') or '')
-    if strong == 'class:carbon':
+    if strong in EXPLICIT_CLASS_SELECTORS:
         return None
     if strong.startswith('class:'):
         routes, _known = class_wall_routes(task, strong, now=now, extra_walls=walls)
@@ -271,13 +272,14 @@ def alternate_route(conn, task, walls, base, now):
     if not model:
         block = config.get('model') or {}
         model = block.get('default') if isinstance(block, dict) else block
+    from agent.model_routing import EXPLICIT_CLASSES
     # A concrete default must belong to a known class; never guess its strength.
     level = str(model or '').removeprefix('class:')
-    if level == 'carbon':
+    if level in EXPLICIT_CLASSES:
         return None
     if not str(model or '').startswith('class:'):
         levels = [key for key, routes in policy.get('routes', {}).items()
-                  if key != 'carbon' and any(r['model'] == model for r in routes)]
+                  if key not in EXPLICIT_CLASSES and any(r['model'] == model for r in routes)]
         if len(levels) != 1:
             return None
         level = levels[0]

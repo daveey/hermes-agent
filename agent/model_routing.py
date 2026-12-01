@@ -9,7 +9,10 @@ from __future__ import annotations
 from agent.model_routing_state import RoutingState
 
 AUTOMATIC_CLASSES = frozenset({"deep", "standard", "fast"})
-CLASSES = AUTOMATIC_CLASSES | {"carbon"}
+EXPLICIT_CLASSES = frozenset({"carbon", "neon"})
+EXPLICIT_CLASS_SELECTORS = frozenset(f"class:{level}" for level in EXPLICIT_CLASSES)
+EXPLICIT_MODELS = frozenset({"gemini-4-carbon", "gemini-4-neon"})
+CLASSES = AUTOMATIC_CLASSES | EXPLICIT_CLASSES
 BILLING = frozenset({"subscription", "credit-funded", "metered"})
 SUBSCRIPTION_PROVIDERS = frozenset({"anthropic", "openai-codex", "xai-oauth"})
 
@@ -71,7 +74,7 @@ def validate_policy(policy):
         raise ModelRoutingError("Unsupported model_routing policy_version")
     routes = policy.get("routes", {})
     if not isinstance(routes, dict) or set(routes) - CLASSES:
-        raise ModelRoutingError("Registry must contain only deep/standard/fast/carbon route lists")
+        raise ModelRoutingError("Registry must contain only deep/standard/fast/carbon/neon route lists")
     for level, entries in routes.items():
         if not isinstance(entries, list):
             raise ModelRoutingError(f"{level} routes must be a list")
@@ -104,14 +107,15 @@ def _capable(route, requirements):
 
 def eligible_routes(policy, level, requirements=None, excluded=(), eligible=None):
     """Shared billing/capability filter for allocation and non-allocating probes."""
-    explicit = {(r["provider"], r["model"]) for r in policy.get("routes", {}).get("carbon", [])}
-    return [r for r in policy.get("routes", {}).get(level, [])
+    routes_map = policy.get("routes", {})
+    explicit = {(r["provider"], r["model"]) for cls in EXPLICIT_CLASSES for r in routes_map.get(cls, [])}
+    return [r for r in routes_map.get(level, [])
             if r.get("eligible") is True and r.get("funding_verified") is True
-            and (level == "carbon" or (r["model"] != "gemini-4-carbon"
+            and (level in EXPLICIT_CLASSES or (r["model"] not in EXPLICIT_MODELS
                  and (r["provider"], r["model"]) not in explicit))
             and (r["provider"], r["model"]) not in excluded
             and _capable(r, requirements or {})
-            and (level == "carbon" or r["billing"] == "subscription" or
+            and (level in EXPLICIT_CLASSES or r["billing"] == "subscription" or
                  (policy.get("allow_metered", False) and not policy.get("enforce_subscription_only", False)))
             and (eligible is None or eligible(r))]
 

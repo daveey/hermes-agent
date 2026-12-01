@@ -19,6 +19,9 @@ describe('model-neutral Kanban requirements', () => {
     fireEvent.change(selector, { target: { value: 'class:carbon' } })
     expect(onChange).toHaveBeenLastCalledWith({ effort: '', model: 'class:carbon', provider: 'auto' })
     expect(overrideCreateFields({ effort: '', model: 'class:carbon', provider: 'auto' })).toEqual({ model_override: 'class:carbon', provider_override: 'auto' })
+    fireEvent.change(selector, { target: { value: 'class:neon' } })
+    expect(onChange).toHaveBeenLastCalledWith({ effort: '', model: 'class:neon', provider: 'auto' })
+    expect(overrideCreateFields({ effort: '', model: 'class:neon', provider: 'auto' })).toEqual({ model_override: 'class:neon', provider_override: 'auto' })
   })
 
   it('does not display or resubmit a historical concrete pin', () => {

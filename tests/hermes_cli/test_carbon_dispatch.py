@@ -100,4 +100,51 @@ def test_carbon_card_review_handoff_precedence(board, monkeypatch, handoff):
 
 def test_dashboard_exposes_explicit_carbon():
     from plugins.kanban.dashboard.plugin_api import model_options
-    assert "class:carbon" in model_options()["providers"][0]["models"]
+    models = model_options()["providers"][0]["models"]
+    assert "class:carbon" in models
+    assert "class:neon" in models
+
+
+@pytest.mark.parametrize("case", ["default", "retry", "pattern", "review"])
+def test_neon_cannot_be_configured_as_implicit_tier(monkeypatch, case):
+    from hermes_cli import kanban_review_model as review
+    monkeypatch.setattr(review, "is_review_run", lambda *a: False)
+    monkeypatch.setattr(tier, "_prior_failure", lambda *a: "run_crashed" if case == "retry" else None)
+    cfg = {"default_model": "class:neon", "strong_model": "class:neon",
+           "default_model_keep_patterns": ["routine"] if case == "pattern" else []}
+    result = tier.resolve_model_tier(None, task(), lane="review" if case == "review" else "ready", cfg=cfg)
+    assert result[:2] == ("class:standard" if case == "default" else "class:deep", "auto")
+
+
+@pytest.mark.parametrize("lane", ["ready", "review"])
+def test_explicit_card_neon_survives_tiering(monkeypatch, lane):
+    from hermes_cli import kanban_review_model as review
+    monkeypatch.setattr('hermes_cli.kanban_refusal_fallback.refused_providers', lambda *a: [])
+    monkeypatch.setattr(review, "_override", lambda *a: None)
+    assert tier.resolve_model_tier(None, task("class:neon"), lane=lane, cfg={}) == (
+        "class:neon", "auto", "class")
+    from hermes_cli import kanban_quota_episode as episode
+    monkeypatch.setattr(episode, "decision", lambda *a, **k: pytest.fail("neon entered quota reroute"))
+    assert tier._route_from_base(None, task("class:neon"), ("class:neon", "auto", "class"),
+                                 lane=lane, cfg={}) == ("class:neon", "auto", "class")
+
+
+def test_explicit_review_handoff_neon_and_quota_exclusions(monkeypatch):
+    from hermes_cli import kanban_model_assignment as assignment
+    from hermes_cli import kanban_quota_episode as episode
+    from hermes_cli import kanban_model_neutral as neutral
+    from hermes_cli import kanban_pin_reroute as pin
+    from hermes_cli import kanban_review_model as review
+    from tests.agent.test_carbon_routing import neon_config
+
+    monkeypatch.setattr('hermes_cli.kanban_refusal_fallback.refused_providers', lambda *a: [])
+    monkeypatch.setattr(assignment, "_assignee_config", lambda *a: neon_config())
+    monkeypatch.setattr(review, "_override", lambda *a: ("class:neon", "auto"))
+    monkeypatch.setattr(review, "registry_refusal", lambda *a: None)
+    assert review.resolve_review_model(None, task(), {}) == ("class:neon", "auto", "review_override")
+    monkeypatch.setattr(neutral, "routing_view", lambda t: t)
+    assert episode._strong_fallback(task(), ("class:standard", "auto", "default"), {},
+                                    {"strong_model": "class:neon"}, 0) is None
+    assert episode.alternate_route(None, task(), {"gemini": 100}, ("class:neon", "auto", "class"), 0) is None
+    assert episode.alternate_route(None, task(), {"gemini": 100}, ("gemini-4-neon", "gemini", "default"), 0) is None
+    assert pin.peer_route(task(), "gemini-4-neon", {}) is None

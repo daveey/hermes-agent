@@ -91,3 +91,46 @@ def test_managed_carbon_fence_rejects_spoofed_class_or_identity(tmp_path):
                    {"selected_model": "other"}):
         with pytest.raises(ModelRoutingError):
             verify_selected_route(result["model"], result["provider"], {**result["metadata"], **change}, config)
+
+
+def neon_config(billing="metered"):
+    config = carbon_config(billing)
+    config["model_routing"]["routes"]["neon"] = [{
+        "provider": "gemini", "model": "gemini-4-neon", "billing": billing,
+        "weight": 1, "eligible": True, "funding_verified": True,
+        "capabilities": {"tools": True, "vision": True, "json": True, "streaming": True},
+    }]
+    return config
+
+
+@pytest.mark.parametrize("billing", ["metered", "credit-funded"])
+def test_explicit_neon_resolves_and_passes_outbound_policy(tmp_path, billing):
+    from agent.model_routing_managed import allowed_pins, pin_policy
+
+    config = neon_config(billing)
+    assert exact_class_selector("class:neon")
+    result = resolve_model_route("class:neon", config=config, session_id="explicit-neon",
+                                 state_path=tmp_path / "routes.db")
+    assert (result["provider"], result["model"]) == ("gemini", "gemini-4-neon")
+    assert result["metadata"]["requested_class"] == "neon"
+    verify_selected_route(result["model"], result["provider"], result["metadata"], config)
+    assert "gemini-4-neon" in allowed_pins(config)
+    level, _ = pin_policy("gemini-4-neon", "gemini", config)
+    assert level == "neon"
+
+
+@pytest.mark.parametrize("level", ["standard", "deep", "fast"])
+@pytest.mark.parametrize("allow_metered", [False, True])
+def test_neon_cannot_be_ordinary_capacity_or_fallback(tmp_path, level, allow_metered):
+    config = neon_config()
+    routing_policy = config["model_routing"]
+    routing_policy.update(allow_metered=allow_metered, enforce_subscription_only=False)
+    paid = routing_policy["routes"]["neon"][0]
+    routing_policy["routes"][level].append(paid)
+    assert paid not in eligible_routes(routing_policy, level)
+    args = dict(config=config, state_path=tmp_path / "routes.db", session_id=f"neon-{level}")
+    assert resolve_model_route("class:" + level, **args)["provider"] != "gemini"
+    del routing_policy["routes"]["neon"]
+    routing_policy["enforce_subscription_only"] = True
+    with pytest.raises(ModelRoutingError):
+        resolve_model_route("gemini-4-neon", "gemini", **args)

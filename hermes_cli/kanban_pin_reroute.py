@@ -188,9 +188,10 @@ def peer_route(task: Any, model: str, walled: dict) -> Optional[tuple[str, str]]
         return None
     if not policy.get("enabled"):
         return None
+    from agent.model_routing import EXPLICIT_CLASSES
     # The pin's strength is its class; a model in no class (or in two) has no peer we can prove equal.
     levels = [key for key, routes in policy.get("routes", {}).items()
-              if key != "carbon" and any(r["model"] == model for r in routes)]
+              if key not in EXPLICIT_CLASSES and any(r["model"] == model for r in routes)]
     if len(levels) != 1:
         return None
     providers = config.get("providers") or {}

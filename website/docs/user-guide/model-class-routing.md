@@ -5,7 +5,7 @@ title: Model class routing
 # Model class routing
 
 Class routing is an opt-in, profile-local allocator. Set a workload's model to
-`class:deep`, `class:standard`, `class:fast`, or explicitly `class:carbon`, with provider `auto`. Hermes
+`class:deep`, `class:standard`, `class:fast`, or explicitly `class:carbon` / `class:neon`, with provider `auto`. Hermes
 resolves the marker before constructing a provider request. Classes are operator
 assignments, not model-name guesses; failure never downgrades to another class.
 
@@ -21,6 +21,7 @@ assignments, not model-name guesses; failure never downgrades to another class.
 | `model_routing.routes.standard` | `[]` | Exact routes eligible for standard workloads. |
 | `model_routing.routes.fast` | `[]` | Exact routes eligible for fast workloads. |
 | `model_routing.routes.carbon` | `[]` | Explicit-only routes, including Gemini `gemini-4-carbon`; never automatic capacity. |
+| `model_routing.routes.neon` | `[]` | Explicit-only routes, including Gemini `gemini-4-neon`; never automatic capacity. |
 
 Each route requires `provider`, `model`, `billing`, `weight`, and `capabilities`.
 Identifiers are exact. `weight` is an integer from 1 to 100 and must be identical
