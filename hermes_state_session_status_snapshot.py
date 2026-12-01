@@ -164,6 +164,13 @@ def _control_items(sid: str) -> tuple[list[dict], list[dict]]:
 
 def _process_items(db: Any, tip: str) -> list[dict]:
     """Live and retained processes of this chat from the registry's strict qualified inventory."""
+    foreign, own = _process_inventory(db, tip)
+    return foreign + own
+
+
+def _process_inventory(db: Any, tip: str, *, proof: bool = False) -> tuple[list[dict], list[dict]]:
+    """``(checkpoint-only items another backend supervises, this interpreter's own registry rows)``.
+    ``proof`` adds a running host process's ``pid`` and ``birth`` (kernel start time)."""
     from tools.process_registry import process_registry
     from hermes_state_process_checkpoint import checkpoint_items
     from tools.process_registry_results import _owner_pass
@@ -171,8 +178,8 @@ def _process_items(db: Any, tip: str) -> list[dict]:
     # One lineage handle for the whole inventory (results, owner filter, checkpoint), opened under the owner's home.
     with _so()._owner_scope(db), _owner_pass():
         rows = process_registry.list_sessions(include_retained=True, strict=True, owner_session_id=tip)
-        checkpoints = checkpoint_items(process_registry, tip, {row['session_id'] for row in rows})
-    items = list(checkpoints)
+        checkpoints = checkpoint_items(process_registry, tip, {row['session_id'] for row in rows}, proof=proof)
+    items = []
     for row in rows:
         if row.get("status") != "exited":
             state = "running"
@@ -182,29 +189,46 @@ def _process_items(db: Any, tip: str) -> list[dict]:
                 "at": float(row.get("exited_at") or 0)}
         if state == "failed" and (row.get("acknowledged") or process_registry.is_completion_consumed(row["session_id"])):
             item["acknowledged"] = True  # the agent read this exit (poll acknowledge / wait / log): handled
+        if proof and state == "running":
+            item.update(_host_proof(process_registry.get(row["session_id"])))
         items.append(item)
-    return items
+    return list(checkpoints), items
 
 
 def _process_source(db: Any) -> str:
     """Which inventory a process reading is: this host plus the checkpoint file it read (one per Hermes home,
-    resolved under the chat owner's home like the reading itself)."""
+    resolved under the chat owner's home like the reading itself). The path is canonical (symlinks resolved):
+    two spellings of one home are one inventory, or a reading through one spelling could never settle what
+    was reported through the other."""
+    import os
     import socket
     from tools.process_registry import _checkpoint_path
 
     with _so()._owner_scope(db):
-        path = str(_checkpoint_path().absolute())
+        path = os.path.realpath(_checkpoint_path())
     host = "-".join(socket.gethostname().split())[:120] or "unknown-host"
     return f"{host}:{hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}"
 
 
+def _host_proof(session: Any) -> dict[str, int]:
+    """``pid`` + ``birth`` of a host process: what lets any interpreter of this source later prove it dead."""
+    pid, birth = getattr(session, "pid", None), getattr(session, "host_start_time", None)
+    if getattr(session, "pid_scope", None) != "host" or type(pid) is not int or type(birth) is not int:
+        return {}
+    return {"pid": pid, "birth": birth} if pid > 0 and birth > 0 else {}
+
+
 def process_evidence(db: Any, sid: str) -> dict[str, Any]:
-    """This host's process reading for the Aurora control plane's refresh, which cannot see the registry or
-    checkpoint of the gateway owning the chat (without it a chat whose background processes still ran read as
-    ``done``). ``{"processes": [...]}`` is the complete inventory of ``process_source`` only (this host + home),
-    never of the session: an Aurora chat can be refreshed from a host that does not run its processes, and the
-    control plane replaces just that source's items. A raising reader is ``{"processes_error": ...}``, never an
-    empty list; a source that cannot be named sends no reading at all."""
+    """What this interpreter knows of the chat's processes, for the Aurora control plane's refresh, which
+    cannot see the registry or checkpoint of the gateway owning the chat (without it a chat whose background
+    processes still ran read as ``done``).
+
+    ``{"processes": [...]}`` is evidence, never an inventory: one home has several interpreters (gateway,
+    per-turn workers, CLI), each holding part of its processes in memory, and their checkpoint is best-effort,
+    so no reader can prove its list complete. The control plane therefore changes only the processes a
+    reading names, under ``process_source`` (this host + home); nothing is settled by omission (see
+    ``gone_processes``). A raising reader is ``{"processes_error": ...}``; a source that cannot be named
+    sends no reading at all."""
     try:
         with _so()._db_scope(db) as handle:
             source = _process_source(handle)
@@ -213,12 +237,48 @@ def process_evidence(db: Any, sid: str) -> dict[str, Any]:
         return {}
     try:
         with _so()._db_scope(db) as handle:
-            items = _process_items(handle, _so()._tip(handle, sid))
+            foreign, own = _process_inventory(handle, _so()._tip(handle, sid), proof=True)
     except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
         logger.warning("session status: processes unreadable for %s (aurora refresh)", sid, exc_info=True)
         return {"process_source": source, "processes_error": f"process_read_failed:{type(exc).__name__}"}
-    keep = ("id", "state", "at", "acknowledged", "label")
-    return {"process_source": source, "processes": [{k: item[k] for k in keep if k in item} for item in items]}
+    keep = ("id", "state", "at", "acknowledged", "label", "pid", "birth")
+    return {"process_source": source, "processes": [{k: item[k] for k in keep if k in item} for item in foreign + own]}
+
+
+def gone_processes(reading: dict[str, Any], response: Any) -> list[dict[str, str]]:
+    """Processes the control plane still waits on for this source that this reading did not name and that
+    are provably dead (their recorded pid no longer runs with that birth): an exit nobody observed, e.g. one
+    during a gateway restart. A pid that still runs, or whose start time cannot be read, proves nothing."""
+    from tools.process_registry import process_registry
+
+    if "processes" not in reading or not isinstance(response, dict):
+        return []
+    named = {item["id"] for item in reading["processes"]}
+    gone = []
+    for item in response.get("process_source_open") or ():
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] in named:
+            continue
+        pid, birth = item.get("pid"), item.get("birth")
+        if type(pid) is not int or type(birth) is not int or pid <= 0 or birth <= 0:
+            continue
+        if process_registry._detached_host_fate(pid, birth) != "running":
+            gone.append({"id": item["id"], "state": "gone"})
+    return gone
+
+
+def aurora_refresh(db: Any, sid: str, trigger: str, post: Any) -> Any:
+    """One Aurora outcome refresh carrying this interpreter's process evidence; when the control plane answers
+    with open processes of this source that are provably dead, a second request names them ``gone``."""
+    reading = process_evidence(db, sid)
+    res = post(sid, trigger=trigger, process_evidence=reading)
+    try:
+        gone = gone_processes(reading, res)
+    except Exception:  # health: allow BLE001 -- an unproven exit stays waited on; the refresh itself stands
+        logger.warning("session status: could not check reported processes of %s", sid, exc_info=True)
+        return res
+    if not gone:
+        return res
+    return post(sid, trigger=trigger, process_evidence={"process_source": reading["process_source"], "processes": gone}) or res
 
 
 def _goal_items(db: Any, ids: list[str]) -> list[dict]:

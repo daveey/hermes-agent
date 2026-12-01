@@ -8,6 +8,7 @@ snapshot readers, against a mock control-plane transport.
 
 from __future__ import annotations
 
+import errno
 import json
 import subprocess
 
@@ -15,6 +16,7 @@ import httpx
 import pytest
 
 import hermes_state_outcome as so
+import hermes_state_session_status_snapshot as snapshot
 from hermes_cli import aurora_sessions
 from tools import process_registry as registry_module
 from tools.process_registry import ProcessSession
@@ -25,15 +27,24 @@ receipts = fixtures.receipts
 db = fixtures.db
 
 
+class _Bodies(list):
+    """Request bodies the mock control plane received; ``open`` is what it answers as the caller's source's
+    open processes (the real service's ``process_source_open``)."""
+
+    open: list = []
+
+
 @pytest.fixture
 def control_plane(monkeypatch):
-    bodies: list[dict] = []
+    bodies = _Bodies()
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/sessions/chat/refresh-outcome"
         bodies.append(json.loads(request.content))
-        return httpx.Response(200, json={"session_id": "chat", "changed": True,
-                                         "outcome": {"kind": "waiting", "source": "turn_end", "at": 1.0}})
+        answer = {"session_id": "chat", "changed": True, "outcome": {"kind": "waiting", "source": "turn_end", "at": 1.0}}
+        if "process_source" in bodies[-1]:
+            answer["process_source_open"] = bodies.open
+        return httpx.Response(200, json=answer)
 
     monkeypatch.setattr(aurora_sessions, "is_aurora_primary_enabled", lambda: True)
     aurora_sessions.set_http_client_for_tests(httpx.Client(base_url="http://cp.test", transport=httpx.MockTransport(handler)))
@@ -47,6 +58,13 @@ def sleeper():
     yield proc
     proc.kill()
     proc.wait()
+
+
+def _live(sleeper, pid_id="proc_live") -> ProcessSession:
+    registry = registry_module.process_registry
+    return ProcessSession(id=pid_id, command="bb-land --wait", cwd="/", task_id="task", parent_session_id="chat",
+                          pid=sleeper.pid, pid_scope="host", detached=True, persist_on_release=True,
+                          notify_on_complete=True, host_start_time=registry._safe_host_start_time(sleeper.pid))
 
 
 def _running(body: dict) -> list[str]:
@@ -63,6 +81,9 @@ def test_detached_persist_on_release_registry_process_is_sent_running(db, contro
     so.refresh_outcome("chat", "turn_end", db=db)
     assert _running(control_plane[-1]) == ["process:proc_live"]
     assert "processes_error" not in control_plane[-1]
+    # With how any later interpreter of this home can prove it dead.
+    assert (control_plane[-1]["processes"][0]["pid"], control_plane[-1]["processes"][0]["birth"]) == (
+        sleeper.pid, live.host_start_time)
     # ``hermes sessions outcome --refresh`` (manual) carries the same evidence.
     so.refresh_outcome("chat", "manual", db=db)
     assert _running(control_plane[-1]) == ["process:proc_live"]
@@ -86,14 +107,14 @@ def test_checkpoint_only_process_is_sent_running(db, control_plane, sleeper, tmp
     fixtures.turn(db)
     so.refresh_outcome("chat", "turn_end", db=db)
     assert _running(control_plane[-1]) == ["process:proc_foreign"]
+    assert control_plane[-1]["processes"][0]["pid"] == sleeper.pid and control_plane[-1]["processes"][0]["birth"] > 0
 
 
 def test_a_reading_names_its_own_source_so_another_host_or_home_cannot_speak_for_the_owner(
         db, control_plane, sleeper, tmp_path, monkeypatch):
     """An Aurora chat can be refreshed (``hermes sessions outcome --refresh``) from a host or Hermes home that
-    does not run its processes. That reader's inventory is empty while the owner's sleeper still runs, so every
-    reading carries the source it is the complete inventory OF, and the control plane replaces only that
-    source's items (its tests: another source's ``[]`` keeps the owner's running process)."""
+    does not run its processes. A reading carries the source it speaks for, and the control plane changes
+    only the processes it names under that source: a reader that knows nothing names nothing."""
     owner, other = tmp_path / "owner-home" / "processes.json", tmp_path / "other-home" / "processes.json"
     owner.parent.mkdir()
     owner.write_text(json.dumps([{
@@ -101,10 +122,13 @@ def test_a_reading_names_its_own_source_so_another_host_or_home_cannot_speak_for
         "host_start_time": registry_module.process_registry._safe_host_start_time(sleeper.pid),
         "pid_scope": "host", "command": "sleep 60"}]))
     fixtures.turn(db)
+    sources = []
 
     def refresh(checkpoint, host, trigger="manual"):
         monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
         monkeypatch.setattr("socket.gethostname", lambda: host)
+        with so._db_scope(db) as handle:
+            sources.append(snapshot._process_source(handle))
         so.refresh_outcome("chat", trigger, db=db)
         return control_plane[-1]
 
@@ -114,8 +138,10 @@ def test_a_reading_names_its_own_source_so_another_host_or_home_cannot_speak_for
     other_host = refresh(owner.parent / "absent.json", "host-b")
     same_path_other_host = refresh(owner, "host-b")
     assert sleeper.poll() is None
-    assert other_home["processes"] == [] and other_host["processes"] == []
-    sources = [body["process_source"] for body in (first, other_home, other_host, same_path_other_host)]
+    # Nothing known there: nothing named, under their own source.
+    assert other_home == {"trigger": "manual", "process_source": sources[1], "processes": []}
+    assert other_host == {"trigger": "manual", "process_source": sources[2], "processes": []}
+    assert first["process_source"] == sources[0] and same_path_other_host["process_source"] == sources[3]
     assert len(set(sources)) == 4, sources
     assert all(src and not any(ch.isspace() for ch in src) and len(src) <= 200 for src in sources)
     assert sources[0].startswith("host-a:") and str(tmp_path) not in "".join(sources)
@@ -124,9 +150,144 @@ def test_a_reading_names_its_own_source_so_another_host_or_home_cannot_speak_for
     assert again["process_source"] == first["process_source"]
 
 
-def test_an_unreadable_inventory_still_names_its_source(db, control_plane, tmp_path, monkeypatch):
+def test_a_same_home_interpreter_that_knows_nothing_names_nothing_and_settles_only_a_proven_exit(
+        db, control_plane, sleeper, tmp_path, monkeypatch):
+    """Review of 07cb0793b8: checkpoint publication is best-effort, so after a failed first write (ENOSPC)
+    the file is absent while the owning interpreter still supervises a live process. Another interpreter of
+    the same host and home (a CLI ``--refresh``) has an empty registry and reads no checkpoint. Its reading
+    names nothing (the control plane removes nothing by omission), and it names the process ``gone`` only
+    once the pid the owner reported is dead."""
+    checkpoint = tmp_path / "home" / "processes.json"
+    checkpoint.parent.mkdir()
+    monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+    owner = registry_module.process_registry
+    live = _live(sleeper)
+    owner._running[live.id] = live
+
+    def enospc(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    import utils
+    with monkeypatch.context() as full_disk:
+        full_disk.setattr(utils, "atomic_json_write", enospc)
+        owner._write_checkpoint()  # the production writer: the failure is swallowed, no file appears
+    assert not checkpoint.exists()
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    reported = control_plane[-1]
+    assert _running(reported) == ["process:proc_live"]
+    control_plane.open = [{"kind": "process", **reported["processes"][0]}]  # what the control plane now holds
+
+    foreign = registry_module.ProcessRegistry()  # a second interpreter: same host, same home, own registry
+    with monkeypatch.context() as second:
+        second.setattr(registry_module, "process_registry", foreign)
+        for trigger in ("manual", "turn_end"):
+            sent = len(control_plane)
+            so.refresh_outcome("chat", trigger, db=db)
+            assert sleeper.poll() is None
+            # One request, naming nothing: the process is alive, so nothing says it ended.
+            assert control_plane[sent:] == [
+                {"trigger": trigger, "process_source": reported["process_source"], "processes": []}]
+        # The owning interpreter died without reporting the exit (a gateway restart); the process then ends.
+        sleeper.kill()
+        sleeper.wait()
+        sent = len(control_plane)
+        so.refresh_outcome("chat", "manual", db=db)
+        assert control_plane[sent:] == [
+            {"trigger": "manual", "process_source": reported["process_source"], "processes": []},
+            {"trigger": "manual", "process_source": reported["process_source"],
+             "processes": [{"id": "process:proc_live", "state": "gone"}]}]
+
+
+def test_gone_needs_proof_a_live_or_unprovable_process_is_never_named(db, control_plane, sleeper, monkeypatch):
+    registry = registry_module.process_registry
+    live = _live(sleeper)
+    registry._running[live.id] = live
+    fixtures.turn(db)
+    birth = live.host_start_time
+    control_plane.open = [
+        {"kind": "process", "id": "process:proc_live", "state": "running", "pid": 1, "birth": 1},  # named by the reading
+        {"kind": "process", "id": "process:proc_alive", "state": "running", "pid": sleeper.pid, "birth": birth},
+        {"kind": "process", "id": "process:proc_reused", "state": "running", "pid": sleeper.pid, "birth": birth + 1},
+        {"kind": "process", "id": "process:proc_no_proof", "state": "running"},
+        {"kind": "process", "id": "process:proc_half", "state": "running", "pid": 2 ** 22 + 7},
+        {"kind": "process", "id": "process:proc_bool", "state": "running", "pid": True, "birth": True},
+        "garbage",
+    ]
+    so.refresh_outcome("chat", "turn_end", db=db)
+    # A pid whose start time differs is another process: ours ended. Everything else proves nothing.
+    assert control_plane[-1]["processes"] == [{"id": "process:proc_reused", "state": "gone"}]
+    # A start time that cannot be read is not proof either.
+    monkeypatch.setattr(type(registry), "_safe_host_start_time", staticmethod(lambda pid: None))
+    sent = len(control_plane)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert len(control_plane) == sent + 1 and _running(control_plane[-1]) == ["process:proc_live"]
+
+
+def test_an_old_control_plane_without_the_open_list_gets_one_request(db, control_plane, sleeper):
+    registry_module.process_registry._running["proc_live"] = _live(sleeper)
+    control_plane.open = None
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert len(control_plane) == 1 and _running(control_plane[0]) == ["process:proc_live"]
+
+
+def test_two_spellings_of_one_home_are_one_source(db, control_plane, sleeper, tmp_path, monkeypatch):
+    """Review of 07cb0793b8: a symlinked spelling of the home hashed to a second source, so the process both
+    spellings reported running stayed running under the alias after the real spelling reported its exit."""
+    real = tmp_path / "real-home"
+    real.mkdir()
+    alias = tmp_path / "alias-home"
+    alias.symlink_to(real, target_is_directory=True)
+    registry = registry_module.process_registry
+    live = _live(sleeper)
+    registry._running[live.id] = live
+    fixtures.turn(db)
+
+    def refresh(home, trigger):
+        monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: home / "processes.json")
+        so.refresh_outcome("chat", trigger, db=db)
+        return control_plane[-1]
+
+    by_real, by_alias = refresh(real, "turn_end"), refresh(alias, "manual")
+    assert _running(by_real) == _running(by_alias) == ["process:proc_live"]
+    assert by_real["process_source"] == by_alias["process_source"]
+    live.exited, live.exit_code = True, 0
+    del registry._running[live.id]
+    registry._finished[live.id] = live
+    settled = refresh(real, "notice")
+    assert settled["process_source"] == by_alias["process_source"]
+    assert [p["state"] for p in settled["processes"]] == ["succeeded"]
+
+
+def test_a_checkpoint_only_reader_adds_what_runs_and_names_nothing_once_the_entry_is_gone(
+        db, control_plane, sleeper, tmp_path, monkeypatch):
+    """Seeing another backend's process in the checkpoint does not make this interpreter its supervisor: once
+    the entry is gone it names nothing, and only the supervisor's report or a dead pid settles it."""
+    checkpoint = tmp_path / "processes.json"
+    entry = {"session_id": "proc_foreign", "parent_session_id": "chat", "pid": sleeper.pid,
+             "host_start_time": registry_module.process_registry._safe_host_start_time(sleeper.pid),
+             "pid_scope": "host", "command": "sleep 600"}
+    checkpoint.write_text(json.dumps([entry]))
+    monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert _running(control_plane[-1]) == ["process:proc_foreign"]
+    control_plane.open = [{"kind": "process", **control_plane[-1]["processes"][0]}]
+    checkpoint.write_text("[]")
+    sent = len(control_plane)
+    so.refresh_outcome("chat", "manual", db=db)
+    assert len(control_plane) == sent + 1 and control_plane[-1]["processes"] == []
+    sleeper.kill()
+    sleeper.wait()
+    so.refresh_outcome("chat", "manual", db=db)
+    assert control_plane[-1]["processes"] == [{"id": "process:proc_foreign", "state": "gone"}]
+
+
+def test_an_unreadable_inventory_still_names_its_source(db, control_plane, sleeper, tmp_path, monkeypatch):
     checkpoint = tmp_path / "processes.json"
     monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+    registry_module.process_registry._running["proc_live"] = _live(sleeper)
     fixtures.turn(db)
     so.refresh_outcome("chat", "turn_end", db=db)
     source = control_plane[-1]["process_source"]
@@ -146,14 +307,12 @@ def test_a_source_that_cannot_be_named_sends_no_reading(db, control_plane, monke
     assert control_plane[-1] == {"trigger": "turn_end"}
 
 
-def test_other_owner_and_no_process_send_a_complete_empty_reading(db, control_plane):
+def test_other_owner_and_no_process_name_nothing(db, control_plane):
     registry_module.process_registry._running["proc_other"] = ProcessSession(
         id="proc_other", command="sleep 60", cwd="/", task_id="task", parent_session_id="other")
     fixtures.turn(db)
     so.refresh_outcome("chat", "turn_end", db=db)
-    assert control_plane[-1]["processes"] == []
-    assert control_plane[-1]["trigger"] == "turn_end"
-    assert control_plane[-1]["process_source"]
+    assert control_plane[-1]["processes"] == [] and set(control_plane[-1]) == {"trigger", "process_source", "processes"}
 
 
 def test_unreadable_processes_are_an_error_never_an_empty_list(db, control_plane, tmp_path, monkeypatch):

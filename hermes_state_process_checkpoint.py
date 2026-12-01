@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 
-def checkpoint_items(registry, owner, known):
+def checkpoint_items(registry, owner, known, *, proof=False):
     from tools.environments.sandbox_scope import sandbox_visible
     from tools.process_display import display_command
     from tools.process_registry import _checkpoint_path
@@ -42,4 +42,6 @@ def checkpoint_items(registry, owner, known):
             raise ValueError('process checkpoint missing completion evidence')
         items.append({'kind': 'process', 'id': f'process:{pid}', 'state': 'running',
                       'label': (display_command(entry.get('command')).strip() or pid)[:120], 'at': 0.0})
+        if proof:  # how another reader of this home can later prove the process dead
+            items[-1].update(pid=host_pid, birth=birth)
     return items
