@@ -882,15 +882,20 @@ def _tool_continue(
         wake_at = (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ") if after else \
             stamp.wake_backstop("", now=int(now.timestamp()))
         payload["scheduled_until"] = wake_at
+        payload["metadata"].update({
+            "scheduled_until": wake_at,
+            stamp.KEY: stamp.policy("scheduled", kind="continued", now=int(now.timestamp()),
+                                    wake_at=stamp.epoch(wake_at)),
+        })
         if wake_check:
             sched_meta = ak._build_schedule_metadata(wake_check=wake_check)
             payload["wake_check"] = wake_check
             payload["wake_every_seconds"] = check_every or 900
             if sched_meta.get("wake_on_card"):
                 payload["wake_on_card"] = sched_meta["wake_on_card"]
+        # Wake, deadline and continuation commit together before the run is released. No post-release write may
+        # overwrite a newer owner's park if this request's response is delayed.
         res = cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=payload)
-        stamp.stamp(cli, tid, "scheduled", kind="continued", actor=actor, now=int(now.timestamp()),
-                    wake_at=stamp.epoch(wake_at), extra={"scheduled_until": wake_at})
     else:
         res = cli.update_card(tid, {"status": "ready", "actor": actor, "metadata": {"continuation": continuation}})
     status = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))

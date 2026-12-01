@@ -168,6 +168,28 @@ def test_continue_probe_park_gets_backstop_and_deadline():
     assert not {'scheduled_wake_missing', 'escalation_deadline_missing'} & set(row['violations'])
 
 
+@pytest.mark.parametrize('args', [{'resume_after_seconds': 1200}, {'wake_check': 'probe'}])
+def test_continue_cannot_overwrite_a_newer_park(args):
+    class ReparkCP(StatefulCP):
+        def _request(self, method, path, *, query=None, body=None):
+            result = super()._request(method, path, query=query, body=body)
+            if method == 'POST' and path.endswith('/schedule'):
+                # The first park committed and released the run; another actor parks before its reply arrives.
+                self.new_wake = _epoch(body['scheduled_until']) + 3600
+                self.new_record = stamp.policy('scheduled', kind='scheduled', now=self.new_wake - 100,
+                                               wake_at=self.new_wake)
+                self.cards['t_park']['metadata'].update(
+                    scheduled_until=stamp.iso(self.new_wake), actionability_deadline=self.new_record)
+            return result
+
+    cp = ReparkCP()
+    assert _dispatch(cp, 'kanban_continue', {'checkpoint': 'c', **args})['ok'] is True
+    meta = cp.cards['t_park']['metadata']
+    assert meta['scheduled_until'] == stamp.iso(cp.new_wake)
+    assert meta[stamp.KEY] == cp.new_record
+    assert not any(method == 'PATCH' for method, _, _ in cp.calls)
+
+
 def test_continue_delayed_resume_keeps_its_own_clock():
     cp = StatefulCP()
     before = int(datetime.now(UTC).timestamp())

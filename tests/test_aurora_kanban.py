@@ -1198,8 +1198,9 @@ def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None
     assert sched["wake_every_seconds"] == 120 and sched["schedule_reason"] == "kanban_continue: Waiting on CI"
     cont = sched["metadata"]["continuation"]
     assert cont["resume_after_seconds"] == 1200 and cont["awaiting"] == {"kind": "ci"} and cont["metadata"] == {"pr": 1}
-    assert [b["metadata"]["actionability_deadline"]["policy"] for m, _, b in fc.calls if m == "PATCH"] == [
-        "scheduled-wake-grace-v1"]
+    assert sched["metadata"]["actionability_deadline"]["policy"] == "scheduled-wake-grace-v1"
+    assert sched["metadata"]["scheduled_until"] == sched["scheduled_until"]
+    assert not any(m == "PATCH" for m, _, _ in fc.calls)
     # wake_check alone parks with the fixed 24 h clock backstop (t_98fddbcad25344d6), and a card wait gets wake_on_card
     fc2 = _ContinueClient()
     json.loads(ak.try_tool_dispatch(
