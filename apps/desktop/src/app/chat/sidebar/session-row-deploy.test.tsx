@@ -129,14 +129,10 @@ it.each(['expired', 'unknown', 'retained', 'local-expiry'])(
       act(() => vi.advanceTimersByTime(240_000))
     }
 
-    const running = container.querySelector('[data-card-timer="running"]')!
-    const deploy = container.querySelector('[data-card-timer="waiting"]')!
     const blocked = container.querySelector('[data-card-timer="blocked"]')!
-    expect(running.className).toContain('text-sky-400')
-    expect(deploy.className).toContain('text-[#a371f7]')
-    expect(getComputedStyle(deploy).color).toBe('rgb(163, 113, 247)')
+    expect(container.querySelectorAll('[data-card-timer]')).toHaveLength(1)
     expect(blocked.className).toContain('text-muted-foreground')
-    expect(running.textContent).toBe(source === 'local-expiry' ? '19m' : '15m')
+    expect(blocked.textContent).toBe(source === 'local-expiry' ? '19m' : '15m')
     const label = container.querySelector('[data-testid="session-row-card-timers"]')!.getAttribute('aria-label')!
     expect(label).toMatch(/unknown/)
     expect(label).toMatch(/last confirmed/)

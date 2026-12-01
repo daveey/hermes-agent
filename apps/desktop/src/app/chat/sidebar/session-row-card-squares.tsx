@@ -219,7 +219,12 @@ export function flatRowCardMarks(
   statusStripe?: null | SessionStatusStripe,
   counts = false
 ): ReactNode {
-  const readouts = !counts && statusStripe === 'external' ? sessionWaitEtas(session, Date.now() / 1000) : []
+  const now = Date.now() / 1000
+
+  const readouts = !counts && statusStripe === 'external'
+    ? sessionWaitEtas(session, now).filter(eta => waitReadout(eta, now) !== null)
+    : []
+
   const colours = counts ? backgroundCardColours(session) : trailingColours(session, executionUnknown)
 
   if (!gatewayIcon && !readouts.length && !colours.length && !rowTimers(session).cards.length) {
@@ -231,18 +236,20 @@ export function flatRowCardMarks(
       {counts ? (
         <BackgroundCardSquares sessions={[session]} />
       ) : readouts.length ? (
-        <SessionRowEtaReadout etas={readouts} />
+        <SessionRowCardTimers session={session}>
+          {title => <SessionRowEtaReadout etas={readouts} timerTitle={title} />}
+        </SessionRowCardTimers>
       ) : (
         <CardSquares colours={colours} />
       )}
-      <SessionRowCardTimers session={session} />
+      {!readouts.length && <SessionRowCardTimers session={session} />}
       {gatewayIcon}
     </span>
   )
 }
 
-/** `<waited> / <expected>  <left>` in aligned tabular columns; the soonest-ending wait leads, the rest are in the title. */
-export function SessionRowEtaReadout({ etas }: { etas: WaitEta[] }) {
+/** Only the soonest-ending wait is visible; all wait and elapsed details remain in the tooltip. */
+export function SessionRowEtaReadout({ etas, timerTitle = '' }: { etas: WaitEta[]; timerTitle?: string }) {
   const [fast, setFast] = useState(false)
   const now = useWaitClock(fast)
 
@@ -266,23 +273,18 @@ export function SessionRowEtaReadout({ etas }: { etas: WaitEta[] }) {
     return null
   }
 
-  const title = readouts.map(r => r.title).join('\n')
+  const title = [...readouts.map(r => r.title), ...(timerTitle ? [timerTitle] : [])].join('\n')
 
   return (
     <Tip label={<span className="whitespace-pre-line">{title}</span>} side="top">
       <span
         aria-label={title}
-        className="pointer-events-auto ml-1 inline-grid grid-cols-[1.75rem_2.125rem_2rem] items-baseline gap-x-[2px] text-right align-middle tabular-nums"
+        className="pointer-events-auto ml-1 inline-flex items-baseline text-right align-middle tabular-nums"
         data-over={lead.over ? 'true' : undefined}
         data-testid="session-row-eta"
         role="img"
       >
-        <span className="opacity-75 text-(--ui-text-secondary)" data-eta="waited">
-          {lead.waited}
-        </span>
-        <span className="pl-0.5 text-left" data-eta="expected">
-          / {lead.expected ?? '?'}
-        </span>
+
         <span
           className={lead.unknown ? undefined : cn('font-medium', !lead.over && !lead.deploy && 'text-sky-400')}
           data-eta="left"

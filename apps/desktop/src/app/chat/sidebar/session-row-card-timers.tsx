@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
@@ -28,7 +28,11 @@ export function compactElapsed(seconds: number): string {
 }
 
 /** At most 40% of the row (160px), preserving title, PR chip and the final gateway mark. */
-export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
+export function SessionRowCardTimers({ session, children }: {
+  session: SessionInfo
+  /** An ETA owns the visible age; retain elapsed details in its tooltip. */
+  children?: (title: string) => ReactNode
+}) {
   'use no memo' // The retained evidence expires on local display ticks, not only on row replacements.
 
   const { t } = useI18n()
@@ -52,7 +56,7 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
     )
     .sort(
       (a, b) =>
-        Number(a.state === 'blocked') - Number(b.state === 'blocked') || a.since - b.since || a.id.localeCompare(b.id)
+        Number(b.state === 'blocked') - Number(a.state === 'blocked') || a.since - b.since || a.id.localeCompare(b.id)
     )
 
   const hasCards = cards.length > 0
@@ -77,7 +81,7 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
   }, [hasCards])
 
   if (!cards.length) {
-    return null
+    return children ? children('') : null
   }
 
   const text = (c: TimedCard) => compactElapsed(now - c.since)
@@ -105,7 +109,7 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
 
   let used = 12
 
-  const visible = cards.slice(0, 5).filter(c => {
+  const visible = cards.slice(0, 1).filter(c => {
     used += text(c).length * 6 + 5
 
     return used <= budget
@@ -120,6 +124,10 @@ export function SessionRowCardTimers({ session }: { session: SessionInfo }) {
     : ''
 
   const title = label + (timers.more ? `\n… +${timers.more}` : '') + confirmation
+
+  if (children) {
+    return children(title)
+  }
 
   return (
     <Tip label={<span className="whitespace-pre-line">{title}</span>} side="top">

@@ -1611,12 +1611,14 @@ describe('per-card elapsed clocks on actual flat rows', () => {
       )
 
       const timers = screen.getByTestId('session-row-card-timers')
-      expect([...timers.querySelectorAll('[data-card-timer]')].map(c => c.textContent)).toEqual(['45s', '1m'])
+      expect([...timers.querySelectorAll('[data-card-timer]')].map(c => c.textContent)).toEqual(['1m'])
       const cloud = container.querySelector('[data-slot="session-gateway-device"]')!
       expect(timers.nextElementSibling).toBe(cloud)
       expect(cloud.nextElementSibling).toBeNull()
       act(() => vi.advanceTimersByTime(1000))
-      expect(timers.querySelector('[data-card-timer="running"]')?.textContent).toBe('46s')
+      expect(timers.getAttribute('aria-label')).toContain('Running card · Running · 46s')
+      expect(timers.querySelector('[data-timer-overflow]')).not.toBeNull()
+      expect(timers.querySelectorAll('[data-card-timer]')).toHaveLength(1)
     } finally {
       $sidebarRowMeta.set(before)
     }

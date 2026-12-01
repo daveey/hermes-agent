@@ -49,7 +49,7 @@ describe('the ETA readout on light-blue rows', () => {
 
     const readout = getByTestId('session-row-eta')
 
-    expect(text(readout)).toBe('12m / 25m 13m')
+    expect(text(readout)).toBe('13m')
     expect(readout.getAttribute('aria-label')).toBe(
       `Waiting on ${label} · waited 12m · expected 25m (basis) · 13m left`
     )
@@ -88,7 +88,7 @@ describe('the ETA readout on light-blue rows', () => {
       })
     )
 
-    expect(text(getByTestId('session-row-eta'))).toBe(clock ? '12m / 25m 13m' : '12m / ? —')
+    expect(text(getByTestId('session-row-eta'))).toBe(clock ? '13m' : '—')
     expect(queryByTestId('session-row-card-squares')).toBeNull()
   })
 
@@ -128,7 +128,7 @@ describe('the ETA readout on light-blue rows', () => {
     const readout = getByTestId('session-row-eta')
     const left = readout.querySelector('[data-eta="left"]') as HTMLElement
 
-    expect(text(readout)).toBe('41m / 25m +16m')
+    expect(text(readout)).toBe('+16m')
     expect(readout.getAttribute('data-over')).toBe('true')
     expect(left.style.color).toBe('rgb(240, 136, 62)') // #f0883e
     expect(left.className).not.toContain('sky')
@@ -141,8 +141,20 @@ describe('the ETA readout on light-blue rows', () => {
     const { getByTestId } = draw(row({ kanban_external: 1, kanban_external_cards: [card('github_run', eta)] }))
     const readout = getByTestId('session-row-eta')
 
-    expect(text(readout)).toBe('3.4h / ? —')
+    expect(text(readout)).toBe('—')
     expect((readout.querySelector('[data-eta="left"]') as HTMLElement).className).not.toContain('sky')
+  })
+
+  it('keeps the elapsed signal when an older gateway sends an ETA without a clock origin', () => {
+    vi.useFakeTimers({ now: NOW * 1000 })
+
+    const { container, queryByTestId } = draw(row({
+      kanban_external_cards: [card('github_run', { wait_kind: 'ci', expected_s: 60 })],
+      kanban_timed_cards: [{ id: 'run', title: 'Running card', state: 'running', since: NOW - 120 }]
+    }))
+
+    expect(queryByTestId('session-row-eta')).toBeNull()
+    expect(container.querySelector('[data-card-timer]')?.textContent).toBe('2m')
   })
 
   it('counts down live', () => {
@@ -150,11 +162,11 @@ describe('the ETA readout on light-blue rows', () => {
     const eta = { expected_s: 25 * 60, wait_kind: 'ci', waited_since: NOW - 12 * 60 }
     const { getByTestId } = draw(row({ kanban_external: 1, kanban_external_cards: [card('github_run', eta)] }))
 
-    expect(text(getByTestId('session-row-eta'))).toBe('12m / 25m 13m')
+    expect(text(getByTestId('session-row-eta'))).toBe('13m')
     act(() => {
       vi.advanceTimersByTime(3 * 60 * 1000)
     })
-    expect(text(getByTestId('session-row-eta'))).toBe('15m / 25m 10m')
+    expect(text(getByTestId('session-row-eta'))).toBe('10m')
   })
 
   it('leads with the wait that ends soonest and lists every wait in the title', () => {
@@ -168,7 +180,7 @@ describe('the ETA readout on light-blue rows', () => {
 
     const readout = getByTestId('session-row-eta')
 
-    expect(text(readout)).toBe('12m / 25m 13m')
+    expect(text(readout)).toBe('13m')
     expect(readout.getAttribute('aria-label')?.split('\n')).toHaveLength(2)
   })
 })

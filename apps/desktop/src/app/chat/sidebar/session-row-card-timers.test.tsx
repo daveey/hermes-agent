@@ -85,14 +85,11 @@ it('keeps running, blocked, and deploy timers while dropping ci/clock waits on a
   )
 
   expect(getByTestId('session-row-eta')).not.toBeNull()
-  const timers = [...container.querySelectorAll('[data-card-timer]')]
-  expect(
-    timers.map(el => [el.getAttribute('data-card-timer'), el.getAttribute('data-wait-kind'), el.textContent])
-  ).toEqual([
-    ['waiting', 'deploy', '5m'],
-    ['running', null, '2m'],
-    ['blocked', null, '6m']
-  ])
+  expect(container.querySelectorAll('[data-card-timer]')).toHaveLength(0)
+  const title = getByTestId('session-row-eta').getAttribute('aria-label')
+  expect(title).toContain('Active worker · Running · 2m')
+  expect(title).toContain('Hub deploy · Waiting on deploy · 5m')
+  expect(title).toContain('Needs input · Needs you · 6m')
 })
 
 it('refuses a future deploy wait clock even with a fresh observation', () => {
@@ -154,7 +151,7 @@ it('removes grey squares but preserves counts and the running-card count', () =>
   expect(runningCardCount(fields as SessionInfo)).toBe(2)
 })
 
-it('orders blue left, red right, oldest first; five clocks and overflow, full tooltip, cloud last', () => {
+it('shows only the oldest blocked clock, overflow, full tooltip, and cloud last', () => {
   vi.useFakeTimers({ now: NOW * 1000 })
 
   const cards = [
@@ -170,14 +167,7 @@ it('orders blue left, red right, oldest first; five clocks and overflow, full to
   const timers = getByTestId('session-row-card-timers')
   expect(
     [...timers.querySelectorAll('[data-card-timer]')].map(c => [c.getAttribute('data-card-timer'), c.textContent])
-  ).toEqual([
-    ['running', '50s'],
-    ['running', '45s'],
-    ['running', '40s'],
-    ['blocked', '1m'],
-    ['blocked', '1m']
-  ])
-  expect(container.querySelector('[data-card-timer="running"]')?.className).toContain('text-sky-400')
+  ).toEqual([['blocked', '1m']])
   expect(container.querySelector('[data-card-timer="blocked"]')?.className).toContain('text-red-500')
   expect(container.querySelector('[data-timer-overflow]')?.textContent).toBe('…')
 
@@ -212,8 +202,29 @@ it('suppresses stale clocks on owner-list failure and restores them after an aut
   first.unmount()
   const [recovered] = mergeOfflineFallback([live], [offline], { ['local\u0000default']: true })
   const { container } = draw(recovered)
-  expect(container.querySelector('[data-card-timer="running"]')?.textContent).toBe('45s')
+  expect(container.querySelector('[data-card-timer="running"]')).toBeNull()
   expect(container.querySelector('[data-card-timer="blocked"]')?.textContent).toBe('1m')
+})
+
+it('without blockers leads with the oldest running or deploy clock', () => {
+  vi.useFakeTimers({ now: NOW * 1000 })
+
+  const first = draw({
+    kanban_observed_at: NOW,
+    kanban_timed_cards: [
+      timer('new', 'running', 60),
+      { id: 'deploy', title: 'Deploy', state: 'waiting', wait_kind: 'deploy', since: NOW - 180 },
+      timer('old', 'running', 120)
+    ]
+  })
+
+  expect(first.container.querySelectorAll('[data-card-timer]')).toHaveLength(1)
+  expect(first.container.querySelector('[data-card-timer]')?.textContent).toBe('3m')
+  expect(first.container.querySelector('[data-timer-overflow]')).not.toBeNull()
+  first.unmount()
+  const single = draw({ kanban_timed_cards: [timer('only', 'running', 60)] })
+  expect(single.container.querySelector('[data-card-timer]')?.textContent).toBe('1m')
+  expect(single.container.querySelector('[data-timer-overflow]')).toBeNull()
 })
 
 it('does not start a display clock on rows without timed cards', () => {
@@ -289,9 +300,10 @@ it('keeps ETA and other coloured marks alongside elapsed clocks with the cloud l
   expect(first.container.querySelector('[data-card-colour="green"]')).toBeNull()
 
   first.unmount()
-  const { getByTestId } = draw(fields, 'external')
-  expect(getByTestId('session-row-eta').nextElementSibling).toBe(getByTestId('session-row-card-timers'))
-  expect(getByTestId('session-row-card-timers').nextElementSibling).toBe(getByTestId('cloud'))
+  const { getByTestId, queryByTestId } = draw(fields, 'external')
+  expect(queryByTestId('session-row-card-timers')).toBeNull()
+  expect(getByTestId('session-row-eta').nextElementSibling).toBe(getByTestId('cloud'))
+  expect(getByTestId('session-row-eta').getAttribute('aria-label')).toContain('Card a · Running · 45s')
 })
 
 it.each([

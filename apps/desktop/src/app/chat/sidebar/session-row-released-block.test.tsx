@@ -69,8 +69,9 @@ it('does not let an unknown deploy watch withdraw a separate fresh human ask', (
 
   expect(container.querySelector('[data-card-timer="blocked"]')?.className).toContain('text-red-500')
   expect(container.querySelector('[data-testid="session-row-card-timers"]')?.className).not.toContain('opacity-60')
-  expect(container.querySelector('[data-card-timer="waiting"]')?.className).toContain('text-[#a371f7]')
-  expect(container.querySelector('[data-card-timer="waiting"]')?.className).toContain('opacity-60')
+  expect(container.querySelector('[data-card-timer="waiting"]')).toBeNull()
+  expect(container.querySelector('[data-timer-overflow]')).not.toBeNull()
+  expect(container.querySelector('[aria-label]')?.getAttribute('aria-label')).toContain('Deploy watch · Waiting on deploy · 1m')
   expect(container.querySelector('[data-card-timer="blocked"]')?.className).not.toContain('opacity-60')
   expect(container.querySelector('[aria-label]')?.getAttribute('aria-label')).toContain('Needs you')
 })
