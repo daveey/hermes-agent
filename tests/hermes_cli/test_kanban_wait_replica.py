@@ -202,7 +202,7 @@ def test_offline_escalation_repark_backoff(replica, board, monkeypatch, next_res
     if next_result == "offline":
         assert kb.get_task(conn, tid).status == "scheduled"
         state = wake.get_state(conn, tid)
-        assert state["next_at"] == start + 3600
+        assert state["next_at"] == start + wake.MAX_CHECK_EVERY
         assert state["last_rc"] == 3 and state["fails"] == 0
         # A new connection sees the durable acknowledgement, not process state.
         from hermes_cli import kanban_db_connect as kbc

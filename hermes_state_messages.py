@@ -1605,7 +1605,7 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
                         f"  AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
                         f"  AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
                         f"  AND NOT {_legacy_reset_child_sql('child', _RESET_END_REASONS_SQL)} "
-                        "  AND COALESCE(child.source, '') NOT IN ('tool', 'subagent') "
+                        "  AND COALESCE(child.source, '') != 'tool' "
                         "ORDER BY child.started_at DESC, child.id DESC LIMIT 1", (current,)).fetchone()
                 except Exception:
                     return session_id

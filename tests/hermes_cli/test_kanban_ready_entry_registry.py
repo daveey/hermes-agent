@@ -110,7 +110,7 @@ NON_ENTRY_WRITER_EVENTS = {
     # Preclaim observation; exhaustion moves to triage, never releases to ready.
     "review_admission_refused",
     # Safety observations close/retain a stopped run, never enter ready.
-    "safety_refused", "decision_hold_restricted",
+    "safety_refused", "decision_hold_restricted", "standing_release_escalated",
 }
 
 

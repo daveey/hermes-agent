@@ -17,7 +17,7 @@ READY_ENTRY_EVENT_KINDS = frozenset({
     "wake_probe_stale", "wake_check_stale", "wake_check_flapping", "owner_restart_lost",
     "wake_check_broken", "wake_check_lost", "ci_run_unstartable",
     "wake_check_dead_ancestry", "external_ref_broken", "external_service_down",
-    "supervisor_request_wake",
+    "supervisor_request_wake", "standing_release_applied",
 })
 
 # Count only when payload names status=ready. ``continued`` is a checkpoint;

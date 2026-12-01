@@ -1937,7 +1937,12 @@ def register(server) -> None:
     _surface.register(server)
     _readopt.register(server)
     from . import session_notifications_format, session_notifications_kanban, session_notifications_loop
-    session_notifications_format.register(server)
+    for _name in (
+        "_KANBAN_EVENT_FORMATTERS", "_format_kanban_event_text", "_kb_completed",
+        "_kb_decision_requested", "_kb_first_line", "_kb_park_progress",
+        "_kb_spend_budget", "_unproven_text",
+    ):
+        setattr(server, _name, getattr(session_notifications_format, _name))
     _KANBAN_EVENT_FORMATTERS = session_notifications_format._KANBAN_EVENT_FORMATTERS
     session_notifications_kanban.register(server)
     session_notifications_loop.register(server)

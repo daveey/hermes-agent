@@ -227,7 +227,7 @@ AUDITED_ROW_CALLS = {
     "identity.mark_unknown", "count_snapshot", "_external_activity.stamp_boards", "identity.row_ids",
     "identity.stamp_blocked_owners", "identity.timers.stamp", "_mark_kanban_unknown", "stamp_needs_you", "_merge", "ids_of",
     "stamp_rows", "external_activity.stamp_rows", "_row_ids", "replace", "_row_prs", "enumerate",
-    "project_kanban_activity", "project_kanban_unknown", "project_goal_activity", "project_cron_activity",
+    "_ak.annotate_kanban_activity_aurora", "project_kanban_activity", "project_kanban_unknown", "project_goal_activity", "project_cron_activity",
     "project_background_activity", "project_turn_activity", "project_subagent_activity", "project_review_row"}
 
 

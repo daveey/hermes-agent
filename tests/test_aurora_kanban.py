@@ -1,6 +1,7 @@
 """Unit and HTTP integration tests for hermes_cli.aurora_kanban (Stage B Kanban + Workers adapter)."""
 from __future__ import annotations
 
+if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json

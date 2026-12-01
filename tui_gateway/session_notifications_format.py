@@ -1,7 +1,6 @@
 """Kanban event notification text formatters shared between TUI gateway and gateway watchers.
 
-Bodies are rebound onto server.py's globals at install time (``method_ctx.bind_module``),
-and are also safe to import directly without server registration.
+Pure formatting helpers (no server globals needed); safe to import directly or attach to server.
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ from .kanban_notice_text import (
     repin_suffix as _kb_repin_notice,
     timed_out_suffix as _kb_timed_out,
 )
-from .method_ctx import bind_module
 
 
 def _kb_first_line(value: Any, limit: int) -> str:
@@ -131,6 +129,3 @@ def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[
             return f"{prefix}Kanban {task_id} done — {title}\n{final}{_kb_left_open(payload)}{format_receipt(payload)}"
     return f"{prefix}Kanban {task_id}{fmt(task, payload, title)}"
 
-
-def register(server) -> None:
-    bind_module(globals(), server)

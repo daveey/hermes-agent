@@ -463,13 +463,14 @@ function mutateSessionHttp<T>(
     const readSnapshot = () =>
       hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}`, timeoutMs: timeout() })
 
-    let firstSnapshot: SessionMutationSnapshot | null = null
+    const firstSnapshot: { current: SessionMutationSnapshot | null } = { current: null }
 
     try {
       return await mutateSessionFenced(key, async () => {
-        firstSnapshot = await readSnapshot()
+        const snap = await readSnapshot()
+        firstSnapshot.current = snap
 
-        return firstSnapshot
+        return snap
       }, identity => send(identity, timeout()))
     } catch (error) {
       // Commutative sidebar flag mutations (archive, pin, unread) can collide with a
@@ -477,12 +478,14 @@ function mutateSessionHttp<T>(
       // and PATCH. Since revision_conflict is a definitive refusal (nothing was applied
       // and the stale identity was already dropped), re-read once and retry only if the
       // snapshot's revision/generation actually advanced.
-      if (options?.retryRevisionConflict && firstSnapshot && REVISION_CONFLICT_PATTERN.test(String(error))) {
+      const prevSnapshot = firstSnapshot.current
+
+      if (options?.retryRevisionConflict && prevSnapshot && REVISION_CONFLICT_PATTERN.test(String(error))) {
         const freshSnapshot = await readSnapshot().catch(() => null)
 
         if (freshSnapshot
-          && (freshSnapshot.runtime_revision !== firstSnapshot.runtime_revision
-            || freshSnapshot.runtime_generation !== firstSnapshot.runtime_generation)) {
+          && (freshSnapshot.runtime_revision !== prevSnapshot.runtime_revision
+            || freshSnapshot.runtime_generation !== prevSnapshot.runtime_generation)) {
           return mutateSessionFenced(key, async () => freshSnapshot, identity => send(identity, timeout()))
         }
       }
