@@ -10,6 +10,7 @@ from argparse import Namespace
 import httpx
 import pytest
 
+import hermes_cli.main  # import before the home-I/O guard: its startup realpaths sys.path entries, which sit under the real Hermes home on installed hosts
 from hermes_cli import aurora_sessions, sessions_cmd
 from hermes_cli.cli_auto_maintenance import run_sessions_retention
 from hermes_cli.subcommands.sessions import build_sessions_parser
