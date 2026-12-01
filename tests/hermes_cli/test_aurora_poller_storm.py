@@ -670,3 +670,63 @@ def test_get_card_404_negative_cache_bounded_lru_and_ttl(monkeypatch):
     with pytest.raises(ak.AuroraKanbanError):
         cli.get_card("t_lru_0")
     assert len(calls) == 8
+
+
+def test_session_tasks_for_panel_falls_back_per_session_when_open_board_page_is_full():
+    """A full 500-card open-board page may be truncated: cards past it must still
+    reach the panel through the per-session owning_session_id query."""
+    calls: list[dict[str, Any]] = []
+    filler = [
+        {"id": f"t_fill_{i:03d}", "title": f"Filler {i}", "status": "running", "lane": "hermes", "owning_session_id": "other"}
+        for i in range(500)
+    ]
+    hidden = {"id": "t_hidden", "title": "Past first page", "status": "running", "lane": "hermes", "owning_session_id": "sess-1"}
+
+    class PagedKanbanClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            q = dict(query or {})
+            calls.append(q)
+            if method == "GET" and path == "/v1/cards":
+                owner = q.get("owning_session_id")
+                if owner == "sess-1":
+                    return {"cards": [dict(hidden)]}
+                if owner:
+                    return {"cards": []}
+                return {"cards": [dict(c) for c in filler]}
+            return {}
+
+    rows = ak.session_tasks_for_panel(["sess-0", "sess-1"], ["running"], client=PagedKanbanClient())
+    assert [r["id"] for r in rows] == ["t_hidden"]
+    assert {q.get("owning_session_id") for q in calls if q.get("owning_session_id")} == {"sess-0", "sess-1"}
+
+
+def test_change_watcher_aurora_sig_read_failure_returns_cached_or_none(tmp_path, monkeypatch, _sessions_cp):
+    """During an Aurora outage the watcher keeps the last good signature (no spurious
+    sessions.changed); with nothing cached it reports None."""
+    # change_watcher functions run rebound onto tui_gateway.server globals.
+    change_watcher = tui_server
+    _sessions_cp.sessions["s-1"] = _row("s-1", "default", title="Initial", at="2026-12-01T01:00:00+00:00")
+    monkeypatch.setattr(change_watcher, "SESSION_DIGEST_MIN_S", 0.0)
+    change_watcher._sessions_db_sig_cache.clear()
+    change_watcher._sessions_digest_at.clear()
+    db_path = tmp_path / "state.db"
+    real_list = aurora_sessions.list_sessions
+    down = [True]
+
+    def _list(*args, **kwargs):
+        if down[0]:
+            raise RuntimeError("aurora down")
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(aurora_sessions, "list_sessions", _list)
+    assert change_watcher._session_db_content_sig(db_path) is None
+
+    down[0] = False
+    sig = change_watcher._session_db_content_sig(db_path)
+    assert sig is not None and sig[0] == "aurora"
+
+    down[0] = True
+    assert change_watcher._session_db_content_sig(db_path) == sig
