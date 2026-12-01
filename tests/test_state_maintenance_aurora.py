@@ -1,6 +1,7 @@
 """Unit tests for SessionDB maintenance and `hermes sessions prune` under HERMES_AURORA_PRIMARY=1."""
 
 from __future__ import annotations
+if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import argparse
 import time
