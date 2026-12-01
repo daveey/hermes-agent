@@ -14,6 +14,8 @@ import socket
 import time
 from typing import TYPE_CHECKING, Any, Mapping
 
+from hermes_cli.aurora_read_cache import poller_read_scope
+
 if TYPE_CHECKING:
     from hermes_cli.aurora_kanban import AuroraKanbanClient
 
@@ -667,6 +669,7 @@ def _hydrate_panel_upstream(
             break
 
 
+@poller_read_scope
 def session_tasks_for_panel(
     session_ids: list[str] | tuple[str, ...],
     statuses: list[str] | tuple[str, ...] | None = None,
@@ -731,6 +734,7 @@ def session_tasks_for_panel(
     return rows
 
 
+@poller_read_scope
 def session_card_detail_for_panel(
     card_id: str,
     *,
@@ -1307,6 +1311,7 @@ def _annotate_single_row(
             _stamp_external_wait_outcome(row, ext_down=ext_down, gw=gw, prof=prof)
 
 
+@poller_read_scope
 def annotate_kanban_activity_aurora(
     rows: list[dict[str, Any]],
     *,

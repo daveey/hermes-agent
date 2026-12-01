@@ -9,10 +9,46 @@ never repopulate stale pre-write data.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
+import functools
 import json
 import threading
 import time
-from typing import Any, Callable, Hashable, Optional
+from typing import Any, Callable, Hashable, Iterator, Optional
+
+
+_POLLER_READS: ContextVar[bool] = ContextVar("aurora_poller_reads", default=False)
+
+
+@contextmanager
+def poller_reads() -> Iterator[None]:
+    """Opt display pollers into the shared TTL read caches.
+
+    Reads outside this context always hit the control plane: fences,
+    read-modify-write and CAS callers must never see another process's
+    stale state. Only panel / change-watcher poll loops enter it.
+    """
+    token = _POLLER_READS.set(True)
+    try:
+        yield
+    finally:
+        _POLLER_READS.reset(token)
+
+
+def poller_reads_active() -> bool:
+    return _POLLER_READS.get()
+
+
+def poller_read_scope(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Decorate a display-poller entry point so its Aurora reads use the caches."""
+
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with poller_reads():
+            return fn(*args, **kwargs)
+
+    return _wrapped
 
 
 class _InFlight:

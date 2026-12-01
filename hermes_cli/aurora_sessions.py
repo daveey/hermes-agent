@@ -22,6 +22,7 @@ from hermes_cli.aurora_read_cache import (
     SingleFlightTTLCache,
     decode_json_bytes,
     encode_json_bytes,
+    poller_reads_active,
 )
 
 logger = logging.getLogger(__name__)
@@ -618,10 +619,10 @@ def list_sessions(
         except Exception as exc:
             raise AuroraSessionsError(f"GET /v1/sessions failed: {exc}") from exc
 
-    raw_bytes = _LIST_READ_CACHE.get_or_fetch(
-        cache_key,
-        _fetch_list_bytes,
-        ttl_s=_READ_CACHE_TTL_S,
+    raw_bytes = (
+        _LIST_READ_CACHE.get_or_fetch(cache_key, _fetch_list_bytes, ttl_s=_READ_CACHE_TTL_S)
+        if poller_reads_active()
+        else _fetch_list_bytes()
     )
     data = decode_json_bytes(raw_bytes)
 
@@ -664,11 +665,17 @@ def get_session(
         except Exception as exc:
             raise AuroraSessionsError(f"GET /v1/sessions/{session_id} failed: {exc}") from exc
 
-    raw_bytes = _SESSION_READ_CACHE.get_or_fetch(
-        cache_key,
-        _fetch_session_bytes,
-        ttl_s=_READ_CACHE_TTL_S,
-        should_cache=lambda val: val is not None,
+    # SessionDB.get_session backs gateway decision and CAS reads
+    # (runtime_revision / expected_revision): only pollers may see cached rows.
+    raw_bytes = (
+        _SESSION_READ_CACHE.get_or_fetch(
+            cache_key,
+            _fetch_session_bytes,
+            ttl_s=_READ_CACHE_TTL_S,
+            should_cache=lambda val: val is not None,
+        )
+        if poller_reads_active()
+        else _fetch_session_bytes()
     )
     if raw_bytes is None:
         return None

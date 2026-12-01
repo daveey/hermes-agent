@@ -1,0 +1,129 @@
+"""Aurora read caches are opt-in for display pollers only.
+
+Fences (``_continue_refusal``), read-modify-write and CAS callers read through
+the same ``get_card`` / ``get_session`` accessors, so outside ``poller_reads()``
+every read must reach the control plane and observe other processes' writes.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from hermes_cli import aurora_kanban as ak
+from hermes_cli import aurora_sessions
+from hermes_cli.aurora_kanban_dispatch import _continue_refusal
+from hermes_cli.aurora_read_cache import poller_reads
+
+
+class _ExternalBoardClient(ak.AuroraKanbanClient):
+    """Card store that another process mutates behind this process's back."""
+
+    def __init__(self, cards: dict[str, dict[str, Any]]) -> None:
+        super().__init__("http://127.0.0.1:8780")
+        self.cards = cards
+        self.gets = 0
+
+    def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+        if method == "GET" and path.startswith("/v1/cards/"):
+            self.gets += 1
+            cid = path.split("/v1/cards/", 1)[1]
+            if cid not in self.cards:
+                raise ak.AuroraKanbanError(404, f"HTTP 404 GET {path}: card not found")
+            return {"card": dict(self.cards[cid]), "runs": [], "comments": [], "dependencies": []}
+        if method == "GET" and path == "/v1/cards":
+            return {"cards": [dict(c) for c in self.cards.values()]}
+        return {}
+
+
+@pytest.fixture(autouse=True)
+def _clean_caches():
+    ak.invalidate_card_cache()
+    aurora_sessions.invalidate_session_cache()
+    yield
+    ak.invalidate_card_cache()
+    aurora_sessions.invalidate_session_cache()
+
+
+def test_continue_fence_refuses_card_completed_by_another_process():
+    cards: dict[str, dict[str, Any]] = {"t_x": {"id": "t_x", "status": "running", "current_run_id": "run-1"}}
+    cli = _ExternalBoardClient(cards)
+    assert _continue_refusal("t_x", "t_x", "run-1", cli) is None
+
+    # Another process completes the card; no local write invalidates anything.
+    cards["t_x"] = {"id": "t_x", "status": "done", "current_run_id": None}
+    refusal = _continue_refusal("t_x", "t_x", "run-1", cli)
+    assert refusal is not None and "status='done'" in refusal
+
+
+def test_get_card_fresh_outside_poller_scope_and_cached_inside():
+    cards = {"t_y": {"id": "t_y", "status": "ready", "title": "v1"}}
+    cli = _ExternalBoardClient(cards)
+    assert cli.get_card("t_y")["card"]["title"] == "v1"
+    cards["t_y"]["title"] = "v2"
+    assert cli.get_card("t_y")["card"]["title"] == "v2"
+    assert cli.gets == 2
+
+    with poller_reads():
+        cli.get_card("t_y")
+        cli.get_card("t_y")
+    assert cli.gets == 3
+
+
+def test_card_created_by_another_process_is_visible_without_negative_cache():
+    cards: dict[str, dict[str, Any]] = {}
+    cli = _ExternalBoardClient(cards)
+    with pytest.raises(ak.AuroraKanbanError):
+        cli.get_card("t_new")
+    cards["t_new"] = {"id": "t_new", "status": "ready"}
+    assert cli.get_card("t_new")["card"]["id"] == "t_new"
+
+
+def test_poller_negative_cache_never_outlives_positive_ttl():
+    assert ak.CARD_404_TTL_S <= ak._KANBAN_READ_CACHE_TTL_S
+
+
+def test_list_cards_fresh_outside_poller_scope():
+    cards = {"t_z": {"id": "t_z", "status": "ready"}}
+    cli = _ExternalBoardClient(cards)
+    assert [c["id"] for c in cli.list_cards()] == ["t_z"]
+    cards["t_w"] = {"id": "t_w", "status": "ready"}
+    assert sorted(c["id"] for c in cli.list_cards()) == ["t_w", "t_z"]
+
+
+def test_get_session_cas_revision_fresh_outside_poller_scope(monkeypatch):
+    state = {"runtime_revision": 1}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        row = {
+            "id": "s-cas",
+            "profile_name": "default",
+            "source": "desktop",
+            "title": "t",
+            "started_at": "2026-12-01T00:00:00+00:00",
+            "last_activity_at": "2026-12-01T00:00:00+00:00",
+            "message_count": 0,
+            "runtime_revision": state["runtime_revision"],
+        }
+        return httpx.Response(200, json={"session": row, "lineage_ids": ["s-cas"]})
+
+    client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(handler))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    aurora_sessions.set_http_client_for_tests(client)
+    try:
+        assert (aurora_sessions.get_session("s-cas") or {})["runtime_revision"] == 1
+        state["runtime_revision"] = 2  # another gateway won the CAS
+        assert (aurora_sessions.get_session("s-cas") or {})["runtime_revision"] == 2
+        assert len(calls) == 2
+
+        with poller_reads():
+            aurora_sessions.get_session("s-cas")
+            aurora_sessions.get_session("s-cas")
+        assert len(calls) == 3
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+        client.close()

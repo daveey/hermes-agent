@@ -4,12 +4,15 @@ Covers:
 1. Short-TTL + single-flight coalescing cache in ``hermes_cli.aurora_sessions``
    (>10x fewer HTTP requests on repeated/concurrent reads, immediate write
    invalidation, generation fencing, pinned & multi-profile isolation).
-2. ``tui_gateway.change_watcher._sessions_sig`` cross-profile coalescing and
-   throttle (13 profiles x 6 ticks -> 1 HTTP call instead of 78) plus
-   heartbeat ``last_activity_at`` exclusion.
+2. ``tui_gateway.change_watcher._sessions_sig`` per-profile throttle
+   (13 profiles x 6 ticks -> 13 HTTP calls instead of 78) plus heartbeat
+   ``last_activity_at`` exclusion.
 3. ``hermes_cli.aurora_kanban`` + ``aurora_kanban_panel`` card read caching,
    single-flight coalescing, write invalidation, and multi-session open-board
    collapse in ``session_tasks_for_panel``.
+
+Every test here runs inside ``poller_reads()``: caching is opt-in for display
+pollers only (fresh-by-default reads are covered in test_aurora_fresh_reads.py).
 """
 
 from __future__ import annotations
@@ -23,7 +26,24 @@ import pytest
 
 from hermes_cli import aurora_kanban as ak
 from hermes_cli import aurora_sessions
+from hermes_cli.aurora_read_cache import poller_reads
 from tui_gateway import server as tui_server
+
+
+@pytest.fixture(autouse=True)
+def _poller_scope():
+    with poller_reads():
+        yield
+
+
+def _scoped(fn):
+    """Worker threads do not inherit contextvars; re-enter the poller scope there."""
+
+    def _run(*args, **kwargs):
+        with poller_reads():
+            return fn(*args, **kwargs)
+
+    return _run
 
 
 class _CountingSessionsCP:
@@ -188,7 +208,7 @@ def test_concurrent_list_sessions_single_flight_coalesces(monkeypatch):
         with ThreadPoolExecutor(max_workers=12) as pool:
             futs = [
                 pool.submit(
-                    aurora_sessions.list_sessions,
+                    _scoped(aurora_sessions.list_sessions),
                     profile_name="default",
                     limit=20,
                     order="last_activity",
@@ -260,7 +280,7 @@ def test_generation_fence_blocks_stale_inflight_read_after_write():
     aurora_sessions.set_http_client_for_tests(client)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            stale_fut = pool.submit(aurora_sessions.list_sessions, profile_name="default")
+            stale_fut = pool.submit(_scoped(aurora_sessions.list_sessions), profile_name="default")
             assert cp.list_entered.wait(timeout=3.0)
             # Write completes while the old list_sessions HTTP call is still in flight.
             aurora_sessions.primary_upsert_session("s-1", title="New")
@@ -322,60 +342,74 @@ def test_pinned_and_multi_profile_queries_keep_distinct_cache_keys(_sessions_cp)
     assert all_profs["profile_totals"] == {"default": 2, "work": 1}
 
 
-def test_change_watcher_aurora_collapses_13_profiles_and_ignores_heartbeats(tmp_path, monkeypatch, _sessions_cp):
-    cp = _sessions_cp
-    cp.sessions["s-1"] = {
-        "id": "s-1",
-        "profile_name": "default",
-        "source": "desktop",
-        "title": "Initial",
-        "started_at": "2026-12-01T00:00:00+00:00",
-        "last_activity_at": "2026-12-01T01:00:00+00:00",
-        "message_count": 1,
-        "archived": False,
-        "pinned": False,
-    }
-    cp.sessions["s-2"] = {
-        "id": "s-2",
-        "profile_name": "profile-07",
-        "source": "desktop",
-        "title": "Other profile",
-        "started_at": "2026-12-01T00:00:00+00:00",
-        "last_activity_at": "2026-12-01T01:05:00+00:00",
-        "message_count": 4,
-        "archived": False,
-        "pinned": False,
-    }
-
+def _watch_13_profiles(tmp_path, monkeypatch):
     homes = [tmp_path] + [tmp_path / "profiles" / f"profile-{i:02d}" for i in range(1, 13)]
     monkeypatch.setattr(tui_server, "_watcher_home", lambda: homes[0])
     monkeypatch.setattr(tui_server, "_served_profile_homes", homes[1:])
     monkeypatch.setattr(tui_server, "SESSION_DIGEST_MIN_S", 3.0)
     tui_server._sessions_db_sig_cache.clear()
     tui_server._sessions_digest_at.clear()
-
     clock = [1000.0]
     monkeypatch.setattr(tui_server.time, "monotonic", lambda: clock[0])
+    return clock
 
-    # 6 ticks at 0.5s intervals across 13 profiles: previously 78 HTTP requests, now 1.
+
+def _row(sid: str, profile: str, *, title: str, at: str, count: int = 1) -> dict[str, Any]:
+    return {
+        "id": sid,
+        "profile_name": profile,
+        "source": "desktop",
+        "title": title,
+        "started_at": "2026-12-01T00:00:00+00:00",
+        "last_activity_at": at,
+        "message_count": count,
+        "archived": False,
+        "pinned": False,
+    }
+
+
+def test_change_watcher_aurora_throttles_per_profile_and_ignores_heartbeats(tmp_path, monkeypatch, _sessions_cp):
+    cp = _sessions_cp
+    cp.sessions["s-1"] = _row("s-1", "default", title="Initial", at="2026-12-01T01:00:00+00:00")
+    cp.sessions["s-2"] = _row("s-2", "profile-07", title="Other profile", at="2026-12-01T01:05:00+00:00", count=4)
+    clock = _watch_13_profiles(tmp_path, monkeypatch)
+
+    # 6 ticks at 0.5s intervals across 13 profiles: previously 78 HTTP requests,
+    # now one throttled query per watched profile (13).
     sig0 = tui_server._sessions_sig()
     for _ in range(5):
         clock[0] += 0.5
         assert tui_server._sessions_sig() == sig0
 
     list_calls = [r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]
-    assert len(list_calls) == 1
-    assert "profile_name" not in list_calls[0][2]
+    assert len(list_calls) == 13
+    assert {c[2].get("profile_name") for c in list_calls} == {"default"} | {f"profile-{i:02d}" for i in range(1, 13)}
 
     # Heartbeat-only last_activity_at bump after throttle window must NOT change sig.
     cp.sessions["s-1"]["last_activity_at"] = "2026-12-01T02:00:00+00:00"
     aurora_sessions.invalidate_session_cache()
     clock[0] += 3.5
     assert tui_server._sessions_sig() == sig0
-    assert len([r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]) == 2
+    assert len([r for r in cp.requests if r[0] == "GET" and r[1] == "/v1/sessions"]) == 26
 
     # Real metadata change (title / message_count / pinned) DOES move sig on next window.
     aurora_sessions.primary_upsert_session("s-1", title="Renamed")
+    clock[0] += 3.5
+    assert tui_server._sessions_sig() != sig0
+
+
+def test_change_watcher_aurora_sees_profile_change_outside_global_top_20(tmp_path, monkeypatch, _sessions_cp):
+    """A quiet profile's top-5 session must still fire sessions.changed when 20+ busier
+    sessions in another profile would crowd it out of any single global top-N query."""
+    cp = _sessions_cp
+    for i in range(25):
+        cp.sessions[f"busy-{i}"] = _row(f"busy-{i}", "default", title=f"Busy {i}", at=f"2026-12-01T10:{i:02d}:00+00:00")
+    cp.sessions["quiet"] = _row("quiet", "profile-03", title="Quiet", at="2026-11-01T00:00:00+00:00")
+    clock = _watch_13_profiles(tmp_path, monkeypatch)
+
+    sig0 = tui_server._sessions_sig()
+    cp.sessions["quiet"]["title"] = "Quiet renamed elsewhere"
+    aurora_sessions.invalidate_session_cache()
     clock[0] += 3.5
     assert tui_server._sessions_sig() != sig0
 
@@ -499,7 +533,7 @@ def test_get_card_404_concurrent_threads_single_flight_coalesce():
         return None
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(_call) for _ in range(8)]
+        futs = [pool.submit(_scoped(_call)) for _ in range(8)]
         assert entered.wait(timeout=3.0)
         release.set()
         statuses = [f.result(timeout=5.0) for f in futs]
@@ -558,7 +592,7 @@ def test_get_card_404_evicted_on_create_and_invalidate_and_generation_fenced():
     #    populate the negative cache after create_card() completes.
     use_hold[0] = True
     with ThreadPoolExecutor(max_workers=2) as pool:
-        stale_fut = pool.submit(cli.get_card, "t_raced")
+        stale_fut = pool.submit(_scoped(cli.get_card), "t_raced")
         assert get_entered.wait(timeout=3.0)
         cli.create_card({"id": "t_raced", "title": "Created mid-flight"})
         use_hold[0] = False

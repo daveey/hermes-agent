@@ -16,6 +16,7 @@ or standalone worker tooling without pulling in extra runtime dependencies.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import itertools
 import json
 import logging
 import os
@@ -34,16 +35,20 @@ from hermes_cli.aurora_read_cache import (
     SingleFlightTTLCache,
     decode_json_bytes,
     encode_json_bytes,
+    poller_reads_active,
 )
 
 DEFAULT_CP_URL = "http://127.0.0.1:8780"
 TAILSCALE_CP_URL = "http://100.104.201.88:8780"
 _KANBAN_READ_CACHE_TTL_S = 2.5
-CARD_404_TTL_S = 30.0
+# Negative entries never outlive positive ones: a card created elsewhere must
+# appear to pollers within the same window as any other card change.
+CARD_404_TTL_S = _KANBAN_READ_CACHE_TTL_S
 _CARD_404_MAX_ENTRIES = 2048
 _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
+_SUBCLASS_SCOPE_IDS = itertools.count(1)
 
 
 def _card_404_ttl_s() -> float:
@@ -353,7 +358,15 @@ class AuroraKanbanClient:
         return self._request("GET", "/v1/metrics")
 
     def _cache_scope(self) -> str:
-        return self.base_url if type(self) is AuroraKanbanClient else f"sub:{id(self)}"
+        if type(self) is AuroraKanbanClient:
+            return self.base_url
+        # Subclasses (fakes, adapters) get a never-reused per-instance scope:
+        # id(self) is recycled after GC and would serve another client's rows.
+        scope = self.__dict__.get("_aurora_cache_scope")
+        if scope is None:
+            scope = f"sub:{next(_SUBCLASS_SCOPE_IDS)}"
+            self.__dict__["_aurora_cache_scope"] = scope
+        return scope
 
     def list_cards(
         self,
@@ -389,11 +402,17 @@ class AuroraKanbanClient:
             cards = payload.get("cards")
             return encode_json_bytes(list(cards) if isinstance(cards, list) else [])
 
+        if not poller_reads_active():
+            return decode_json_bytes(_fetch_bytes())
         raw = _CARD_LIST_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
         return decode_json_bytes(raw)
 
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)
+        if not poller_reads_active():
+            # Fresh read: fences (_continue_refusal), read-modify-write and CAS
+            # callers must observe other processes' writes immediately.
+            return self._request("GET", f"/v1/cards/{urllib.parse.quote(cid, safe='')}")
         cache_key = (self._cache_scope(), cid)
         neg_ttl = _card_404_ttl_s()
         if neg_ttl > 0:
