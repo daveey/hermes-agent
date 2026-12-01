@@ -369,7 +369,7 @@ def test_lease_block_reply_without_card_cannot_authorize_a_stamp():
 
 def test_stamp_writes_nothing_for_a_runnable_status():
     cp = StatefulCP()
-    assert stamp.stamp(cp, 't_park', 'ready', kind='k', actor='a', now=NOW) is None
+    assert stamp.stamp(cp, 't_park', 'ready', kind='k', actor='a', now=NOW, expected_version=1) is None
     assert cp.calls == []
 
 
