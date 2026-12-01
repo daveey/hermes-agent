@@ -235,6 +235,10 @@ def facts(card: dict, *, deps: list[dict], deps_unknown: bool, now: int) -> dict
             'created_at': _epoch(card.get('created_at'))}
     out: dict[str, Any] = {'task': task, 'source_refs': [f"aurora:/v1/cards/{card['id']}"],
                            'source_at': task['created_at'], 'dependencies': deps}
+    from hermes_cli.aurora_actionability_stamp import read as stamped_deadline
+    deadline = stamped_deadline(card, meta)  # written once by the park itself; never inferred here
+    if deadline:
+        out['deadline_at'] = deadline
     if not task['assignee'] and isinstance(card.get('owning_session_id'), str) and card['owning_session_id']:
         out['administrative_owner'] = {'kind': 'owning_session', 'refs': [card['owning_session_id']]}
     question = card.get('blocking_question')

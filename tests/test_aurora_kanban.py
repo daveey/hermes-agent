@@ -1038,7 +1038,8 @@ def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
         ) or "{}"
     )
     assert out["ok"] is True
-    assert len(calls) == 1
+    # The lease block, then its park-time escalation deadline (t_98fddbcad25344d6).
+    assert len(calls) == 2 and calls[1][0] == "PATCH" and set(calls[1][2]["metadata"]) == {"actionability_deadline"}
     method, path, body = calls[0]
     assert method == "POST" and path == "/v1/leases/run-123/block"
     assert body["human_request"] == hr
@@ -1152,6 +1153,8 @@ class _ContinueClient(ak.AuroraKanbanClient):
             return {"card": dict(self.card), "runs": [], "comments": [], "dependencies": []}
         if method == "POST" and path.endswith("/comments"):
             return {"comment": {"id": 7, "author": body["author"], "body": body["body"]}}
+        if method == "PATCH" and path == "/v1/cards/t_cont" and set(body) == {"actor", "metadata"}:
+            return {"card": dict(self.card)}  # the park's escalation-deadline stamp
         if method == "PATCH" and path == "/v1/cards/t_cont":
             self.card.update(status=body["status"], current_run_id=None)
             return {"card": dict(self.card)}
@@ -1195,14 +1198,15 @@ def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None
     assert sched["wake_every_seconds"] == 120 and sched["schedule_reason"] == "kanban_continue: Waiting on CI"
     cont = sched["metadata"]["continuation"]
     assert cont["resume_after_seconds"] == 1200 and cont["awaiting"] == {"kind": "ci"} and cont["metadata"] == {"pr": 1}
-    assert not any(m == "PATCH" for m, _, _ in fc.calls)
-    # wake_check alone parks too, with no clock deadline, and a card wait gets wake_on_card
+    assert [b["metadata"]["actionability_deadline"]["policy"] for m, _, b in fc.calls if m == "PATCH"] == [
+        "scheduled-wake-grace-v1"]
+    # wake_check alone parks with the fixed 24 h clock backstop (t_98fddbcad25344d6), and a card wait gets wake_on_card
     fc2 = _ContinueClient()
     json.loads(ak.try_tool_dispatch(
         "kanban_continue", {"checkpoint": "c", "wake_check": "hermes kanban wait-check task t_abc123 --until done"},
         client=fc2, env=_CONT_ENV) or "{}")
     sched2 = next(b for m, p, b in fc2.calls if p.endswith("/schedule"))
-    assert "scheduled_until" not in sched2 and sched2["wake_every_seconds"] == 900
+    assert sched2["scheduled_until"] and sched2["wake_every_seconds"] == 900
     assert sched2["wake_on_card"] == {"card_id": "t_abc123", "until_statuses": ["done"]}
 
 

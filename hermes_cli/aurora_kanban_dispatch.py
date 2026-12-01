@@ -142,6 +142,7 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
         owning_session_id=owning_sid,
         depends_on=parents,
         idempotency_key=getattr(args, "idempotency_key", None),
+        metadata=_create_stamp(status, parents) or None,
         client=cli,
     )
     if as_json:
@@ -240,11 +241,45 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
         actor="cli",
         client=cli,
     )
+    _stamp_landed(cli, tid, res, kind="blocked", actor="cli")
     if as_json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Blocked {tid} (aurora)")
     return 0
+
+
+def _schedule_fields(reason: str, wake_check: str, wake_every: Any, until: str) -> dict[str, Any]:
+    """PATCH fields for a park: the honored wake (the park's own clock or the fixed 24 h backstop, t_98fddbcad25344d6)
+    and its escalation deadline, written in the same request as the status change."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    ak = _ak()
+    now = int(datetime.now(UTC).timestamp())
+    meta = ak._build_schedule_metadata(reason=reason, wake_check=wake_check, wake_every=wake_every, until=until)
+    meta["scheduled_until"] = stamp.wake_backstop(str(meta.get("scheduled_until") or ""), now=now)
+    meta[stamp.KEY] = stamp.policy("scheduled", kind="scheduled", now=now,
+                                   wake_at=stamp.epoch(meta["scheduled_until"]))
+    return {"status": "scheduled", "metadata": meta}
+
+
+def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, actor: str, parents: bool = False) -> None:
+    """Stamp the deadline for the status the write actually landed in (read from its reply, never assumed)."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    card = (res or {}).get("card") if isinstance(res, Mapping) else None
+    status = card.get("status") if isinstance(card, Mapping) else None
+    if isinstance(status, str):
+        stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=int(datetime.now(UTC).timestamp()),
+                    parents=parents)
+
+
+def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
+    """Creation metadata carrying the deadline for the status the card lands in, in the create request itself.
+    With parents the control plane lands the card in ``todo``; the census ignores a stamp whose status the card
+    did not actually land in, so a mismatch reads as missing rather than borrowed."""
+    from hermes_cli import aurora_actionability_stamp as stamp
+    landing = "blocked" if status == "blocked" else "todo" if parents and status in ("ready", "todo") else status
+    rec = stamp.policy(landing, kind=actor_kind, now=int(datetime.now(UTC).timestamp()), parents=bool(parents))
+    return {stamp.KEY: rec} if rec else {}
 
 
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
@@ -257,11 +292,7 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | No
     wake_check = str(getattr(args, "wake_check", None) or getattr(args, "check", None) or "").strip()
     wake_every = getattr(args, "every", None) or getattr(args, "wake_every", None)
     until = str(getattr(args, "until", None) or getattr(args, "scheduled_until", None) or "").strip()
-    fields: dict[str, Any] = {"status": "scheduled"}
-    meta = ak._build_schedule_metadata(reason=reason, wake_check=wake_check, wake_every=wake_every, until=until)
-    if meta:
-        fields["metadata"] = meta
-    res = ak.patch_card(tid, fields, actor="cli", client=cli)
+    res = ak.patch_card(tid, _schedule_fields(reason, wake_check, wake_every, until), actor="cli", client=cli)
     if reason:
         ak.post_card_comment(tid, f"Scheduled: {reason}", author="cli", client=cli)
     if as_json:
@@ -519,6 +550,7 @@ def _tool_create(
     create_meta = dict(a.get("metadata") or {}) if isinstance(a.get("metadata"), Mapping) else {}
     if create_hr is not None:
         create_meta["human_request"] = create_hr
+    create_meta.update(_create_stamp(status, parents))
     create_choices = ak._extract_choices_from_hr(a.get("choices") or a.get("blocking_choices"), create_hr)
     create_bk: str | None = None
     create_bq: str | None = None
@@ -690,6 +722,8 @@ def _tool_block(
                 f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
                 body=block_body,
             )
+            _stamp_landed(cli, tid, resp if isinstance((resp or {}).get("card"), Mapping) else
+                          {"card": {"status": "blocked"}}, kind="blocked", actor=actor)
             return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
         except ak.AuroraKanbanError:
             _log.debug("aurora_kanban: lease block fallback to patch for %s", tid, exc_info=True)
@@ -703,6 +737,7 @@ def _tool_block(
     if hr is not None:
         patch_fields["human_request"] = hr
     res = ak.patch_card(tid, patch_fields, actor=actor, client=cli)
+    _stamp_landed(cli, tid, res, kind="blocked", actor=actor)
     return json.dumps({"task_id": tid, **res})
 
 
@@ -722,11 +757,7 @@ def _tool_schedule(
     wake_check = str(a.get("wake_check") or a.get("check_cmd") or a.get("check") or "").strip()
     wake_every = a.get("wake_every") or a.get("every") or a.get("wake_every_seconds")
     until = str(a.get("until") or a.get("scheduled_until") or "").strip()
-    fields: dict[str, Any] = {"status": "scheduled"}
-    meta = ak._build_schedule_metadata(reason=reason, wake_check=wake_check, wake_every=wake_every, until=until)
-    if meta:
-        fields["metadata"] = meta
-    res = ak.patch_card(tid, fields, actor=actor, client=cli)
+    res = ak.patch_card(tid, _schedule_fields(reason, wake_check, wake_every, until), actor=actor, client=cli)
     if reason:
         try:
             ak.post_card_comment(tid, f"Scheduled: {reason}", author=actor, client=cli)
@@ -826,9 +857,11 @@ def _tool_continue(
             "schedule_reason": f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
             "metadata": {"continuation": continuation},
         }
-        if after:
-            wake_at = (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            payload["scheduled_until"] = wake_at
+        from hermes_cli import aurora_actionability_stamp as stamp
+        # A probe-only park still gets an honored clock: the fixed 24 h backstop (t_98fddbcad25344d6).
+        wake_at = (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ") if after else \
+            stamp.wake_backstop("", now=int(now.timestamp()))
+        payload["scheduled_until"] = wake_at
         if wake_check:
             sched_meta = ak._build_schedule_metadata(wake_check=wake_check)
             payload["wake_check"] = wake_check
@@ -836,6 +869,8 @@ def _tool_continue(
             if sched_meta.get("wake_on_card"):
                 payload["wake_on_card"] = sched_meta["wake_on_card"]
         res = cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=payload)
+        stamp.stamp(cli, tid, "scheduled", kind="continued", actor=actor, now=int(now.timestamp()),
+                    wake_at=stamp.epoch(wake_at), extra={"scheduled_until": wake_at})
     else:
         res = cli.update_card(tid, {"status": "ready", "actor": actor, "metadata": {"continuation": continuation}})
     status = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))
