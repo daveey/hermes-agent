@@ -682,7 +682,7 @@ def test_stamp_created_leaves_other_landings_and_current_stamps_alone():
     cp = StatefulCP()
     timed = {'id': 't_park', 'version': 1, 'status': 'scheduled',
              'metadata': {'scheduled_until': '2026-12-02T03:00:00Z'}}
-    for res in (None, ['card'], {'card': 'x'}, {'card': {**timed, 'status': 'blocked'}},
+    for res in (None, ['card'], {'card': 'x'}, {'card': {**timed, 'status': 'blocked', 'blocked_at': stamp.iso(NOW)}},
                 {'card': {**timed, 'id': ''}}):
         _stamp_created(cp, res, actor='a')
     assert cp.calls == []
