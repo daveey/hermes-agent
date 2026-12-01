@@ -159,6 +159,8 @@ def test_continue_probe_park_gets_backstop_and_deadline():
     assert out['ok'] is True and out['wake_at']
     sched = next(b for _, p, b in cp.calls if p.endswith('/schedule'))
     assert sched['scheduled_until'] == out['wake_at']
+    now = int(datetime.now(UTC).timestamp())
+    assert now + stamp.WAKE_BACKSTOP_S - 10 <= _epoch(out['wake_at']) <= now + stamp.WAKE_BACKSTOP_S
     card = cp.cards['t_park']
     assert card['metadata']['scheduled_until'] == out['wake_at']
     assert card['metadata'][stamp.KEY]['deadline_at'] == _epoch(out['wake_at']) + 600
@@ -289,6 +291,30 @@ def test_link_never_renews_or_invents_a_deadline():
     assert [m for m, _, _ in cp.calls].count('PATCH') == 1
 
 
+def test_stamp_link_ignores_replies_without_a_blocked_dependency_card():
+    from hermes_cli import aurora_kanban_dispatch as dispatch
+    cp = StatefulCP()
+    fresh = stamp.iso(int(datetime.now(UTC).timestamp()))
+    for res in (None, {}, 'x', {'card': None}, {'card': 'x'},
+                {'card': {'status': 'ready', 'block_kind': 'dependency', 'blocked_at': fresh}},
+                {'card': {'status': 'blocked', 'block_kind': 'dependency', 'blocked_at': None}}):
+        dispatch._stamp_link(cp, 't_park', res, actor='a')
+    for res in (None, {}, 'x', {'card': None}, {'card': 'x'}, {'card': {'status': None}}):
+        dispatch._stamp_landed(cp, 't_park', res, kind='blocked', actor='a')
+    assert cp.calls == []
+    # A dependency block whose reply carries no metadata mapping is still stamped once.
+    dispatch._stamp_link(cp, 't_park', {'card': {'status': 'blocked', 'block_kind': 'dependency',
+                                                 'blocked_at': fresh, 'metadata': None}}, actor='a')
+    assert cp.cards['t_park']['metadata'][stamp.KEY]['policy'] == 'dependency-wait-v1'
+
+
+def test_create_stamp_only_for_runnable_creates_with_parents():
+    from hermes_cli import aurora_kanban_dispatch as dispatch
+    assert dispatch._create_stamp('triage', ['t_p']) == {}  # the control plane keeps triage as triage
+    assert dispatch._create_stamp('ready', []) == {}
+    assert dispatch._create_stamp('todo', ['t_p'])[stamp.KEY]['policy'] == 'dependency-wait-v1'
+
+
 def test_failed_stamp_never_fails_the_landed_block():
     cp = StatefulCP(fail_metadata=True)
     out = _dispatch(cp, 'kanban_block', {'task_id': 't_park', 'reason': 'x'})
@@ -363,6 +389,8 @@ def test_policy_names_dependency_waits_apart_from_admin_review():
 @pytest.mark.parametrize('value, expected', [
     (True, None), (0, None), (-5, None), (12.7, 12), ('', None), ('nope', None), (None, None),
     ('2026-12-01T00:00:00Z', 1796083200), ('2026-12-01T00:00:00', 1796083200),
+    ('2026-12-01T02:00:00+02:00', 1796083200),  # an explicit offset is kept, not overwritten with UTC
+    ('1970-01-01T00:00:00Z', None), ('1969-12-31T00:00:00Z', None),  # no positive clock
 ])
 def test_epoch(value, expected):
     assert stamp.epoch(value) == expected
