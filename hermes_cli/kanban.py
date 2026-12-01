@@ -153,6 +153,16 @@ _ORIGIN_COMMANDS = {
                     "hermes_cli.kanban_origin_owner"),
 }
 
+_SELF_AURORA_ACTIONS = frozenset({"stranded", "record-actionability"})
+
+
+def _try_aurora_cli_dispatch(action: str, args: argparse.Namespace) -> int | None:
+    if action in _SELF_AURORA_ACTIONS:
+        return None
+    from hermes_cli import aurora_kanban
+    return aurora_kanban.try_cli_dispatch(action, args)
+
+
 def kanban_command(args: argparse.Namespace) -> int:
     """Entry point from ``hermes kanban …``; returns a shell-style exit code."""
     action = getattr(args, "kanban_action", None)
@@ -182,8 +192,7 @@ def kanban_command(args: argparse.Namespace) -> int:
     if bridged is not None:
         return bridged
 
-    from hermes_cli import aurora_kanban
-    aurora_rc = aurora_kanban.try_cli_dispatch(action, args)
+    aurora_rc = _try_aurora_cli_dispatch(action, args)
     if aurora_rc is not None:
         return aurora_rc
 

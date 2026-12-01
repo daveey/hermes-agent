@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import UTC, datetime
+import importlib
 import os
 from pathlib import Path
 import re
@@ -94,7 +95,7 @@ def client_if_enabled():
     if explicit and explicit.lower() not in _TRUE:
         return None
     try:
-        from hermes_cli import aurora_kanban as ak
+        ak = importlib.import_module('hermes_cli.aurora_kanban')
     except ImportError as exc:
         if signalled():
             raise AuroraCensusError(f'Aurora is configured on this host but its adapter is unavailable ({exc})') from exc
