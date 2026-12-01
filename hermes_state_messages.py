@@ -2021,7 +2021,6 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
         as ``_NON_CONTINUATION_CHILD_FILTER_SQL``)."""
         if session.get("source") == "tool":
             return True
-        cfg = session.get("model_config")
         def _load_dict(val: Any) -> dict[str, Any]:
             if isinstance(val, str):
                 try:
@@ -2030,7 +2029,7 @@ class SessionMessagesMixin(SessionEventsMixin, SessionDetachedResultsMixin, Sess
                     return {}
             return val if isinstance(val, dict) else {}
         meta = _load_dict(session.get("metadata"))
-        cfg = _load_dict(cfg) or (meta.get("model_config") if isinstance(meta.get("model_config"), dict) else {})
+        cfg = _load_dict(session.get("model_config")) or (meta.get("model_config") if isinstance(meta.get("model_config"), dict) else {})
         keys = ("_branched_from", "_delegate_from", "_reset_from") if include_reset else ("_branched_from", "_delegate_from")
         markers = [d.get(k) for d in (cfg, meta) for k in keys]
         parent_id = session.get("parent_session_id")
