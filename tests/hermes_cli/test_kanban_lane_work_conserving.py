@@ -1,4 +1,4 @@
-"""Work-conserving lane scheduling: never starve ready work when all other lanes have 0 ready cards.
+"""Opt-in (kanban.admission.work_conserving) work-conserving lane scheduling: never starve ready work when all other lanes have 0 ready cards.
 
 Explicit hard pauses (paused=true), explicit zero-worker stops (max_workers=0), and daily caps
 (cards_per_day / usd_per_day) still hold work. Soft shares and positive max_workers burst when
@@ -20,11 +20,11 @@ configured = base.configured
 person = base.person
 
 
-def test_parse_work_conserving_defaults_true_and_validates_bool():
+def test_parse_work_conserving_defaults_false_and_validates_bool():
     pol = lanes.parse({"lanes": {"other": {"share": 10}}})
-    assert pol.work_conserving is True
-    pol_off = lanes.parse({"lanes": {"other": {"share": 10}}, "work_conserving": False})
-    assert pol_off.work_conserving is False
+    assert pol.work_conserving is False
+    pol_on = lanes.parse({"lanes": {"other": {"share": 10}}, "work_conserving": True})
+    assert pol_on.work_conserving is True
     with pytest.raises(ValueError, match="work_conserving"):
         lanes.parse({"lanes": {"other": {"share": 10}}, "work_conserving": "yes"})
 
@@ -33,7 +33,7 @@ def test_positive_max_workers_bursts_when_all_other_lanes_have_zero_ready(conn, 
     mapping = copy.deepcopy(base.LANES)
     mapping["hermes"]["max_workers"] = 1
     mapping["hermes"]["gated"] = False
-    configured(mapping)
+    configured(mapping, work_conserving=True)
     first = base._ready_in(conn, "hermes", "hermes card 1")
     second = base._ready_in(conn, "hermes", "hermes card 2")
     other = base._ready_in(conn, "babybear", "babybear card 1")
@@ -53,11 +53,11 @@ def test_positive_max_workers_bursts_when_all_other_lanes_have_zero_ready(conn, 
     assert kb.claim_task(conn, second) is not None
 
 
-def test_work_conserving_disabled_preserves_strict_ceiling_even_when_other_lanes_idle(conn, configured):
+def test_default_off_preserves_strict_ceiling_even_when_other_lanes_idle(conn, configured):
     mapping = copy.deepcopy(base.LANES)
     mapping["hermes"]["max_workers"] = 1
     mapping["hermes"]["gated"] = False
-    configured(mapping, work_conserving=False)
+    configured(mapping)  # default: hard ceiling
     first = base._ready_in(conn, "hermes", "hermes card 1")
     second = base._ready_in(conn, "hermes", "hermes card 2")
 
@@ -72,7 +72,7 @@ def test_explicit_pause_and_zero_max_workers_never_bypassed_by_work_conservation
     mapping["hermes"]["paused"] = True
     mapping["hermes"]["gated"] = False
     mapping["babybear"]["max_workers"] = 0
-    configured(mapping)
+    configured(mapping, work_conserving=True)
     h_tid = base._ready_in(conn, "hermes", "paused hermes card")
     b_tid = base._ready_in(conn, "babybear", "zero cap babybear card")
 
@@ -87,7 +87,7 @@ def test_soft_target_share_never_starves_sole_active_lane(conn, configured):
     mapping["hermes"]["share"] = 15
     mapping["hermes"]["gated"] = False
     mapping["babybear"]["share"] = 35
-    configured(mapping)
+    configured(mapping, work_conserving=True)
     running_ids = [base._ready_in(conn, "hermes", f"run-{i}") for i in range(4)]
     for tid in running_ids:
         assert kb.claim_task(conn, tid) is not None

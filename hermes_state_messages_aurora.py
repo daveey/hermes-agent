@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from agent.message_metadata import stamp_message_uid
 from hermes_state_messages import _coerce_timestamp, _parse_tool_calls
+from hermes_state_identity import _tool_call_uid_map, _tool_call_uid_or_none, _uid_list
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,13 @@ def _aurora_message_kwargs(
         "display_metadata": m.get("display_metadata") if isinstance(m.get("display_metadata"), dict) else None,
         "reasoning": m.get("reasoning"),
         "reasoning_content": m.get("reasoning_content"),
+        **{key: m.get(key) for key in (
+            "reasoning_details", "codex_reasoning_items", "codex_message_items",
+            "api_content", "effect_disposition",
+        )},
+        "tool_call_uids": _tool_call_uid_map(m) or None,
+        "absorbed_message_uids": _uid_list(m.get("_absorbed_message_uids", m.get("absorbed_message_uids"))) or None,
+        "tool_call_uid": _tool_call_uid_or_none(m),
         "platform_message_id": m.get("platform_message_id") or m.get("message_id"),
         "observed": bool(m.get("observed")),
         "compressed_summary": bool(m.get("_compressed_summary")),
@@ -85,6 +93,11 @@ class SessionMessagesAuroraMixin:
             "display_metadata": display_metadata if isinstance(display_metadata, dict) else None,
             "reasoning": reasoning,
             "reasoning_content": reasoning_content,
+            "reasoning_details": reasoning_details,
+            "codex_reasoning_items": codex_reasoning_items,
+            "codex_message_items": codex_message_items,
+            "api_content": api_content,
+            "effect_disposition": effect_disposition,
             "platform_message_id": platform_message_id,
             "observed": bool(observed),
             "compressed_summary": bool(_compressed_summary),
@@ -93,6 +106,10 @@ class SessionMessagesAuroraMixin:
         if getattr(self, "_aurora_primary", False):
             from hermes_cli.aurora_sessions import primary_append_message
 
+            identity = {"role": role, "tool_call_id": tool_call_id}
+            self._stamp_tool_call_uids(identity, parsed_tc, {})
+            aurora_kwargs["tool_call_uids"] = _tool_call_uid_map(identity) or None
+            aurora_kwargs["tool_call_uid"] = _tool_call_uid_or_none(identity)
             return primary_append_message(session_id, **aurora_kwargs)
         msg_id = super().append_message(
             session_id, role, content=content, tool_name=tool_name, tool_calls=tool_calls,
@@ -176,11 +193,13 @@ class SessionMessagesAuroraMixin:
 
             prof = self._aurora_profile_name()
             count = 0
+            tool_index: dict[str, str] = {}
             for m in messages:
                 if not isinstance(m, dict):
                     continue
                 if not m.get("message_uid"):
                     stamp_message_uid(m)
+                self._stamp_tool_call_uids(m, _parse_tool_calls(m.get("tool_calls")), tool_index)
                 primary_append_message(session_id, **_aurora_message_kwargs(m, profile_name=prof))
                 count += 1
             return count
@@ -204,7 +223,7 @@ class SessionMessagesAuroraMixin:
         display_metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
         if getattr(self, "_aurora_primary", False):
-            return False
+            raise NotImplementedError("Aurora does not support set_latest_matching_message_display_kind")
         return super().set_latest_matching_message_display_kind(
             session_id, role=role, content=content, display_kind=display_kind,
             display_metadata=display_metadata,
@@ -216,7 +235,7 @@ class SessionMessagesAuroraMixin:
         if not session_id or message_row_id is None:
             return None
         if getattr(self, "_aurora_primary", False):
-            return []
+            raise NotImplementedError("Aurora does not support set_message_reaction")
         return super().set_message_reaction(session_id, message_row_id, emoji, author=author)
 
     def get_message_reactions(self, session_id: str, message_row_id: int) -> list[dict[str, Any]]:
@@ -280,9 +299,7 @@ class SessionMessagesAuroraMixin:
         archive_dropped: bool = False, reject_active_turn_lease: bool = False,
     ) -> None:
         if getattr(self, "_aurora_primary", False):
-            if messages:
-                self.append_messages_batch(session_id, messages)
-            return
+            raise NotImplementedError("Aurora does not support replace_messages")
         super().replace_messages(
             session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
             reject_active_turn_lease=reject_active_turn_lease,
@@ -306,12 +323,12 @@ class SessionMessagesAuroraMixin:
         display_metadata: Optional[dict[str, Any]] = None,
     ) -> int:
         if getattr(self, "_aurora_primary", False):
-            return 0
+            raise NotImplementedError("Aurora does not support set_user_message_content")
         return super().set_user_message_content(session_id, row_id, content, display_metadata)
 
     def deactivate_message(self, session_id: str, row_id: int) -> int:
         if getattr(self, "_aurora_primary", False):
-            return 0
+            raise NotImplementedError("Aurora does not support deactivate_message")
         return super().deactivate_message(session_id, row_id)
 
     def resolve_active_row_id(self, session_id: str, row_id: int) -> Optional[int]:
@@ -326,7 +343,7 @@ class SessionMessagesAuroraMixin:
 
     def deactivate_messages_by_display_kind(self, session_id: str, display_kind: str) -> int:
         if getattr(self, "_aurora_primary", False):
-            return 0
+            raise NotImplementedError("Aurora does not support deactivate_messages_by_display_kind")
         return super().deactivate_messages_by_display_kind(session_id, display_kind)
 
     def display_message_count(self, session_id: str) -> int:
@@ -347,17 +364,64 @@ class SessionMessagesAuroraMixin:
                 raise ValueError("after_id is incompatible with include_ancestors (merged-lineage reads use offset paging)")
             from hermes_cli import aurora_sessions
 
-            res = aurora_sessions.get_messages(
-                session_id,
-                profile_name=self._aurora_profile_name(),
-                limit=500 if limit is None else limit,
-                offset=offset,
-                order="latest" if latest else "oldest",
-                after_id=after_id,
-                channel="all",
-                include_ancestors=include_ancestors,
-            )
-            return list(res["messages"]) if res is not None else []
+            messages = []
+            # Raw offsets are safe only when no visibility filtering can remove rows.
+            page_offset = max(0, offset) if include_inactive and after_id is None else 0
+            visible_to_skip = max(0, offset) if not include_inactive and after_id is None else 0
+            # The API returns each latest page in chronological order; prepend older pages.
+            # Use after_id cursor paging where offsets are ignored by the control plane.
+            cursor = after_id
+            latest_before_id = None
+            while True:
+                page_limit = 500 if limit is None else min(500, max(0, limit - len(messages)))
+                if page_limit == 0:
+                    break
+                # Prefix scans must not issue one HTTP request per skipped visible row.
+                if visible_to_skip:
+                    page_limit = 500
+                res = aurora_sessions.get_messages(
+                    session_id, profile_name=self._aurora_profile_name(), limit=page_limit,
+                    offset=page_offset, order="latest" if latest else "oldest",
+                    after_id=cursor, channel="all", include_ancestors=include_ancestors,
+                )
+                batch = list(res["messages"]) if res else []
+                candidates = batch
+                if latest and after_id is None:
+                    # CP only supports a forward after_id cursor. Appends can shift
+                    # descending offsets back over rows already visited (or even
+                    # over new rows). Fence on the oldest raw ID seen, BEFORE
+                    # visibility/offset counting, while advancing by the raw page
+                    # length below. Under append-only growth offsets cannot skip
+                    # older rows; overlap must not fill the requested visible limit.
+                    # This keeps bounded tail reads without a full forward scan or
+                    # assuming an undeployed before_id/snapshot API.
+                    if latest_before_id is not None:
+                        candidates = [m for m in batch if int(m["id"]) < latest_before_id]
+                    if candidates:
+                        latest_before_id = int(candidates[0]["id"])
+                # Filter before counting so ``limit`` means N visible rows, as in SQLite.
+                visible = [m for m in candidates if include_inactive or m.get("active", 1)
+                           or (include_compacted and m.get("compacted", 0))]
+                # Both offset and limit count visible rows, not raw API rows.
+                skipped = min(visible_to_skip, len(visible))
+                visible_to_skip -= skipped
+                if latest and after_id is None:
+                    visible = visible[:len(visible) - skipped]
+                    if limit is not None:
+                        visible = visible[-(limit - len(messages)):]
+                    messages[0:0] = visible
+                else:
+                    visible = visible[skipped:]
+                    if limit is not None:
+                        visible = visible[:limit - len(messages)]
+                    messages.extend(visible)
+                if not batch or len(batch) < page_limit or (limit is not None and len(messages) >= limit):
+                    break
+                if after_id is not None:
+                    cursor = int(batch[-1]["id"])
+                else:
+                    page_offset += len(batch)
+            return messages
         return super().get_messages(
             session_id, include_inactive=include_inactive, include_compacted=include_compacted,
             limit=limit, offset=offset, latest=latest, after_id=after_id,
@@ -558,6 +622,7 @@ class SessionMessagesAuroraMixin:
 
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
         if getattr(self, "_aurora_primary", False):
+            # Retry dedupe only needs the recent window; never page the full transcript.
             return any(
                 m.get("platform_message_id") == platform_message_id
                 for m in self.get_messages(session_id, limit=100, latest=True)
@@ -571,5 +636,5 @@ class SessionMessagesAuroraMixin:
 
     def clear_messages(self, session_id: str) -> None:
         if getattr(self, "_aurora_primary", False):
-            return
+            raise NotImplementedError("Aurora does not support clear_messages")
         super().clear_messages(session_id)

@@ -79,8 +79,7 @@ def schedule_task(
             payload["watch"] = True
         wake_check, check_every = kwc.validate_park(
             wake_at=payload["wake_at"], wake_check=wake_check,
-            check_every=check_every, clock_only=clock_only,
-            reason=reason, awaiting=record)
+            check_every=check_every, clock_only=clock_only)
         from hermes_cli import kanban_owner_reassessment as kor
         reassess = None
         if owner_reassessment is not None:

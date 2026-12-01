@@ -4,7 +4,7 @@ Use the existing fleet/local running census. The final check is inside the local
 claim transaction, so serial claims cannot spend one local slot twice. Replica
 observations are not a distributed reservation across gateways.
 
-Work-conserving rule (``kanban.admission.work_conserving``, default ``true``):
+Work-conserving rule (opt-in ``kanban.admission.work_conserving: true``; default ``false`` keeps hard ceilings):
 - ``max_workers == 0`` is an explicit hard zero-worker stop and ALWAYS blocks.
 - ``max_workers > 0`` caps concurrency whenever at least one other non-paused,
   non-capped lane has claimable ``ready`` or ``review`` work.
@@ -73,7 +73,7 @@ def at_capacity(conn, task_id):
 def drop_full(conn, rows):
     """Filter full lanes without consuming slots for candidates not actually claimed.
 
-    Under ``work_conserving=True`` (default), a lane with ``max_workers > 0`` is only
+    Under ``work_conserving=True`` (opt-in), a lane with ``max_workers > 0`` is only
     filtered when at least one other non-paused, non-full lane has claimable work.
     Explicit ``max_workers == 0`` always filters.
     """

@@ -997,7 +997,7 @@ def test_governor_resource_parks_never_escalate_and_back_off(kanban_home, monkey
             assert "daveey-min" not in p["awaiting"].get("ref", "") and "probe" not in p["awaiting"]
         assert len({p["awaiting"]["premise"] for p in parks}) == 1  # the reading changed, the gate did not
         assert [p["awaiting"].get("repeat", 0) for p in parks] == [0, 1, 2, 3, 4]
-        assert [p["check_every"] for p in parks] == [600, 900, 900, 900, 900]
+        assert [p["check_every"] for p in parks] == [600, 1200, 2400, 3600, 3600]
         assert "resource wait on bb-gate governor: memory,pool: park 3 in a row" in parks[2]["reason"]
         assert "Gate: Claude pool at 87% (holds at 75%)" in parks[2]["reason"]
         assert parks[0]["reason"] == reasons[0]

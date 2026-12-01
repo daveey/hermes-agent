@@ -190,6 +190,7 @@ def retry_pending_killed_notices(db: Any, *, now: Optional[float] = None) -> lis
                 include_hidden=True,
                 include_pinned=False,
                 include_children=True,
+                include_subagents=True,
                 limit=200,
                 full=True,
             ).get("sessions") or []

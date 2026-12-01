@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any
 
@@ -24,6 +25,7 @@ class _FakeControlPlane:
         self.receipts: dict[str, tuple[str, dict[str, Any]]] = {}
         self.admissions: dict[str, dict[str, Any]] = {}
         self.routing: dict[str, dict[str, str]] = {}
+        self.compression_lock = threading.Lock()
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -33,7 +35,7 @@ class _FakeControlPlane:
 
         if method == "GET" and self.fail_reads:
             return httpx.Response(503, json={"detail": "aurora unavailable"})
-        if method in ("PUT", "POST", "DELETE") and self.fail_writes:
+        if method in ("PUT", "POST", "PATCH", "DELETE") and self.fail_writes:
             return httpx.Response(503, json={"detail": "aurora unavailable"})
 
         exact = {
@@ -67,6 +69,9 @@ class _FakeControlPlane:
         self, method: str, rest: str, request: httpx.Request, body: Any,
     ) -> httpx.Response:
         subroutes = (
+            ("PUT", "/ensure", self._handle_ensure_session),
+            ("PATCH", "/lifecycle-state", self._handle_lifecycle_state),
+            ("PATCH", "/compression-state", self._handle_compression_state),
             ("POST", "/admissions/claim", self._handle_claim_admission),
             ("POST", "/usage", self._handle_post_usage),
             ("POST", "/outcome", self._handle_post_outcome),
@@ -87,6 +92,7 @@ class _FakeControlPlane:
 
         session_ops = {
             "PUT": self._handle_put_session,
+            "PATCH": self._handle_patch_session,
             "GET": self._handle_get_session,
             "DELETE": self._handle_delete_session,
         }
@@ -94,6 +100,49 @@ class _FakeControlPlane:
         if fn is not None:
             return fn(rest, request, body)
         return httpx.Response(404, json={"detail": f"unhandled {method} /v1/sessions/{rest}"})
+
+    def _handle_lifecycle_state(self, sid: str, _request: httpx.Request, body: Any) -> httpx.Response:
+        # Client contract double only; real PostgreSQL lock proofs live in CP tests.
+        with self.compression_lock:
+            row = self.sessions.get(sid)
+            updated = False
+            if row is not None:
+                meta = row.setdefault("metadata", {})
+                op = body["operation"]
+                if op == "end" and row.get("ended_at") is None:
+                    row["ended_at"] = body["ended_at"]
+                    meta["end_reason"] = body["end_reason"]
+                    updated = True
+                elif op == "cwd":
+                    replace = row.get("cwd") != body["cwd"] or body.get("replace_git_meta", False)
+                    row["cwd"] = body["cwd"]
+                    meta["git_metadata_generation"] = int(meta.get("git_metadata_generation") or 0) + 1
+                    if replace or body.get("git_branch"):
+                        row["git_branch"] = body.get("git_branch") or None
+                    if replace or body.get("git_repo_root"):
+                        meta["git_repo_root"] = body.get("git_repo_root") or None
+                    updated = True
+                elif op == "git_metadata" and row.get("cwd") == body["cwd"] and meta.get("git_metadata_generation") == body["generation"]:
+                    if body.get("git_branch"):
+                        row["git_branch"] = body["git_branch"]
+                        updated = True
+                    if body.get("git_repo_root"):
+                        meta["git_repo_root"] = body["git_repo_root"]
+                        updated = True
+            return httpx.Response(200, json={"updated": updated, "session": row})
+
+    def _handle_compression_state(self, sid: str, _request: httpx.Request, body: Any) -> httpx.Response:
+        # Model the CP row transaction, not a SessionDB instance-local lock.
+        with self.compression_lock:
+            session = self.sessions.get(sid)
+            if session is None:
+                return httpx.Response(200, json={"updated": False, "session": None})
+            metadata = session.setdefault("metadata", {})
+            values = dict(body["values"])
+            for key in body["merge_max"]:
+                values[key] = max(float(metadata.get(key) or 0), values[key])
+            metadata.update(values)
+            return httpx.Response(200, json={"updated": True, "session": session})
 
     def _handle_list_sessions(self, request: httpx.Request, _body: Any) -> httpx.Response:
         params = request.url.params
@@ -245,6 +294,7 @@ class _FakeControlPlane:
             {**s, "session_id": s["id"], "lineage_root": s["id"], "snippet": s.get("preview", "")}
             for s in self.sessions.values()
             if q in (s.get("title") or "").lower() or q in s["id"].lower()
+            or any(q in str(m.get("content") or "").lower() for m in self.messages.get(s["id"], []))
         ]
         return httpx.Response(200, json={"results": results})
 
@@ -327,6 +377,8 @@ class _FakeControlPlane:
             if exp_status == "started" and payload_body.get("epoch") is not None and adm.get("owner_epoch") != payload_body["epoch"]:
                 return httpx.Response(409, json={"detail": {"reason": "stale_generation"}})
             if payload_body.get("expected_generation") is not None and adm["generation"] != payload_body["expected_generation"]:
+                return httpx.Response(409, json={"detail": {"reason": "stale_generation"}})
+            if payload_body.get("expected_owner_epoch") is not None and adm.get("owner_epoch") != payload_body["expected_owner_epoch"]:
                 return httpx.Response(409, json={"detail": {"reason": "stale_generation"}})
             if payload_body.get("status"):
                 adm["status"] = payload_body["status"]
@@ -612,6 +664,48 @@ class _FakeControlPlane:
                 cur.setdefault("metadata", {}).update(body["metadata"])
         self.sessions[sid] = cur
         return httpx.Response(200, json={"session": cur})
+
+    def _handle_ensure_session(self, sid: str, request: httpx.Request, body: Any) -> httpx.Response:
+        # Client contract simulation ONLY, not evidence of PostgreSQL atomicity.
+        # Mirrors the deployed CP ensure precedence (hermes-control-plane PR23):
+        #   1. Stored non-null model_config (incl. {} / reset-only) wins; ALL incoming
+        #      flat lineage keys are discarded.
+        #   2. Else, if ANY stored non-null flat lineage marker exists: discard ALL
+        #      incoming flat markers, keep the stored set, and for an incoming
+        #      model_config object strip ALL its lineage keys then inject the stored
+        #      non-null flat markers.
+        #   3. Else (config absent/null, no markers): accept incoming normally.
+        # The other creation fields keep any stored non-null value.
+        with self.compression_lock:
+            stored = (self.sessions.get(sid) or {}).get("metadata") or {}
+            incoming = dict((body or {}).get("metadata") or {})
+            markers = ("_delegate_from", "_branched_from", "_reset_from")
+            if stored.get("model_config") is not None:
+                for key in markers:
+                    incoming.pop(key, None)
+            else:
+                historical = {k: stored[k] for k in markers if stored.get(k) is not None}
+                if historical:
+                    for key in markers:
+                        incoming.pop(key, None)
+                    if isinstance(incoming.get("model_config"), dict):
+                        incoming["model_config"] = {
+                            **{k: v for k, v in incoming["model_config"].items() if k not in markers},
+                            **historical,
+                        }
+            for key in ("system_prompt", "origin_json", "transport_profile", "model_config"):
+                if stored.get(key) is not None:
+                    incoming.pop(key, None)
+            return self._handle_put_session(sid, request, {**(body or {}), "metadata": incoming})
+
+    def _handle_patch_session(self, sid: str, _request: httpx.Request, body: Any) -> httpx.Response:
+        # Existing-only metadata merge, matching the CP's row-locked PATCH.
+        row = self.sessions.get(sid)
+        if row is None:
+            return httpx.Response(404, json={"detail": f"Session {sid} not found"})
+        if isinstance((body or {}).get("metadata"), dict):
+            row.setdefault("metadata", {}).update(body["metadata"])
+        return httpx.Response(200, json={"session": row})
 
     def _handle_get_session(self, sid: str, _request: httpx.Request, _body: Any) -> httpx.Response:
         if sid not in self.sessions:

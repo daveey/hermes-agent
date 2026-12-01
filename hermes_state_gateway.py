@@ -1120,7 +1120,7 @@ class SessionGatewayMixin:
         ``_guard(conn)`` raises to refuse inside the same write transaction (the owner's durable
         execution fence, ``gateway.session_handoff.require_settled``)."""
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 cur = self._aurora_handoffs.get(session_id)
                 if cur and cur.get("state") not in (None, "completed", "failed"):
                     return False
@@ -1138,9 +1138,9 @@ class SessionGatewayMixin:
     def get_handoff_state(self, session_id: str) -> Optional[dict[str, Any]]:
         """Return ``{"state", "platform", "error"}`` or None if the session has no handoff record."""
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_handoffs.get(session_id)
-                return dict(rec) if rec else {"state": None, "platform": None, "error": None}
+            return rec or {"state": None, "platform": None, "error": None}
         try:
             row = self._read_one(
                 "SELECT handoff_state, handoff_platform, handoff_error FROM sessions WHERE id = ?",
@@ -1154,6 +1154,17 @@ class SessionGatewayMixin:
 
     def list_pending_handoffs(self) -> list[dict[str, Any]]:
         """All sessions in handoff_state='pending', oldest first (gateway handoff watcher)."""
+        if getattr(self, "_aurora_primary", False):
+            # Snapshot under the host-wide transaction, then release it: get_session is control-plane HTTP.
+            with self._aurora_coord:
+                pending = [(sid, rec.get("platform")) for sid, rec in self._aurora_handoffs.items()
+                           if rec.get("state") == "pending"]
+            out = []
+            for sid, platform in pending:
+                row = self.get_session(sid)
+                if row:
+                    out.append({**row, "handoff_state": "pending", "handoff_platform": platform})
+            return sorted(out, key=lambda r: r.get("started_at") or 0)
         try:
             rows = self._read_all(
                 "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved FROM sessions s "
@@ -1166,6 +1177,14 @@ class SessionGatewayMixin:
 
     def claim_handoff(self, session_id: str) -> bool:
         """Atomically transition pending → running. Returns True if claimed."""
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                rec = self._aurora_handoffs.get(session_id)
+                if not rec or rec.get("state") != "pending":
+                    return False
+                rec["state"] = "running"
+                self._aurora_handoffs[session_id] = rec
+                return True
         return self._write_rowcount(
             "UPDATE sessions SET handoff_state = 'running' WHERE id = ? AND handoff_state = 'pending'",
             (session_id,),
@@ -1173,10 +1192,20 @@ class SessionGatewayMixin:
 
     def has_pending_handoffs(self) -> bool:
         """Bounded existence probe for the handoff watcher's idle gate (the gate fails open on error)."""
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                return any(rec.get("state") == "pending" for _, rec in self._aurora_handoffs.items())
         return self._read_one("SELECT 1 FROM sessions WHERE handoff_state = 'pending' LIMIT 1") is not None
 
     def complete_handoff(self, session_id: str) -> None:
         """Mark a handoff as completed."""
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                rec = self._aurora_handoffs.get(session_id)
+                if rec:
+                    rec["state"], rec["error"] = "completed", None
+                    self._aurora_handoffs[session_id] = rec
+            return
         self._write_sql(
             "UPDATE sessions SET handoff_state = 'completed', handoff_error = NULL WHERE id = ?",
             (session_id,))
@@ -1192,7 +1221,7 @@ class SessionGatewayMixin:
         fails its OWN claimed row unconditionally."""
         states = tuple(only_states) if only_states else ()
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_handoffs.get(session_id)
                 if not rec:
                     return False
@@ -1200,6 +1229,7 @@ class SessionGatewayMixin:
                     return False
                 rec["state"] = "failed"
                 rec["error"] = error[:500]
+                self._aurora_handoffs[session_id] = rec
                 return True
         sql = _HANDOFF_FAIL_SQL + "id = ?" + (
             f" AND handoff_state IN ({', '.join('?' for _ in states)})" if states else "")
@@ -1215,6 +1245,13 @@ class SessionGatewayMixin:
         Failing rather than re-queueing is deliberate: the dead gateway may already have switched the
         session key and dispatched the synthetic turn, so a blind retry risks double delivery; a clean
         terminal state the user can retry from is right."""
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                running = [(sid, rec) for sid, rec in self._aurora_handoffs.items() if rec.get("state") == "running"]
+                for sid, rec in running:
+                    self._aurora_handoffs[sid] = {**rec, "state": "failed", "error": error[:500]}
+            return [sid for sid, _ in running]
+
         def _do(conn):
             cur = conn.execute("SELECT id FROM sessions WHERE handoff_state = 'running'")
             ids = [r[0] for r in cur.fetchall()]

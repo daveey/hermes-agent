@@ -22,6 +22,13 @@ class SessionPromptRefreshMixin:
     def request_prompt_refresh(self, session_id: Optional[str] = None) -> int:
         """Record a refresh request for every session (or just ``session_id``); returns the epoch."""
         key = PROFILE_KEY if session_id is None else SESSION_KEY_PREFIX + session_id
+        if getattr(self, "_aurora_primary", False):
+            # Host-local state_meta (aurora-coordination.db), one transaction for read-max + write.
+            with self._aurora_coord:
+                epoch = max([int(v or 0) for k, v in self._aurora_meta.items()
+                             if k == PROFILE_KEY or k.startswith(SESSION_KEY_PREFIX)] or [0]) + 1
+                self._aurora_meta[key] = str(epoch)
+            return epoch
 
         def _do(conn) -> int:
             row = conn.execute(
@@ -40,6 +47,10 @@ class SessionPromptRefreshMixin:
 
     def prompt_refresh_epoch(self, session_id: str) -> int:
         """The newest refresh epoch that applies to ``session_id`` (0 = never requested)."""
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                vals = [self._aurora_meta.get(PROFILE_KEY), self._aurora_meta.get(SESSION_KEY_PREFIX + session_id)]
+            return max(int(v or 0) for v in vals)
         row = self._read_one(
             "SELECT MAX(CAST(value AS INTEGER)) FROM state_meta WHERE key IN (?, ?)",
             (PROFILE_KEY, SESSION_KEY_PREFIX + session_id),

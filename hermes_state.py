@@ -103,6 +103,8 @@ except ImportError:  # pragma: no cover - stripped/scaffold installs only
     psutil = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+# Un-ported SQL reads already logged under Aurora primary (SessionDB._aurora_unported_read).
+_AURORA_UNPORTED_READS: set = set()
 
 _MAX_SAFE_MESSAGES = 20_000  # resume/export guard default
 
@@ -1271,7 +1273,7 @@ class SessionDB(
     ) -> None:
         """Run one INSERT/UPDATE/DELETE through ``_execute_write``."""
         if getattr(self, "_aurora_primary", False):
-            return
+            raise NotImplementedError(f"Aurora has no SQL fallback: {sql}")
         def _do(conn):
             (conn.executemany if many else conn.execute)(sql, params)
         self._execute_write(_do, patience_s=patience_s)
@@ -1280,7 +1282,7 @@ class SessionDB(
         """Run one UPDATE/DELETE through ``_execute_write``; return rows changed
         (``SELECT changes()`` when the driver reports None / negative)."""
         if getattr(self, "_aurora_primary", False):
-            return 0
+            raise NotImplementedError(f"Aurora has no SQL fallback: {sql}")
         def _do(conn):
             rowcount = conn.execute(sql, params).rowcount
             if rowcount is None or rowcount < 0:
@@ -1288,15 +1290,26 @@ class SessionDB(
             return rowcount
         return self._execute_write(_do, patience_s=patience_s)
 
+    def _aurora_unported_read(self, sql: str) -> None:
+        """An un-overridden SQL read under Aurora primary has no rows to read: it answers empty (as on
+        ``main``) so callers keep working, but logs once per statement so it is never silent. Writes refuse
+        instead (a dropped write would lose data)."""
+        seen = _AURORA_UNPORTED_READS
+        if sql not in seen:
+            seen.add(sql)
+            logger.warning("Aurora primary: un-ported SQL read answers empty: %s", " ".join(sql.split())[:200])
+
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
         if getattr(self, "_aurora_primary", False):
+            self._aurora_unported_read(sql)
             return None
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchone())
 
     def _read_all(self, sql: str, params: Any = ()) -> list[sqlite3.Row]:
         """``fetchall()`` of one read-only statement via ``_read_ctx``."""
         if getattr(self, "_aurora_primary", False):
+            self._aurora_unported_read(sql)
             return []
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchall())
 

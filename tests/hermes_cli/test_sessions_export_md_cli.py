@@ -1,5 +1,7 @@
 import sys
 
+import pytest
+
 from hermes_state import SessionDB
 
 
@@ -63,6 +65,54 @@ def test_sessions_export_verified_delete_keeps_file(monkeypatch, tmp_path, capsy
     finally:
         db.close()
     assert "Deleted exported session" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fmt", ["md", "qmd"])
+def test_sessions_export_unsupported_guarded_delete_keeps_file_and_session(monkeypatch, tmp_path, capsys, fmt):
+    import hermes_cli.main as main_mod
+    from hermes_cli.session_export_md import verify_export_file
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "state.db"
+    with SessionDB(db_path=path) as db:
+        db.create_session("keep-me", "cli")
+        db.append_message("keep-me", "user", "retain this exported payload")
+        original = db.export_session("keep-me", include_compacted=True)
+    assert original is not None
+    delete_calls = []
+
+    def unsupported_delete(self, session_id, **kwargs):
+        delete_calls.append((session_id, kwargs))
+        raise NotImplementedError("Aurora snapshot-guarded delete requires a transactional control-plane endpoint")
+
+    monkeypatch.setattr(SessionDB, "delete_session", unsupported_delete)
+    monkeypatch.setattr(sys, "argv", [
+        "hermes", "sessions", "export", "--format", fmt,
+        "--session-id", "keep-me", "--delete-after-verified", "--yes",
+        str(tmp_path / "exports"),
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        main_mod.main()
+
+    assert error.value.code == 1
+    assert len(delete_calls) == 1  # Never retry without transactional snapshot protection.
+    session_id, kwargs = delete_calls[0]
+    assert session_id == "keep-me"
+    assert kwargs["expected_delete_ids"] == ["keep-me"]
+    assert kwargs["expected_display_messages"] == {"keep-me": original["messages"]}
+    assert kwargs["exclude_active_write_guards"] is True
+    files = list((tmp_path / "exports").glob(f"*.{fmt}"))
+    assert len(files) == 1
+    assert verify_export_file(files[0], original)[0]
+    with SessionDB(db_path=path, read_only=True) as db:
+        assert db.export_session("keep-me", include_compacted=True) == original
+    output = capsys.readouterr()
+    assert "Exported 1 session" in output.out
+    assert "Exported, but not deleted" in output.out
+    assert "Aurora snapshot-guarded delete requires a transactional control-plane endpoint" in output.out
+    assert "Deleted exported session" not in output.out
+    assert "Traceback" not in output.out + output.err
 
 
 def test_sessions_export_redact_scrubs_secrets(monkeypatch, tmp_path):

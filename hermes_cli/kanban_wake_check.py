@@ -57,17 +57,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CHECK_EVERY = 900
 MIN_CHECK_EVERY = 120
-# Condition probes check at least every 15 minutes (900s) so cards never sleep silently for hours
-# when an HID, CI, or external condition has already cleared.
-MAX_CHECK_EVERY = 900
-# Patterns indicating a live condition (HID/idle/CI/merge-train) that must NEVER sleep >15m
-# silently without an active wake_check probe, even if clock_only=true is supplied.
-CONDITION_WAIT_RE = re.compile(
-    r"\b(?:hid\s+idle(?:ness)?|natural\s+[\w\s-]*idle(?:ness)?|iohid|check[- ]?runs?|"
-    r"ci\s+(?:green|pass|checks?|runs?|status|validate)|github\s+actions|workflow\s+run|"
-    r"merge[- ]?train|bb[- ]?land)\b",
-    re.IGNORECASE,
-)
+MAX_CHECK_EVERY = 21600
 PROBE_TIMEOUT_SECONDS = 30
 MAX_CONCURRENT = 4
 # ``run_due_wake_checks(wait=True)`` never waits longer than this; the dispatcher never waits.
@@ -234,52 +224,25 @@ def normalize_cmd(value: Any) -> Optional[str]:
     return cmd or None
 
 
-def _is_condition_wait(reason: Optional[str], awaiting: Any) -> bool:
-    texts = [str(reason or "")]
-    if isinstance(awaiting, dict):
-        if awaiting.get("kind") == "ci":
-            return True
-        texts.append(str(awaiting.get("why") or ""))
-        texts.append(str(awaiting.get("ref") or ""))
-    return any(CONDITION_WAIT_RE.search(t) for t in texts if t)
-
-
 def guard_error(*, wake_at: Optional[int], wake_check: Optional[str], clock_only: bool,
-                now: Optional[int] = None, reason: Optional[str] = None,
-                awaiting: Any = None) -> Optional[str]:
-    """Refusal text for a park waking too far away with no probe.
-
-    1. Any HID/idle/CI condition wait waking >15 min (900s) away WITHOUT a ``wake_check`` is
-       refused even if ``clock_only=true`` (keep long ``backstop_at`` only with an active probe
-       checking every <=900s, never a bare 18h sleep).
-    2. Any other non-``clock_only`` park waking > ``GUARD_SECONDS`` (2h) away without a probe is
-       refused as before.
-    """
-    if wake_check or wake_at is None:
+                now: Optional[int] = None) -> Optional[str]:
+    """Refusal text for a park waking more than ``GUARD_SECONDS`` away with no probe."""
+    if wake_check or clock_only or wake_at is None:
         return None
     now = int(time.time()) if now is None else int(now)
-    delta = wake_at - now
-    if delta > MAX_CHECK_EVERY and _is_condition_wait(reason, awaiting):
-        hours = delta / 3600
-        return (f"refused: this HID/CI/idle condition park wakes in {hours:.1f}h without a wake_check. "
-                f"Never sleep >15 min ({MAX_CHECK_EVERY}s) silently on a live condition (even with clock_only=true); "
-                f"attach a wake_check (probed every <=15 min / {MAX_CHECK_EVERY}s) with your backstop deadline. "
-                f"{GUARD_HELP}")
-    if clock_only or delta <= GUARD_SECONDS:
+    if wake_at - now <= GUARD_SECONDS:
         return None
-    hours = delta / 3600
+    hours = (wake_at - now) / 3600
     return (f"refused: this park wakes in {hours:.1f}h and has no wake_check, so a condition "
             f"that comes true early would sit unnoticed until then. {GUARD_HELP}")
 
 
 def validate_park(*, wake_at: Optional[int], wake_check: Optional[str],
-                  check_every: Optional[int], clock_only: bool,
-                  reason: Optional[str] = None, awaiting: Any = None) -> tuple[Optional[str], int]:
+                  check_every: Optional[int], clock_only: bool) -> tuple[Optional[str], int]:
     """Shared transition invariant, checked before writes, not just by UI wrappers."""
     cmd = normalize_cmd(wake_check)
     every = normalize_every(check_every)
-    error = guard_error(wake_at=wake_at, wake_check=cmd, clock_only=clock_only,
-                        reason=reason, awaiting=awaiting)
+    error = guard_error(wake_at=wake_at, wake_check=cmd, clock_only=clock_only)
     if error:
         raise ValueError(error)
     return cmd, every
@@ -860,8 +823,7 @@ def _after_probe(state: dict, claimed_next_at: Optional[int], now: int, delay: i
     held = state.get("next_at")
     if claimed_next_at is not None and held is not None and int(held) < int(claimed_next_at):
         return int(held)
-    every = min(int(state["every"]), MAX_CHECK_EVERY)
-    return now + max(every, int(delay or 0))  # delay: a rate-limited HERMES_WATCH retry_after
+    return now + max(int(state["every"]), int(delay or 0))  # delay: a rate-limited HERMES_WATCH retry_after
 
 
 def _probe_and_apply(db_path: str, task_id: str, cmd: str, cwd: str, env: dict, now: Optional[int], generation: str,

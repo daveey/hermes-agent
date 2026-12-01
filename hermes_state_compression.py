@@ -546,6 +546,12 @@ class SessionCompressionMixin:
         later shorter write can't reopen the thrash window; error always takes the latest diagnostic."""
         if not session_id:
             return
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_update_compression_state
+            primary_update_compression_state(session_id, {
+                "compression_failure_cooldown_until": cooldown_until, "compression_failure_error": error,
+            }, merge_max=("compression_failure_cooldown_until",))
+            return
         self._write_sql_logged(
             "record_compression_failure_cooldown", session_id,
             # Merge-max with any longer live deadline so a later shorter write cannot reopen the thrash
@@ -558,7 +564,11 @@ class SessionCompressionMixin:
     def get_compression_failure_cooldown(self, session_id: str) -> Optional[dict[str, Any]]:
         """Return the active (unexpired) compression-failure cooldown, or None."""
         now = time.time()
-        row = self._read_one(_COOLDOWN_ROW_SQL, (session_id,)) if session_id else None
+        if getattr(self, "_aurora_primary", False):
+            snapshot = self.get_compression_failure_cooldown_row(session_id)
+            row = (snapshot["cooldown_until"], snapshot["error"])
+        else:
+            row = self._read_one(_COOLDOWN_ROW_SQL, (session_id,)) if session_id else None
         if row is None or row[0] is None or float(row[0]) <= now:
             return None
         return {"cooldown_until": float(row[0]), "remaining_seconds": float(row[0]) - now, "error": row[1]}
@@ -566,6 +576,10 @@ class SessionCompressionMixin:
     def get_compression_failure_cooldown_row(self, session_id: str) -> dict[str, Any]:
         """Exact stored cooldown columns, no expiry filtering, so compression cancellation
         can roll back an expired, partially-null, or absent row exactly."""
+        if getattr(self, "_aurora_primary", False):
+            row = self.get_session(session_id) if session_id else None
+            return _cooldown_row(bool(row), row.get("compression_failure_cooldown_until") if row else None,
+                                 row.get("compression_failure_error") if row else None)
         row = self._read_one(_COOLDOWN_ROW_SQL, (session_id,)) if session_id else None
         return _cooldown_row(False, None, None) if row is None else _cooldown_row(True, row[0], row[1])
 
@@ -581,6 +595,17 @@ class SessionCompressionMixin:
             return
         deadline = snapshot.get("cooldown_until")
         error = snapshot.get("error")
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_update_compression_state
+            if not primary_update_compression_state(session_id, {
+                "compression_failure_cooldown_until": deadline, "compression_failure_error": error,
+            }):
+                logger.warning("compression cooldown rollback session missing: %s", session_id)
+                return
+            actual = self.get_compression_failure_cooldown_row(session_id)
+            if actual.get("session_exists", False) and actual != _cooldown_row(True, deadline, error):
+                raise RuntimeError(f"compression cooldown rollback verification failed: actual={actual!r}")
+            return
         def _do(conn):
             cursor = conn.execute(
                 "UPDATE sessions SET compression_failure_cooldown_until = ?, "
@@ -602,6 +627,10 @@ class SessionCompressionMixin:
         """Clear any persisted compression-failure cooldown for a session."""
         if not session_id:
             return
+        if getattr(self, "_aurora_primary", False):
+            self.restore_compression_failure_cooldown_row(
+                session_id, {"session_exists": True, "cooldown_until": None, "error": None})
+            return
         self._write_sql_logged(
             "clear_compression_failure_cooldown", session_id,
             "UPDATE sessions SET compression_failure_cooldown_until = NULL, "
@@ -610,13 +639,21 @@ class SessionCompressionMixin:
     def _read_session_number(self, column: str, session_id: str, cast: type, zero: Any) -> Any:
         """Read one numeric ``sessions`` column clamped at ``zero``; a missing session,
         NULL, or unparsable value also reads as ``zero``."""
-        row = self._read_one(f"SELECT {column} FROM sessions WHERE id = ?", (session_id,)) if session_id else None
+        if getattr(self, "_aurora_primary", False):
+            session = self.get_session(session_id) if session_id else None
+            row = (session.get(column),) if session else None
+        else:
+            row = self._read_one(f"SELECT {column} FROM sessions WHERE id = ?", (session_id,)) if session_id else None
         try:
             return zero if row is None else max(zero, cast(row[0] or zero))
         except (TypeError, ValueError):
             return zero
 
     def _write_session_column(self, column: str, session_id: str, value: Any) -> None:
+        if getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import primary_update_compression_state
+            primary_update_compression_state(session_id, {column: value})
+            return
         self._write_sql(f"UPDATE sessions SET {column} = ? WHERE id = ?", (value, session_id))
 
     def get_compression_fallback_streak(self, session_id: str) -> int:
@@ -691,10 +728,11 @@ class SessionCompressionMixin:
             return False
         expires_at = time.time() + ttl_seconds
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_compression_locks.get(session_id)
                 if rec and rec.get("holder") == holder:
                     rec["expires_at"] = expires_at
+                    self._aurora_compression_locks[session_id] = rec
                     return True
                 return False
         try:
@@ -715,7 +753,7 @@ class SessionCompressionMixin:
         now = time.time()
         expires_at = now + ttl_seconds
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_compression_locks.get(session_id)
                 if rec and rec.get("holder") != holder:
                     if rec.get("expires_at", 0.0) >= now and not _compression_lock_holder_process_is_dead(rec.get("holder", "")):
@@ -745,7 +783,7 @@ class SessionCompressionMixin:
         if not session_id:
             return
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_compression_locks.get(session_id)
                 if rec and rec.get("holder") == holder:
                     self._aurora_compression_locks.pop(session_id, None)
@@ -807,7 +845,7 @@ class SessionCompressionMixin:
         expires_at = now + max(0.1, float(ttl_seconds))
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") != holder:
                     if not (
@@ -914,7 +952,7 @@ class SessionCompressionMixin:
         from hermes_state import _compression_lock_holder_process_is_dead
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if not rec or _compression_lock_holder_process_is_dead(rec.get("holder", "")):
                     return None
@@ -938,11 +976,12 @@ class SessionCompressionMixin:
             return False
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
                     rec["end_requested"] = True
                     rec["end_reason"] = str(reason or "")[:200]
+                    self._aurora_turn_leases[conv_id] = rec
                     return True
                 return False
 
@@ -960,7 +999,7 @@ class SessionCompressionMixin:
             return False
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 return bool(rec and rec.get("holder") == holder and rec.get("end_requested"))
         try:
@@ -978,7 +1017,7 @@ class SessionCompressionMixin:
             return None
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
                     return float(rec.get("expires_at") or 0.0)
@@ -1000,10 +1039,11 @@ class SessionCompressionMixin:
         expires_at = time.time() + max(0.1, float(ttl_seconds))
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
                     rec["expires_at"] = expires_at
+                    self._aurora_turn_leases[conv_id] = rec
                     return True
                 return False
         def _do(conn):
@@ -1030,7 +1070,7 @@ class SessionCompressionMixin:
             return
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
                     self._aurora_turn_leases.pop(conv_id, None)
@@ -1053,7 +1093,7 @@ class SessionCompressionMixin:
             return None
         if getattr(self, "_aurora_primary", False):
             now = time.time()
-            with self._lock:
+            with self._aurora_coord:
                 rec = self._aurora_compression_locks.get(session_id)
                 if rec and rec.get("expires_at", 0.0) >= now:
                     return rec.get("holder")

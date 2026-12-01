@@ -98,17 +98,22 @@ def init_aurora_primary_db(
     db._token_atexit_hook = None
     db._shared_registry_owned = False
     db._profile_lease = None
-    db._aurora_meta = {}
-    db._aurora_turn_leases = {}
-    db._aurora_compression_locks = {}
+    from hermes_state_aurora_local import AuroraLocalLock, AuroraLocalMap
+    # db._lock stays an in-process lock: callers hold it across control-plane HTTP calls, so it must
+    # never be the host-wide coordination transaction. Only the map compound ops below take that.
+    db._lock = threading.RLock()
+    db._aurora_coord = AuroraLocalLock(db.db_path)
+    db._aurora_meta = AuroraLocalMap(db._aurora_coord, "state_meta")
+    db._aurora_turn_leases = AuroraLocalMap(db._aurora_coord, "turn_leases")
+    db._aurora_compression_locks = AuroraLocalMap(db._aurora_coord, "compression_locks")
     db._aurora_minted_keys = set()
-    db._aurora_handoffs = {}
+    db._aurora_handoffs = AuroraLocalMap(db._aurora_coord, "handoffs")
 
 
 def aurora_consume_route_switch_intent(db: Any, session_id: str, raw: str) -> bool:
     """Compare-and-delete the in-memory route-switch intent in Aurora primary mode."""
     key = f"route_switch_intent:{session_id}"
-    with db._lock:
+    with db._aurora_coord:
         if db._aurora_meta.get(key) == raw:
             db._aurora_meta.pop(key, None)
             return True
@@ -146,7 +151,7 @@ class SessionAuroraMixin:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
         write transaction and a WAL reader would not see it."""
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 return self._aurora_meta.get(key)
         with self._lock:
             row = self._conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
@@ -156,7 +161,7 @@ class SessionAuroraMixin:
         """Upsert state_meta[key]; with ``cursor`` the write is inline (the caller already holds a
         transaction — nesting BEGIN IMMEDIATE would deadlock)."""
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 self._aurora_meta[key] = value
             return
         sql = (
@@ -174,7 +179,7 @@ class SessionAuroraMixin:
         if not prefix:
             return []
         if getattr(self, "_aurora_primary", False):
-            with self._lock:
+            with self._aurora_coord:
                 return [(k, v) for k, v in self._aurora_meta.items() if k.startswith(prefix)]
         rows = self._read_all(
             "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),

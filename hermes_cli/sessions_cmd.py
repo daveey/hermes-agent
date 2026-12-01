@@ -649,7 +649,7 @@ def _export_markdown_single(db, args, export_one, output_dir, lineage_is_logical
             print(f"Exported, but session '{resolved_session_id}' was not deleted because its history or delegate set "
                   "changed after export.")
             return 1
-    except SessionActiveWriteGuardError as exc:
+    except (SessionActiveWriteGuardError, NotImplementedError) as exc:
         print(f"Exported, but not deleted: {exc}")
         return 1
     delegates = len(delete_target_ids) - 1

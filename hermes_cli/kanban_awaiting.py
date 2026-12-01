@@ -74,7 +74,7 @@ KINDS = ("card", "ci", "deploy", "external", "clock", "human", "resource", "chat
 CHAT = "chat"
 RESOURCE = "resource"
 # A repeat resource park doubles its probe cadence per park in a row on the same gate, up to this.
-RESOURCE_BACKOFF_MAX_SECONDS = 900
+RESOURCE_BACKOFF_MAX_SECONDS = 3600
 AGENT_ACTION_WAIT = "agent_action_wait"
 HUMAN_WAIT = "human_wait"
 INVALID_AWAITING = "invalid_awaiting"

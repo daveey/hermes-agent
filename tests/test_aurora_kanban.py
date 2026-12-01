@@ -1618,3 +1618,135 @@ def test_lanes_view_held_and_card_detail_surface_daily_cap_holds() -> None:
 
     with pytest.raises(ValueError, match="unknown lane: nope"):
         ak.update_lane_from_plugin("nope", {"share": 1}, client=fc)
+
+
+# --- lease fencing + schedule payload regressions (PR #4944 review items 2, 3) ---------------------
+
+
+def _recording_client(*, lease_status: int | None = 0, lease_fail: bool = False) -> tuple[Any, list[tuple[str, str, dict]]]:
+    """Fake control plane recording every request; lease endpoints raise when ``lease_fail``."""
+    calls: list[tuple[str, str, dict]] = []
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(body or {})))
+            if path.startswith("/v1/leases/") and lease_fail:
+                raise ak.AuroraKanbanError(lease_status, "stale lease")
+            if method == "PATCH":
+                return {"card": {"id": path.rsplit("/", 1)[-1], "status": (body or {}).get("status", "ready")}}
+            return {"ok": True, "card": {"id": "t_lease_1", "status": "done"}}
+
+    return FakeClient(), calls
+
+
+_LEASE_ENV = {
+    "HERMES_AURORA_KANBAN": "1",
+    "HERMES_KANBAN_TASK": "t_lease_1",
+    "HERMES_CONTROL_PLANE_RUN_ID": "run/1 x",
+    "HERMES_CONTROL_PLANE_LEASE_TOKEN": "tok-1",
+}
+
+
+@pytest.mark.parametrize("status", [409, 403, 404, 500, None])
+@pytest.mark.parametrize(
+    ("tool", "args", "suffix"),
+    [("kanban_complete", {"result": "done"}, "complete"), ("kanban_block", {"reason": "need input"}, "block")],
+)
+def test_lost_lease_never_falls_back_to_unfenced_patch(tool: str, args: dict, suffix: str, status: int | None) -> None:
+    fc, calls = _recording_client(lease_status=status, lease_fail=True)
+    out = json.loads(ak.try_tool_dispatch(tool, {"task_id": "t_lease_1", **args}, client=fc, env=_LEASE_ENV) or "{}")
+    assert out["ok"] is False and out["source"] == "aurora"
+    assert out["status"] == status
+    assert [(m, p) for m, p, _ in calls] == [("POST", f"/v1/leases/run%2F1%20x/{suffix}")]  # id URL-encoded
+    assert not [c for c in calls if c[0] == "PATCH" or c[1].startswith("/v1/cards")]
+
+
+@pytest.mark.parametrize("tool", ["kanban_complete", "kanban_block"])
+def test_no_lease_env_still_patches_card(tool: str) -> None:
+    fc, calls = _recording_client()
+    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_KANBAN_TASK": "t_lease_1"}
+    out = json.loads(ak.try_tool_dispatch(tool, {"task_id": "t_lease_1", "result": "x", "reason": "y"}, client=fc, env=env) or "{}")
+    assert out["ok"] is True
+    assert [(m, p) for m, p, _ in calls] == [("PATCH", "/v1/cards/t_lease_1")]
+
+
+def test_tool_schedule_forwards_awaiting_check_every_and_wake_check() -> None:
+    fc, calls = _recording_client()
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_schedule",
+            {
+                "task_id": "t_park_1",
+                "reason": "Waiting on CI",
+                "awaiting": "ci:run-42",
+                "awaiting_why": "required checks pending",
+                "wake_check": "gh run view 42 --exit-status",
+                "check_every": 600,
+                "clock_only": False,
+            },
+            client=fc,
+            env={"HERMES_AURORA_KANBAN": "1"},
+        )
+        or "{}"
+    )
+    assert out["ok"] is True
+    patch = next(c for c in calls if c[0] == "PATCH")
+    assert patch[1] == "/v1/cards/t_park_1" and patch[2]["status"] == "scheduled"
+    meta = patch[2]["metadata"]
+    assert meta["awaiting"] == {"kind": "ci", "ref": "run-42", "why": "required checks pending"}
+    assert meta["awaiting_why"] == "required checks pending"
+    assert meta["check_every"] == 600
+    assert meta["wake_check"] == "gh run view 42 --exit-status"
+
+
+def test_tool_schedule_accepts_awaiting_dict_and_rejects_invalid() -> None:
+    fc, calls = _recording_client()
+    env = {"HERMES_AURORA_KANBAN": "1"}
+    ok = json.loads(ak.try_tool_dispatch(
+        "kanban_schedule",
+        {"task_id": "t_park_1", "reason": "r", "awaiting": {"kind": "card", "ref": "t_dep1"}}, client=fc, env=env) or "{}")
+    assert ok["ok"] is True
+    assert next(c for c in calls if c[0] == "PATCH")[2]["metadata"]["awaiting"] == {"kind": "card", "ref": "t_dep1"}
+    calls.clear()
+    bad = json.loads(ak.try_tool_dispatch(
+        "kanban_schedule", {"task_id": "t_park_1", "awaiting": "bogus:x"}, client=fc, env=env) or "{}")
+    assert bad["ok"] is False and not calls  # a malformed producer never becomes a bare scheduled card
+
+
+def test_cli_schedule_forwards_awaiting_awaiting_why_and_check_every(monkeypatch: pytest.MonkeyPatch) -> None:
+    from argparse import Namespace
+
+    from hermes_cli import aurora_kanban_dispatch as disp
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    fc, calls = _recording_client()
+    args = Namespace(
+        task_id="t_park_2", reason=["Waiting", "on", "vendor"], wake_check="true", check_every=1800,
+        awaiting="external:vendor/ticket-9", awaiting_why="vendor reply due", clock_only=False, json=True,
+    )
+    assert disp.try_cli_dispatch("schedule", args, client=fc) == 0
+    patch = next(c for c in calls if c[0] == "PATCH")
+    meta = patch[2]["metadata"]
+    assert meta["awaiting"] == {"kind": "external", "ref": "vendor/ticket-9", "why": "vendor reply due"}
+    assert meta["awaiting_why"] == "vendor reply due"
+    assert meta["check_every"] == 1800
+    assert meta["wake_check"] == "true"
+    calls.clear()  # a clock park keeps --clock-only too
+    args = Namespace(task_id="t_park_2", reason="soak", awaiting="clock:", awaiting_why="soak window", clock_only=True, json=True)
+    assert disp.try_cli_dispatch("schedule", args, client=fc) == 0
+    assert next(c for c in calls if c[0] == "PATCH")[2]["metadata"]["clock_only"] is True
+
+
+def test_cli_schedule_invalid_awaiting_exits_nonzero_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from argparse import Namespace
+
+    from hermes_cli import aurora_kanban_dispatch as disp
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    fc, calls = _recording_client()
+    args = Namespace(task_id="t_park_2", reason="x", awaiting="bogus:x", json=True)
+    assert disp.try_cli_dispatch("schedule", args, client=fc) != 0
+    assert not calls

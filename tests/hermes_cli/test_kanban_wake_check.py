@@ -374,7 +374,7 @@ def test_shared_transition_allows_explicit_long_parks(kanban_home, op, options):
 def test_check_every_is_clamped(kanban_home) -> None:
     assert kwc.normalize_every(None) == 900
     assert kwc.normalize_every(5) == 120
-    assert kwc.normalize_every(10**6) == 900
+    assert kwc.normalize_every(10**6) == 21600
 
 
 def test_diagnostics_flag_clock_parks_and_failing_probes(kanban_home) -> None:

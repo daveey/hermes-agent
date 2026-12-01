@@ -1308,15 +1308,49 @@ def bulk_cards(
     return {"ok": not errors, "source": "aurora", "applied": len(results), "results": results, "errors": errors}
 
 
+def _normalize_awaiting(raw: Any, why: Any = None) -> dict[str, Any] | None:
+    """Parse ``--awaiting KIND:REF|JSON`` / tool ``awaiting`` (shape only) and fold ``awaiting_why`` into it."""
+    from hermes_cli import kanban_awaiting as kaw
+
+    try:
+        awaiting = kaw.normalize(raw)
+    except kaw.AwaitingError as exc:
+        raise AuroraKanbanError(None, f"invalid awaiting: {exc}") from exc
+    text = str(why or "").strip()
+    if awaiting is not None and text:
+        awaiting["why"] = text[:600]
+    return awaiting
+
+
 def _build_schedule_metadata(
     *,
     reason: str = "",
     wake_check: str = "",
     wake_every: Any = None,
     until: str = "",
+    awaiting: Mapping[str, Any] | None = None,
+    awaiting_why: Any = None,
+    check_every: Any = None,
+    clock_only: bool = False,
 ) -> dict[str, Any]:
-    """Build structured Aurora schedule metadata so control-plane & wake runner can wake the card."""
+    """Build structured Aurora schedule metadata so control-plane & wake runner can wake the card.
+
+    ``awaiting`` (producer record), ``awaiting_why``, ``check_every`` and ``clock_only`` mirror the legacy
+    ``kanban schedule`` flags/tool args so a producer-backed park keeps its wake producer and probe cadence.
+    """
     meta: dict[str, Any] = {}
+    if awaiting:
+        meta["awaiting"] = dict(awaiting)
+    why = str(awaiting_why or "").strip()
+    if why:
+        meta["awaiting_why"] = why[:600]
+    if check_every is not None:
+        try:
+            meta["check_every"] = int(check_every)
+        except (TypeError, ValueError):
+            pass
+    if clock_only:
+        meta["clock_only"] = True
     if reason:
         meta["schedule_reason"] = reason
     if wake_check:

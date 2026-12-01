@@ -377,6 +377,13 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
     return db._execute_write(write)
 
 
+def _skip_terminal_write(callback, what: str, admission_id: str) -> None:
+    """Aurora primary has no SQLite transaction to run a ``_terminal_write`` transcript effect in;
+    the admission transition still commits remotely (as on main) and the dropped effect is logged."""
+    if callback is not None:
+        logger.warning("Aurora %s of %s skipped its SQLite transcript callback", what, admission_id)
+
+
 def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, outcome: str,
                          result: dict | None = None, _transfers=None, _terminal_write=None) -> dict:
     """``_terminal_write(conn, row)`` is the owner's same-transaction effect (a transcript notice,
@@ -388,11 +395,15 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
         if type(generation) is not int:
             raise RuntimeStoreError('stale_generation')
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
-        from hermes_state_terminal import compact_result, encode_result
+        from hermes_state_terminal import RESULT_PREFIX, compact_result, encode_result
 
+        # Steer transfers settle atomically in the control plane. ``_terminal_write`` is a SQLite
+        # transcript effect that cannot run on the control plane: the settlement still commits
+        # (refusing would strand the admission and pause its FIFO), and the skip is logged.
+        _skip_terminal_write(_terminal_write, 'settlement', admission_id)
         encoded = _json(encode_result(compact_result(result))) if result is not None else None
         try:
-            return patch_admission(
+            admission = patch_admission(
                 admission_id,
                 epoch=epoch,
                 profile_name=_db_profile_name(db),
@@ -400,11 +411,15 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
                 outcome=outcome,
                 expected_status="started",
                 expected_generation=generation,
+                expected_owner_epoch=epoch,
                 result=encoded,
                 transfers=_transfers,
             )
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
+        if encoded is not None:
+            db.set_meta(RESULT_PREFIX + admission_id, encoded)
+        return admission
     from hermes_state_terminal import compact_result, encode_result
     def write(conn):
         _epoch(conn, epoch)
@@ -724,6 +739,30 @@ def replay_mutation_receipt(conn, key, digest):
     return receipt['result']
 
 
+def _retire_aurora_deleted_handoffs(db, session_id: str, result) -> None:
+    """Retire durable handoff entries for sessions the control plane confirmed deleted.
+
+    Mirrors ``SessionDB._aurora_delete_session_and_handoff``: only a confirmed delete
+    (``deleted is True``) retires coordination, and only for the ids it reports. Refused,
+    unconfirmed and unrelated handoffs are left alone. Runs after the control-plane HTTP
+    returned, never inside a host-local transaction.
+    """
+    if not isinstance(result, dict) or result.get('deleted') is not True:
+        return
+    handoffs = getattr(db, '_aurora_handoffs', None)
+    coord = getattr(db, '_aurora_coord', None)
+    if handoffs is None or coord is None:
+        return
+    # No coordination store yet means no durable handoff exists to retire; do not create one.
+    if not coord.path.exists():
+        return
+    ids = result.get('deleted_ids') or (session_id,)
+    with coord:
+        for sid in ids:
+            if isinstance(sid, str) and sid:
+                handoffs.pop(sid, None)
+
+
 def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str,
                            request_id: str, expected_revision: int,
                            operation: str, payload: dict, expected_generation: int | None = None,
@@ -750,7 +789,7 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, mutate_session_atomic
 
         try:
-            return mutate_session_atomic(
+            result = mutate_session_atomic(
                 session_id,
                 epoch=epoch,
                 profile_name=_db_profile_name(db),
@@ -763,6 +802,9 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
             )
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
+        if operation == 'delete':
+            _retire_aurora_deleted_handoffs(db, session_id, result)
+        return result
     key, digest = mutation_receipt_key(principal_id, session_id, request_id, operation=operation, payload=payload,
                                        expected_revision=expected_revision, expected_generation=expected_generation)
 
@@ -848,7 +890,7 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
                         cwd=r.get('cwd'),
                     )
     except Exception:
-        logger.debug("Aurora write-through after runtime session mutation failed", exc_info=True)
+        logger.warning("Aurora write-through after runtime session mutation failed", exc_info=True)
     if event is not None:
         from hermes_state_common import emit_session_deleted
         emit_session_deleted(db, event.session_ids, reason=event.reason, primary=session_id)
@@ -962,8 +1004,11 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
         if type(generation) is not int:
             raise RuntimeStoreError('stale_generation')
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
-        from hermes_state_terminal import compact_result, encode_result
+        from hermes_state_terminal import RESULT_PREFIX, compact_result, encode_result
 
+        # Every gateway resolution (operator, viewer close, unattended drain) passes a transcript
+        # closer; refusing here would leave the row ``unknown`` and the FIFO paused forever.
+        _skip_terminal_write(_terminal_write, 'resolution', admission_id)
         outcome = 'interrupted'
         encoded: str | None = None
         if _captured is not None:
@@ -973,7 +1018,7 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
             outcome = cand_outcome
             encoded = _json(encode_result(compact_result(stored)))
         try:
-            return patch_admission(
+            admission = patch_admission(
                 admission_id,
                 epoch=epoch,
                 profile_name=_db_profile_name(db),
@@ -981,10 +1026,14 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
                 outcome=outcome,
                 expected_status='unknown',
                 expected_generation=generation,
+                expected_owner_epoch=epoch if _captured is not None else None,
                 result=encoded,
             )
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
+        if encoded is not None:
+            db.set_meta(RESULT_PREFIX + admission_id, encoded)
+        return admission
     from hermes_state_terminal import RESULT_PREFIX
     def write(conn):
         _epoch(conn, epoch)

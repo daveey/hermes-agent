@@ -249,13 +249,18 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
     return 0
 
 
-def _schedule_fields(reason: str, wake_check: str, wake_every: Any, until: str) -> dict[str, Any]:
+def _schedule_fields(reason: str, wake_check: str, wake_every: Any, until: str, *,
+                     awaiting: Any = None, awaiting_why: Any = None,
+                     check_every: Any = None, clock_only: bool = False) -> dict[str, Any]:
     """PATCH fields for a park: the honored wake (the park's own clock or the fixed 24 h backstop, t_98fddbcad25344d6)
     and its escalation deadline, written in the same request as the status change."""
     from hermes_cli import aurora_actionability_stamp as stamp
     ak = _ak()
     now = int(datetime.now(UTC).timestamp())
-    meta = ak._build_schedule_metadata(reason=reason, wake_check=wake_check, wake_every=wake_every, until=until)
+    meta = ak._build_schedule_metadata(
+        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
+        awaiting=awaiting, awaiting_why=awaiting_why, check_every=check_every, clock_only=clock_only,
+    )
     meta["scheduled_until"] = stamp.wake_backstop(str(meta.get("scheduled_until") or ""), now=now)
     meta[stamp.KEY] = stamp.policy("scheduled", kind="scheduled", now=now,
                                    wake_at=stamp.epoch(meta["scheduled_until"]))
@@ -339,7 +344,17 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | No
     wake_check = str(getattr(args, "wake_check", None) or getattr(args, "check", None) or "").strip()
     wake_every = getattr(args, "every", None) or getattr(args, "wake_every", None)
     until = str(getattr(args, "until", None) or getattr(args, "scheduled_until", None) or "").strip()
-    res = ak.patch_card(tid, _schedule_fields(reason, wake_check, wake_every, until), actor="cli", client=cli)
+    try:
+        awaiting = ak._normalize_awaiting(getattr(args, "awaiting", None), getattr(args, "awaiting_why", None))
+    except ak.AuroraKanbanError as exc:
+        print(f"kanban schedule: {exc}", file=sys.stderr)
+        return 2
+    fields = _schedule_fields(
+        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
+        awaiting=awaiting, awaiting_why=getattr(args, "awaiting_why", None),
+        check_every=getattr(args, "check_every", None), clock_only=bool(getattr(args, "clock_only", False)),
+    )
+    res = ak.patch_card(tid, fields, actor="cli", client=cli)
     if reason:
         ak.post_card_comment(tid, f"Scheduled: {reason}", author="cli", client=cli)
     if as_json:
@@ -720,15 +735,15 @@ def _tool_complete(
             return err
     if leased:
         lease_summary = f"{COMPLETION_MARK}{completion_digest(completion_md)} {summary}" if completion_md else summary
-        try:
-            resp = cli._request(
-                "POST",
-                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete",
-                body={"lease_token": lease_tok, "summary": lease_summary[:240], "result": summary, "next_status": "done"},
-            )
-            return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
-        except ak.AuroraKanbanError:
-            _log.debug("aurora_kanban: lease complete fallback to patch for %s", tid, exc_info=True)
+        # Fenced by the lease: any rejection (409 stale lease, 4xx, transport error) propagates as an
+        # error result (try_tool_dispatch). Never fall back to an unfenced PATCH: a worker that lost its
+        # lease must not complete its replacement's card.
+        resp = cli._request(
+            "POST",
+            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete",
+            body={"lease_token": lease_tok, "summary": lease_summary[:240], "result": summary, "next_status": "done"},
+        )
+        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
     res = ak.patch_card(tid, {"status": "done", "result": summary}, actor=actor, client=cli)
     if unrecorded:
         res = {**res, "warning": unrecorded}
@@ -757,24 +772,22 @@ def _tool_block(
     run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
     lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
     if run_id and lease_tok and tid == default_tid:
-        try:
-            block_body: dict[str, Any] = {
-                "lease_token": lease_tok,
-                "block_kind": block_kind,
-                "question": question,
-                "choices": choices,
-            }
-            if hr is not None:
-                block_body["human_request"] = hr
-            resp = cli._request(
-                "POST",
-                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
-                body=block_body,
-            )
-            _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
-            return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
-        except ak.AuroraKanbanError:
-            _log.debug("aurora_kanban: lease block fallback to patch for %s", tid, exc_info=True)
+        # Lease rejections propagate (see _tool_complete): no unfenced PATCH fallback.
+        block_body: dict[str, Any] = {
+            "lease_token": lease_tok,
+            "block_kind": block_kind,
+            "question": question,
+            "choices": choices,
+        }
+        if hr is not None:
+            block_body["human_request"] = hr
+        resp = cli._request(
+            "POST",
+            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
+            body=block_body,
+        )
+        _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
+        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
     patch_fields: dict[str, Any] = {
         "status": "blocked",
         "block_kind": block_kind,
@@ -805,7 +818,13 @@ def _tool_schedule(
     wake_check = str(a.get("wake_check") or a.get("check_cmd") or a.get("check") or "").strip()
     wake_every = a.get("wake_every") or a.get("every") or a.get("wake_every_seconds")
     until = str(a.get("until") or a.get("scheduled_until") or "").strip()
-    res = ak.patch_card(tid, _schedule_fields(reason, wake_check, wake_every, until), actor=actor, client=cli)
+    awaiting = ak._normalize_awaiting(a.get("awaiting"), a.get("awaiting_why"))  # AuroraKanbanError -> error result
+    fields = _schedule_fields(
+        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
+        awaiting=awaiting, awaiting_why=a.get("awaiting_why"),
+        check_every=a.get("check_every"), clock_only=a.get("clock_only") is True,
+    )
+    res = ak.patch_card(tid, fields, actor=actor, client=cli)
     if reason:
         try:
             ak.post_card_comment(tid, f"Scheduled: {reason}", author=actor, client=cli)

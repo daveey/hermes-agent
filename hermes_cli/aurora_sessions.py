@@ -440,8 +440,13 @@ def aurora_session_to_desktop_row(
     }
     if full and "model_config" in meta:
         row["model_config"] = meta["model_config"]
-    if full and "system_prompt" in meta:
-        row["system_prompt"] = meta["system_prompt"]
+    if full:
+        for key in ("system_prompt", "origin_json", "transport_profile", "expiry_finalized",
+                    "git_metadata_generation", "compression_failure_cooldown_until", "compression_failure_error",
+                    "compression_fallback_streak", "compression_ineffective_count", "compression_recovery_deadline",
+                    "compression_overload_streak"):
+            if key in meta:
+                row[key] = meta[key]
     return row
 
 
@@ -812,6 +817,13 @@ def sync_upsert_session(session_id: str, **fields: Any) -> bool:
         return False
 
 
+def _merge_fidelity_meta(meta: dict[str, Any], **fields: Any) -> None:
+    """Copy replay-fidelity message fields (reasoning/codex items/api_content/uids) into ``meta`` when set."""
+    for key, value in fields.items():
+        if value is not None:
+            meta[key] = value
+
+
 def sync_append_message(
     session_id: str,
     *,
@@ -833,6 +845,14 @@ def sync_append_message(
     compressed_summary: bool = False,
     profile_name: Optional[str] = None,
     source: Optional[str] = None,
+    reasoning_details: Any = None,
+    codex_reasoning_items: Any = None,
+    codex_message_items: Any = None,
+    api_content: Any = None,
+    effect_disposition: Optional[str] = None,
+    tool_call_uids: Any = None,
+    absorbed_message_uids: Any = None,
+    tool_call_uid: Optional[str] = None,
 ) -> bool:
     """Idempotent write-through append of one message to Aurora (S3 PNG offload handled by :8780). Never raises."""
     if not session_id or not is_aurora_sessions_enabled():
@@ -854,6 +874,11 @@ def sync_append_message(
         meta["observed"] = True
     if compressed_summary:
         meta["_compressed_summary"] = True
+
+    _merge_fidelity_meta(meta, reasoning_details=reasoning_details, codex_reasoning_items=codex_reasoning_items,
+                         codex_message_items=codex_message_items, api_content=api_content,
+                         effect_disposition=effect_disposition, tool_call_uids=tool_call_uids,
+                         absorbed_message_uids=absorbed_message_uids, tool_call_uid=tool_call_uid)
 
     body: dict[str, Any] = {
         "role": role,
@@ -963,22 +988,91 @@ def _raise_if_refusal(resp: httpx.Response) -> None:
 
 def primary_upsert_session(session_id: str, **fields: Any) -> dict[str, Any]:
     """Primary-mode idempotent session upsert. Raises AuroraSessionsError on failure."""
+    return _primary_put_session(session_id, fields, ensure=False)
+
+
+def primary_ensure_session(session_id: str, **fields: Any) -> dict[str, Any]:
+    """Atomically fill unset creation metadata; requires the CP ensure endpoint.
+
+    No existence read or ordinary-PUT fallback: older/unavailable control planes
+    must fail closed rather than overwrite another creator's stable metadata.
+    """
+    return _primary_put_session(session_id, fields, ensure=True)
+
+
+def _primary_put_session(session_id: str, fields: dict[str, Any], *, ensure: bool) -> dict[str, Any]:
     payload = {k: v for k, v in fields.items() if v is not None}
+    path = f"/v1/sessions/{_url_quote(str(session_id), safe='')}" + ("/ensure" if ensure else "")
     try:
-        resp = _get_client().put(
-            f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
-            json=payload,
+        resp = _get_client().put(path, json=payload, timeout=_read_timeout())
+        _raise_if_refusal(resp)
+        resp.raise_for_status()
+        if not ensure:
+            # Preserve ordinary upsert's cache behavior even on malformed JSON.
+            invalidate_session_cache(session_id)
+        data = resp.json()
+        if ensure:
+            row = data.get("session") if isinstance(data, dict) else None
+            if not isinstance(row, dict) or row.get("id") != str(session_id):
+                raise ValueError("ensure response missing matching session")
+            invalidate_session_cache(session_id)
+        else:
+            row = data.get("session") or {}
+        return row
+    except AuroraRuntimeRefusal:
+        raise
+    except Exception as exc:
+        raise AuroraSessionsError(f"PUT {path} failed: {exc}") from exc
+
+
+def primary_update_lifecycle_state(session_id: str, operation: str, **fields: Any) -> dict[str, Any]:
+    """Atomic existing-only update. Requires the CP lifecycle-state endpoint."""
+    try:
+        resp = _get_client().patch(
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/lifecycle-state",
+            json={"operation": operation, **fields}, timeout=_read_timeout(),
+        )
+        _raise_if_refusal(resp)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict) or type(data.get("updated")) is not bool:
+            raise ValueError("lifecycle-state response missing boolean updated")
+        row = data.get("session")
+        if (row is not None and not isinstance(row, dict)) or (data["updated"] and not row):
+            raise ValueError("lifecycle-state response missing session")
+        invalidate_session_cache(session_id)
+        return data
+    except AuroraRuntimeRefusal:
+        raise
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise AuroraSessionsError(f"PATCH lifecycle-state for {session_id} failed: {exc}") from exc
+
+
+def primary_update_compression_state(
+    session_id: str, values: dict[str, Any], *, merge_max: Iterable[str] = (),
+) -> bool:
+    """Update an existing session's compression state atomically in Postgres.
+
+    Requires the compression-state endpoint: never fall back to a session upsert
+    or a client-side read/modify/write on older control planes.
+    """
+    try:
+        resp = _get_client().patch(
+            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/compression-state",
+            json={"values": values, "merge_max": list(merge_max)},
             timeout=_read_timeout(),
         )
         _raise_if_refusal(resp)
         resp.raise_for_status()
-        invalidate_session_cache(session_id)
         data = resp.json()
-        return data.get("session") or {}
+        if not isinstance(data, dict) or type(data.get("updated")) is not bool:
+            raise ValueError("compression-state response missing boolean updated")
+        invalidate_session_cache(session_id)
+        return data["updated"]
     except AuroraRuntimeRefusal:
         raise
-    except Exception as exc:
-        raise AuroraSessionsError(f"PUT /v1/sessions/{session_id} failed: {exc}") from exc
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        raise AuroraSessionsError(f"PATCH compression-state for {session_id} failed: {exc}") from exc
 
 
 def primary_append_message(
@@ -1002,6 +1096,14 @@ def primary_append_message(
     compressed_summary: bool = False,
     profile_name: Optional[str] = None,
     source: Optional[str] = None,
+    reasoning_details: Any = None,
+    codex_reasoning_items: Any = None,
+    codex_message_items: Any = None,
+    api_content: Any = None,
+    effect_disposition: Optional[str] = None,
+    tool_call_uids: Any = None,
+    absorbed_message_uids: Any = None,
+    tool_call_uid: Optional[str] = None,
 ) -> int:
     """Primary-mode idempotent message append returning the Postgres messages.id."""
     serialized_content = _serialize_content_for_cp(content)
@@ -1021,6 +1123,11 @@ def primary_append_message(
         meta["observed"] = True
     if compressed_summary:
         meta["_compressed_summary"] = True
+
+    _merge_fidelity_meta(meta, reasoning_details=reasoning_details, codex_reasoning_items=codex_reasoning_items,
+                         codex_message_items=codex_message_items, api_content=api_content,
+                         effect_disposition=effect_disposition, tool_call_uids=tool_call_uids,
+                         absorbed_message_uids=absorbed_message_uids, tool_call_uid=tool_call_uid)
 
     body: dict[str, Any] = {
         "role": role,
@@ -1072,6 +1179,8 @@ def primary_delete_session(session_id: str) -> bool:
             f"/v1/sessions/{_url_quote(str(session_id), safe='')}",
             timeout=_read_timeout(),
         )
+        if resp.status_code == 404:
+            return False
         resp.raise_for_status()
         invalidate_session_cache(session_id)
         return bool(resp.json().get("deleted"))
@@ -1194,6 +1303,7 @@ def _patch_admission_raw(
     steer_generation: Optional[int] = None,
     revert_steer: bool = False,
     transfers: Optional[dict[str, bool]] = None,
+    expected_owner_epoch: Optional[int] = None,
 ) -> dict[str, Any]:
     """Send PATCH /v1/admissions/{admission_id} and return the decoded JSON envelope."""
     fields: dict[str, Any] = {
@@ -1208,6 +1318,7 @@ def _patch_admission_raw(
         "steer_generation": int(steer_generation) if steer_generation is not None else None,
         "revert_steer": True if revert_steer else None,
         "transfers": {str(k): bool(v) for k, v in transfers.items()} if transfers is not None else None,
+        "expected_owner_epoch": int(expected_owner_epoch) if expected_owner_epoch is not None else None,
     }
     body = {k: v for k, v in fields.items() if v is not None}
 
@@ -1242,6 +1353,7 @@ def patch_admission(
     revert_steer: bool = False,
     transfers: Optional[dict[str, bool]] = None,
     return_replayed: bool = False,
+    expected_owner_epoch: Optional[int] = None,
 ) -> Any:
     """Advance an admission lifecycle state atomically in Postgres."""
     data = _patch_admission_raw(
@@ -1257,6 +1369,7 @@ def patch_admission(
         steer_generation=steer_generation,
         revert_steer=revert_steer,
         transfers=transfers,
+        expected_owner_epoch=expected_owner_epoch,
     )
     adm = data["admission"]
     if return_replayed:

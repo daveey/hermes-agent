@@ -860,8 +860,8 @@ def test_aurora_primary_gateway_unattended_unknown_and_reap_notices_zero_sqlite(
 
 
 
-def test_aurora_primary_zero_direct_sqlite_opens_for_state_and_shared_db(fake_cp, monkeypatch, tmp_path):
-    """Under HERMES_AURORA_PRIMARY=1, NO background observer/annotation/cache/hosted-room caller opens state.db or shared-state.db."""
+def test_aurora_primary_zero_direct_sqlite_opens_for_state_db(fake_cp, monkeypatch, tmp_path):
+    """Aurora observers never open state.db; hosted-room coordination stays on disk."""
     import os
     import sqlite3
     from gateway import hosted_rooms
@@ -919,13 +919,13 @@ def test_aurora_primary_zero_direct_sqlite_opens_for_state_and_shared_db(fake_cp
 
     def _spy_connect(database, *args, **kwargs):
         s = str(database)
-        if "mode=memory" not in s and ("state.db" in s or "shared-state.db" in s):
+        if "mode=memory" not in s and "state.db" in s and "shared-state.db" not in s:
             forbidden_opens.append(("sqlite3.connect", s))
         return real_connect(database, *args, **kwargs)
 
     def _spy_open(path, *args, **kwargs):
         s = str(path)
-        if "state.db" in s or "shared-state.db" in s:
+        if "state.db" in s and "shared-state.db" not in s:
             forbidden_opens.append(("os.open", s))
         return real_open(path, *args, **kwargs)
 
@@ -1233,7 +1233,8 @@ def test_aurora_list_sessions_forwards_child_flags_and_projects_internal_child(m
             )
         if request.method == "PUT" and request.url.path.startswith("/v1/sessions/"):
             captured_params.append(json.loads(request.content.decode("utf-8")))
-            return httpx.Response(200, json={"session": {"id": request.url.path.rsplit("/", 1)[-1]}})
+            sid = request.url.path.removesuffix("/ensure").rsplit("/", 1)[-1]
+            return httpx.Response(200, json={"session": {"id": sid}})
         return httpx.Response(404)
 
     monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
@@ -1423,6 +1424,14 @@ def test_aurora_primary_resolve_unknown_and_steer_fencing(fake_cp, monkeypatch, 
         ep2 = begin_runtime_epoch(db, instance_id="inst-2")
         assert recover_session_inputs(db, epoch=ep2) == 1
         captured_payload = {"result": {"final_response": "CAPTURED ANSWER", "messages": [], "completed": True}, "usage": {}}
+        # A captured answer commits only for a row stamped by this same owner epoch (expected_owner_epoch):
+        # the new epoch cannot commit epoch 1's lost turn as its own answer.
+        with pytest.raises(RuntimeStoreError) as foreign_capture:
+            resolve_unknown_session_input(db, epoch=ep2, admission_id=a1["admission_id"], generation=c1["generation"], _captured=("completed", captured_payload))
+        assert foreign_capture.value.reason == "stale_generation"
+        assert fake_cp.admissions[a1["admission_id"]]["status"] == "unknown"
+        # The owner whose settlement write failed (its own unknown row) does commit the captured answer.
+        fake_cp.admissions[a1["admission_id"]]["owner_epoch"] = ep2
         resolved = resolve_unknown_session_input(db, epoch=ep2, admission_id=a1["admission_id"], generation=c1["generation"], _captured=("completed", captured_payload))
         assert resolved["status"] == "terminal" and resolved["outcome"] == "completed"
         patch_reqs = [b for m, p, b in fake_cp.requests if m == "PATCH" and p == f"/v1/admissions/{a1['admission_id']}"]

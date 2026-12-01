@@ -19,7 +19,7 @@ person = base.person
 def test_real_candidate_filter_observes_states(conn, configured, monkeypatch, running, cap, ready, state):
     mapping = copy.deepcopy(base.LANES)
     mapping['babybear']['max_workers'] = cap
-    configured(mapping, work_conserving=False)
+    configured(mapping)
     monkeypatch.setattr(samples.time, 'time', lambda: 12000)
     for i in range(running):
         tid = base._ready_in(conn, 'babybear', f'running {i}')
@@ -42,7 +42,7 @@ def test_real_candidate_filter_observes_states(conn, configured, monkeypatch, ru
 def test_dispatch_once_records_states(conn, configured, running, cap, ready, state):
     mapping = copy.deepcopy(base.LANES)
     mapping['babybear']['max_workers'] = cap
-    configured(mapping, work_conserving=False)
+    configured(mapping)
     for i in range(running):
         first = base._ready_in(conn, 'babybear', f'running {i}')
         assert kb.claim_task(conn, first)
@@ -88,7 +88,7 @@ def test_minute_aggregation_retention_and_missing(conn, configured):
 def test_rejection_survives_drain_in_same_minute(conn, configured):
     mapping = copy.deepcopy(base.LANES)
     mapping['babybear']['max_workers'] = 1
-    configured(mapping, work_conserving=False)
+    configured(mapping)
     pol = lanes.policy()
     counts = dict.fromkeys(pol.lanes, 0)
     counts['babybear'] = 1
@@ -141,7 +141,7 @@ def test_invalid_window(conn, configured, window, count):
 def _capped(configured, cap):
     mapping = copy.deepcopy(base.LANES)
     mapping['babybear']['max_workers'] = cap
-    configured(mapping, work_conserving=False)
+    configured(mapping)
     return lanes.policy()
 
 
