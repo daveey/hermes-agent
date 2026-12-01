@@ -39,7 +39,7 @@ def test_aurora_declare_outcome_preserves_status_and_refreshes(monkeypatch: pyte
         calls.append(("set", (sid, dict(outcome))))
         return {"session_id": sid, "outcome": outcome}
 
-    def fake_refresh(sid: str, *, trigger: str = "derived", profile_name=None) -> dict:
+    def fake_refresh(sid: str, *, trigger: str = "derived", profile_name=None, process_evidence=None) -> dict:
         calls.append(("refresh", (sid, trigger)))
         return {"session_id": sid, "outcome": refreshed_outcome, "changed": True}
 
@@ -68,4 +68,7 @@ def test_aurora_refresh_outcome_delegates_to_control_plane(monkeypatch: pytest.M
 
     result = hso.refresh_outcome("s2", "turn_end")
     assert result == expected
-    mock_refresh.assert_called_once_with("s2", trigger="turn_end")
+    mock_refresh.assert_called_once()
+    assert mock_refresh.call_args.args == ("s2",)
+    assert mock_refresh.call_args.kwargs["trigger"] == "turn_end"
+    assert set(mock_refresh.call_args.kwargs["process_evidence"]) & {"processes", "processes_error"}

@@ -1746,8 +1746,11 @@ def refresh_session_outcome(
     *,
     trigger: str = "derived",
     profile_name: Optional[str] = None,
+    process_evidence: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    body: dict[str, Any] = {"trigger": trigger}
+    """``process_evidence`` (``processes`` or ``processes_error``) is the calling host's process reading: the
+    control plane has no process registry of its own."""
+    body: dict[str, Any] = {"trigger": trigger, **(process_evidence or {})}
     if profile_name and profile_name != "all":
         body["profile_name"] = profile_name
     try:

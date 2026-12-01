@@ -984,7 +984,9 @@ def declare_outcome(sid: str, outcome: dict, *, db: Any = None) -> dict[str, Any
         res = set_session_outcome(sid, declared)
         if res is None:
             raise ValueError(f"unknown session {sid}")
-        refreshed = _aurora_refresh_outcome(sid, trigger="declared")
+        from hermes_state_session_status_snapshot import process_evidence
+
+        refreshed = _aurora_refresh_outcome(sid, trigger="declared", process_evidence=process_evidence(db, sid))
         if isinstance(refreshed, dict) and isinstance(refreshed.get("outcome"), dict):
             return refreshed["outcome"]
         return res["outcome"]
@@ -1075,7 +1077,10 @@ def refresh_outcome(sid: str, trigger: str, *, db: Any = None,
     )
 
     if getattr(db, "_aurora_primary", False) or is_aurora_primary_enabled():
-        res = _aurora_refresh_outcome(sid, trigger=trigger)
+        from hermes_state_session_status_snapshot import process_evidence
+
+        # [daveey] the control plane cannot see this host's processes: send them (t_1ecbf9819c2043d2)
+        res = _aurora_refresh_outcome(sid, trigger=trigger, process_evidence=process_evidence(db, sid))
         if res is None:
             raise ValueError(f"unknown session {sid}")
         return res["outcome"]

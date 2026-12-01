@@ -186,6 +186,21 @@ def _process_items(db: Any, tip: str) -> list[dict]:
     return items
 
 
+def process_evidence(db: Any, sid: str) -> dict[str, Any]:
+    """This host's process reading for the Aurora control plane's refresh, which cannot see the registry or
+    checkpoint of the gateway owning the chat (without it a chat whose background processes still run read as
+    ``done``). ``{"processes": [...]}`` is a complete reading; a raising reader is ``{"processes_error": ...}``,
+    never an empty list."""
+    try:
+        with _so()._db_scope(db) as handle:
+            items = _process_items(handle, _so()._tip(handle, sid))
+    except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
+        logger.warning("session status: processes unreadable for %s (aurora refresh)", sid, exc_info=True)
+        return {"processes_error": f"process_read_failed:{type(exc).__name__}"}
+    keep = ("id", "state", "at", "acknowledged", "label")
+    return {"processes": [{k: item[k] for k in keep if k in item} for item in items]}
+
+
 def _goal_items(db: Any, ids: list[str]) -> list[dict]:
     """The exact owned ``goal:<sid>`` records; a malformed record raises (unknown), it is not 'no goal'."""
     items = []
