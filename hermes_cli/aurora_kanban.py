@@ -18,7 +18,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -48,16 +47,7 @@ _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
 
 
 def _card_404_ttl_s() -> float:
-    raw = os.environ.get("HERMES_AURORA_CARD_404_TTL_S")
-    if raw is None or not raw.strip():
-        return max(0.0, float(CARD_404_TTL_S))
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return max(0.0, float(CARD_404_TTL_S))
-    if not math.isfinite(val):
-        return max(0.0, float(CARD_404_TTL_S))
-    return max(0.0, val)
+    return max(0.0, float(CARD_404_TTL_S))
 
 
 class _CardNotFoundSentinel:

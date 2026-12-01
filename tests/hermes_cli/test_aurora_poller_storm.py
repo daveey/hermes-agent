@@ -599,7 +599,7 @@ def test_get_card_404_negative_cache_bounded_lru_and_ttl(monkeypatch):
     now = [100.0]
     bounded = BoundedTTLCache(max_entries=4, clock=lambda: now[0])
     monkeypatch.setattr(ak, "_CARD_404_CACHE", bounded)
-    monkeypatch.setenv("HERMES_AURORA_CARD_404_TTL_S", "15")
+    monkeypatch.setattr(ak, "CARD_404_TTL_S", 15.0)
 
     calls: list[str] = []
 
