@@ -289,7 +289,7 @@ def _stamp_created(cli: AuroraKanbanClient, res: Any, *, actor: str) -> None:
     """A create the control plane landed as a timed ``scheduled`` park carries a stamp for the status it asked
     for (blocked), which the census rightly ignores; stamp the landed park once, bound to its own wake."""
     from hermes_cli import aurora_actionability_stamp as stamp
-    card = (res or {}).get("card") if isinstance(res, Mapping) else None
+    card = res.get("card") if isinstance(res, Mapping) else None
     if not isinstance(card, Mapping) or card.get("status") != "scheduled" or not card.get("id"):
         return
     meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}

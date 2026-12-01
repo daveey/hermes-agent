@@ -682,7 +682,8 @@ def test_stamp_created_leaves_other_landings_and_current_stamps_alone():
     cp = StatefulCP()
     timed = {'id': 't_park', 'version': 1, 'status': 'scheduled',
              'metadata': {'scheduled_until': '2026-12-02T03:00:00Z'}}
-    for res in (None, {'card': 'x'}, {'card': {**timed, 'status': 'blocked'}}, {'card': {**timed, 'id': ''}}):
+    for res in (None, ['card'], {'card': 'x'}, {'card': {**timed, 'status': 'blocked'}},
+                {'card': {**timed, 'id': ''}}):
         _stamp_created(cp, res, actor='a')
     assert cp.calls == []
     current = stamp.policy('scheduled', kind='created', now=NOW, wake_at=TIMED_WAKE)
@@ -690,3 +691,17 @@ def test_stamp_created_leaves_other_landings_and_current_stamps_alone():
     assert cp.calls == []  # its own park's stamp is never renewed
     _stamp_created(cp, {'card': timed}, actor='a')
     assert cp.cards['t_park']['metadata'][stamp.KEY]['wake_at'] == TIMED_WAKE
+    cp2 = StatefulCP()  # a landed card whose metadata is not a mapping still gets its top-level clock stamped
+    _stamp_created(cp2, {'card': {'id': 't_park', 'status': 'scheduled', 'metadata': 'x',
+                                  'scheduled_until': '2026-12-02T03:00:00Z'}}, actor='a')
+    assert cp2.cards['t_park']['metadata'][stamp.KEY]['wake_at'] == TIMED_WAKE
+
+
+def test_blocked_landing_never_borrows_a_stale_schedule_clock():
+    """Only a scheduled landing reads the landed wake; a block over a leftover scheduled_until records none."""
+    from hermes_cli.aurora_kanban_dispatch import _stamp_landed
+    cp = StatefulCP()
+    _stamp_landed(cp, 't_park', {'card': {'status': 'blocked', 'metadata': {'scheduled_until': '2026-12-02T03:00:00Z'}}},
+                  kind='blocked', actor='a')
+    rec = cp.cards['t_park']['metadata'][stamp.KEY]
+    assert rec['policy'] == 'blocked-admin-review-v1' and rec['wake_at'] is None
