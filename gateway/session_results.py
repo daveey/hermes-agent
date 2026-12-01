@@ -1,7 +1,13 @@
 """Exact execution results commit with settlement, before delivery/publication."""
 from contextvars import ContextVar
 
-from hermes_state_runtime import RuntimeStoreError, _admission, _epoch, settle_session_input
+from hermes_state_runtime import (
+    RuntimeStoreError,
+    _admission,
+    _epoch,
+    get_session_admission,
+    settle_session_input,
+)
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
 from hermes_state_terminal import RESULT_PREFIX as _RESULT_PREFIX, load_result
@@ -69,14 +75,32 @@ def prepare_result(row, response, outcome, result=None):
     return outcome, _redacted(compact_result(result, user_message=row['payload'].get('text')))
 
 
-def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=None, transfers=None):
-    """Delivery failure cannot rewrite an already committed execution outcome.
+def _aurora_saved_result(db, row, admission_id):
+    saved = row.get('result')
+    if saved is None:
+        saved = db.get_meta(_RESULT_PREFIX + admission_id)
+    if saved is None:
+        return None
+    if not isinstance(saved, str):
+        import json
+        saved = json.dumps(saved)
+    return saved
 
-    `result` is the exact structured result captured in-process; the managed
-    worker path commits its own before this runs and is read back here.
-    `prepared` is ``prepare_result``'s output computed before the caller took a lock.
-    `transfers` are the queued steers handed to this claim; they settle in the same write.
-    """
+
+def _read_settlement_precheck(db, *, epoch, row):
+    if getattr(db, '_aurora_primary', False):
+        current = get_session_admission(db, admission_id=row['admission_id'])
+        if current is None:
+            raise RuntimeStoreError('not_found')
+        if current.get('owner_epoch') != epoch or current.get('generation') != row['generation']:
+            raise RuntimeStoreError('stale_generation')
+        if current.get('status') == 'terminal':
+            saved = _aurora_saved_result(db, current, row['admission_id'])
+            if saved is None:
+                raise RuntimeStoreError('storage_unavailable')
+            loaded = load_result(saved)
+            return dict(current), loaded['result'].get('final_response') or ''
+        return None
     with db._read_ctx() as conn:
         _epoch(conn, epoch)
         current = _admission(conn, row['admission_id'])
@@ -87,8 +111,22 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
                                  (_RESULT_PREFIX + row['admission_id'],)).fetchone()
             if saved is None:
                 raise RuntimeStoreError('storage_unavailable')
-            result = load_result(saved[0])
-            return dict(current), result['result'].get('final_response') or ''
+            loaded = load_result(saved[0])
+            return dict(current), loaded['result'].get('final_response') or ''
+    return None
+
+
+def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=None, transfers=None):
+    """Delivery failure cannot rewrite an already committed execution outcome.
+
+    `result` is the exact structured result captured in-process; the managed
+    worker path commits its own before this runs and is read back here.
+    `prepared` is ``prepare_result``'s output computed before the caller took a lock.
+    `transfers` are the queued steers handed to this claim; they settle in the same write.
+    """
+    existing = _read_settlement_precheck(db, epoch=epoch, row=row)
+    if existing is not None:
+        return existing
     outcome, stored = prepared or prepare_result(row, response, outcome, result)
     # A turn the owner's restart/stop interrupted: its reason commits as a Hermes transcript notice
     # in this same write, so a viewer that reconnects after the restart reads why (#134889 GW-21);
@@ -110,6 +148,12 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
 
 
 def admission_result(db, admission_id):
+    if getattr(db, '_aurora_primary', False):
+        row = get_session_admission(db, admission_id=admission_id)
+        if row is None or row.get('status') != 'terminal':
+            return None
+        saved = _aurora_saved_result(db, row, admission_id)
+        return load_result(saved) if saved else None
     with db._read_ctx() as conn:
         row = _admission(conn, admission_id)
         if row['status'] != 'terminal':

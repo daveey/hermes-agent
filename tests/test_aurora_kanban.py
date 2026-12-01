@@ -3,6 +3,7 @@ from __future__ import annotations
 
 if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 from datetime import UTC, datetime, timedelta
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -1135,3 +1136,226 @@ def test_kanban_create_blocked_sends_human_request_and_choices_atomically() -> N
     assert [c["value"] for c in body["blocking_choices"]] == ["ready", "skip"]
     assert body["human_request"] == hr
     assert body["metadata"]["human_request"] == hr
+
+
+class _ContinueClient(ak.AuroraKanbanClient):
+    """Records calls; serves one leased card (t_f340702dd43c48b8 regression)."""
+
+    def __init__(self, *, status: str = "running", run_id: str = "run-1") -> None:
+        super().__init__("http://127.0.0.1:8780", api_token="tok-local")
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.card = {"id": "t_cont", "title": "T", "status": status, "lane": "default", "current_run_id": run_id}
+
+    def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+        self.calls.append((method, path, dict(body) if body else None))
+        if method == "GET" and path == "/v1/cards/t_cont":
+            return {"card": dict(self.card), "runs": [], "comments": [], "dependencies": []}
+        if method == "POST" and path.endswith("/comments"):
+            return {"comment": {"id": 7, "author": body["author"], "body": body["body"]}}
+        if method == "PATCH" and path == "/v1/cards/t_cont":
+            self.card.update(status=body["status"], current_run_id=None)
+            return {"card": dict(self.card)}
+        if method == "POST" and path == "/v1/cards/t_cont/schedule":
+            self.card.update(status="scheduled", current_run_id=None)
+            return {"ok": True, "card": dict(self.card)}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+_CONT_ENV = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780",
+             "HERMES_CONTROL_PLANE_CARD_ID": "t_cont", "HERMES_CONTROL_PLANE_RUN_ID": "run-1",
+             "HERMES_CONTROL_PLANE_LEASE_TOKEN": "lease-1"}
+
+
+def test_aurora_kanban_continue_is_handled_and_requeues_now_without_completing() -> None:
+    fc = _ContinueClient()
+    raw = ak.try_tool_dispatch("kanban_continue", {"checkpoint": "Done: A. Next: B."}, client=fc, env=_CONT_ENV)
+    assert raw is not None, "kanban_continue fell through to the legacy SQLite board"
+    out = json.loads(raw)
+    assert out["ok"] is True and out["source"] == "aurora" and out["status"] == "ready" and out["wake_at"] is None
+    paths = [(m, p) for m, p, _ in fc.calls]
+    assert ("POST", "/v1/cards/t_cont/comments") in paths
+    assert not any("/leases/" in p for _, p in paths), "must not complete the lease (only next_status=done exists)"
+    comment = next(b for m, p, b in fc.calls if p.endswith("/comments"))
+    assert "Done: A. Next: B." in comment["body"] and "run-1" in comment["body"]
+    patch = next(b for m, p, b in fc.calls if m == "PATCH")
+    assert patch["status"] == "ready" and patch["metadata"]["continuation"]["run_id"] == "run-1"
+    assert paths.index(("POST", "/v1/cards/t_cont/comments")) < paths.index(("PATCH", "/v1/cards/t_cont"))
+
+
+def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None:
+    fc = _ContinueClient()
+    out = json.loads(ak.try_tool_dispatch(
+        "kanban_continue",
+        {"checkpoint": "Waiting on CI\nmore", "resume_after_seconds": 1200, "wake_check": "gh pr checks 1",
+         "check_every": 120, "awaiting": {"kind": "ci"}, "metadata": {"pr": 1}},
+        client=fc, env=_CONT_ENV) or "{}")
+    assert out["ok"] is True and out["status"] == "scheduled" and out["wake_at"]
+    sched = next(b for m, p, b in fc.calls if p == "/v1/cards/t_cont/schedule")
+    assert sched["scheduled_until"] == out["wake_at"] and sched["wake_check"] == "gh pr checks 1"
+    assert sched["wake_every_seconds"] == 120 and sched["schedule_reason"] == "kanban_continue: Waiting on CI"
+    cont = sched["metadata"]["continuation"]
+    assert cont["resume_after_seconds"] == 1200 and cont["awaiting"] == {"kind": "ci"} and cont["metadata"] == {"pr": 1}
+    assert not any(m == "PATCH" for m, _, _ in fc.calls)
+    # wake_check alone parks too, with no clock deadline, and a card wait gets wake_on_card
+    fc2 = _ContinueClient()
+    json.loads(ak.try_tool_dispatch(
+        "kanban_continue", {"checkpoint": "c", "wake_check": "hermes kanban wait-check task t_abc123 --until done"},
+        client=fc2, env=_CONT_ENV) or "{}")
+    sched2 = next(b for m, p, b in fc2.calls if p.endswith("/schedule"))
+    assert "scheduled_until" not in sched2 and sched2["wake_every_seconds"] == 900
+    assert sched2["wake_on_card"] == {"card_id": "t_abc123", "until_statuses": ["done"]}
+
+
+@pytest.mark.parametrize("args, fragment", [
+    ({}, "checkpoint is required"),
+    ({"checkpoint": "c", "resume_after_seconds": "soon"}, "integer"),
+    ({"checkpoint": "c", "resume_after_seconds": 90000}, "between 0 and 86400"),
+    ({"checkpoint": "c", "resume_after_seconds": 7300}, "needs wake_check"),
+    ({"checkpoint": "c", "task_id": "t_other"}, "own run"),
+    ({"checkpoint": "c", "check_every": "300"}, "check_every must be an integer"),
+    ({"checkpoint": "c", "check_every": True}, "check_every must be an integer"),
+    ({"checkpoint": "c", "resume_after_seconds": 60, "clock_only": "yes"}, "clock_only must be true or false"),
+])
+def test_aurora_kanban_continue_refusals_change_nothing(args: dict, fragment: str) -> None:
+    fc = _ContinueClient()
+    out = json.loads(ak.try_tool_dispatch("kanban_continue", args, client=fc, env=_CONT_ENV) or "{}")
+    assert out["ok"] is False and fragment in out["error"]
+    assert not any(m in ("PATCH", "POST") for m, _, _ in fc.calls)
+
+
+def test_aurora_kanban_continue_refuses_when_run_no_longer_holds_card() -> None:
+    fc = _ContinueClient(run_id="run-other")
+    out = json.loads(ak.try_tool_dispatch("kanban_continue", {"checkpoint": "c"}, client=fc, env=_CONT_ENV) or "{}")
+    assert out["ok"] is False and "no longer holds" in out["error"]
+    assert [(m, p) for m, p, _ in fc.calls] == [("GET", "/v1/cards/t_cont")]
+
+
+@pytest.mark.parametrize("status", ["done", "blocked", "archived", "running"])
+def test_aurora_kanban_continue_without_run_env_never_reopens_card(status: str) -> None:
+    """Review of PR #4937: with no run id the fence was skipped and a done card was PATCHed back to ready."""
+    fc = _ContinueClient(status=status)
+    env = {k: v for k, v in _CONT_ENV.items()
+           if k not in ("HERMES_CONTROL_PLANE_RUN_ID", "HERMES_CONTROL_PLANE_LEASE_TOKEN", "HERMES_CONTROL_PLANE_CARD_ID")}
+    out = json.loads(ak.try_tool_dispatch("kanban_continue", {"checkpoint": "c", "task_id": "t_cont"},
+                                          client=fc, env=env) or "{}")
+    assert out["ok"] is False and "no HERMES_CONTROL_PLANE_RUN_ID" in out["error"]
+    assert not any(m in ("PATCH", "POST") for m, _, _ in fc.calls)
+    assert fc.card["status"] == status
+
+
+def test_aurora_kanban_continue_refuses_done_card_even_with_matching_run_id() -> None:
+    fc = _ContinueClient(status="done")
+    out = json.loads(ak.try_tool_dispatch("kanban_continue", {"checkpoint": "c"}, client=fc, env=_CONT_ENV) or "{}")
+    assert out["ok"] is False and "no longer holds" in out["error"]
+    assert [(m, p) for m, p, _ in fc.calls] == [("GET", "/v1/cards/t_cont")]
+
+
+_COMP_RUN = "ac4fb67b-727c-43ab-89bc-fd0382a5398b"
+_COMP_CARD = "t_9641037a744242e3"
+_COMP_MD = {"verdict": "approve", "reviewed_sha": "d" * 40, "reviewed_pr": "https://github.com/o/r/pull/1"}
+
+
+class _CompleteMetaClient:
+    def __init__(self, *, fail_patch: bool = False) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.fail_patch = fail_patch
+        self.card: dict[str, Any] = {"id": _COMP_CARD, "metadata": {"aurora_native": True, "keep": 1}}
+
+    def get_card(self, cid: str) -> dict[str, Any]:
+        self.calls.append(("get", cid))
+        return {"card": dict(self.card)}
+
+    def update_card(self, cid: str, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(("patch", cid, body))
+        if self.fail_patch:
+            raise ak.AuroraKanbanError(503, "down")
+        if "metadata" in body:
+            self.card["metadata"] = body["metadata"]
+        return {"card": dict(self.card)}
+
+    def _request(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+        self.calls.append((method, path, body))
+        return {"run": {"id": _COMP_RUN, "outcome": "completed"}}
+
+
+def _complete_meta_env(**kw: str) -> dict[str, str]:
+    base = {
+        "HERMES_AURORA_KANBAN": "1",
+        "HERMES_CONTROL_PLANE_CARD_ID": _COMP_CARD,
+        "HERMES_CONTROL_PLANE_RUN_ID": _COMP_RUN,
+        "HERMES_CONTROL_PLANE_LEASE_TOKEN": "tok",
+    }
+    base.update(kw)
+    return base
+
+
+def test_leased_completion_binds_metadata_to_the_run_before_completing() -> None:
+    c = _CompleteMetaClient()
+    out = json.loads(ak.try_tool_dispatch("kanban_complete", {"summary": "ok", "metadata": _COMP_MD}, client=c, env=_complete_meta_env()) or "{}")
+    assert out["ok"] is True
+    assert c.card["metadata"] == {
+        "aurora_native": True,
+        "keep": 1,
+        "completion": {"run_id": _COMP_RUN, "metadata": _COMP_MD},
+    }
+    kinds = [x[0] for x in c.calls]
+    assert kinds.index("patch") < kinds.index("POST")
+    assert str(c.calls[-1][1]).endswith(f"/v1/leases/{_COMP_RUN}/complete")
+    body = c.calls[-1][2]
+    digest = hashlib.sha256(json.dumps(_COMP_MD, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert body["summary"] == f"{ak.COMPLETION_MARK}{digest} ok"
+    assert body["result"] == "ok"
+
+
+def test_digest_survives_the_240_char_summary_cap() -> None:
+    c = _CompleteMetaClient()
+    ak.try_tool_dispatch("kanban_complete", {"summary": "x" * 500, "metadata": _COMP_MD}, client=c, env=_complete_meta_env())
+    body = c.calls[-1][2]
+    assert len(body["summary"]) == 240
+    assert body["summary"].startswith(ak.COMPLETION_MARK + ak.completion_digest(_COMP_MD))
+
+
+def test_digest_is_canonical_json() -> None:
+    # Pinned to the same literal as hermes-core-wt-land's test_digest_is_canonical_json.
+    md = {"reviewed_sha": "a", "verdict": "approve", "notes": "\u00e9"}
+    canon = '{"notes":"\u00e9","reviewed_sha":"a","verdict":"approve"}'
+    assert ak.completion_digest(md) == hashlib.sha256(canon.encode()).hexdigest()
+
+
+def test_unleased_completion_never_writes_or_overwrites_a_record() -> None:
+    c = _CompleteMetaClient()
+    bound = {"run_id": _COMP_RUN, "metadata": _COMP_MD}
+    c.card["metadata"]["completion"] = bound
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_complete",
+            {"task_id": _COMP_CARD, "metadata": {"verdict": "x"}},
+            client=c,
+            env=_complete_meta_env(HERMES_CONTROL_PLANE_CARD_ID="t_other"),
+        )
+        or "{}"
+    )
+    assert c.card["metadata"]["completion"] == bound
+    assert "not recorded" in out["warning"]
+    assert not [x for x in c.calls if x[0] == "patch" and "metadata" in x[2]]
+
+
+def test_failed_metadata_write_fails_before_completing() -> None:
+    c = _CompleteMetaClient(fail_patch=True)
+    out = json.loads(ak.try_tool_dispatch("kanban_complete", {"metadata": _COMP_MD}, client=c, env=_complete_meta_env()) or "{}")
+    assert out["ok"] is False
+    assert out["status"] == 503
+    assert "POST" not in [x[0] for x in c.calls]
+
+
+def test_no_metadata_is_unchanged() -> None:
+    c = _CompleteMetaClient()
+    ak.try_tool_dispatch("kanban_complete", {"summary": "ok"}, client=c, env=_complete_meta_env())
+    assert [x[0] for x in c.calls] == ["POST"]
+
+
+def test_non_object_metadata_refuses() -> None:
+    c = _CompleteMetaClient()
+    out = json.loads(ak.try_tool_dispatch("kanban_complete", {"metadata": "approve"}, client=c, env=_complete_meta_env()) or "{}")
+    assert out["ok"] is False
+    assert c.calls == []

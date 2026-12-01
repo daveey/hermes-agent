@@ -249,6 +249,16 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
 
 
 def get_session_admission(db, *, admission_id: str) -> dict | None:
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import get_admission
+
+        row = get_admission(admission_id)
+        if not isinstance(row, dict):
+            return None
+        row = dict(row)
+        if not row.get("target_session_id") and row.get("session_id"):
+            row["target_session_id"] = row["session_id"]
+        return row
     with db._read_ctx() as conn:
         from hermes_state_terminal import terminal_admission
         row = conn.execute('SELECT * FROM session_admissions WHERE admission_id=?', (admission_id,)).fetchone()
@@ -257,6 +267,16 @@ def get_session_admission(db, *, admission_id: str) -> dict | None:
 
 def find_session_admission(db, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
     """The admission at its exact durable identity: the UNIQUE (principal, target, request) key."""
+    if _use_aurora_primary(db):
+        from hermes_cli.aurora_sessions import list_admissions
+
+        for item in list_admissions(session_id, pending_only=False):
+            if item.get("principal_id") == principal_id and item.get("request_id") == request_id:
+                row = dict(item)
+                if not row.get("target_session_id") and row.get("session_id"):
+                    row["target_session_id"] = row["session_id"]
+                return row
+        return None
     with db._read_ctx() as conn:
         return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
                                  'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
@@ -365,8 +385,12 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
         raise RuntimeStoreError('invalid_params')
     if _use_aurora_primary(db):
+        if type(generation) is not int:
+            raise RuntimeStoreError('stale_generation')
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+        from hermes_state_terminal import compact_result, encode_result
 
+        encoded = _json(encode_result(compact_result(result))) if result is not None else None
         try:
             return patch_admission(
                 admission_id,
@@ -376,6 +400,8 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
                 outcome=outcome,
                 expected_status="started",
                 expected_generation=generation,
+                result=encoded,
+                transfers=_transfers,
             )
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
@@ -464,18 +490,21 @@ def steer_session_input(db, *, epoch: int, admission_id: str, generation: int) -
     holds, so the drain can never also claim it. ``(row, True)`` when this call committed the
     transfer, ``(row, False)`` for an exact retry of one already committed (never delivered twice)."""
     if _use_aurora_primary(db):
+        if type(generation) is not int:
+            raise RuntimeStoreError('session_idle')
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
 
         try:
-            row = patch_admission(
+            row, replayed = patch_admission(
                 admission_id,
                 epoch=epoch,
                 profile_name=_db_profile_name(db),
                 status="terminal",
                 outcome=STEERING,
-                expected_status="queued",
+                steer_generation=generation,
+                return_replayed=True,
             )
-            return row, True
+            return row, not replayed
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
@@ -511,6 +540,20 @@ def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outc
 def revert_steer_input(db, *, epoch: int, admission_id: str, generation: int) -> bool:
     """A transfer whose text never reached the claim's agent: the admission is queued again, in its
     original FIFO place (its ``seq``). False when the claim's settlement already decided it."""
+    if _use_aurora_primary(db):
+        if type(generation) is not int:
+            return False
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, revert_steer_admission
+
+        try:
+            return revert_steer_admission(
+                admission_id,
+                epoch=epoch,
+                profile_name=_db_profile_name(db),
+                expected_generation=generation,
+            )
+        except AuroraRuntimeRefusal as exc:
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
     def write(conn):
         _epoch(conn, epoch)
         return _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
@@ -916,22 +959,29 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
     before its settlement write failed; it commits with the resolution (only for an ``unknown``
     row stamped by this same owner epoch), so the finished answer is not thrown away."""
     if _use_aurora_primary(db):
+        if type(generation) is not int:
+            raise RuntimeStoreError('stale_generation')
         from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission
+        from hermes_state_terminal import compact_result, encode_result
 
         outcome = 'interrupted'
+        encoded: str | None = None
         if _captured is not None:
-            cand_outcome = _captured[0]
+            cand_outcome, stored = _captured
             if cand_outcome not in ('completed', 'interrupted', 'failed'):
                 raise RuntimeStoreError('invalid_params')
             outcome = cand_outcome
+            encoded = _json(encode_result(compact_result(stored)))
         try:
             return patch_admission(
                 admission_id,
                 epoch=epoch,
+                profile_name=_db_profile_name(db),
                 status='terminal',
                 outcome=outcome,
                 expected_status='unknown',
                 expected_generation=generation,
+                result=encoded,
             )
         except AuroraRuntimeRefusal as exc:
             raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc

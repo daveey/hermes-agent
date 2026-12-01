@@ -5,6 +5,8 @@ for full backward compatibility.
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import logging
 import os
@@ -555,6 +557,41 @@ def _tool_comment(
     return json.dumps({"ok": True, "task_id": tid, **res})
 
 
+# Lease attestation of a card's metadata.completion. Must match hermes-core-wt-land's
+# AURORA_COMPLETION_MARK and aurora_completion_digest byte for byte.
+COMPLETION_MARK = "completion-sha256="
+
+
+def completion_digest(md: dict[str, Any]) -> str:
+    canon = json.dumps(md, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def _record_leased_completion_metadata(
+    tid: str,
+    run_id: str,
+    completion_md: dict[str, Any],
+    actor: str,
+    cli: AuroraKanbanClient,
+) -> str | None:
+    """Persist metadata.completion before lease completion; returns JSON error string on failure."""
+    ak = _ak()
+    try:
+        current = cli.get_card(tid).get("card") or {}
+        merged = dict(current.get("metadata") or {}) if isinstance(current.get("metadata"), dict) else {}
+        merged["completion"] = {"run_id": run_id, "metadata": dict(completion_md)}
+        ak.patch_card(tid, {"metadata": merged}, actor=actor, client=cli)
+        return None
+    except ak.AuroraKanbanError as exc:
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "task_id": tid,
+            "error": f"completion metadata not recorded: {exc}",
+            "status": exc.status,
+        })
+
+
 def _tool_complete(
     a: dict[str, Any],
     *,
@@ -570,17 +607,36 @@ def _tool_complete(
     summary = str(a.get("result") or a.get("summary") or "Completed").strip()
     run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
     lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    if run_id and lease_tok and tid == default_tid:
+    completion_md = a.get("metadata")
+    if completion_md is not None and not isinstance(completion_md, dict):
+        return json.dumps({"ok": False, "source": "aurora", "error": "metadata must be an object"})
+    leased = bool(run_id and lease_tok and tid == default_tid)
+    unrecorded: str | None = None
+    if completion_md and not leased:
+        # Only a run completing its own lease records completion metadata (a review's verdict); an unleased
+        # caller must neither create one nor overwrite a run's real record.
+        unrecorded = "completion metadata not recorded: only the card's own leased run records it"
+    elif completion_md:
+        # Aurora's lease completion carries no metadata, so completion metadata lives in the card's
+        # metadata.completion = {"run_id": <this lease's run>, "metadata"} and is attested by the
+        # lease completion summary prefix completion-sha256=<sha256(canonical JSON)>.
+        err = _record_leased_completion_metadata(tid, run_id, completion_md, actor, cli)
+        if err is not None:
+            return err
+    if leased:
+        lease_summary = f"{COMPLETION_MARK}{completion_digest(completion_md)} {summary}" if completion_md else summary
         try:
             resp = cli._request(
                 "POST",
                 f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete",
-                body={"lease_token": lease_tok, "summary": summary[:240], "result": summary, "next_status": "done"},
+                body={"lease_token": lease_tok, "summary": lease_summary[:240], "result": summary, "next_status": "done"},
             )
             return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
         except ak.AuroraKanbanError:
             _log.debug("aurora_kanban: lease complete fallback to patch for %s", tid, exc_info=True)
     res = ak.patch_card(tid, {"status": "done", "result": summary}, actor=actor, client=cli)
+    if unrecorded:
+        res = {**res, "warning": unrecorded}
     return json.dumps({"task_id": tid, **res})
 
 
@@ -663,6 +719,117 @@ def _tool_schedule(
         except ak.AuroraKanbanError:
             _log.debug("aurora_kanban: schedule comment failed for %s", tid, exc_info=True)
     return json.dumps({"task_id": tid, **res})
+
+
+_CONTINUE_MAX_RESUME_S = 86400
+_CONTINUE_UNPROBED_MAX_S = 7200
+
+
+def _continue_args(a: Mapping[str, Any]) -> tuple[str, int, str, int | None, Any] | str:
+    """Validate ``kanban_continue`` args: (checkpoint, resume_after_s, wake_check, check_every, awaiting) or an error."""
+    checkpoint = str(a.get("checkpoint") or a.get("summary") or "").strip()
+    if not checkpoint:
+        return ("checkpoint is required — write what is done, current state, next steps and background jobs to "
+                "re-adopt so the next run can resume")
+    raw_after = a.get("resume_after_seconds", 0)
+    if raw_after is not None and (isinstance(raw_after, bool) or not isinstance(raw_after, (int, float))):
+        return "resume_after_seconds must be an integer number of seconds"
+    after = int(raw_after or 0)
+    if after < 0 or after > _CONTINUE_MAX_RESUME_S:
+        return f"resume_after_seconds must be between 0 and {_CONTINUE_MAX_RESUME_S}"
+    wake_check = str(a.get("wake_check") or "").strip()
+    if after > _CONTINUE_UNPROBED_MAX_S and not wake_check and not a.get("clock_only"):
+        return (f"resume_after_seconds over {_CONTINUE_UNPROBED_MAX_S} needs wake_check (or clock_only for a pure "
+                "time wait)")
+    if a.get("clock_only") is not None and not isinstance(a.get("clock_only"), bool):
+        return "clock_only must be true or false"
+    check_every: int | None = None
+    if a.get("check_every") is not None:
+        raw_every = a["check_every"]
+        if isinstance(raw_every, bool) or not isinstance(raw_every, int):
+            return "check_every must be an integer number of seconds"
+        check_every = max(120, min(raw_every, 21600))
+    return checkpoint, after, wake_check, check_every, a.get("awaiting")
+
+
+def _continue_refusal(tid: str, default_tid: str, run_id: str, cli: AuroraKanbanClient) -> str | None:
+    """The reason ``kanban_continue`` must change nothing, or None when this run holds ``tid``."""
+    if not tid:
+        return "task_id is required"
+    if default_tid and tid != default_tid:
+        return f"kanban_continue only ends this worker's own run ({default_tid}), not {tid}"
+    if not run_id:
+        # continue is a run-lifecycle verb: without a run to end it would just reopen the card (even a done one).
+        return ("kanban_continue ends a worker run; no HERMES_CONTROL_PLANE_RUN_ID is set, so there is no run to "
+                "checkpoint. Use kanban_schedule or kanban_move instead; nothing was changed")
+    # Fence: never re-queue or park a card that is not running under this run (done, reclaimed, moved by a human).
+    card = (cli.get_card(tid) or {}).get("card") or {}
+    current = str(card.get("current_run_id") or "").strip()
+    if card.get("status") != "running" or current != run_id:
+        return (f"run {run_id} no longer holds {tid} (status={card.get('status')!r}, "
+                f"current_run_id={current or None!r}); nothing was changed")
+    return None
+
+
+def _tool_continue(
+    a: dict[str, Any],
+    *,
+    cli: AuroraKanbanClient,
+    tid: str,
+    default_tid: str,
+    actor: str,
+    src_env: Mapping[str, str],
+) -> str:
+    """Checkpoint and end this worker's run WITHOUT completing the card (t_f340702dd43c48b8).
+
+    Moving a leased card off ``running`` releases its Aurora run, so the worker daemon's exit-0 fallback
+    ``/complete next_status=done`` gets 409 ``run_not_running`` and can no longer mark the unfinished card done.
+    Immediate: the card goes back to ``ready``. ``resume_after_seconds``/``wake_check``: it is parked through
+    ``/v1/cards/{id}/schedule`` (scheduled_until, wake_check, wake_every_seconds), which also releases the run.
+    The lease's own ``/complete`` accepts only ``next_status=done``, so it cannot be used here.
+    """
+    ak = _ak()
+    parsed = _continue_args(a)
+    if isinstance(parsed, str):
+        return json.dumps({"ok": False, "source": "aurora", "error": parsed})
+    checkpoint, after, wake_check, check_every, awaiting = parsed
+    run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+    refusal = _continue_refusal(tid, default_tid, run_id, cli)
+    if refusal is not None:
+        return json.dumps({"ok": False, "source": "aurora", "task_id": tid or None, "error": refusal})
+    now = datetime.now(UTC)
+    continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat(), "resume_after_seconds": after}
+    if isinstance(a.get("metadata"), Mapping):
+        continuation["metadata"] = dict(a["metadata"])
+    if awaiting is not None:
+        continuation["awaiting"] = awaiting
+    ak.post_card_comment(tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor, client=cli)
+    parked = bool(after or wake_check)
+    wake_at: str | None = None
+    if parked:
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "schedule_reason": f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
+            "metadata": {"continuation": continuation},
+        }
+        if after:
+            wake_at = (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            payload["scheduled_until"] = wake_at
+        if wake_check:
+            sched_meta = ak._build_schedule_metadata(wake_check=wake_check)
+            payload["wake_check"] = wake_check
+            payload["wake_every_seconds"] = check_every or 900
+            if sched_meta.get("wake_on_card"):
+                payload["wake_on_card"] = sched_meta["wake_on_card"]
+        res = cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=payload)
+    else:
+        res = cli.update_card(tid, {"status": "ready", "actor": actor, "metadata": {"continuation": continuation}})
+    status = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))
+    when = f" after {after}s" if after else " when its wake_check passes" if wake_check else " now"
+    note = (f"Checkpoint saved; a fresh run will resume this card{when}. "
+            "End your turn with a one-line reply; do not call more tools.")
+    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": status,
+                       "continuation": continuation, "wake_at": wake_at, "next": note})
 
 
 def _tool_move(
@@ -765,6 +932,7 @@ _TOOL_HANDLERS: dict[str, Callable[..., str]] = {
     "kanban_complete": _tool_complete,
     "kanban_block": _tool_block,
     "kanban_schedule": _tool_schedule,
+    "kanban_continue": _tool_continue,
     "kanban_move": _tool_move,
     "kanban_link": _tool_link,
     "kanban_unlink": _tool_unlink,

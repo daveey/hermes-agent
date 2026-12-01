@@ -1191,6 +1191,8 @@ def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
 # --- Backward-compatible re-exports from topical sibling modules -------------
 
 from hermes_cli.aurora_kanban_dispatch import (
+    COMPLETION_MARK,
+    completion_digest,
     try_cli_dispatch,
     try_tool_dispatch,
 )

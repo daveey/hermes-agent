@@ -868,6 +868,7 @@ def _raise_if_refusal(resp: httpx.Response) -> None:
                 if det in (
                     "revision_conflict", "stale_epoch", "stale_generation",
                     "admission_conflict", "queue_full", "not_found", "invalid_params",
+                    "session_idle", "admission_started", "unknown_execution",
                 ):
                     reason = det
         except (ValueError, TypeError, AttributeError, httpx.HTTPError):
@@ -1089,6 +1090,52 @@ def create_admission(
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/admissions failed: {exc}") from exc
 
 
+def _patch_admission_raw(
+    admission_id: str,
+    *,
+    epoch: Optional[int] = None,
+    profile_name: Optional[str] = None,
+    status: Optional[str] = None,
+    outcome: Optional[str] = None,
+    expected_status: Optional[str] = None,
+    expected_generation: Optional[int] = None,
+    payload: Optional[dict[str, Any]] = None,
+    result: Optional[str] = None,
+    steer_generation: Optional[int] = None,
+    revert_steer: bool = False,
+    transfers: Optional[dict[str, bool]] = None,
+) -> dict[str, Any]:
+    """Send PATCH /v1/admissions/{admission_id} and return the decoded JSON envelope."""
+    fields: dict[str, Any] = {
+        "epoch": int(epoch) if epoch is not None else None,
+        "profile_name": profile_name,
+        "status": status,
+        "outcome": outcome,
+        "expected_status": expected_status,
+        "expected_generation": int(expected_generation) if expected_generation is not None else None,
+        "payload": payload,
+        "result": result,
+        "steer_generation": int(steer_generation) if steer_generation is not None else None,
+        "revert_steer": True if revert_steer else None,
+        "transfers": {str(k): bool(v) for k, v in transfers.items()} if transfers is not None else None,
+    }
+    body = {k: v for k, v in fields.items() if v is not None}
+
+    try:
+        resp = _get_client().patch(
+            f"/v1/admissions/{admission_id}",
+            json=body,
+            timeout=_read_timeout(),
+        )
+        _raise_if_refusal(resp)
+        resp.raise_for_status()
+        return resp.json()
+    except AuroraRuntimeRefusal:
+        raise
+    except Exception as exc:
+        raise AuroraSessionsError(f"PATCH /v1/admissions/{admission_id} failed: {exc}") from exc
+
+
 def patch_admission(
     admission_id: str,
     *,
@@ -1099,37 +1146,49 @@ def patch_admission(
     expected_status: Optional[str] = None,
     expected_generation: Optional[int] = None,
     payload: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
+    result: Optional[str] = None,
+    steer_generation: Optional[int] = None,
+    revert_steer: bool = False,
+    transfers: Optional[dict[str, bool]] = None,
+    return_replayed: bool = False,
+) -> Any:
     """Advance an admission lifecycle state atomically in Postgres."""
-    body: dict[str, Any] = {}
-    if epoch is not None:
-        body["epoch"] = int(epoch)
-    if profile_name is not None:
-        body["profile_name"] = profile_name
-    if status is not None:
-        body["status"] = status
-    if outcome is not None:
-        body["outcome"] = outcome
-    if expected_status is not None:
-        body["expected_status"] = expected_status
-    if expected_generation is not None:
-        body["expected_generation"] = int(expected_generation)
-    if payload is not None:
-        body["payload"] = payload
+    data = _patch_admission_raw(
+        admission_id,
+        epoch=epoch,
+        profile_name=profile_name,
+        status=status,
+        outcome=outcome,
+        expected_status=expected_status,
+        expected_generation=expected_generation,
+        payload=payload,
+        result=result,
+        steer_generation=steer_generation,
+        revert_steer=revert_steer,
+        transfers=transfers,
+    )
+    adm = data["admission"]
+    if return_replayed:
+        return adm, bool(data.get("replayed", False))
+    return adm
 
-    try:
-        resp = _get_client().patch(
-            f"/v1/admissions/{admission_id}",
-            json=body,
-            timeout=_read_timeout(),
-        )
-        _raise_if_refusal(resp)
-        resp.raise_for_status()
-        return resp.json()["admission"]
-    except AuroraRuntimeRefusal:
-        raise
-    except Exception as exc:
-        raise AuroraSessionsError(f"PATCH /v1/admissions/{admission_id} failed: {exc}") from exc
+
+def revert_steer_admission(
+    admission_id: str,
+    *,
+    epoch: int,
+    profile_name: Optional[str] = None,
+    expected_generation: int,
+) -> bool:
+    """Atomically revert an undelivered steer transfer back to queued in Postgres."""
+    data = _patch_admission_raw(
+        admission_id,
+        epoch=epoch,
+        profile_name=profile_name,
+        expected_generation=expected_generation,
+        revert_steer=True,
+    )
+    return bool(data.get("reverted", False))
 
 
 def list_admissions(
@@ -1190,6 +1249,29 @@ def claim_admission(
         raise
     except Exception as exc:
         raise AuroraSessionsError(f"POST /v1/sessions/{session_id}/admissions/claim failed: {exc}") from exc
+
+
+def get_admission(admission_id: str) -> Optional[dict[str, Any]]:
+    """Fetch one runtime admission by id from Postgres (None on 404)."""
+    if not admission_id:
+        return None
+    try:
+        resp = _get_client().get(
+            f"/v1/admissions/{admission_id}",
+            timeout=_read_timeout(),
+        )
+        if resp.status_code == 404:
+            return None
+        _raise_if_refusal(resp)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("admission") if isinstance(data, dict) and "admission" in data else data
+    except AuroraRuntimeRefusal as exc:
+        if exc.status_code == 404 or exc.reason == "not_found":
+            return None
+        raise
+    except Exception as exc:
+        raise AuroraSessionsError(f"GET /v1/admissions/{admission_id} failed: {exc}") from exc
 
 
 def recover_runtime(*, epoch: int, profile_name: str = "default") -> int:
