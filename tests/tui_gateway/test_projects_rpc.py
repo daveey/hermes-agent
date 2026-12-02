@@ -818,3 +818,33 @@ def test_tree_rows_carry_session_activity_stamps(monkeypatch, tmp_path):
         # Control: an idle session carries none of them.
         assert not {"goal_active", "kanban_active", "kanban_remote_stale", "background_active", "cron_active",
                     "turn_live"} & rows["s_quiet"].keys()
+
+
+def test_projects_tree_excludes_synthetic_probe_and_test_sources(monkeypatch, tmp_path):
+    """Probes, test harnesses, scratch runs, tool, and dispatch sources must stay out of Home."""
+    launch_home = _profile_dir(tmp_path, "launch")
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+    with _serving_launch_profile(launch_home):
+        db = server._get_db()
+        for session_id, source in (
+            ("chat-desktop", "desktop"),
+            ("chat-cli", "cli"),
+            ("chat-local", "local"),
+            ("probe-ok", "askeve-review-probe"),
+            ("acceptance-test", "test"),
+            ("scratch-proof", "scratch"),
+            ("orphan-subagent", "subagent"),
+            ("tool-run", "tool"),
+            ("acp-run", "acp"),
+            ("peer-mail-run", "peer-mail"),
+            ("preflight-run", "mr-preflight"),
+            ("custom-dispatch", "upkeep-dispatch"),
+            ("custom-probe", "nightly-probe"),
+        ):
+            db.create_session(session_id, source)
+            db.append_message(session_id, "user", f"hello from {session_id}")
+        tree = _call("projects.tree")
+
+    assert set(tree["scoped_session_ids"]) == {"chat-desktop", "chat-cli", "chat-local"}
+    home = next(p for p in tree["projects"] if p.get("isNoProject"))
+    assert {s["id"] for s in home["previewSessions"]} == {"chat-desktop", "chat-cli", "chat-local"}

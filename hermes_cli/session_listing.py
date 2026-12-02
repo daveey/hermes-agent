@@ -12,6 +12,96 @@ _LIST_WORDS = {"list", "ls", "browse"}
 _SEARCH_WORDS = {"search", "find"}
 SUBAGENT_SOURCE = "subagent"
 
+# Interactive local user-chat sources that belong in top-level sidebar recents.
+# An explicit allowlist keeps synthetic probes, test harnesses, and ad-hoc
+# ``--source <label>`` runs (e.g. ``askeve-review-probe``, ``test``, ``scratch``,
+# ``tool``, ``peer-mail``, ``mr-preflight``) out of the human chat sidebar even
+# when a host/profile has not configured ``sessions.interactive_sources`` or
+# ``sessions.automated_sources``.
+INTERACTIVE_SIDEBAR_SOURCES: tuple[str, ...] = (
+    "cli",
+    "tui",
+    "gui",
+    "desktop",
+    "local",
+    "codex",
+    "claude",
+    "gateway",
+)
+
+# External messaging platform sources rendered in the Desktop Messaging section.
+# Keep in sync with MESSAGING_SESSION_SOURCE_IDS in apps/desktop/src/lib/session-source.ts.
+MESSAGING_SIDEBAR_SOURCES: tuple[str, ...] = (
+    "telegram", "discord", "slack", "mattermost", "matrix", "signal", "whatsapp", "bluebubbles",
+    "photon", "homeassistant", "email", "sms", "webhook", "api_server", "weixin", "wecom", "qqbot",
+    "yuanbao", "dingtalk", "feishu",
+)
+
+# Built-in synthetic / probe / test / scratch / tool sources kept out of interactive
+# sidebar and Projects-tree surfaces by default unless a profile explicitly opts them
+# into ``sessions.interactive_sources``.
+DEFAULT_SYNTHETIC_SIDEBAR_SOURCES: tuple[str, ...] = (
+    "tool",
+    "subagent",
+    "acp",
+    "test",
+    "tests",
+    "scratch",
+    "probe",
+    "smoke",
+    "preflight",
+    "peer-mail",
+    "mr-preflight",
+    "askeve-review-probe",
+    "upkeep-dispatch",
+    "task-dispatch",
+    "security-followthrough",
+)
+_SYNTHETIC_SOURCE_EXACT: frozenset[str] = frozenset(DEFAULT_SYNTHETIC_SIDEBAR_SOURCES)
+_SYNTHETIC_SOURCE_SUFFIXES: tuple[str, ...] = (
+    "-probe", "_probe",
+    "-test", "_test",
+    "-smoke", "_smoke",
+    "-scratch", "_scratch",
+    "-preflight", "_preflight",
+    "-dispatch", "_dispatch",
+)
+_SYNTHETIC_SOURCE_PREFIXES: tuple[str, ...] = (
+    "test-", "test_",
+    "probe-", "probe_",
+    "smoke-", "smoke_",
+    "scratch-", "scratch_",
+)
+
+
+def is_synthetic_sidebar_source(source: Any) -> bool:
+    """Whether *source* is a synthetic probe/test/scratch/tool/integration source that
+    should stay out of interactive sidebar surfaces even without explicit config."""
+    norm = str(source or "").strip().lower()
+    if not norm:
+        return False
+    if norm in _SYNTHETIC_SOURCE_EXACT:
+        return True
+    return norm.endswith(_SYNTHETIC_SOURCE_SUFFIXES) or norm.startswith(_SYNTHETIC_SOURCE_PREFIXES)
+
+
+def sidebar_recents_sources(
+    policy: AutomatedSourcePolicy | None = None, *, include_subagents: bool = False,
+) -> list[str]:
+    """Allowed sources for the sidebar ``recents`` slice: canonical interactive surfaces,
+    any extra sources explicitly opted into ``sessions.interactive_sources``, and
+    ``subagent`` when ``sessions.show_subagents`` is enabled."""
+    allowed = list(INTERACTIVE_SIDEBAR_SOURCES)
+    seen = set(allowed)
+    for extra in getattr(policy, "interactive", ()) or ():
+        norm = str(extra or "").strip().lower()
+        if norm and norm not in seen:
+            allowed.append(norm)
+            seen.add(norm)
+    if include_subagents and SUBAGENT_SOURCE not in seen:
+        allowed.append(SUBAGENT_SOURCE)
+    return allowed
+
 
 def show_subagent_sessions(hermes_home: str | Path) -> bool:
     """``sessions.show_subagents`` from *hermes_home*'s own config.yaml. One ``serve`` lists many

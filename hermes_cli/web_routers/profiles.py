@@ -33,8 +33,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli.session_listing import (
-    automated_listing_exclusion, automated_policy_key, automated_session_sources, stamp_automated,
-    subagent_listing_scope)
+    INTERACTIVE_SIDEBAR_SOURCES, MESSAGING_SIDEBAR_SOURCES, SUBAGENT_SOURCE,
+    automated_listing_exclusion, automated_policy_key, automated_session_sources,
+    sidebar_recents_sources, stamp_automated, subagent_listing_scope)
 from hermes_cli.profile_session_scan_cache import ProfileSessionScanCache
 from hermes_cli.sessions_fact_routes import ScopedSessionsRoutes
 from hermes_cli import sessions_projection
@@ -417,6 +418,125 @@ def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
+def _aurora_profile_automated_policy(
+    pname: str, profile_homes: dict[str, Path], cache: dict[str, Any],
+) -> Any:
+    """Resolve ``automated_session_sources`` for an Aurora row's owning profile.
+
+    When *pname* is absent from local *profile_homes* (e.g., an Aurora-only bot profile)
+    but the ``default`` root home is known, resolve against ``<default>/profiles/<pname>``
+    so root ``sessions.sidebar_profiles`` still classifies unlisted profiles as automated.
+    """
+    if pname not in cache:
+        home = profile_homes.get(pname)
+        if home is None and pname != "default":
+            default_home = profile_homes.get("default")
+            if default_home is not None:
+                home = Path(default_home) / "profiles" / pname
+        cache[pname] = automated_session_sources(home) if home is not None else ()
+    return cache[pname]
+
+
+def _stamp_aurora_rows(
+    rows: list[dict[str, Any]], profile_homes: dict[str, Path], auto_cache: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Stamp ``automated`` on Aurora rows using each row's owning profile policy."""
+    for row in rows:
+        pname = str(row.get("profile") or row.get("profile_name") or "default")
+        policy = _aurora_profile_automated_policy(pname, profile_homes, auto_cache)
+        stamp_automated([row], automated_sources=policy)
+    return rows
+
+
+def _aurora_sidebar_profile_extras(
+    profile_homes: dict[str, Path],
+    recents_exclude_list: list[str],
+    auto_cache: dict[str, Any],
+) -> list[tuple[str, list[str], list[str], bool]]:
+    """Per-profile non-canonical ``interactive_sources`` / ``show_subagents`` queries needed
+    beyond the canonical global ``recents`` query. Strictly disjoint from
+    ``INTERACTIVE_SIDEBAR_SOURCES`` so rows and totals never double-count canonical chats."""
+    canonical = set(INTERACTIVE_SIDEBAR_SOURCES)
+    excluded = set(recents_exclude_list)
+    extras: list[tuple[str, list[str], list[str], bool]] = []
+    for pname, phome in profile_homes.items():
+        pol = _aurora_profile_automated_policy(pname, profile_homes, auto_cache)
+        extra_sources = [
+            src for src in sidebar_recents_sources(pol, include_subagents=False)
+            if src not in canonical and src not in excluded
+        ]
+        inc_sub, _ = subagent_listing_scope(phome, exclude_sources=recents_exclude_list or None)
+        if inc_sub and SUBAGENT_SOURCE not in extra_sources:
+            extra_sources.append(SUBAGENT_SOURCE)
+        if not extra_sources:
+            continue
+        extra_exclude = (
+            [s for s in recents_exclude_list if s != SUBAGENT_SOURCE]
+            if inc_sub else recents_exclude_list
+        )
+        extras.append((pname, extra_sources, extra_exclude, inc_sub))
+    return extras
+
+
+def _fetch_aurora_sidebar_recents(
+    aurora_sessions: Any,
+    *,
+    recents_scope: str,
+    prof_filter: str | None,
+    limit: int,
+    profile_homes: dict[str, Path],
+    recents_exclude_list: list[str],
+    auto_cache: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Fetch Aurora ``recents`` rows and per-profile totals without cross-profile leaks or
+    subagent LIMIT starvation."""
+    if recents_scope != "all":
+        phome = profile_homes.get(recents_scope)
+        pol = _aurora_profile_automated_policy(recents_scope, profile_homes, auto_cache)
+        inc_sub, excl = (
+            subagent_listing_scope(phome, exclude_sources=recents_exclude_list or None)
+            if phome is not None else (False, recents_exclude_list or None)
+        )
+        res = aurora_sessions.list_sessions(
+            profile_name=prof_filter, archived="exclude", order="recent",
+            limit=limit, min_messages=1,
+            sources=sidebar_recents_sources(pol, include_subagents=inc_sub),
+            exclude_sources=excl or None,
+            include_children=False, include_subagents=inc_sub,
+        )
+        return list(res["sessions"]), {str(k): int(v) for k, v in (res.get("profile_totals") or {}).items()}
+
+    base_res = aurora_sessions.list_sessions(
+        profile_name=None, archived="exclude", order="recent",
+        limit=limit, min_messages=1,
+        sources=list(INTERACTIVE_SIDEBAR_SOURCES),
+        exclude_sources=recents_exclude_list or None,
+        include_children=False, include_subagents=False,
+    )
+    rows = list(base_res["sessions"])
+    seen_ids = {r.get("id") for r in rows}
+    totals = {str(k): int(v) for k, v in (base_res.get("profile_totals") or {}).items()}
+    for pname, extra_sources, extra_exclude, inc_sub in _aurora_sidebar_profile_extras(
+        profile_homes, recents_exclude_list, auto_cache,
+    ):
+        extra_res = aurora_sessions.list_sessions(
+            profile_name=pname, archived="exclude", order="recent",
+            limit=limit, min_messages=1,
+            sources=extra_sources,
+            exclude_sources=extra_exclude or None,
+            include_children=False, include_subagents=inc_sub,
+        )
+        for row in extra_res["sessions"]:
+            rid = row.get("id")
+            if rid not in seen_ids:
+                rows.append(row)
+                seen_ids.add(rid)
+        extra_total = int((extra_res.get("profile_totals") or {}).get(pname, extra_res.get("total") or 0))
+        if extra_total > 0:
+            totals[pname] = totals.get(pname, 0) + extra_total
+    return rows, totals
+
+
 _PROFILE_SESSION_SCAN_LOCK = threading.Lock()
 _PROFILE_SESSION_SCAN_CACHE = ProfileSessionScanCache()
 # [daveey] The project tree's rows per profile, on their own lock: a tree scan of a large store must not hold up
@@ -490,10 +610,8 @@ def get_profiles_sessions(
             filtered_rows: list[dict[str, Any]] = []
             for row in rows:
                 pname = str(row.get("profile") or row.get("profile_name") or "default")
-                if pname not in auto_cache:
-                    home = profile_homes.get(pname)
-                    auto_cache[pname] = automated_session_sources(home) if home is not None else ()
-                stamp_automated([row], automated_sources=auto_cache[pname])
+                policy = _aurora_profile_automated_policy(pname, profile_homes, auto_cache)
+                stamp_automated([row], automated_sources=policy)
                 if automated == "exclude" and row.get("automated"):
                     continue
                 filtered_rows.append(row)
@@ -628,6 +746,8 @@ def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             _log.warning("GET /api/profiles/sessions/stamps Aurora failed, falling back to SQLite: %s", exc)
         else:
+            profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions/stamps")}
+            _stamp_aurora_rows(rows, profile_homes, {})
             base = [set(row) for row in rows]
             annotate_subagent_activity(rows)
             annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
@@ -696,18 +816,24 @@ def get_profiles_sessions_sidebar(
     if aurora_sessions.is_aurora_sessions_enabled():
         recents_scope = (recents_profile or "all").strip() or "all"
         prof_filter = None if recents_scope == "all" else recents_scope
-        recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
-        messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
+        recents_exclude_list = _csv_list(recents_exclude)
+        messaging_exclude_list = _csv_list(messaging_exclude)
         cap = {
             "recents": min(max(recents_limit, 1), 500),
             "cron": min(max(cron_limit, 1), 500),
             "messaging": min(max(messaging_limit, 1), 500),
         }
+        profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions/sidebar")}
+        auto_cache: dict[str, Any] = {}
         try:
-            rec_res = aurora_sessions.list_sessions(
-                profile_name=prof_filter, archived="exclude", order="recent",
-                limit=cap["recents"], min_messages=1, exclude_sources=recents_exclude_list or None,
-                include_children=False, include_subagents=False,
+            recents_rows, prof_totals_rec = _fetch_aurora_sidebar_recents(
+                aurora_sessions,
+                recents_scope=recents_scope,
+                prof_filter=prof_filter,
+                limit=cap["recents"],
+                profile_homes=profile_homes,
+                recents_exclude_list=recents_exclude_list,
+                auto_cache=auto_cache,
             )
             cron_res = aurora_sessions.list_sessions(
                 profile_name=prof_filter, archived="exclude", order="recent",
@@ -716,7 +842,8 @@ def get_profiles_sessions_sidebar(
             )
             msg_res = aurora_sessions.list_sessions(
                 profile_name=prof_filter, archived="exclude", order="recent",
-                limit=cap["messaging"], min_messages=1, exclude_sources=messaging_exclude_list or None,
+                limit=cap["messaging"], min_messages=1,
+                sources=list(MESSAGING_SIDEBAR_SOURCES), exclude_sources=messaging_exclude_list or None,
                 include_children=False, include_subagents=False,
             )
             usage_res = aurora_sessions.get_usage_totals(profile_name=prof_filter, min_messages=1, include_archived=False)
@@ -731,16 +858,21 @@ def get_profiles_sessions_sidebar(
                     annotate_goal_activity(annotate_kanban_activity(win, display=True))))))
 
             slice_rows = {
-                "recents": rec_res["sessions"],
-                "cron": cron_res["sessions"],
-                "messaging": msg_res["sessions"],
+                "recents": _stamp_aurora_rows(recents_rows, profile_homes, auto_cache),
+                "cron": _stamp_aurora_rows(cron_res["sessions"], profile_homes, auto_cache),
+                "messaging": _stamp_aurora_rows(msg_res["sessions"], profile_homes, auto_cache),
             }
+            from hermes_cli import kanban_activity_identity, kanban_external_activity
+
             with one_annotation_snapshot():
-                windows = {
-                    key: _window_aurora(sessions_projection.select_sidebar_window(slice_rows[key], cap[key]))
+                selected = {
+                    key: sessions_projection.select_sidebar_window(slice_rows[key], cap[key])
                     for key in sessions_projection.SIDEBAR_SLICES
                 }
-            prof_totals_rec = rec_res.get("profile_totals") or {}
+                kanban_external_activity.declare_sessions(
+                    sid for win in selected.values() for row in win for sid in kanban_activity_identity.row_ids(row)
+                )
+                windows = {key: _window_aurora(win) for key, win in selected.items()}
             scanned_names = sorted(prof_totals_rec.keys()) or ([recents_scope] if recents_scope != "all" else ["default"])
             recents_truncated = {name: int(prof_totals_rec.get(name, 0)) > cap["recents"] for name in scanned_names}
             profile_usage = usage_res.get("by_profile") or {}
@@ -759,11 +891,16 @@ def get_profiles_sessions_sidebar(
     targets = _profile_targets("GET /api/profiles/sessions/sidebar")
 
     recents_scope = (recents_profile or "all").strip() or "all"
-    recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
-    messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
-    # (source, exclude) per slice; ``source=cron`` is the implicit cron taxonomy.
-    slice_scope = {"recents": (None, recents_exclude_list), "cron": ("cron", None),
-                   "messaging": (None, messaging_exclude_list)}
+    recents_exclude_list = _csv_list(recents_exclude)
+    messaging_exclude_list = _csv_list(messaging_exclude)
+    # (source, sources, exclude) per slice: explicit allowlists keep synthetic probes, test
+    # harnesses, and ad-hoc ``--source <label>`` runs out of recents and messaging even when
+    # a profile has not configured ``sessions.interactive_sources``; ``source=cron`` is cron.
+    slice_scope = {
+        "recents": (None, INTERACTIVE_SIDEBAR_SOURCES, recents_exclude_list),
+        "cron": ("cron", None, None),
+        "messaging": (None, MESSAGING_SIDEBAR_SOURCES, messaging_exclude_list),
+    }
     cap = {"recents": min(max(recents_limit, 1), 500), "cron": min(max(cron_limit, 1), 500),
            "messaging": min(max(messaging_limit, 1), 500)}
     rows: dict[str, list[dict[str, Any]]] = {k: [] for k in slice_scope}
@@ -772,22 +909,25 @@ def get_profiles_sessions_sidebar(
     errors: list[dict[str, str]] = []
     now = time.time()
 
-    def _slice(db, key, recents_subagents=(False, None)):
-        source, exclude = slice_scope[key]
+    def _slice(db, key, recents_subagents=(False, None), recents_sources=None):
+        source, sources, exclude = slice_scope[key]
         # Only recents takes subagent runs (sessions.show_subagents); cron/messaging keep shape.
         include_subagents, exclude = recents_subagents if key == "recents" else (False, exclude)
+        if key == "recents" and recents_sources is not None:
+            sources = recents_sources
         # include_pinned: a pinned conversation must reach the sidebar even when it has aged
         # past the window, or its Pinned row renders empty.
         return db.list_sessions_rich(
-            source=source, exclude_sources=exclude or None, limit=cap[key], offset=0,
+            source=source, sources=list(sources) if sources is not None else None,
+            exclude_sources=exclude or None, limit=cap[key], offset=0,
             min_message_count=1, include_archived=False, archived_only=False,
             order_by_last_active=True, compact_rows=True, include_pinned=True,
             include_subagents=include_subagents)
 
-    def _build_slices(db, cache_key, recents_subagents):
+    def _build_slices(db, cache_key, recents_subagents, recents_sources):
         # ``usage`` is aggregated in SQL rather than over the recents window: the window is a
         # page, and a total that shrank when you scrolled would be worse than no total at all.
-        slices = {"recents": _slice(db, "recents", recents_subagents), "usage": db.usage_totals(),
+        slices = {"recents": _slice(db, "recents", recents_subagents, recents_sources), "usage": db.usage_totals(),
                   "cron": _slice(db, "cron"), "messaging": _slice(db, "messaging")}
         _sidebar_profile_cache_put(cache_key, slices)
         return slices
@@ -801,15 +941,17 @@ def get_profiles_sessions_sidebar(
         db_path = _profile_state_db(home)
         if not db_path.exists():
             continue
+        automated = automated_session_sources(home)
         recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
+        recents_sources = tuple(sidebar_recents_sources(automated, include_subagents=recents_subagents[0]))
         profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
                              tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-                             tuple(messaging_exclude_list), recents_subagents[0])
+                             tuple(messaging_exclude_list), recents_subagents[0], recents_sources)
         slices = _sidebar_profile_cache_get(profile_cache_key)
         if slices is None:
             slices = _read_profile_db(
                 name, home, errors,
-                lambda db: _build_slices(db, profile_cache_key, recents_subagents))
+                lambda db: _build_slices(db, profile_cache_key, recents_subagents, recents_sources))
             if slices is None:
                 continue
         if _slice_has_rows(slices):
@@ -820,7 +962,6 @@ def get_profiles_sessions_sidebar(
         # fake a full page (#81484).
         recents_truncated[name] = len(slices["recents"]) >= cap["recents"]
         profile_totals[name] = slices["usage"]
-        automated = automated_session_sources(home)
         for key in slice_scope:
             rows[key].extend(stamp_automated(
                 _tag_rows(slices[key], name, now), automated_sources=automated))

@@ -393,13 +393,30 @@ def _discover_repos_payload(
 _PROJECT_TREE_EXCLUDED_SOURCES = ["cron", "kanban", "oneshot"]
 
 
-def _project_tree_excluded_sources() -> list[str]:
-    """The built-in exclusions plus this store's ``sessions.sidebar_exclude_sources`` [daveey].
+def _explicit_interactive_sources(automated: AutomatedSourcePolicy | None) -> set[str]:
+    return {
+        str(s).strip().lower()
+        for s in (getattr(automated, "interactive", ()) or ())
+        if str(s).strip()
+    }
+
+
+def _project_tree_excluded_sources(automated: AutomatedSourcePolicy | None = None) -> list[str]:
+    """The built-in exclusions plus synthetic probe/test/tool sources (unless explicitly
+    opted into ``sessions.interactive_sources``) and this store's ``sessions.sidebar_exclude_sources`` [daveey].
     Read under the caller's home scope, so the all-profiles tree applies each profile's own list."""
-    from hermes_cli.session_listing import sidebar_excluded_sources
+    from hermes_cli.session_listing import DEFAULT_SYNTHETIC_SIDEBAR_SOURCES, sidebar_excluded_sources
     from hermes_constants import get_hermes_home
+    if automated is None:
+        automated = _project_tree_automated_sources()
+    explicit = _explicit_interactive_sources(automated)
+    base = [
+        *_PROJECT_TREE_EXCLUDED_SOURCES,
+        *(s for s in DEFAULT_SYNTHETIC_SIDEBAR_SOURCES
+          if s not in _PROJECT_TREE_EXCLUDED_SOURCES and s not in explicit),
+    ]
     extra = sidebar_excluded_sources(get_hermes_home())
-    return _PROJECT_TREE_EXCLUDED_SOURCES + [s for s in extra if s not in _PROJECT_TREE_EXCLUDED_SOURCES]
+    return base + [s for s in extra if s not in base]
 
 
 def _project_tree_automated_sources() -> AutomatedSourcePolicy:
@@ -463,21 +480,30 @@ def project_tree_rows_key(session_limit: int) -> tuple:
     can keep its answer keyed on the store's commits plus this. Read under the caller's home scope."""
     from hermes_cli.session_listing import automated_policy_key
 
+    automated = _project_tree_automated_sources()
     # automated_policy_key, not tuple(policy): the policy's ``.interactive`` (interactive_sources) is not a list item.
-    return ("project_tree_rows", session_limit, tuple(_project_tree_excluded_sources()),
-            automated_policy_key(_project_tree_automated_sources()))
+    return ("project_tree_rows", session_limit, tuple(_project_tree_excluded_sources(automated)),
+            automated_policy_key(automated))
 
 
 def project_tree_rows(db, session_limit: int) -> list[dict]:
     """[daveey] The tree's session rows before activity annotation: a pure projection of ``db`` and
     ``project_tree_rows_key``. Fresh dicts the caller may stamp."""
+    from hermes_cli.session_listing import is_synthetic_sidebar_source
+
+    automated = _project_tree_automated_sources()
+    explicit = _explicit_interactive_sources(automated)
     # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
     rows = db.list_sessions_rich(
         limit=session_limit, offset=0, order_by_last_active=True, min_message_count=1,
-        include_children=False, exclude_sources=_project_tree_excluded_sources(),
+        include_children=False, exclude_sources=_project_tree_excluded_sources(automated),
         include_archived=False, compact_rows=True)
-    automated = _project_tree_automated_sources()
-    return [_project_tree_row(r, automated) for r in rows]
+    return [
+        _project_tree_row(r, automated)
+        for r in rows
+        if not is_synthetic_sidebar_source(r.get("source"))
+        or str(r.get("source") or "").strip().lower() in explicit
+    ]
 
 
 def _project_tree_inputs(

@@ -154,7 +154,11 @@ class _FakeControlPlane:
         archived = params.get("archived", "exclude")
         prof = params.get("profile_name")
         min_msgs = int(params.get("min_messages", "0"))
+        source_filter = params.get("source")
+        sources_filter = {s for s in (params.get("sources") or "").split(",") if s}
         excl = {s for s in (params.get("exclude_sources") or "").split(",") if s}
+        include_children = params.get("include_children", "false").lower() == "true"
+        include_subagents = params.get("include_subagents", "false").lower() == "true"
         parent_filter = params.get("parent_session_id")
         title_filter = params.get("title")
         rows = list(self.sessions.values())
@@ -164,6 +168,16 @@ class _FakeControlPlane:
             rows = [r for r in rows if r.get("archived")]
         if prof and prof != "all":
             rows = [r for r in rows if r.get("profile_name") == prof]
+        if not include_children and not parent_filter:
+            rows = [
+                r for r in rows
+                if not r.get("parent_session_id")
+                or (include_subagents and r.get("source") == "subagent")
+            ]
+        if source_filter:
+            rows = [r for r in rows if r.get("source") == source_filter]
+        if sources_filter:
+            rows = [r for r in rows if r.get("source") in sources_filter]
         if excl:
             rows = [r for r in rows if r.get("source") not in excl]
         if parent_filter:

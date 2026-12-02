@@ -504,3 +504,45 @@ def test_sidebar_slices_share_one_kanban_read(client, profiles_on_disk, monkeypa
         alone = ksa.annotate_kanban_activity([{"id": sid}])[0]
         assert row["kanban_waiting_on"] == alone["kanban_waiting_on"] == [f"t_{sid}"]
         assert row["kanban_active"] == alone["kanban_active"] == 1
+
+
+def test_sidebar_and_projects_tree_exclude_synthetic_sources_without_config(client, profiles_on_disk):
+    """Synthetic probe/test/scratch/tool/peer-mail/mr-preflight sources must stay out of
+    sidebar recents, messaging, and projects tree even with empty default config."""
+    home = profiles_on_disk["default"]
+    for sid, source in (
+        ("real-desktop", "desktop"),
+        ("real-local", "local"),
+        ("real-tg", "telegram"),
+        ("real-cron", "cron"),
+        ("syn-probe", "askeve-review-probe"),
+        ("syn-test", "test"),
+        ("syn-scratch", "scratch"),
+        ("syn-tool", "tool"),
+        ("syn-mail", "peer-mail"),
+        ("syn-preflight", "mr-preflight"),
+        ("syn-dispatch", "upkeep-dispatch"),
+        ("syn-orphan-sub", "subagent"),
+        ("syn-acp", "acp"),
+        ("syn-custom-probe", "custom-probe"),
+    ):
+        _seed_session(home, sid, source=source)
+
+    sidebar = client.get("/api/profiles/sessions/sidebar", params={"recents_profile": "default"}).json()
+    assert sidebar["errors"] == []
+    assert {r["id"]: r["automated"] for r in sidebar["recents"]["sessions"]} == {
+        "real-desktop": False,
+        "real-local": False,
+    }
+    assert {r["id"]: r["automated"] for r in sidebar["messaging"]["sessions"]} == {"real-tg": False}
+    assert {r["id"]: r["automated"] for r in sidebar["cron"]["sessions"]} == {"real-cron": False}
+
+    tree = client.get("/api/profiles/projects/tree", params={"preview_limit": 50}).json()
+    assert tree["errors"] == []
+    tree_ids = set(tree["scoped_session_ids"])
+    assert {"real-desktop", "real-local"} <= tree_ids
+    for synthetic_id in (
+        "syn-probe", "syn-test", "syn-scratch", "syn-tool", "syn-mail",
+        "syn-preflight", "syn-dispatch", "syn-orphan-sub", "syn-acp", "syn-custom-probe",
+    ):
+        assert synthetic_id not in tree_ids
