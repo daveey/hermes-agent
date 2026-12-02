@@ -59,7 +59,7 @@ export function AuroraDrawer({ client, sessionId, initialTab = 'kanban' }: Auror
 
   return (
     <section aria-label="Aurora board" className="flex h-full flex-col">
-      <div className="flex gap-1 border-b border-border p-1" role="tablist">
+      <div className="flex gap-1 border-b border-border p-1 pr-7" role="tablist">
         {TABS.map(t => (
           <button
             aria-selected={tab === t.id}

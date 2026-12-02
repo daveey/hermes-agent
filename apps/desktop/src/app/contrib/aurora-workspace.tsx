@@ -10,6 +10,8 @@ import { $gateway } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $gatewayState, $selectedStoredSessionId } from '@/store/session'
 
+import { AuroraDrawerFrame } from './aurora-drawer-frame'
+
 // Resolve only connection metadata through the authenticated gateway. Board reads,
 // subscriptions and writes go directly to Aurora, never to the monolith's board API.
 export function AuroraWorkspace({ children }: { children: ReactNode }) {
@@ -85,7 +87,7 @@ function AuroraWorkspaceDrawer({ gateway, gatewayState, profile, sessionId }: Dr
   }
 
   return (
-    <aside aria-label="Aurora" className="w-96 max-w-[50%] shrink-0 border-l border-border bg-background">
+    <AuroraDrawerFrame>
       {error ? (
         <div role="alert">{error}</div>
       ) : (
@@ -95,6 +97,6 @@ function AuroraWorkspaceDrawer({ gateway, gatewayState, profile, sessionId }: Dr
           sessionId={sessionId}
         />
       )}
-    </aside>
+    </AuroraDrawerFrame>
   )
 }
