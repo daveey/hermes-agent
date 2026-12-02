@@ -56,6 +56,77 @@ def _ak():
     return aurora_kanban
 
 
+_STRUCTURED_BRIEF_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"#{1,6}[ \t]*(?:\*\*|__)?(?:situation|options?|recommend(?:ation|ed)?)(?:\*\*|__)?[ \t]*:?(?:\*\*|__)?[ \t]*$"
+    r"|(?:\*\*|__)?(?:situation|options?|recommend(?:ation|ed)?)(?:\*\*|__)?[ \t]*:"
+    r"|(?:[-*•]|\d+[.)])[ \t]+\S"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\be\.g\.)(?<!\bi\.e\.)(?<=[.!?])[ \t]+|\n+",
+    re.IGNORECASE,
+)
+_ASK_IMPERATIVE_RE = re.compile(
+    r"^(?:please\s+)?(?P<verb>confirm|decide|choose|approve|review|reply|provide|specify|clarify|tell|let\s+me\s+know|authorize|unblock|archive|retire)\b",
+    re.IGNORECASE,
+)
+_ASK_CUE_RE = re.compile(
+    r"^(?:need|decide|confirm|choose|approve|review|please|reply|provide|specify|clarify|tell|let\s+me\s+know|"
+    r"authorize|unblock|archive|retire|should\s+we|do\s+you|would\s+you|can\s+you|could\s+you|human|you\s+must|"
+    r"[A-Za-z0-9_-]+\s+owner\s+must|owner\s+must)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_extracted_why_human(sentence: str) -> str:
+    """Format an extracted decision/ask sentence for ``brief._why_parts`` without awkward duplication."""
+    s = sentence.strip()
+    if re.match(r"^(?:only\s+you\s+can|tried\s*:)", s, re.IGNORECASE):
+        return s
+    m = _ASK_IMPERATIVE_RE.match(s)
+    if m:
+        rest = s[m.start("verb"):]
+        if rest and not rest[:2].isupper():
+            rest = rest[0].lower() + rest[1:]
+        return f"Only you can: {rest}"
+    return s
+
+
+def _split_aurora_blocking_prose(q: str, *, has_choices: bool) -> tuple[str, str]:
+    """Split unstructured Aurora blocking prose into ``(scope, why_human)`` without repeating the ask."""
+    default_why = (
+        "Only you can: choose an option below to unblock this card."
+        if has_choices
+        else "Only you can: review and unblock or rescope this card."
+    )
+    if not q:
+        return "", default_why
+    if _STRUCTURED_BRIEF_RE.search(q):
+        return q, default_why
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(q) if s.strip()]
+    if len(sentences) < 2:
+        return q, default_why
+    ask_idx: int | None = None
+    for idx in range(len(sentences) - 1, -1, -1):
+        if re.search(r"\bonly\s+you\s+can\b", sentences[idx], re.IGNORECASE):
+            ask_idx = idx
+            break
+    if ask_idx is None:
+        for idx in range(len(sentences) - 1, -1, -1):
+            s = sentences[idx]
+            if s.endswith("?") or _ASK_CUE_RE.match(s):
+                ask_idx = idx
+                break
+    if ask_idx is None:
+        return q, default_why
+    remaining = [s for i, s in enumerate(sentences) if i != ask_idx]
+    if not remaining:
+        return q, default_why
+    return " ".join(remaining), _format_extracted_why_human(sentences[ask_idx])
+
+
 def _aurora_panel_human_request(card: Mapping[str, Any]) -> dict[str, Any] | None:
     """Build a ``session-panel``-compatible ``human_request`` for a live Aurora red ask."""
     ak = _ak()
@@ -64,7 +135,8 @@ def _aurora_panel_human_request(card: Mapping[str, Any]) -> dict[str, Any] | Non
     if not card.get("red") or status not in ("blocked", "triage") or block_kind in ak._NONHUMAN_BLOCK_KINDS:
         return None
     q = str(card.get("blocking_question") or card.get("last_error") or "").strip()
-    title = str(card.get("title") or f"Card {card.get('id')} needs input").strip()
+    raw_title = str(card.get("title") or "").strip()
+    title = raw_title or f"Card {card.get('id')} needs input"
     meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
     stored_hr = ak._parse_human_request_arg(meta.get("human_request"))
     if stored_hr is not None and any(
@@ -84,19 +156,40 @@ def _aurora_panel_human_request(card: Mapping[str, Any]) -> dict[str, Any] | Non
             hr_out["choices"] = norm_choices
         return hr_out
 
-    first_sentence = re.split(r"(?<=[.!?])\s+|\n+", q, maxsplit=1)[0].strip() if q else ""
-    action = (first_sentence or title)[:200]
     norm_choices = ak._extract_choices_from_hr(card.get("blocking_choices"), None)
+    has_choices = 2 <= len(norm_choices) <= 6
+    is_structured_prose = bool(q and _STRUCTURED_BRIEF_RE.search(q))
+    parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(q) if s.strip()] if (q and not is_structured_prose) else []
+    first_is_question = bool(parts and parts[0].endswith("?"))
+    if first_is_question or (not raw_title and not is_structured_prose):
+        raw_first = parts[0] if parts else title
+        truncated = len(raw_first) > 200
+        action = raw_first[:200].strip() or title[:200].strip()
+        remainder = " ".join(parts[1:]) if len(parts) > 1 else ""
+        if remainder and not truncated:
+            scope_rem, why_human = _split_aurora_blocking_prose(remainder, has_choices=has_choices)
+            scope = scope_rem or remainder
+        else:
+            scope_full, why_human = _split_aurora_blocking_prose(q, has_choices=has_choices) if truncated else _split_aurora_blocking_prose("", has_choices=has_choices)
+            scope = (scope_full or q or title) if truncated else (q or title)
+    elif raw_title:
+        scope_text, why_human = _split_aurora_blocking_prose(q, has_choices=has_choices)
+        action = raw_title[:200].strip()
+        scope = scope_text or q or raw_title
+    else:
+        scope_text, why_human = _split_aurora_blocking_prose(q, has_choices=has_choices)
+        action = title[:200].strip()
+        scope = scope_text or q or title
     hr: dict[str, Any] = {
         "question": q or title,
         "kind": card.get("block_kind") or "human",
         "action": action,
-        "why_human": "Only you can: review and unblock or rescope this card.",
-        "interaction": "approval" if 2 <= len(norm_choices) <= 6 else "reply",
-        "scope": q or title,
+        "why_human": why_human,
+        "interaction": "approval" if has_choices else "reply",
+        "scope": scope,
         "evidence": f"Aurora open ask on {card.get('id')}",
     }
-    if 2 <= len(norm_choices) <= 6:
+    if has_choices:
         hr["choices"] = norm_choices
     return hr
 
