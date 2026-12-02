@@ -823,3 +823,24 @@ def test_rollover_switches_after_cold_session_panel_warms_up(tmp_path, monkeypat
     finally:
         old_srv.close()
         cold_srv.close()
+
+
+def test_canary_allows_cold_sessions_and_lanes_timeout_budget():
+    seen_timeouts: dict[str, float] = {}
+    base_get, post = _make_doubles()
+
+    def recording_get(port: int, path: str, timeout: float):
+        seen_timeouts[path] = timeout
+        return base_get(port, path, timeout)
+
+    report = canary.run_canary(
+        port=9149,
+        get=recording_get,
+        post=post,
+        aurora_primary=False,
+        aurora_kanban=True,
+        timeout_s=15.0,
+    )
+    assert report["ok"] is True
+    assert seen_timeouts["/api/sessions?limit=100"] == pytest.approx(5.0, abs=0.05)
+    assert seen_timeouts["/api/plugins/lanes/v1/lanes"] == pytest.approx(3.0, abs=0.05)

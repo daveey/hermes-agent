@@ -905,7 +905,9 @@ def run_canary(
     warnings: list[str] = []
 
     # (a) API reachability & non-empty sessions
-    a_timeout = max(0.2, min(1.5, deadline - time.monotonic()))
+    # Cold Aurora /api/sessions?limit=100 responses (~370 KB) can take ~1.7-2.5s on a freshly
+    # booted backend, so allow up to 5.0s out of the 15s canary budget instead of clipping at 1.5s.
+    a_timeout = max(0.2, min(5.0, deadline - time.monotonic()))
     a_check, a_fail, sessions = _check_sessions_reachable(
         getter=get,
         host=host,
@@ -926,9 +928,9 @@ def run_canary(
     checks.append(b_check)
     failures.extend(b_fail)
 
-    # (c) No empty red sessions (reserve 1.5s for lanes check when budget allows)
+    # (c) No empty red sessions (reserve 3.0s for lanes check when budget allows)
     now = time.monotonic()
-    panel_deadline = max(now + 0.2, deadline - 1.5) if (deadline - now) > 2.0 else deadline
+    panel_deadline = max(now + 0.2, deadline - 3.0) if (deadline - now) > 3.5 else deadline
     c_check, c_fail, c_warn = _check_no_empty_red_sessions(
         sessions=sessions,
         poster=post,
@@ -949,7 +951,7 @@ def run_canary(
     failures.extend(d_fail)
 
     # (e) Lanes & fleet sanity
-    e_timeout = max(0.2, min(1.5, deadline - time.monotonic()))
+    e_timeout = max(0.2, min(3.0, deadline - time.monotonic()))
     e_check, e_fail, e_warn = _check_lanes_fleet_sanity(
         getter=get,
         host=host,
