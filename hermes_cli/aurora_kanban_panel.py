@@ -49,6 +49,12 @@ _EXTERNAL_DOWN_HEALTH: frozenset[str] = frozenset({
     "watch_missing",
 })
 
+_DEPLOY_WAKE_RE = re.compile(
+    r"\bmerge-base\s+--is-ancestor\b|\bcore-update\b|\bdeploy-check\b|"
+    r"\brelease_wake\b|\bbb_watch_aurora\.py\s+release\b",
+    re.IGNORECASE,
+)
+
 
 def _ak():
     from hermes_cli import aurora_kanban
@@ -327,6 +333,61 @@ def _build_ci_delivery_wait(
     return {"wait_kind": "ci", "waited_since": waited_since, "eta": eta, "external": external, "waiting_on": waiting_on}
 
 
+def _parse_card_awaiting(meta: Mapping[str, Any]) -> dict[str, Any] | None:
+    from hermes_cli import kanban_wait_info as _kwi
+
+    awaited = _kwi.parse_awaiting(meta.get("awaiting"))
+    if awaited and awaited["inferred"] and not (awaited["kind"] == "card" and awaited["ref"]):
+        return None
+    return awaited
+
+
+def _extract_card_wake_target(card_id: str, meta: Mapping[str, Any]) -> str:
+    ak = _ak()
+    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
+    target_cid = str(wake_on_card.get("card_id") or "").strip()
+    if not target_cid:
+        awaited = _parse_card_awaiting(meta)
+        if awaited and awaited["kind"] == "card":
+            m_aw = ak._CARD_ID_RE.search(awaited["ref"])
+            if m_aw:
+                target_cid = m_aw.group(0)
+    if not target_cid:
+        m_wc = ak._WAKE_CARD_RE.search(str(meta.get("wake_check") or ""))
+        if m_wc:
+            target_cid = m_wc.group(1)
+    return target_cid if target_cid and target_cid != card_id else ""
+
+
+def _deploy_url_human_label(url: str, repo: str) -> str:
+    if re.search(r"github\.com/[^/\s]+/[^/\s]+/pull/\d+", url):
+        return ""
+    repo_short = repo.rsplit("/", 1)[-1] if repo else ""
+    m_wf = re.search(r"/actions/workflows/([^/?#]+)", url)
+    if m_wf:
+        wf = re.sub(r"\.ya?ml$", "", m_wf.group(1), flags=re.IGNORECASE)
+        return f"{repo_short} {wf}".strip()
+    m_gh = re.search(r"github\.com/[^/\s]+/([^/\s/#?]+)/([^/\s/#?]+)", url)
+    if m_gh:
+        return f"{m_gh.group(1)} {m_gh.group(2)}"
+    return repo
+
+
+def _format_deploy_waiting_on(ext_url: str, ext_scope: str, wake_check: str) -> str:
+    repo = _extract_repo_hint(ext_scope, ext_url, wake_check)
+    if ext_url.startswith(("http://", "https://")):
+        human = _deploy_url_human_label(ext_url, repo)
+        return f"deploy {human} {ext_url}".strip() if human else f"deploy {ext_url}"
+    if ext_url or ext_scope:
+        return f"deploy {ext_url or ext_scope}".strip()
+    if "hermes-agent" in wake_check:
+        host = "hermes-hub" if "hermes-hub" in wake_check else "hub"
+        m_sha = re.search(r"\b([0-9a-f]{7,40})\b", wake_check)
+        sha = f" {m_sha.group(1)}" if m_sha else ""
+        return f"deploy {host} hermes-agent{sha}"
+    return f"deploy {repo or 'hub'}".strip()
+
+
 def _build_deploy_delivery_wait(
     *,
     job_raw: str,
@@ -335,29 +396,41 @@ def _build_deploy_delivery_wait(
     ext_scope: str,
     ext_detail: str,
     schedule_reason: str,
+    wake_check: str = "",
     waited_since: float | None,
     observed_at: int | None,
 ) -> dict[str, Any]:
     ak = _ak()
     from hermes_cli import kanban_wait_info as _kwi
 
-    repo = _extract_repo_hint(ext_scope, ext_url, "")
-    target = _kwi.wait_target("deploy", repo or ext_url or schedule_reason[:80])
+    repo = _extract_repo_hint(ext_scope, ext_url, wake_check)
+    target = _kwi.wait_target("deploy", ext_scope or repo or ext_url)
     samples = ak._aurora_wait_history_samples("deploy", target)
     eta = _kwi.eta_fields("deploy", waited_since, samples=samples, target=target)
-    ext_state = "external_down" if health_raw in _EXTERNAL_DOWN_HEALTH else "external_running"
+    if job_raw in ("queued", "running"):
+        job = job_raw
+    elif job_raw == "" and re.search(r"\bqueued\b", f"{ext_detail} {schedule_reason}", re.IGNORECASE):
+        job = "queued"
+    else:
+        job = "unknown"
+    if health_raw in _EXTERNAL_DOWN_HEALTH:
+        ext_state = "external_down"
+    elif job in ("running", "queued"):
+        ext_state = "external_running"
+    else:
+        ext_state = "external_unknown"
     external = {
         "service": "deploy",
         "adapter": "deploy",
-        "job": "running" if job_raw in ("", "unknown") else job_raw,
+        "job": job,
         "health": health_raw,
         "reason": ext_detail or schedule_reason[:160],
-        "url": ext_url or None,
+        "url": ext_url if ext_url.startswith(("http://", "https://")) else None,
         "observed_at": observed_at,
         "next_due_at": None,
         "state": ext_state,
     }
-    waiting_on = f"deploy {ext_url or repo or 'hub'}".strip()
+    waiting_on = _format_deploy_waiting_on(ext_url, ext_scope, wake_check)
     return {"wait_kind": "deploy", "waited_since": waited_since, "eta": eta, "external": external, "waiting_on": waiting_on}
 
 
@@ -373,7 +446,6 @@ def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
     blocking_q = str(card.get("blocking_question") or "").strip()
     schedule_reason = str(meta.get("schedule_reason") or "").strip()
     wake_check = str(meta.get("wake_check") or "").strip()
-    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
     reason_text = blocking_q or schedule_reason
     waited_since = _aurora_waited_since(card, meta)
     observed_at = ak._parse_iso_epoch_s(meta.get("last_wake_check_at")) or ak._parse_iso_epoch_s(card.get("updated_at"))
@@ -385,33 +457,42 @@ def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
     ext_scope = str(ext_meta.get("scope") or "").strip()
     ext_detail = str(ext_meta.get("detail") or "").strip()
 
-    # 1. CI wait (GitHub PR checks / Actions run / hermes-core-wt-land)
-    if adapter in ("github_pr_checks", "github_run") or bool(ak._CI_WAKE_RE.search(wake_check)):
+    has_card_wake = bool(_extract_card_wake_target(str(card.get("id") or ""), meta))
+    awaited = _parse_card_awaiting(meta)
+    awaited_kind = awaited["kind"] if awaited else ""
+    awaited_ref = awaited["ref"] if awaited else ""
+    awaited_why = awaited["why"] if awaited else ""
+
+    # 1. CI wait (GitHub PR checks / Actions run / hermes-core-wt-land / declared awaiting.kind == 'ci')
+    if adapter in ("github_pr_checks", "github_run") or bool(ak._CI_WAKE_RE.search(wake_check)) or (
+        not has_card_wake and awaited_kind == "ci"
+    ):
         return _build_ci_delivery_wait(
             adapter=adapter,
             job_raw=job_raw,
             health_raw=health_raw,
-            ext_url=ext_url,
+            ext_url=ext_url or awaited_ref,
             ext_scope=ext_scope,
-            ext_detail=ext_detail,
+            ext_detail=ext_detail or awaited_why,
             schedule_reason=schedule_reason,
             wake_check=wake_check,
             waited_since=waited_since,
             observed_at=observed_at,
         )
 
-    # Skip pure card-dependency waits when checking deploy/clock classification.
-    has_card_wake = bool(str(wake_on_card.get("card_id") or "").strip()) or bool(ak._WAKE_CARD_RE.search(wake_check))
-
-    # 2. Deploy wait
-    if not has_card_wake and ak._DEPLOY_TEXT_RE.search(f"{schedule_reason} {wake_check}"):
+    # 2. Deploy wait (explicit deploy adapter, declared awaiting.kind == 'deploy', or deploy wake_check probe;
+    # never free-text prose mentions of "deploy" in schedule_reason).
+    if not has_card_wake and (
+        adapter == "deploy" or awaited_kind == "deploy" or bool(_DEPLOY_WAKE_RE.search(wake_check))
+    ):
         return _build_deploy_delivery_wait(
             job_raw=job_raw,
             health_raw=health_raw,
-            ext_url=ext_url,
+            ext_url=ext_url or awaited_ref,
             ext_scope=ext_scope,
-            ext_detail=ext_detail,
+            ext_detail=ext_detail or awaited_why,
             schedule_reason=schedule_reason,
+            wake_check=wake_check,
             waited_since=waited_since,
             observed_at=observed_at,
         )
@@ -462,19 +543,18 @@ def _panel_card_wake_wait(
     waiting_since: float | None,
 ) -> dict[str, Any] | None:
     ak = _ak()
-    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
-    target_cid = str(wake_on_card.get("card_id") or "").strip()
-    if not target_cid and wake_check:
-        m_wc = ak._WAKE_CARD_RE.search(wake_check)
-        if m_wc:
-            target_cid = m_wc.group(1)
-    if not target_cid or target_cid == str(card.get("id") or ""):
+    target_cid = _extract_card_wake_target(str(card.get("id") or ""), meta)
+    if not target_cid:
         return None
+    awaited = _parse_card_awaiting(meta)
+    awaited_why = awaited["why"] if (awaited and awaited["kind"] == "card") else ""
     extra: dict[str, Any] = {"watching": [target_cid], "next_actor": f"card {target_cid}"}
     due, _d, _h = _aurora_scheduled_until(card, meta, reason_text)
+    prereq = awaited_why or ak._SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
+    if prereq and (awaited_why or due is not None):
+        extra["prerequisite"] = prereq[:200]
     if due is not None:
-        prereq = ak._SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
-        extra["prerequisite"] = (prereq or f"waiting on {target_cid}")[:200]
+        extra.setdefault("prerequisite", f"waiting on {target_cid}")
         extra["backstop_at"] = due
     return _panel_wait_base(f"producer card {target_cid}", waiting_since, **extra)
 
@@ -569,15 +649,20 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
     delivery = ak._aurora_delivery_wait(card)
     if delivery is not None and delivery["wait_kind"] in ("ci", "deploy"):
         eta = delivery["eta"]
+        ext = delivery["external"]
+        ext_state = str(ext.get("state") or "")
+        awaited = _parse_card_awaiting(meta)
+        prereq = (awaited["why"] if awaited and awaited["why"] else schedule_reason)[:200]
         return _panel_wait_base(
             delivery["waiting_on"],
             waiting_since,
+            **({"wait_state": ext_state} if ext_state in ("external_running", "external_unknown", "external_down") else {}),
             wait_kind=delivery["wait_kind"],
             waited_since=eta.get("waited_since"),
             expected_s=eta.get("expected_s"),
             estimate_source=eta.get("estimate_source"),
-            external=delivery["external"],
-            **({"prerequisite": schedule_reason[:200]} if schedule_reason else {}),
+            external=ext,
+            **({"prerequisite": prereq} if prereq else {}),
             next_actor="CI" if delivery["wait_kind"] == "ci" else "deploy",
         )
 
@@ -1027,15 +1112,9 @@ def session_card_detail_for_panel(
     # and `wait_parents` can resolve titles, statuses, and two-hop wait chains.
     link_ids: list[str] = list(deps)
     meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
-    wake_cid = str(wake_on_card.get("card_id") or "").strip()
-    if wake_cid and wake_cid != card_id and wake_cid not in link_ids:
+    wake_cid = _extract_card_wake_target(card_id, meta)
+    if wake_cid and wake_cid not in link_ids:
         link_ids.append(wake_cid)
-    wake_check = str(meta.get("wake_check") or "").strip()
-    if wake_check:
-        m_wc = ak._WAKE_CARD_RE.search(wake_check)
-        if m_wc and m_wc.group(1) != card_id and m_wc.group(1) not in link_ids:
-            link_ids.append(m_wc.group(1))
 
     link_tasks: list[dict[str, Any]] = []
     for lid in link_ids[:8]:
@@ -1414,13 +1493,7 @@ def _append_producer_wait_timer(
     cards_by_id: Mapping[str, dict[str, Any]],
     timed_list: list[dict[str, Any]],
 ) -> None:
-    ak = _ak()
-    wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
-    target_cid = str(wake_on_card.get("card_id") or "").strip()
-    if not target_cid:
-        m_wc = ak._WAKE_CARD_RE.search(str(meta.get("wake_check") or ""))
-        if m_wc:
-            target_cid = m_wc.group(1)
+    target_cid = _extract_card_wake_target(cid, meta)
     prod = cards_by_id.get(target_cid) if target_cid else None
     if prod and prod.get("status") in ("running", "review"):
         since = _aurora_waited_since(card, meta)

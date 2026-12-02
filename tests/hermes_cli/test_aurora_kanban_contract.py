@@ -1229,5 +1229,194 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(no_hb_translated["activity_at"], run_started_s)
 
 
+    def test_k_prose_deploy_mention_and_awaiting_card_never_fabricate_hub_deploy(self) -> None:
+        """Prose mentions of 'deploy' in schedule_reason (deferred timers or parent-card handoffs)
+        must never fabricate a running hub deploy wait, while structured awaiting={kind: deploy|ci|card}
+        and real deploy wake_check probes classify accurately and name their target."""
+        parked_s = NOW_S - 3600
+        wake_s = NOW_S + 86400 * 14
+        backstop_s = NOW_S + 86400
+
+        deferred_timer_card = {
+            "id": "t_01a194b9de51e620",
+            "title": "BB privacy: deploy 3-day retention and own fleet verification plus expiry soak",
+            "status": "scheduled",
+            "lane": "babybear",
+            "owning_session_id": "sess-retention",
+            "unmet_dependencies": 1,
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "scheduled_until": _iso(wake_s),
+                "schedule_reason": (
+                    "Deferred (Track 4): Legacy 3-day retention deploy lowered from p=1000 "
+                    "so it cannot preempt North-Star vertical slice."
+                ),
+            },
+        }
+        awaiting_parent_card = {
+            "id": "t_cc02cb79a5b6489d",
+            "title": "Burn-down g-361d53fb: hub-server: error cluster g-361d53fb",
+            "status": "scheduled",
+            "lane": "babybear",
+            "owning_session_id": "sess-retention",
+            "unmet_dependencies": 1,
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "scheduled_until": _iso(backstop_s),
+                "awaiting": {
+                    "kind": "card",
+                    "ref": "t_01a194b9de51e620",
+                    "why": "Upstream retention-safe metadata projection must supply source attribution.",
+                },
+                "schedule_reason": (
+                    "Waiting for parent t_01a194b9de51e620 to deploy the upstream log-metadata "
+                    "projection and provide retention-safe source attribution."
+                ),
+            },
+        }
+        awaiting_deploy_pr = {
+            "id": "t_dep_pr",
+            "title": "Ring voice requests dropped",
+            "status": "scheduled",
+            "lane": "babybear",
+            "owning_session_id": "sess-real-deploy",
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "scheduled_until": _iso(backstop_s),
+                "awaiting": {
+                    "kind": "deploy",
+                    "ref": "https://github.com/softmax-universe/babybear/pull/1418",
+                    "why": "Existing mini merge queue owns exact-head PR1418; readback still queued.",
+                },
+                "schedule_reason": "PR1418 still queued in mini merge train.",
+            },
+        }
+        awaiting_deploy_url = {
+            "id": "t_dep_rel",
+            "title": "Confirm Sparkle handoff",
+            "status": "scheduled",
+            "lane": "default",
+            "owning_session_id": "sess-real-deploy",
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "awaiting": {
+                    "kind": "deploy",
+                    "ref": "https://github.com/softmax-universe/coglet/releases",
+                    "why": "Require new signed release before RC7 handoff.",
+                },
+                "schedule_reason": "Waiting for release publication.",
+            },
+        }
+        wake_probe_deploy = {
+            "id": "t_dep_probe",
+            "title": "Verify core fix live on hub",
+            "status": "scheduled",
+            "lane": "default",
+            "owning_session_id": "sess-probe-deploy",
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "wake_check": (
+                    "ssh ubuntu@hermes-hub 'git -C ~/.hermes/hermes-agent "
+                    "merge-base --is-ancestor 88cbc8e8c23c86d5d9249117eac7066143851b8e HEAD'"
+                ),
+                "schedule_reason": "Wait for hub checkout ancestry.",
+            },
+        }
+        awaiting_ci_run = {
+            "id": "t_ci_await",
+            "title": "Land PR #1303",
+            "status": "scheduled",
+            "lane": "babybear",
+            "owning_session_id": "sess-await-ci",
+            "metadata": {
+                "parked_at": _iso(parked_s),
+                "awaiting": {
+                    "kind": "ci",
+                    "ref": "https://github.com/softmax-universe/babybear/actions/runs/46924855705",
+                    "why": "Publishing services release.",
+                },
+                "schedule_reason": "Train landed PR #1303; awaiting release workflow.",
+            },
+        }
+
+        cli = FakeAuroraClient(
+            cards=[
+                deferred_timer_card,
+                awaiting_parent_card,
+                awaiting_deploy_pr,
+                awaiting_deploy_url,
+                wake_probe_deploy,
+                awaiting_ci_run,
+            ],
+            dependencies={"t_cc02cb79a5b6489d": ["t_01a194b9de51e620"]},
+        )
+        rows = [
+            _make_session_row("sess-retention"),
+            _make_session_row("sess-real-deploy"),
+            _make_session_row("sess-probe-deploy"),
+            _make_session_row("sess-await-ci"),
+        ]
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora(rows, client=cli, gateway="hub", profile="default")
+            with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+                ret_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-retention"], client=cli)}
+                dep_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-real-deploy"], client=cli)}
+                probe_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-probe-deploy"], client=cli)}
+                ci_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-await-ci"], client=cli)}
+                child_detail = ak.session_card_detail_for_panel("t_cc02cb79a5b6489d", client=cli)
+
+        for r in rows:
+            assert_row_matches_projection_manifest(r)
+
+        # 1. Retention session: deferred card is a clock wait (never 'deploy'); child card waits on parent card.
+        ret_row = rows[0]
+        self.assertEqual(len(ret_row["kanban_external_cards"]), 1)
+        self.assertEqual(ret_row["kanban_external_cards"][0]["task_id"], "t_01a194b9de51e620")
+        self.assertEqual(ret_row["kanban_external_cards"][0]["eta"]["wait_kind"], "clock")
+        self.assertEqual([tc["wait_kind"] for tc in ret_row["kanban_timed_cards"]], ["clock"])
+
+        parent_wait = ret_tasks["t_01a194b9de51e620"]["wait"]
+        self.assertEqual(parent_wait["wait_kind"], "clock")
+        self.assertTrue(parent_wait["waiting_on"].startswith("the clock until "))
+
+        child_wait = ret_tasks["t_cc02cb79a5b6489d"]["wait"]
+        self.assertNotIn("wait_kind", child_wait)
+        self.assertEqual(child_wait["waiting_on"], "producer card t_01a194b9de51e620")
+        self.assertEqual(child_wait["watching"], ["t_01a194b9de51e620"])
+        self.assertEqual(child_wait["next_actor"], "card t_01a194b9de51e620")
+        self.assertIn("retention-safe metadata projection", child_wait["prerequisite"])
+        self.assertEqual(child_wait["backstop_at"], float(backstop_s))
+        assert child_detail is not None
+        self.assertIn("t_01a194b9de51e620", [lt["id"] for lt in child_detail["detail"]["link_tasks"]])
+
+        # 2. Structured awaiting={kind: deploy}: names PR / target and never invents job='running'.
+        dep_row = rows[1]
+        self.assertEqual(dep_row["kanban_external"], 2)
+        self.assertEqual(dep_row["kanban_external_unknown"], 1)
+        pr_wait = dep_tasks["t_dep_pr"]["wait"]
+        self.assertEqual(pr_wait["wait_kind"], "deploy")
+        self.assertIn("https://github.com/softmax-universe/babybear/pull/1418", pr_wait["waiting_on"])
+        self.assertEqual(pr_wait["external"]["job"], "queued")
+        self.assertEqual(pr_wait["wait_state"], "external_running")
+
+        rel_wait = dep_tasks["t_dep_rel"]["wait"]
+        self.assertEqual(rel_wait["wait_kind"], "deploy")
+        self.assertIn("coglet releases", rel_wait["waiting_on"])
+        self.assertIn("https://github.com/softmax-universe/coglet/releases", rel_wait["waiting_on"])
+        self.assertEqual(rel_wait["external"]["job"], "unknown")
+        self.assertEqual(rel_wait["wait_state"], "external_unknown")
+
+        # 3. Deploy wake_check probe: names host + repo target and reports unread external_unknown state.
+        probe_wait = probe_tasks["t_dep_probe"]["wait"]
+        self.assertEqual(probe_wait["wait_kind"], "deploy")
+        self.assertIn("hermes-hub hermes-agent", probe_wait["waiting_on"])
+        self.assertEqual(probe_wait["external"]["job"], "unknown")
+        self.assertEqual(probe_wait["wait_state"], "external_unknown")
+
+        # 4. Structured awaiting={kind: ci}: preserves run URL and classifies as CI delivery wait.
+        ci_wait = ci_tasks["t_ci_await"]["wait"]
+        self.assertEqual(ci_wait["wait_kind"], "ci")
+        self.assertIn("https://github.com/softmax-universe/babybear/actions/runs/46924855705", ci_wait["waiting_on"])
+
 if __name__ == "__main__":
     unittest.main()
