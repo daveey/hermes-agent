@@ -1068,6 +1068,13 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
+def _bypass_class_router_for_pool_llm(managed: Optional[dict[str, Any]], requested: Optional[str]) -> bool:
+    if managed is not None:
+        return False
+    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
+    return resolve_requested_provider(requested) in POOL_LLM_PROVIDERS
+
+
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None,
                              routing_session_id=None, routing_parent_session_id=None,
@@ -1103,7 +1110,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
         return resolve_managed_runtime(target_model, requested, config=managed,
                                        session_id=routing_session_id, requirements=routing_requirements,
                                        replace=routing_replace)
-    if is_class_selector(target_model):
+    if is_class_selector(target_model) and not _bypass_class_router_for_pool_llm(managed, requested):
         from agent.model_routing_runtime import resolve_class_runtime
         if explicit_api_key or explicit_base_url:
             raise ModelRoutingError("Class selectors cannot use explicit credentials or endpoint overrides")
@@ -1172,6 +1179,10 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
 def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model):
     """Ladder rungs 2-8, yielded lazily so each is evaluated only when the previous one returned
     nothing; the last rung (OpenRouter / bare-custom fallback) always yields a runtime."""
+    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, resolve_pool_llm_runtime
+    if requested_provider in POOL_LLM_PROVIDERS:  # pool-llm v2 router: a configured local base URL, no key ladder
+        yield resolve_pool_llm_runtime(explicit_api_key, explicit_base_url, target_model, load_config(),
+                                       _get_model_config())
     yield _resolve_requested_shortcuts(requested_provider, explicit_api_key, explicit_base_url, target_model)
     yield _named_custom_rung(requested_provider, explicit_api_key, explicit_base_url, target_model)
     # If provider is "auto" (or unset) but config.yaml has an explicit base_url pointing at a custom/local
