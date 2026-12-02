@@ -18,6 +18,9 @@ def active_routing_entries(db: Any, sid: str) -> tuple:
     Writer fallback transactions bypass and evict the cache: total_changes does
     not change on rollback, so publishing uncommitted rows would poison it.
     """
+    if getattr(db, "_aurora_primary", False):
+        return ()
+
     def read(conn):
         cache = getattr(_LOCAL, "snapshots", None)
         if cache is None:

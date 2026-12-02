@@ -830,6 +830,72 @@ class SessionCompressionMixin:
         with self._read_ctx() as conn:
             return self._session_turn_lease_key_on_conn(conn, session_id)
 
+    def _turn_state_sync_lock(self, conv_id: str) -> threading.Lock:
+        """Per-conversation lock serializing Aurora ``active_turn_state`` PATCHes."""
+        with self._lock:
+            locks = self.__dict__.setdefault("_aurora_turn_state_locks", {})
+            lock = locks.get(conv_id)
+            if lock is None:
+                lock = locks[conv_id] = threading.Lock()
+            return lock
+
+    def _current_turn_lease_holder(self, conv_id: str, session_id: str) -> Optional[str]:
+        """Current live lease holder for ``conv_id``/``session_id``, or None (never raises)."""
+        now = time.time()
+        if getattr(self, "_aurora_primary", False):
+            with self._aurora_coord:
+                rec = self._aurora_turn_leases.get(conv_id)
+                if rec and float(rec.get("expires_at") or 0.0) > now:
+                    return rec.get("holder")
+                return None
+        try:
+            owner = self.session_turn_lease_owner(session_id)
+        except Exception:  # health: allow BLE001 -- best-effort ownership check for Aurora PATCH ordering
+            logger.debug("Turn lease owner check failed for %s", session_id, exc_info=True)
+            return None
+        if owner and float(owner.get("expires_at") or 0.0) > now:
+            return owner.get("holder")
+        return None
+
+    def _sync_aurora_turn_state(
+        self,
+        conv_id: str,
+        session_id: str,
+        state: str,
+        *,
+        expected_holder: Optional[str] = None,
+        extra_targets: tuple[Optional[str], ...] = (),
+        include_tip: bool = False,
+    ) -> None:
+        """Serialize and re-validate Aurora ``active_turn_state`` PATCHes per conversation. Never raises."""
+        from hermes_cli.aurora_sessions_turn import sync_active_turn_state
+
+        with self._turn_state_sync_lock(conv_id or session_id):
+            current_holder = self._current_turn_lease_holder(conv_id, session_id)
+            if state == "running":
+                if expected_holder is not None and current_holder != expected_holder:
+                    return
+            elif state == "idle":
+                if current_holder is not None:
+                    return
+            targets: list[str] = []
+            for candidate in (session_id, *extra_targets):
+                if isinstance(candidate, str) and candidate and candidate not in targets:
+                    targets.append(candidate)
+            if include_tip and callable(getattr(self, "get_compression_tip", None)):
+                try:
+                    tip = self.get_compression_tip(session_id)
+                except Exception:  # health: allow BLE001 -- best-effort tip lookup must not abort lease release
+                    logger.debug("Aurora compression tip lookup failed for %s", session_id, exc_info=True)
+                    tip = None
+                if isinstance(tip, str) and tip and tip not in targets:
+                    targets.append(tip)
+                # Re-check after network/DB tip lookup so a newly acquired successor turn is never clobbered.
+                if state == "idle" and self._current_turn_lease_holder(conv_id, session_id) is not None:
+                    return
+            for target in targets:
+                sync_active_turn_state(target, state)
+
     def try_acquire_session_turn_lease(
         self, session_id: str, holder: str, *, ttl_seconds: float = 300.0, patience_s: Optional[float] = None,
     ) -> bool:
@@ -855,13 +921,16 @@ class SessionCompressionMixin:
                         return False
                 self._aurora_turn_leases[conv_id] = {
                     "conversation_id": conv_id,
+                    "session_id": session_id,
                     "holder": holder,
                     "acquired_at": now,
                     "expires_at": expires_at,
                     "end_requested": False,
                 }
-                return True
+            self._sync_aurora_turn_state(conv_id, session_id, "running", expected_holder=holder)
+            return True
         db_path = getattr(self, "db_path", None)
+        conv_box: list[str] = [session_id]
         def _do(conn):
             # Sweep rows that expired long ago: a holder that died without releasing leaves its row
             # behind, and nothing else revisits a conversation nobody resumes. The grace keeps the
@@ -869,6 +938,7 @@ class SessionCompressionMixin:
             # longest a suspended holder can go unrefreshed and still keep its lease.
             _custody.sweep(conn, now - _TURN_LEASE_SWEEP_GRACE_S, db_path)
             conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
+            conv_box[0] = conversation_id
             return _claim_lease_row(
                 conn, "session_turn_leases", "conversation_id", conversation_id, holder, now, expires_at,
                 lambda h, e: (_compression_lock_holder_process_is_dead(h) or _turn_lease_abandoned(db_path, h)
@@ -879,6 +949,10 @@ class SessionCompressionMixin:
         if reclaimed_holder and _turn_lease_abandoned(db_path, reclaimed_holder):
             _forget_abandoned_turn_lease(db_path, reclaimed_holder)
             logger.info("Reclaimed turn lease whose release hit a busy state.db (holder=%s)", reclaimed_holder)
+        if acquired:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+            if is_aurora_sessions_enabled():
+                self._sync_aurora_turn_state(conv_box[0], session_id, "running", expected_holder=holder)
         return bool(acquired)
 
     def acquire_session_turn_lease(
@@ -1039,15 +1113,25 @@ class SessionCompressionMixin:
         expires_at = time.time() + max(0.1, float(ttl_seconds))
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
+            target = session_id
             with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
                     rec["expires_at"] = expires_at
                     self._aurora_turn_leases[conv_id] = rec
-                    return True
-                return False
+                    # Preserve a rotated compression tip recorded by _active_turn_state_for_insert
+                    # instead of overwriting it with the original pre-compression admission id.
+                    target = rec.get("session_id") or session_id
+                    renewed = True
+                else:
+                    renewed = False
+            if renewed:
+                self._sync_aurora_turn_state(conv_id, target, "running", expected_holder=holder)
+            return renewed
+        conv_box: list[str] = [session_id]
         def _do(conn):
             conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
+            conv_box[0] = conversation_id
             changed = conn.execute(
                 "UPDATE session_turn_leases SET expires_at = ? "
                 "WHERE conversation_id = ? AND holder = ?", (expires_at, conversation_id, holder),
@@ -1055,7 +1139,12 @@ class SessionCompressionMixin:
             _custody.observe("refresh", conversation_id, holder, store=getattr(self, "db_path", None),
                              session_id=session_id, changed=changed)
             return changed > 0
-        return bool(self._execute_write(_do, patience_s=patience_s))
+        renewed = bool(self._execute_write(_do, patience_s=patience_s))
+        if renewed:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+            if is_aurora_sessions_enabled():
+                self._sync_aurora_turn_state(conv_box[0], session_id, "running", expected_holder=holder)
+        return renewed
 
     def release_session_turn_lease(
         self, session_id: str, holder: str, *, patience_s: Optional[float] = None,
@@ -1070,22 +1159,37 @@ class SessionCompressionMixin:
             return
         if getattr(self, "_aurora_primary", False):
             conv_id = self._session_turn_lease_key(session_id)
+            released_rec = None
             with self._aurora_coord:
                 rec = self._aurora_turn_leases.get(conv_id)
                 if rec and rec.get("holder") == holder:
-                    self._aurora_turn_leases.pop(conv_id, None)
+                    released_rec = self._aurora_turn_leases.pop(conv_id, None)
+            if released_rec is not None:
+                self._sync_aurora_turn_state(
+                    conv_id,
+                    session_id,
+                    "idle",
+                    extra_targets=(released_rec.get("session_id"),),
+                    include_tip=True,
+                )
             return
         db_path = getattr(self, "db_path", None)
+        conv_box: list[str] = [session_id]
         def _do(conn):
             conversation_id = self._session_turn_lease_key_on_conn(conn, session_id)
-            _custody.delete_row(conn, "release", conversation_id, holder, store=db_path, session_id=session_id)
+            conv_box[0] = conversation_id
+            return _custody.delete_row(conn, "release", conversation_id, holder, store=db_path, session_id=session_id) > 0
         try:
-            self._execute_write(_do, patience_s=patience_s)
+            deleted = bool(self._execute_write(_do, patience_s=patience_s))
         except sqlite3.Error as exc:
             if classify_persistence_error(exc) == "locked":
                 _mark_turn_lease_abandoned(db_path, holder)
             raise
         _forget_abandoned_turn_lease(db_path, holder)
+        if deleted:
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+            if is_aurora_sessions_enabled():
+                self._sync_aurora_turn_state(conv_box[0], session_id, "idle", include_tip=True)
 
     def get_compression_lock_holder(self, session_id: str) -> Optional[str]:
         """Current (non-expired) holder for ``session_id``, or None. Diagnostic only."""

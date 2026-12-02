@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,8 @@ from agent.session_activity import (
     bound_activity_description,
     normalize_activity_provenance,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_model_config(raw: Any) -> dict[str, Any]:
@@ -69,6 +72,7 @@ def sync_end_session(db: Any, session_id: str, now_ts: float, end_reason: str) -
             session_id,
             profile_name=db._aurora_profile_name(),
             ended_at=now_ts,
+            active_turn_state="idle",
             metadata={"end_reason": end_reason},
         )
 
@@ -111,6 +115,70 @@ def sync_deleted_sessions(session_ids: Any) -> None:
 class SessionSessionsAuroraMixin:
     """Aurora primary & write-through mixin placed ahead of ``SessionSessionsMixin`` in MRO."""
 
+    def _active_turn_state_for_insert(
+        self,
+        session_id: str,
+        parent_session_id: str | None = None,
+        *,
+        is_compression_child: bool = False,
+    ) -> Optional[str]:
+        """Return ``'running'`` if this process already holds an unexpired turn lease for the session."""
+        now = time.time()
+        candidates = [session_id]
+        if is_compression_child and parent_session_id:
+            candidates.append(parent_session_id)
+            key_fn = getattr(self, "_session_turn_lease_key", None)
+            if callable(key_fn):
+                try:
+                    root = key_fn(parent_session_id)
+                    if root and root not in candidates:
+                        candidates.append(root)
+                except Exception:  # health: allow BLE001 -- best-effort lineage lookup must not block row insert
+                    logger.debug("Aurora turn-lease lineage key lookup failed for %s", parent_session_id, exc_info=True)
+        leases = getattr(self, "_aurora_turn_leases", None)
+        if leases is not None:
+            coord = getattr(self, "_aurora_coord", None)
+            coord_path = getattr(coord, "path", None)
+            if coord is not None and (coord_path is None or coord_path.exists()):
+                with coord:
+                    for key in candidates:
+                        rec = leases.get(key)
+                        if rec and float(rec.get("expires_at") or 0.0) > now:
+                            rec["session_id"] = session_id
+                            leases[key] = rec
+                            return "running"
+            elif coord is None and leases:
+                lock = getattr(self, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        for key in candidates:
+                            rec = leases.get(key)
+                            if rec and float(rec.get("expires_at") or 0.0) > now:
+                                rec["session_id"] = session_id
+                                leases[key] = rec
+                                return "running"
+                else:
+                    for key in candidates:
+                        rec = leases.get(key)
+                        if rec and float(rec.get("expires_at") or 0.0) > now:
+                            rec["session_id"] = session_id
+                            leases[key] = rec
+                            return "running"
+        if not getattr(self, "_aurora_primary", False):
+            from hermes_cli.aurora_sessions import is_aurora_sessions_enabled
+
+            owner_fn = getattr(self, "session_turn_lease_owner", None)
+            if is_aurora_sessions_enabled() and callable(owner_fn):
+                for key in candidates:
+                    try:
+                        owner = owner_fn(key)
+                    except Exception:  # health: allow BLE001 -- best-effort SQLite lease probe on write-through
+                        logger.debug("SQLite turn-lease probe failed for %s", key, exc_info=True)
+                        continue
+                    if owner and float(owner.get("expires_at") or 0.0) > now:
+                        return "running"
+        return None
+
     def _insert_session_row(
         self, session_id: str, source: str, model: str | None = None,
         model_config: dict[str, Any] | None = None, system_prompt: str | None = None,
@@ -125,6 +193,14 @@ class SessionSessionsAuroraMixin:
             git_repo_root=git_repo_root, user_id=user_id, session_key=session_key,
             chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
             display_name=display_name, model_config=model_config,
+        )
+        is_compression_child = bool(
+            parent_session_id
+            and source not in ("subagent", "tool")
+            and not any(k in (meta or {}) for k in ("_delegate_from", "_branched_from", "_reset_from"))
+        )
+        turn_state = self._active_turn_state_for_insert(
+            session_id, parent_session_id, is_compression_child=is_compression_child,
         )
         if getattr(self, "_aurora_primary", False):
             from hermes_cli.aurora_sessions import primary_ensure_session
@@ -146,6 +222,7 @@ class SessionSessionsAuroraMixin:
                 cwd=cwd,
                 started_at=now_ts,
                 last_activity_at=now_ts,
+                active_turn_state=turn_state,
                 metadata=meta,
             )
             return
@@ -170,6 +247,7 @@ class SessionSessionsAuroraMixin:
                 cwd=cwd,
                 started_at=now_ts,
                 last_activity_at=now_ts,
+                active_turn_state=turn_state,
                 metadata=meta,
             )
 

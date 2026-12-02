@@ -1375,9 +1375,30 @@ def mutate_worker_execution(db, *, epoch, execution_id, session_id, generation,
         **{name: (lambda db, conn, sid, p, op=name: _worker_turn(db, conn, sid, p, op))
            for name in ('turn.acquire', 'turn.renew', 'turn.release')},
     }
-    return apply_worker_receipt(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
-                                generation=generation, sequence=sequence, operation=operation,
-                                payload=payload, handlers=handlers)
+    result = apply_worker_receipt(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
+                                  generation=generation, sequence=sequence, operation=operation,
+                                  payload=payload, handlers=handlers)
+    if operation in ('turn.acquire', 'turn.renew', 'turn.release', 'turn.cleanup'):
+        from hermes_cli.aurora_sessions import (
+            is_aurora_primary_enabled,
+            is_aurora_sessions_enabled,
+        )
+        if getattr(db, '_aurora_primary', False) or is_aurora_primary_enabled() or is_aurora_sessions_enabled():
+            sync_fn = getattr(db, '_sync_aurora_turn_state', None)
+            holder = payload.get('holder') if isinstance(payload, dict) else None
+            conv_id = session_id
+            if callable(getattr(db, '_session_turn_lease_key', None)):
+                try:
+                    conv_id = db._session_turn_lease_key(session_id)
+                except Exception:  # health: allow BLE001 -- best-effort key lookup after receipt commit
+                    logger.debug('Aurora turn-lease key lookup failed for %s', session_id, exc_info=True)
+            if callable(sync_fn):
+                if operation in ('turn.acquire', 'turn.renew') and isinstance(result, dict) and result.get('value'):
+                    sync_fn(conv_id, session_id, 'running', expected_holder=holder)
+                elif operation in ('turn.release', 'turn.cleanup'):
+                    target = payload.get('target') if isinstance(payload, dict) else None
+                    sync_fn(conv_id, session_id, 'idle', extra_targets=(target,), include_tip=True)
+    return result
 
 
 def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, sequence,

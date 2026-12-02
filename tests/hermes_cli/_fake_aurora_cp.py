@@ -114,6 +114,8 @@ class _FakeControlPlane:
                 op = body["operation"]
                 if op == "end" and row.get("ended_at") is None:
                     row["ended_at"] = body["ended_at"]
+                    row["active_turn_state"] = "idle"
+                    row["active_turn_started_at"] = None
                     meta["end_reason"] = body["end_reason"]
                     updated = True
                 elif op == "cwd":
@@ -660,6 +662,7 @@ class _FakeControlPlane:
             for k in (
                 "source", "profile_name", "model", "cwd", "git_branch",
                 "parent_session_id", "archived", "pinned", "hidden", "muted",
+                "active_turn_state",
             ):
                 if k in body:
                     cur[k] = body[k]
@@ -706,8 +709,15 @@ class _FakeControlPlane:
         row = self.sessions.get(sid)
         if row is None:
             return httpx.Response(404, json={"detail": f"Session {sid} not found"})
-        if isinstance((body or {}).get("metadata"), dict):
-            row.setdefault("metadata", {}).update(body["metadata"])
+        if isinstance(body, dict):
+            for k in (
+                "title", "model", "cwd", "git_branch",
+                "archived", "pinned", "hidden", "muted", "active_turn_state",
+            ):
+                if k in body and body[k] is not None:
+                    row[k] = body[k]
+            if isinstance(body.get("metadata"), dict):
+                row.setdefault("metadata", {}).update(body["metadata"])
         return httpx.Response(200, json={"session": row})
 
     def _handle_batch_sessions(self, _request: httpx.Request, body: Any) -> httpx.Response:

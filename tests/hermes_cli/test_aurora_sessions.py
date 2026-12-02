@@ -1657,3 +1657,71 @@ def test_pytest_guard_blocks_live_aurora_sessions_and_prod_token(monkeypatch: py
         aurora_sessions.set_http_client_for_tests(None)
         aurora_sessions.close_client()
         aurora_sessions._ENV_TOKEN_CACHE = None
+
+
+def test_aurora_turn_lease_syncs_active_turn_state_and_routing_snapshot(fake_cp, monkeypatch, tmp_path):
+    """Turn lease acquire/renew/release, turn-1 insert, compression rotation, and end_session sync active_turn_state."""
+    import os
+    from hermes_state_routing_snapshot import active_routing_entries
+
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        # 1. Existing session: acquire -> running, renew -> running, release -> idle.
+        db.create_session("s_live_turn", source="desktop")
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "idle"
+
+        holder = f"turn-test:pid={os.getpid()}"
+        assert db.try_acquire_session_turn_lease("s_live_turn", holder, ttl_seconds=60.0) is True
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "running"
+
+        assert db.refresh_session_turn_lease("s_live_turn", holder, ttl_seconds=90.0) is True
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "running"
+
+        # Spawned subagent and tool children must NOT borrow parent's active_turn_state or clobber parent lease target.
+        db.create_session("s_sub_child", source="subagent", parent_session_id="s_live_turn")
+        assert fake_cp.sessions["s_sub_child"]["active_turn_state"] == "idle"
+        db.create_session("s_tool_child", source="tool", parent_session_id="s_live_turn")
+        assert fake_cp.sessions["s_tool_child"]["active_turn_state"] == "idle"
+
+        # Compression continuation child DOES inherit running state while parent turn lease is held.
+        db.create_session("s_live_turn_tip", source="desktop", parent_session_id="s_live_turn")
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "running"
+
+        # Ending old compressed segment clears its active_turn_state to idle.
+        db.end_session("s_live_turn", "compression")
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "idle"
+
+        # Renewing with the pre-compression admission id keeps tip running without re-marking ended parent running.
+        assert db.refresh_session_turn_lease("s_live_turn", holder, ttl_seconds=90.0) is True
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "idle"
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "running"
+
+        # Wrong-holder release must NOT clobber the active turn state.
+        db.release_session_turn_lease("s_live_turn", "foreign-holder:pid=999999")
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "running"
+
+        # Releasing the lease using the original admission session_id clears the rotated tip too.
+        db.release_session_turn_lease("s_live_turn", holder)
+        assert fake_cp.sessions["s_live_turn"]["active_turn_state"] == "idle"
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "idle"
+
+        # Transient error in get_compression_tip during release must never raise and still clear session_id.
+        assert db.try_acquire_session_turn_lease("s_live_turn_tip", holder, ttl_seconds=60.0) is True
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "running"
+        monkeypatch.setattr(db, "get_compression_tip", lambda _sid: (_ for _ in ()).throw(RuntimeError("boom")))
+        db.release_session_turn_lease("s_live_turn_tip", holder)
+        assert fake_cp.sessions["s_live_turn_tip"]["active_turn_state"] == "idle"
+
+        # 2. Turn-1 session: lease acquired BEFORE row exists -> row inserted with active_turn_state='running'.
+        assert db.try_acquire_session_turn_lease("s_turn1", holder, ttl_seconds=60.0) is True
+        db.create_session("s_turn1", source="desktop")
+        assert fake_cp.sessions["s_turn1"]["active_turn_state"] == "running"
+        db.release_session_turn_lease("s_turn1", holder)
+        assert fake_cp.sessions["s_turn1"]["active_turn_state"] == "idle"
+
+        # 3. active_routing_entries returns () cleanly on Aurora instead of crashing on _AURORA_NULL_CONN.
+        assert active_routing_entries(db, "s_turn1") == ()
+    finally:
+        db.close()
