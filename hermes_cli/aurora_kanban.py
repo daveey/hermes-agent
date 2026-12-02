@@ -771,7 +771,12 @@ def translate_card(
     }
     from hermes_cli.kanban_open_asks import board_needs_you
 
-    translated["needs_you"] = board_needs_you(translated)
+    # Aurora's own attention semantics (``_is_human_ask_card``: red / needs_input asks, non-human kinds and unmet
+    # dependencies excluded) also count: a red ask carrying only ``blocking_question`` has no validated stored
+    # ``human_request`` for the shared legacy predicate, but it is the ask the session panel shows.
+    translated["needs_you"] = board_needs_you(translated) or (
+        card.get("status") in ("blocked", "triage") and _is_human_ask_card(card)
+    )
     if body_truncated:
         translated["body_truncated"] = True
     if isinstance(card.get("admission_hold"), Mapping):

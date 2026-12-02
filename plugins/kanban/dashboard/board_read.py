@@ -480,7 +480,8 @@ def project_captured(rows: dict, include_archived: bool, *, diagnostics_per_task
                           ages=ages, assignees=assignees, now=now, events_by_task=events_by_task)
 
 
-def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assignees, now, events_by_task=None):
+def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assignees, now, events_by_task=None,
+                   needs_you_by_task=None):
     """Canonical serializer over detached plain fields; no retained Task objects."""
     columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
     if include_archived:
@@ -492,7 +493,9 @@ def project_fields(rows, include_archived, *, diagnostics_per_task, ages, assign
         _attach_diagnostics(d, fresh(diagnostics_per_task.get(fields["id"])))
         # [daveey] The canonical attention verdict (lanes ``you`` / session panel / filter) per row, so the sidebar
         # Blocked section counts it instead of re-deriving it. Detached projections without history pass no events.
-        d["needs_you"] = board_needs_you(d, (events_by_task or {}).get(fields["id"], ()))
+        # A detached capture carries the verdict it computed from the history it saw (``needs_you_by_task``).
+        d["needs_you"] = (needs_you_by_task[fields["id"]] if fields["id"] in (needs_you_by_task or {})
+                          else board_needs_you(d, (events_by_task or {}).get(fields["id"], ())))
         preview_list_body(d)
         status = fields["status"]
         columns[status if status in columns else "todo"].append(d)

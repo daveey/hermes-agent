@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import time
 
 from hermes_cli import kanban_db
+from hermes_cli.kanban_open_asks import board_needs_you
 from plugins.kanban.dashboard import board_read
 
 
@@ -53,6 +54,11 @@ def capture_rows(rows, *, include_archived, observed_at):
             ages[task.id] = {'created_age_seconds': None, 'started_age_seconds': None,
                              'time_to_complete_seconds': None}
     cards = []
+    # [daveey] Scheduled owner-device waits are told from the park history, which the detached rows don't carry:
+    # keep the canonical verdict computed from the history captured here (bounded: one bool per scheduled card).
+    events_by_task = (rows['diag_inputs'] or (None, {}))[1] or {}
+    needs_you = {fields['id']: board_needs_you({**fields, **extra}, events_by_task.get(fields['id'], ()))
+                 for _task, fields, extra in rows['cards'] if fields.get('status') == 'scheduled'}
     for _task, fields, extra in rows['cards']:
         fields = dict(fields)
         board_read.preview_list_body(fields)  # idempotent canonical preview before bounded input publication
@@ -62,7 +68,7 @@ def capture_rows(rows, *, include_archived, observed_at):
                  'done_total': rows['done_total'], 'tenants': rows['tenants'],
                  'latest_event_id': rows['latest_event_id']},
         'include_archived': include_archived, 'diagnostics_per_task': diagnostics,
-        'ages': ages,
+        'ages': ages, 'needs_you': needs_you,
         'assignees': sorted(set(kanban_db.list_profiles_on_disk()) | rows['task_assignees']),
         'now': int(time.time()), 'observed_at': observed_at,
     }
@@ -81,4 +87,5 @@ def project(captured):
     value = _plain(captured)
     return board_read.project_fields(value['rows'], value['include_archived'],
                                     diagnostics_per_task=value['diagnostics_per_task'],
-                                    ages=value['ages'], assignees=value['assignees'], now=value['now'])
+                                    ages=value['ages'], assignees=value['assignees'], now=value['now'],
+                                    needs_you_by_task=value.get('needs_you'))
