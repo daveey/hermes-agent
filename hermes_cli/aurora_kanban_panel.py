@@ -54,6 +54,13 @@ _DEPLOY_WAKE_RE = re.compile(
     r"\brelease_wake\b|\bbb_watch_aurora\.py\s+release\b",
     re.IGNORECASE,
 )
+_TASK_ID_RE = re.compile(r"\bt_[0-9a-f]{6,}\b", re.IGNORECASE)
+_HEX_SHA_RE = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b", re.IGNORECASE)
+_OWNER_REPO_PREFIX_RE = re.compile(r"^([\w.-]+/[\w.-]+?)(?:[#@:/]|$)")
+_STALE_AWAITING_REASON_RE = re.compile(
+    r"^(?:\[?Deferred\b|Quota exhausted across eligible models\b|Transient auth error\b)",
+    re.IGNORECASE,
+)
 
 
 def _ak():
@@ -279,11 +286,11 @@ def _extract_repo_hint(ext_scope: str, ext_url: str, wake_check: str) -> str:
     if ext_scope:
         return ext_scope
     if ext_url:
-        m_r = ak._GITHUB_URL_REPO_RE.search(ext_url)
+        m_r = ak._GITHUB_URL_REPO_RE.search(ext_url) or _OWNER_REPO_PREFIX_RE.match(ext_url)
         if m_r:
             return m_r.group(1)
     if wake_check:
-        m_r = ak._GH_REPO_RE.search(wake_check)
+        m_r = ak._GH_REPO_RE.search(wake_check) or ak._GITHUB_URL_REPO_RE.search(wake_check)
         if m_r:
             return m_r.group(1)
     return ""
@@ -309,7 +316,8 @@ def _build_ci_delivery_wait(
     target = _kwi.wait_target("ci", repo or ext_url)
     samples = ak._aurora_wait_history_samples("ci", target)
     eta = _kwi.eta_fields("ci", waited_since, samples=samples, target=target)
-    job = job_raw if job_raw in ("queued", "running", "succeeded", "failed", "cancelled", "unknown") else "running"
+    default_job = "running" if (adapter or wake_check) else "unknown"
+    job = job_raw if job_raw in ("queued", "running", "succeeded", "failed", "cancelled", "unknown") else default_job
     if job in ("succeeded", "failed", "cancelled"):
         job = "unknown"
     if health_raw in _EXTERNAL_DOWN_HEALTH:
@@ -324,7 +332,7 @@ def _build_ci_delivery_wait(
         "job": job,
         "health": health_raw,
         "reason": ext_detail or schedule_reason[:160],
-        "url": ext_url or None,
+        "url": ext_url if ext_url.startswith(("http://", "https://")) else None,
         "observed_at": observed_at,
         "next_due_at": None,
         "state": ext_state,
@@ -336,7 +344,16 @@ def _build_ci_delivery_wait(
 def _parse_card_awaiting(meta: Mapping[str, Any]) -> dict[str, Any] | None:
     from hermes_cli import kanban_wait_info as _kwi
 
-    awaited = _kwi.parse_awaiting(meta.get("awaiting"))
+    if meta.get("clock_only") is True or bool(meta.get("quota_failover")):
+        return None
+    schedule_reason = str(meta.get("schedule_reason") or "").strip()
+    if _STALE_AWAITING_REASON_RE.search(schedule_reason):
+        return None
+    raw_awaiting: Any = meta.get("awaiting")
+    if schedule_reason.startswith("kanban_continue:"):
+        cont = meta.get("continuation")
+        raw_awaiting = cont.get("awaiting") if isinstance(cont, Mapping) else None
+    awaited = _kwi.parse_awaiting(raw_awaiting)
     if awaited and awaited["inferred"] and not (awaited["kind"] == "card" and awaited["ref"]):
         return None
     return awaited
@@ -345,18 +362,18 @@ def _parse_card_awaiting(meta: Mapping[str, Any]) -> dict[str, Any] | None:
 def _extract_card_wake_target(card_id: str, meta: Mapping[str, Any]) -> str:
     ak = _ak()
     wake_on_card = meta.get("wake_on_card") if isinstance(meta.get("wake_on_card"), Mapping) else {}
-    target_cid = str(wake_on_card.get("card_id") or "").strip()
-    if not target_cid:
-        awaited = _parse_card_awaiting(meta)
-        if awaited and awaited["kind"] == "card":
-            m_aw = ak._CARD_ID_RE.search(awaited["ref"])
-            if m_aw:
-                target_cid = m_aw.group(0)
-    if not target_cid:
-        m_wc = ak._WAKE_CARD_RE.search(str(meta.get("wake_check") or ""))
-        if m_wc:
-            target_cid = m_wc.group(1)
-    return target_cid if target_cid and target_cid != card_id else ""
+    woc_cid = str(wake_on_card.get("card_id") or "").strip()
+    if woc_cid and woc_cid != card_id:
+        return woc_cid
+    awaited = _parse_card_awaiting(meta)
+    if awaited and awaited["kind"] == "card":
+        m_aw = _TASK_ID_RE.search(awaited["ref"])
+        if m_aw and m_aw.group(0) != card_id:
+            return m_aw.group(0)
+    m_wc = ak._WAKE_CARD_RE.search(str(meta.get("wake_check") or ""))
+    if m_wc and m_wc.group(1) != card_id:
+        return m_wc.group(1)
+    return ""
 
 
 def _deploy_url_human_label(url: str, repo: str) -> str:
@@ -373,6 +390,24 @@ def _deploy_url_human_label(url: str, repo: str) -> str:
     return repo
 
 
+def _deploy_probe_target(wake_check: str, repo: str) -> str:
+    m_sha = _HEX_SHA_RE.search(wake_check)
+    sha = f" {m_sha.group(0)}" if m_sha else ""
+    if re.search(r"\b(?:bb_watch_aurora\.py\s+release|release_wake)\b", wake_check, re.IGNORECASE):
+        return f"{repo or 'babybear'} release{sha}"
+    m_host = re.search(r"\bssh\b(?:\s+-[^\s]+(?:\s+\S+)?)*\s+(?:[\w.-]+@)?([\w.-]+)", wake_check)
+    host = m_host.group(1) if m_host else ("hermes-hub" if "hermes-hub" in wake_check else "")
+    m_git_c = re.search(r'''\bgit\s+-C\s+["']?([^"'\s;]+)''', wake_check)
+    if m_git_c:
+        repo_dir = m_git_c.group(1).rstrip("/").rsplit("/", 1)[-1] or "repo"
+        return f"{host + ' ' if host else ''}{repo_dir}{sha}".strip()
+    if "hermes-agent" in wake_check:
+        return f"{host or 'hub'} hermes-agent{sha}"
+    if re.search(r"\b(?:core-update|deploy-check)\b", wake_check, re.IGNORECASE):
+        return f"{host or 'hub'} core-update{sha}"
+    return f"{repo or host or 'hub'}{sha}".strip()
+
+
 def _format_deploy_waiting_on(ext_url: str, ext_scope: str, wake_check: str) -> str:
     repo = _extract_repo_hint(ext_scope, ext_url, wake_check)
     if ext_url.startswith(("http://", "https://")):
@@ -380,11 +415,8 @@ def _format_deploy_waiting_on(ext_url: str, ext_scope: str, wake_check: str) -> 
         return f"deploy {human} {ext_url}".strip() if human else f"deploy {ext_url}"
     if ext_url or ext_scope:
         return f"deploy {ext_url or ext_scope}".strip()
-    if "hermes-agent" in wake_check:
-        host = "hermes-hub" if "hermes-hub" in wake_check else "hub"
-        m_sha = re.search(r"\b([0-9a-f]{7,40})\b", wake_check)
-        sha = f" {m_sha.group(1)}" if m_sha else ""
-        return f"deploy {host} hermes-agent{sha}"
+    if wake_check:
+        return f"deploy {_deploy_probe_target(wake_check, repo)}".strip()
     return f"deploy {repo or 'hub'}".strip()
 
 
@@ -462,11 +494,18 @@ def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
     awaited_kind = awaited["kind"] if awaited else ""
     awaited_ref = awaited["ref"] if awaited else ""
     awaited_why = awaited["why"] if awaited else ""
+    explicit_deploy = not has_card_wake and (
+        adapter == "deploy" or (awaited_kind == "deploy" and bool(awaited_ref))
+    )
+    explicit_ci = adapter in ("github_pr_checks", "github_run") or (
+        not has_card_wake and (
+            (awaited_kind == "ci" and bool(awaited_ref))
+            or (not explicit_deploy and bool(ak._CI_WAKE_RE.search(wake_check)))
+        )
+    )
 
     # 1. CI wait (GitHub PR checks / Actions run / hermes-core-wt-land / declared awaiting.kind == 'ci')
-    if adapter in ("github_pr_checks", "github_run") or bool(ak._CI_WAKE_RE.search(wake_check)) or (
-        not has_card_wake and awaited_kind == "ci"
-    ):
+    if explicit_ci:
         return _build_ci_delivery_wait(
             adapter=adapter,
             job_raw=job_raw,
@@ -482,9 +521,7 @@ def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
 
     # 2. Deploy wait (explicit deploy adapter, declared awaiting.kind == 'deploy', or deploy wake_check probe;
     # never free-text prose mentions of "deploy" in schedule_reason).
-    if not has_card_wake and (
-        adapter == "deploy" or awaited_kind == "deploy" or bool(_DEPLOY_WAKE_RE.search(wake_check))
-    ):
+    if explicit_deploy or (not has_card_wake and bool(_DEPLOY_WAKE_RE.search(wake_check))):
         return _build_deploy_delivery_wait(
             job_raw=job_raw,
             health_raw=health_raw,

@@ -1418,5 +1418,221 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(ci_wait["wait_kind"], "ci")
         self.assertIn("https://github.com/softmax-universe/babybear/actions/runs/46924855705", ci_wait["waiting_on"])
 
+    def test_l_adversarial_edge_cases_for_awaiting_and_deploy_probes(self) -> None:
+        """Regression coverage for review findings:
+        1. Non-URL awaiting.ref on CI/deploy keeps external.url=None and unread CI job='unknown'.
+        2. Empty awaiting.ref on CI/deploy never fabricates 'deploy hub' or bare 'CI'.
+        3. Explicit deploy awaiting beats _CI_WAKE_RE on workflow probes; non-hermes-agent deploy probes
+           name their real target and ignore pure [a-f] English words like 'effaced'.
+        4. Stale metadata.awaiting is ignored on clock_only, Deferred, Quota, and plain kanban_continue parks,
+           and overwritten on _schedule_fields / kanban_continue writes.
+        5. Self-referencing wake_on_card falls through to 6-hex awaiting card target."""
+        parked_s = NOW_S - 900
+        wake_s = NOW_S + 3600
+
+        cards = [
+            # 1. Non-URL CI awaiting.ref
+            {
+                "id": "t_ci_nonurl",
+                "title": "CI non-URL ref",
+                "status": "scheduled",
+                "lane": "babybear",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "awaiting": {"kind": "ci", "ref": "softmax-universe/babybear#1303", "why": "PR checks"},
+                },
+            },
+            # 2. Empty awaiting.ref on deploy and ci -> must fall through to clock
+            {
+                "id": "t_empty_dep",
+                "title": "Empty deploy ref",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "scheduled_until": _iso(wake_s),
+                    "awaiting": {"kind": "deploy"},
+                    "schedule_reason": "Wait for window",
+                },
+            },
+            {
+                "id": "t_empty_ci",
+                "title": "Empty ci ref",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "scheduled_until": _iso(wake_s),
+                    "awaiting": {"kind": "ci"},
+                    "schedule_reason": "Wait for window",
+                },
+            },
+            # 3a. Explicit deploy workflow awaiting + gh run wake_check -> stays 'deploy' (not hijacked by _CI_WAKE_RE)
+            {
+                "id": "t_dep_wf",
+                "title": "iOS release workflow deploy",
+                "status": "scheduled",
+                "lane": "babybear",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "awaiting": {
+                        "kind": "deploy",
+                        "ref": "https://github.com/softmax-universe/babybear/actions/workflows/ios-app-release.yml",
+                        "why": "Wait for scheduled iOS release publication",
+                    },
+                    "wake_check": "gh run list --repo softmax-universe/babybear --workflow ios-app-release.yml",
+                },
+            },
+            # 3b. BabyBear release probe & hermes-mods git -C probe with [a-f] word 'effaced' before real sha
+            {
+                "id": "t_bb_rel_probe",
+                "title": "BB release probe",
+                "status": "scheduled",
+                "lane": "babybear",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "wake_check": "python3 ~/.local/lib/bb-watch-aurora/bb_watch_aurora.py release --dry-run",
+                },
+            },
+            {
+                "id": "t_mods_probe",
+                "title": "Mods ancestry probe",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-edge",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "wake_check": (
+                        "ssh -o ConnectTimeout=5 ubuntu@hermes-hub "
+                        "'echo effaced && git -C ~/code/hermes-mods merge-base --is-ancestor a1b2c3d4 HEAD'"
+                    ),
+                },
+            },
+            # 4. Stale metadata.awaiting from prior run on clock_only, Deferred, Quota, and plain kanban_continue
+            {
+                "id": "t_stale_clock_only",
+                "title": "Clock only re-park",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-stale",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "scheduled_until": _iso(wake_s),
+                    "clock_only": True,
+                    "awaiting": {"kind": "deploy", "ref": "https://github.com/acme/repo/pull/1"},
+                    "schedule_reason": "Cooldown window",
+                },
+            },
+            {
+                "id": "t_stale_deferred",
+                "title": "Track 4 deferred with leftover awaiting",
+                "status": "scheduled",
+                "lane": "babybear",
+                "owning_session_id": "sess-stale",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "scheduled_until": _iso(wake_s),
+                    "awaiting": {"kind": "deploy", "ref": "https://github.com/softmax-universe/babybear/pull/1418"},
+                    "schedule_reason": "[Deferred Track 4 until 2026-12-16 North-Star] Lowered priority.",
+                },
+            },
+            {
+                "id": "t_stale_continue",
+                "title": "Continuation re-park without awaiting",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-stale",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "scheduled_until": _iso(wake_s),
+                    "awaiting": {"kind": "deploy", "ref": "https://github.com/acme/repo/pull/2"},
+                    "continuation": {"run_id": "r2", "resume_after_seconds": 600},
+                    "schedule_reason": "kanban_continue: Next slice",
+                },
+            },
+            # 5. Self-referencing wake_on_card falls through to 6-hex awaiting card target
+            {
+                "id": "t_self_woc",
+                "title": "Self wake_on_card fallback",
+                "status": "scheduled",
+                "lane": "default",
+                "owning_session_id": "sess-self",
+                "metadata": {
+                    "parked_at": _iso(parked_s),
+                    "wake_on_card": {"card_id": "t_self_woc"},
+                    "awaiting": {"kind": "card", "ref": "t_abc123", "why": "Wait for short-id parent"},
+                },
+            },
+            {
+                "id": "t_abc123",
+                "title": "Short ID parent",
+                "status": "running",
+                "lane": "default",
+                "owning_session_id": "sess-other",
+                "started_at": _iso(NOW_S - 60),
+                "updated_at": _iso(NOW_S - 5),
+                "current_run_id": "run_short",
+                "metadata": {},
+            },
+        ]
+
+        cli = FakeAuroraClient(cards=cards)
+        rows = [_make_session_row("sess-edge"), _make_session_row("sess-stale"), _make_session_row("sess-self")]
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora(rows, client=cli, gateway="hub", profile="default")
+            with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+                edge_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-edge"], client=cli)}
+                stale_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-stale"], client=cli)}
+                self_tasks = {t["id"]: t for t in ak.session_tasks_for_panel(["sess-self"], client=cli)}
+
+        for r in rows:
+            assert_row_matches_projection_manifest(r)
+
+        # 1. Non-URL CI ref keeps external.url=None and unread job='unknown'
+        ci_w = edge_tasks["t_ci_nonurl"]["wait"]
+        self.assertEqual(ci_w["wait_kind"], "ci")
+        self.assertIsNone(ci_w["external"]["url"])
+        self.assertEqual(ci_w["external"]["job"], "unknown")
+        self.assertEqual(ci_w["wait_state"], "external_unknown")
+        self.assertIn("softmax-universe/babybear#1303", ci_w["waiting_on"])
+
+        # 2. Empty awaiting.ref falls through to clock
+        self.assertEqual(edge_tasks["t_empty_dep"]["wait"]["wait_kind"], "clock")
+        self.assertEqual(edge_tasks["t_empty_ci"]["wait"]["wait_kind"], "clock")
+
+        # 3. Deploy workflow precedence + non-hermes-agent probe targets + digit-requiring sha regex
+        wf_w = edge_tasks["t_dep_wf"]["wait"]
+        self.assertEqual(wf_w["wait_kind"], "deploy")
+        self.assertIn("babybear ios-app-release", wf_w["waiting_on"])
+
+        bb_w = edge_tasks["t_bb_rel_probe"]["wait"]
+        self.assertEqual(bb_w["wait_kind"], "deploy")
+        self.assertEqual(bb_w["waiting_on"], "deploy babybear release")
+
+        mods_w = edge_tasks["t_mods_probe"]["wait"]
+        self.assertEqual(mods_w["wait_kind"], "deploy")
+        self.assertEqual(mods_w["waiting_on"], "deploy hermes-hub hermes-mods a1b2c3d4")
+
+        # 4. Stale metadata.awaiting never resurrects a deploy wait
+        for stale_id in ("t_stale_clock_only", "t_stale_deferred", "t_stale_continue"):
+            self.assertEqual(stale_tasks[stale_id]["wait"]["wait_kind"], "clock", stale_id)
+
+        # Write-side _schedule_fields explicitly clears stale awaiting when omitted
+        from hermes_cli import aurora_kanban_dispatch as akd
+
+        sched_patch = akd._schedule_fields("Cooldown", "", None, _iso(wake_s), clock_only=True)
+        self.assertIsNone(sched_patch["metadata"]["awaiting"])
+        self.assertIs(sched_patch["metadata"]["clock_only"], True)
+
+        # 5. Self wake_on_card falls through to short 6-hex awaiting card target and tracks running timer
+        self_w = self_tasks["t_self_woc"]["wait"]
+        self.assertEqual(self_w["waiting_on"], "producer card t_abc123")
+        self.assertEqual(len(rows[2]["kanban_timed_cards"]), 1)
+
 if __name__ == "__main__":
     unittest.main()

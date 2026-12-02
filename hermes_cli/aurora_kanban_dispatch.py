@@ -261,6 +261,8 @@ def _schedule_fields(reason: str, wake_check: str, wake_every: Any, until: str, 
         reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
         awaiting=awaiting, awaiting_why=awaiting_why, check_every=check_every, clock_only=clock_only,
     )
+    meta.setdefault("awaiting", None)
+    meta["clock_only"] = bool(clock_only)
     meta["scheduled_until"] = stamp.wake_backstop(str(meta.get("scheduled_until") or ""), now=now)
     meta[stamp.KEY] = stamp.policy("scheduled", kind="scheduled", now=now,
                                    wake_at=stamp.epoch(meta["scheduled_until"]))
@@ -922,7 +924,11 @@ def _tool_continue(
         payload: dict[str, Any] = {
             "actor": actor,
             "schedule_reason": f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
-            "metadata": {"continuation": continuation},
+            "metadata": {
+                "continuation": continuation,
+                "awaiting": dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None,
+                "clock_only": False,
+            },
         }
         from hermes_cli import aurora_actionability_stamp as stamp
         # A probe-only park still gets an honored clock: the fixed 24 h backstop (t_98fddbcad25344d6).
