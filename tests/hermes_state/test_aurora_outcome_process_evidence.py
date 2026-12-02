@@ -17,6 +17,7 @@ import pytest
 
 import hermes_state_outcome as so
 import hermes_state_session_status_snapshot as snapshot
+from hermes_state_process_checkpoint import checkpoint_items
 from hermes_cli import aurora_sessions
 from tools import process_registry as registry_module
 from tools.process_registry import ProcessSession
@@ -282,6 +283,40 @@ def test_a_checkpoint_only_reader_adds_what_runs_and_names_nothing_once_the_entr
     sleeper.wait()
     so.refresh_outcome("chat", "manual", db=db)
     assert control_plane[-1]["processes"] == [{"id": "process:proc_foreign", "state": "gone"}]
+
+
+def test_a_dead_process_left_in_the_checkpoint_is_settled_by_proof(
+        db, control_plane, sleeper, tmp_path, monkeypatch):
+    """Review 6142503472 of 631d55821eb: the supervisor died, the process then exited unwatched and its valid
+    checkpoint entry stayed. The reader must not turn that proven-dead entry into ``processes_error`` (which
+    never reaches ``gone``): the outcome would wait forever. Ambiguous evidence stays an error."""
+    checkpoint = tmp_path / "processes.json"
+    birth = registry_module.process_registry._safe_host_start_time(sleeper.pid)
+    entry = {"session_id": "proc_foreign", "parent_session_id": "chat", "pid": sleeper.pid,
+             "host_start_time": birth, "pid_scope": "host", "command": "sleep 600"}
+    checkpoint.write_text(json.dumps([entry]))
+    monkeypatch.setattr(registry_module, "_checkpoint_path", lambda: checkpoint)
+    fixtures.turn(db)
+    so.refresh_outcome("chat", "turn_end", db=db)
+    assert _running(control_plane[-1]) == ["process:proc_foreign"]
+    control_plane.open = [{"kind": "process", **control_plane[-1]["processes"][0]}]
+    sleeper.kill()
+    sleeper.wait()
+    assert json.loads(checkpoint.read_text()) == [entry]  # nobody pruned it
+    for trigger in ("manual", "turn_end"):
+        sent = len(control_plane)
+        so.refresh_outcome("chat", trigger, db=db)
+        source = control_plane[sent]["process_source"]
+        assert control_plane[sent:] == [
+            {"trigger": trigger, "process_source": source, "processes": []},
+            {"trigger": trigger, "process_source": source, "processes": [{"id": "process:proc_foreign", "state": "gone"}]}]
+    # The local reducer keeps its conservative reading: an unwatched exit has no completion evidence.
+    with pytest.raises(ValueError, match="missing completion evidence"):
+        checkpoint_items(registry_module.process_registry, "chat", set())
+    # Unknown birth is still unreadable, never a silent omission.
+    checkpoint.write_text(json.dumps([{**entry, "host_start_time": None}]))
+    so.refresh_outcome("chat", "manual", db=db)
+    assert "processes" not in control_plane[-1] and control_plane[-1]["processes_error"].startswith("process_read_failed")
 
 
 def test_an_unreadable_inventory_still_names_its_source(db, control_plane, sleeper, tmp_path, monkeypatch):

@@ -39,6 +39,10 @@ def checkpoint_items(registry, owner, known, *, proof=False):
         if type(host_pid) is not int or host_pid <= 0 or type(birth) is not int or birth <= 0:
             raise ValueError('process checkpoint birth unavailable')
         if registry._detached_host_fate(host_pid, birth) != 'running':
+            if proof:
+                # Proven dead/reused (an unwatched exit): the proof reading omits it, so the caller's
+                # ``gone_processes`` retires it with that proof instead of a read error stalling forever.
+                continue
             raise ValueError('process checkpoint missing completion evidence')
         items.append({'kind': 'process', 'id': f'process:{pid}', 'state': 'running',
                       'label': (display_command(entry.get('command')).strip() or pid)[:120], 'at': 0.0})
