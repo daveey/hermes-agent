@@ -7,7 +7,7 @@ try:
 except ModuleNotFoundError as exc:  # a partial ``hermes update`` can leave the bootstrap unregistered
     if exc.name != "hermes_bootstrap" and not "hermes_bootstrap".startswith(f"{exc.name}."):
         raise  # the bootstrap exists but cannot load: skipping it would skip PM activation
-
+from hermes_cli._startup_fast import STARTUP_ARGV as _STARTUP_ARGV  # freeze before agent/plugin imports
 from hermes_cli.serve_producer_admission import supported_launch as _producer_launch
 _producer_launch('gateway')
 import asyncio

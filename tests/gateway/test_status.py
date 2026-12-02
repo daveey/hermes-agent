@@ -1820,7 +1820,9 @@ def test_pid_record_names_the_entry_point_under_an_inline_launcher(tmp_path, mon
     entry = types.SimpleNamespace(__file__="/opt/Hermes Agent/hermes-agent/hermes_cli/main.py")
     monkeypatch.setitem(status.sys.modules, "hermes_cli.main", entry)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(status.sys, "argv", ["-c", "gateway", "run"])
+    from hermes_cli import _startup_fast
+
+    monkeypatch.setattr(_startup_fast, "STARTUP_ARGV", ("-c", "gateway", "run"))
     record = status._build_pid_record()
     assert record["argv"] == [entry.__file__, "gateway", "run"]
     assert status._record_looks_like_gateway(record)

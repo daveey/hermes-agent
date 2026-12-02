@@ -778,15 +778,15 @@ def _record_matches_live_gateway_pid(
 
 
 def _record_argv() -> list[str]:
-    """``sys.argv`` with the inline-source placeholder replaced by the entry point this process runs.
-
+    """Frozen startup argv, normalizing the inline launcher's entry point.
+    Plugins using runpy must never replace this process's published identity.
     The published launcher script (``_launchers._launcher_script``: the POSIX ``bin/hermes`` shell
     launcher and the Windows ``.cmd``) imports ``hermes_cli.main`` inside ``python -I -c <script>``,
     so ``sys.argv`` is ``["-c", "gateway", "run"]`` — a record the argv matcher can never accept
-    once the live command line is unreadable (Windows/EACCES fallback in
-    ``_record_matches_live_gateway_pid``). Recording the module path follows runpy's ``alter_sys``
-    convention, which is what the ``--run-module`` and store-launcher forms already persist."""
-    argv = list(sys.argv)
+    once the live command line is unreadable. This follows runpy's ``alter_sys`` convention,
+    as do the ``--run-module`` and store-launcher forms."""
+    from hermes_cli._startup_fast import STARTUP_ARGV
+    argv = list(STARTUP_ARGV)
     entry = sys.modules.get("hermes_cli.main")
     if argv[:1] == ["-c"] and getattr(entry, "__file__", None):
         argv[0] = entry.__file__

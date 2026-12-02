@@ -27,6 +27,10 @@ from __future__ import annotations
 import os
 import sys
 
+# Capture before plugin discovery: runpy.run_path temporarily mutates sys.argv[0]
+# process-wide, even when it is executing in a different thread.
+STARTUP_ARGV = tuple(sys.argv)
+
 __all__ = [
     "active_profile_may_override_home",
     "container_mode_may_be_active",
