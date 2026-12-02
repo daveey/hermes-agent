@@ -87,10 +87,15 @@ def _runtime_cwd(func: str, *args: Any) -> None:
 
 
 def set_current_session_id(session_id: str) -> None:
-    """Synchronize ``HERMES_SESSION_ID`` across ContextVar and ``os.environ`` (tools read it
-    with an os.environ fallback).  Delegated subagent children (built in the parent process)
-    get ONLY the task-local write, or they would clobber the parent's id."""
+    """Publish task-local identity; only standalone runtimes also update the process env.
+
+    Once session contexts are engaged, this process multiplexes independent sessions (not
+    just delegated children). A helper's construction or compression must never overwrite
+    another turn's native-tool identity. Subprocesses receive the scoped value via the env bridge.
+    """
     _SESSION_ID.set(session_id)
+    if session_context_engaged():
+        return
     try:
         from agent.delegation_context import is_delegated_child_context
         if is_delegated_child_context():

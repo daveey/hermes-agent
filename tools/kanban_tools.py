@@ -367,7 +367,8 @@ def _worker_run_id(task_id: str) -> Optional[int]:
 
 def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Optional[dict]:
     """Add trusted worker session id metadata for this worker's own task."""
-    session_id = _own_task_env(task_id, "HERMES_SESSION_ID")
+    from gateway.session_context import get_session_env
+    session_id = get_session_env("HERMES_SESSION_ID", "") if os.environ.get("HERMES_KANBAN_TASK") == task_id else None
     return {**(metadata or {}), "worker_session_id": session_id} if session_id else metadata
 
 
