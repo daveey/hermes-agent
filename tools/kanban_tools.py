@@ -213,7 +213,7 @@ def _kanban_handler(tool_name: str, *, classify_rejections: bool = False) -> Cal
         @functools.wraps(fn)
         def wrapper(args: dict, **kw) -> str:
             from hermes_cli import aurora_kanban as _ak
-            if (_aurora_res := _ak.try_tool_dispatch(tool_name, args)) is not None:
+            if (_aurora_res := (_ak.try_tool_dispatch(tool_name, args, **kw) if kw else _ak.try_tool_dispatch(tool_name, args))) is not None:
                 return _aurora_res
             try:
                 # Reject typos before a handoff can succeed without its artifacts.

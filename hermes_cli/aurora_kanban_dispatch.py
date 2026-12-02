@@ -1071,6 +1071,7 @@ def try_tool_dispatch(
     *,
     client: AuroraKanbanClient | None = None,
     env: Mapping[str, str] | None = None,
+    **extra_kw: Any,
 ) -> str | None:
     """Route agent ``tools/kanban_tools.py`` calls directly to Aurora `:8780` when ``HERMES_AURORA_KANBAN=1``.
 
@@ -1089,6 +1090,51 @@ def try_tool_dispatch(
     default_tid = str(src_env.get("HERMES_CONTROL_PLANE_CARD_ID") or src_env.get("HERMES_KANBAN_TASK") or "").strip()
     tid = str(a.get("task_id") or a.get("id") or default_tid).strip()
     actor = str(a.get("author") or src_env.get("HERMES_PROFILE") or "agent").strip() or "agent"
+
+    if tool_name == "kanban_create":
+        origin_intent = extra_kw.get("origin_intent")
+        selfwork_intent = extra_kw.get("selfwork_intent")
+        if origin_intent is not None:
+            # Legacy SQLite origin-create / origin-bound selfwork-create cannot complete the
+            # SQLite origin_creation_intents -> origin-bind handshake under Aurora primary.
+            # Return a terminal no-write refusal so hermes-mail stops replaying instead of
+            # spawning duplicate Aurora cards every poll cycle.
+            return json.dumps({
+                "ok": False,
+                "created": False,
+                "status": "rejected",
+                "code": "origin_aurora_primary_retired",
+                "handoff_complete": False,
+                "error": (
+                    "Legacy SQLite origin/selfwork courier is retired under Aurora primary; "
+                    "create cards directly via Aurora."
+                ),
+            })
+        if isinstance(selfwork_intent, Mapping):
+            req_id = str(selfwork_intent.get("request_id") or "").strip()
+            if req_id and not a.get("idempotency_key"):
+                a["idempotency_key"] = req_id
+            sender = str(selfwork_intent.get("sender") or "").strip()
+            if sender and not a.get("created_by"):
+                a["created_by"] = sender
+            try:
+                raw_out = handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, src_env=src_env)
+            except ak.AuroraKanbanError as exc:
+                return json.dumps({"ok": False, "source": "aurora", "error": str(exc), "status": exc.status})
+            try:
+                parsed = json.loads(raw_out)
+            except ValueError:
+                return raw_out
+            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("task_id"):
+                parsed["created"] = True
+                parsed["disposition"] = "create"
+                parsed["ownership_pending"] = False
+                parsed["code"] = "self_work_accepted"
+                parsed["handoff_complete"] = True
+                if req_id:
+                    parsed["request_id"] = req_id
+                return json.dumps(parsed)
+            return raw_out
 
     try:
         return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, src_env=src_env)

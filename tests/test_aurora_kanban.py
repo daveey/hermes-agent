@@ -1757,3 +1757,101 @@ def test_cli_schedule_invalid_awaiting_exits_nonzero_without_writing(monkeypatch
     args = Namespace(task_id="t_park_2", reason="x", awaiting="bogus:x", json=True)
     assert disp.try_cli_dispatch("schedule", args, client=fc) != 0
     assert not calls
+
+
+def test_tool_create_origin_intent_returns_terminal_rejection_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import aurora_kanban_dispatch as disp
+    from hermes_cli import kanban_origin_owner as koo
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    fc, calls = _recording_client()
+    raw = disp.try_tool_dispatch(
+        "kanban_create",
+        {"title": "Duplicate helper", "body": "x", "board": "default"},
+        client=fc,
+        origin_intent={"request_id": "sw-test-origin-1", "origin": {"gateway": "macbook"}},
+    )
+    assert raw is not None
+    assert not calls  # zero POST /v1/cards writes
+    res = json.loads(raw)
+    assert res["ok"] is False
+    assert res["created"] is False
+    assert res["status"] == "rejected"
+    assert res["code"] == "origin_aurora_primary_retired"
+    assert res["handoff_complete"] is False
+    # Verify kanban_origin_owner._dispatch_result preserves terminal rejection so hermes-mail stops retrying
+    dispatched = koo._dispatch_result(raw)
+    assert dispatched["status"] == "rejected"
+    assert dispatched["handoff_complete"] is False
+
+
+def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import aurora_kanban_dispatch as disp
+    from hermes_cli import kanban_selfwork_producer as ksp
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    fc, calls = _recording_client()
+    raw = disp.try_tool_dispatch(
+        "kanban_create",
+        {"title": "Bare selfwork card", "body": "body", "board": "default"},
+        client=fc,
+        selfwork_intent={"request_id": "sw-bare-123", "sender": "gw:macbook"},
+    )
+    assert raw is not None
+    post = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/cards")
+    assert post[2]["idempotency_key"] == "sw-bare-123"
+    assert post[2]["created_by"] == "gw:macbook"
+    res = json.loads(raw)
+    assert res["ok"] is True
+    assert res["created"] is True
+    assert res["disposition"] == "create"
+    assert res["ownership_pending"] is False
+    assert res["code"] == "self_work_accepted"
+    assert res["handoff_complete"] is True
+    assert res["request_id"] == "sw-bare-123"
+    assert res["task_id"]
+
+    # Also verify idempotent replay (Aurora returns created=False) still satisfies producer receipt()
+    fc_replay, _ = _recording_client()
+    orig_req = fc_replay._request
+
+    def _replay_req(method: str, path: str, body=None, **kwargs):
+        out = orig_req(method, path, body=body, **kwargs)
+        if method == "POST" and path == "/v1/cards":
+            out = {**out, "created": False}
+        return out
+
+    fc_replay._request = _replay_req  # type: ignore[method-assign]
+    raw_replay = disp.try_tool_dispatch(
+        "kanban_create",
+        {"title": "Bare selfwork card", "body": "body", "board": "default"},
+        client=fc_replay,
+        selfwork_intent={"request_id": "sw-bare-123", "sender": "gw:macbook"},
+    )
+    assert raw_replay is not None
+    replay_res = json.loads(raw_replay)
+    assert replay_res["created"] is True
+    assert replay_res["disposition"] == "create"
+    assert replay_res["ownership_pending"] is False
+    frozen = {
+        "request_id": "sw-bare-123",
+        "home": {"gateway": "hub", "profile": "default", "board": "default"},
+        "body": {"create": {"title": "Bare selfwork card", "body": "body", "board": "default"}},
+    }
+    envelope = {
+        "id": "sw-bare-123",
+        "to_gw": "hub",
+        "coll": "tasks",
+        "key": "default/default",
+        "action": "selfwork-create",
+        "args": frozen["body"],
+    }
+    row = {
+        "body": json.dumps(envelope),
+        "state": "done",
+        "result": json.dumps(replay_res),
+    }
+    rec = ksp.receipt(frozen, row)
+    assert rec["status"] == "completed"
+    assert rec["disposition"] == "create"
+    assert rec["owner"]["task_id"] == replay_res["task_id"]
