@@ -18,7 +18,8 @@ def _install_api(monkeypatch, rows, *, appends=()):
 
     # Explicit supported client signature: there is no before_id/snapshot cursor.
     def get_messages(session_id, *, profile_name, limit, offset, order,
-                     after_id, channel, include_ancestors):
+                     after_id, channel, include_ancestors,
+                     include_inactive=False, include_compacted=False):
         assert len(calls) < 100, "pagination failed to finish"
         calls.append(dict(limit=limit, offset=offset, order=order, after_id=after_id))
         if len(calls) > 1 and len(calls) - 2 < len(appends):

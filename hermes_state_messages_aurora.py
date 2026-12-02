@@ -200,7 +200,9 @@ class SessionMessagesAuroraMixin:
                 if not m.get("message_uid"):
                     stamp_message_uid(m)
                 self._stamp_tool_call_uids(m, _parse_tool_calls(m.get("tool_calls")), tool_index)
-                primary_append_message(session_id, **_aurora_message_kwargs(m, profile_name=prof))
+                new_id = primary_append_message(session_id, **_aurora_message_kwargs(m, profile_name=prof))
+                if type(new_id) is int and new_id > 0:
+                    m["_row_id"] = new_id
                 count += 1
             return count
         if chunk_rows is not None and len(messages) > chunk_rows:
@@ -294,6 +296,31 @@ class SessionMessagesAuroraMixin:
             return None
         return super().get_message_role(session_id, row_id)
 
+    def archive_and_compact(
+        self, session_id: str, compacted_messages: list[dict[str, Any]],
+        model_config_patch: Optional[dict[str, Any]] = None, watermark: Optional[int] = None,
+        lock_holder: Optional[str] = None, tail_count: int = 0,
+        carried_messages: Optional[list[dict[str, Any]]] = None,
+        covered_ids: Optional[list[int]] = None,
+        unresolved_held: Optional[list[dict[str, Any]]] = None,
+        held_for_cas: Optional[list[dict[str, Any]]] = None,
+    ) -> int:
+        if getattr(self, "_aurora_primary", False):
+            from hermes_state_compact_aurora import archive_and_compact_aurora
+            return archive_and_compact_aurora(
+                self, session_id, compacted_messages,
+                model_config_patch=model_config_patch, watermark=watermark,
+                lock_holder=lock_holder, tail_count=tail_count,
+                carried_messages=carried_messages, covered_ids=covered_ids,
+                unresolved_held=unresolved_held, held_for_cas=held_for_cas,
+            )
+        return super().archive_and_compact(
+            session_id, compacted_messages, model_config_patch=model_config_patch,
+            watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
+            carried_messages=carried_messages, covered_ids=covered_ids,
+            unresolved_held=unresolved_held, held_for_cas=held_for_cas,
+        )
+
     def replace_messages(
         self, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
         archive_dropped: bool = False, reject_active_turn_lease: bool = False,
@@ -379,10 +406,16 @@ class SessionMessagesAuroraMixin:
                 # Prefix scans must not issue one HTTP request per skipped visible row.
                 if visible_to_skip:
                     page_limit = 500
+                vis_kwargs: dict[str, bool] = {}
+                if include_inactive:
+                    vis_kwargs["include_inactive"] = True
+                if include_compacted:
+                    vis_kwargs["include_compacted"] = True
                 res = aurora_sessions.get_messages(
                     session_id, profile_name=self._aurora_profile_name(), limit=page_limit,
                     offset=page_offset, order="latest" if latest else "oldest",
                     after_id=cursor, channel="all", include_ancestors=include_ancestors,
+                    **vis_kwargs,
                 )
                 batch = list(res["messages"]) if res else []
                 candidates = batch
@@ -524,6 +557,11 @@ class SessionMessagesAuroraMixin:
         offset = 0
         page_limit = 2000
         while True:
+            conv_vis: dict[str, bool] = {}
+            if with_compacted:
+                conv_vis["include_compacted"] = True
+            elif not only_active:
+                conv_vis["include_inactive"] = True
             data = aurora_mod.get_messages(
                 sid,
                 profile_name=self._aurora_profile_name(),
@@ -531,6 +569,7 @@ class SessionMessagesAuroraMixin:
                 offset=offset,
                 order="oldest",
                 include_ancestors=False,
+                **conv_vis,
             )
             if not data:
                 break

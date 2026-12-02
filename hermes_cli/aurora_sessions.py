@@ -763,6 +763,8 @@ def get_messages(
     after_id: Optional[int] = None,
     channel: str = "all",
     include_ancestors: bool = True,
+    include_inactive: bool = False,
+    include_compacted: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Fetch messages for a session from Aurora. Returns None if session does not exist."""
     params: dict[str, Any] = {
@@ -771,6 +773,8 @@ def get_messages(
         "offset": max(0, int(offset)),
         "order": "latest" if order == "latest" else "oldest",
         "include_ancestors": str(bool(include_ancestors)).lower(),
+        "include_inactive": str(bool(include_inactive)).lower(),
+        "include_compacted": str(bool(include_compacted)).lower(),
     }
     if after_id is not None:
         params["after_id"] = int(after_id)

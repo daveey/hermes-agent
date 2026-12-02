@@ -1147,6 +1147,7 @@ async def get_session_messages(
                 order="latest" if latest_page else "oldest",
                 channel="all",
                 include_ancestors=True,
+                include_compacted=include_compacted if isinstance(include_compacted, bool) else False,
             )
         except aurora_sessions.AuroraSessionsError as exc:
             _log.warning("GET /api/sessions/%s/messages Aurora read failed, falling back to SQLite: %s", session_id, exc)
