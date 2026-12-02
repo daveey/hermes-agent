@@ -79,6 +79,24 @@
       }
     },
     {
+      "name": "aurora.connection",
+      "summary": "Resolved Aurora control-plane base URL and bearer token for the focused profile, or null when unconfigured.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ProfileParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AuroraConnectionResult"
+        }
+      }
+    },
+    {
       "name": "billing.auto_reload",
       "summary": "Enable/disable auto top-up with its threshold and reload amount (billing:manage).",
       "params": [
@@ -6031,6 +6049,52 @@
           "attached"
         ],
         "title": "AttachedImageResult",
+        "type": "object"
+      },
+      "AuroraConnection": {
+        "additionalProperties": false,
+        "description": "``base_url`` has no trailing slash. ``token`` is null when the control plane takes no bearer.",
+        "properties": {
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token"
+          }
+        },
+        "required": [
+          "base_url"
+        ],
+        "title": "AuroraConnection",
+        "type": "object"
+      },
+      "AuroraConnectionResult": {
+        "additionalProperties": false,
+        "description": "``connection`` is null when no Aurora control plane is configured for the profile.",
+        "properties": {
+          "connection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuroraConnection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "AuroraConnectionResult",
         "type": "object"
       },
       "AutoContinue": {

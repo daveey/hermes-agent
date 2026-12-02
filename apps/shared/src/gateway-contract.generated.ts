@@ -7,6 +7,15 @@
 export interface ProfileParams {
   profile?: string | null
 }
+/** ``connection`` is null when no Aurora control plane is configured for the profile. */
+export interface AuroraConnectionResult {
+  connection?: AuroraConnection | null
+}
+/** ``base_url`` has no trailing slash. ``token`` is null when the control plane takes no bearer. */
+export interface AuroraConnection {
+  base_url: string
+  token?: string | null
+}
 /** ``_serialize_usage_model`` — also embedded as ``usage`` in the billing / subscription states, where the fail-open form is a bare ``{available: false}`` (no ``ok``). */
 export interface UsageModel {
   ok?: boolean | null
@@ -6560,6 +6569,8 @@ export interface RpcMethods {
   'approval.received': { params: ApprovalReceivedParams; result: ApprovalReceivedResult }
   /** Deliver the user's decision on a dangerous command (falls back to durable identity on a stale sid). */
   'approval.respond': { params: ApprovalRespondParams; result: ApprovalRespondResult }
+  /** Resolved Aurora control-plane base URL and bearer token for the focused profile, or null when unconfigured. */
+  'aurora.connection': { params: ProfileParams; result: AuroraConnectionResult }
   /** Enable/disable auto top-up with its threshold and reload amount (billing:manage). */
   'billing.auto_reload': { params: BillingAutoReloadParams; result: BillingMutationResult }
   /** Start a one-off top-up charge (billing:manage, idempotent). */
@@ -7094,6 +7105,7 @@ export const RPC_METHODS = [
   'approval.pending',
   'approval.received',
   'approval.respond',
+  'aurora.connection',
   'billing.auto_reload',
   'billing.charge',
   'billing.charge_status',

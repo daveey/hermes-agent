@@ -119,6 +119,7 @@ import { $workspaceIsPage, WORKSPACE_PAGE_HEADER_AREA } from '../routes'
 import { Butterbar } from '../shell/butterbar'
 import { TermsButterbar } from '../shell/terms-butterbar'
 
+import { AuroraWorkspace } from './aurora-workspace'
 import { BASIC_TREE, DEFAULT_TREE, registerLayoutPresets } from './layout-presets'
 import { bindLayoutSides } from './layout-sides'
 import { FilesPane, LogsPane, ReviewPaneContent } from './panes'
@@ -151,7 +152,9 @@ import { WorkspacePageHeaderHostContext } from './workspace-page-header'
 // WORKSPACE_PAGE_HEADER_AREA; route tiles and the HUD render outside it.
 const renderWorkspacePane = () => (
   <WorkspacePageHeaderHostContext.Provider value={true}>
-    <WiredPane part="chatRoutes" />
+    <AuroraWorkspace>
+      <WiredPane part="chatRoutes" />
+    </AuroraWorkspace>
   </WorkspacePageHeaderHostContext.Provider>
 )
 
