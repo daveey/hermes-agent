@@ -29,6 +29,7 @@ async function cachedCompilerPass(command: string) {
   })
 }
 
+import { execFileSync } from 'child_process'
 import fs from 'fs'
 import { createRequire } from 'module'
 import path from 'path'
@@ -135,8 +136,34 @@ const emojibaseAssets = () => ({
   }
 })
 
+function resolveBuildGitBranch(): string | null {
+  const fromEnv = (process.env.HERMES_BUILD_GIT_BRANCH ?? '').trim()
+
+  if (fromEnv && fromEnv !== 'HEAD') {
+    return fromEnv
+  }
+
+  try {
+    const out = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: __dirname,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000
+    }).trim()
+
+    return out && out !== 'HEAD' ? out : null
+  } catch {
+    return null
+  }
+}
+
+const buildGitBranch = resolveBuildGitBranch()
+
 export default defineConfig(({ command }) => ({
   base: './',
+  define: {
+    __HERMES_BUILD_GIT_BRANCH__: JSON.stringify(buildGitBranch)
+  },
   plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets()],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by

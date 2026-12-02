@@ -364,8 +364,13 @@ def route_retired_params(session_key, entry_json, now):
 def route_retired(db, session_key, entry_json):
     """A routing save (or the legacy sessions.json import) must skip this entry."""
     with db._read_ctx() as conn:
-        return bool(conn.execute('SELECT ' + ROUTE_RETIRED_SQL,
-                                 route_retired_params(session_key, entry_json, time.time())).fetchone()[0])
+        row = conn.execute(
+            'SELECT ' + ROUTE_RETIRED_SQL,
+            route_retired_params(session_key, entry_json, time.time()),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("route_retired query returned no row")
+        return bool(row[0])
 
 
 def expiring_retirements(db, session_ids):

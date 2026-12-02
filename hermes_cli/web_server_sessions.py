@@ -14,6 +14,40 @@ from hermes_state_common import _RESET_CHILD_SQL, _sql_json_extract
 # Same logger the code used before extraction (record parity).
 _log = logging.getLogger("hermes_cli.web_server")
 
+# Deduplicate repeated ``behind SCHEMA_SQL`` warnings per (db_path, drift) so a
+# polling dashboard does not flood errors.log when an owned legacy state.db lags
+# SCHEMA_SQL; cleared once a subsequent read on that path succeeds.
+_WARNED_SCHEMA_DRIFT_LOCK = threading.Lock()
+_WARNED_SCHEMA_DRIFT: set[tuple[str, str]] = set()
+_WARNED_SCHEMA_DRIFT_MAX = 256
+
+
+def _warn_schema_drift_once(db_path: Path, drift: BaseException) -> None:
+    key = (str(db_path), str(drift))
+    with _WARNED_SCHEMA_DRIFT_LOCK:
+        first = key not in _WARNED_SCHEMA_DRIFT
+        if first:
+            if len(_WARNED_SCHEMA_DRIFT) >= _WARNED_SCHEMA_DRIFT_MAX:
+                _WARNED_SCHEMA_DRIFT.clear()
+            _WARNED_SCHEMA_DRIFT.add(key)
+    if first:
+        _log.warning(
+            "session store at %s is behind SCHEMA_SQL: %s (suppressing duplicate warnings until resolved)",
+            db_path,
+            drift,
+        )
+    else:
+        _log.debug("session store at %s still behind SCHEMA_SQL: %s", db_path, drift)
+
+
+def _clear_schema_drift_warning(db_path: Path) -> None:
+    prefix = str(db_path)
+    with _WARNED_SCHEMA_DRIFT_LOCK:
+        if _WARNED_SCHEMA_DRIFT:
+            _WARNED_SCHEMA_DRIFT.difference_update(
+                [k for k in _WARNED_SCHEMA_DRIFT if k[0] == prefix]
+            )
+
 _DESCENDANTS_SQL = f"""
             WITH RECURSIVE descendants(id, parent_session_id, started_at) AS (
                 SELECT id, parent_session_id, started_at FROM sessions WHERE id = ?
@@ -437,7 +471,9 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
 
     try:
         try:
-            return _open_probed()
+            db = _open_probed()
+            _clear_schema_drift_warning(db_path)
+            return db
         except sqlite3.OperationalError as exc:
             # A missing declared table/column is upgrade drift, not corruption (#140315): catch
             # an unowned store up once under its runtime lock, refuse by name when a gateway
@@ -447,9 +483,11 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
             try:
                 reconcile_drift_for_browse(db_path)
             except DeclarativeDriftError as drift:
-                _log.warning("session store at %s is behind SCHEMA_SQL: %s", db_path, drift)
+                _warn_schema_drift_once(db_path, drift)
                 raise HTTPException(status_code=503, detail=str(drift)) from exc
-            return _open_probed()
+            db = _open_probed()
+            _clear_schema_drift_warning(db_path)
+            return db
     except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:
         from hermes_state_errors import is_malformed_db_error
         if isinstance(exc, sqlite3.DatabaseError) and is_malformed_db_error(exc):

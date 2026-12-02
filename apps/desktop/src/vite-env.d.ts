@@ -1,5 +1,8 @@
 /// <reference types="vite/client" />
 
+// Injected by Vite at build time for the Desktop/Hub version handshake.
+declare const __HERMES_BUILD_GIT_BRANCH__: string | null | undefined
+
 // @novnc/novnc ships no typings (its export is core/rfb.js); the surface the Bot Screen pane uses.
 // Declared here because `apps/desktop/src/**/*.d.ts` is gitignored except for the allowlisted files,
 // and an ambient `declare module` only works in a script-scoped (import-free) declaration file.

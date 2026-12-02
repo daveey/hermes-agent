@@ -440,30 +440,78 @@ class SessionPersistenceMixin:
         retired = 0
         if not sessions_file.exists():
             return retired
+        _MAX_INVALID_WARNINGS = 5
+        warned_keys: set[tuple[str, str]] = getattr(self, "_warned_invalid_session_entries", None)
+        if warned_keys is None:
+            warned_keys = set()
+            self._warned_invalid_session_entries = warned_keys
         try:
             with open(sessions_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                logger.warning(
+                    "Skipping invalid sessions.json at %s: expected JSON object, got %s",
+                    sessions_file, type(data).__name__,
+                )
+                return retired
             imported = 0
+            invalid_warned = 0
+            invalid_suppressed = 0
+            db = self._routing_db
+            route_retired = None
+            if db is not None:
+                from hermes_state_mutation_retirement import route_retired
+
+            def _warn_invalid(entry_key: str, reason: str) -> None:
+                nonlocal invalid_warned, invalid_suppressed
+                dedup_key = (entry_key, reason)
+                if dedup_key in warned_keys:
+                    return
+                warned_keys.add(dedup_key)
+                if invalid_warned < _MAX_INVALID_WARNINGS:
+                    logger.warning("Skipping invalid session entry %r: %s", entry_key, reason)
+                    invalid_warned += 1
+                else:
+                    invalid_suppressed += 1
+
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
                 if key.startswith("_") or key in self._entries:
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
-                    logger.warning(
-                        "Skipping invalid session entry %r: expected dict, got %s", key,
-                        type(entry_data).__name__)
+                    _warn_invalid(key, f"expected dict, got {type(entry_data).__name__}")
                     continue
+                session_id = entry_data.get("session_id")
+                if not isinstance(session_id, str) or not session_id:
+                    _warn_invalid(key, "missing or non-string 'session_id'")
+                    continue
+                if db is not None and route_retired is not None:
+                    try:
+                        if route_retired(db, key, json.dumps({"session_id": session_id})):
+                            retired += 1
+                            continue
+                    except Exception as exc:
+                        # Fail closed: never import unverified legacy routes when the retirement
+                        # fence cannot be verified, and never misclassify a DB/cursor error as
+                        # thousands of corrupt sessions.json entries.
+                        logger.warning(
+                            "gateway.session: route_retired check failed during legacy sessions.json "
+                            "import (%s); aborting remaining legacy import to preserve deletion fences",
+                            exc,
+                            exc_info=True,
+                        )
+                        break
                 try:
-                    from hermes_state_mutation_retirement import route_retired
-                    db = self._routing_db
-                    if db is not None and route_retired(db, key, json.dumps(
-                            {'session_id': entry_data['session_id']})):
-                        retired += 1
-                        continue
                     self._entries[key] = SessionEntry.from_dict(entry_data)
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
-                    logger.warning("Skipping invalid session entry %r: %s", key, e)
+                    _warn_invalid(key, str(e))
+            if invalid_suppressed:
+                logger.warning(
+                    "gateway.session: skipped %d additional invalid session entr%s in %s "
+                    "(suppressed to avoid log spam)",
+                    invalid_suppressed, "y" if invalid_suppressed == 1 else "ies", sessions_file,
+                )
             if imported and db_had_entries:
                 logger.info(
                     "gateway.session: imported %d legacy sessions.json entr%s missing from "

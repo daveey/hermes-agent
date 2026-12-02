@@ -34,6 +34,7 @@ import {
 } from '@/components/pane-shell/tree/store'
 import { $workspaceOwnerLabels, workspaceOwnerTitle } from '@/components/pane-shell/workspace-scope'
 import { SidebarProvider } from '@/components/ui/sidebar'
+import { VersionMismatchBanner } from '@/components/version-mismatch-banner'
 import { discoverBundledPlugins } from '@/contrib/plugins'
 import { Slot } from '@/contrib/react/slot'
 import { registry } from '@/contrib/registry'
@@ -841,6 +842,7 @@ export function ContribController() {
               renders nothing while none are registered. */}
           <Butterbar />
           <TermsButterbar />
+          <VersionMismatchBanner />
           {statusbarVisible && <WiredPane part="statusbar" />}
         </div>
       </ContribWiring>

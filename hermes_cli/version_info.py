@@ -24,6 +24,11 @@ from hermes_cli.steward import UPDATE_MECHANISMS
 from hermes_cli.update_channel import STABLE_TAG_RE
 from hermes_cli._startup_fast import project_root_str
 
+# Desktop ↔ Backend HTTP/API compatibility protocol version. Bump whenever
+# incompatible route shapes, endpoint removals, or auth/session contract changes
+# require Desktop and Hub to be synced/rebuilt together.
+API_PROTOCOL_VERSION = 2
+
 
 @dataclass(frozen=True)
 class VersionInfo:
