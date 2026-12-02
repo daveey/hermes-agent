@@ -269,12 +269,13 @@ def project(facts: dict, *, now: int, frozen: bool = False) -> dict:
         row['instruction'] = f"{row.get('instruction') or ''} Private hold: {facts['private_hold']}".strip()
         row['evidence_state'] = 'unknown'
     elif (not deadline and not invalid_creation and not row['blocker']
-          and row['owner']['kind'] == 'assignee' and row['owner'].get('refs')
+          and row['owner']['kind'] in ('assignee', 'owning_session') and row['owner'].get('refs')
           and ((task['status'] in ('ready', 'running') and row['action'] == 'execute_current_scope')
                or (task['status'] == 'review' and row['action'] == 'review_current_scope'
                    and facts.get('review_dispatch') is True))):
         # A runnable card (queued for admission, a live executor, or queued for a reviewer the board dispatches)
-        # is not an administrative wait: it needs no deadline. `review_dispatch` defaults to not established, and a
+        # is not an administrative wait: it needs no deadline. Aurora's owning session is an accountable owner
+        # just like an assignee; neither implies eligibility. `review_dispatch` defaults to not established, and a
         # review row then keeps its missing deadline. UNKNOWN eligibility and every hold above still show, and an
         # exact confirmed contract deadline still composes onto it (kanban_actionability_confirmed).
         row['escalation']['state'] = 'not_required'

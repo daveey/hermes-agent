@@ -125,6 +125,33 @@ def test_report_covers_every_aurora_nonterminal_card_with_explicit_fields(adapte
     assert 'escalation_deadline_missing' in rows['t_b']['violations']
 
 
+@pytest.mark.parametrize('status', ['ready', 'running'])
+def test_session_owned_executor_is_not_an_administrative_wait(adapter, status):
+    client = FakeClient([card('t_session', status, assignee=None, owning_session_id='sess-1',
+                              current_run_id='r1', lease_owner='worker', lease_expires_at=NOW + 60)])
+    row = aurora.report(client, now=NOW)['rows'][0]
+    assert row['owner'] == {'kind': 'owning_session', 'refs': ['sess-1']}
+    assert row['action'] == 'execute_current_scope'
+    assert row['violations'] == []
+    assert row['summary']['deadline'] == 'not_required'
+    assert row['escalation']['at'] is None
+    assert row['evidence_state'] == 'unknown'  # no admission or process-liveness assertion
+
+
+@pytest.mark.parametrize('missing', [
+    {'current_run_id': None}, {'lease_owner': None}, {'lease_expires_at': NOW},
+    {'lease_expires_at': None}, {'lease_expires_at': 'malformed'},
+])
+def test_session_owned_running_card_still_needs_a_current_lease(adapter, missing):
+    payload = card('t_session', 'running', assignee=None, owning_session_id='sess-1',
+                   current_run_id='r1', lease_owner='worker', lease_expires_at=NOW + 60)
+    payload.update(missing)
+    row = aurora.report(FakeClient([payload]), now=NOW)['rows'][0]
+    assert 'running_without_current_run' in row['violations']
+    assert 'escalation_deadline_missing' in row['violations']
+    assert row['escalation']['state'] == 'unavailable'
+
+
 def test_expired_lease_running_card_is_flagged_not_live(adapter):
     client = FakeClient([card('t_a', 'running', current_run_id='r1', lease_owner='w',
                               lease_expires_at='2020-01-01T00:00:00Z')])

@@ -7,8 +7,10 @@ from hermes_cli.kanban_actionability import project
 
 
 @pytest.mark.parametrize('status', ['ready', 'running'])
-def test_unblocked_executor_does_not_require_administrative_deadline(status):
+@pytest.mark.parametrize('owner_kind', ['assignee', 'owning_session'])
+def test_unblocked_executor_does_not_require_administrative_deadline(status, owner_kind):
     facts = {'task': {'id': 'executor', 'status': status, 'assignee': 'default'},
+             'administrative_owner': {'kind': owner_kind, 'refs': ['owner']},
              'run': {'status': 'running', 'ended_at': None}, 'run_evidence_known': True}
     row = project(facts, now=1000)
     assert row['action'] == 'execute_current_scope'
@@ -19,6 +21,7 @@ def test_unblocked_executor_does_not_require_administrative_deadline(status):
     assert 'escalation_deadline_missing' not in row['violations']
 
 
+@pytest.mark.parametrize('owner_kind', ['assignee', 'owning_session'])
 @pytest.mark.parametrize('status', ['ready', 'running'])
 @pytest.mark.parametrize('restriction', [
     {'stop': {'cause': 'scope_stopped'}},
@@ -27,8 +30,9 @@ def test_unblocked_executor_does_not_require_administrative_deadline(status):
     {'dependencies': [{'task_id': 'parent', 'status': 'todo', 'trigger': 'Parent completes'}]},
     {'lane_hold': True},
 ])
-def test_executor_status_cannot_hide_an_administrative_wait(status, restriction):
+def test_executor_status_cannot_hide_an_administrative_wait(status, restriction, owner_kind):
     facts = {'task': {'id': 'executor', 'status': status, 'assignee': 'default'},
+             'administrative_owner': {'kind': owner_kind, 'refs': ['owner']},
              'run': {'status': 'running', 'ended_at': None}, 'run_evidence_known': True,
              **restriction}
     row = project(facts, now=1000)
@@ -49,17 +53,56 @@ def test_executor_exemption_preserves_unresolved_custody(extra, violation):
     assert row['escalation']['state'] == 'unavailable'
 
 
+@pytest.mark.parametrize('owner_kind', ['assignee', 'owning_session'])
 @pytest.mark.parametrize('status', ['todo', 'blocked', 'scheduled', 'triage'])
-def test_other_nonterminal_states_still_require_deadlines(status):
-    row = project({'task': {'id': 'waiting', 'status': status, 'assignee': 'default'}}, now=1000)
+def test_other_nonterminal_states_still_require_deadlines(status, owner_kind):
+    row = project({'task': {'id': 'waiting', 'status': status, 'assignee': 'default'},
+                   'administrative_owner': {'kind': owner_kind, 'refs': ['owner']}}, now=1000)
     assert 'escalation_deadline_missing' in row['violations']
 
 
-def test_existing_deadline_is_not_erased():
+@pytest.mark.parametrize('owner_kind,refs', [
+    ('owning_session', []), ('unknown', ['session']), ('unavailable', ['session']),
+    ('project_inbox', ['session']),
+])
+def test_unrecognized_or_empty_owner_is_not_exempt(owner_kind, refs):
+    row = project({'task': {'id': 'executor', 'status': 'ready'},
+                   'administrative_owner': {'kind': owner_kind, 'refs': refs}}, now=1000)
+    assert 'escalation_deadline_missing' in row['violations']
+
+
+@pytest.mark.parametrize('restriction,violation', [
+    ({'stop': {'cause': 'safety_refusal'}}, 'escalation_deadline_missing'),
+    ({'private_hold': 'held'}, 'private_hold'),
+    ({'invalid_creation_intent': True}, 'creation_intent_invalid'),
+    ({'pending_command': {'request_uid': 'pending'}}, 'escalation_deadline_missing'),
+])
+def test_session_owner_cannot_hide_unresolved_custody(restriction, violation):
+    row = project({'task': {'id': 'executor', 'status': 'running'},
+                   'administrative_owner': {'kind': 'owning_session', 'refs': ['session']},
+                   'run': {'status': 'running', 'ended_at': None}, **restriction}, now=1000)
+    assert violation in row['violations']
+    assert row['escalation']['state'] == 'unavailable'
+
+
+@pytest.mark.parametrize('owner_kind', ['assignee', 'owning_session'])
+def test_existing_deadline_is_not_erased(owner_kind):
     row = project({'task': {'id': 'executor', 'status': 'ready', 'assignee': 'default'},
+                   'administrative_owner': {'kind': owner_kind, 'refs': ['owner']},
                    'deadline_at': 2000}, now=1000)
     assert row['escalation']['at'] == 2000
     assert row['escalation']['state'] == 'pending'
+
+
+@pytest.mark.parametrize('dispatch', [True, False, None])
+def test_session_review_requires_normal_review_dispatch(dispatch):
+    row = project({'task': {'id': 'review', 'status': 'review'},
+                   'administrative_owner': {'kind': 'owning_session', 'refs': ['session']},
+                   'review_dispatch': dispatch}, now=1000)
+    assert row['action'] == 'review_current_scope'
+    assert row['evidence_state'] == 'unknown'
+    assert ('escalation_deadline_missing' in row['violations']) is (dispatch is not True)
+    assert row['escalation']['state'] == ('not_required' if dispatch is True else 'unavailable')
 
 
 def test_missing_run_is_not_exempted():
