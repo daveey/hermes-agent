@@ -1453,10 +1453,17 @@ def test_pytest_guard_blocks_live_aurora_env_and_prod_port(monkeypatch, tmp_path
     monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
 
-    # Never fall back to ~/.hermes/aurora-cp.env inside pytest (unset or explicit ~/.hermes)
+    # Never fall back to ~/.hermes/aurora-cp.env inside pytest (unset, "~/.hermes", or explicit ~/.hermes)
+    assert ak._load_aurora_env_file() == {}
+    monkeypatch.setenv("HERMES_HOME", "~/.hermes")
     assert ak._load_aurora_env_file() == {}
     monkeypatch.setenv("HERMES_HOME", str(_Path.home() / ".hermes"))
     assert ak._load_aurora_env_file() == {}
+
+    # Guard also recognizes PYTEST_VERSION and HERMES_TEST_ISOLATION markers
+    assert ak._pytest_live_aurora_blocked({"PYTEST_VERSION": "8.0"}) is True
+    assert ak._pytest_live_aurora_blocked({"HERMES_TEST_ISOLATION": "1"}) is True
+    assert ak._pytest_live_aurora_blocked({}) is False
 
     # Temp HERMES_HOME with its own test aurora-cp.env IS allowed
     (tmp_path / "aurora-cp.env").write_text("HERMES_CP_API_TOKEN=test-isolated\n", encoding="utf-8")

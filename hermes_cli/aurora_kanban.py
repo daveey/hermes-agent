@@ -30,6 +30,11 @@ import urllib.request
 
 _log = logging.getLogger(__name__)
 
+from hermes_cli.aurora_pytest_guard import (
+    env_files_allowed_under_pytest as _env_files_allowed_under_pytest,
+    is_live_control_plane_url as _is_live_control_plane_url,
+    pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
+)
 from hermes_cli.aurora_read_cache import (
     BoundedTTLCache,
     SingleFlightTTLCache,
@@ -160,55 +165,16 @@ class AuroraKanbanError(RuntimeError):
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 
 
-def _pytest_live_aurora_blocked(env: Mapping[str, str] | None = None) -> bool:
-    """Return True inside pytest unless ``HERMES_AURORA_ALLOW_IN_PYTEST=1``."""
-    src = os.environ if env is None else env
-    if not src.get("PYTEST_CURRENT_TEST"):
-        return False
-    return str(src.get("HERMES_AURORA_ALLOW_IN_PYTEST") or "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
-def _is_live_control_plane_url(base_url: str) -> bool:
-    """Return True when *base_url* targets the live production CP (port 8780, non-loopback, or malformed)."""
-    try:
-        parsed = urllib.parse.urlparse(base_url)
-        host = (parsed.hostname or "").strip().lower()
-        port = parsed.port
-    except ValueError:
-        return True
-    if not host:
-        return True
-    is_loopback = host in ("127.0.0.1", "localhost", "::1")
-    if not is_loopback:
-        return True
-    return port in (None, 8780)
-
-
 def _load_aurora_env_file() -> dict[str, str]:
     """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime)."""
     default_home = Path.home() / ".hermes"  # health: allow HX001 -- standalone stdlib fallback when HERMES_HOME is unset
     raw_home = (os.environ.get("HERMES_HOME") or "").strip()
     if _pytest_live_aurora_blocked():
-        if not raw_home:
+        if not _env_files_allowed_under_pytest(raw_home, default_home, filenames=("aurora-cp.env",)):
             return {}
-        default_abs = Path(os.path.abspath(str(default_home)))
-        if Path(os.path.abspath(raw_home)) == default_abs:
-            return {}
-        try:
-            if Path(raw_home).resolve() == default_abs:
-                return {}
-            candidate_env = Path(raw_home) / "aurora-cp.env"
-            if candidate_env.exists() and candidate_env.resolve() == (default_abs / "aurora-cp.env"):
-                return {}
-        except OSError:
-            return {}
-    hermes_home = raw_home or str(default_home)
-    env_path = Path(hermes_home) / "aurora-cp.env"
+        env_path = Path(os.path.abspath(os.path.expanduser(raw_home))) / "aurora-cp.env"
+    else:
+        env_path = Path(raw_home or str(default_home)).expanduser() / "aurora-cp.env"
     key = str(env_path)
     try:
         st = env_path.stat()
