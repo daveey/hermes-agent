@@ -145,13 +145,17 @@ def bind_legacy_target(db, conn, receipt):
         'principal_id': receipt['principal_id'], 'legacy_session_id': target})))
 
 
-def legacy_lineage_root(conn, receipt):
+def legacy_lineage_root(conn, receipt, *, get_meta=None):
     root = receipt.get('legacy_session_id', receipt['session_id'])
     if 'legacy_session_id' in receipt:
         if root != receipt['session_id']:
             raise RuntimeStoreError('storage_unavailable')
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (LEGACY_PREFIX + root,)).fetchone()
+        if get_meta is not None:
+            raw = get_meta(LEGACY_PREFIX + root)
+        else:
+            row = conn.execute('SELECT value FROM state_meta WHERE key=?', (LEGACY_PREFIX + root,)).fetchone()
+            raw = None if row is None else row[0]
         expected = {k: receipt[k] for k in ('session_id', 'profile_id', 'principal_id', 'legacy_session_id')}
-        if row is None or json.loads(row[0]) != expected:
+        if raw is None or json.loads(raw) != expected:
             raise RuntimeStoreError('storage_unavailable')
     return root

@@ -4,13 +4,96 @@ import logging
 import sqlite3
 
 from gateway.session_producer_lifecycle import drop_producer_turn
+from hermes_cli.aurora_sessions import AuroraSessionsError
+from hermes_state_errors import is_transient_aurora_error
 from hermes_state_runtime import RuntimeStoreError, _admission, _epoch, get_session_admission, settle_steer_transfers
 
 logger = logging.getLogger(__name__)
 
+_TRANSIENT_STORAGE_ERRORS = (OSError, sqlite3.Error, AuroraSessionsError)
+
+
+def _is_transient_storage_error(exc: BaseException) -> bool:
+    """True for retryable SQLite/OS errors and transient Aurora CP disconnects/5xx (never 4xx/guards)."""
+    return isinstance(exc, (OSError, sqlite3.Error)) or is_transient_aurora_error(exc)
+
+
+async def _retry_storage_read(fn, *args, label: str, **kwargs):
+    """Run a blocking storage read off-loop, with bounded retries on transient Aurora disconnects."""
+    for delay in (*_SETTLE_RETRY_DELAYS_S, None):
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except AuroraSessionsError as exc:
+            if not is_transient_aurora_error(exc) or delay is None:
+                raise
+            logger.warning('%s deferred by storage (%r); retrying in %.1fs', label, exc, delay)
+            await asyncio.sleep(delay)
+
+
+def _settle_aurora_unknown_transfers(authority, row, transfers, *, profile_name: str) -> None:
+    """Reconcile steer transfers after marking an Aurora admission ``unknown``.
+
+    Older ``hermes-control-plane`` builds apply ``transfers`` only when ``status == 'terminal'``.
+    Undelivered steers are reverted back to ``queued`` (idempotently via ``revert_steer_admission``),
+    and delivered steers are marked ``interrupted`` so no user message is stranded in ``steering``.
+    """
+    if not transfers:
+        return
+    from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, patch_admission, revert_steer_admission
+    for steer_id, delivered in transfers.items():
+        if not delivered:
+            revert_steer_admission(
+                steer_id,
+                epoch=authority.epoch,
+                profile_name=profile_name,
+                expected_generation=row['generation'],
+            )
+        else:
+            try:
+                patch_admission(
+                    steer_id,
+                    epoch=authority.epoch,
+                    profile_name=profile_name,
+                    status='terminal',
+                    outcome='interrupted',
+                    expected_status='terminal',
+                    expected_generation=row['generation'],
+                    expected_owner_epoch=authority.epoch,
+                )
+            except AuroraRuntimeRefusal as exc:
+                if exc.reason not in {'stale_generation', 'not_found'}:
+                    raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
+
 
 def _mark_unknown(authority, row):
     transfers = _transfers(authority, authority.sessions.get(row['target_session_id']), row)
+    if getattr(authority.db, '_aurora_primary', False):
+        from hermes_cli.aurora_sessions import AuroraRuntimeRefusal, get_admission, patch_admission
+        profile_name = authority.db._aurora_profile_name()
+        try:
+            adm = patch_admission(
+                row['admission_id'],
+                epoch=authority.epoch,
+                profile_name=profile_name,
+                status='unknown',
+                expected_status='started',
+                expected_generation=row['generation'],
+                expected_owner_epoch=authority.epoch,
+                transfers=transfers,
+            )
+            _settle_aurora_unknown_transfers(authority, row, transfers, profile_name=profile_name)
+            return adm['status']
+        except AuroraRuntimeRefusal as exc:
+            if exc.reason == 'stale_generation':
+                current = get_admission(row['admission_id'])
+                if (current is not None
+                        and current.get('owner_epoch') == authority.epoch
+                        and current.get('generation') == row['generation']
+                        and current.get('status') in {'terminal', 'unknown'}):
+                    if current['status'] == 'unknown':
+                        _settle_aurora_unknown_transfers(authority, row, transfers, profile_name=profile_name)
+                    return current['status']
+            raise RuntimeStoreError(exc.reason, detail=exc.detail) from exc
 
     def write(conn):
         _epoch(conn, authority.epoch)
@@ -40,14 +123,21 @@ def _transfers(authority, live, row):
 
 
 async def recover_failed_settlement(authority, row):
-    # A full disk or held SQLite writer may also block the recovery stamp. Retain this owner
-    # and its captured result until the storage fence can commit; never manufacture a reply.
+    # A full disk, held SQLite writer, or brief Aurora control-plane restart may also block the
+    # recovery stamp. Retain this owner and its captured result until the storage fence can commit;
+    # never manufacture a reply.
     while True:
         try:
             from gateway.session_runtime_workers import track_mutation
             writer = track_mutation(authority, asyncio.to_thread(_mark_unknown, authority, row))
             return await asyncio.shield(writer)
-        except (OSError, sqlite3.Error):
+        except _TRANSIENT_STORAGE_ERRORS as exc:
+            if not _is_transient_storage_error(exc):
+                raise
+            logger.warning(
+                'Recovery unknown-fence for admission %s deferred by storage (%r); retrying in 1.0s',
+                row['admission_id'], exc,
+            )
             await asyncio.sleep(1)
 
 
@@ -208,8 +298,9 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
 
 
 # Pauses between settlement attempts after a transient storage error (held writer past its
-# patience, full disk). Bounded: the attempts after the last one fall back to the unknown fence.
-_SETTLE_RETRY_DELAYS_S = (0.5, 2.0)
+# patience, full disk, or a brief Aurora control-plane restart). Bounded: the attempts after
+# the last one fall back to the unknown fence.
+_SETTLE_RETRY_DELAYS_S = (0.5, 2.0, 4.0)
 
 
 async def settle_with_retry(authority, live, ref, row, response, outcome, captured, settlement):
@@ -224,8 +315,8 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
         try:
             return await asyncio.shield(track_mutation(authority, asyncio.to_thread(
                 commit_and_publish, authority, live, ref, row, response, outcome, captured, settlement)))
-        except (OSError, sqlite3.Error) as exc:
-            if delay is None or 'settled' in settlement:
+        except _TRANSIENT_STORAGE_ERRORS as exc:
+            if not _is_transient_storage_error(exc) or delay is None or 'settled' in settlement:
                 raise
             logger.warning('Settlement of admission %s deferred by storage (%r); retrying in %.1fs',
                            row['admission_id'], exc, delay)
@@ -311,7 +402,13 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     authority._pause(ref, 'unknown_execution')
                     return False
                 # Discard can race the off-loop recovery stamp; its terminal decision wins.
-                current = get_session_admission(authority.db, admission_id=admission_id)
+                current = await _retry_storage_read(
+                    get_session_admission, authority.db, admission_id=admission_id,
+                    label=f'Post-recovery lookup for admission {admission_id}',
+                )
+                if current is None:
+                    authority._pause(ref, 'unknown_execution')
+                    return False
                 status = current['status']
                 if status == 'unknown':
                     from gateway.session_ingress import retain_unsettled_delivery
@@ -319,11 +416,14 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     authority._publish_pending(ref)
                     authority._pause(ref, 'unknown_execution')
                     return False
-                # A write can commit before reporting failure. Re-read its exact result,
-                # then publish the terminal outcome rather than inventing uncertainty.
+                # A write can commit before reporting failure. Re-read its exact result off-loop
+                # before taking the stream lock, then publish the terminal outcome.
                 from gateway.session_results import admission_result
+                captured = await _retry_storage_read(
+                    admission_result, authority.db, admission_id,
+                    label=f'Post-recovery result read for admission {admission_id}',
+                )
                 with live.event_stream.lock:
-                    captured = admission_result(authority.db, admission_id)
                     authority.pending_results.pop(admission_id, None)
                     settled = current
                     if captured is None:
@@ -357,6 +457,8 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                 await fire_post_delivery(authority, admission_id)
             from gateway.session_ingress import waiter_replies
             waiter_replies(authority).pop(admission_id, None)
+            if (idx := authority.__dict__.get('_admission_sessions')) is not None:
+                idx.pop(admission_id, None)
             # Taken on every exit, so a turn that never settled leaves no reset for a later one.
             reset = authority.deferred_resets.pop(live.route, None)
         await authority._run_deferred_reset(live.route, reset)

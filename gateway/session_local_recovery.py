@@ -136,11 +136,12 @@ def restorable_receipt(authority, sid):
     if receipt.get('quarantine') is not None:
         raise _ReceiptRefused('invalid_params', field='policy', detail='stored policy quarantined')
     restore_policy(receipt['policy'])
+    get_meta = authority.db.get_meta if getattr(authority.db, '_aurora_primary', False) else None
     with authority.db._read_ctx() as conn:
         adoptable = adoptable_compression(conn, receipt)
         if adoptable is not None:
             receipt = with_adopted_compression(receipt, adoptable[0])
-        validate_local_lineage(conn, receipt)
+        validate_local_lineage(conn, receipt, get_meta=get_meta)
     # Outside the read: _checked_entry reads the stored row itself (a writer-fallback read holds the lock).
     return receipt, (entry if adoptable is None else _checked_entry(authority, receipt, source, route))
 
@@ -206,8 +207,9 @@ def restore_local_session(authority, sid):
             receipt, entry = adopted, _checked_entry(authority, adopted, source, route)
         target = entry.session_id
         from hermes_state_local_lineage import validate_local_lineage
+        get_meta = authority.db.get_meta if getattr(authority.db, '_aurora_primary', False) else None
         with authority.db._read_ctx() as conn:
-            validate_local_lineage(conn, receipt)
+            validate_local_lineage(conn, receipt, get_meta=get_meta)
     except (_CatchUpPending, _ReceiptRefused):
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:

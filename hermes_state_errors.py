@@ -61,6 +61,33 @@ def is_sqlite_lock_error(exc_or_str) -> bool:
     return "locked" in text or "busy" in text
 
 
+def is_transient_aurora_error(exc: BaseException) -> bool:
+    """Transient Aurora control-plane transport or 408/429/5xx failure (e.g. control-plane restart).
+
+    Matched by class name across MRO to avoid importing ``hermes_cli`` from this low-level module.
+    Returns False for the pytest live-CP guard, permanent HTTP 4xx status errors (400/401/403/404/422),
+    and JSON/value decode errors so retry loops never spin forever on permanent failures.
+    """
+    if not any(cls.__name__ == "AuroraSessionsError" for cls in type(exc).__mro__):
+        return False
+    if "refusing live" in str(exc).lower():
+        return False
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None:
+        resp = getattr(cause, "response", None)
+        status_code = getattr(resp, "status_code", None)
+        if isinstance(status_code, int):
+            return status_code in (408, 429) or status_code >= 500
+        if isinstance(cause, (ValueError, TypeError)):
+            return False
+    return True
+
+
+def is_transient_turn_lease_error(exc: BaseException) -> bool:
+    """Storage contention or transient Aurora CP disconnect on a turn-lease operation."""
+    return is_sqlite_lock_error(exc) or is_transient_aurora_error(exc)
+
+
 def _is_no_more_rows(exc: sqlite3.Error) -> bool:
     """Transient engine error on contended WAL appends (retries like locked/busy);
     message-scoped because some builds raise it as InterfaceError."""

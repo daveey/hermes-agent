@@ -40,7 +40,7 @@ def _retry_lease_release(db, session_id: str, holder: str, give_up_at: float) ->
     """Background retry of a lock-failed turn-lease DELETE, with backoff, until ``give_up_at``
     (wall clock). Logs one ERROR if every attempt failed; the store forgets the abandoned holder
     once a DELETE commits."""
-    from hermes_state_errors import classify_persistence_error
+    from hermes_state_errors import classify_persistence_error, is_transient_aurora_error
     delay = _RELEASE_RETRY_FIRST_DELAY_S
     attempts = 0
     while True:
@@ -58,7 +58,7 @@ def _retry_lease_release(db, session_id: str, holder: str, give_up_at: float) ->
                 session_id, holder, patience_s=min(_REFRESH_WRITE_PATIENCE_S, max(0.1, remaining)),
             )
         except Exception as exc:
-            if classify_persistence_error(exc) == "locked":
+            if classify_persistence_error(exc) == "locked" or is_transient_aurora_error(exc):
                 continue
             logger.error("Session turn lease release retry failed: %s", session_id, exc_info=True)
             return
@@ -210,7 +210,7 @@ class DurableTurnLease:
         abandoned (so this process's next turn can take the row) and a daemon thread retries the
         DELETE until the lease would have expired anyway, so other processes are not kept waiting."""
         self.stop_refresher()  # Revoke copied in-process custody even if DELETE is deferred.
-        from hermes_state_errors import classify_persistence_error
+        from hermes_state_errors import classify_persistence_error, is_transient_aurora_error
         from agent.runtime_session_store import is_retired_generation_error
         agent = self.agent
         try:
@@ -218,9 +218,9 @@ class DurableTurnLease:
         except Exception as exc:
             from agent.turn_lease_recovery import remember_failed_release
             remember_failed_release(agent, self.db, self.session_id, self.holder)
-            if classify_persistence_error(exc) == "locked":
+            if classify_persistence_error(exc) == "locked" or is_transient_aurora_error(exc):
                 logger.warning(
-                    "Session turn lease release deferred (state.db busy); retrying in the background: %s (%s)",
+                    "Session turn lease release deferred (transient storage error); retrying in the background: %s (%s)",
                     self.session_id, exc,
                 )
                 self._start_release_retry()
@@ -350,15 +350,15 @@ class DurableTurnLease:
         except Exception as exc:
             if self.stop.is_set():
                 return False
-            from hermes_state_errors import is_sqlite_lock_error
+            from hermes_state_errors import is_transient_turn_lease_error
 
-            if is_sqlite_lock_error(exc):
+            if is_transient_turn_lease_error(exc):
                 if started < self._authority_deadline:
                     # Not lapsed yet (a tick inside the expiry margin): same rule as a locked
                     # renewal near expiry, stop before the row becomes reclaimable.
                     return self._stop_on_exhausted_authority()
                 logger.warning(
-                    "Session turn lease lapsed %.0fs ago and its renewal hit a SQLite lock; will retry: %s",
+                    "Session turn lease lapsed %.0fs ago and its renewal hit transient storage contention; will retry: %s",
                     lapsed_s, session_id,
                 )
                 return None
@@ -420,16 +420,16 @@ class DurableTurnLease:
         except Exception as exc:
             if self.stop.is_set():
                 return False
-            from hermes_state_errors import is_sqlite_lock_error
+            from hermes_state_errors import is_transient_turn_lease_error
 
-            if is_sqlite_lock_error(exc):
+            if is_transient_turn_lease_error(exc):
                 # The scheduler will not try again until one interval from now. If that attempt
                 # could not finish before the row expiry, stop before a successor can claim it.
                 if time.time() + self.refresh_interval + _REFRESH_EXPIRY_MARGIN_S >= self._authority_deadline:
                     return self._stop_on_exhausted_authority()
                 logger.warning(
-                    "Session turn lease refresh hit a SQLite lock; will retry: %s",
-                    self._current_session_id(),
+                    "Session turn lease refresh hit transient storage error; will retry: %s (%s)",
+                    self._current_session_id(), exc,
                 )
                 return None
             logger.warning(

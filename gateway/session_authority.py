@@ -22,7 +22,9 @@ from gateway.session_contract import (
 from gateway.session_events import SessionEvents
 from gateway.session_pending_controls import PendingControls
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
+from hermes_cli.aurora_sessions import AuroraSessionsError
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
+from hermes_state_errors import is_transient_aurora_error
 from hermes_state_runtime import (
     STEERING, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
     cancel_session_input, claim_session_input, get_session_admission,
@@ -540,11 +542,28 @@ class SessionAuthority:
         pause stalled a chat for 1 h 45 min with only INFO refusals to show for it."""
         import logging
         logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, reason)
-        for row in list_session_admissions(self.db, session_id=ref.session_id):
-            admission_id = row['admission_id']
+        if not self.waiters and not self.native_waiters:
+            return
+        try:
+            admission_ids = [row['admission_id'] for row in list_session_admissions(self.db, session_id=ref.session_id)]
+        except (OSError, sqlite3.Error, AuroraSessionsError) as exc:
+            if isinstance(exc, AuroraSessionsError) and not is_transient_aurora_error(exc):
+                raise
+            # Fall back to the in-memory admission->session index so waiters for this session
+            # are still released when storage is temporarily unreachable (never strand adapters).
+            index = self.__dict__.get('_admission_sessions') or {}
+            admission_ids = [aid for aid, sid in list(index.items()) if sid == ref.session_id]
+            logging.getLogger(__name__).warning(
+                'Session %s pause could not list admissions (%r); releasing %d tracked waiter(s) from memory',
+                ref.session_id, exc, len(admission_ids),
+            )
+        index = self.__dict__.get('_admission_sessions')
+        for admission_id in admission_ids:
             if reason == 'session_busy' and admission_id not in self.native_waiters:
                 continue
             self.native_waiters.discard(admission_id)
+            if index is not None:
+                index.pop(admission_id, None)
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
                 waiter.set_exception(RuntimeStoreError(reason))
@@ -672,6 +691,7 @@ class SessionAuthority:
         return current if current in self.sessions else session_id
 
     def _admitted(self, ref, event, row):
+        self.__dict__.setdefault('_admission_sessions', {})[row['admission_id']] = ref.session_id
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
@@ -908,6 +928,8 @@ class SessionAuthority:
         # Published once: a later exact retry re-collects media but never repeats the completion.
         self.cancel_obligations.discard(admission_id)
         self.native_waiters.discard(admission_id)
+        if (idx := self.__dict__.get('_admission_sessions')) is not None:
+            idx.pop(admission_id, None)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is not None and not waiter.done():
@@ -1389,11 +1411,14 @@ class SessionAuthority:
                                 continue
                     self._pause(ref, exc.reason)
                     return None
-            except (OSError, sqlite3.OperationalError) as exc:
-                # A writer held past its patience or a full disk is transient, and every _schedule
-                # caller is event-driven: a dead drain would strand the committed head and hang its
-                # waiters until the next submit. Retry in place (like recover_failed_settlement),
-                # keeping waiters: releasing them fails requests that would run a moment later.
+            except (OSError, sqlite3.OperationalError, AuroraSessionsError) as exc:
+                if isinstance(exc, AuroraSessionsError) and not is_transient_aurora_error(exc):
+                    raise
+                # A writer held past its patience, a full disk, or a brief Aurora control-plane
+                # restart is transient, and every _schedule caller is event-driven: a dead drain
+                # would strand the committed head and hang its waiters until the next submit.
+                # Retry in place (like recover_failed_settlement), keeping waiters: releasing them
+                # fails requests that would run a moment later.
                 if self._drain_stopping(ref, live):
                     return None
                 backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)

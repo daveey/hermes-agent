@@ -391,7 +391,7 @@ class _FakeControlPlane:
                 adm["outcome"] = payload_body["outcome"]
             if payload_body.get("result") is not None:
                 adm["result"] = payload_body["result"]
-            if isinstance(payload_body.get("transfers"), dict):
+            if payload_body.get("status") == "terminal" and isinstance(payload_body.get("transfers"), dict):
                 self._apply_admission_transfers(adm, payload_body["transfers"], adm.get("outcome") or "")
             return httpx.Response(200, json={"admission": adm, "replayed": False})
         return httpx.Response(404, json={"detail": f"unhandled {method} /v1/admissions/{aid}"})
@@ -585,6 +585,7 @@ class _FakeControlPlane:
             "owner_epoch": int((body or {}).get("epoch") or 0),
             "revision": int(self.sessions[sid].get("runtime_revision", 0)),
             "generation": int(self.sessions[sid].get("runtime_generation", 0)),
+            "seq": len(self.admissions) + 1,
         }
         self.admissions[adm_id] = adm
         return httpx.Response(201, json={"admission": adm, "replayed": False})

@@ -11,14 +11,14 @@ from hermes_state_runtime import RuntimeStoreError, _epoch, _json
 import itertools
 
 
-def validate_local_lineage(conn, receipt):
+def validate_local_lineage(conn, receipt, *, get_meta=None):
     from hermes_state_compression import _CHAIN_STEP_SQL
     from hermes_state_keys import local_identity
     if ('legacy_session_id' not in receipt and
             receipt['session_id'] != local_identity(receipt['profile_id'], receipt['principal_id'], receipt['request_id'])):
         raise RuntimeStoreError('storage_unavailable')
     from hermes_state_local_migration import legacy_lineage_root
-    root = legacy_lineage_root(conn, receipt)
+    root = legacy_lineage_root(conn, receipt, get_meta=get_meta)
     lineage = receipt.get('lineage', [root])
     if (not isinstance(lineage, list) or not lineage or len(set(lineage)) != len(lineage)
             or lineage[0] != root or lineage[-1] != receipt['entry']['session_id']):
