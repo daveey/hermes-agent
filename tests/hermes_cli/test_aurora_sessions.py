@@ -1725,3 +1725,43 @@ def test_aurora_turn_lease_syncs_active_turn_state_and_routing_snapshot(fake_cp,
         assert active_routing_entries(db, "s_turn1") == ()
     finally:
         db.close()
+
+
+def test_refresh_session_outcome_forwards_explicit_process_fields(monkeypatch):
+    import httpx
+    import json
+
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/s-proc/refresh-outcome"
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"session_id": "s-proc", "changed": True, "outcome": {"kind": "waiting"}})
+
+    aurora_sessions.set_http_client_for_tests(
+        httpx.Client(base_url="http://cp.test", transport=httpx.MockTransport(handler))
+    )
+    try:
+        res = aurora_sessions.refresh_session_outcome(
+            "s-proc",
+            trigger="notice",
+            profile_name="work",
+            processes=[{"id": "process:p1", "state": "running", "pid": 12, "birth": 34}],
+            process_source="hub:home1",
+            processes_error="process_read_failed:OSError",
+            live_process_ids=["p1"],
+        )
+    finally:
+        aurora_sessions.set_http_client_for_tests(None)
+
+    assert res == {"session_id": "s-proc", "changed": True, "outcome": {"kind": "waiting"}}
+    assert sent == [
+        {
+            "trigger": "notice",
+            "profile_name": "work",
+            "processes": [{"id": "process:p1", "state": "running", "pid": 12, "birth": 34}],
+            "process_source": "hub:home1",
+            "processes_error": "process_read_failed:OSError",
+            "live_process_ids": ["p1"],
+        }
+    ]

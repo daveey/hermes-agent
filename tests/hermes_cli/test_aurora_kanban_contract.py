@@ -1167,6 +1167,67 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(row["model_provider"], "openai-codex")
         self.assertEqual(row["billing_provider"], "anthropic")
 
+    def test_m_resumed_card_uses_active_run_started_at_and_last_heartbeat_at(self) -> None:
+        first_started_s = NOW_S - 10800
+        run_started_s = NOW_S - 120
+        hb_s = NOW_S - 15
+        stale_updated_s = NOW_S - 1000
+        card = {
+            "id": "t_resumed_0001",
+            "title": "Resumed run card",
+            "status": "running",
+            "lane": "default",
+            "owning_session_id": "sess-resumed",
+            "lease_owner": "worker-ec2-a4",
+            "current_run_id": "run_second",
+            "started_at": _iso(first_started_s),
+            "current_run_started_at": _iso(run_started_s),
+            "last_heartbeat_at": _iso(hb_s),
+            "updated_at": _iso(stale_updated_s),
+            "lease_expires_at": _iso(NOW_S + 180),
+            "unmet_dependencies": 0,
+            "metadata": {"board": "default"},
+        }
+        translated = ak.translate_card(card, now_s=NOW_S)
+        self.assertEqual(translated["started_at"], first_started_s)
+        self.assertEqual(translated["current_run_started_at"], run_started_s)
+        self.assertEqual(translated["activity_at"], hb_s)
+
+        # Panel kanban_timed_cards and execution_observations must reflect the active run, not 3h-old started_at.
+        rows = [_make_session_row("sess-resumed")]
+        cli = FakeAuroraClient(cards=[card])
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora(rows, client=cli, gateway="hub", profile="default")
+        self.assertEqual(rows[0]["kanban_timed_cards"][0]["since"], run_started_s)
+        with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+            panel_tasks = ak.session_tasks_for_panel(["sess-resumed"], client=cli)
+        self.assertEqual(panel_tasks[0]["execution_observations"][0]["last_activity"], hb_s)
+
+        # Card detail falls back to active run in `runs` when the card object itself omits current_run_started_at.
+        legacy_card = dict(card)
+        legacy_card.pop("current_run_started_at")
+        legacy_card["last_heartbeat_at"] = _iso(stale_updated_s)
+        runs = [{
+            "id": "run_second",
+            "worker_id": "worker-ec2-a4",
+            "status": "running",
+            "started_at": _iso(run_started_s),
+            "last_heartbeat_at": _iso(hb_s),
+            "lease_expires_at": _iso(NOW_S + 180),
+        }]
+        detail_cli = FakeAuroraClient(cards=[legacy_card], runs={"t_resumed_0001": runs})
+        with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+            detail = ak.session_card_detail_for_panel("t_resumed_0001", client=detail_cli)
+        assert detail is not None
+        self.assertEqual(detail["detail"]["task"]["current_run_started_at"], run_started_s)
+        self.assertEqual(detail["detail"]["task"]["activity_at"], hb_s)
+
+        # Running resumed card without last_heartbeat_at falls back activity_at to fresh current_run_started_at.
+        no_hb_card = dict(card)
+        no_hb_card.pop("last_heartbeat_at")
+        no_hb_translated = ak.translate_card(no_hb_card, now_s=NOW_S)
+        self.assertEqual(no_hb_translated["activity_at"], run_started_s)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -661,6 +661,25 @@ def _extract_choices_from_hr(explicit_choices: Any, hr: Mapping[str, Any] | None
     return out
 
 
+def enrich_card_active_run(card: Mapping[str, Any], runs_raw: Any) -> dict[str, Any]:
+    """Backfill ``current_run_started_at`` / ``last_heartbeat_at`` from the active ``runs`` row if omitted."""
+    out = dict(card)
+    if out.get("status") != "running" or not isinstance(runs_raw, list) or not runs_raw:
+        return out
+    target_id = str(out.get("current_run_id") or "").strip()
+    active = None
+    if target_id:
+        active = next((r for r in runs_raw if isinstance(r, Mapping) and str(r.get("id") or "") == target_id), None)
+    if active is None:
+        active = next((r for r in runs_raw if isinstance(r, Mapping) and r.get("status") == "running"), None)
+    if isinstance(active, Mapping):
+        if not out.get("current_run_started_at") and active.get("started_at"):
+            out["current_run_started_at"] = active.get("started_at")
+        if active.get("last_heartbeat_at"):
+            out["last_heartbeat_at"] = active.get("last_heartbeat_at")
+    return out
+
+
 def translate_card(
     card: Mapping[str, Any],
     *,
@@ -671,6 +690,9 @@ def translate_card(
     now = int(time.time()) if now_s is None else int(now_s)
     created_s = _parse_iso_epoch_s(card.get("created_at"))
     started_s = _parse_iso_epoch_s(card.get("started_at"))
+    current_run_started_s = _parse_iso_epoch_s(card.get("current_run_started_at"))
+    last_heartbeat_s = _parse_iso_epoch_s(card.get("last_heartbeat_at"))
+    updated_s = _parse_iso_epoch_s(card.get("updated_at"))
     completed_s = _parse_iso_epoch_s(card.get("completed_at"))
     lease_expires_ms = _parse_iso_epoch_ms(card.get("lease_expires_at"))
     body_full = str(card.get("body") or "")
@@ -726,7 +748,16 @@ def translate_card(
         "created_at": created_s,
         "started_at": started_s,
         "completed_at": completed_s,
-        "updated_at": _parse_iso_epoch_s(card.get("updated_at")),
+        "updated_at": updated_s,
+        "activity_at": (
+            last_heartbeat_s
+            if last_heartbeat_s is not None and card.get("status") == "running"
+            else (
+                max((s for s in (current_run_started_s, updated_s) if s is not None), default=None)
+                if card.get("status") == "running"
+                else updated_s
+            )
+        ),
         "workspace_kind": card.get("workspace_kind") or "scratch",
         "branch_name": card.get("branch_name") or None,
         "skills": list(card.get("skills") or ()),
@@ -751,7 +782,11 @@ def translate_card(
         "lease_expires": lease_expires_ms,
         "claim_expires": lease_expires_ms,
         "current_run_id": card.get("current_run_id") or None,
-        "current_run_started_at": started_s if card.get("status") == "running" else None,
+        "current_run_started_at": (
+            (current_run_started_s if current_run_started_s is not None else started_s)
+            if card.get("status") == "running"
+            else None
+        ),
         "run_machine": card.get("lease_owner") or card.get("assigned_worker") or None,
         "run_model": card.get("model_override") or card.get("model_tier") or None,
         "latest_summary": latest_summary,
@@ -976,7 +1011,7 @@ def get_card_detail(
     runs_raw = raw.get("runs") or []
     comments_raw = raw.get("comments") or []
     deps = list(raw.get("dependencies") or ())
-    task_d = translate_card(card)
+    task_d = translate_card(enrich_card_active_run(card, runs_raw))
     runs_out = [
         {
             "id": str(r.get("id") or ""),

@@ -141,6 +141,10 @@ class ProcessReadoptMixin:
             logger.info("Re-adopted process %s (pid=%s) exited; status unknown — the gateway watcher wakes %s",
                         session.id, session.pid, session.session_key or "-")
         session._completion_event.set()
+        if was_running:
+            from tools.process_registry_outcome import notify_process_outcome
+
+            notify_process_outcome(session, "notice")
         return session if (session.systemd_unit or keep_for_watcher) else None
 
     def _put_completion(self, session, notification: dict[str, Any]) -> None:

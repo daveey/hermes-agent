@@ -1742,23 +1742,23 @@ def set_session_outcome(
 
 
 def refresh_session_outcome(
-    session_id: str,
-    *,
-    trigger: str = "derived",
-    profile_name: Optional[str] = None,
-    process_evidence: Optional[dict[str, Any]] = None,
+    session_id: str, *, trigger: str = "derived", profile_name: Optional[str] = None,
+    process_evidence: Optional[dict[str, Any]] = None, processes: Optional[list[dict[str, Any]]] = None,
+    process_source: Optional[str] = None, processes_error: Optional[str] = None,
+    live_process_ids: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
-    """``process_evidence`` (``process_source`` with ``processes`` or ``processes_error``) is the calling host's
-    own process reading: the control plane has no process registry and keeps one inventory per source."""
+    """``process_evidence`` (or explicit ``process_source`` with ``processes`` / ``processes_error`` / ``live_process_ids``)
+    is the calling host's own process reading: the control plane has no process registry and keeps one inventory per source."""
     body: dict[str, Any] = {"trigger": trigger, **(process_evidence or {})}
     if profile_name and profile_name != "all":
         body["profile_name"] = profile_name
+    for key, val in (("processes", processes), ("process_source", process_source),
+                     ("processes_error", processes_error), ("live_process_ids", live_process_ids)):
+        if val is not None:
+            body[key] = val
     try:
-        resp = _get_client().post(
-            f"/v1/sessions/{_url_quote(str(session_id), safe='')}/refresh-outcome",
-            json=body,
-            timeout=_read_timeout(),
-        )
+        url = f"/v1/sessions/{_url_quote(str(session_id), safe='')}/refresh-outcome"
+        resp = _get_client().post(url, json=body, timeout=_read_timeout())
         if resp.status_code == 404:
             return None
         resp.raise_for_status()

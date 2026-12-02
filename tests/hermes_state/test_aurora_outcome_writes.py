@@ -64,6 +64,7 @@ def test_aurora_refresh_outcome_delegates_to_control_plane(monkeypatch: pytest.M
     }
     mock_refresh = MagicMock(return_value={"session_id": "s2", "outcome": expected, "changed": True})
     monkeypatch.setattr(aurora_sessions, "is_aurora_primary_enabled", lambda: True)
+    monkeypatch.setattr(aurora_sessions, "get_session", lambda sid, **kw: {"id": sid, "parent_session_id": None})
     monkeypatch.setattr(aurora_sessions, "refresh_session_outcome", mock_refresh)
 
     result = hso.refresh_outcome("s2", "turn_end")

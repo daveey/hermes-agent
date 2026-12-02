@@ -229,18 +229,17 @@ def process_evidence(db: Any, sid: str) -> dict[str, Any]:
     reading names, under ``process_source`` (this host + home); nothing is settled by omission (see
     ``gone_processes``). A raising reader is ``{"processes_error": ...}``; a source that cannot be named
     sends no reading at all."""
-    try:
-        with _so()._db_scope(db) as handle:
+    with _so()._db_scope(db) as handle:
+        try:
             source = _process_source(handle)
-    except Exception:  # health: allow BLE001 -- an unnamed source asserts nothing; prior evidence is kept
-        logger.warning("session status: process source unavailable for %s (aurora refresh)", sid, exc_info=True)
-        return {}
-    try:
-        with _so()._db_scope(db) as handle:
+        except Exception:  # health: allow BLE001 -- an unnamed source asserts nothing; prior evidence is kept
+            logger.warning("session status: process source unavailable for %s (aurora refresh)", sid, exc_info=True)
+            return {}
+        try:
             foreign, own = _process_inventory(handle, _so()._tip(handle, sid), proof=True)
-    except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
-        logger.warning("session status: processes unreadable for %s (aurora refresh)", sid, exc_info=True)
-        return {"process_source": source, "processes_error": f"process_read_failed:{type(exc).__name__}"}
+        except Exception as exc:  # health: allow BLE001 -- any reader failure is unknown coverage, never empty
+            logger.warning("session status: processes unreadable for %s (aurora refresh)", sid, exc_info=True)
+            return {"process_source": source, "processes_error": f"process_read_failed:{type(exc).__name__}"}
     keep = ("id", "state", "at", "acknowledged", "label", "pid", "birth")
     return {"process_source": source, "processes": [{k: item[k] for k in keep if k in item} for item in foreign + own]}
 

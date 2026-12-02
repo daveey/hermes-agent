@@ -702,7 +702,12 @@ def _attach_running_observation(
         from hermes_cli.execution_observations import project as _project_obs
 
         now_s = time.time()
-        obs_at = float(translated.get("updated_at") or translated.get("current_run_started_at") or now_s)
+        obs_at = float(
+            translated.get("activity_at")
+            or translated.get("updated_at")
+            or translated.get("current_run_started_at")
+            or now_s
+        )
         lease_exp_ms = translated.get("lease_expires")
         valid_until = (
             float(lease_exp_ms) / 1000.0
@@ -920,7 +925,7 @@ def session_card_detail_for_panel(
     runs_raw = raw.get("runs") or []
     comments_raw = raw.get("comments") or []
     deps = [d for d in (raw.get("dependencies") or ()) if isinstance(d, str) and d]
-    task_d = ak.translate_card(card)
+    task_d = ak.translate_card(ak.enrich_card_active_run(card, runs_raw))
     lane = str(task_d.get("lane") or board or "default")
     task_d["board"] = lane
     _enrich_panel_task(card, task_d, gateway=gw, profile=prof)
@@ -949,7 +954,7 @@ def session_card_detail_for_panel(
         lcard = lraw.get("card") if isinstance(lraw, Mapping) else None
         if not isinstance(lcard, Mapping) or not lcard.get("id"):
             continue
-        lt = ak.translate_card(lcard)
+        lt = ak.translate_card(ak.enrich_card_active_run(lcard, lraw.get("runs")))
         lt["board"] = str(lt.get("lane") or lane or "default")
         _enrich_panel_task(lcard, lt, gateway=gw, profile=prof)
         link_tasks.append(lt)
@@ -1268,7 +1273,11 @@ def _collect_timed_and_external(
         title = str(c.get("title") or "")
         meta = c.get("metadata") if isinstance(c.get("metadata"), Mapping) else {}
         if st == "running":
-            since = ak._parse_iso_epoch_s(c.get("started_at")) or ak._parse_iso_epoch_s(c.get("updated_at"))
+            since = (
+                ak._parse_iso_epoch_s(c.get("current_run_started_at"))
+                or ak._parse_iso_epoch_s(c.get("started_at"))
+                or ak._parse_iso_epoch_s(c.get("updated_at"))
+            )
             if since is not None and since > 0:
                 timed_list.append({"id": f"{board}/{cid}", "title": title, "state": "running", "since": since})
         elif ak._is_human_ask_card(c):

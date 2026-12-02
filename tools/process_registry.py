@@ -46,6 +46,7 @@ from tools.process_registry_obligations import ProcessObligationMixin
 from tools.process_registry_results import load_completed_results, save_completed_result
 from tools.process_registry_env_log import env_poller_loop, log_delta_command
 from tools.process_registry_wsl import _is_wsl_launcher_command
+from tools.process_registry_outcome import checkpoint_and_notify
 
 logger = logging.getLogger(__name__)
 
@@ -1051,8 +1052,8 @@ class ProcessRegistry(ProcessObligationMixin, ProcessTerminationMixin, ProcessCh
                 session.exited_at = time.time()
                 self._running.pop(session.id, None)
             self._finished[session.id] = session
-        self._write_checkpoint()
         session._completion_event.set()
+        checkpoint_and_notify(self, session)
 
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
         """True when a detached entry was closed without a collected exit status
@@ -1160,7 +1161,7 @@ class ProcessRegistry(ProcessObligationMixin, ProcessTerminationMixin, ProcessCh
             self._running[session.id] = session
             if ownership_scope is not None:
                 self._ownership_bindings[session.id] = (ownership_scope, session.process, session.owner_task_id, session.session_key)
-        self._write_checkpoint()
+        checkpoint_and_notify(self, session)
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).
@@ -1549,18 +1550,14 @@ class ProcessRegistry(ProcessObligationMixin, ProcessTerminationMixin, ProcessCh
 
     def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
         self._release_finished_handles(session)
-        self._write_checkpoint(settled_id=session.id if was_running else None)
+        checkpoint_and_notify(self, session, settled_id=session.id if was_running else None, notify=was_running)
         if was_running and session.notify_on_complete:
             from tools.process_registry_awaiting import completion_event, publishable
             self._put_completion(session, publishable(session._completion_notice or completion_event(session)))
 
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
-        return {
-            "exit_code": session.exit_code,
-            "completion_reason": session.completion_reason,
-            "termination_source": session.termination_source,
-        }
+        return {"exit_code": session.exit_code, "completion_reason": session.completion_reason, "termination_source": session.termination_source}
 
     def _release_finished_handles(self, session: ProcessSession):
         """Close a finished session's OS handles (Popen pipes / PTY master).

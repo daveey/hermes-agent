@@ -370,3 +370,22 @@ def test_declared_outcome_refresh_carries_process_evidence(db, control_plane, mo
     so.declare_outcome("chat", {"kind": "done", "summary": "finished"}, db=db)
     assert control_plane[-1]["trigger"] == "declared"
     assert _running(control_plane[-1]) == ["process:proc_live"]
+
+
+def test_aurora_primary_session_db_and_resumed_card_activity_fallback(control_plane, sleeper, monkeypatch, tmp_path):
+    """Under real SessionDB(aurora_primary=True), refresh_outcome calls get_session and sends running process."""
+    from hermes_state import SessionDB
+
+    registry = registry_module.process_registry
+    live = _live(sleeper, "proc_aurora")
+    registry._running[live.id] = live
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(aurora_sessions, "get_session", lambda sid, **kw: {"id": sid, "parent_session_id": None})
+    adb = SessionDB()
+    try:
+        assert getattr(adb, "_aurora_primary", False) is True
+        so.refresh_outcome("chat", "turn_end", db=adb)
+        assert _running(control_plane[-1]) == ["process:proc_aurora"]
+        assert "processes_error" not in control_plane[-1]
+    finally:
+        adb.close()
