@@ -56,7 +56,7 @@ def live_primary_config(home: Path) -> PrimaryConfig | None:
     if config is None:
         return None
     try:
-        receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8"))
+        receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError):

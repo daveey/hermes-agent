@@ -302,3 +302,11 @@ def test_unreadable_activation_receipt_does_not_reopen_sqlite():
     with pytest.raises(sqlite3.OperationalError, match="cannot read cron activation receipt"):
         executions._connect()
     assert not (home / "cron" / "executions.db").exists()
+
+
+def test_bom_activation_receipt_selects_same_primary():
+    from cron.storage.config import live_primary_config, primary_config
+    home = get_hermes_home()
+    receipt = home / "cron-aurora-primary.json"
+    receipt.write_bytes(b"\xef\xbb\xbf" + receipt.read_bytes())
+    assert live_primary_config(home) == primary_config(home)
