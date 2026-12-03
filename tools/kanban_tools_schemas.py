@@ -13,6 +13,28 @@ KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
 COMPLETION_OUTCOME_VALUES = ("passed", "failed", "partial", "unverified")
 
+
+def normalize_completion_outcome(value: Any) -> str | None:
+    """Validate and normalize an optional ``completion_outcome`` value.
+
+    Returns ``None`` when ``value is None``, a lowercase canonical outcome from
+    :data:`COMPLETION_OUTCOME_VALUES`, or raises :class:`ValueError`.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
+            f"got {type(value).__name__}"
+        )
+    normalized = value.strip().lower()
+    if normalized not in COMPLETION_OUTCOME_VALUES:
+        raise ValueError(
+            f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
+            f"got {value!r}"
+        )
+    return normalized
+
 _DESC_TASK_ID_DEFAULT = (
     "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env — the "
     "task the dispatcher spawned you to work on. That default only exists for "

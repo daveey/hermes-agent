@@ -488,7 +488,7 @@ def test_kanban_depend_on_links_and_releases_leased_run(tmp_path: Path) -> None:
     assert json.loads(res_file.read_text(encoding="utf-8"))["exit_kind"] == "scheduled"
 
 
-def test_tool_complete_passes_completion_and_exit_envelope_with_422_fallback(tmp_path: Path) -> None:
+def test_tool_complete_passes_completion_and_exit_envelope_and_fails_loud_on_422(tmp_path: Path) -> None:
     res_file = tmp_path / "comp.json"
     cp = StructuralFakeCP()
     md = {"verdict": "approve", "reviewed_sha": "abc123"}
@@ -507,7 +507,7 @@ def test_tool_complete_passes_completion_and_exit_envelope_with_422_fallback(tmp
     assert comp_call[2]["exit_envelope"]["exit_kind"] == "completed"
     assert json.loads(res_file.read_text(encoding="utf-8"))["completion"] == md
 
-    # Legacy CP returning 422 on completion/exit_envelope falls back cleanly
+    # HTTP 422 on /complete fails loud instead of silently retrying with stripped fields
     cp_legacy = StructuralFakeCP(reject_complete_v1=True)
     out_leg = json.loads(
         ak.try_tool_dispatch(
@@ -518,7 +518,12 @@ def test_tool_complete_passes_completion_and_exit_envelope_with_422_fallback(tmp
         )
         or "{}"
     )
-    assert out_leg["ok"] is True
+    assert "error" in out_leg
+    assert "extra fields not permitted" in out_leg["error"]
+    legacy_comp_calls = [b for _, p, b in cp_legacy.calls if p == f"/v1/leases/{RUN_UUID}/complete"]
+    assert len(legacy_comp_calls) == 1
+    assert legacy_comp_calls[0]["completion"] == md
+    assert legacy_comp_calls[0]["exit_envelope"]["exit_kind"] == "completed"
 
 
 def test_sqlite_fallback_structural_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

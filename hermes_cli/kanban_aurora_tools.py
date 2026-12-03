@@ -23,6 +23,7 @@ from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.redact import redact_sensitive_text
 from hermes_cli import control_plane
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+from tools.kanban_tools_schemas import normalize_completion_outcome
 
 
 def _ak():
@@ -236,40 +237,16 @@ def _post_comment(cli: Any, tid: str, body: str, *, author: str) -> dict[str, An
     return cli.add_comment(tid, body, author=author)
 
 
-_VALID_COMPLETION_OUTCOMES = ("passed", "failed", "partial", "unverified")
-
-
-def _normalize_completion_outcome(raw: Any) -> tuple[Optional[str], Optional[str]]:
-    if raw is None:
-        return None, None
+def _extract_metadata_completion_outcome(metadata: Optional[dict[str, Any]]) -> Optional[str]:
+    if not isinstance(metadata, dict):
+        return None
+    raw = metadata.get("completion_outcome")
     if not isinstance(raw, str):
-        return None, (
-            f"completion_outcome must be one of {list(_VALID_COMPLETION_OUTCOMES)}, "
-            f"got {type(raw).__name__}"
-        )
-    normalized = raw.strip().lower()
-    if normalized not in _VALID_COMPLETION_OUTCOMES:
-        return None, (
-            f"completion_outcome must be one of {list(_VALID_COMPLETION_OUTCOMES)}, "
-            f"got {raw!r}"
-        )
-    return normalized, None
-
-
-def _extract_completion_outcome(
-    completion_outcome: Optional[str],
-    metadata: Optional[dict[str, Any]],
-) -> Optional[str]:
-    if completion_outcome is not None:
-        normalized, err = _normalize_completion_outcome(completion_outcome)
-        return normalized if err is None else completion_outcome
-    if isinstance(metadata, dict):
-        raw = metadata.get("completion_outcome")
-        if isinstance(raw, str):
-            normalized = raw.strip().lower()
-            if normalized in _VALID_COMPLETION_OUTCOMES:
-                return normalized
-    return None
+        return None
+    try:
+        return normalize_completion_outcome(raw)
+    except ValueError:
+        return None
 
 
 def _lease_complete(
@@ -286,63 +263,26 @@ def _lease_complete(
     exit_envelope: Optional[dict[str, Any]] = None,
     completion_outcome: Optional[str] = None,
 ) -> dict[str, Any]:
-    resolved_outcome = _extract_completion_outcome(completion_outcome, metadata)
-    retry_metadata = dict(metadata) if isinstance(metadata, dict) else None
+    resolved_outcome = completion_outcome
     if resolved_outcome is not None:
-        if retry_metadata is None:
-            retry_metadata = {}
-        retry_metadata["completion_outcome"] = resolved_outcome
-    has_v1 = completion is not None or exit_envelope is not None or resolved_outcome is not None
-    outcome_kw = {"completion_outcome": resolved_outcome} if resolved_outcome is not None else {}
-    if hasattr(cli, "lease_complete"):
         try:
-            return cli.lease_complete(
-                run_id,
-                lease_token,
-                summary=summary,
-                result=result,
-                next_status=next_status,
-                metadata=metadata,
-                session_id=session_id,
-                completion=completion,
-                exit_envelope=exit_envelope,
-                **outcome_kw,
-            )
-        except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
-            if not has_v1 or exc.status != 422:
-                raise
-            retry_kw = {"completion_outcome": None} if resolved_outcome is not None else {}
-            return cli.lease_complete(
-                run_id,
-                lease_token,
-                summary=summary,
-                result=result,
-                next_status=next_status,
-                metadata=retry_metadata,
-                session_id=session_id,
-                **retry_kw,
-            )
-    body = {k: v for k, v in {
-        "lease_token": lease_token,
-        "summary": summary,
-        "result": result,
-        "next_status": next_status,
-        "metadata": retry_metadata,
-        "session_id": session_id,
-        "completion": completion,
-        "exit_envelope": exit_envelope,
-        "completion_outcome": resolved_outcome,
-    }.items() if v is not None}
-    path = f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete"
-    try:
-        return cli._request("POST", path, body=body)
-    except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
-        if not has_v1 or exc.status != 422:
-            raise
-        body.pop("completion", None)
-        body.pop("exit_envelope", None)
-        body.pop("completion_outcome", None)
-        return cli._request("POST", path, body=body)
+            resolved_outcome = normalize_completion_outcome(resolved_outcome)
+        except ValueError:
+            pass
+    else:
+        resolved_outcome = _extract_metadata_completion_outcome(metadata)
+    return cli.lease_complete(
+        run_id,
+        lease_token,
+        summary=summary,
+        result=result,
+        next_status=next_status,
+        metadata=metadata,
+        session_id=session_id,
+        completion=completion,
+        exit_envelope=exit_envelope,
+        completion_outcome=resolved_outcome,
+    )
 
 
 def _lease_block(
@@ -750,9 +690,10 @@ def _tool_complete(
 ) -> str:
     if not tid:
         return _err("task_id is required")
-    completion_outcome, outcome_err = _normalize_completion_outcome(a.get("completion_outcome"))
-    if outcome_err:
-        return _err(outcome_err)
+    try:
+        completion_outcome = normalize_completion_outcome(a.get("completion_outcome"))
+    except ValueError as exc:
+        return _err(str(exc))
     metadata = a.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
         return _err(f"metadata must be an object/dict, got {type(metadata).__name__}")
@@ -767,7 +708,7 @@ def _tool_complete(
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
         metadata["completion_outcome"] = completion_outcome
     else:
-        completion_outcome = _extract_completion_outcome(None, metadata)
+        completion_outcome = _extract_metadata_completion_outcome(metadata)
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
         from hermes_cli.run_exit_envelope import build_run_exit_envelope, write_run_exit_envelope

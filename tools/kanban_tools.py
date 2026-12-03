@@ -24,13 +24,12 @@ from hermes_cli.config import cfg_get, load_config
 from hermes_cli import kanban_aurora_tools
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
-    COMPLETION_OUTCOME_VALUES,
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CONTINUE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
     KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
     KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
-    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA, normalize_completion_outcome)
 
 logger = logging.getLogger(__name__)
 
@@ -797,21 +796,7 @@ def _handle_complete(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_complete", args)
     summary = _redact_opt(args.get("summary"))
     result = _redact_opt(args.get("result"))
-    raw_outcome = args.get("completion_outcome")
-    completion_outcome: Optional[str] = None
-    if raw_outcome is not None:
-        if not isinstance(raw_outcome, str):
-            return tool_error(
-                f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
-                f"got {type(raw_outcome).__name__}"
-            )
-        normalized_outcome = raw_outcome.strip().lower()
-        if normalized_outcome not in COMPLETION_OUTCOME_VALUES:
-            return tool_error(
-                f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
-                f"got {raw_outcome!r}"
-            )
-        completion_outcome = normalized_outcome
+    completion_outcome = normalize_completion_outcome(args.get("completion_outcome"))
     metadata = args.get("metadata")
     if isinstance(metadata, dict):
         metadata = _redact_metadata(metadata)

@@ -8,9 +8,13 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli.aurora_kanban import AuroraKanbanClient, AuroraKanbanError
-from hermes_cli.control_plane import ControlPlaneClient
+from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, build_lease_complete_body
 from hermes_cli import kanban_aurora_tools
-from tools.kanban_tools_schemas import COMPLETION_OUTCOME_VALUES, KANBAN_COMPLETE_SCHEMA
+from tools.kanban_tools_schemas import (
+    COMPLETION_OUTCOME_VALUES,
+    KANBAN_COMPLETE_SCHEMA,
+    normalize_completion_outcome,
+)
 
 
 def _setup_local_task(tmp_path, monkeypatch, *, task_title: str = "QA check"):
@@ -35,6 +39,17 @@ def _setup_local_task(tmp_path, monkeypatch, *, task_title: str = "QA check"):
     finally:
         conn.close()
     return db_path, tid
+
+
+def test_normalize_completion_outcome():
+    assert normalize_completion_outcome(None) is None
+    assert normalize_completion_outcome("passed") == "passed"
+    assert normalize_completion_outcome("  FAILED ") == "failed"
+    assert normalize_completion_outcome("Partial") == "partial"
+    assert normalize_completion_outcome("unverified") == "unverified"
+    for bad in ("unknown", "", "   ", 123, True):
+        with pytest.raises(ValueError, match="completion_outcome"):
+            normalize_completion_outcome(bad)
 
 
 def test_kanban_complete_schema_declares_completion_outcome():
@@ -258,25 +273,57 @@ def test_aurora_tool_complete_rejects_invalid_outcome():
     assert cli.calls == []
 
 
-def test_aurora_lease_complete_422_fallback_strips_completion_outcome():
+def test_aurora_lease_complete_propagates_422_loudly():
     cli = _FakeAuroraClient(fail_first_422=True)
-    resp = kanban_aurora_tools._lease_complete(
-        cli,
-        "run_422",
-        "tok_422",
-        summary="Fallback test",
-        result="Fallback test",
-        next_status="done",
-        metadata={"completion_outcome": "unverified"},
-        session_id=None,
-        completion={"completion_outcome": "unverified"},
-        exit_envelope={"status": "completed"},
-        completion_outcome="unverified",
-    )
-    assert resp["status"] == "done"
-    assert len(cli.calls) == 2
+    with pytest.raises(AuroraKanbanError) as exc_info:
+        kanban_aurora_tools._lease_complete(
+            cli,
+            "run_422",
+            "tok_422",
+            summary="No silent strip",
+            result="No silent strip",
+            next_status="done",
+            metadata={"completion_outcome": "unverified"},
+            session_id="sess_422",
+            completion={"completion_outcome": "unverified"},
+            exit_envelope={"status": "completed"},
+            completion_outcome="unverified",
+        )
+    assert exc_info.value.status == 422
+    assert len(cli.calls) == 1
     assert cli.calls[0]["completion_outcome"] == "unverified"
-    assert cli.calls[1]["completion_outcome"] is None
+    assert cli.calls[0]["completion"] == {"completion_outcome": "unverified"}
+    assert cli.calls[0]["exit_envelope"] == {"status": "completed"}
+    assert cli.calls[0]["session_id"] == "sess_422"
+
+
+def test_aurora_lease_complete_propagates_control_plane_422_loudly():
+    class _FailingControlPlaneClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def lease_complete(self, run_id: str, lease_token: str, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append({"run_id": run_id, "lease_token": lease_token, **kwargs})
+            raise ControlPlaneError("HTTP 422: validation failed", status=422)
+
+    cli = _FailingControlPlaneClient()
+    with pytest.raises(ControlPlaneError) as exc_info:
+        kanban_aurora_tools._lease_complete(
+            cli,
+            "run_cp422",
+            "tok_cp422",
+            summary="Fail loud",
+            result="Fail loud",
+            next_status="done",
+            metadata={"checks": 2},
+            session_id="sess_cp",
+            completion={"checks": 2},
+            exit_envelope={"status": "completed"},
+            completion_outcome="failed",
+        )
+    assert exc_info.value.status == 422
+    assert len(cli.calls) == 1
+    assert cli.calls[0]["completion_outcome"] == "failed"
 
 
 def test_aurora_and_control_plane_clients_forward_completion_outcome():
@@ -284,9 +331,9 @@ def test_aurora_and_control_plane_clients_forward_completion_outcome():
     ak = AuroraKanbanClient("http://127.0.0.1:8780", api_token="t")
     ak._request = lambda method, path, body=None, **_kw: ak_posted.append({"method": method, "path": path, "body": body}) or {"ok": True}  # type: ignore[assignment]
 
-    ak.lease_complete("r1", "tok1", summary="done", completion_outcome="failed")
+    ak.lease_complete("r1", "tok1", summary="done", completion_outcome=" Failed ")
     ak.lease_complete("r2", "tok2", summary="done", metadata={"completion_outcome": "PARTIAL"})
-    ak.lease_complete("r3", "tok3", summary="done", metadata={"completion_outcome": "failed"}, completion_outcome=None)
+    ak.lease_complete("r3", "tok3", summary="done", metadata={"checks": 2})
 
     assert ak_posted[0]["path"] == "/v1/leases/r1/complete"
     assert ak_posted[0]["body"]["completion_outcome"] == "failed"
@@ -299,12 +346,24 @@ def test_aurora_and_control_plane_clients_forward_completion_outcome():
 
     cp.lease_complete("r4", "tok4", summary="done", completion_outcome="unverified")
     cp.lease_complete("r5", "tok5", summary="done", metadata={"completion_outcome": "passed"})
-    cp.lease_complete("r6", "tok6", summary="done", metadata={"completion_outcome": "failed"}, completion_outcome=None)
+    cp.lease_complete("r6", "tok6", summary="done", metadata={"checks": 2})
 
     assert cp_posted[0]["path"] == "/v1/leases/r4/complete"
     assert cp_posted[0]["body"]["completion_outcome"] == "unverified"
     assert cp_posted[1]["body"]["completion_outcome"] == "passed"
     assert "completion_outcome" not in cp_posted[2]["body"]
+
+    assert build_lease_complete_body(
+        "tok7",
+        summary="done",
+        metadata={"completion_outcome": "PARTIAL"},
+    ) == {
+        "lease_token": "tok7",
+        "summary": "done",
+        "next_status": "done",
+        "metadata": {"completion_outcome": "PARTIAL"},
+        "completion_outcome": "partial",
+    }
 
 
 def test_aurora_unleased_tool_complete_persists_completion_outcome():
@@ -329,68 +388,3 @@ def test_aurora_unleased_tool_complete_persists_completion_outcome():
         "completion_outcome": "failed",
         "completion_outcome_resolved": False,
     }
-
-
-def test_aurora_lease_complete_422_retry_preserves_outcome_in_metadata_when_metadata_none():
-    cli = _FakeAuroraClient(fail_first_422=True)
-    resp = kanban_aurora_tools._lease_complete(
-        cli,
-        "run_nometa",
-        "tok_nometa",
-        summary="Direct call without metadata",
-        result="Direct call without metadata",
-        next_status="done",
-        metadata=None,
-        session_id="sess_1",
-        completion_outcome="failed",
-    )
-    assert resp["status"] == "done"
-    assert len(cli.calls) == 2
-    assert cli.calls[0]["completion_outcome"] == "failed"
-    assert cli.calls[1]["completion_outcome"] is None
-    assert cli.calls[1]["metadata"] == {"completion_outcome": "failed"}
-    assert cli.calls[1]["session_id"] == "sess_1"
-
-
-def test_aurora_lease_complete_raw_request_fallback_preserves_metadata_and_session_on_422():
-    class _RawRequestOnlyClient:
-        def __init__(self) -> None:
-            self.posts: list[dict[str, Any]] = []
-            self._failed_once = False
-
-        def _request(self, method: str, path: str, *, body: dict[str, Any] | None = None) -> dict[str, Any]:
-            self.posts.append({"method": method, "path": path, "body": dict(body or {})})
-            if not self._failed_once and body and "completion_outcome" in body:
-                self._failed_once = True
-                raise AuroraKanbanError(422, "HTTP 422: unknown field")
-            return {"status": "done"}
-
-    cli = _RawRequestOnlyClient()
-    caller_meta = {"checks": 4}
-    resp = kanban_aurora_tools._lease_complete(
-        cli,
-        "run_raw",
-        "tok_raw",
-        summary="Raw fallback",
-        result="Raw fallback",
-        next_status="done",
-        metadata=caller_meta,
-        session_id="sess_raw",
-        completion={"checks": 4},
-        exit_envelope={"status": "completed"},
-        completion_outcome="partial",
-    )
-    assert resp["status"] == "done"
-    assert caller_meta == {"checks": 4}
-    assert len(cli.posts) == 2
-    first_body = cli.posts[0]["body"]
-    assert first_body["completion_outcome"] == "partial"
-    assert first_body["metadata"] == {"checks": 4, "completion_outcome": "partial"}
-    assert first_body["session_id"] == "sess_raw"
-
-    retry_body = cli.posts[1]["body"]
-    assert "completion_outcome" not in retry_body
-    assert "completion" not in retry_body
-    assert "exit_envelope" not in retry_body
-    assert retry_body["metadata"] == {"checks": 4, "completion_outcome": "partial"}
-    assert retry_body["session_id"] == "sess_raw"

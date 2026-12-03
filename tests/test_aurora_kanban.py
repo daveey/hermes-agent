@@ -15,6 +15,7 @@ import pytest
 from gateway import session_context
 from hermes_cli import aurora_kanban as ak
 from hermes_cli import aurora_kanban_dispatch as akd
+from hermes_cli.control_plane import build_lease_complete_body
 
 NOW_DT = datetime(2026, 11, 30, 8, 0, 0, tzinfo=UTC)
 NOW_S = int(NOW_DT.timestamp())
@@ -1231,6 +1232,13 @@ class _CompleteMetaClient:
         if "metadata" in body:
             self.card["metadata"] = body["metadata"]
         return {"card": dict(self.card)}
+
+    def lease_complete(self, run_id: str, lease_token: str, **kwargs: Any) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/leases/{run_id}/complete",
+            body=build_lease_complete_body(lease_token, **kwargs),
+        )
 
     def _request(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
         self.calls.append((method, path, body))
