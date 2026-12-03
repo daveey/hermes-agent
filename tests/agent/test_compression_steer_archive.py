@@ -134,6 +134,20 @@ def test_failed_steer_flush_aborts_before_summary_and_keeps_live_input(native_ag
     assert db.coordination.get_compression_lock_holder(session_id="sid") is None
 
 
+def test_rotation_keeps_its_existing_best_effort_parent_flush(native_agent, monkeypatch):
+    agent, db, messages = native_agent
+    agent.compression_in_place = False
+    for index in range(10):
+        messages.extend(_round(index))
+    assert agent.steer(STEER) is True
+    apply_pending_steer_to_tool_results(agent, messages, 1)
+    monkeypatch.setattr(agent, "_flush_messages_to_session_db", lambda *_args, **_kwargs: False)
+    compacted = _compress(agent, messages)
+    assert agent.session_id != "sid"
+    assert len(compacted) < len(messages)
+    assert any(row["display_kind"] == STEER_DISPLAY_KIND for row in _raw(db))
+
+
 @pytest.mark.parametrize("message", [
     None,
     {"role": "tool", "display_kind": "steer"},
