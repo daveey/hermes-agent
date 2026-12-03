@@ -87,6 +87,48 @@ def test_replacement_consensus(runtime, second):
                          ('safe' if second == 'safe' else admission.WITHHELD)]
 
 
+@pytest.mark.parametrize('retry', [True, False])
+def test_mixed_hold_and_replace_withholds(runtime, retry):
+    agent, manager = runtime
+    seen = []
+    def mixed(hold_budget, **kwargs):
+        seen.append(hold_budget)
+        return {'replace': 'safe', 'hold': True, 'nudge': 'revise'}
+    manager._hooks[admission.HOOK] = [mixed]
+    admission.begin_turn(agent)
+    rows = [{'role': 'user', 'content': 'question'}]
+    if retry:
+        assert admission.evaluate_candidate(agent, 'raw', rows) == (admission.WITHHELD, True)
+        assert rows[-1]['content'].endswith('revise')
+        assert seen == [2]
+    else:
+        assert admission.terminal_text(agent, 'raw') == admission.WITHHELD
+        assert rows == [{'role': 'user', 'content': 'question'}]
+        assert seen == [0]
+
+
+@pytest.mark.parametrize('result_kind', ['dict', 'none', 'non-dict'])
+@pytest.mark.parametrize('has_state', [True, False])
+def test_end_turn_cleans_independent_histories_and_preserves_aliases(result_kind, has_state):
+    keep = {'role': 'user', 'content': 'real'}
+    private = {'role': 'user', 'content': 'private', admission.FLAG: True}
+    # Preserve unflagged and false-flagged rows, including non-dict extension data.
+    ordinary = [keep, {'role': 'assistant', admission.FLAG: False}, 'extension']
+    live, returned, snapshot = (ordinary + [private] for _ in range(3))
+    agent = SimpleNamespace(_session_messages=live)
+    if has_state:
+        agent._final_admission = admission.Admission(None, (), turn_rows=snapshot)
+    result = {'messages': returned} if result_kind == 'dict' else (None if result_kind == 'none' else [])
+    admission.end_turn(agent, result)
+    assert agent._session_messages is live and live == ordinary
+    assert returned == (ordinary if result_kind == 'dict' else ordinary + [private])
+    assert snapshot == (ordinary if has_state else ordinary + [private])
+    # Missing, malformed, and already-clean histories are harmless and idempotent.
+    admission.end_turn(agent, result)
+    admission.end_turn(SimpleNamespace(_session_messages='not a history', _final_admission=False), {'messages': None})
+    admission.end_turn(SimpleNamespace(), None)
+
+
 def test_hold_at_zero_and_interrupt_cannot_release(runtime):
     agent, manager = runtime
     observed = []

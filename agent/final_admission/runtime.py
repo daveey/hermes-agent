@@ -85,12 +85,11 @@ def _decision(state: Admission, agent: Any, text: str, messages: list[dict], bud
         if not isinstance(result, dict):
             return WITHHELD, ""
         replacement = result.get("replace")
-        if isinstance(replacement, str) and replacement.strip():
-            replacements.append(replacement.strip())
-
-        elif result.get("hold"):
+        if result.get("hold"):
             nudge = result.get("nudge")
             nudges.append(nudge.strip() if isinstance(nudge, str) and nudge.strip() else "Revise the withheld draft.")
+        elif isinstance(replacement, str) and replacement.strip():
+            replacements.append(replacement.strip())
         else:
             return WITHHELD, ""
     if nudges:
@@ -133,6 +132,23 @@ def evaluate_candidate(agent: Any, text: str, messages: list[dict], *, retry: bo
     state.replaced = admitted != text
     state.approved = admitted
     return admitted, False
+
+
+def end_turn(agent: Any, result: Any) -> None:
+    """Discard private retries at the outer loop exit, including exceptions and early returns.
+
+    Preserve list identity for live aliases. A result may own a different history list;
+    the admission snapshot may also retain an earlier list after compaction.
+    """
+    histories = [getattr(agent, "_session_messages", None)]
+    if isinstance(result, dict):
+        histories.append(result.get("messages"))
+    state = getattr(agent, "_final_admission", None)
+    if isinstance(state, Admission):
+        histories.append(state.turn_rows)
+    for rows in histories:
+        if isinstance(rows, list):
+            rows[:] = [row for row in rows if not (isinstance(row, dict) and row.get(FLAG))]
 
 
 def terminal_text(agent: Any, text: Any) -> Any:

@@ -1848,8 +1848,10 @@ def run_conversation(
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent import turn_tool_tally
     from agent.voice_turn_route import end_voice_turn_route
+    from agent.final_admission.runtime import end_turn as end_final_admission
     from tools.vision_tools_history_budget import native_turn_images
 
+    result = None
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
     turn_tool_tally.reset(agent)
@@ -1875,6 +1877,7 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            end_final_admission(agent, result)
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).

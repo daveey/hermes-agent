@@ -2,7 +2,9 @@
 from run_agent import AIAgent
 
 from tests.agent import test_hold_stream_exits as helpers
-from tests.fakes.fake_llm_provider import Text, ToolCall
+from tests.fakes.fake_llm_provider import Error, Text, ToolCall
+
+import pytest
 
 held = helpers.held
 
@@ -30,6 +32,47 @@ def test_hold_retries_privately_and_cleans_history(held):
     replay = server.main_requests()[1]['messages']
     assert any('NOT shown' in str(row.get('content')) for row in replay)
     assert any(row.get('content') == 'UNADMITTED request' for row in replay)
+
+
+@pytest.mark.parametrize('exit_kind', ['provider-error', 'exception'])
+def test_private_retry_does_not_cross_terminal_exit(held, monkeypatch, exit_kind):
+    agents = []
+    original = helpers._agent
+    def capture(*args, **kwargs):
+        agent = original(*args, **kwargs)
+        agents.append(agent)
+        return agent
+    monkeypatch.setattr(helpers, '_agent', capture)
+    if exit_kind == 'exception':
+        class Abort(BaseException):
+            pass
+        from agent import final_admission
+        evaluate = final_admission.evaluate_candidate
+        def fail_after_hold(*args, **kwargs):
+            answer = evaluate(*args, **kwargs)
+            assert answer[1]
+            raise Abort('abort after private retry')
+        monkeypatch.setattr(final_admission, 'evaluate_candidate', fail_after_hold)
+        with pytest.raises(Abort, match='abort after private retry'):
+            held([Text('UNADMITTED draft')], plugin_body=PLUGIN)
+        assert 'UNADMITTED' not in str(agents[0]._session_messages)
+        assert 'Remove the unadmitted request.' not in str(agents[0]._session_messages)
+        return
+    result, _, _, server, _ = held(
+        [Text('UNADMITTED draft'), Error(status=400, message='bad request'), Text('Next answer.')],
+        plugin_body=PLUGIN)
+    assert result.get('failed')
+    assert 'UNADMITTED' not in str(result['messages'])
+    assert 'Remove the unadmitted request.' not in str(result['messages'])
+    assert 'UNADMITTED' not in str(agents[0]._session_messages)
+    agents[0].run_conversation('A different question', conversation_history=result['messages'])
+    wire = server.main_requests()[-1]['messages']
+    assert 'UNADMITTED' not in str(wire)
+    assert 'Remove the unadmitted request.' not in str(wire)
+    # Same-turn continuation still had the original pair before terminal cleanup.
+    retry = server.main_requests()[1]['messages']
+    assert 'UNADMITTED draft' in str(retry)
+    assert 'Remove the unadmitted request.' in str(retry)
 
 
 def test_exhaustion_replaces_instead_of_releasing_rejected_draft(held):
