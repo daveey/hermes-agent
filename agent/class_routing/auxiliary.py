@@ -12,8 +12,6 @@ import contextlib
 from copy import deepcopy
 from functools import wraps
 from inspect import signature
-import json
-import sqlite3
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -202,18 +200,15 @@ def _client(runtime: dict, config: dict):
 def _peek_sticky_route(identity: str, level: str) -> tuple[str, str] | None:
     from hermes_constants import get_hermes_home
 
-    db_path = get_hermes_home() / "model-routing.sqlite3"
-    if not db_path.is_file():
-        return None
-    with contextlib.suppress(Exception), contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
-        alias_row = db.execute("SELECT root FROM aliases WHERE session=?", (identity,)).fetchone()
-        root = alias_row[0] if alias_row else identity
-        row = db.execute("SELECT metadata FROM routes WHERE root=? AND class=?", (root, level)).fetchone()
-        if row:
-            meta = json.loads(row[0])
-            prov, mod = meta.get("selected_provider"), meta.get("selected_model")
-            if prov and mod:
-                return (str(prov), str(mod))
+    from agent.class_routing.state import RoutingState
+
+    meta = None
+    with contextlib.suppress(Exception):
+        meta = RoutingState(get_hermes_home() / "model-routing.sqlite3").peek(identity, level)
+    if meta:
+        prov, mod = meta.get("selected_provider"), meta.get("selected_model")
+        if prov and mod:
+            return (str(prov), str(mod))
     return None
 
 
