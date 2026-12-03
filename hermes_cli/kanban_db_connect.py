@@ -59,9 +59,18 @@ def _resolve_busy_timeout_ms() -> int:
 
 
 def _register_legacy_udfs(conn: sqlite3.Connection) -> None:
-    """Register legacy usage-protocol UDFs so existing triggers in sqlite_master parse cleanly."""
+    """Register legacy SQLite UDFs so existing triggers in sqlite_master parse and run cleanly."""
     conn.create_function("hermes_usage_protocol", 0, lambda: 2)
     conn.create_function("hermes_usage_summary_authorized", 6, lambda *_row: 0)
+    conn.create_function("kanban_containment_held", 1, lambda _task_id: 0)
+    conn.create_function("kanban_containment_write", 1, lambda _task_id: 1)
+    conn.create_function("kanban_containment_delete", 1, lambda _task_id: 1)
+    conn.create_function("kanban_containment_terminal", 1, lambda _task_id: 1)
+    conn.create_function("kanban_containment_sync_task", 1, lambda _task_id: 1)
+    conn.create_function("kanban_containment_sync_edge", 2, lambda _parent_id, _child_id: 1)
+    conn.create_function("kanban_containment_sync_event", 4, lambda *_args: 1)
+    conn.create_function("kanban_containment_cache_write", 0, lambda: 1)
+    conn.create_function("kanban_owner_reassessment_cache_write", 0, lambda: 1)
 
 
 def _sqlite_connect(path: Path) -> sqlite3.Connection:
