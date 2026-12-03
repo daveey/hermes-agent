@@ -34,7 +34,21 @@ import { simplifiedAgentsCopy } from './simplified-agents'
 export const jaOverrides = {
   simplifiedAgents: simplifiedAgentsCopy['ja'],
   keybinds: {
-    actions: { 'agents.new': '新しいプロファイル（プロファイルページ）', 'nav.back': '戻る', 'nav.forward': '進む' }
+    actions: {
+      'agents.new': '新しいプロファイル（プロファイルページ）',
+      'nav.back': '戻る',
+      'nav.forward': '進む',
+      'session.newSameGateway': '現在のゲートウェイで新規セッション',
+      'session.toggleBlocked': '現在のセッションをブロック／解除',
+      'session.resume': '現在のチャットに「resume」を送信',
+      'app.reloadAll': 'バックエンドを再起動してウィンドウを再読み込み',
+      'session.nextNeedsYou': '次の要対応セッション',
+      'session.prevNeedsYou': '前の要対応セッション',
+      'session.nextSession': '次のセッション',
+      'session.prevSession': '前のセッション',
+      'session.rename': '現在のセッション名を変更…',
+      'session.moveToProject': '現在のセッションをプロジェクトへ移動…'
+    }
   },
   gatewayGroupOpen: {
     opening: 'グループチャットを開いています…',
@@ -2341,6 +2355,7 @@ export const jaOverrides = {
       renameFailed: '名前の変更に失敗しました',
       renameTitle: 'セッションの名前を変更',
       renameDesc: '空欄にするとクリアされます。',
+      suggestingName: '名前を提案中…',
       untitledPlaceholder: '無題のセッション',
       deleteTitle: 'セッションを削除しますか？',
       deleteDesc: title => `「${title}」を完全に削除します。この操作は元に戻せません。`,

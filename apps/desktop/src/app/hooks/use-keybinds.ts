@@ -123,6 +123,8 @@ import {
   SETTINGS_ROUTE
 } from '../routes'
 
+import { buildForkSessionKeybindHandlers } from './fork-session-keybinds'
+
 function keybindYieldsToActiveLayer(event: KeyboardEvent, combo: string): boolean {
   if ($findInPage.get().active && findBarClaimsCombo(combo)) {
     return true
@@ -368,6 +370,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'session.focusSearch': requestSessionSearchFocus,
     'session.togglePin': deps.toggleSelectedPin,
     'session.archive': deps.archiveSelectedSession,
+    ...buildForkSessionKeybindHandlers({ goToSession, startFreshSession: deps.startFreshSession }),
     'conversation.scrollPageUp': () => requestThreadPageScroll(-1, $focusedStoredSessionId.get()),
     'conversation.scrollPageDown': () => requestThreadPageScroll(1, $focusedStoredSessionId.get()),
     // openWorktreeDialog resolves the target. There is no test for a repo

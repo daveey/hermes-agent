@@ -6,8 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const shortcuts = [
   { id: 'agents.new', native: ['mod+n'], mac: 'mod+ctrl+n', tab: 'alt+n' },
   { id: 'session.new', native: ['mod+n'], mac: 'mod+ctrl+n', tab: 'alt+n' },
+  { id: 'session.newSameGateway', native: ['mod+shift+n'], mac: 'mod+ctrl+shift+n', tab: 'alt+shift+n' },
   { id: 'session.newTab', native: ['mod+t'], mac: 'mod+ctrl+t', tab: 'alt+t' },
-  { id: 'session.newWindow', native: ['mod+shift+n'], mac: 'mod+ctrl+shift+n', tab: 'alt+shift+n' },
+  { id: 'session.moveToProject', native: ['mod+shift+p'], mac: 'mod+ctrl+shift+p', tab: 'alt+shift+p' },
   { id: 'session.next', native: ['ctrl+tab', 'ctrl+pagedown'], mac: 'mod+ctrl+]', tab: 'alt+]' },
   { id: 'session.prev', native: ['ctrl+shift+tab', 'ctrl+pageup'], mac: 'mod+ctrl+[', tab: 'alt+[' },
   { id: 'view.closeTab', native: ['mod+w'], mac: 'mod+ctrl+w', tab: 'alt+w' },
@@ -193,7 +194,7 @@ it('factory defaults spelled ctrl and mod do not warn against each other', async
 })
 
 it.each([
-  ['MacIntel', 'mod+[', 'mod+]'],
+  ['MacIntel', 'mod+alt+[', 'mod+alt+]'],
   ['Win32', 'alt+left', 'alt+right']
 ])('an app window (no browser toolbar) binds Back/Forward on %s; a tab leaves them to the browser', async (platform, back, forward) => {
   setPlatform(platform)

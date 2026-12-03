@@ -33,7 +33,7 @@ import { normalizeProfileKey } from '@/store/profile'
 import { $projects } from '@/store/projects'
 import { $pullRequestsByBranch, sessionPrKey } from '@/store/pull-requests'
 import { sessionPinId } from '@/store/session'
-import { $sessionDotStateById, hasLiveTurn, showsRunningArc } from '@/store/session-dot-state'
+import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
 import { $sessionListDensity } from '@/store/session-list-density'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
@@ -62,7 +62,7 @@ import { SessionRowCardTimers } from './session-row-card-timers'
 import { sessionRowDetails } from './session-row-details'
 import { resolveSessionRowClick } from './session-row-gesture'
 import { SessionRowSlot } from './session-row-slots'
-import { resolveSessionStripe, SessionRowStatusStripe } from './session-row-stripe'
+import { resolveSessionStripe, SessionRowStatusStripe, useSessionParkSync } from './session-row-stripe'
 import { useProfilePrewarm } from './use-profile-prewarm'
 
 interface SidebarSessionRowProps extends React.ComponentProps<'div'> {
@@ -134,6 +134,7 @@ function formatAge(seconds: number, r: Translations['sidebar']['row']): string {
 }
 
 function useRowStatusAndMarks(session: SessionInfo, card: boolean) {
+  useSessionParkSync(session)
   const gatewayRegistry = useStore($connectionsRegistry)
   const gatewayId = sessionGatewayId(session, gatewayRegistry)
 
@@ -509,7 +510,10 @@ function SidebarSessionRowImpl({
         style={style}
         {...rest}
       >
-        {showsRunningArc(dotState) && <span aria-hidden="true" className="arc-border arc-row" />}
+        {/* The travelling arc marks the SELECTED row (what the pane shows),
+            not a working one: with several sessions busy the arcs drowned out
+            which row was active. */}
+        {isSelected && <span aria-hidden="true" className="arc-border arc-row" />}
         <SessionRowStatusStripe outcomePainted={outcomePainted} session={session} statusStripe={statusStripe} />
         {/* #38072 finding 3: the row's body is a DIV, not a button — the
             reorder grabber (dnd-kit role="button" + tabIndex, kept for

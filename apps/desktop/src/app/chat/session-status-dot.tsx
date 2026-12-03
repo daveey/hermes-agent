@@ -9,7 +9,7 @@ import { $sessionColorById, sessionColorFor } from '@/store/session-color'
 import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-state'
 import type { SessionInfo } from '@/types/hermes'
 
-import { resolveSessionStripe } from './sidebar/session-row-stripe'
+import { resolveSessionStripe, useSessionParkSync } from './sidebar/session-row-stripe'
 
 // A pure lookup table: each state maps to its className, aria-label, and title.
 // No priority resolution here — $sessionDotStateById already picked one.
@@ -178,6 +178,7 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
   )
 
   const variant = DOT_VARIANTS[dotState]
+  useSessionParkSync(session)
   const stripe = session ? resolveSessionStripe(session, !session.archived).statusStripe : null
   const stripeRunning = stripe === 'waiting' && session?.outcome?.status?.kind === 'running'
 

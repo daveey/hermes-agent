@@ -188,6 +188,7 @@ import {
   SidebarSessionSkeletons,
   SidebarStorageCorruptNotice
 } from './section-states'
+import { GlobalSessionRenameDialog } from './session-actions-menu'
 import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
@@ -1963,8 +1964,8 @@ export function ChatSidebar({
         )}
       </SidebarContent>
       <ProjectDialog />
-      {/* One mount for the whole app. The header of WorktreeDialog tells why. */}
       <WorktreeDialog />
+      <GlobalSessionRenameDialog />
     </Sidebar>
   )
 }

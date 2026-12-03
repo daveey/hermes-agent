@@ -11,6 +11,8 @@ import { $diskPluginsScanPending } from '@/contrib/runtime-loader'
 import { getSession } from '@/hermes'
 import { resolveDeepLinkAction } from '@/lib/deeplink-routes'
 import { pathFromHermesDeepLink, resolveHermesOpenPath } from '@/lib/hermes-open-target'
+import { actionAllowedInInput, canonicalizeCombo, isEditableTarget } from '@/lib/keybinds/combo'
+import { runBuiltinAction } from '@/lib/keybinds/plugin-actions'
 import { storedSessionIdForNotification } from '@/lib/session-ids'
 import { announceNewSessionDraftKey } from '@/store/composer'
 import { recordAction } from '@/store/desktop-metrics'
@@ -22,6 +24,7 @@ import {
   onSecondaryRouteOpened
 } from '@/store/gateway-kept-routes'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { $comboIndex } from '@/store/keybinds'
 import { requestMcpInstallFromDeepLink } from '@/store/mcp-deeplink-install'
 import { startMcpHealthChecker, stopMcpHealthChecker } from '@/store/mcp-health'
 import {
@@ -637,6 +640,22 @@ export function useDesktopIntegrations({
       }
 
       if (!commandFocusedPreview(command) && command === 'reload') {
+        // Fork: ⌘R runs whatever action is bound to mod+r (`session.resume`
+        // by default); only an unbound ⌘R reloads the window. ⌥⇧⌘R
+        // (forceReload) is the unconditional reload.
+        const bound = $comboIndex.get().get(canonicalizeCombo('mod+r')) ?? []
+
+        if (bound.length > 0) {
+          const active = document.activeElement
+          const inDialog = active instanceof Element && active.closest('[role="dialog"], [data-slot="dialog-content"]') !== null
+
+          if (!inDialog) {
+            bound.some(id => (!isEditableTarget(active) || actionAllowedInInput(id, 'mod+r')) && runBuiltinAction(id))
+          }
+
+          return
+        }
+
         window.location.reload()
       }
     })

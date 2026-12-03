@@ -64,7 +64,8 @@ import {
 } from '@/store/session'
 import { $sessionColorOverrides, setSessionColorOverride } from '@/store/session-color'
 import { ambientRequestFor } from '@/store/session-gone-latch'
-import type { SessionOwnerRoute } from '@/store/session-request-router'
+import { $sessionRenameTarget, closeSessionRename } from '@/store/session-rename'
+import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles, closeAllOpenSessionTiles, requestForOwnedSession } from '@/store/session-states'
 import { ackStoredSessionId } from '@/store/session-unread'
 import { $sessionListSpansProfiles } from '@/store/shell-policy'
@@ -927,6 +928,7 @@ interface RenameSessionDialogProps {
   currentTitle: string
   profile?: string
   ownerRoute?: SessionOwnerRoute
+  suggest?: boolean
 }
 
 function RenameSessionDialog({
@@ -935,7 +937,8 @@ function RenameSessionDialog({
   sessionId,
   currentTitle,
   profile,
-  ownerRoute
+  ownerRoute,
+  suggest
 }: RenameSessionDialogProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
@@ -943,14 +946,68 @@ function RenameSessionDialog({
   const portal = usePortalShell()
   const [value, setValue] = useState(currentTitle)
   const [submitting, setSubmitting] = useState(false)
+  const [suggesting, setSuggesting] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const editVersionRef = useRef(0)
+  const [openedForSession, setOpenedForSession] = useState<string | null>(null)
+  const targetSession = open ? sessionId : null
+
+  if (targetSession !== openedForSession) {
+    setOpenedForSession(targetSession)
+
+    if (targetSession) {
+      setValue(currentTitle)
+    }
+  }
 
   useEffect(() => {
     if (open) {
-      setValue(currentTitle)
       window.setTimeout(() => inputRef.current?.select(), 0)
     }
-  }, [currentTitle, open])
+  }, [open, sessionId])
+
+  useEffect(() => {
+    const gateway = activeGateway()
+
+    if (!open || !suggest || !sessionId || !gateway) {
+      return
+    }
+
+    let cancelled = false
+    const startEditVersion = editVersionRef.current
+
+    const targetProfile =
+      (profile ?? '').trim() ||
+      ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))?.profile ||
+      undefined
+
+    setSuggesting(true)
+    gateway
+      .request<{ title?: string }>(
+        'session.title.suggest',
+        { session_key: sessionId, ...(targetProfile ? { profile: targetProfile } : {}) },
+        45_000
+      )
+      .then(result => {
+        const title = result?.title?.trim()
+
+        if (!cancelled && title && editVersionRef.current === startEditVersion) {
+          setValue(title)
+          window.setTimeout(() => inputRef.current?.select(), 0)
+        }
+      })
+      .catch(err => console.warn('session.title.suggest failed', err))
+      .finally(() => {
+        if (!cancelled) {
+          setSuggesting(false)
+        }
+      })
+
+    return () => {
+      cancelled = true
+      setSuggesting(false)
+    }
+  }, [open, profile, sessionId, suggest])
 
   const submit = async () => {
     const next = value.trim()
@@ -1000,7 +1057,10 @@ function RenameSessionDialog({
           aria-label={portal ? r.renameTitle : undefined}
           autoFocus
           disabled={submitting}
-          onChange={event => setValue(event.target.value)}
+          onChange={event => {
+            editVersionRef.current += 1
+            setValue(event.target.value)
+          }}
           onKeyDown={event => {
             if (isSubmitEnter(event)) {
               event.preventDefault()
@@ -1013,6 +1073,7 @@ function RenameSessionDialog({
           ref={inputRef}
           value={value}
         />
+        {suggesting && <p className="text-xs text-muted-foreground">{r.suggestingName}</p>}
         <DialogFooter>
           <Button disabled={submitting} onClick={() => onOpenChange(false)} type="button" variant="ghost">
             {t.common.cancel}
@@ -1023,5 +1084,37 @@ function RenameSessionDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+// The ⌘⇧E rename dialog: one app-wide instance driven by `$sessionRenameTarget`
+// (the per-row dialogs above only exist while their row's menu is mounted).
+export function GlobalSessionRenameDialog() {
+  const target = useStore($sessionRenameTarget)
+  const sessions = useStore($sessions)
+
+  if (!target) {
+    return null
+  }
+
+  const session =
+    sessions.find(s => sessionMatchesStoredId(s, target.sessionId)) ??
+    ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, target.sessionId))
+
+  return (
+    <RenameSessionDialog
+      currentTitle={session?.title ?? ''}
+      key={target.sessionId}
+      onOpenChange={open => {
+        if (!open) {
+          closeSessionRename()
+        }
+      }}
+      open
+      ownerRoute={session ? sessionOwnerRouteFromRow(session) : undefined}
+      profile={target.profile}
+      sessionId={target.sessionId}
+      suggest
+    />
   )
 }

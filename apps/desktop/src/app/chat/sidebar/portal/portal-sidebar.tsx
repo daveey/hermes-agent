@@ -42,6 +42,7 @@ import { ProjectDialog } from '../project-dialog'
 import { WorktreeDialog } from '../projects/worktree-dialog'
 import { $sessionListPinDragging } from '../reorderable-list'
 import { SidebarLoadErrorState, SidebarSessionSkeletons, SidebarStorageCorruptNotice } from '../section-states'
+import { GlobalSessionRenameDialog } from '../session-actions-menu'
 import { SimplifiedAgentList } from '../simplified-agent-list'
 import { useBotModeLoaded } from '../simplified-bot-chat-row'
 import { SimplifiedNewSession } from '../simplified-new-session'
@@ -803,6 +804,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
       {botModeLoaded && <PortalBotAgentDialogs />}
       {/* One mount for the whole app. The header of WorktreeDialog tells why. */}
       <WorktreeDialog />
+      <GlobalSessionRenameDialog />
       <CreateAccountCard />
       <UsageStatsCard />
     </Sidebar>

@@ -9,7 +9,7 @@ vi.mock('@/themes/context', () => ({
 
 import { useKeybinds } from '@/app/hooks/use-keybinds'
 import { $historyPosition } from '@/app/shell/history-position'
-import { resetBinding, setBinding } from '@/store/keybinds'
+import { clearBinding, resetBinding, setBinding } from '@/store/keybinds'
 
 import { $workspaceIsPage, NEW_CHAT_ROUTE } from '../routes'
 
@@ -39,6 +39,8 @@ const pressBack = (target: EventTarget) =>
 
 beforeEach(() => {
   // Ctrl+[ off macOS is ⌘[ on it: the code editor's indentLess.
+  // Fork binds mod+[ to session.prevNeedsYou; clear it here so nav.back owns the chord for this test.
+  clearBinding('session.prevNeedsYou')
   setBinding('nav.back', ['mod+['])
   $historyPosition.set({ index: 0, last: 0 })
   $workspaceIsPage.set(true)
@@ -46,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetBinding('nav.back')
+  resetBinding('session.prevNeedsYou')
   $workspaceIsPage.set(false)
   vi.restoreAllMocks()
 })

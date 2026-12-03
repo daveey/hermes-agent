@@ -113,6 +113,7 @@ import { useSettingsSearchCatalog } from '../settings/use-settings-search'
 import { usePaletteContributions } from './contrib'
 import { HighlightWatcher } from './highlight-watcher'
 import { MarketplaceThemePage } from './marketplace-theme-page'
+import { useMoveToProjectPalette } from './move-to-project-page'
 import { useOldNameRows } from './old-name-rows'
 import { PetInlineToggle, PetPalettePage } from './pet-palette-page'
 import { settingsDestinationItems } from './settings-destinations'
@@ -192,6 +193,7 @@ interface PaletteGroup {
 // Nested page → its parent, so Back / Esc step up one level instead of closing
 // the palette. Pages absent here go straight back to the root list.
 const PAGE_PARENTS: Record<string, string> = { 'install-theme': 'theme' }
+const STANDALONE_PAGES = new Set(['move-to-project'])
 
 /** A nested page reachable from a root item via `to`. */
 interface PalettePage {
@@ -701,6 +703,8 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
   const pinnedSessionIds = useStore($pinnedSessionIds)
   const unconfirmedPinWrites = useStore($unconfirmedPinWrites)
   const removedSessionIds = useStore($removedSessionIds)
+  const openMovePage = useCallback(() => { setPage('move-to-project'); setSearch('') }, [])
+  const { movePage, rootMoveGroup } = useMoveToProjectPalette({ codiconIcon, liveSessions, openMovePage, page, projectTree, t })
 
   // getServers is the shared choke point that also drops malformed (null/
   // scalar) entries, so the palette never lists a server the MCP tab dropped.
@@ -785,9 +789,15 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
   // Step up one nested page (or back to the root list), clearing the filter so
   // the parent page doesn't reopen mid-search.
   const goBack = useCallback(() => {
+    if (page && STANDALONE_PAGES.has(page)) {
+      closeCommandPalette()
+
+      return
+    }
+
     setSearch('')
     setPage(prev => (prev ? (PAGE_PARENTS[prev] ?? null) : null))
-  }, [])
+  }, [page])
 
   // Running a keepOpen row (a toggle) changes state the rows themselves report,
   // so the groups have to rebuild without the palette closing. A counter keeps
@@ -1150,7 +1160,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
       return []
     }
 
-    const result: PaletteGroup[] = []
+    const result: PaletteGroup[] = rootMoveGroup ? [rootMoveGroup] : []
 
     // Paste a raw session id → jump straight to it, even if it predates the
     // recent-200 window the lists below are built from.
@@ -1374,6 +1384,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
     previewTheme,
     resolvedMode,
     resolveThemeMode,
+    rootMoveGroup,
     search,
     sessions,
     setMode,
@@ -1533,6 +1544,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
           }
         ]
       },
+      'move-to-project': movePage,
       // Server-driven page: browse petdex gallery, adopt/switch, toggle off.
       pets: {
         title: t.commandCenter.pets.title,
@@ -1557,6 +1569,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
     [
       availableThemes,
       mode,
+      movePage,
       previewTheme,
       resolvedMode,
       resolveThemeMode,

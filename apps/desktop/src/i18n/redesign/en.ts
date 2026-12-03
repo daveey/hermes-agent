@@ -186,6 +186,7 @@ export const enRedesign: RedesignOverlay = {
       'agents.new': 'New agent (Agents page)',
       'nav.artifacts': 'Open library',
       'session.new': 'New chat',
+      'session.newSameGateway': 'New chat on current machine',
       'session.newTab': 'New chat tab',
       'session.next': 'Next chat',
       'session.prev': 'Previous chat',
@@ -200,7 +201,14 @@ export const enRedesign: RedesignOverlay = {
       'session.slot.9': 'Switch to recent chat 9',
       'session.focusSearch': 'Search chats',
       'session.togglePin': 'Pin / unpin current chat',
+      'session.toggleBlocked': 'Mark current chat blocked / unblocked',
+      'session.nextNeedsYou': 'Next chat that needs you',
+      'session.prevNeedsYou': 'Previous chat that needs you',
+      'session.nextSession': 'Next chat',
+      'session.prevSession': 'Previous chat',
+      'session.rename': 'Rename current chat…',
       'session.archive': 'Archive current chat',
+      'session.moveToProject': 'Move current chat to project…',
       'view.toggleSidebar': 'Toggle chats sidebar',
       'view.cycleSidebarGrouping': 'Cycle chat grouping'
     }

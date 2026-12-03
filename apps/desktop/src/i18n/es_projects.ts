@@ -35,6 +35,7 @@ export const esProjects: NonNullable<TranslationOverrides['sidebar']>['projects'
   moveNoFolder: 'Ese proyecto no tiene carpeta a la que mover',
   moveBusy: 'Detén el turno en curso y luego mueve el chat',
   moveNoProjects: 'No hay otros proyectos',
+  movePlaceholder: title => `Mover «${title}» a…`,
   reveal: 'Revelar en carpeta',
   copyPath: 'Copiar ruta',
   removeFromSidebar: 'Ocultar de la barra lateral',

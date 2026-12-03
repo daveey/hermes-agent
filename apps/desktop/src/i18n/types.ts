@@ -2952,6 +2952,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       renameFailed: string
       renameTitle: string
       renameDesc: string
+      suggestingName: string
       untitledPlaceholder: string
       deleteTitle: string
       deleteDesc: (title: string) => string

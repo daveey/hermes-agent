@@ -1,16 +1,43 @@
-import { type CSSProperties } from 'react'
+import { useStore } from '@nanostores/react'
+import { type CSSProperties, useEffect } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { enSessionRowStatus } from '@/i18n/en_session_row_status'
-import { canonicalOutcomeStatus, outcomeHasCrons, outcomeHasWatches, outcomeTooltip } from '@/lib/session-outcome'
+import {
+  canonicalOutcomeStatus,
+  isCanonicalMutedOutcome,
+  outcomeHasCrons,
+  outcomeHasWatches,
+  outcomeTooltip
+} from '@/lib/session-outcome'
 import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
 import { cn } from '@/lib/utils'
+import {
+  $blockedSessionIds,
+  $muteWriteGuard,
+  isFreshMuteWrite,
+  isSessionParked,
+  muteWriteFor,
+  rememberParkRow
+} from '@/store/session-blocked'
 import type { SessionStatusStripe } from '@/store/session-dot-state'
 import { useRenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 
 import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
+
+/** Subscribe a rendered session surface to ⌘B park toggles and cache the row for lookup. */
+export function useSessionParkSync(session: null | SessionInfo | undefined): void {
+  useStore($blockedSessionIds)
+  useStore($muteWriteGuard)
+
+  useEffect(() => {
+    if (session) {
+      rememberParkRow(session)
+    }
+  }, [session])
+}
 
 /** Resolve a session's painted status stripe from its canonical backend outcome, mute flag, and needs_you asks. */
 export function resolveSessionStripe(session: SessionInfo, live: boolean): {
@@ -21,7 +48,7 @@ export function resolveSessionStripe(session: SessionInfo, live: boolean): {
     return { outcomePainted: false, statusStripe: null }
   }
 
-  if (session.muted) {
+  if (isSessionParked(session.id, session)) {
     return { outcomePainted: Boolean(session.outcome), statusStripe: 'blocked' }
   }
 
@@ -33,6 +60,12 @@ export function resolveSessionStripe(session: SessionInfo, live: boolean): {
     session.kanban_unknown && !['running', 'decision', 'muted'].includes(session.outcome?.status?.kind ?? '')
       ? undefined
       : session.outcome
+
+  const write = muteWriteFor(session.id)
+
+  if (isFreshMuteWrite(write) && !write.value && isCanonicalMutedOutcome(outcome)) {
+    return { outcomePainted: true, statusStripe: write.priorStripe ?? null }
+  }
 
   const canonical = canonicalOutcomeStatus(outcome)
 

@@ -185,8 +185,10 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   ...TAB_SLOT_ACTIONS,
   { id: 'profile.default', category: 'profiles', defaults: ['mod+d'] },
   ...PROFILE_SWITCH_ACTIONS,
-  { id: 'profile.next', category: 'profiles', defaults: ['mod+shift+]'] },
-  { id: 'profile.prev', category: 'profiles', defaults: ['mod+shift+['] },
+  // Fork: ⌘⇧] / ⌘⇧[ step sessions (session.nextSession/prevSession); the
+  // profile steppers ship unbound (rebindable).
+  { id: 'profile.next', category: 'profiles', defaults: [] },
+  { id: 'profile.prev', category: 'profiles', defaults: [] },
   { id: 'profile.toggleAll', category: 'profiles', defaults: ['mod+shift+0'] },
   { id: 'profile.create', category: 'profiles', defaults: [] },
 
@@ -200,24 +202,50 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   // ── Session ──────────────────────────────────────────────────────────────
   // `shift+n` was dropped from the defaults (#76185): a bare shifted letter
   // hijacked normal typing — pressing uppercase N outside an input (or via an
-  // IME) created a new session unexpectedly.
+  // IME) created a new session unexpectedly. Fork: the shifted chord keeps the
+  // selected gateway; new window remains rebindable.
   hostAction('session.new', 'session', ['mod+n'], { mac: 'mod+ctrl+n', other: 'alt+n' }),
+  hostAction('session.newSameGateway', 'session', ['mod+shift+n'], { mac: 'mod+ctrl+shift+n', other: 'alt+shift+n' }),
   hostAction('session.newTab', 'session', ['mod+t'], { mac: 'mod+ctrl+t', other: 'alt+t' }),
-  hostAction('session.newWindow', 'session', ['mod+shift+n'], { mac: 'mod+ctrl+shift+n', other: 'alt+shift+n' }),
+  { id: 'session.newWindow', category: 'session', defaults: [] },
   // ⌃Tab / ⌃⇧Tab — the universal tab-cycle chord. Literally Control, not Cmd
   // (macOS reserves Cmd+Tab for app switching); see `ctrl` in combo.ts.
   hostAction('session.next', 'session', ['ctrl+tab', 'ctrl+pagedown'], { mac: 'mod+ctrl+]', other: 'alt+]' }),
   hostAction('session.prev', 'session', ['ctrl+shift+tab', 'ctrl+pageup'], { mac: 'mod+ctrl+[', other: 'alt+[' }),
   ...SESSION_SLOT_ACTIONS,
   { id: 'session.focusSearch', category: 'session', defaults: ['mod+shift+f'] },
+  // ⌘] / ⌘[ — next / previous sidebar session that needs you (blocking prompt
+  // or finished-unread), wrapping. ⇧ adds "any session": plain neighbour in
+  // sidebar order.
+  { id: 'session.nextNeedsYou', category: 'session', defaults: ['mod+]'] },
+  { id: 'session.prevNeedsYou', category: 'session', defaults: ['mod+['] },
+  { id: 'session.nextSession', category: 'session', defaults: ['mod+shift+]'] },
+  { id: 'session.prevSession', category: 'session', defaults: ['mod+shift+['] },
   { id: 'session.togglePin', category: 'session', defaults: [] },
+  // Fork ⌘B — "b" for blocked: park the selected (else focused) session.
+  // Grey stripe, skipped by ⌘] / ⌘[; press again to unblock. Takes ⌘B from
+  // the sidebar toggle, which moves to ⌥⌘B.
+  { id: 'session.toggleBlocked', category: 'session', defaults: ['mod+b'] },
+  // ⌘⇧E — "e" for edit name: rename the selected session, pre-filled with an
+  // AI-suggested short name (`session.title.suggest`).
+  { id: 'session.rename', category: 'session', defaults: ['mod+shift+e'] },
+  // Fork: ⌘R sends "resume" to the active chat (stalled turn). Main claims ⌘R
+  // before the renderer sees it (window-accelerator), so the preview-nav
+  // fallback in use-desktop-integrations dispatches whatever is bound to
+  // mod+r; a focused browser pane / terminal still gets ⌘R first.
+  { id: 'session.resume', category: 'session', defaults: ['mod+r'], editableTargetPolicy: 'modified' },
+  // Fork: ⇧⌘R restarts the backend and reloads the window, so core and plugin
+  // edits land without quitting the app. The View menu's `forceReload` (plain
+  // window reload, the escape hatch) moves to ⌥⇧⌘R so ⇧⌘R reaches here.
+  { id: 'app.reloadAll', category: 'view', defaults: ['mod+shift+r'], editableTargetPolicy: 'modified' },
   { id: 'conversation.scrollPageUp', category: 'session', defaults: ['pageup'] },
   { id: 'conversation.scrollPageDown', category: 'session', defaults: ['pagedown'] },
-  // Archive the active session. Ships unbound (like `session.togglePin`) so an
-  // irreversible-feeling, mouse-only action doesn't silently claim a chord for
-  // every user — surfaced in the panel for opt-in binding (the issue suggests
-  // ⌘⇧⌫ / Ctrl+Shift+⌫).
+  // Archive the active session. Fork default: ⌘⇧A — "a" for archive.
   { id: 'session.archive', category: 'session', defaults: ['mod+shift+a'] },
+  // ⌘⇧P — "p" for project: re-home the selected session into another project
+  // through a typeahead palette page (same move as the row menu's submenu).
+  // In a browser tab ⌘⇧P / Ctrl+Shift+P opens a private window first.
+  hostAction('session.moveToProject', 'session', ['mod+shift+p'], { mac: 'mod+ctrl+shift+p', other: 'alt+shift+p' }),
   // ⌘⇧B — "b" for branch: spin up a new git worktree from the active repo.
   { id: 'workspace.newWorktree', category: 'session', defaults: ['mod+shift+b'] },
   // ⌘O — the editor-standard "open folder" chord (VS Code ⌘O, Zed's
@@ -237,11 +265,13 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   { id: 'nav.cron', category: 'navigation', defaults: [] },
   { id: 'nav.agents', category: 'navigation', defaults: [] },
   // The band's Back/Forward (see historyAction for which windows bind them).
-  historyAction('nav.back', 'mod+[', 'alt+left'),
-  historyAction('nav.forward', 'mod+]', 'alt+right'),
+  // Fork: macOS moves to ⌥⌘[ / ⌥⌘] so ⌘[ / ⌘] belong to session.prevNeedsYou/nextNeedsYou.
+  historyAction('nav.back', 'mod+alt+[', 'alt+left'),
+  historyAction('nav.forward', 'mod+alt+]', 'alt+right'),
 
   // ── View (layout + appearance + the shortcuts panel itself) ───────────────
-  { id: 'view.toggleSidebar', category: 'view', defaults: ['mod+b'] },
+  // Fork: ⌥⌘B — ⌘B marks a session blocked (session.toggleBlocked).
+  { id: 'view.toggleSidebar', category: 'view', defaults: ['mod+alt+b'] },
   // Expose the sidebar's mouse-only grouping control to keyboard-first users.
   // Ships unbound so it is opt-in and cannot claim another global chord.
   { id: 'view.cycleSidebarGrouping', category: 'view', defaults: [] },

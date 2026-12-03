@@ -17,7 +17,23 @@ import { zhHantSettings } from './zh-hant_settings'
 
 export const zhHantOverrides = {
   simplifiedAgents: simplifiedAgentsCopy['zh-hant'],
-  keybinds: { actions: { 'agents.new': '新增設定檔（設定檔頁面）', 'nav.back': '上一頁', 'nav.forward': '下一頁' } },
+  keybinds: {
+    actions: {
+      'agents.new': '新增設定檔（設定檔頁面）',
+      'nav.back': '上一頁',
+      'nav.forward': '下一頁',
+      'session.newSameGateway': '在目前閘道新增工作階段',
+      'session.toggleBlocked': '標記／取消標記工作階段為阻塞',
+      'session.resume': '傳送「resume」到目前對話',
+      'app.reloadAll': '重新啟動後端並重新載入視窗',
+      'session.nextNeedsYou': '下一個需要你的工作階段',
+      'session.prevNeedsYou': '上一個需要你的工作階段',
+      'session.nextSession': '下一個工作階段',
+      'session.prevSession': '上一個工作階段',
+      'session.rename': '重新命名目前工作階段…',
+      'session.moveToProject': '將目前工作階段移至專案…'
+    }
+  },
   gatewayGroupOpen: {
     opening: '正在開啟群組聊天…',
     lookupFailed: "無法在閘道上查找此群組，請重試。",
