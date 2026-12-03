@@ -176,3 +176,55 @@ def test_unresolved_class_cannot_reach_any_provider_send():
     from agent.class_routing.policy import ModelRoutingError
     with pytest.raises(ModelRoutingError):
         verify_agent_request(SimpleNamespace(model='class:deep'), {'model': 'class:deep'})
+
+
+def test_reused_cached_gateway_agent_adopts_rotated_pool_token_on_bind(monkeypatch):
+    """Turn 2 on a cached gateway agent must adopt a rotated OAuth token from Turn 2's freshly
+    loaded route pool instead of failing verify_agent_request with stale Turn 1 credentials."""
+    from agent.credential_pool import CredentialPool, PooledCredential
+    from agent.class_routing.gateway import bind_agent, verify_agent_request
+
+    base_url = 'https://chatgpt.com/backend-api/codex'
+    e1_t1 = PooledCredential(
+        id='c1', provider='openai-codex', auth_type='oauth',
+        access_token='tok-t1', refresh_token='ref-t1', source='manual', label='c1', priority=0,
+    )
+    pool_t1 = CredentialPool('openai-codex', [e1_t1], allowed_auth_types={'oauth'})
+    monkeypatch.setattr(pool_t1, '_persist', lambda **kwargs: None)
+    monkeypatch.setattr(pool_t1, '_resync_stale_entry', lambda entry: entry)
+    monkeypatch.setattr(pool_t1, '_entry_needs_refresh', lambda entry: False)
+    pool_t1.select(model='gpt-test')
+
+    def _swap(entry):
+        agent.api_key = entry.runtime_api_key
+        agent._credential_pool_entry_id = entry.id
+        return True
+
+    agent = SimpleNamespace(
+        model='gpt-test', provider='openai-codex', api_key='tok-t1',
+        base_url=base_url, api_mode='codex_responses',
+        _credential_pool=pool_t1, _credential_pool_entry_id='c1',
+        _swap_credential=_swap,
+    )
+    meta = {'selected_model': 'gpt-test', 'selected_provider': 'openai-codex', 'billing_group': 'subscription'}
+    bind_agent(agent, {'metadata': meta, 'config': {}, 'pool': pool_t1, 'entry_id': 'c1'})
+    assert agent._subscription_bound_key == 'tok-t1'
+
+    # Between Turn 1 and Turn 2, another process rotated c1 -> tok-t2 on disk, and Turn 2's
+    # resolve_gateway_route selected c2 from a freshly loaded pool_t2.
+    e1_t2 = PooledCredential(
+        id='c1', provider='openai-codex', auth_type='oauth',
+        access_token='tok-t2', refresh_token='ref-t2', source='manual', label='c1', priority=0,
+    )
+    e2_t2 = PooledCredential(
+        id='c2', provider='openai-codex', auth_type='oauth',
+        access_token='tok-c2', refresh_token='ref-c2', source='manual', label='c2', priority=1,
+    )
+    pool_t2 = CredentialPool('openai-codex', [e1_t2, e2_t2], allowed_auth_types={'oauth'})
+    pool_t2._current_id = 'c2'
+
+    bind_agent(agent, {'metadata': meta, 'config': {}, 'pool': pool_t2, 'entry_id': 'c2'})
+    assert agent.api_key == 'tok-t2'
+    assert agent._credential_pool is pool_t2
+    verify_agent_request(agent, {'model': 'gpt-test'})
+

@@ -171,3 +171,116 @@ def test_native_responses_sdk_effective_wire_identity(provider, base_url, model,
             while cause.__cause__ is not None:
                 cause = cause.__cause__
             assert isinstance(cause, ModelRoutingError)
+
+
+def test_shared_pool_subagent_lease_and_token_rotation_preserve_subscription_fence(monkeypatch):
+    """Regression: a subagent leasing/rotating on a shared multi-account CredentialPool or a sibling
+    process rotating a single-use OAuth token in pool._entries must not break parent verify_agent_request
+    or in-flight verify_wire_request, while tampered/paid keys still fail closed."""
+    from dataclasses import replace
+    from openai import OpenAI
+    from agent.credential_pool import CredentialPool, PooledCredential
+    from agent.class_routing.gateway import verify_agent_request
+    from agent.class_routing.wire import fence_sdk_client, verify_wire_request
+
+    e1 = PooledCredential(
+        id='codex-1', provider='openai-codex', auth_type='oauth',
+        access_token='oauth-tok-1', refresh_token='ref-1', source='manual', label='acct-1', priority=0,
+    )
+    e2 = PooledCredential(
+        id='codex-2', provider='openai-codex', auth_type='oauth',
+        access_token='oauth-tok-2', refresh_token='ref-2', source='manual', label='acct-2', priority=1,
+    )
+    paid = PooledCredential(
+        id='codex-paid', provider='openai-codex', auth_type='api_key',
+        access_token='sk-paid-row', source='manual', label='paid', priority=2,
+    )
+    pool = CredentialPool('openai-codex', [e1, e2, paid], allowed_auth_types={'oauth'})
+    monkeypatch.setattr(pool, '_persist', lambda **kwargs: None)
+    monkeypatch.setattr(pool, '_resync_stale_entry', lambda entry: entry)
+    monkeypatch.setattr(pool, '_entry_needs_refresh', lambda entry: False)
+
+    picked = pool.select(model='gpt-6.1-sol')
+    assert picked.id == 'codex-1'
+    base_url = 'https://chatgpt.com/backend-api/codex'
+
+    swaps = []
+
+    def _swap(entry):
+        swaps.append(entry.id)
+        agent.api_key = entry.runtime_api_key
+        agent._credential_pool_entry_id = entry.id
+        return True
+
+    agent = SimpleNamespace(
+        model='gpt-6.1-sol',
+        provider='openai-codex',
+        api_key=picked.runtime_api_key,
+        base_url=base_url,
+        api_mode='codex_responses',
+        _credential_pool=pool,
+        _credential_pool_entry_id=picked.id,
+        _swap_credential=_swap,
+    )
+    route = {
+        'metadata': {
+            'selected_model': 'gpt-6.1-sol',
+            'selected_provider': 'openai-codex',
+            'billing_group': 'subscription',
+        },
+        'pool': pool,
+        'entry_id': picked.id,
+    }
+    bind_agent(agent, route)
+
+    # 1. Subagent leases on the shared pool -> pool._current_id moves to codex-2 (or clears on 429).
+    pool.acquire_lease('codex-1')
+    child_leased = pool.acquire_lease()
+    assert child_leased == 'codex-2'
+    assert pool.current().id == 'codex-2'
+    verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
+    assert agent.api_key == 'oauth-tok-1'
+    assert swaps == []
+
+    # Clearing pool._current_id (e.g. sibling mark_exhausted_and_rotate) also stays valid.
+    pool._current_id = None
+    verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
+
+    # 2. Mid-wire rotation: request headers already carry oauth-tok-1 when pool._entries adopts oauth-tok-1b.
+    e1_rotated = replace(e1, access_token='oauth-tok-1b', refresh_token='ref-1b')
+    pool._replace_entry(e1, e1_rotated)
+    inflight_req = httpx.Request(
+        'POST', f'{base_url}/responses',
+        headers={'authorization': 'Bearer oauth-tok-1', 'content-type': 'application/json'},
+        content=json.dumps({'model': 'gpt-6.1-sol', 'input': 'hi'}).encode(),
+    )
+    verify_wire_request(agent, inflight_req)
+    assert agent.api_key == 'oauth-tok-1'  # verify_wire_request never mutates mid-flight
+
+    # 3. Next pre-request verify_agent_request swaps agent onto the rotated token cleanly.
+    verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
+    assert agent.api_key == 'oauth-tok-1b'
+    assert swaps == ['codex-1']
+
+    # Wire check with rebuilt client on oauth-tok-1b succeeds.
+    peer = []
+    with OpenAI(
+        api_key=agent.api_key, base_url=base_url, max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(
+            lambda req: (peer.append(req), httpx.Response(200, json={'id': 'r1', 'output': []}))[1]
+        )),
+    ) as client:
+        fence_sdk_client(agent, client)
+        client.responses.create(model='gpt-6.1-sol', input='OK', stream=False)
+    assert len(peer) == 1
+    assert peer[0].headers['authorization'] == 'Bearer oauth-tok-1b'
+
+    # 4. Paid API-key row in the same pool or arbitrary paid key is still rejected fail-closed.
+    agent.api_key = 'sk-paid-row'
+    with pytest.raises(ModelRoutingError, match='OAuth credential'):
+        verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
+
+    agent.api_key = 'sk-foreign-key'
+    with pytest.raises(ModelRoutingError, match='differs from selected OAuth pool entry'):
+        verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
+

@@ -35,10 +35,11 @@ def verify_endpoint(value, provider, *, wire=False):
 
 def verify_wire_request(agent, request):
     from agent.class_routing.gateway import verify_agent_request
-    verify_agent_request(agent, {})
+    verify_agent_request(agent, {}, sync_bound=False)
     metadata = agent._subscription_class_route['metadata']
     verify_endpoint(request.url, metadata['selected_provider'], wire=True)
-    credential = (agent._anthropic_api_key if agent.provider == 'anthropic' else agent.api_key)
+    credential = (agent._anthropic_api_key if agent.provider == 'anthropic' and hasattr(agent, '_anthropic_api_key')
+                  else agent.api_key)
     if (request.headers.get_list('authorization') != ['Bearer ' + credential]
             or any(name in request.headers for name in ('x-api-key', 'api-key', 'proxy-authorization'))):
         raise ModelRoutingError('Subscription wire authentication differs from selected OAuth credential')

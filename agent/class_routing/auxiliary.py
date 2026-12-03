@@ -140,9 +140,16 @@ def _class_request(task: str | None, options: dict):
 
 def _fence_owner(runtime: dict, config: dict) -> SimpleNamespace:
     metadata = runtime["model_routing"]
+    is_sub = metadata.get("billing_group") == "subscription"
+    entry_id = runtime.get("credential_pool_entry_id")
     route = (
-        {"metadata": metadata, "config": config}
-        if metadata.get("billing_group") == "subscription"
+        {
+            "metadata": metadata,
+            "config": config,
+            "pool": runtime.get("credential_pool"),
+            "entry_id": entry_id,
+        }
+        if is_sub
         else None
     )
     return SimpleNamespace(
@@ -154,6 +161,9 @@ def _fence_owner(runtime: dict, config: dict) -> SimpleNamespace:
         _anthropic_api_key=runtime["api_key"],
         _anthropic_base_url=runtime["base_url"],
         _credential_pool=runtime.get("credential_pool"),
+        _credential_pool_entry_id=entry_id,
+        _subscription_bound_entry_id=entry_id if is_sub else None,
+        _subscription_bound_key=runtime["api_key"] if is_sub else None,
         _subscription_class_route=route,
     )
 
