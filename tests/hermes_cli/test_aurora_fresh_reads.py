@@ -127,3 +127,47 @@ def test_get_session_cas_revision_fresh_outside_poller_scope(monkeypatch):
     finally:
         aurora_sessions.set_http_client_for_tests(None)
         client.close()
+
+
+def test_poller_get_card_reuses_stamp_cache_and_refreshes_on_mutation():
+    card = {
+        "id": "t_stamp_1",
+        "status": "scheduled",
+        "version": 3,
+        "updated_at": "2026-12-03T20:00:00+00:00",
+        "comment_count": 1,
+        "run_count": 1,
+        "current_run_id": None,
+        "last_heartbeat_at": None,
+        "unmet_dependencies": 0,
+    }
+    cli = _ExternalBoardClient({"t_stamp_1": dict(card)})
+    ak.invalidate_kanban_cache()
+
+    with poller_reads():
+        cli.list_cards(include_terminal=False, limit=500)
+        d1 = cli.get_card("t_stamp_1")
+        assert d1["card"]["version"] == 3
+        assert cli.gets == 1
+
+        # Simulate _CARD_DETAIL_CACHE 2.5s expiry while list_cards reports the same stamp.
+        ak._CARD_DETAIL_CACHE.invalidate()
+        ak._CARD_LIST_CACHE.invalidate()
+        cli.list_cards(include_terminal=False, limit=500)
+        d2 = cli.get_card("t_stamp_1")
+        assert d2["card"]["version"] == 3
+        assert cli.gets == 1  # stamp cache hit: zero extra GET /v1/cards/{id}
+
+        # Mutation bumps version in list_cards -> immediate stamp miss -> fresh detail fetch.
+        cli.cards["t_stamp_1"] = {**card, "version": 4, "updated_at": "2026-12-03T20:00:10+00:00"}
+        ak._CARD_DETAIL_CACHE.invalidate()
+        ak._CARD_LIST_CACHE.invalidate()
+        cli.list_cards(include_terminal=False, limit=500)
+        d3 = cli.get_card("t_stamp_1")
+        assert d3["card"]["version"] == 4
+        assert cli.gets == 2
+
+    # Fresh read outside poller_reads() always bypasses the stamp cache.
+    cli.get_card("t_stamp_1")
+    assert cli.gets == 3
+

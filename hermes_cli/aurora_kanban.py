@@ -52,7 +52,35 @@ _CARD_404_MAX_ENTRIES = 2048
 _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
+_CARD_STAMP_TTL_S = 3.0
+_CARD_STAMP_DETAIL_TTL_S = 15.0
+_CARD_STAMP_CACHE = BoundedTTLCache(max_entries=1024)
+_CARD_STAMP_DETAIL_CACHE = BoundedTTLCache(max_entries=512)
 _SUBCLASS_SCOPE_IDS = itertools.count(1)
+
+
+def _card_list_stamp(card: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    """Compact mutation fingerprint from a card row for stamp-keyed detail reuse."""
+    version = card.get("version")
+    updated = card.get("updated_at")
+    if version is None and not updated:
+        return None
+    raw_unmet_ids = card.get("unmet_dependency_ids")
+    unmet_ids = tuple(str(x) for x in raw_unmet_ids) if isinstance(raw_unmet_ids, list) else ()
+    return (
+        version,
+        updated,
+        card.get("status"),
+        card.get("comment_count"),
+        card.get("run_count"),
+        card.get("current_run_id"),
+        card.get("last_heartbeat_at"),
+        card.get("unmet_dependencies"),
+        unmet_ids,
+        card.get("spent_tokens"),
+        card.get("spent_usd"),
+        card.get("owning_session_id"),
+    )
 
 
 def _card_404_ttl_s() -> float:
@@ -90,9 +118,13 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
         cid = str(card_id)
         _CARD_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
         _CARD_404_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+        _CARD_STAMP_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+        _CARD_STAMP_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
     else:
         _CARD_DETAIL_CACHE.invalidate()
         _CARD_404_CACHE.invalidate()
+        _CARD_STAMP_CACHE.invalidate()
+        _CARD_STAMP_DETAIL_CACHE.invalidate()
     _OPEN_CARDS_CACHE = None
 
 
@@ -319,9 +351,31 @@ class AuroraKanbanClient:
                 query["tenant"] = tenant
             if include_archived:
                 query["include_archived"] = "1"
+            gen_stamps = _CARD_STAMP_CACHE.generation()
             payload = self._request("GET", "/v1/cards", query=query)
             cards = payload.get("cards")
-            return encode_json_bytes(list(cards) if isinstance(cards, list) else [])
+            card_list = list(cards) if isinstance(cards, list) else []
+            scope = self._cache_scope()
+            seen_ids: set[str] = set()
+            for item in card_list:
+                if isinstance(item, Mapping):
+                    item_id = str(item.get("id") or "")
+                    stamp = _card_list_stamp(item) if item_id else None
+                    if item_id and stamp is not None:
+                        seen_ids.add(item_id)
+                        _CARD_STAMP_CACHE.put((scope, item_id), stamp, ttl_s=_CARD_STAMP_TTL_S, expected_gen=gen_stamps)
+            if (
+                not status
+                and not lane
+                and not owning_session_id
+                and not tenant
+                and not include_terminal
+                and len(card_list) < clamped_limit
+            ):
+                _CARD_STAMP_CACHE.invalidate(
+                    lambda k: isinstance(k, tuple) and len(k) >= 2 and k[0] == scope and k[1] not in seen_ids
+                )
+            return encode_json_bytes(card_list)
 
         if not poller_reads_active():
             return decode_json_bytes(_fetch_bytes())
@@ -340,6 +394,11 @@ class AuroraKanbanClient:
             hit, neg_entry = _CARD_404_CACHE.get(cache_key)
             if hit:
                 _raise_cached_404(neg_entry)
+        stamp_hit, known_stamp = _CARD_STAMP_CACHE.get(cache_key)
+        if stamp_hit and known_stamp is not None:
+            det_hit, det_bytes = _CARD_STAMP_DETAIL_CACHE.get((cache_key[0], cid, known_stamp))
+            if det_hit and isinstance(det_bytes, bytes):
+                return decode_json_bytes(det_bytes)
 
         def _fetch_bytes() -> bytes | _CardNotFoundSentinel:
             if neg_ttl > 0:
@@ -347,6 +406,7 @@ class AuroraKanbanClient:
                 if hit_inner:
                     return _CardNotFoundSentinel(neg_inner)
             gen_before = _CARD_404_CACHE.generation()
+            gen_detail = _CARD_STAMP_DETAIL_CACHE.generation()
             try:
                 payload = self._request("GET", f"/v1/cards/{urllib.parse.quote(cid, safe='')}")
             except AuroraKanbanError as exc:
@@ -356,7 +416,18 @@ class AuroraKanbanClient:
                         _CARD_404_CACHE.put(cache_key, entry, ttl_s=neg_ttl, expected_gen=gen_before)
                     return _CardNotFoundSentinel(entry)
                 raise
-            return encode_json_bytes(payload)
+            encoded = encode_json_bytes(payload)
+            card_obj = payload.get("card") if isinstance(payload, Mapping) else None
+            if isinstance(card_obj, Mapping):
+                card_stamp = _card_list_stamp(card_obj)
+                if card_stamp is not None:
+                    _CARD_STAMP_DETAIL_CACHE.put(
+                        (cache_key[0], cid, card_stamp),
+                        encoded,
+                        ttl_s=_CARD_STAMP_DETAIL_TTL_S,
+                        expected_gen=gen_detail,
+                    )
+            return encoded
 
         raw = _CARD_DETAIL_CACHE.get_or_fetch(
             cache_key,
