@@ -34,7 +34,31 @@ _ADMITTED = 16
 
 
 def handlers(connection):
-    return {'llm.oneshot': partial(oneshot, connection)}
+    return {'llm.oneshot': partial(oneshot, connection),
+            'session.title.suggest': partial(suggest_title, connection)}
+
+
+async def suggest_title(connection, ref, params):
+    """Read-only rename pre-fill, using the owner's transcript and auxiliary secret scope."""
+    from gateway.session_contract import SessionRef
+    from gateway.session_stored_reads import _readable_target
+    target = params.get('session_key') or params.get('session_id')
+    if not isinstance(target, str) or not target:
+        raise AuthorityRefusal('invalid_params', field='session_key')
+    authority = connection.authority
+    ref = SessionRef(ref.profile_id, target)
+    physical_id = _readable_target(connection, ref, params)
+
+    def work():
+        from agent.title_generator import suggest_short_name
+        from gateway.session_authorities import owner_scope
+        from gateway.session_persistence import authority_persistence
+        from persistence.conversation.messages import ConversationRequest
+        with owner_scope(authority):
+            messages = [m.as_openai_message() for m in authority_persistence(authority).messages.read_conversation(
+                physical_id, ConversationRequest(include_lineage=True))]
+            return {'session_key': ref.session_id, 'title': suggest_short_name(messages)}
+    return DeferredReply(work)
 
 
 class _Pool:

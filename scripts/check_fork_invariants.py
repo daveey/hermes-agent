@@ -68,6 +68,8 @@ REQUIRED_FILES: tuple[str, ...] = (
     "tests/tui_gateway/test_exit_keeps_turn_marker.py",
     "agent/class_routing/auxiliary.py",
     "tests/agent/test_auxiliary_class_routing.py",
+    "tests/agent/test_short_name_suggest.py",
+    "tests/gateway/test_session_title_suggest.py",
     "tests/scripts/test_check_fork_invariants.py",
 )
 
@@ -205,6 +207,31 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         rel_path="persistence/aurora/_bindings.py",
         feature="legacy Aurora binding lineage validation",
         required=("def validate_lineage(", "self.validate_lineage("),
+    ),
+    FileInvariant(
+        rel_path="agent/title_generator.py",
+        feature="Cmd+Shift+E short-name suggestion helper",
+        required=("def build_short_name_input(", "def suggest_short_name("),
+    ),
+    FileInvariant(
+        rel_path="gateway/session_llm_oneshot.py",
+        feature="session.title.suggest authority handler",
+        required=("'session.title.suggest':", "async def suggest_title("),
+    ),
+    FileInvariant(
+        rel_path="tui_gateway/methods_session_control.py",
+        feature="session.title.suggest tui_gateway handler",
+        required=('@method("session.title.suggest")',),
+    ),
+    FileInvariant(
+        rel_path="tui_gateway/server.py",
+        feature="session.title.suggest in _LONG_HANDLERS",
+        required=('"session.title.suggest"',),
+    ),
+    FileInvariant(
+        rel_path="tui_gateway/contracts/sessions.py",
+        feature="session.title.suggest wire contract",
+        required=('method("session.title.suggest",',),
     ),
 )
 
