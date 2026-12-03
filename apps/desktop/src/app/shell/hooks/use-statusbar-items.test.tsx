@@ -161,6 +161,26 @@ describe('statusbar update channel vocabulary', () => {
 
     expect(version?.label).toBe('v0.21.6 (update)')
     expect(version?.title).toContain('v0.21.7 is available')
+    // A pending update is worth the words; only an up-to-date pill shrinks to its icon.
+    expect(version?.compact).toBe(false)
+  })
+
+  it('shrinks an up-to-date version pill to its icon, keeping the version for the tooltip', () => {
+    act(() => {
+      $desktopVersion.set({
+        appVersion: '0.21.6',
+        electronVersion: '37',
+        hermesRoot: '/h',
+        nodeVersion: '22',
+        platform: 'linux'
+      })
+      $updateStatus.set({ behind: 0, channel: 'main', supported: true, updateAvailable: false })
+    })
+
+    const version = renderStatusbarItems().statusbarItems.find(item => item.id === 'version-client')
+
+    expect(version?.compact).toBe(true)
+    expect(version?.label).toBe('v0.21.6')
   })
 
   it('names a stable release older than the checkout as a rollback', () => {

@@ -67,6 +67,9 @@ export interface StatusbarItem {
   label?: ReactNode
   detail?: ReactNode
   icon?: ReactNode
+  /** Icon-only in the bar: the label moves to the top of the hover tooltip (and the accessible
+   *  name), so an idle readout costs one icon's width. The sidebar list still shows the label. */
+  compact?: boolean
   className?: string
   disabled?: boolean
   hidden?: boolean
@@ -163,6 +166,7 @@ function sidebarStatusItem(item: StatusbarItem): StatusbarItem {
   return {
     ...item,
     className: cn(item.className, '!w-full !justify-start !px-2'),
+    compact: false,
     label: name ? (
       <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
         <span className="truncate">{name}</span>
@@ -276,6 +280,40 @@ function StatusbarHideHint() {
   return hint ? <span className="ml-auto pl-2 text-(--ui-text-quaternary)">{hint}</span> : null
 }
 
+/** What an item draws in the bar and says on hover. A compact item draws only its icon (named by
+ *  its label for assistive tech); its hidden label then leads the tooltip, above the explanation. */
+function itemFace(item: StatusbarItem): { content: ReactNode; tooltipLabel: ReactNode } {
+  const title = item.actionId ? <TipKeybindLabel actionId={item.actionId} text={item.title} /> : item.title
+
+  if (item.compact && item.icon) {
+    return {
+      content: (
+        <span aria-label={typeof item.label === 'string' ? item.label : item.title} className="inline-flex" role="img">
+          {item.icon}
+        </span>
+      ),
+      tooltipLabel: (
+        <span className="flex max-w-80 flex-col gap-0.5">
+          {item.label && <span className="font-medium">{item.label}</span>}
+          {item.detail && <span className="opacity-80">{item.detail}</span>}
+          {title && <span className="opacity-80">{title}</span>}
+        </span>
+      )
+    }
+  }
+
+  return {
+    content: (
+      <>
+        {item.icon}
+        {item.label && <span className="truncate">{item.label}</span>}
+        {item.detail && <span className="truncate text-muted-foreground/80">{item.detail}</span>}
+      </>
+    ),
+    tooltipLabel: title
+  }
+}
+
 /** Memoized: `useStatusbarItems` rebuilds the item array whenever ANY of its
  *  inputs change, but each individual item object is usually identical across
  *  those rebuilds. Without this, one changed item (the running timer, say)
@@ -296,15 +334,7 @@ export const StatusbarItemView = memo(function StatusbarItemView({
     return <ContribRender render={item.render} />
   }
 
-  const tooltipLabel = item.actionId ? <TipKeybindLabel actionId={item.actionId} text={item.title} /> : item.title
-
-  const content = (
-    <>
-      {item.icon}
-      {item.label && <span className="truncate">{item.label}</span>}
-      {item.detail && <span className="truncate text-muted-foreground/80">{item.detail}</span>}
-    </>
-  )
+  const { content, tooltipLabel } = itemFace(item)
 
   if (item.variant === 'menu' && (item.menuContent || !!item.menuItems?.length)) {
     // The `Tip` helper can't wrap a menu: its TooltipTrigger needs a DOM child,

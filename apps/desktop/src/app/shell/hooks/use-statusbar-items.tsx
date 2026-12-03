@@ -30,9 +30,10 @@ import {
   Command,
   FolderOpen,
   Globe,
-  Hash,
   Layers3,
   Loader2,
+  Monitor,
+  Server,
   Terminal,
   Zap
 } from '@/lib/icons'
@@ -117,8 +118,17 @@ function versionItem(
 ): StatusbarItem {
   return {
     className: status.hasUpdate ? 'text-primary hover:text-primary' : undefined,
+    // Up to date: just the icon (version in the tooltip, details on click). A pending or running
+    // update keeps its words, because that is the state worth the space.
+    compact: !status.hasUpdate && !applying,
     hidden: status.unknown || hidden,
-    icon: applying ? <Loader2 className="size-3 animate-spin" /> : <Hash className="size-3" />,
+    icon: applying ? (
+      <Loader2 className="size-3 animate-spin" />
+    ) : target === 'backend' ? (
+      <Server className="size-3" />
+    ) : (
+      <Monitor className="size-3" />
+    ),
     id: `version-${target}`,
     label: status.label,
     // Update state is not a preference: hiding it is how a user misses that

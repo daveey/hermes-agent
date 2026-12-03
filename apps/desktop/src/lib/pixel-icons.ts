@@ -139,6 +139,7 @@ export const TABLER_PIXEL = {
   Search: 'search', // history toolbar search (877:5952)
   SearchIcon: 'search',
   Send: 'send',
+  Server: 'server',
   Settings: 'settings-2', // band settings (906:19488)
   Settings2: 'settings-cog',
   ShieldLock: 'shield',
