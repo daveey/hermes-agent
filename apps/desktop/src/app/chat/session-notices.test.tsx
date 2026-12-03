@@ -1,8 +1,6 @@
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { HermesApiRequest } from '@/global'
-
 import { receiveNoticeProjection, SessionNotices, SessionNoticeSurface } from './session-notices'
 
 const scope = { sessionId: 'owner', profile: 'default', connectionId: 'notice-fixture' }
@@ -40,7 +38,7 @@ function wire() {
 }
 
 describe('production ChatView SessionNotices', () => {
-  it('executes the actual ChatView mount with local and remote profile scope, and gates unloaded/mismatched views', async () => {
+  it('gates the surface wrapper and forwards local and remote profile scope', async () => {
     const api = wire()
     const props = { gatewayOpen: true, selectedSessionId: 'owner', routeSessionMismatch: false, activeGatewayProfile: 'default' }
     const mounted = render(<SessionNoticeSurface {...props} gatewayOpen={false} />)
@@ -81,11 +79,13 @@ describe('production ChatView SessionNotices', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
     const row = mounted.container.querySelector('[data-event-id="17"]')
+    expect(api).toHaveBeenCalledTimes(2)
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000)
     })
     expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
     expect(mounted.container.querySelector('[data-event-id="17"]')).toBe(row)
+    expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET', 'POST', 'GET'])
     api.mockImplementation(async request => (request.method === 'POST' ? received : page([notice(5, 1), notice()])))
     // Resolver membership can broaden without changing session or query scope.
     // A process-local narrow highwater would silently omit this older row.
@@ -152,43 +152,4 @@ describe('production ChatView SessionNotices', () => {
     expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(0)
     expect(api.mock.calls.filter(([request]) => request.method !== 'POST')).toHaveLength(0)
   })
-})
-
-// Cross-repository fixture entrypoint. The CP suite runs a disposable PG17 CP
-// and this authenticated gateway, then invokes THIS actual mounted component.
-// Only the preload/HTTP hop is substituted; API client and projection are real.
-const origin = process.env.HERMES_NOTICE_FIXTURE_ORIGIN
-it.skipIf(!origin)('composed authenticated gateway + Aurora + real CP inbox to production projection', async () => {
-  const token = process.env.HERMES_NOTICE_FIXTURE_TOKEN!
-  const sessionId = process.env.HERMES_NOTICE_FIXTURE_SESSION!
-  const profile = process.env.HERMES_NOTICE_FIXTURE_PROFILE ?? 'default'
-  const expected = Number(process.env.HERMES_NOTICE_FIXTURE_EVENT)
-  const calls: HermesApiRequest[] = []
-
-  vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
-    calls.push(request)
-
-    const response = await fetch(`${origin}${request.path}`, {
-      method: request.method ?? 'GET',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: request.body === undefined ? undefined : JSON.stringify(request.body)
-    })
-
-    if (!response.ok) {throw new Error(`${response.status} ${await response.text()}`)}
-
-    return response.json()
-  })
-  const mounted = render(<SessionNotices connectionId="fixture" profile={profile} sessionId={sessionId} />)
-
-  await waitFor(() => expect(mounted.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), {
-    timeout: 30_000
-  })
-  const count = mounted.container.querySelectorAll('[data-event-id]').length
-  mounted.unmount()
-  const replay = render(<SessionNotices connectionId="fixture" profile={profile} sessionId={sessionId} />)
-
-  await waitFor(() => expect(replay.container.querySelectorAll('[data-event-id]')).toHaveLength(count))
-  expect(calls[0].path).toContain('/notices/receive')
-  expect(calls.some(request => request.path.includes('/notices?'))).toBe(true)
-  expect(replay.container.querySelector('[role="alert"]')).toBeNull()
 })

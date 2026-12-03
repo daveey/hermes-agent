@@ -97,7 +97,7 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
             assert lease['card']['worker_session_id'] != sid
             raw = client.get(f'/v1/sessions/{sid}/events', params={'profile_name': 'default'})
             assert raw.status_code == 200, raw.text
-            event_ids = [e['seq'] for e in raw.json()['events'] if e['event_type'] == 'card.completed']
+            event_ids = [e['id'] for e in raw.json()['events'] if e['event_kind'] == 'card.completed']
             assert len(event_ids) == 1
             before = client.get(f'/v1/sessions/{sid}/notices', params={'profile_name': 'default'})
             assert before.json()['notices'] == []  # unloaded; raw history did not consume
@@ -109,7 +109,7 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
                 root = Path(__file__).resolve().parents[2]
                 # Use the activated/pinned Node and pnpm supplied by the runner.
                 proof = subprocess.run(['pnpm', '--filter', 'hermes', 'exec', 'vitest', 'run', '--project', 'ui',
-                    'src/app/chat/session-notices.test.tsx', '-t',
+                    'src/app/chat/index.test.tsx', '-t',
                     'composed authenticated gateway'], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
                 assert proof.returncode == 0, proof.stdout + proof.stderr
                 print(proof.stdout)

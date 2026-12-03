@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { atom } from 'nanostores'
 import { useState } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
+import { $activeGatewayProfile } from '@/store/profile'
 import { $readOnlyStoredTranscripts, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $activeSessionId,
@@ -65,6 +67,39 @@ vi.mock('./sidebar/session-actions-menu', async () => {
 })
 
 const { ChatView } = await import('./index')
+const { PRIMARY_SESSION_VIEW, SessionViewProvider } = await import('./session-view')
+
+function noticeChatProps() {
+  return {
+    gateway: null, maxVoiceRecordingSeconds: 120,
+    onAddContextRef: vi.fn(), onAddUrl: vi.fn(), onAttachDroppedItems: vi.fn(),
+    onAttachImageBlob: vi.fn(), onBranchInNewChat: vi.fn(), onCancel: vi.fn(),
+    onDeleteSelectedSession: vi.fn(), onEdit: vi.fn(), onPasteClipboardImage: vi.fn(),
+    onPickFiles: vi.fn(), onPickFolders: vi.fn(), onPickImages: vi.fn(), onReload: vi.fn(),
+    onRemoveAttachment: vi.fn(), onRetryResume: vi.fn(), onSteer: vi.fn(), onSubmit: vi.fn(),
+    onThreadMessagesChange: vi.fn(), onToggleSelectedPin: vi.fn(), onTranscribeAudio: vi.fn()
+  }
+}
+
+function mountedNoticeChat(sessionId: string, tile = false) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const profile = process.env.HERMES_NOTICE_FIXTURE_PROFILE ?? 'default'
+
+  const view = tile ? { ...PRIMARY_SESSION_VIEW, kind: 'tile' as const,
+    $runtimeId: atom('tile-runtime'), $storedId: atom(sessionId) } : PRIMARY_SESSION_VIEW
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[tile ? '/unrelated-primary' : `/${sessionId}`]}>
+        <SessionViewProvider value={view}>
+          <ChatView {...noticeChatProps()} {...(tile ? {
+            modelOptionsOwnerConnectionId: 'tile-owner', modelOptionsProfile: profile
+          } : {})} />
+        </SessionViewProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
 
 function assistantMessage(id: string, text: string): ChatMessage {
   return {
@@ -77,6 +112,7 @@ function assistantMessage(id: string, text: string): ChatMessage {
 describe('ChatView render isolation', () => {
   beforeEach(() => {
     threadRenderState.count = 0
+    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api: vi.fn() } })
     threadRenderState.loading = undefined
     $readOnlyStoredTranscripts.set(new Set())
     $activeSessionId.set('runtime-1')
@@ -109,6 +145,67 @@ describe('ChatView render isolation', () => {
     $messages.set([])
     $selectedStoredSessionId.set(null)
     $sessions.set([])
+  })
+
+  it.each([false, true])('mounts real ChatView sideband with derived primary/tile ownership (tile=%s)', async tile => {
+    $gatewayState.set('open')
+    $activeGatewayProfile.set('default')
+    const sessionId = tile ? 'tile-stored' : 'stored-1'
+
+    const api = vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
+      expect(request.profile).toBe('default')
+      expect(request.connectionId).toBe(tile ? 'tile-owner' : undefined)
+      expect(request.path).toContain(`/api/sessions/${sessionId}/notices`)
+      const owner = { session_id: sessionId, profile_name: 'default' }
+
+      return request.method === 'POST'
+        ? { ...owner, materialized_count: 1, cursors: { [sessionId]: 17 } }
+        : { ...owner, notices: [{ event_id: 17, delivery_id: 1, session_id: sessionId,
+          event_kind: 'card.completed', payload: { title: 'Done' } }], has_more: false, next_delivery_id: 1 }
+    })
+
+    const mounted = mountedNoticeChat(sessionId, tile)
+
+    await waitFor(() => expect(mounted.container.querySelectorAll('[data-event-id="17"]')).toHaveLength(1))
+    expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET'])
+    expect($messages.get()).toEqual([assistantMessage('assistant-1', 'Stable historical answer')])
+    expect(mounted.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it.skipIf(!process.env.HERMES_NOTICE_FIXTURE_ORIGIN)('composed authenticated gateway through actual ChatView mount and fresh remount', async () => {
+    const origin = process.env.HERMES_NOTICE_FIXTURE_ORIGIN!
+    const sessionId = process.env.HERMES_NOTICE_FIXTURE_SESSION!
+    const expected = process.env.HERMES_NOTICE_FIXTURE_EVENT!
+    const profile = process.env.HERMES_NOTICE_FIXTURE_PROFILE ?? 'default'
+    $activeGatewayProfile.set(profile)
+    $gatewayState.set('open')
+    $selectedStoredSessionId.set(sessionId)
+    $sessions.set([{ id: sessionId, message_count: 1, title: 'Composed' } as never])
+
+    const api = vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
+      expect(request.profile).toBe(profile)
+
+      const response = await fetch(`${origin}${request.path}`, {
+        method: request.method ?? 'GET',
+        headers: { Authorization: `Bearer ${process.env.HERMES_NOTICE_FIXTURE_TOKEN}`, 'Content-Type': 'application/json' },
+        body: request.body === undefined ? undefined : JSON.stringify(request.body)
+      })
+
+      if (!response.ok) {throw new Error(`${response.status} ${await response.text()}`)}
+
+      return response.json()
+    })
+
+    const mounted = mountedNoticeChat(sessionId)
+    await waitFor(() => expect(mounted.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
+    expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
+    mounted.unmount()
+    const replay = mountedNoticeChat(sessionId, true)
+    await waitFor(() => expect(replay.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
+    expect(replay.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
+    expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET', 'POST', 'GET'])
+    expect(replay.container.querySelector('[role="alert"]')).toBeNull()
+    expect($messages.get()).toEqual([assistantMessage('assistant-1', 'Stable historical answer')])
   })
 
   it('does not re-render chat history when an unrelated parent idle tick updates', () => {
