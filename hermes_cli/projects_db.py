@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional
 
+from hermes_cli.project_store.aurora import Connection as AuroraConnection, open_primary
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, open_db, write_txn
 from hermes_constants import get_hermes_home
 
@@ -111,13 +112,17 @@ def _normalize_path(path: str) -> str:
     return p.rstrip("/\\") or p
 
 
-def connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
-    """Open (and initialize if needed) the per-profile projects DB.
+def connect(db_path: Optional[Path] = None) -> sqlite3.Connection | AuroraConnection:
+    """Open the per-profile projects store.
 
-    WAL with DELETE fallback for network filesystems (``hermes_state`` helper). Schema init is
-    idempotent (``CREATE TABLE IF NOT EXISTS`` + additive migrations) and cached per-path per-process.
+    Aurora primary selects the CP bridge only for the context-bound live path;
+    failures never open SQLite. Explicit fixture paths retain SQLite. SQLite
+    schema init is idempotent and cached per path per process.
     """
-    path = db_path if db_path is not None else projects_db_path()
+    path = Path(db_path) if db_path is not None else projects_db_path()
+    primary = open_primary(path)
+    if primary is not None:
+        return primary
     resolved = str(path.resolve())
 
     def _initialize(conn: sqlite3.Connection) -> None:

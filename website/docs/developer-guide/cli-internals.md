@@ -8,6 +8,29 @@ description: "How hermes_cli is shaped: slash dispatch, config loaders, the skin
 
 Companion to `hermes_cli/AGENTS.md` (the rules) — this page holds the longer explanations.
 
+## Project store
+
+`hermes_cli.projects_db.connect()` selects Aurora when the existing
+`HERMES_AURORA_PRIMARY` switch is enabled, but only for the context-bound
+`get_hermes_home()/projects.db` path. Explicit disposable paths remain SQLite.
+The adapter reads `.env` then `aurora-cp.env` from the root home and the bound
+profile home, with process environment taking precedence. A missing token or
+unavailable CP is an error, never a SQLite fallback.
+
+The CP `projects` schema (migration `020_projects.sql`) holds `projects`,
+`project_folders`, `project_meta`, and `discovered_repos`. The default profile is
+`default`; named profiles use their `profiles/<name>` directory name. Every
+request and transaction is bound to that profile, with PostgreSQL row-level
+security and profile-qualified primary/unique/foreign keys. Existing project
+IDs are preserved for kanban `project_id` linkage. The sqlite-shaped adapter
+supports rows, cursors, explicit transactions, commit/rollback and close; schema
+creation belongs to CP migrations, not client opens.
+
+Deploy the CP before the core caller. Backfill each profile in a rolled-back dry
+run first, then `INSERT ... ON CONFLICT DO NOTHING` and verify key/count parity.
+Observe the original SQLite database and WAL for at least 24 hours after actual
+writer cutover before quarantining them; keep the quarantine for 14 days.
+
 ## Update pipeline
 
 User-facing behaviour (receipts, `--plan`, snapshot modes) is in
