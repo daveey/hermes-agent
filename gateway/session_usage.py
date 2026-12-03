@@ -161,8 +161,7 @@ def carried_compression_count(live, agent=None) -> int:
 
 def carried_compaction_reclaimed(live, agent=None) -> int:
     own = _int_attr(getattr(agent, "context_compressor", None), "compaction_tokens_reclaimed")
-    carried = getattr(live, "compaction_tokens_reclaimed", 0)
-    return max(carried if isinstance(carried, int) and not isinstance(carried, bool) else 0, own)
+    return max(_int_attr(live, "compaction_tokens_reclaimed"), own)
 
 
 def note_compression(authority, ref, live) -> None:
@@ -207,12 +206,11 @@ def tui_usage(stats: dict) -> dict:
                      context_percent=max(0, min(100, round(used / maximum * 100))),
                      context_source=source, context_estimated=source != "provider_usage")
     if stats.get("context_source") is not None:  # a compressor, sized or not (``_get_usage``'s ``if comp``)
+        from agent.context_breakdown import positive_int
         usage["compressions"] = stats.get("compression_count") or 0
-        reclaimed = stats.get("compaction_tokens_reclaimed")
-        if isinstance(reclaimed, int) and not isinstance(reclaimed, bool) and reclaimed > 0:
+        if reclaimed := positive_int(stats.get("compaction_tokens_reclaimed")):
             usage["compaction_tokens_reclaimed"] = reclaimed
-        last_reclaimed = stats.get("last_compaction_tokens_reclaimed")
-        if isinstance(last_reclaimed, int) and not isinstance(last_reclaimed, bool) and last_reclaimed > 0:
+        if last_reclaimed := positive_int(stats.get("last_compaction_tokens_reclaimed")):
             usage["last_compaction_tokens_reclaimed"] = last_reclaimed
     prompt_total, cache_read = stats.get("prompt_tokens") or 0, stats.get("cache_read_tokens") or 0
     if prompt_total > 0 and cache_read > 0:

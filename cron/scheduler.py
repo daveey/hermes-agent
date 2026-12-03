@@ -1680,7 +1680,7 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
     return False, blocked_doc, "", f"{marker} {_pf_reason}"
 
 
-def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[dict, str]:
+def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, *, session_id: str = "") -> tuple[dict, str]:
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
@@ -1689,9 +1689,20 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
     from hermes_cli.runtime_provider import (
         resolve_runtime_provider, format_runtime_provider_error)
     from hermes_cli.auth import AuthError
+    from agent.class_routing.gateway import deferred as _deferred_class_route, resolve_gateway_route
+    from agent.class_routing.policy import ModelRoutingError
 
     model = jc.model
     requested = job.get("provider") or jc.cron_default_provider or None
+    cfg = jc.cfg if isinstance(jc.cfg, dict) else {}
+    try:
+        deferred_rt = _deferred_class_route(model, requested, cfg)
+        if deferred_rt is not None:
+            selected_model, resolved = resolve_gateway_route(
+                model, deferred_rt, cfg, session_id or f"cron:{job_id}")
+            return resolved, selected_model
+    except ModelRoutingError as exc:
+        raise RuntimeError(str(exc)) from exc
     try:
         # Do NOT pass HERMES_INFERENCE_PROVIDER as `requested`: it would override persisted config
         # and resurrect stale providers for unpinned jobs.
@@ -2328,9 +2339,10 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    class_route: Any = None
 
 
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
+def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_id: str = "") -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2352,15 +2364,18 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     if setup.blocked is not None:
         return setup
 
-    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
+    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, session_id=session_id)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    setup.class_route = setup.runtime.pop("_class_route", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model)
     )
     # Mid-run provider ladder: same rule as resolution above, so a pinned job cannot be swapped
-    # onto the global chain by a 5xx/429 either.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
-    setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
+    # onto the global chain by a 5xx/429 either. Class routes forbid fallback chains completely.
+    setup.fallback_model = [] if setup.class_route else _job_fallback_chain(job, _cfg)
+    setup.credential_pool = (
+        setup.runtime.get("credential_pool") if setup.class_route else _load_credential_pool(setup.runtime, job_id)
+    )
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)
     # Only now can a requested MCP toolset be judged: its alias is process-global but its tools live
@@ -2375,7 +2390,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
-    return AIAgent(
+    agent = AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
         base_url=runtime.get("base_url"),
@@ -2407,6 +2422,10 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         session_id=session_id,
         session_db=session_db, persistence=persistence,
     )
+    if setup.class_route:
+        from agent.class_routing.gateway import bind_agent
+        bind_agent(agent, setup.class_route)
+    return agent
 
 
 class _FireAudit:
@@ -2488,7 +2507,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, _cron_session_id)
         if setup.blocked is not None:
             return setup.blocked
         model = setup.model

@@ -106,7 +106,20 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
         return None  # fail-open: never block on a preflight-internal error
 
     requested = job.get("provider") or cron_default_provider(cfg) or None
-    model = job.get("model") or cron_env_setting("HERMES_MODEL") or ""
+    cron_cfg = cfg.get("cron") if isinstance(cfg, dict) else None
+    cron_default_model = str(cron_cfg.get("model") or "").strip() if isinstance(cron_cfg, dict) else ""
+    main_cfg = cfg.get("model") if isinstance(cfg, dict) else None
+    main_default = (
+        main_cfg if isinstance(main_cfg, str)
+        else str((main_cfg or {}).get("default") or (main_cfg or {}).get("model") or (main_cfg or {}).get("name") or "").strip()
+        if isinstance(main_cfg, dict) else ""
+    )
+    model = job.get("model") or cron_default_model or main_default or cron_env_setting("HERMES_MODEL") or ""
+
+    with contextlib.suppress(Exception):
+        from agent.class_routing.gateway import deferred as _deferred_class_route
+        if _deferred_class_route(model, requested, cfg if isinstance(cfg, dict) else {}) is not None:
+            return None
 
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     try:
