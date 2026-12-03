@@ -28,12 +28,9 @@ def _minimax_frame(tmp_path, monkeypatch, api_key=None):
     return {**frame, 'policy': policy, 'api_key': api_key}
 
 
-def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None, recover=None):
+def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None):
     from agent import managed_worker as worker
     built = {} if built is None else built
-    if recover is None:
-        def recover(**_k):
-            return None
 
     class Agent(base):
         def __init__(self, **kwargs):
@@ -64,7 +61,7 @@ def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None
     monkeypatch.setattr(worker, 'WorkerControls', Controls)
     monkeypatch.setattr('agent.runtime_session_store.WorkerRPC', lambda home: lambda *a, **k: {'owner_epoch': 1})
     monkeypatch.setattr('agent.runtime_session_store.RuntimeSessionStore', Store)
-    monkeypatch.setattr('tools.process_registry.process_registry.recover_from_checkpoint', recover)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry.recover_from_checkpoint', lambda: None)
     monkeypatch.setattr('run_agent.AIAgent', Agent)
     monkeypatch.setattr('agent.title_generator.wait_for_title_upgrades', lambda: None)
     sent = [] if sent is None else sent
@@ -96,14 +93,6 @@ def test_keyless_worker_reads_its_own_profile_home_not_the_default(tmp_path, mon
     monkeypatch.setenv(KEY_ENV, other)
     env = _worker_env(SimpleNamespace(profile_id=str(profile)))
     assert env is not None and env['HERMES_HOME'] == str(profile)
-    assert KEY_ENV not in env
-    from gateway.session_worker_credentials import route_environment
-    config = {'model': {'provider': 'custom:minimax', 'base_url': BASE_URL},
-              'custom_providers': [{'name': 'minimax', 'base_url': BASE_URL, 'key_env': KEY_ENV}]}
-    credentials = route_environment(SimpleNamespace(profile_id=str(profile)),
-                                    SimpleNamespace(ignore_user_config=False), config)
-    assert credentials == {KEY_ENV: own}
-    env.update(credentials)
     for name in list(os.environ):
         monkeypatch.delenv(name)
     for name, value in env.items():

@@ -10,7 +10,6 @@ import importlib
 import logging
 import re
 import asyncio
-import functools
 import os
 import sys
 import threading
@@ -18,14 +17,7 @@ import time
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_gateway import _display_system_platform
-from hermes_cli.web_thread_lanes import run_in_lane, stats as _lane_stats
-
-# /api/status thread work runs on its own lane so a full shared pool never delays it. Its few state.db
-# reads may wait on a lock, so they use the small probe lane with a short deadline: a busy probe lane
-# leaves those fields unknown/degraded instead of holding the answer (web_thread_lanes). [daveey]
-_STATUS_PROBE_DEADLINE_S = 2.0
-_control = functools.partial(run_in_lane, "control")
-_storage = functools.partial(run_in_lane, "probe", deadline=_STATUS_PROBE_DEADLINE_S)
+from starlette.concurrency import run_in_threadpool
 from fastapi import HTTPException, Request
 from gateway.status import (
     derive_gateway_busy, derive_gateway_drainable, normalize_updated_at, parse_active_agents,
@@ -52,8 +44,8 @@ logs_router = APIRouter()
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _collect_profile_gateway_topology_cached = late("_collect_profile_gateway_topology_cached", "hermes_cli.web_server_gateway")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
-config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
+_default_hermes_root_is_opt_data = late("_default_hermes_root_is_opt_data", "hermes_cli.web_server_files")
 _load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
 _probe_gateway_health = late("_probe_gateway_health", "hermes_cli.web_server_gateway")
 _require_token = late("_require_token")
@@ -72,9 +64,15 @@ served_profile_runtime = late("served_profile_runtime", "gateway.status_served")
 load_config = late("load_config", "hermes_cli.config")
 read_runtime_status = late("read_runtime_status", "gateway.status")
 _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.web_server_sessions")
+_session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.web_server_sessions")
 
 
 _STATUS_ACTIVE_SESSIONS_TIMEOUT = 0.75
+# The count is a "sessions active in the last 5 min" garnish: a few seconds stale is invisible, while
+# recounting per poll rebuilds the local lineage index each time on a fresh read-only handle (#155093).
+_STATUS_ACTIVE_SESSIONS_TTL = 10.0
+_status_count_flights: dict[Path, threading.Lock] = {}  # one count in flight per state.db
+_status_counts: dict[Path, tuple[float, int]] = {}  # state.db path -> (monotonic time counted, count)
 _GATEWAY_HEALTH_ROUTE_TIMEOUT = 1.0
 _HEALTHY_PLATFORM_STATES = {"connected", "running", "ok"}
 
@@ -87,73 +85,54 @@ def _safe_call(mod, fn_name: str, default):
         return default
 
 
+def _fresh_count(db_path: Path) -> int | None:
+    cached = _status_counts.get(db_path)
+    if cached is not None and time.monotonic() - cached[0] < _STATUS_ACTIVE_SESSIONS_TTL:
+        return cached[1]
+    return None
+
+
 def _count_status_active_sessions() -> int:
     """Best-effort status garnish. Opens read-only (via the shared stale-schema heal) so
-    /api/status never routinely writes to state.db while another Hermes process uses it.
+    /api/status never routinely writes to state.db while another Hermes process uses it."""
+    from persistence.conversation.sessions import SessionQuery, SessionWindow
 
-    [daveey] The rows are kept on the store's settled file signatures (``_state_store_key``): every
-    Desktop status poll re-ran ``list_sessions_rich``. The 5-minute window is applied per call."""
-    global _active_rows_cache
-    from hermes_state import _default_db_path
     # The heal helper bootstraps a missing store; this garnish must not — on a fresh install
     # /api/status polls would otherwise create state.db before the user's first session.
-    path = Path(_default_db_path())
-    if not path.exists():
+    db_path = _session_db_path_for_profile(None)
+    if not db_path.exists():
         return 0
-    key = _state_store_key(path)
-    with _active_rows_lock:
-        hit = _active_rows_cache
-    if key is not None and hit is not None and hit[0] == key:
-        rows = hit[1]
-    else:
-        db = _open_session_db_for_profile(None, read_only=True)
+    fresh = _fresh_count(db_path)
+    if fresh is not None:
+        return fresh
+    # wait_for() in _status_active_sessions cancels the await, never this worker thread: without the
+    # flight lock every poll behind a slow count starts another full count beside it (#160281).
+    flight = _status_count_flights.setdefault(db_path, threading.Lock())
+    if not flight.acquire(blocking=False):
+        stale = _status_counts.get(db_path)
+        return stale[1] if stale is not None else 0
+    try:
+        # A count may have finished between the read above and taking the lock.
+        fresh = _fresh_count(db_path)
+        if fresh is not None:
+            return fresh
+        store = _open_session_db_for_profile(None, read_only=True)
         try:
-            sessions = db.list_sessions_rich(limit=50, compact_rows=True)
+            sessions = store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=50), compact_rows=True)
         finally:
-            db.close()
-        rows = tuple((s.get("ended_at"), s.get("last_active", s.get("started_at", 0))) for s in sessions)
-        with _active_rows_lock:
-            _active_rows_cache = (key, rows) if key is not None else None
-    now = time.time()
-    return sum(1 for ended_at, last_active in rows if ended_at is None and (now - (last_active or 0)) < 300)
-
-
-# [daveey] (store key, ((ended_at, last_active), ...)) for ``_count_status_active_sessions``.
-_active_rows_lock = threading.Lock()
-_active_rows_cache: Optional[tuple] = None
-
-
-def _reset_active_sessions_cache_for_tests() -> None:
-    global _active_rows_cache
-    with _active_rows_lock:
-        _active_rows_cache = None
-
-
-def _state_store_key(path: Path) -> Optional[tuple]:
-    """``state.db`` and ``-wal`` file signatures, taken BEFORE the read; None (no caching) while either is inside
-    the racy window, where a same-tick write could leave the signature unchanged. Every commit appends to the WAL
-    or, after a checkpoint, rewrites it in a later tick, so a settled signature that still matches proves no
-    write since."""
-    from utils import file_signature, mtime_is_racy
-    sigs = []
-    for p in (path, Path(str(path) + "-wal")):
-        try:
-            sig = file_signature(p.stat())
-        except FileNotFoundError:
-            sigs.append(None)
-            continue
-        except OSError:
-            return None
-        if mtime_is_racy(max(sig[0], sig[3])):
-            return None
-        sigs.append(sig)
-    return (str(path), *sigs)
+            store.close()
+        now = time.time()
+        count = sum(1 for s in sessions if s.session.ended_at is None and (now - s.last_active) < 300)
+        _status_counts[db_path] = (time.monotonic(), count)
+        return count
+    finally:
+        flight.release()
 
 
 async def _status_active_sessions() -> int:
     try:
         return await asyncio.wait_for(
-            _storage(_count_status_active_sessions),
+            run_in_threadpool(_count_status_active_sessions),
             timeout=_STATUS_ACTIVE_SESSIONS_TIMEOUT)
     except TimeoutError:
         _log.debug("/api/status active session count exceeded %.2fs; returning 0",
@@ -165,12 +144,13 @@ async def _status_active_sessions() -> int:
 
 @router.get("/api/ssh/ownership")
 async def get_ssh_ownership(request: Request):
-    from hermes_cli.web_server import _SSH_OWNER_NONCE
+    from hermes_cli.web_server import _SSH_OWNER_NONCE, _ssh_runtime_reattach
     _require_token(request)
     if not _SSH_OWNER_NONCE:
         raise HTTPException(status_code=404, detail="SSH ownership is not active")
+    intact = _ssh_runtime_intact() or _ssh_runtime_reattach()
     return {"ok": True, "sshOwnerNonce": _SSH_OWNER_NONCE, "protocolVersion": 1,
-            "runtimeIntact": _ssh_runtime_intact()}
+            "runtimeIntact": intact}
 
 
 @router.get("/api/health")
@@ -183,8 +163,6 @@ async def get_health():
     Also exposes strictly in-memory Desktop/Hub handshake metadata (``git_sha``,
     ``api_protocol_version``, and ``git_branch`` when ``auth_required`` is False).
     """
-    from hermes_cli.sessions_early_boot import adopted_early_owner
-
     info = get_version_info()
     auth_required = bool(getattr(app.state, "auth_required", False))
     return {
@@ -195,10 +173,7 @@ async def get_health():
         "git_branch": None if auth_required else info.branch,
         "git_sha": info.commit,
         "api_protocol_version": API_PROTOCOL_VERSION,
-        "sessions_early_owner": adopted_early_owner(app.state),
         "auth_required": auth_required,
-        # Per-lane thread counters (counts only); in-memory, so this route still never waits. [daveey]
-        "thread_lanes": _lane_stats(),
     }
 
 
@@ -256,22 +231,26 @@ async def post_health_retirement(request: Request):
         raise HTTPException(status_code=400, detail="action must be prepare, commit, or cancel")
     action = body["action"]
     if action == "prepare":
-        return await _control(retirement.prepare)
+        return await run_in_threadpool(retirement.prepare)
     token = body.get("token")
     if not isinstance(token, str) or not token:
         raise HTTPException(status_code=400, detail="token required")
     return getattr(retirement, action)(token)
 
 
-# Profile segment mirrors hermes_cli.profiles._PROFILE_ID_RE. Platform segment mirrors the
-# Platform enum's normalized values: built-in members plus plugin directory names
-# (lowercased), which allow hyphens as well as underscores (e.g. ``reviewer:foo-bar``).
-_PROFILE_PLATFORM_STATUS_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$")
+# Platform segment mirrors the Platform enum's normalized values: built-in members plus plugin
+# directory names (lowercased), which allow hyphens as well as underscores (``reviewer:foo-bar``).
+_STATUS_KEY_PLATFORM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _is_profile_platform_status_key(key: object) -> bool:
     """Accept only the runner's public ``<profile>:<platform>`` key grammar."""
-    return isinstance(key, str) and bool(_PROFILE_PLATFORM_STATUS_KEY_RE.fullmatch(key))
+    from hermes_constants import PROFILE_ID_RE
+
+    if not isinstance(key, str):
+        return False
+    profile, sep, platform = key.partition(":")
+    return bool(sep and PROFILE_ID_RE.fullmatch(profile) and _STATUS_KEY_PLATFORM_RE.fullmatch(platform))
 
 
 def _status_platform_key_allowed(key: object, configured: set[str] | None) -> bool:
@@ -381,7 +360,7 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
     """
     local_runtime = (read_runtime_status(path=profile_dir / "gateway_state.json")
                      if profile_dir else read_runtime_status())
-    liveness = await _control(lambda: resolve_gateway_liveness(
+    liveness = await run_in_threadpool(lambda: resolve_gateway_liveness(
         profile_dir=profile_dir, runtime=local_runtime,
         health_probe=_bounded_health_probe if health_url else None,
         pid_probe=get_running_pid_cached, runtime_reader=read_runtime_status,
@@ -390,7 +369,7 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
     remote_health_body: dict | None = liveness.health_body
 
     try:
-        configured = await _control(_load_configured_gateway_platforms)
+        configured = await run_in_threadpool(_load_configured_gateway_platforms)
     except Exception:
         configured = None
 
@@ -416,7 +395,7 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
         # shared rule (also the messaging card's) picks the multiplexer record only when the lock
         # holder IS the multiplexer and the profile's own record proves no live gateway.
         try:
-            runtime = await _control(
+            runtime = await run_in_threadpool(
                 served_profile_runtime, own_home, local_runtime, gateway_pid=local_liveness_pid(liveness)) or runtime
         except Exception:  # health: allow BLE001 -- status route must never 500; traceback is logged
             # A failed lookup keeps the profile's own record.
@@ -523,7 +502,7 @@ async def _component_health(gateway: dict[str, Any]) -> dict[str, Any]:
         "dashboard": DASHBOARD_HEALTH.snapshot()}
     try:
         from gateway.readiness import _probe_state_db
-        storage_check = await _storage(_probe_state_db, get_hermes_home())
+        storage_check = await run_in_threadpool(_probe_state_db, get_hermes_home())
         components["storage"] = {"status": storage_check.get("status", "degraded")}
         # The one reason enum consumers key off; same latch as readiness and the session lists.
         if storage_check.get("detail") == "corrupt":
@@ -551,13 +530,13 @@ async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
                                    ("disk", "gateway.disk_status", "collect_disk_status")):
         try:
             collect = getattr(importlib.import_module(mod_name), fn_name)
-            status[key] = await _control(collect, home)
+            status[key] = await run_in_threadpool(collect, home)
         except Exception:
             status[key] = {"pressure": "unknown"}
 
     try:
         # SQLite open + read: off the loop like the rest of the probe.
-        _rebuild = await _storage(_fts_rebuild_status)
+        _rebuild = await run_in_threadpool(_fts_rebuild_status)
         if _rebuild is not None:
             status["fts_rebuild"] = _rebuild
     except Exception:
@@ -575,18 +554,46 @@ def _status_local_reads() -> dict[str, Any]:
             "nous_session_valid": _nous_session_validity()}
 
 
+#: What the Portal stamps on every agent it runs (``HERMES_HOSTING``).
+_NOUS_CLOUD_HOSTING = "nous_cloud"
+
+
+def _hosted_webapp_move() -> Optional[dict[str, Optional[str]]]:
+    """Where a Hermes Cloud agent's dashboard is moving: the Webapp's ``state`` and, once the
+    gateway serves it, its public ``url``. None anywhere else.
+
+    ``ready`` is the gateway serving the Webapp its config asks for, ``starting`` one still coming
+    up or not yet restarted onto that config, ``down`` one that is stopped or cannot serve it, and
+    ``not_available`` an agent whose Webapp the Portal has not turned on. Cloud is the Portal's own
+    stamp, or the hosted ``/opt/data`` layout with the Webapp the Portal seeds: the Docker image
+    shares that layout, so there the layout alone says nothing."""
+    # health: allow HX002 -- read-only deployment stamp the Portal sets on its agents, not a setting; DigitalOcean agents keep their home outside /opt/data, so nothing else marks them
+    stamped = os.environ.get("HERMES_HOSTING", "").strip() == _NOUS_CLOUD_HOSTING
+    if not stamped and not _default_hermes_root_is_opt_data():
+        return None
+    from hermes_cli import webapp_access
+    access = webapp_access.access_status()
+    url = access["public_url"] or None
+    if not access["enabled"] or not url:
+        return {"state": "not_available", "url": None} if stamped else None
+    if webapp_access.serves_config(access):
+        return {"state": "ready", "url": url}
+    coming_up = access["gateway"].get("state") in ("starting", "serving")
+    return {"state": "starting" if coming_up else "down", "url": None}
+
+
 def _fts_rebuild_status() -> Optional[dict[str, Any]]:
     """Deferred FTS rebuild progress of this home's state.db (read-only open), or None."""
-    from hermes_state import SessionDB as _SDB
-    from hermes_constants import get_hermes_home as _ghh
-    _db_path = _ghh() / "state.db"
-    if not _db_path.exists():
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+    scope = profile_scope()
+    if not store_exists(scope):
         return None
-    _sdb = _SDB(db_path=_db_path, read_only=True)
-    try:
-        return _sdb.fts_rebuild_status()
-    finally:
-        _sdb.close()
+    with open_persistence_reader(scope.profile_dir) as _store:
+        _rebuild = _store.search.search_index_rebuild_status()
+    if _rebuild is None:
+        return None
+    return {"pending": True, "total": _rebuild.total, "indexed": _rebuild.indexed,
+            "percent": min(100, int(100 * _rebuild.indexed / _rebuild.total))}
 
 
 #: What the gateway's Webapp answers a caller who has not signed in: liveness, version and the
@@ -608,7 +615,7 @@ async def _status_caller_verified(request: Request) -> bool:
         return True
     if getattr(request.app.state, "auth_required", False) and getattr(request.state, "session", None) is None:
         from hermes_cli.dashboard_auth.middleware import peek_session
-        request.state.session = await _control(peek_session, request)
+        request.state.session = await run_in_threadpool(peek_session, request)
     try:
         _require_token(request)
     except HTTPException:
@@ -630,8 +637,8 @@ async def get_status(profile: Optional[str] = None,
     active session count and the auth-gate shape — no bodies, no session content, no secrets.
 
     ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
-    _profile_scope: this handler awaits the remote health probe, and _profile_scope swaps
-    process-global skills-module attributes a concurrent request would cross-restore.
+    _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
+    process-wide lock that must never be held across an await.
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
     verified = await _status_caller_verified(request)
@@ -642,18 +649,18 @@ async def get_status(profile: Optional[str] = None,
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
         profile_dir = _resolve_profile_dir(requested_profile)
-        status_scope = config_profile_scope_async(requested_profile)
-        await status_scope.__aenter__()
+        status_scope = _config_profile_scope(requested_profile)
+        status_scope.__enter__()
 
     try:
-        local = await _control(_status_local_reads)
+        local = await run_in_threadpool(_status_local_reads)
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
         # Topology (cached, TTL 10s) is fetched before the platform rollup so per-profile
         # gateway failures fold into the machine-level view (see
         # _merge_profile_gateway_platforms); a ``?profile=`` request is left unmerged.
-        topology = await _control(_collect_profile_gateway_topology_cached)
+        topology = await run_in_threadpool(_collect_profile_gateway_topology_cached)
         if not requested_profile:
             gateway["gateway_platforms"] = _merge_profile_gateway_platforms(
                 gateway["gateway_platforms"], topology.get("profile_platforms") or {})
@@ -666,11 +673,13 @@ async def get_status(profile: Optional[str] = None,
         active_agents = parse_active_agents((gateway["runtime"] or {}).get("active_agents", 0))
         # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
         # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
-        restart_drain_timeout = await _control(_resolve_restart_drain_timeout)
+        restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
         auth = _auth_gate_status()
 
         status = {
             "version": local["version"], "release_date": __release_date__,
+            # `hermes import --keep-host` and /api/ops/transfer/*: a client checks it before a transfer.
+            "import_keep_host": 1,
             "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
             "can_update_hermes": local["can_update_hermes"],
             "gateway_running": gateway_running, "gateway_state": gateway_state,
@@ -693,13 +702,13 @@ async def get_status(profile: Optional[str] = None,
 
         # Stable per-install identity (first call may touch disk). Omitted (not null) when
         # unpersistable so older-client behavior and the no-identity fallback stay identical.
-        install_id = await _control(get_install_id)
+        install_id = await run_in_threadpool(get_install_id)
         if install_id:
             status["install_id"] = install_id
 
         # Advisory only. Expose no paths or process identities on this public probe.
         from hermes_cli.shared_profile_warning import shared_profile_warning
-        status["shared_profile_warning"] = bool(await _control(shared_profile_warning))
+        status["shared_profile_warning"] = bool(await run_in_threadpool(shared_profile_warning))
 
         components = await _component_health(gateway)
         status["components"] = components
@@ -727,6 +736,19 @@ async def get_status(profile: Optional[str] = None,
                 "env_path": str(get_env_path()), "gateway_pid": gateway["gateway_pid"],
                 "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
 
+        # The standalone dashboard of a Hermes Cloud agent is being replaced by its Webapp: a
+        # signed-in caller there gets the Webapp's state and, once it serves, the address to move to
+        # (the SPA's "dashboard is moving" modal). Never on a loopback bind, and never from the
+        # Webapp itself. Asked only for such a caller: it queries the gateway, which the anonymous
+        # health probes must not pay for.
+        from hermes_cli.web_server_surface import surface
+        if (verified and auth["auth_required"] and request is not None
+                and surface(request.app.state) == "dashboard"):
+            if move := await run_in_threadpool(_hosted_webapp_move):
+                status["webapp_state"] = move["state"]
+                if move["url"]:
+                    status["webapp_url"] = move["url"]
+
         if not verified:
             redact_status_for_unverified(status)
         if signed_out:
@@ -734,7 +756,7 @@ async def get_status(profile: Optional[str] = None,
         return status
     finally:
         if status_scope is not None:
-            await status_scope.__aexit__(*sys.exc_info())
+            status_scope.__exit__(*sys.exc_info())
 
 
 @router.get("/api/system/stats")
@@ -908,6 +930,17 @@ async def get_portal_status(profile: Optional[str] = None):
     return await config_scoped_to_thread(profile, _get_portal_status_sync)
 
 
+@router.get("/api/cloud/agents")
+async def list_cloud_agents(org: Optional[str] = None, profile: Optional[str] = None):
+    """The signed-in Nous account's Hermes Cloud agents, for a client with no portal session of its
+    own (the Webapp's browser tab): ``hermes_cli.cloud_agents``."""
+    from hermes_cli.cloud_agents import CloudAgentsError, discover
+    try:
+        return await config_scoped_to_thread(profile, lambda: discover(org))
+    except CloudAgentsError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from None
+
+
 def _feature_state(feat) -> str:
     if getattr(feat, "managed_by_nous", False):
         return "via Nous Portal"
@@ -1007,7 +1040,7 @@ async def get_logs(
     log_name = LOG_FILES.get(file)
     if not log_name:
         raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
-    async with config_profile_scope_async(profile):
+    with _config_profile_scope(profile):
         log_path = get_hermes_home() / "logs" / log_name
     if not log_path.exists():
         return {"file": file, "lines": []}

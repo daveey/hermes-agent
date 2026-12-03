@@ -57,6 +57,7 @@ export function desktopFsProfile(): string | undefined {
 /** The chat a gateway file belongs to. A Docker agent's `/workspace` is that session's own
  *  sandbox, so a gateway read names it; a local (native) read has no use for it. */
 export interface DesktopFsSessionScope {
+  owner?: { connectionId?: string; profile?: string }
   sessionId?: null | string
 }
 
@@ -70,7 +71,8 @@ interface FsRoute {
  *  no known owner the request names no session and goes to the window's profile. */
 function fsRoute(scope?: DesktopFsSessionScope): FsRoute {
   const sessionId = scope?.sessionId || undefined
-  const owner = sessionId ? sessionFileOwnerScope(sessionId) : null
+  const explicitOwner = scope?.owner?.connectionId || scope?.owner?.profile ? scope.owner : null
+  const owner = explicitOwner ?? (sessionId ? sessionFileOwnerScope(sessionId) : null)
 
   return owner ? { owner, sessionId } : { owner: { profile: desktopFsProfile() } }
 }
@@ -133,11 +135,12 @@ export async function readDesktopDir(path: string): Promise<HermesReadDirResult>
 
 export async function readDesktopFileText(
   path: string,
-  // [daveey] `full` lifts the preview size cap (inline ::preview frames read the whole document).
-  scope?: DesktopFsSessionScope & { full?: boolean }
+  scope?: DesktopFsSessionScope
 ): Promise<HermesReadFileTextResult> {
-  if (!isDesktopFsRemoteMode()) {
-    const result = await (scope?.full ? bridge().readFileText(path, { full: true }) : bridge().readFileText(path))
+  const remoteOwner = Boolean(scope?.owner?.connectionId && scope.owner.connectionId !== 'local')
+
+  if (!isDesktopFsRemoteMode() && !remoteOwner) {
+    const result = await bridge().readFileText(path)
 
     if (isReadFileErrorResult(result)) {
       throwForReadErrorResult(result)
@@ -148,11 +151,7 @@ export async function readDesktopFileText(
 
   const route = fsRoute(scope)
 
-  return remoteFsApi<HermesReadFileTextResult>(
-    fsPath('read-text', path, route.sessionId) + (scope?.full ? '&full=1' : ''),
-    undefined,
-    route.owner
-  )
+  return remoteFsApi<HermesReadFileTextResult>(fsPath('read-text', path, route.sessionId), undefined, route.owner)
 }
 
 // Save UTF-8 text back to a file. Local writes go through the hardened Electron

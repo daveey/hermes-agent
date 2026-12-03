@@ -36,7 +36,7 @@ from agent.skill_utils import (
 def _skill_dir(tmp_path):
     """Patch both SKILLS_DIR and get_all_skills_dirs so _find_skill searches
     only the temp directory — not the real ~/.hermes/skills/."""
-    with patch("tools.skill_manager_tool.SKILLS_DIR", tmp_path), \
+    with patch("tools.skills_tool.SKILLS_DIR", tmp_path), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[tmp_path]):
         yield
 
@@ -192,7 +192,7 @@ class TestCreateSkill:
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
 
-        with patch("tools.skill_manager_tool.SKILLS_DIR", skills_dir), \
+        with patch("tools.skills_tool.SKILLS_DIR", skills_dir), \
              patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills_dir]):
             result = _create_skill("my-skill", VALID_SKILL_CONTENT, category="../escape")
 
@@ -510,7 +510,7 @@ class TestSkillMutationLock:
                 call = calls
             if call == 1:
                 first_entered.set()
-                assert release_first.wait(timeout=60)
+                assert release_first.wait(timeout=2)
             else:
                 second_entered.set()
             return real_replace(*args, **kwargs)
@@ -525,18 +525,14 @@ class TestSkillMutationLock:
                 first = threading.Thread(target=run_patch, args=("# Test Skill", "# Test Skill Updated"))
                 second = threading.Thread(target=run_patch, args=("Step 1:", "Step 1 Updated:"))
                 first.start()
-                assert first_entered.wait(timeout=60)
+                assert first_entered.wait(timeout=2)
                 second.start()
                 assert not second_entered.wait(timeout=0.15), "second writer entered before first committed"
                 release_first.set()
-                # join() returns silently on timeout: use a generous bound (returns as soon
-                # as the thread ends) and assert both finished before reading results.
-                first.join(timeout=60)
-                second.join(timeout=60)
-                assert not first.is_alive() and not second.is_alive()
+                first.join(timeout=2)
+                second.join(timeout=2)
             content = (tmp_path / "my-skill" / "SKILL.md").read_text()
 
-        assert len(results) == 2
         assert all(result["success"] for result in results)
         assert "# Test Skill Updated" in content
         assert "Step 1 Updated:" in content
@@ -813,9 +809,7 @@ Step 2: Do the other thing.
     @pytest.mark.parametrize("kwargs", [
         {"old_string": None, "new_string": "x"},
         {"old_string": "", "new_string": "x"},
-        # Identical strings present in the file are a no_change success
-        # (test_skill_patch_no_change.py); absent ones are still rejected.
-        {"old_string": "Step 9: Not in the skill.", "new_string": "Step 9: Not in the skill."},
+        {"old_string": "Step 1: Do the thing.", "new_string": "Step 1: Do the thing."},
     ])
     def test_rejected_patch_leaves_file_byte_identical(self, tmp_path, kwargs):
         """A rejected patch must not partially mutate the skill."""
@@ -925,7 +919,7 @@ class TestSecurityScanGate:
 def _two_roots(local_dir: Path, external_dir: Path):
     """Patch the skill manager so local SKILLS_DIR = local_dir and
     get_all_skills_dirs() returns [local_dir, external_dir] in order."""
-    with patch("tools.skill_manager_tool.SKILLS_DIR", local_dir), \
+    with patch("tools.skills_tool.SKILLS_DIR", local_dir), \
          patch("agent.skill_utils.get_all_skills_dirs",
                return_value=[local_dir, external_dir]):
         yield
@@ -1184,7 +1178,7 @@ class TestDeleteSkillRmtreeGuard:
         evil = skills / "evil-skill"
         evil.symlink_to(victim, target_is_directory=True)
         try:
-            with patch("tools.skill_manager_tool.SKILLS_DIR", skills), \
+            with patch("tools.skills_tool.SKILLS_DIR", skills), \
                  patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills]), \
                  patch("tools.skill_manager_tool._find_skill",
                        return_value={"path": evil}):
@@ -1204,7 +1198,7 @@ class TestDeleteSkillRmtreeGuard:
         outside = tmp_path / "outside_skill"
         outside.mkdir()
         (outside / "SKILL.md").write_text("x")
-        with patch("tools.skill_manager_tool.SKILLS_DIR", skills), \
+        with patch("tools.skills_tool.SKILLS_DIR", skills), \
              patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills]), \
              patch("tools.skill_manager_tool._find_skill",
                    return_value={"path": outside}):
@@ -1241,8 +1235,7 @@ def _curator_pass(tmp_path, *, monkeypatch):
     skills_root = hermes_home / "skills"
     skills_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    with patch("tools.skill_manager_tool.SKILLS_DIR", skills_root), \
-         patch("tools.skills_tool.SKILLS_DIR", skills_root), \
+    with patch("tools.skills_tool.SKILLS_DIR", skills_root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills_root]), \
          patch("tools.skill_usage._is_curator_managed_record", return_value=True), \
          patch("tools.skill_provenance.is_background_review", return_value=True):
@@ -1351,57 +1344,6 @@ class TestCuratorConsolidationDeleteGuard:
 
         _reset_background_review_read_marks()
 
-    def test_background_review_refusal_serves_current_content_so_retry_lands(
-        self, tmp_path, monkeypatch
-    ):
-        """Coach bug (babybear-devices-home): the fork saw the skill only through a search_files
-        snippet, patched it, was refused, re-viewed it and ended the turn with nothing saved. The
-        refusal now carries the current text and counts as the read: the very next call — the
-        corrected write, no skill_view in between — must land, single-op and batched."""
-        from tools.skill_manager_guards import _reset_background_review_read_marks
-
-        _reset_background_review_read_marks()
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            current = (tmp_path / ".hermes" / "skills" / "reviewed" / "SKILL.md").read_text()
-
-            blocked = json.loads(skill_manage(
-                action="", name="", operations=[{"action": "patch", "name": "reviewed",
-                                                 "old_string": "Step 1: Do the thing.",
-                                                 "new_string": "Step 1: Do the thing safely."}]))
-            assert blocked["success"] is False
-            assert blocked.get("_read_before_write_required") is True
-            assert blocked["current_content"] == current
-            assert blocked["current_file"] == "SKILL.md"
-            assert "Do not stop here" in blocked["error"]
-
-            retried = json.loads(skill_manage(
-                action="", name="", operations=[{"action": "patch", "name": "reviewed",
-                                                 "old_string": "Step 1: Do the thing.",
-                                                 "new_string": "Step 1: Do the thing safely."}]))
-            assert retried["success"] is True, retried
-
-        _reset_background_review_read_marks()
-
-    def test_background_review_refusal_falls_back_when_file_too_large_to_inline(
-        self, tmp_path, monkeypatch
-    ):
-        from tools import skill_manager_guards as guards
-
-        guards._reset_background_review_read_marks()
-        monkeypatch.setattr(guards, "_INLINE_REFUSAL_MAX_CHARS", 10)
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            for _ in range(2):  # no inline content => no read mark => still refused
-                blocked = json.loads(skill_manage(
-                    action="patch", name="reviewed",
-                    old_string="Step 1: Do the thing.", new_string="Step 1: Do the thing safely."))
-                assert blocked.get("_read_before_write_required") is True
-                assert "current_content" not in blocked
-                assert "Call skill_view(name)" in blocked["error"]
-
-        guards._reset_background_review_read_marks()
-
     def test_background_review_support_file_overwrite_requires_that_file_read(self, tmp_path, monkeypatch):
         from tools.skills_tool import skill_view
         from tools.skill_manager_guards import _reset_background_review_read_marks
@@ -1432,137 +1374,6 @@ class TestCuratorConsolidationDeleteGuard:
                 file_content="new workflow\n",
             ))
             assert allowed["success"] is True, allowed
-
-        _reset_background_review_read_marks()
-
-    @staticmethod
-    def _replayed_view(call_id: str, view_json: str) -> list[dict]:
-        """The parent turn that loaded a skill, as the review fork replays it."""
-        return [
-            {"role": "assistant", "content": "", "tool_calls": [{
-                "id": call_id, "type": "function",
-                "function": {"name": "skill_view", "arguments": '{"name": "reviewed"}'}}]},
-            {"role": "tool", "tool_call_id": call_id, "content": view_json},
-        ]
-
-    def test_review_patch_allowed_when_replayed_view_is_current(self, tmp_path, monkeypatch):
-        """The parent loaded the skill and nothing changed since: the fork already holds the
-        exact current content, so its first patch must not be refused (coach bug: every review
-        of a session that loaded babybear-development was refused, then re-viewed 90 KB)."""
-        from tools.skills_tool import skill_view
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history)
-
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            history = self._replayed_view("call_1", skill_view("reviewed"))  # parent's view
-            _reset_background_review_read_marks()  # fork start
-
-            assert seed_background_review_reads_from_history(history) == 1
-            result = json.loads(skill_manage(
-                action="patch", name="reviewed",
-                old_string="Step 1: Do the thing.", new_string="Step 1: Do the thing safely."))
-            assert result["success"] is True, result
-
-        _reset_background_review_read_marks()
-
-    def test_review_patch_still_refused_when_replayed_view_is_stale(self, tmp_path, monkeypatch):
-        """Another session patched the skill after the parent loaded it: the fork's copy is
-        stale, so read-before-write must still refuse until it views the current file."""
-        from tools.skills_tool import skill_view
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history)
-
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            history = self._replayed_view("call_1", skill_view("reviewed"))
-            skill_md = tmp_path / ".hermes" / "skills" / "reviewed" / "SKILL.md"
-            skill_md.write_text(skill_md.read_text() + "Step 2: Added elsewhere.\n")
-            _reset_background_review_read_marks()
-
-            # Seeding compares via skill_view, whose own read-mark must not leak in.
-            stale = []
-            assert seed_background_review_reads_from_history(history, stale=stale) == 0
-            assert stale == [("reviewed", None)]  # reported so the fork prompt can name it
-            blocked = json.loads(skill_manage(
-                action="patch", name="reviewed",
-                old_string="Step 1: Do the thing.", new_string="Step 1: Do the thing safely."))
-            assert blocked["success"] is False
-            assert blocked.get("_read_before_write_required") is True
-
-        _reset_background_review_read_marks()
-
-    def test_review_seeding_ignores_stubs_failures_and_other_tools(self, tmp_path, monkeypatch):
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history)
-
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            current = (tmp_path / ".hermes" / "skills" / "reviewed" / "SKILL.md").read_text()
-            stub = json.dumps({"success": True, "name": "reviewed", "dedup": True,
-                               "content_returned": False})
-            not_skill_view = json.dumps({"success": True, "name": "reviewed", "content": current})
-            history = (
-                self._replayed_view("c1", stub)
-                + self._replayed_view("c2", "[pruned: tool output summarised]")
-                + [{"role": "assistant", "content": "", "tool_calls": [{
-                    "id": "c3", "type": "function",
-                    "function": {"name": "read_file", "arguments": "{}"}}]},
-                   {"role": "tool", "tool_call_id": "c3", "content": not_skill_view}])
-            _reset_background_review_read_marks()
-
-            assert seed_background_review_reads_from_history(history) == 0
-            blocked = json.loads(skill_manage(
-                action="patch", name="reviewed",
-                old_string="Step 1: Do the thing.", new_string="Step 1: Do the thing safely."))
-            assert blocked.get("_read_before_write_required") is True
-
-        _reset_background_review_read_marks()
-
-    def test_review_seeding_supporting_file_marks_only_that_file(self, tmp_path, monkeypatch):
-        from tools.skills_tool import skill_view
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history)
-
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            ref = tmp_path / ".hermes" / "skills" / "reviewed" / "references"
-            ref.mkdir()
-            (ref / "workflow.md").write_text("old workflow\n", encoding="utf-8")
-            history = self._replayed_view("c1", skill_view("reviewed", "references/workflow.md"))
-            _reset_background_review_read_marks()
-
-            assert seed_background_review_reads_from_history(history) == 1
-            allowed = json.loads(skill_manage(
-                action="write_file", name="reviewed",
-                file_path="references/workflow.md", file_content="new workflow\n"))
-            assert allowed["success"] is True, allowed
-            blocked = json.loads(skill_manage(
-                action="patch", name="reviewed",
-                old_string="Step 1: Do the thing.", new_string="Step 1: Do the thing safely."))
-            assert blocked.get("_read_before_write_required") is True
-
-        _reset_background_review_read_marks()
-
-    def test_review_seeding_reports_no_stale_for_current_or_unviewable_copies(self, tmp_path, monkeypatch):
-        """Only a replayed copy that differs from the live file is stale: current copies, stubs
-        and pruned results are not (the note must not nag about skills the fork can patch)."""
-        from tools.skills_tool import skill_view
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history,
-            stale_skill_views_note)
-
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
-            _create_curator_skill("reviewed", _skill_content("reviewed"))
-            history = (self._replayed_view("c1", "[pruned: tool output summarised]")
-                       + self._replayed_view("c2", skill_view("reviewed")))
-            _reset_background_review_read_marks()
-            stale = []
-            assert seed_background_review_reads_from_history(history, stale=stale) == 1
-            assert stale == []
-            assert stale_skill_views_note(stale) == ""
-            note = stale_skill_views_note([("reviewed", None), ("reviewed", "references/a.md")])
-            assert "reviewed (SKILL.md)" in note and "reviewed (references/a.md)" in note
 
         _reset_background_review_read_marks()
 
@@ -1740,3 +1551,26 @@ class TestLockedGuard:
         assert autonomous["success"] is False, autonomous
         assert "could not be verified" in autonomous["error"], autonomous
         assert foreground["success"] is True, foreground
+
+
+
+def test_index_desc_limit_sets_the_skill_manage_description_budget(tmp_path, monkeypatch):
+    """A profile that widens its index accepts descriptions up to that width, and the tool schema the
+    model reads states the same budget; the default keeps 60 and the static schema bytes."""
+    from tools.schemas import get_tool_definitions
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    desc = "Use when pulling index weights, options chains or risk factors from the shared market data API."
+    content = f"---\nname: market-data\ndescription: {desc}\n---\n\nBody.\n"
+
+    def schema_desc():
+        return next(t["function"]["description"] for t in get_tool_definitions(["skills"], quiet_mode=True)
+                    if t["function"]["name"] == "skill_manage")
+
+    refused = json.loads(skill_manage(action="create", name="market-data", content=content))
+    assert refused["success"] is False and "60-char" in refused["error"]
+    assert "max 60 chars" in schema_desc()
+
+    (tmp_path / "config.yaml").write_text("skills:\n  index_desc_limit: 160\n", encoding="utf-8")
+    created = json.loads(skill_manage(action="create", name="market-data", content=content))
+    assert created["success"] is True, created
+    assert "max 160 chars" in schema_desc()

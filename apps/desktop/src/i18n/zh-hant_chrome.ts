@@ -41,9 +41,6 @@ export const zhHantChrome = {
     profileRail: '設定檔列',
     markAllRead: '全部標示為已讀',
     filter: {
-      gateways: '閘道',
-      gatewayColor: (name: string) => `${name} 顏色`,
-      noColor: '無顏色',
       grouping: '分組',
       ordering: '排序',
       show: '顯示',
@@ -53,7 +50,6 @@ export const zhHantChrome = {
       profile: '設定檔',
       project: '專案',
       archived: '已封存',
-      automated: '顯示自動化與測試工作階段',
       resetToDefaults: '重設為預設值',
       expandAll: '全部展開',
       collapseAll: '全部收合',
@@ -91,16 +87,15 @@ export const zhHantChrome = {
       capabilities: '技能與工具',
       messaging: '訊息平台',
       artifacts: '成品',
-      cron: '排程工作'
+      cron: '排程工作',
+      inbox: '收件匣'
     },
     searchAria: '搜尋工作階段',
     searchPlaceholder: '搜尋工作階段…',
     clearSearch: '清除搜尋',
-    searchFailedRetry: '搜尋失敗，重試',
     noMatch: query => `沒有工作階段符合「${query}」。`,
     results: '結果',
     pinned: '已釘選',
-    background: '背景',
     sessions: '工作階段',
     terminal: '終端機',
     files: '檔案',
@@ -198,14 +193,6 @@ export const zhHantChrome = {
     messageCount: count => `${count} 條訊息`,
     toolCallCount: count => `${count} 次工具調用`,
     row: {
-      backgroundUnknown: '有未完成的工作，目前狀態未知',
-      backgroundWaiting: '有未完成的工作，等待中',
-      backgroundExternal: '在外部服務上運行',
-      backgroundExternalDown: '外部服務已中斷',
-      kanbanExternalRunning: '外部運行中',
-      kanbanExternalDown: '外部中斷',
-      kanbanUnknown: count => `${count} 項工作的目前狀態未知：證據缺失、已過期或未經驗證。這不表示已完成；未要求新的檢查。`,
-      pausedQueue: '重新啟動前排入佇列的訊息可能未執行：請重新傳送或捨棄',
       pin: '釘選',
       unpin: '取消釘選',
       markUnread: '標記為未讀',
@@ -226,7 +213,6 @@ export const zhHantChrome = {
       needsInput: '需要您的輸入',
       waitingForAnswer: '等待您的回答',
       finishedUnread: '已完成 — 未讀',
-      unreadNotDone: (outcome: string) => `未讀 — ${outcome}`,
       backgroundRunning: '背景任務執行中',
       draftSession: '草稿 — 尚未傳送',
       handoffOrigin: platform => `從 ${platform} 轉接`,
@@ -236,7 +222,6 @@ export const zhHantChrome = {
       renameTitle: '重新命名工作階段',
       renameDesc: '留空則清除。',
       untitledPlaceholder: '未命名工作階段',
-      suggestingName: '正在建議名稱…',
       deleteTitle: '刪除會話？',
       deleteDesc: title => `這將永久刪除「${title}」，且無法復原。`,
       deleting: '正在刪除…',
@@ -326,6 +311,8 @@ export const zhHantChrome = {
       daybreakFailed: 'Daybreak 更新失敗'
     },
     gatewayMenu: {
+      connectionLabel: '連線',
+      inferenceLabel: '推論',
       gateway: '閘道',
       connected: '已連線',
       connecting: '連線中',
@@ -339,9 +326,17 @@ export const zhHantChrome = {
       connection: label => `連線：${label}`,
       recentActivity: '最近活動',
       viewAllLogs: '查看全部記錄 →',
-      messagingPlatforms: '訊息平台'
+      messagingPlatforms: '訊息平台',
+      machineStatus: (machine, status) => `${machine} 狀態：${status}`,
+      checkAgain: '重新檢查',
+      switchToMachine: '切換到這個閘道',
+      machineSettings: '閘道',
+      restartTitle: '重新啟動閘道？',
+      restartBody: '這個閘道上正在執行的回覆會停止。幾秒後它會恢復並自動重新連線。'
     },
     approvalMode: {
+      perProfile: '依設定檔',
+      perProfileDescription: '核准模式依設定檔分別設定。開啟對應的機器人或設定檔以變更其模式。',
       title: '核准模式',
       ariaLabel: mode => `核准模式：${mode}`,
       manual: '手動',
@@ -372,6 +367,12 @@ export const zhHantChrome = {
       closeCommandCenter: '關閉命令中心',
       openCommandCenter: '開啟命令中心',
       showTerminal: '顯示終端機',
+      promptCacheLive: '快取有效',
+      promptCacheCold: '快取失效',
+      promptCacheLiveTitle: until =>
+        `提示快取有效至 ${until} — 下一則訊息會重用它，更便宜也更快開始`,
+      promptCacheColdTitle: '提示快取已失效 — 下一則訊息會以全價重新處理完整提示',
+      togglePromptCache: '提示快取',
       hideTerminal: '隱藏終端機',
       gateway: '閘道',
       backend: '後端',
@@ -442,7 +443,6 @@ export const zhHantChrome = {
       switchModel: '切換模型',
       openModelPicker: '開啟模型選擇器',
       modelPinned: '已由你固定；新對話將使用此模型而非「設定」中的預設模型',
-      modelLoading: model => `${model} · 正在載入此對話的模型…`,
       modelTitle: (provider, model) => `模型 · ${provider}：${model}`,
       providerModelTitle: (provider, model) => `${provider} · ${model}`
     }
@@ -496,12 +496,9 @@ export const zhHantChrome = {
     terminalCloseAll: '全部關閉',
     terminalNewOn: '新增終端機於…',
     terminalGatewayRemoved: '已移除的閘道',
-    terminalGatewayRemovedBody:
-      '此終端機所在的閘道已被移除，無法重新開啟。請關閉此分頁。',
-    terminalGatewayNoShellBody:
-      '此閘道不提供 Shell 存取，此終端機無法重新開啟。請關閉此分頁。',
-    terminalDisconnectedBody:
-      '終端機已中斷連線。按 Enter 啟動新的 shell；捲動記錄會保留。',
+    terminalGatewayRemovedBody: '此終端機所在的閘道已被移除，無法重新開啟。請關閉此分頁。',
+    terminalGatewayNoShellBody: '此閘道不提供 Shell 存取，此終端機無法重新開啟。請關閉此分頁。',
+    terminalDisconnectedBody: '終端機已中斷連線。按 Enter 啟動新的 shell；捲動記錄會保留。',
     addToChat: '新增至聊天'
   },
 
@@ -511,6 +508,7 @@ export const zhHantChrome = {
     showStripTab: title => `顯示 ${title}`,
     hideStripTab: title => `隱藏 ${title}`,
     lastTabKeptTitle: '保留最後一個分頁',
+    resizePanes: '調整窗格大小',
     lastTabKeptBody: '此區域至少需要一個可見分頁。請先顯示另一個分頁，或收合整個側邊欄。',
     toggleStripTab: title => `切換 ${title} 分頁`,
     minimize: '最小化',

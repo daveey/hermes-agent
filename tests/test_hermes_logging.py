@@ -1,5 +1,4 @@
 """Tests for hermes_logging — centralized logging setup."""
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 import importlib.util
 import io
 import logging
@@ -738,52 +737,6 @@ class TestReadLoggingConfig:
         assert max_size == 10
         assert backup == 5
 
-    def test_per_file_rotation_overrides_reach_the_handlers(self, hermes_home, monkeypatch):
-        """[daveey] errors.log/gateway.log/gui.log rotation was hard-coded (2 MB x 2, 5 MB x 3), so a busy hub kept
-        about an hour of history; ``logging.<stem>_max_size_mb`` / ``_backup_count`` now size them."""
-        import hermes_yaml as yaml
-        config = {"logging": {"max_size_mb": 50, "backup_count": 12, "errors_max_size_mb": 20,
-                              "errors_backup_count": 5, "gateway_max_size_mb": 40, "gateway_backup_count": 6,
-                              "gui_backup_count": "bogus"}}
-        (hermes_home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-        seen = {}
-        monkeypatch.setattr(hermes_logging, "_add_rotating_handler",
-                            lambda path, **kw: seen.__setitem__(Path(path).name, (kw["max_bytes"], kw["backup_count"])))
-        for mode in ("gateway", "gui"):
-            hermes_logging.setup_logging(hermes_home=hermes_home, mode=mode, force=True)
-        mb = 1024 * 1024
-        assert seen == {"agent.log": (50 * mb, 12), "errors.log": (20 * mb, 5), "gateway.log": (40 * mb, 6),
-                        "gui.log": (10 * mb, 5)}
-
-    def test_per_file_rotation_defaults_unchanged(self, hermes_home, monkeypatch):
-        seen = {}
-        monkeypatch.setattr(hermes_logging, "_add_rotating_handler",
-                            lambda path, **kw: seen.__setitem__(Path(path).name, (kw["max_bytes"], kw["backup_count"])))
-        hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway", force=True)
-        mb = 1024 * 1024
-        assert seen == {"agent.log": (5 * mb, 3), "errors.log": (2 * mb, 2), "gateway.log": (5 * mb, 3)}
-
-    @pytest.mark.parametrize("value, installed", [(None, False), (False, False), (True, True), ("on", True)])
-    def test_debug_ssl_close_from_config_yaml_installs_the_tripwire(self, hermes_home, value, installed):
-        """[daveey] ``logging.debug_ssl_close`` (a DEFAULT_CONFIG key, off by default) reaches
-        agent.ssl_close_tripwire only through setup_logging's config read: prove the key end to end."""
-        import ssl
-
-        import hermes_yaml as yaml
-        from agent import ssl_close_tripwire
-        from hermes_cli.config_defaults import DEFAULT_CONFIG
-
-        assert DEFAULT_CONFIG["logging"]["debug_ssl_close"] is False
-        logging_cfg = {"level": "INFO"} if value is None else {"debug_ssl_close": value}
-        (hermes_home / "config.yaml").write_text(yaml.safe_dump({"logging": logging_cfg}), encoding="utf-8")
-        assert not hasattr(ssl.SSLSocket.recv, "__wrapped__")
-        try:
-            hermes_logging.setup_logging(hermes_home=hermes_home, force=True)
-            assert hasattr(ssl.SSLSocket.recv, "__wrapped__") is installed
-        finally:
-            ssl_close_tripwire.uninstall()
-        assert not hasattr(ssl.SSLSocket.recv, "__wrapped__")
-
 
 
 class TestExternalRotationRecovery:
@@ -1084,32 +1037,6 @@ class TestRolloverPreservesLogOwnership:
         assert log_path.exists()
 
 
-def _log_with_exc(logger_name: str, msg: str, exc: BaseException) -> None:
-    try:
-        raise exc
-    except BaseException:
-        logging.getLogger(logger_name).warning(msg, exc_info=True)
-
-
-@pytest.mark.parametrize("text", [
-    "cannot schedule new futures after interpreter shutdown",
-    "can't register atexit after shutdown",
-])
-def test_errors_log_collapses_process_exit_tracebacks_to_one_line(hermes_home, text):
-    """A process-exit scheduling error is exit noise, not a defect: errors.log gets one line (no
-    traceback, so the self-heal sweeper files nothing); agent.log keeps the full record."""
-    hermes_logging.setup_logging(hermes_home=hermes_home)
-    _log_with_exc("agent.some_new_site", "exit-noise-witness raised", RuntimeError(text))
-    _log_with_exc("agent.some_new_site", "real-bug-witness raised", RuntimeError("real bug"))
-    hermes_logging.flush_log_queue()
-    errors = (hermes_home / "logs" / "errors.log").read_text(encoding="utf-8-sig")
-    agent = (hermes_home / "logs" / "agent.log").read_text(encoding="utf-8-sig")
-    noise = [ln for ln in errors.splitlines() if "exit-noise-witness" in ln]
-    assert len(noise) == 1 and "process exiting" in noise[0] and text in noise[0], errors
-    assert errors.count("Traceback (most recent call last)") == 1, errors  # only the real bug's
-    assert f"RuntimeError: {text}" not in errors.replace(noise[0], ""), errors
-    assert "RuntimeError: real bug" in errors, errors
-    assert agent.count("Traceback (most recent call last)") == 2, agent  # full detail kept
 def test_profile_router_never_holds_its_lock_while_taking_the_logging_module_lock(hermes_home, monkeypatch):
     """T23: uvicorn's ``dictConfig`` holds ``logging._lock`` and, in ``logging.shutdown``, waits on
     every handler's lock. The QueueListener thread routing a record to a not-yet-opened profile
@@ -1254,3 +1181,45 @@ def test_router_never_builds_a_child_handler_under_a_lock_logging_shutdown_takes
     assert shutdown_got_router_lock == [True], (
         "lock-order inversion: logging.shutdown (under logging._lock) could not take the router's "
         "lock while the router built a child handler (which needs logging._lock)")
+
+
+def test_quiet_noisy_loggers_covers_httpx2():
+    """mcp SDK >= 2.0 rides on ``httpx2``, whose INFO request lines interpolate the
+    full URL (query credentials included) — it must be pinned at WARNING like httpx
+    (issue #133713)."""
+    hermes_logging._quiet_noisy_loggers()
+    assert logging.getLogger("httpx2").level == logging.WARNING
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_access_line_never_writes_a_query_credential_to_disk(hermes_home):
+    """The listener serving multiplexed profiles logs every request target with aiohttp's default
+    access logger, so a webhook's query-string auth (BlueBubbles ``?password=``) reached agent.log
+    despite the adapter's own ``access_log=None`` (#143550)."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    hermes_logging.setup_logging(hermes_home=hermes_home)
+    secret = "s3cr3t" + "P4ss" + "w0rd"
+    app = web.Application()
+    app.router.add_post("/p/work/bluebubbles-webhook", lambda _req: web.Response(text="ok"))
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(f"/p/work/bluebubbles-webhook?password={secret}&event=new-message")
+        assert resp.status == 200
+    hermes_logging.flush_log_queue()
+
+    log = (hermes_home / "logs" / "agent.log").read_text(encoding="utf-8-sig")
+    assert "/p/work/bluebubbles-webhook?password=***&event=new-message" in log
+    assert secret not in log
+
+
+def test_strict_url_pass_covers_absolute_urls_on_every_log_line():
+    """A log file is a persistence sink (#133713): an absolute URL's credential params are masked on
+    every logger, not only aiohttp's access line (whose relative request target keeps its own pass)."""
+    from agent.redact import RedactingFormatter
+
+    fmt = RedactingFormatter("%(message)s")
+    line = "open https://example.com/magic?token=abcdef123456 to continue"
+    for name in ("aiohttp.access", "gateway.run"):
+        formatted = fmt.format(logging.LogRecord(name, logging.INFO, __file__, 1, line, None, None))
+        assert formatted == "open https://example.com/magic?token=*** to continue", name

@@ -117,8 +117,7 @@ def _cfgset_model_ok(rid, key, value, warning="", confirm_message="", scope="ses
                confirm_message=confirm_message, scope=scope, **extra)
 
 
-def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *,
-                                pin_session_override=True, persist_override=None, count_switch=True):
+def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed):
     """No live swap while a turn streams (agent.switch_model() mutates fields the worker thread
     reads every iteration): stash the pick for the NEXT turn start. Selection guards run HERE (the
     only moment a confirm round-trip is possible; an unconfirmed stashed pick is dropped at turn
@@ -128,9 +127,8 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *,
     # resolve_persist_behavior, not --global alone: persist_switch_by_default counts. Only the keys it
     # always writes: a conditional clear depends on the route resolved at turn start, where
     # _apply_model_switch checks the exact plan before anything is switched or saved.
-    persists = persist_override if persist_override is not None else resolve_persist_behavior(
-        parsed.is_global, parsed.is_session, is_once=parsed.is_once, explicit_provider=parsed.explicit_provider)
-    if not getattr(parsed, "is_reset", False) and persists:
+    if not getattr(parsed, "is_reset", False) and resolve_persist_behavior(
+            parsed.is_global, parsed.is_session, is_once=parsed.is_once, explicit_provider=parsed.explicit_provider):
         _refuse_managed_model_pick(getattr(parsed, "reasoning_effort", ""))
     try:
         pending_model = parsed.model_input
@@ -152,9 +150,7 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *,
     # display_*: _session_info shows the user's pick while pending, not the live old model.
     session["pending_model_switch"] = {
         "raw": value, "confirm_expensive_model": confirmed,
-        "display_model": pending_model, "display_provider": pending_provider,
-        "pin_session_override": pin_session_override, "persist_override": persist_override,
-        "count_switch": count_switch}
+        "display_model": pending_model, "display_provider": pending_provider}
     return _cfgset_model_ok(rid, key, pending_model, deferred=True)
 
 
@@ -233,8 +229,7 @@ def _set_model(rid, params, key, value, session):
                         "Settings -> Models (Desktop)")
     return _kv(rid, key, result["value"], warning=result["warning"],
                confirm_required=result.get("confirm_required", False),
-               confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"),
-               **({"deferred": True} if result.get("deferred") else {}))
+               confirm_message=result.get("confirm_message", ""), scope=result.get("scope", "session"))
 
 
 _FAST_WORDS = {"fast": "fast", "on": "fast", "normal": "normal", "off": "normal",
@@ -317,7 +312,7 @@ def _set_verbose(rid, params, key, value, session):
 
 
 def _set_focus(rid, params, key, value, session):
-    # /focus: enabling stashes the configured tool_progress mode and pins it "off"; disabling restores.
+    # /verbose focus: enabling stashes the configured tool_progress mode and pins it "off"; disabling restores.
     from hermes_cli.focus_view import FOCUS_TOOL_PROGRESS_MODE, normalize_tool_progress_mode, resolve_focus_arg
     d_f = _display_cfg()
     cur_focus = bool(d_f.get("focus_view", False))
@@ -355,21 +350,21 @@ def _set_yolo(rid, params, key, value, session):
     scope = _word(params.get("scope") or "session")
     raw = _word(value)
     if scope == "global":
-        from tools.approval_context import _normalize_approval_mode
+        from approval.context import _normalize_approval_mode
         appr = _load_cfg().get("approvals")
         appr = appr if isinstance(appr, dict) else {}
         enable = _BOOL_WORDS.get(raw, _normalize_approval_mode(appr.get("mode", "manual")) != "off")
         _write_config_key("approvals.mode", "off" if enable else "manual")  # binary: no "smart" restore
         _emit_all_session_info()  # reflect the flip in every live indicator
     elif session:
-        from tools.approval_yolo import toggle_session_yolo
+        from approval.yolo import toggle_session_yolo
         # Row id prefers the agent's session_id: after compression the key can still name the ended parent (#20001).
         row_id = getattr(session.get("agent"), "session_id", None) or session["session_key"]
 
         def persist(on):
-            with _session_db(session) as db:
-                if db is not None:
-                    db.set_session_yolo(row_id, on)
+            with _session_db(session) as db, _persistence_for(db) as persistence:
+                if persistence is not None:
+                    persistence.sessions.set_yolo(row_id, on)
         enable = toggle_session_yolo(session["session_key"], _BOOL_WORDS.get(raw), persist=persist)
         _emit_session_info(params.get("session_id", ""), session)
     else:

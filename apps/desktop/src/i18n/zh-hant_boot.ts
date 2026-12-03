@@ -12,16 +12,20 @@ export const zhHantBoot = {
       loadingSessions: '正在載入最近工作階段',
       retryingRemoteBackend: '正在重新連線遠端 Hermes 後端…',
       startingDesktopConnection: '正在啟動桌面連線',
-      startingHermesDesktop: '正在啟動 Hermes Desktop…',
-      waitingForRemoteUpdate: '正在等待遠端 Hermes 更新完成…'
+      startingHermesDesktop: '正在啟動 Hermes Desktop…'
+    },
+    // Webapp 的啟動文字：瀏覽器分頁不稱作桌面應用程式（lib/boot-copy）。
+    webapp: {
+      ready: 'Hermes 已就緒',
+      steps: {
+        startingConnection: '正在啟動連線',
+        startingHermes: '正在啟動 Hermes…'
+      }
     },
     errors: {
       backgroundExited: 'Hermes 背景程序已結束。',
       backgroundExitedDuringStartup: 'Hermes 背景程序在啟動期間結束。',
       backendStopped: '後端已停止',
-      backendUpdating: '正在更新 Hermes…',
-      backendUpdatingMessage:
-        'Hermes 正在重新啟動以完成更新，聊天會自動重新連線。',
       desktopBootFailed: '桌面啟動失敗',
       gatewayConnectionLost: '與閘道的連線已中斷',
       gatewayConnectionLostDetail:
@@ -288,13 +292,6 @@ export const zhHantBoot = {
   },
 
   onboarding: {
-    exhaustedProvider: '供應商',
-    exhaustedTitle: (provider: string) => `${provider} 的額度已用盡`,
-    exhaustedBody: '你的帳戶已連線，但目前沒有帳戶可以處理此請求。請為此聊天選擇其他模型或新增帳戶。',
-    exhaustedReset: (time: string) => `預計重設時間：${time}`,
-    exhaustedResetUnknown: '供應商尚未回報重設時間。',
-    exhaustedChooseModel: '為此聊天選擇模型',
-    exhaustedAddAccount: '新增帳戶',
     headerTitle: '開始設定 Hermes Agent',
     headerDesc: '連線模型提供方即可開始聊天。大多數選項只需一次點擊。',
     preparingInstall: 'Hermes 正在完成安裝。首次執行通常不到一分鐘。',
@@ -350,6 +347,8 @@ export const zhHantBoot = {
     reopenAuthPage: '重新開啟授權頁面',
     waitingAuthorize: '等待您授權...',
     externalPending: provider => `${provider} 透過自己的 CLI 登入。請在終端機執行此指令，然後回來選擇「我已登入」：`,
+    qwenOAuthDiscontinued:
+      'Qwen OAuth 登入已停用。請在終端機執行此指令，選擇使用 API 金鑰的 Qwen 提供者，然後回來選擇「我已登入」：',
     signedIn: '我已登入',
     deviceCodeOpened: provider => `已在瀏覽器中開啟 ${provider}。請在那裡輸入此代碼：`,
     reopenVerification: '重新開啟驗證頁面',
@@ -361,7 +360,6 @@ export const zhHantBoot = {
     price: (input, output) => `${input} 輸入 / ${output} 輸出 每 Mtok`,
     change: '變更',
     startChatting: '開始',
-    defaultChangeNote: model => `按下「開始」會將 ${model} 設為新聊天的預設模型。`,
     docs: provider => `${provider} 文件`,
     setupSlowTitle: '設定花費的時間比平常久。',
     setupSlowBody: 'Hermes 仍在背景中啟動。',

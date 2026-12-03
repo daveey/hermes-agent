@@ -417,15 +417,13 @@ def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatc
         kb.claim_task(conn, tid)
         run2 = kb.latest_run(conn, tid)
         assert run2.id != run1.id
-        # claim seeds the heartbeat for the new run; stale echoes must not move it.
-        seeded_hb = kb.get_task(conn, tid).last_heartbeat_at
 
         assert not kbd.heartbeat_worker(conn, tid, note="late", expected_run_id=run1.id)
         assert not kb.block_task(conn, tid, reason="late block", expected_run_id=run1.id)
         task = kb.get_task(conn, tid)
         assert task.status == "running"
         assert task.current_run_id == run2.id
-        assert task.last_heartbeat_at == seeded_hb
+        assert task.last_heartbeat_at is None
 
         assert kbd.heartbeat_worker(conn, tid, note="current", expected_run_id=run2.id)
         assert kb.block_task(conn, tid, reason="current block", expected_run_id=run2.id)
@@ -692,12 +690,6 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
         def __init__(self):
             self.pid = 99999
 
-        def poll(self):
-            # reap_worker_zombies polls registered Popen handles. Without
-            # this, the double stays in _live_worker_procs and a later
-            # dispatcher tick in this process logs an AttributeError.
-            return None
-
     def fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = kwargs.get("env", {})
@@ -714,7 +706,6 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
         pid = kbd._default_spawn(task, str(workspace))
         assert pid == 99999
     finally:
-        kbd._live_worker_procs.pop(99999, None)
         conn.close()
 
     cmd = captured["cmd"]
@@ -726,17 +717,6 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
     env = captured["env"]
     assert env.get("HERMES_KANBAN_TASK") == tid
     assert env.get("HERMES_PROFILE") == "some-profile"
-
-
-def test_reap_drops_non_popen_without_traceback(monkeypatch):
-    """A spawn-test double with no poll() must not traceback a later tick."""
-
-    class BareProc:
-        pid = 99991
-
-    monkeypatch.setattr(kbd, "_live_worker_procs", {99991: BareProc()})
-    assert kbd.reap_worker_zombies() == []
-    assert 99991 not in kbd._live_worker_procs
 
 
 # ---------------------------------------------------------------------------
@@ -1211,7 +1191,7 @@ def test_reclaim_task_resets_running_to_ready(kanban_home, monkeypatch):
 
 
 
-def _drive_worker_exit(conn, tid, fake_pid, raw_status, worker_output=None):
+def _drive_worker_exit(conn, tid, fake_pid, raw_status):
     """Claim ``tid``, record ``raw_status`` for its dead worker pid, and run
     one reaper pass.
 
@@ -1227,9 +1207,6 @@ def _drive_worker_exit(conn, tid, fake_pid, raw_status, worker_output=None):
     host_prefix = _kb._claimer_id().split(":", 1)[0]
     claimed = _kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
     assert claimed is not None, "task was not claimable for the next attempt"
-    if worker_output is not None:
-        with _kbd._open_worker_log(claimed, None) as log:
-            log.write(worker_output.encode())
     _kbd._set_worker_pid(conn, tid, fake_pid)
     _kbd._record_worker_exit(fake_pid, raw_status)
     original_alive = _kb._pid_alive
@@ -1240,20 +1217,20 @@ def _drive_worker_exit(conn, tid, fake_pid, raw_status, worker_output=None):
         _kb._pid_alive = original_alive
 
 
-def _drive_protocol_violation(conn, tid, fake_pid, worker_output=None):
+def _drive_protocol_violation(conn, tid, fake_pid):
     """One clean-exit protocol violation reaper pass for ``tid``.
 
     os.W_EXITCODE(status=0, signal=0) == 0 on POSIX.
     """
-    return _drive_worker_exit(conn, tid, fake_pid, 0, worker_output)
+    return _drive_worker_exit(conn, tid, fake_pid, 0)
 
 
-def _drive_nonzero_crash(conn, tid, fake_pid, worker_output=None):
+def _drive_nonzero_crash(conn, tid, fake_pid):
     """One plain non-zero-exit crash reaper pass for ``tid``.
 
     W_EXITCODE(1, 0) == 256 — WIFEXITED True, WEXITSTATUS == 1.
     """
-    return _drive_worker_exit(conn, tid, fake_pid, 256, worker_output)
+    return _drive_worker_exit(conn, tid, fake_pid, 256)
 
 
 @pytest.mark.platforms("linux")
@@ -1296,7 +1273,7 @@ def test_protocol_violation_budget_not_consumed_by_other_failures(kanban_home):
         # Third consecutive violation: streak hits the bound — blocked.
         _drive_protocol_violation(conn, tid, 991003)
         task = kb.get_task(conn, tid)
-        assert task.status == "triage"
+        assert task.status == "blocked"
         gave_up = [e for e in kb.list_events(conn, tid) if e.kind == "gave_up"]
         assert len(gave_up) == 1
         assert (gave_up[0].payload or {}).get("protocol_violations") == \
@@ -1366,7 +1343,11 @@ def test_dead_worker_reap_surfaces_the_workers_own_last_output(kanban_home, driv
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="handoff", assignee="worker")
-        drive(conn, tid, 991100, worker_output=_WORKER_LOG_TAIL)
+        log_path = kb.worker_log_path(tid)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(_WORKER_LOG_TAIL)
+
+        drive(conn, tid, 991100)
 
         task = kb.get_task(conn, tid)
         assert "no reassignment operation" in (task.last_failure_error or "")
@@ -1393,11 +1374,11 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
     conn = kbc.connect(board=board)
     try:
         tid = kb.create_task(conn, title="handoff", assignee="worker")
+        log_path = kb.worker_log_path(tid, board=board)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(_WORKER_LOG_TAIL)
         host_prefix = kb._claimer_id().split(":", 1)[0]
-        claimed = kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
-        assert claimed is not None
-        with kbd._open_worker_log(claimed, board) as log:
-            log.write(_WORKER_LOG_TAIL.encode())
+        assert kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock") is not None
         kbd._set_worker_pid(conn, tid, 991101)
         kbd._record_worker_exit(991101, 0)
         original_alive = kb._pid_alive

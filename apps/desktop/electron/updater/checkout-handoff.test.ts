@@ -313,19 +313,6 @@ async function adoptThenDie(marker: string, options: Parameters<typeof claimantC
  */
 function mockProtocol2Spawn(home: string, script: 'adopts' | 'adopts-then-dies' | 'never'): Protocol2Run[] {
   const runs: Protocol2Run[] = []
-  let claimantSettled: Promise<void> = Promise.resolve()
-
-  if (script === 'adopts-then-dies') {
-    const observe = updaterProcess.observeUpdaterHandoff
-    vi.spyOn(updaterProcess, 'observeUpdaterHandoff').mockImplementation(async (...args) => {
-      // Establish R5's precondition before acknowledgment polling starts.
-      // Publication alone is not enough: the real child must be reaped, or
-      // the poll may correctly acknowledge it while it is still alive.
-      await claimantSettled
-
-      return observe(...args)
-    })
-  }
 
   vi.spyOn(updaterProcess, 'spawnUpdaterProcess').mockImplementation(
     (_command: string, args: string[], options: SpawnOptions): updaterProcess.UpdaterChild => {
@@ -347,7 +334,6 @@ function mockProtocol2Spawn(home: string, script: 'adopts' | 'adopts-then-dies' 
             ? adoptThenDie(markerPath(home), { startedAt, run })
             : Promise.resolve()
 
-      claimantSettled = claimant
       runs.push({ args, bridgeAtSpawn, claimant })
 
       return { unref: (): void => {} }
@@ -578,98 +564,6 @@ it('the Windows protocol-2 hand-off passes -HandoffRun with the bridged run id',
     )
   } finally {
     vi.unstubAllEnvs()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-// The emergency state.db backup can take minutes on a large database: its
-// progress reaches the overlay as stage `backup`, before "this window will close".
-function failingSpawn(): void {
-  vi.spyOn(updaterProcess, 'spawnUpdaterProcess').mockImplementation((): updaterProcess.UpdaterChild => {
-    const child: EventEmitter & updaterProcess.UpdaterChild = Object.assign(new EventEmitter(), {
-      unref: (): void => {}
-    })
-
-    queueMicrotask((): void => {
-      child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))
-    })
-
-    return child
-  })
-}
-
-const START = { phase: 'start', doneBytes: 0, totalBytes: 0, method: null }
-
-it('forwards the pre-flight backup progress to the overlay before the hand-off', async (): Promise<void> => {
-  const { root, deps } = handoffFixture(false)
-
-  const emitted = (): Parameters<CheckoutStrategyDeps['emitUpdateProgress']>[0][] =>
-    vi.mocked(deps.emitUpdateProgress).mock.calls.map(([payload]) => payload)
-
-  deps.preflightStateDb = (_home, _log, onProgress): void => {
-    // The indeterminate start is already on screen when the snapshot begins.
-    expect(emitted().at(-1)).toEqual(
-      expect.objectContaining({ stage: 'backup', percent: null, message: 'Backing up state.db…', backup: START })
-    )
-    onProgress?.({ kind: 'progress', doneBytes: 0, totalBytes: 4 * 1024 ** 3, method: 'copy' })
-    onProgress?.({ kind: 'progress', doneBytes: 1024 ** 3, totalBytes: 4 * 1024 ** 3, method: 'copy' })
-    onProgress?.({ kind: 'check' })
-  }
-
-  failingSpawn()
-
-  try {
-    await createCheckoutStrategy(deps).apply()
-    const calls = emitted()
-    const backups = calls.filter(payload => payload.stage === 'backup')
-
-    expect(backups).toEqual([
-      expect.objectContaining({ percent: null, backup: START }),
-      expect.objectContaining({
-        percent: 0,
-        backup: { phase: 'copy', doneBytes: 0, totalBytes: 4 * 1024 ** 3, method: 'copy' }
-      }),
-      expect.objectContaining({
-        percent: 25,
-        message: 'Backing up state.db (copy): 1.0 of 4.0 GB',
-        backup: { phase: 'copy', doneBytes: 1024 ** 3, totalBytes: 4 * 1024 ** 3, method: 'copy' }
-      }),
-      expect.objectContaining({
-        percent: null,
-        backup: { phase: 'check', doneBytes: 4 * 1024 ** 3, totalBytes: 4 * 1024 ** 3, method: 'copy' }
-      })
-    ])
-    const firstBackup = calls.indexOf(backups[0]!)
-    const lastBackup = calls.lastIndexOf(backups.at(-1)!)
-    const restart = calls.findIndex(payload => payload.stage === 'restart')
-
-    // "This window will close" comes only after the backup, never before or during it.
-    expect(restart).toBeGreaterThan(lastBackup)
-    expect(calls.slice(0, firstBackup).some(payload => payload.stage === 'restart')).toBe(false)
-    // The backup's last view is left as soon as the snapshot returns.
-    expect(calls[lastBackup + 1]).toEqual(
-      IS_WINDOWS
-        ? expect.objectContaining({ stage: 'restart' })
-        : expect.objectContaining({ stage: 'prepare', message: 'Backup done. Starting the updater…' })
-    )
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-it('shows the backup stage even when the snapshot script reports no progress', async (): Promise<void> => {
-  const { root, deps } = handoffFixture(false)
-
-  failingSpawn()
-
-  try {
-    await createCheckoutStrategy(deps).apply()
-    const calls = vi.mocked(deps.emitUpdateProgress).mock.calls.map(([payload]) => payload)
-
-    expect(calls.filter(payload => payload.stage === 'backup')).toEqual([
-      expect.objectContaining({ percent: null, backup: START })
-    ])
-  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

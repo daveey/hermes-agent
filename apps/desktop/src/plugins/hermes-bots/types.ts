@@ -9,8 +9,7 @@
  * required is a claim that every one of those paths supplies it.
  */
 
-import type { ProfileSessionPreview, SessionStatusDot } from '@hermes/plugin-sdk'
-import type { ComponentProps } from 'react'
+import type { ProfileSessionPreview } from '@hermes/plugin-sdk'
 
 import type { GroupEngine } from './group-engine'
 
@@ -42,7 +41,6 @@ export interface ProfileRoute {
  * there is deliberately no stored session-id pointer (see AGENTS.md).
  */
 export interface CanonicalSession {
-  outcome?: NonNullable<ComponentProps<typeof SessionStatusDot>['session']>['outcome']
   /** Durable id, stable across reloads. */
   id?: string
   /** Compression-lineage tip — the live session a durable id currently maps to. */
@@ -259,6 +257,10 @@ export interface GroupChat {
    *  the map, and the turn engine indexes it unguarded. */
   watermarks: Record<string, number>
 }
+
+export type RuntimeGroupChatKey = 'epoch' | 'running' | 'tombstone'
+
+export type DurableGroupChat = { [K in Exclude<keyof GroupChat, RuntimeGroupChatKey>]: GroupChat[K] }
 
 /**
  * One sub-question of a batch clarify, straight off the wire. `choices` and

@@ -16,9 +16,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-
-from hermes_cli.kanban_published_worktree import publication_scope
-from hermes_cli.kanban_workspace_publication import publication_guard, source_receipt_preflight
 import os
 import re
 import secrets
@@ -30,21 +27,11 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Iterable, Optional
 
-from hermes_cli import kanban_db_sync as _sync, kanban_park_pin as _park_pin, kanban_source_receipt as _sr, kanban_requeue_custody as _requeue_custody, kanban_core_update_requeue as _cu_requeue
-from hermes_cli.kanban_db_values import _first_line, _opt_int, _json_or_null
-from hermes_cli.kanban_db_event import Event  # public kb.Event; helpers import lazily: no cycle
-from hermes_cli.kanban_worker_placement import resolved_db_placement, validate_creation
-from hermes_cli import kanban_dup_detector as _dup_detector, kanban_placement_forward as _placement_fwd  # no cycle
-from hermes_cli import kanban_run_end_lease as _run_end_lease, kanban_home_transfer as _home_transfer  # no cycle
-from hermes_cli import kanban_containment_connections as _containment, kanban_spend_claim as _spend_claim, kanban_spend_allowance as _spend_allowance
-from hermes_cli.kanban_host_identity import is_local_claim as _claim_is_local
-from hermes_cli.kanban_db_dispatch_queries import DISPATCH_ORDER  # stdlib-only at import: no cycle
-from hermes_cli.kanban_terminal_guard import unblock_refusal  # stdlib-only at import: no cycle; re-exported for plugins
-from hermes_cli.kanban_admission import admission_hold_set, claim_transaction, claim_and_open_run, hub_cpu_advisory
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
-from toolsets import get_toolset_names
+from hermes_cli.kanban_db_project_link import project_from_source_task
+from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -52,8 +39,18 @@ _log = logging.getLogger(__name__)
 
 # --- Shared micro-helpers (row access, JSON, env, git) ---
 
-from hermes_cli.kanban_db_values import _lossy_text
-from hermes_cli.kanban_admission_class import validate as validate_admission_class  # module scope: not in locals()
+def _lossy_text(value: Any) -> Any:
+    """``bytes`` -> ``str`` with U+FFFD for undecodable sequences; anything else passes through.
+
+    Installed as every board connection's ``text_factory`` (a TEXT cell holding
+    invalid UTF-8 otherwise aborts the whole ``fetchall`` with "Could not decode
+    to UTF-8") and applied to BLOB-typed cells in the ``from_row`` constructors
+    (task, comment, event, run), so one
+    corrupt row degrades to replacement characters instead of taking the board
+    listing down."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def _row_get(row: Any, col: str, default: Any = None) -> Any:
@@ -97,7 +94,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, check=False,
         )
     except Exception:
@@ -111,8 +108,8 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
-# Typed block reasons (routing in kanban_block_routing); None = legacy untyped.
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "assignment", "transient", "time"}
+# Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -141,12 +138,18 @@ KANBAN_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024  # one cap for dashboard, tools a
 
 
 def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None:
-    """Reject Kanban mutations from fenced contexts (delegate_task children, worker-tool
-    descendants); see :mod:`hermes_cli.kanban_db_fence`. Every ``write_txn`` user and
-    board-metadata mutator calls this, so the invariant fails closed below the UX guards."""
-    from hermes_cli.kanban_db_fence import assert_not_fenced
+    """Reject Kanban mutations from ``delegate_task`` child contexts.
 
-    assert_not_fenced(kanban_home() if path is None else path)
+    The tool/CLI fast-fail guards are UX, not a trust boundary (a child can shell
+    out or import this module); the invariant lives here so every ``write_txn``
+    user and board-metadata mutator fails closed before touching durable state.
+    *path* is the board DB / metadata root being mutated; ``None`` means the
+    lineage's own board (``kanban_home()``).
+    """
+    from agent.delegation_context import kanban_path_is_fenced
+
+    if kanban_path_is_fenced(kanban_home() if path is None else path):
+        raise PermissionError("delegate_task child contexts cannot mutate Kanban tasks or boards")
 
 
 def _fire_kanban_lifecycle_hook(event: str, task_id: str, **fields: Any) -> None:
@@ -231,10 +234,10 @@ def notify_task_updated(
 
 # DispatchResult counters whose non-zero value means the tick did something.
 _TICK_ACTIVITY_FIELDS = (
-    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "stopped_run_scopes",
-    "crashed", "stale", "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
+    "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
+    "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable", "woken_continuations",
+    "skipped_nonspawnable",
 )
 
 
@@ -549,34 +552,13 @@ def _board_path(
     board, else ``board_dir(slug)/leaf``."""
     pin = os.environ.get(env_var, "").strip() if env_var else ""
     slug = _explicit_board_slug(board)
-    if pin and (slug is None or (_explicit_board_intent_pinned()
-                                 and not _descendant_may_follow_explicit_board(slug))):
+    if pin and (slug is None or _explicit_board_intent_pinned()):
         return Path(pin).expanduser()
     if slug is None:
         slug = get_current_board()
     if slug == DEFAULT_BOARD:
         return kanban_home().joinpath(*default_parts)
     return board_dir(slug) / leaf
-
-
-def _descendant_may_follow_explicit_board(slug: str) -> bool:
-    """A worker-terminal descendant's explicit board wins over the pin when the board's own DB
-    stays inside the write fence (:func:`agent.delegation_context.explicit_board_resolves_inside_fence`).
-    Machine flows (:func:`pin_first_board_resolution`) never follow it. [daveey]"""
-    if _PIN_FIRST_BOARD_RESOLUTION.get():
-        return False
-    from agent.delegation_context import explicit_board_resolves_inside_fence
-    return explicit_board_resolves_inside_fence(board_own_db_path(slug))
-
-
-def board_own_db_path(slug: Optional[str]) -> Path:
-    """The board's own ``kanban.db``, ignoring every env pin: ``<root>/kanban.db`` for
-    ``default``, else ``board_dir(slug)/kanban.db``. For read-only listings that must describe
-    each board (``boards list`` counts), and the exact-grant owner-wake tool resolver. [daveey]"""
-    s = _slug_or_default(slug)
-    if s == DEFAULT_BOARD:
-        return kanban_home() / "kanban.db"
-    return board_dir(s) / "kanban.db"
 
 
 def kanban_db_path(board: Optional[str] = None) -> Path:
@@ -643,10 +625,8 @@ class Task:
     workflow_template_id: Optional[str] = None
     current_step_key: Optional[str] = None
     skills: Optional[list] = None            # None = defaults only; [] = explicitly none
-    requires: Optional[list] = None          # Configured assignment capabilities
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
-    model_pin_mandatory: Optional[int] = None  # 1 = never rerouted around a quota wall
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
@@ -654,17 +634,11 @@ class Task:
     # done / budget exhausted (-> kanban_block); ``goal_max_turns`` None -> goals default.
     goal_mode: bool = False
     goal_max_turns: Optional[int] = None
-    review_required: bool = False
     session_id: Optional[str] = None         # originating HERMES_SESSION_ID; NULL from CLI/dashboard
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
-    human_request: Optional[dict] = None
-    containment_episode: Optional[str] = None  # Portable hold marker; never release authority.
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
-    placement_policy: Optional[str] = None
-    admission_class: str = "normal"
-    admission_frees: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -681,21 +655,27 @@ class Task:
             consecutive_failures=g("consecutive_failures", g("spawn_failures", 0)),
             last_failure_error=g("last_failure_error", g("last_spawn_error")),
             skills=skills_value,
-            human_request=_json_or(g("human_request")),
-            requires=_json_or(g("requires")) or [],
             goal_mode=bool(g("goal_mode")),
-            review_required=bool(g("review_required", 0)),
             block_recurrences=int(g("block_recurrences") or 0),
-            admission_class=g("admission_class", "normal"),
-            admission_frees=g("admission_frees"),
         )
 
 
-# Private aliases remain available to direct callers of the compatibility facade.
-from hermes_cli.kanban_task_fields import EMPTY_IS_NULL as _TASK_EMPTY_IS_NULL_COLUMNS
-from hermes_cli.kanban_task_fields import EPOCH as _TASK_EPOCH_COLUMNS
-from hermes_cli.kanban_task_fields import OPTIONAL as _TASK_OPTIONAL_COLUMNS
-from hermes_cli.kanban_task_fields import REQUIRED as _TASK_REQUIRED_COLUMNS
+# Columns every schema version has (KeyError if the SELECT omitted them).
+_TASK_REQUIRED_COLUMNS = (
+    "id", "title", "body", "assignee", "status", "priority", "created_by",
+    "workspace_kind", "workspace_path", "claim_lock",
+)
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+# Later-added columns read as NULL when absent from the row.
+_TASK_OPTIONAL_COLUMNS = (
+    "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
+    "max_runtime_seconds", "current_run_id", "workflow_template_id",
+    "current_step_key", "max_retries", "session_id", "completion_contract",
+)
+# Text columns where "" is stored/read as "not set".
+_TASK_EMPTY_IS_NULL_COLUMNS = (
+    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+)
 
 
 @dataclass
@@ -773,6 +753,25 @@ class Attachment:
         )
 
 
+@dataclass
+class Event:
+    id: int
+    task_id: str
+    kind: str
+    payload: Optional[dict]
+    created_at: int
+    run_id: Optional[int] = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> Event:
+        run_id = _row_get(row, "run_id")
+        return cls(
+            id=row["id"], task_id=row["task_id"], kind=_lossy_text(row["kind"]),
+            payload=_json_or(_lossy_text(row["payload"])), created_at=_to_epoch(row["created_at"]) or 0,
+            run_id=_opt_int(run_id),
+        )
+
+
 # --- Schema ---
 
 SCHEMA_SQL = """
@@ -827,7 +826,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Force-loaded skills for the worker on this task, stored as JSON.
     -- Passed to the worker via `--skills`. NULL or empty array = no extras.
     skills               TEXT,
-    requires             TEXT,
     -- Per-task model override. When set, the dispatcher passes -m <model>
     -- to the worker, overriding the profile's default model. NULL = use
     -- the profile default.
@@ -848,11 +846,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- case) falls through to the dispatcher-level ``kanban.failure_limit``
     -- config and then ``DEFAULT_FAILURE_LIMIT``.
     max_retries          INTEGER,
-    -- Goal loop: an auxiliary judge checks each turn against the card title/body,
-    -- continuing in the SAME session until done or ``goal_max_turns`` is exhausted.
-    -- NULL/0 = classic single-shot worker (the default).
+    -- When 1, the dispatched worker runs in a Ralph-style goal loop: an
+    -- auxiliary judge re-evaluates the worker's response against the
+    -- card title/body after each turn and feeds a continuation prompt
+    -- back into the SAME session until the judge agrees the work is done
+    -- or ``goal_max_turns`` is exhausted. NULL/0 = classic single-shot
+    -- worker (the default).
     goal_mode            INTEGER NOT NULL DEFAULT 0,
-    review_required      INTEGER NOT NULL DEFAULT 0,
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
@@ -869,8 +869,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- to ``blocked`` for a human. Preserved across unblock so a re-block for
     -- the SAME kind can be recognised as a loop.
     block_kind           TEXT,
-    human_request        TEXT,
-    containment_episode  TEXT,
     -- Unblock-loop counter. Incremented each time a task is re-blocked for the
     -- same truly-blocked reason after having been unblocked. When it reaches
     -- BLOCK_RECURRENCE_LIMIT the task is routed to ``triage`` instead of
@@ -891,8 +889,7 @@ CREATE TABLE IF NOT EXISTS task_comments (
     task_id    TEXT NOT NULL,
     author     TEXT NOT NULL,
     body       TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    origin_gateway TEXT
+    created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS task_events (
@@ -931,7 +928,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     ended_at            INTEGER,
     outcome             TEXT,
     -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
-    --          gave_up | reclaimed | continued | (null while still running)
+    --          gave_up | reclaimed | (null while still running)
     summary             TEXT,
     metadata            TEXT,
     error               TEXT
@@ -972,40 +969,23 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     last_ping_event_id INTEGER NOT NULL DEFAULT 0,
-    inflight_from INTEGER,
-    inflight_pid  INTEGER,
-    inflight_start INTEGER, inflight_at INTEGER, created_event_id INTEGER,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
--- Condition-wake probes use one rewritten row per card (``kanban_wake_check``). [daveey]
-CREATE TABLE IF NOT EXISTS task_wake_checks (
-    task_id   TEXT PRIMARY KEY,
-    cmd       TEXT NOT NULL,
-    every     INTEGER NOT NULL,
-    next_at   INTEGER NOT NULL,
-    last_at   INTEGER,
-    last_rc   INTEGER,
-    last_out  TEXT,
-    fails     INTEGER NOT NULL DEFAULT 0, first_failure_at INTEGER, confirm_fails INTEGER NOT NULL DEFAULT 0,
-    generation TEXT, purpose TEXT NOT NULL DEFAULT 'wake'  -- 'wake' (park) | 'ask_resolved' (kanban_ask_resolved)
-);
-CREATE INDEX IF NOT EXISTS idx_wake_checks_next_at  ON task_wake_checks(next_at);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_events_kind_task_id   ON task_events(kind, task_id, id);
-CREATE INDEX IF NOT EXISTS idx_events_task_id        ON task_events(task_id, id);
-CREATE INDEX IF NOT EXISTS idx_events_causal_id      ON task_events(task_id, id) WHERE kind!='dispatch_skipped';
-CREATE INDEX IF NOT EXISTS idx_events_park_history ON task_events(id) WHERE kind IN ('scheduled','continued') AND typeof(kind)='text';
-CREATE INDEX IF NOT EXISTS idx_events_wait_end ON task_events(task_id,id) WHERE kind IN ('condition_met','continuation_woken','promoted','promoted_manual','unblocked','claimed','completed','archived') AND typeof(kind)='text';
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
 """
+
+
 # --- ID generation ---
+
 def _new_task_id() -> str:
     """``t_`` + 4 hex bytes (collision ~1e-3 at 100k tasks; 2 bytes would hit 50%
     by 10k). Idempotency belongs to ``idempotency_key``, not id uniqueness."""
@@ -1014,21 +994,30 @@ def _new_task_id() -> str:
 
 def _claimer_id() -> str:
     """Return a ``host:pid`` string that identifies this claimer."""
-    from hermes_cli.kanban_host_identity import claim_prefix
-    return f"{claim_prefix()}{os.getpid()}"
+    import socket
+    try:
+        host = socket.gethostname() or "unknown"
+    except Exception:
+        host = "unknown"
+    return f"{host}:{os.getpid()}"
 
 
 def _host_prefix() -> str:
-    """Stable local claim prefix, shared across dispatcher restarts."""
+    """``"<host>:"`` prefix shared by every claim lock issued from this host."""
     return f"{_claimer_id().split(':', 1)[0]}:"
 
 
 # --- Task creation / mutation ---
 
 def _validate_model_override(model: Optional[str], provider: Optional[str]) -> tuple[Optional[str], Optional[str]]:
-    """Validate model-neutral class routing at the common mutation boundary."""
-    from hermes_cli.kanban_model_neutral import validate_selector
-    return validate_selector(model, provider)
+    """Strip both; a provider without a model is rejected (a bare ``--provider``
+    would re-resolve the profile's model against another backend — exactly
+    the mismatch the override exists to kill)."""
+    model = (model or "").strip() or None
+    provider = (provider or "").strip() or None
+    if provider and not model:
+        raise ValueError("provider_override requires a model_override")
+    return model, provider
 
 
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
@@ -1064,9 +1053,9 @@ def _resolve_project_link(
     except Exception:
         project_obj = None
     if project_obj is None and project_source_task_id:
-        project_obj, project_repo = _project_from_source_task(
-            conn, _pdb, project_id, str(project_source_task_id),
-        )
+        project_obj, project_repo = project_from_source_task(
+            get_task(conn, str(project_source_task_id)), _pdb, project_id,
+            workspace_kind, workspace_path)
         if project_obj is not None and workspace_kind == "scratch":
             workspace_kind = "worktree"
     if project_obj is None:
@@ -1082,48 +1071,6 @@ def _resolve_project_link(
         # ``<repo>/.worktrees/<task-id>`` keyed on the new task id.
         project_repo = str(project_obj.primary_path)
     return project_obj.id, project_obj, project_repo, workspace_kind
-
-
-def _project_from_source_task(
-    conn: sqlite3.Connection, _pdb: Any, project_id: str, source_task_id: str,
-) -> tuple[Any, Optional[str]]:
-    """Recover a Project (and its repo) from a canonical project-linked
-    worktree task on this board. Worker profiles have their own projects.db
-    while the Kanban DB is shared, so this carries the repo + branch
-    convention forward without opening the creator's store and without
-    reusing the source task's literal worktree path. ``(None, None)`` when
-    the source task is not a ``<repo>/.worktrees/<id>`` project worktree."""
-    source_task = get_task(conn, source_task_id)
-    if not (
-        source_task is not None
-        and source_task.project_id == project_id
-        and source_task.workspace_kind == "worktree"
-        and source_task.workspace_path
-    ):
-        return None, None
-    source_path = Path(source_task.workspace_path)
-    if not (
-        source_path.is_absolute()
-        and source_path.name == source_task.id
-        and source_path.parent.name == ".worktrees"
-    ):
-        return None, None
-    project_slug = None
-    if source_task.branch_name:
-        prefix, separator, leaf = source_task.branch_name.partition("/")
-        if separator and (leaf == source_task.id or leaf.startswith(f"{source_task.id}-")):
-            with contextlib.suppress(ValueError):
-                project_slug = _pdb.normalize_slug(prefix)
-    if project_slug is None:
-        with contextlib.suppress(ValueError):
-            project_slug = _pdb.normalize_slug(project_id)
-    if not project_slug:
-        return None, None
-    project_repo = str(source_path.parent.parent)
-    project_obj = _pdb.Project(
-        id=project_id, slug=project_slug, name=project_slug, created_at=0, primary_path=project_repo,
-    )
-    return project_obj, project_repo
 
 
 def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
@@ -1166,11 +1113,6 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
-from hermes_cli.kanban_db_creation import default_ready_assignee as _default_ready_assignee
-from hermes_cli.kanban_selfwork import admitted_contract
-from hermes_cli import kanban_origin_admission as native_admission
-
-@publication_scope
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1179,32 +1121,14 @@ def create_task(
     parents: Iterable[str] = (), triage: bool = False, idempotency_key: Optional[str] = None,
     max_runtime_seconds: Optional[int] = None, skills: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None, model_override: Optional[str] = None,
-    provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None, pin_mandatory: bool = False,
+    provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None,
     goal_mode: bool = False, goal_max_turns: Optional[int] = None, initial_status: str = "running",
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
-    project_source_task_id: Optional[str] = None, creator_task_id: Optional[str] = None,
-    completion_contract: Optional[str] = None, review_required: bool = False,
-    validate_workspace: bool = False, validate_skills: bool = False,
-    human_request: Optional[dict] = None,
-    origin_intent: Optional[dict] = None, chat_origin: Optional[str] = None, native_origin: Optional[object] = None,
-    requires: Optional[list[str]] = None,
-    lint_blocked: bool = True, runs_on: Optional[Iterable[str]] = None, require_declaration: bool = False,
-    placement_policy: Optional[str] = None,
-    placement_checked: bool = False,
-    insert_guard: Optional[Callable[[sqlite3.Connection], None]] = None, placement_audit: Optional[dict] = None,
-    admission_class: str = "normal", admission_frees: Optional[str] = None,
-    self_work: Optional[dict] = None, creation_receipt: Optional[dict] = None,
-    require_scope_authority: bool = False, owner_producer: Optional[str] = None, settle_owner_chat: bool = True,
+    project_source_task_id: Optional[str] = None,
+    creator_task_id: Optional[str] = None,
+    completion_contract: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
-
-    ``lint_blocked=False`` is for internal trackers parked blocked without a human ask
-    (swarm root); everything else must pass ``human_request`` with ``initial_status='blocked'``.
-    ``origin_intent`` atomically persists the task and receipt intent, not origin readback.
-    ``validate_workspace=True`` (agent/CLI create surfaces) rejects a non-project ``worktree`` workspace
-    that could never resolve at spawn (``WorktreeWorkspaceConfigError``); ``validate_skills=True`` rejects
-    a pinned skill the assignee cannot load (``UnknownSkillError``). [daveey] ``runs_on``: placement labels.
-    ``insert_guard``: see ``kanban_db_creation.run_insert_guard`` (the overlap re-check under the write lock).
 
     Status: ``ready`` unless a parent is not ``done`` (``todo``); ``triage=True``
     forces ``triage``; ``initial_status="blocked"`` parks it for human ops.
@@ -1219,34 +1143,11 @@ def create_task(
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
-    from hermes_cli.kanban_model_neutral import validate_selector, validate_text
-    validate_selector(model_override, provider_override, mandatory=pin_mandatory)
-    validate_text(title, body)
-    native_admission.check_entry(conn, origin_intent)
-    self_work = admitted_contract(conn, self_work)
-    validate_admission_class(admission_class, admission_frees)
-    validate_creation(placement_policy, runs_on=runs_on, workspace_kind=workspace_kind,
-                      workspace_path=workspace_path, project=project_id,
-                      origin_intent=origin_intent, board=board)
-    if origin_intent is not None:
-        from hermes_cli.kanban_lane_classifier import create_origin
-
-        return create_origin(conn, origin_intent, locals())
-
-    from hermes_cli.kanban_lanes import initial_state as lane_state
-    from hermes_cli.kanban_creator_chats import initialize_ownership
+    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
-    from hermes_cli.kanban_human_request import validate_initial_request
 
-    human_request = validate_initial_request(human_request, initial_status, triage)
-    from hermes_cli.kanban_block_policy import creation_lint_error
-    _lint = creation_lint_error(title, initial_status, human_request, triage=triage) if lint_blocked else None
-    if _lint:
-        raise ValueError(_lint)
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
-    from hermes_cli.kanban_pin_reroute import mandatory_column
-    pin_column = mandatory_column(pin_mandatory, model_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1277,15 +1178,20 @@ def create_task(
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path
     )
-    placement_policy, placement_audit, runs_on = resolved_db_placement(locals())
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
-    if existing := native_admission.early_existing(conn, idempotency_key, created_by, native_origin):
-        return existing
+    # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
+    # race may insert twice, the next lookup stabilises on the newest.
+    if idempotency_key:
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key = ? "
+            "AND status != 'archived' "
+            "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
+        ).fetchone()
+        if row:
+            return row["id"]
 
-    from hermes_cli.kanban_db_creation import validate_worktree
-    validate_worktree(validate_workspace, workspace_kind, project_id, workspace_path, board)
     now = int(time.time())
 
     # Only persistent kinds inherit the board ``default_workdir``: a scratch
@@ -1295,74 +1201,87 @@ def create_task(
         if board_default:
             workspace_path = str(board_default)
 
-    from hermes_cli.kanban_db_creation import project_branch_name, run_insert_guard, validate_create_assignment
-    required, model_override, provider_override = validate_create_assignment(
-        conn, assignee, runs_on=runs_on, requires=requires, workspace_kind=workspace_kind, project_id=project_id,
-        workspace_path=workspace_path, skills=skills_list, validate_skills=validate_skills, project_repo=project_repo,
-        require_declaration=require_declaration, model=model_override, provider=provider_override)
-    from hermes_cli.kanban_pin_provider import reject_spaced_pin
-    reject_spaced_pin(model_override, provider_override)
-
-    from hermes_cli.kanban_lanes import prepare_classification
-    _lane_classification = prepare_classification(conn, parents, initial_status, triage, tenant, locals())
-
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
-        task_id = _sync.new_task_id(conn)
+        task_id = _new_task_id()
         try:
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
-                if existing := native_admission.existing(conn, idempotency_key, native_origin):
-                    return existing
-                run_insert_guard(conn, insert_guard)
-                task_status, tenant, lane = lane_state(conn, parents, initial_status, triage, tenant, locals())
+                task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
                 if project_obj is not None and workspace_kind == "worktree":
                     if project_repo and not workspace_path:
                         workspace_path = os.path.join(project_repo, ".worktrees", task_id)
                     if not branch_name:
-                        branch_name = project_branch_name(project_obj, task_id, title)
+                        branch_name = _project_branch_name(project_obj, task_id, title)
 
                 conn.execute(
                     """
                     INSERT INTO tasks (
-                        id, title, body, assignee, status, priority, created_by, created_at, workspace_kind, workspace_path,
-                        branch_name, project_id, tenant, idempotency_key, max_runtime_seconds,
-                        skills, max_retries, model_override, provider_override, model_pin_mandatory, reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract, requires, placement_policy,
-                        admission_class, admission_frees, review_required
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, title, body, assignee, status, priority,
+                        created_by, created_at, workspace_kind, workspace_path,
+                        branch_name, project_id, tenant, idempotency_key,
+                        max_runtime_seconds,
+                        skills, max_retries, model_override, provider_override,
+                        reasoning_effort,
+                        goal_mode, goal_max_turns, session_id, completion_contract
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        task_id, title.strip(), body, assignee, task_status, lane.priority(priority),
+                        task_id, title.strip(), body, assignee, task_status, priority,
                         created_by, now, workspace_kind, workspace_path,
-                        branch_name, project_id, tenant, idempotency_key, _opt_int(max_runtime_seconds),
+                        branch_name, project_id, tenant, idempotency_key,
+                        _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
-                        _opt_int(max_retries), model_override, provider_override, pin_column,
-                        reasoning_effort, 1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
-                        json.dumps(required), placement_policy, admission_class, admission_frees, int(bool(review_required)),
+                        _opt_int(max_retries), model_override, provider_override, reasoning_effort,
+                        1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
                     ),
                 )
-                _sync.set_runs_on(conn, task_id, runs_on)  # placement labels (RFC "Placement"), synced boards only
                 for pid in parents:
                     _link(conn, pid, task_id)
-                from hermes_cli.kanban_db_creation import record_created
-                record_created(
-                    conn, task_id, assignee=assignee, status=task_status, parents=parents,
-                    creator_task_id=creator_task_id, tenant=tenant, workspace_kind=workspace_kind, lane=lane,
-                    workspace_path=workspace_path, branch_name=branch_name, project_id=project_id,
-                    skills=skills_list, goal_mode=goal_mode, model_override=model_override,
-                    provider_override=provider_override, created_by=created_by, requires=required,
-                    human_request=human_request, placement_audit=placement_audit, placement_policy=placement_policy,
-                    creation_receipt=creation_receipt, board=board)
+                _append_event(
+                    conn,
+                    task_id,
+                    "created",
+                    {
+                        "assignee": assignee,
+                        "status": task_status,
+                        "parents": list(parents),
+                        "creator_task_id": creator_task_id,
+                        "tenant": tenant,
+                        "workspace_kind": workspace_kind,
+                        "workspace_path": workspace_path,
+                        "branch_name": branch_name,
+                        "project_id": project_id,
+                        "skills": list(skills_list) if skills_list else None,
+                        "goal_mode": bool(goal_mode) or None,
+                        "model_override": model_override,
+                        "provider_override": provider_override,
+                    },
+                )
+                if task_status == "blocked":
+                    _append_event(
+                        conn,
+                        task_id,
+                        "blocked",
+                        {"reason": "initial_status", "status": "blocked", "actor": created_by or "user"},
+                    )
+                if task_status == "todo":
+                    # Parked behind an open parent: record why, exactly as
+                    # link_tasks does, so the board never shows an unexplained todo.
+                    gating = [p for p in parents if _task_status(conn, p) not in ("done", "archived")]
+                    if gating:
+                        _append_event(
+                            conn,
+                            task_id,
+                            "dependency_wait",
+                            {"reason": "parent_not_done", "parent": gating[0]},
+                        )
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
-                initialize_ownership(conn, task_id, creator_task_id, parents, now, chat_origin, native_origin)
-                if settle_owner_chat:  # every card leaves owned or is refused (kanban_owner_chat.settle) [daveey]
-                    from hermes_cli.kanban_owner_chat import settle as settle_owner
-                    settle_owner(conn, task_id, creator_task_id, created_by=created_by, strict=require_scope_authority, producer=owner_producer)
-                native_admission.require_receipt(conn, task_id)
+                inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
+                _inherit_notify_subs(conn, task_id, parents, created_at=now)
             return task_id
         except sqlite3.IntegrityError:
             if attempt == 1:
@@ -1374,9 +1293,20 @@ def _board_meta_for(board: Optional[str]) -> dict:
     return read_board_metadata(board if board else get_current_board())
 
 
+def _project_branch_name(project_obj: Any, task_id: str, title: Optional[str]) -> Optional[str]:
+    from hermes_cli import projects_db as _pdb
+
+    try:
+        return _pdb.branch_name_for(project_obj, task_id, title=title or "")
+    except Exception:
+        return None
+
+
 def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
-    from hermes_cli.kanban_dependency_validation import insert_link
-    insert_link(conn, parent_id, child_id)
+    conn.execute(
+        "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
+        (parent_id, child_id),
+    )
 
 
 def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
@@ -1388,6 +1318,44 @@ def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]
     rows = conn.execute(f"SELECT id FROM tasks WHERE id IN ({placeholders})", ids).fetchall()
     present = {r["id"] for r in rows}
     return [p for p in ids if p not in present]
+
+
+def _inherit_notify_subs(
+    conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
+    created_at: Optional[int] = None,
+) -> None:
+    """Copy parents' notify subscriptions to a child, cursor caught up to the
+    child's current event so a late ``link_tasks`` never replays history.
+
+    Single owner of inheritance (create_task, link_tasks, decompose). It must
+    copy EVERY routing/delivery column: dropping ``chat_type`` made DM-originated
+    completions wake a fresh group session instead of the originating DM.
+
+    Omitting columns here silently degrades routing: a DM-originated child completion falls back to
+    chat_type='group' and wakes a fresh group-scoped session instead of the originating DM (issue #73030).
+    """
+    parent_ids = tuple(dict.fromkeys(p for p in parents if p))
+    if not parent_ids:
+        return
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS cursor FROM task_events WHERE task_id = ?", (child_id,),
+    ).fetchone()
+    cursor = int(row["cursor"] if row is not None else 0)
+    placeholders = ",".join("?" * len(parent_ids))
+    conn.execute(
+        f"""
+        INSERT OR IGNORE INTO kanban_notify_subs
+            (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
+             chat_type, notifier_profile, delivery_mode, delivery_metadata,
+             created_at, last_event_id)
+        SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
+               COALESCE(chat_type, 'dm'), notifier_profile,
+               COALESCE(delivery_mode, 'notify'), delivery_metadata, ?, ?
+          FROM kanban_notify_subs
+         WHERE task_id IN ({placeholders})
+        """,
+        (child_id, int(created_at if created_at is not None else time.time()), cursor, *parent_ids),
+    )
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
@@ -1410,6 +1378,39 @@ VALID_SORT_ORDERS: dict[str, str] = {
 }
 
 
+def list_tasks(
+    conn: sqlite3.Connection, *, assignee: Optional[str] = None, status: Optional[str] = None,
+    tenant: Optional[str] = None, session_id: Optional[str] = None, include_archived: bool = False,
+    limit: Optional[int] = None, order_by: Optional[str] = None,
+    workflow_template_id: Optional[str] = None, current_step_key: Optional[str] = None,
+) -> list[Task]:
+    if status is not None and status not in VALID_STATUSES:
+        raise ValueError(f"status must be one of {sorted(VALID_STATUSES)}")
+    query = "SELECT * FROM tasks WHERE 1=1"
+    params: list[Any] = []
+    for col, val in (
+        ("assignee", _canonical_assignee(assignee)), ("status", status), ("tenant", tenant),
+        ("session_id", session_id), ("workflow_template_id", workflow_template_id),
+        ("current_step_key", current_step_key),
+    ):
+        if val is not None:
+            query += f" AND {col} = ?"
+            params.append(val)
+    if not include_archived and status != "archived":
+        query += " AND status != 'archived'"
+    if order_by is not None:
+        order_by = order_by.strip().lower()
+        if order_by not in VALID_SORT_ORDERS:
+            raise ValueError(f"order_by must be one of {sorted(VALID_SORT_ORDERS.keys())}")
+        query += f" ORDER BY {VALID_SORT_ORDERS[order_by]}"
+    else:
+        query += " ORDER BY priority DESC, created_at ASC"
+    if limit:
+        query += f" LIMIT {int(limit)}"
+    rows = conn.execute(query, params).fetchall()
+    return [Task.from_row(r) for r in rows]
+
+
 def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
@@ -1424,10 +1425,6 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
                 f"cannot reassign {task_id}: currently running (claimed). "
                 "Wait for completion or reclaim the stale lock first."
             )
-        from hermes_cli.kanban_capabilities import validate_assignment
-        task = get_task(conn, task_id)
-        validate_assignment(profile, requires=task.requires, workspace_kind=task.workspace_kind,
-                            workspace_path=task.workspace_path, skills=task.skills)
         if row["assignee"] != profile:
             # The failure streak is per task/profile; a new profile starts fresh.
             conn.execute(
@@ -1453,13 +1450,9 @@ def set_model_override(
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
     rate-limit-recovery flow (set, then reclaim/retry)."""
     model, provider = _validate_model_override(model, provider)
-    if model:
-        from hermes_cli.kanban_model_assignment import validate_task_pin
-        model, provider = validate_task_pin(conn, task_id, model, provider)
     return _set_task_override(
         conn, task_id,
-        "UPDATE tasks SET model_override = ?, provider_override = ?, model_pin_mandatory = NULL WHERE id = ?",
-        (model, provider),
+        "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
         "model_override_set", {"model": model, "provider": provider},
         ("model_override", "provider_override"), archived_msg="cannot set model override",
     )
@@ -1502,7 +1495,7 @@ def link_tasks(
     parent_id: str,
     child_id: str,
     *,
-    expected_child_run_id: Optional[int] = None, allow_nested: bool = False,
+    expected_child_run_id: Optional[int] = None,
 ) -> bool:
     """Link ``parent_id -> child_id``. Returns True when the link gated a
     ``ready`` child back to ``todo`` (the new parent is not yet terminal), so
@@ -1516,11 +1509,10 @@ def link_tasks(
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
     gated = False
-    with write_txn(conn, allow_nested=allow_nested):
-        from hermes_cli.kanban_dependency_validation import check_link_parent, missing_dependency_error
+    with write_txn(conn):
         missing = _missing_task_ids(conn, [parent_id, child_id])
         if missing:
-            raise missing_dependency_error(missing)
+            raise ValueError(f"unknown task(s): {', '.join(missing)}")
         child = conn.execute(
             "SELECT status, current_run_id FROM tasks WHERE id = ?", (child_id,),
         ).fetchone()
@@ -1529,10 +1521,12 @@ def link_tasks(
             or child["current_run_id"] != expected_child_run_id
         ):
             raise ValueError(f"cannot link {parent_id} -> {child_id}: child is already running")
-        check_link_parent(conn, parent_id, child_id)  # cycles; standing parents [daveey]
+        if _would_cycle(conn, parent_id, child_id):
+            raise ValueError(f"linking {parent_id} -> {child_id} would create a cycle")
         _link(conn, parent_id, child_id)
-        # Terminal restrictions must gate newly linked children too.
-        if parent_blocks(conn, parent_id, _task_status(conn, parent_id)):
+        # If child was ready but parent is not yet terminal, demote child to todo
+        # (archived counts as terminal, matching _parents_satisfied/recompute_ready).
+        if _task_status(conn, parent_id) not in ("done", "archived"):
             cur = conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (child_id,),
@@ -1553,6 +1547,24 @@ def link_tasks(
         )
         _inherit_notify_subs(conn, child_id, (parent_id,))
     return gated
+
+
+def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
+    """True iff ``parent_id`` is already a descendant of ``child_id``."""
+    seen = set()
+    stack = [child_id]
+    while stack:
+        node = stack.pop()
+        if node == parent_id:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        rows = conn.execute(
+            "SELECT child_id FROM task_links WHERE parent_id = ?", (node,)
+        ).fetchall()
+        stack.extend(r["child_id"] for r in rows)
+    return False
 
 
 def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
@@ -1598,13 +1610,12 @@ def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> di
     placeholders = ",".join("?" for _ in ordered_ids)
     for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
         for row in conn.execute(
-            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status, t.block_kind, t.human_request "
+            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
             f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
             f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(ordered_ids),
         ).fetchall():
             contexts[row["owner_id"]][bucket].append(
-                {"id": row["id"], "title": row["title"], "status": row["status"],
-                 "block_kind": row["block_kind"], "human_request": _json_or(row["human_request"])}
+                {"id": row["id"], "title": row["title"], "status": row["status"]}
             )
     return contexts
 
@@ -1616,36 +1627,22 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
 
 # --- Comments & events ---
 
-def record_comment_delivery(conn: sqlite3.Connection, task_id: str, run_id: int,
-                            comment_ids: list[int]) -> None:
-    """Receipt that the live bridge steered ``comment_ids`` into the running worker of ``run_id``."""
+def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) -> int:
+    if not body or not body.strip():
+        raise ValueError("comment body is required")
+    if not author or not author.strip():
+        raise ValueError("comment author is required")
+    now = int(time.time())
+    # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
+    # compose comment writes under one outer commit.
     with write_txn(conn, allow_nested=True):
-        _append_event(conn, task_id, "comment_delivered",
-                      {"comment_ids": [int(i) for i in comment_ids], "run_id": int(run_id)},
-                      run_id=int(run_id))
-
-
-def live_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
-    """The active run id when the task is ``running``, else None."""
-    row = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if not row or row[0] != "running" or row[1] is None:
-        return None
-    return int(row[1])
-
-
-def undelivered_live_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
-    """Comments posted since the live run started that the run neither wrote nor received."""
-    run_id = live_run_id(conn, task_id)
-    if run_id is None:
-        return []
-    started = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (run_id,)).fetchone()
-    since = int(started[0]) if started and started[0] is not None else 0
-    skip = own_comment_ids(conn, task_id, run_id) | delivered_comment_ids(conn, task_id, run_id)
-    rows = conn.execute(
-        "SELECT id, task_id, author, body, created_at FROM task_comments "
-        "WHERE task_id = ? AND created_at >= ? ORDER BY id ASC", (task_id, since),
-    ).fetchall()
-    return [Comment.from_row(r) for r in rows if int(r[0]) not in skip]
+        _require_task(conn, task_id)
+        cur = conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) "
+            "VALUES (?, ?, ?, ?)", (task_id, author.strip(), body.strip(), now),
+        )
+        _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
+        return int(cur.lastrowid or 0)
 
 
 def _require_task(conn: sqlite3.Connection, task_id: str) -> None:
@@ -1682,6 +1679,29 @@ class AttachmentTooLarge(ValueError):
     still catch it while the tool/CLI can give a 413-style message."""
 
 
+def _safe_attachment_name(raw: str) -> str:
+    """Client filename -> safe basename: strip directories (both separators),
+    control chars and leading dots (no dotfiles, no traversal); ValueError when
+    nothing usable remains. Only ever joined under the per-task attachments dir."""
+    name = (raw or "").replace("\\", "/").split("/")[-1].strip()
+    name = "".join(ch for ch in name if ch.isprintable() and ch not in "\x00").strip()
+    name = name.lstrip(".").strip()
+    if not name:
+        raise ValueError("invalid attachment filename")
+    return name[:200]
+
+
+def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
+    """``foo.pdf`` -> ``foo.pdf``, ``foo (1).pdf``, ... first one that doesn't exist."""
+    stem, dot, ext = safe_name.partition(".")
+    candidate = safe_name
+    n = 1
+    while (dest_dir / candidate).exists():
+        candidate = f"{stem} ({n}){dot}{ext}"
+        n += 1
+    return dest_dir / candidate
+
+
 def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
@@ -1695,7 +1715,6 @@ def store_attachment_bytes(
         max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
-    from hermes_cli.kanban_db_attachment_names import _collision_free_path, _safe_attachment_name
     safe_name = _safe_attachment_name(filename)
     dest_dir = task_attachments_dir(task_id, board=board)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1788,11 +1807,60 @@ def _append_event(
     run_id: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
-    from hermes_cli.kanban_db_events import append_event
-    append_event(conn, task_id, kind, payload, run_id=run_id)
+    conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+        "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
+    )
 
 
-from hermes_cli.kanban_db_run import _end_run, _claim_is_live
+def _end_run(
+    conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
+    error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
+) -> Optional[int]:
+    """Close the active run (``status`` defaults to ``outcome``) and clear
+    ``current_run_id``; None when no run was active (never-claimed task).
+
+    ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
+    row: they are the only evidence left of the OS process once the task row
+    is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
+    to end a worker that survived its own terminal transition."""
+    now = int(time.time())
+    run_id = _current_run_id(conn, task_id)
+    if run_id is None:
+        return None
+    conn.execute(
+        """
+        UPDATE task_runs
+           SET status        = ?,
+               outcome       = ?,
+               summary       = ?,
+               error         = ?,
+               metadata      = ?,
+               ended_at      = ?,
+               claim_expires = NULL
+         WHERE id = ?
+           AND ended_at IS NULL
+        """,
+        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
+    )
+    conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
+    return run_id
+
+
+def _first_line(text: Optional[str], limit: int) -> str:
+    """First non-blank-stripped line of ``text`` capped at ``limit`` chars; "" when empty."""
+    lines = (text or "").strip().splitlines()
+    return lines[0][:limit] if lines else ""
+
+
+def _opt_int(value: Any) -> Optional[int]:
+    """``int(value)`` or ``None`` when ``value`` is ``None`` (NULL column passthrough)."""
+    return int(value) if value is not None else None
+
+
+def _json_or_null(obj: Any) -> Optional[str]:
+    """JSON text for a payload/metadata column; falsy -> NULL."""
+    return json.dumps(obj, ensure_ascii=False) if obj else None
 
 
 def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -1801,7 +1869,9 @@ def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     return row["status"] if row else None
 
 
-from hermes_cli.kanban_db_run import _current_run_id
+def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    row = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return int(row["current_run_id"]) if row and row["current_run_id"] else None
 
 
 # Distinguishes "caller named the acting profile" (which may legitimately be
@@ -1820,7 +1890,6 @@ def _end_or_synthesize_run(
     run — transitions that reassign the task (e.g. review handoff) pass the
     acting profile captured before the rewrite."""
     run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary, metadata=metadata)
-    _run_end_lease.note(conn, task_id, run_id)  # [daveey] free the Board lease after commit
     if run_id is None and synthesize:
         run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary, metadata=metadata, profile=profile)
     return run_id
@@ -1865,12 +1934,44 @@ def _synthesize_ended_run(
 
 # --- Dependency resolution (todo -> ready) ---
 
+def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the newest ``blocked``/``unblocked``/``gave_up`` event says the
+    block must wait for an operator: an explicit ``kanban_block`` (#28712), or a
+    breaker trip ``_record_task_failure`` stamped ``sticky`` — the clean-exit
+    protocol-violation budget or a systemic same-error wave. Those trip on a
+    policy independent of ``consecutive_failures``, so ``recompute_ready``'s
+    counter check cannot see them — without this the trip is promoted back to
+    ``ready`` in the same tick and the card respawns forever. A plain
+    (unified-budget) ``gave_up`` carries no marker and is judged by the counter,
+    so raising ``failure_limit`` or ``assign_task`` to a fresh profile still
+    releases it; a task with no such event at all (direct DB edit) auto-recovers.
+    """
+    row = conn.execute(
+        "SELECT kind FROM task_events "
+        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row and row["kind"] == "blocked":
+        return True
+    trip = conn.execute(
+        "SELECT payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
+        "  (SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'unblocked'), 0) "
+        "ORDER BY id DESC LIMIT 1", (task_id, task_id),
+    ).fetchone()
+    return bool(trip) and bool(_json_dict(trip["payload"]).get("sticky"))
+
+
 def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
-    from hermes_cli.kanban_db_events import latest_event
-
-    return latest_event(conn, task_id, kind, run_id)
+    """Newest ``task_events`` row of ``kind`` (optionally scoped to one run)."""
+    sql = "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?"
+    params: tuple[Any, ...] = (task_id, kind)
+    if run_id is not None:
+        sql += " AND run_id = ?"
+        params = (*params, int(run_id))
+    return conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
 
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
@@ -1879,9 +1980,9 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     row = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
-        "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', 'scheduled', 'continued', 'promoted_manual', "
+        "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'owner_restart_lost', 'contained', 'containment_released', 'containment_closed'"
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
@@ -1892,59 +1993,53 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
 
 
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
-    """Promote dependency waits/recoverable failure stops; return count. Call OUTSIDE a write txn.
-    Opens an IMMEDIATE txn. Agent-triage failure stops recover like blocked stops; other holds need resolution.
-    ``recovery_held`` preserves sticky blocks and breaker limits (max_retries > failure_limit > default).
-    Dependency-review release is prepared outside the txn (no GitHub reads for held cards), fenced inside.
+    """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
+    returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
+
+    ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
+    ``consecutive_failures`` reached the limit (else the breaker could never
+    trip). Limit order matches ``_record_task_failure``: ``max_retries`` >
+    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
+
+    1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
+    explicit ``kanban_unblock`` (#28712).
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    from hermes_cli.kanban_block_routing import recovery_held
-    from hermes_cli.kanban_wake_check import foreign_ids
-    from hermes_cli import kanban_review_release
-    from hermes_cli import kanban_spend_decision as spend_decision
-    from hermes_cli import kanban_db_graph as _graph
     promoted = 0
-    remote = _sync.has_remote_parents(conn)
-    releases = kanban_review_release.prepare(conn, failure_limit)
     with write_txn(conn):
-        copies, fresh = foreign_ids(conn), {}  # fresh: the mirror-freshness verdict, read once per pass
-        from hermes_cli.kanban_lane_daily_limits import release_due
-        promoted += release_due(conn, foreign=copies)
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked') OR ("
-            "status = 'triage' AND block_kind = 'transient' AND 'gave_up' = ("
-            "SELECT kind FROM task_events WHERE task_id = tasks.id AND kind IN ("
-            "'gave_up', 'blocked', 'block_loop_detected', 'supervisor_escalated', 'status') "
-            "ORDER BY id DESC LIMIT 1))"
+            "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
-            # The home gateway owns readiness and missing-parent maintenance.
-            # A retained worker copy may still claim ready work, but must not
-            # publish a second promotion or expire the owner's missing streak.
-            if task_id in copies or _home_transfer.frozen(conn, task_id) or _containment.held(conn, task_id):
+            cur_status = row["status"]
+            if cur_status == "blocked" and _has_sticky_block(conn, task_id):
+                # Explicit human-intervention block; only ``unblock_task`` may exit it.
                 continue
-            # A spend stop leaves only on a recorded decision (kanban_spend_decision.pending). The triage clause
-            # above would read an older ``gave_up`` as the stop: promote here, re-triage in the hold, every tick.
-            if spend_decision.pending(conn, task_id):
-                continue
-            cur_status = _graph.clear_found_parents(conn, row, remote=remote)  # parent_missing block, parents back: todo
-            if cur_status == row["status"] and recovery_held(conn, row, failure_limit):
-                continue
-            states = parent_states(conn, task_id, remote=remote)
-            # Inside this txn, for a ``todo`` child: start/close a missing-parent streak (``parent_missing`` /
-            # ``parent_found``) and block after PARENT_MISSING_BLOCK_SECONDS (synced: replica at the feed head only).
-            if cur_status == "todo" and _graph.note_missing_parents(conn, task_id, states, remote=remote, fresh=fresh):
-                continue
-            if not any(parent_blocks(conn, pid, st) for pid, st in states):
+            parents = conn.execute(
+                "SELECT t.status FROM tasks t "
+                "JOIN task_links l ON l.parent_id = t.id "
+                "WHERE l.child_id = ?", (task_id,),
+            ).fetchall()
+            if all(p["status"] in ("done", "archived") for p in parents):
                 resume_status = _resume_status_from_events(conn, task_id)
-                promotion_payload = kanban_review_release.promotion_payload(conn, task_id, resume_status, releases)
-                if cur_status in ("blocked", "triage"):
+                if cur_status == "blocked":
+                    # At the breaker limit, no auto-recovery (else block ->
+                    # recover -> respawn -> exhaust -> block forever). The
+                    # counter is preserved so it accumulates across cycles.
+                    failures = int(row["consecutive_failures"] or 0)
+                    task_limit = row["max_retries"]
+                    effective_limit = (
+                        int(task_limit) if task_limit is not None
+                        else int(failure_limit)
+                    )
+                    if failures >= effective_limit:
+                        continue
                     conn.execute(
                         "UPDATE tasks SET status = ? "
-                        "WHERE id = ? AND status = ?", (resume_status, task_id, cur_status),
+                        "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
                     )
                 else:
                     conn.execute(
@@ -1953,56 +2048,101 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     )
                 _append_event(
                     conn, task_id, "promoted",
-                    promotion_payload,
+                    {"status": resume_status} if resume_status != "ready" else None,
                 )
                 promoted += 1
-    _graph.report_deferred_pass(conn, fresh)  # one INFO line per board per stale replica stamp
     return promoted
 
 
 # --- Claim / complete / block ---
 
-# A child whose parent row this board does not have (neither a local card nor, on a synced board, a card another
-# gateway owns) waits; after this long it is blocked "parent <id> missing from this board". [daveey]
-PARENT_MISSING_BLOCK_SECONDS = 600
-
-
-from hermes_cli.kanban_db_parent_states import parent_blocks, parent_states
-
-
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Mirror hermes-hub worker/src/transitions.ts parentsSatisfied: terminal, unrestricted parents only.
-    Foreign parents use the Board mirror; missing parents and containment archives gate."""
-    return not any(parent_blocks(conn, pid, st) for pid, st in parent_states(conn, task_id))
+    """Return whether every direct parent is terminal for dependency gating."""
+    return conn.execute(
+        "SELECT 1 FROM task_links l "
+        "JOIN tasks p ON p.id = l.parent_id "
+        "WHERE l.child_id = ? "
+        "AND p.status NOT IN ('done', 'archived') LIMIT 1", (task_id,),
+    ).fetchone() is None
 
 
 def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
-    """Read-only blockers in id order; terminal restrictions carry a distinct ``:restricted`` label."""
-    return [(pid, f"{st}:restricted" if st in ("done", "archived") else st or "missing")
-            for pid, st in parent_states(conn, task_id) if parent_blocks(conn, pid, st)]
+    """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied`
+    still counts as open (``done`` / ``archived`` release the child), in id
+    order, so a refusal or a board view can name the blockers instead of the
+    caller guessing. Read-only."""
+    rows = conn.execute(
+        "SELECT p.id, p.status FROM task_links l "
+        "JOIN tasks p ON p.id = l.parent_id "
+        "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') "
+        "ORDER BY p.id", (task_id,),
+    ).fetchall()
+    return [(row["id"], row["status"]) for row in rows]
+
+
+def _claim_and_open_run(
+    conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
+    *, event_extra: Optional[dict] = None, expect_assignee: Optional[str] = None,
+) -> Optional[int]:
+    """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a
+    run row, emit ``claimed``; None when the CAS lost. Caller holds the txn."""
+    cur = conn.execute(
+        f"""
+        UPDATE tasks
+           SET status        = 'running',
+               claim_lock    = ?,
+               claim_expires = ?,
+               started_at    = COALESCE(started_at, ?)
+         WHERE id = ?
+           AND status = '{source_status}'
+           AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
+        """,
+        (lock, expires, now, task_id, expect_assignee, expect_assignee),
+    )
+    if cur.rowcount != 1:
+        return None
+    trow = conn.execute(
+        "SELECT assignee, max_runtime_seconds, current_step_key "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    run_cur = conn.execute(
+        """
+        INSERT INTO task_runs (
+            task_id, profile, step_key, status,
+            claim_lock, claim_expires, max_runtime_seconds,
+            started_at
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+        """,
+        (
+            task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
+            lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+        ),
+    )
+    run_id = run_cur.lastrowid
+    conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, task_id))
+    _append_event(
+        conn, task_id, "claimed",
+        {"lock": lock, "expires": expires, "run_id": run_id, **(event_extra or {})}, run_id=run_id,
+    )
+    return run_id
 
 
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, admission_check=None, expect_assignee: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
-    """Atomic ``ready -> running``: the claimed ``Task``; ``None`` if already claimed, not ``ready``, no
-    longer ``expect_assignee``'s (#147534), or the write-free ``admission_check()`` (run in the claim txn
-    before any write) refused it. [daveey]"""
+    """Atomically transition ``ready -> running``.
+
+    Returns the claimed ``Task`` on success, ``None`` if the task was
+    already claimed (or is not ``ready``, or no longer ``expect_assignee``'s).
+    """
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
-    # [daveey] Spend decisions are home-owned, but every executor must honour their hold before taking a lease.
-    spend_check = _spend_claim.claim_check(conn, task_id)
-    if _home_transfer.frozen(conn, task_id) or _containment.held(conn, task_id) or spend_check() or admission_hold_set(task_id) or hub_cpu_advisory(task_id, conn=conn):
-        return None
-    gate = _sync.claim_gate(conn, task_id, expires)
-    if gate.deferred:
-        return None
-    with gate, claim_transaction(conn, task_id=task_id, gate=gate) as admitted:
-        if not admitted or _home_transfer.frozen(conn, task_id) or _containment.held(conn, task_id) or spend_check() or (admission_check is not None and admission_check()) or _spend_allowance.claim_refused(conn, task_id, gate):  # [daveey] same txn as the CAS
-            return None
-        # Never ready -> running with an undone parent; recompute_ready re-promotes when parents finish.
+    with write_txn(conn):
+        # Single enforcement point: never ready -> running with an undone
+        # parent, whichever writer set 'ready'. Demote to 'todo';
+        # recompute_ready re-promotes when the parents finish.
         if not _parents_satisfied(conn, task_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -2014,8 +2154,7 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = claim_and_open_run(conn, task_id, "ready", lock, gate.expires, now, gate=gate,
-                                    expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
         claimed = get_task(conn, task_id)
@@ -2025,23 +2164,15 @@ def claim_task(
 
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, admission_check=None, expect_assignee: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
-    separately from the implementer. ``admission_check``: as :func:`claim_task`."""
+    separately from the implementer."""
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
-    spend_check = _spend_claim.claim_check(conn, task_id)
-    if _home_transfer.frozen(conn, task_id) or _containment.held(conn, task_id) or spend_check() or admission_hold_set(task_id) or hub_cpu_advisory(task_id, conn=conn):  # [daveey] before the Board-service lease (see claim_task)
-        return None
-    gate = _sync.claim_gate(conn, task_id, expires, lane="review")
-    if gate.deferred:
-        return None
-    with gate, claim_transaction(conn, task_id=task_id, gate=gate) as admitted:
-        if not admitted or _home_transfer.frozen(conn, task_id) or _containment.held(conn, task_id) or spend_check() or (admission_check is not None and admission_check()) or _spend_allowance.claim_refused(conn, task_id, gate):  # [daveey] same txn as the CAS
-            return None
+    with write_txn(conn):
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -2053,10 +2184,9 @@ def claim_review_task(
                     {"reason": "parent_reopened", "source_status": "review"},
                 )
             return None
-        run_id = claim_and_open_run(
-            conn, task_id, "review", lock, gate.expires, now, event_extra={"source_status": "review"}, gate=gate,
-            expect_assignee=expect_assignee,
-        )
+        run_id = _claim_and_open_run(
+            conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
+            expect_assignee=expect_assignee)
         if run_id is None:
             return None
         return get_task(conn, task_id)
@@ -2084,8 +2214,6 @@ _RUN_OUTCOME_TERMINAL_STATUS = {
     "changes_requested": "changes_requested",
     "blocked": "blocked",
     "dependency_wait": "blocked",
-    # The run's own checkpoint (kanban_continuation) or timed park stops its loop; a park is no ownership loss.
-    "continued": "continued", "scheduled": "scheduled", "contained": "contained",  # [daveey]
 }
 
 
@@ -2111,12 +2239,38 @@ def goal_run_status(
             return "superseded"
     if task.status in {"ready", "todo"}:
         event = conn.execute(
-            "SELECT kind FROM task_events WHERE task_id = ? AND kind != 'dispatch_skipped' "
+            "SELECT kind FROM task_events WHERE task_id = ? "
             "ORDER BY id DESC LIMIT 1", (task_id,),
         ).fetchone()
         if event and event["kind"] == "changes_requested":
             return "changes_requested"
     return task.status
+
+
+def heartbeat_claim(
+    conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
+    claimer: Optional[str] = None,
+) -> bool:
+    """Extend a running claim; True if we still own it."""
+    expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
+    lock = claimer or _claimer_id()
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
+        )
+        if cur.rowcount != 1:
+            return False
+        _extend_run_claim(conn, task_id, expires)
+        return True
+
+
+def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
+    """Mirror a task claim extension onto its active run row; returns that run id."""
+    run_id = _current_run_id(conn, task_id)
+    if run_id is not None:
+        conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (expires, run_id))
+    return run_id
 
 
 def release_stale_claims(
@@ -2148,40 +2302,31 @@ def release_stale_claims(
     ``enforce_max_runtime`` and ``detect_crashed_workers`` remain the upper bounds for genuinely wedged or
     dead workers.
     """
-    from hermes_cli.kanban_run_end_retry import drain
-    drain(conn)
     now = int(time.time())
     reclaimed = 0
     host_prefix = _host_prefix()
-    from hermes_cli.kanban_suspend_ledger import awake_seconds  # [daveey]
     stale = conn.execute(
-        "SELECT t.id, t.current_run_id, t.claim_lock, t.worker_pid, t.worker_started_at, t.claim_expires, "
-        "       t.last_heartbeat_at, t.assignee, r.started_at AS run_started_at "
-        "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.claim_expires IS NOT NULL "
-        "  AND t.claim_expires < ?", (now,),
+        "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
+        "       assignee "
+        "FROM tasks "
+        "WHERE status = 'running' AND claim_expires IS NOT NULL "
+        "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error, terminate_modern_bindings
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
     for row in stale:
-        if owner_reclaim_blocked(conn, row["id"], for_termination=True, selected=row):
+        if owner_reclaim_blocked(conn, row["id"]):
             continue
-        host_local = _claim_is_local(row["claim_lock"], host_prefix)
+        host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
         # Backstop: a heartbeat older than the max-stale threshold means no
         # observable progress — reclaim even if the PID is alive (logic loop).
-        # [daveey] Measured from the newer of the heartbeat and the active run's start (a fresh run
-        # is never stale against its predecessor's heartbeat), counting awake time only: a host
-        # suspend recorded by the dispatcher (``kanban_suspend_ledger``) is not worker silence.
-        run_started = _to_epoch(_row_get(row, "run_started_at"))
-        hb_ref = max(hb, run_started) if hb is not None and run_started is not None else hb
-        hb_awake_age = awake_seconds(conn, hb_ref, now) if hb_ref is not None else None
-        heartbeat_stale = hb_awake_age is not None and hb_awake_age > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        live = host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at) and not heartbeat_stale
-        lease_lost = _sync.lease_lost(conn, row["id"], now, _resolve_claim_ttl_seconds() if live else None)  # [daveey] asks the Board
-        if (_stale_claim_kept(conn, row, now, live=live and not lease_lost, host_local=host_local, started_at=started_at)
-                or terminate_modern_bindings(conn, row, signal_fn) is not None):
+        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+                and not heartbeat_stale):
+            _extend_live_stale_claim(conn, row, now)
             continue
+
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
         )
@@ -2191,11 +2336,6 @@ def release_stale_claims(
                 conn, row["id"], row["claim_lock"], now, termination,
                 reason="ttl_expired_worker_alive",
             )
-            continue
-        # [daveey] Expired primary leases are finalized by the Board alarm.
-        # Local termination is still necessary, but publishing a competing
-        # reclaim/counter would overwrite that authoritative result after sleep.
-        if _sync.board_mode(conn) == "primary":
             continue
         with write_txn(conn):
             # Again under the write lock: an interpreter that bound since the check above
@@ -2209,13 +2349,13 @@ def release_stale_claims(
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
                 "AND claim_expires IS NOT NULL AND claim_expires < ? "
                 # A worker that registered its own pid since the SELECT keeps its claim.
-                "AND worker_pid IS ? AND current_run_id IS ?",
-                (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"], row["current_run_id"]),
+                "AND worker_pid IS ?",
+                (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"]),
             )
             if cur.rowcount != 1:
                 continue
             run_id = _record_reclaim(
-                conn, row["id"], termination, outcome="lease_lost" if lease_lost else "reclaimed",
+                conn, row["id"], termination,
                 error=error,
                 payload={
                     "stale_lock": row["claim_lock"],
@@ -2225,18 +2365,19 @@ def release_stale_claims(
                     "now": now,
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
-                    "heartbeat_awake_age": _opt_int(hb_awake_age),  # [daveey]
                     "retry_status": retry_status,
-                    "failure_notice": "canonical",
                 },
             )
-            _record_task_failure(
-                conn, row["id"], error, run_id=run_id,
-                outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False, allow_nested=True,
-                event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
-            )
             reclaimed += 1
+        # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
+        # the run ended without a verdict, so it counts toward the breaker and a
+        # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        _record_task_failure(
+            conn, row["id"], error,
+            outcome="reclaimed", failure_limit=failure_limit,
+            release_claim=False, end_run=False,
+            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+        )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(
@@ -2249,29 +2390,81 @@ def release_stale_claims(
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
-    outcome: str = "reclaimed",
 ) -> Optional[int]:
     """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
     (payload merged with the termination report). Caller holds the txn."""
     run_id = _end_run(
-        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
+        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
     )
     payload.update(termination)
     _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
     return run_id
 
 
+def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
+    """TTL-expired claim whose host-local worker is alive: extend instead of
+    reclaiming (``claim_extended`` event). CAS on the same expired lock so a
+    concurrent reclaimer wins cleanly."""
+    new_expires = now + _resolve_claim_ttl_seconds()
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' "
+            "  AND claim_lock IS ? "
+            "  AND claim_expires IS NOT NULL "
+            "  AND claim_expires < ?", (new_expires, row["id"], row["claim_lock"], now),
+        )
+        if cur.rowcount != 1:
+            return
+        run_id = _extend_run_claim(conn, row["id"], new_expires)
+        _append_event(
+            conn, row["id"], "claim_extended",
+            {
+                "reason": "pid_alive",
+                "worker_pid": int(row["worker_pid"]),
+                "claim_lock": row["claim_lock"],
+                "claim_expires_was": _to_epoch(row["claim_expires"]),
+                "claim_expires_now": new_expires,
+                "last_heartbeat_at": _to_epoch(row["last_heartbeat_at"]),
+            },
+            run_id=run_id,
+        )
+
+
 def reclaim_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
-    urgency_source: Optional[str] = None, interrupt_target: Optional[str] = None,
 ) -> bool:
-    """Release a claim and restore its phase; updater pauses preserve prior failures.
-
-    Other operator reclaims reset the failure counter. False when not running.
-    Bad attribution raises first, before any signal or claim change."""
-    attribution = _cu_requeue.reclaim_attribution(reason, urgency_source, interrupt_target)
-    from hermes_cli.kanban_manual_reclaim import reclaim_task as reclaim
-    return reclaim(conn, task_id, reason=reason, signal_fn=signal_fn, attribution=attribution)
+    """Operator reclaim regardless of TTL: release the claim, restore the source
+    phase, reset the failure counter. False when not running."""
+    row = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if not row:
+        return False
+    if row["status"] != "running" and row["claim_lock"] is None:
+        # Nothing to reclaim — already ready / blocked / done.
+        return False
+    prev_lock = row["claim_lock"]
+    termination = _terminate_reclaimed_worker(
+        row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
+    with write_txn(conn):
+        retry_status = _retry_status_for_run(conn, task_id)
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
+            "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+        )
+        if cur.rowcount != 1:
+            return False
+        _record_reclaim(
+            conn, task_id, termination,
+            error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
+            payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
+        )
+    # Operator intervention = fresh retry budget (own txn, runs after commit).
+    _clear_failure_counter(conn, task_id)
+    return True
 
 
 def reassign_task(
@@ -2319,10 +2512,6 @@ def _verify_created_cards(
     # Pull the set of cards linked as children of the completing task.
     # Cheap: one query, indexed on parent_id.
     linked_children: set[str] = set(child_ids(conn, completing_task_id))
-    # A Board-synced live file is partial: ask the Board replica for the rest (same trust rule). [daveey]
-    remote, remote_children = _replica_tasks([c for c in ordered if c not in found], completing_task_id)
-    found.update(remote)
-    linked_children |= remote_children
 
     verified: list[str] = []
     phantom: list[str] = []
@@ -2337,8 +2526,15 @@ def _verify_created_cards(
     return verified, phantom
 
 
-from hermes_cli.kanban_prose_refs import _TASK_ID_PROSE_RE, _scan_prose_for_phantom_ids  # re-exported
-from hermes_cli.kanban_board_replica_refs import replica_tasks as _replica_tasks, unresolved_after_replica
+# Matches ``kanban_create`` (12 hex) and ``_new_task_id`` (8 hex) ids; 8+ for forward compat.
+_TASK_ID_PROSE_RE = re.compile(r"\bt_[a-f0-9]{8,}\b")
+
+
+def _scan_prose_for_phantom_ids(conn: sqlite3.Connection, text: str) -> list[str]:
+    """``t_<hex>`` references in ``text`` that don't resolve to a task (deduped; advisory)."""
+    if not text:
+        return []
+    return _missing_task_ids(conn, dict.fromkeys(_TASK_ID_PROSE_RE.findall(text)))
 
 
 class HallucinatedCardsError(ValueError):
@@ -2386,14 +2582,25 @@ class LiveClaimError(ValueError):
         )
 
 
+def _claim_is_live(trow) -> bool:
+    """True when a ``running`` task's claim still protects a run: the worker process
+    it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
+    or a library/CLI claim that never spawned one, has no run to protect. TTL expiry
+    is deliberately not consulted: ``reclaim_stale_tasks`` extends, not reclaims, the
+    claim of a live worker, so the process is the liveness authority here too."""
+    return bool(
+        trow["status"] == "running"
+        and trow["claim_lock"] is not None
+        and trow["worker_pid"]
+        and _worker_alive(trow["worker_pid"], trow["worker_started_at"])
+    )
 
-@source_receipt_preflight  # workspace_source: the ending's receipt (published/unchanged/retained), S6
+
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
-    fire_lifecycle_hook: bool = True, force: bool = False, goal_verification=None,
-    placement_settled: bool = False,
+    fire_lifecycle_hook: bool = True, force: bool = False,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2412,16 +2619,8 @@ def complete_task(
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
     """
-    from hermes_cli.kanban_review_required import require_review
-    from hermes_cli.kanban_containment_authority import require_acknowledgement
-    from hermes_cli.kanban_assignment_routing import validate_repair_completion
-    from hermes_cli.kanban_assignment_original import prepare as prepare_repair
-    if not placement_settled:  # a settling placement stub cannot resume/retain; gating it would park forever
-        require_acknowledgement(conn, task_id, metadata)
-    require_review(conn, task_id, expected_run_id, placement_settled=placement_settled)
-    from hermes_cli import kanban_completion_receipt as receipt_admission
-    metadata, receipt_owners = receipt_admission.prepare(conn, task_id, metadata, summary=summary or result)
     now = int(time.time())
+    # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
@@ -2434,22 +2633,12 @@ def complete_task(
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
-    from hermes_cli.kanban_metadata_files import discard_on_error
-    staged, repair_observation = [], prepare_repair(conn, task_id)
-    with _prestaged(conn, task_id, metadata), discard_on_error(staged), write_txn(conn):
-        if not placement_settled:
-            require_acknowledgement(conn, task_id, metadata)
-        require_review(conn, task_id, expected_run_id, placement_settled=placement_settled)
+    with write_txn(conn):
+        # Hard invariant even for human review approval: a parent may have
+        # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
             return False
-        receipt_admission.recheck(conn, task_id, receipt_owners)
-        from hermes_cli.kanban_acceptance_continuations import prepare as prepare_continuations
-        continuations = prepare_continuations(conn, task_id, metadata, expected_run_id, force=force)
-        validate_repair_completion(conn, task_id, observation=repair_observation)
-        from hermes_cli.kanban_goal_receipt import record as record_goal
-        goal_event_id = record_goal(conn, task_id, goal_verification, (summary or result or '').strip())
-        acceptance_event_id = record_acceptance(conn, task_id, acceptance) if acceptance is not None else None
-        if acceptance is not None and not acceptance_event_id:
+        if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
         trow = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -2466,26 +2655,26 @@ def complete_task(
                    SET status       = 'done',
                        result       = ?,
                        completed_at = ?,
-                       claim_lock   = NULL, claim_expires = NULL, worker_pid = NULL,
+                       claim_lock   = NULL,
+                       claim_expires= NULL,
+                       worker_pid   = NULL,
                        block_kind   = NULL,
-                       human_request = NULL,
                        block_recurrences = 0
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked', 'review')
                 """
         params: tuple = (result, now, task_id)
-        if force:  # [daveey] --force also closes a parked (e.g. placement-forwarded) card; its copy is archived below
-            sql = sql.replace("'review')", "'review', 'scheduled')")
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
-        if _sr.with_source_receipt(conn, task_id, lambda: conn.execute(sql, params).rowcount) != 1:
+        if conn.execute(sql, params).rowcount != 1:
             return False
         if isinstance(metadata, dict):
-            staged.extend(_stage_completion_artifacts(conn, task_id, metadata, now))
-        run_id = _end_run(conn, task_id, outcome="completed", status="done", summary=handoff_summary,
-                          metadata=metadata)
-        _run_end_lease.note(conn, task_id, run_id)  # [daveey] free the Board lease after commit
+            _stage_completion_artifacts(conn, task_id, metadata, now)
+        run_id = _end_run(
+            conn, task_id, outcome="completed", status="done", summary=handoff_summary,
+            metadata=metadata,
+        )
         # Never-claimed task: synthesize a run so the handoff fields survive.
         if run_id is None and (summary or metadata or result or prior_status == "review"):
             synth_summary, synth_metadata = handoff_summary, metadata
@@ -2493,35 +2682,19 @@ def complete_task(
                 synth_summary = _REVIEW_APPROVED_NOTE
                 synth_metadata = {"source_status": "review", "approval": "manual"}
             run_id = _synthesize_ended_run(
-                conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata)
+                conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
+            )
         event_summary = handoff_summary
         if prior_status == "review" and not event_summary:
             event_summary = _REVIEW_APPROVED_NOTE
-        from hermes_cli.kanban_db_completion_payload import completed_event_payload
-        completion_payload = completed_event_payload(result, event_summary, verified_cards, metadata, acceptance)
-        if continuations is not None:
-            completion_payload['acceptance_continuations'] = continuations
-        if isinstance(metadata, dict) and "completion_receipt" in metadata:
-            completion_payload["completion_receipt_admission"] = 1
-        if goal_event_id is not None:
-            conn.execute('UPDATE task_events SET run_id=? WHERE id=? AND task_id=?',
-                         (run_id, goal_event_id, task_id))
-            completion_payload['goal_verified_event_id'] = goal_event_id
-            # The preview above hides FINAL SEND blocks and is clipped; the origin ledger must
-            # compare the exact evidence the judge saw.
-            completion_payload['goal_evidence'] = (summary or result or '').strip()
-        if acceptance_event_id is not None:
-            conn.execute("UPDATE task_events SET run_id=? WHERE id=? AND task_id=?",
-                         (run_id, acceptance_event_id, task_id))
-            completion_payload["pr_acceptance_event_id"] = acceptance_event_id
-        from hermes_cli.kanban_completion_refs import stamp_uids
-        stamp_uids(conn, completion_payload)  # [daveey] ids are per board file; the uid survives the Board feed
-        _append_event(conn, task_id, "completed", completion_payload, run_id=run_id)
-        _placement_fwd.record_cancel_intent(conn, task_id, "completed", settled=placement_settled)  # [daveey]
+        _append_event(
+            conn, task_id, "completed",
+            _completed_event_payload(result, event_summary, verified_cards, metadata),
+            run_id=run_id,
+        )
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
-    _dup_detector.note_completion(conn, task_id, summary, result)  # [daveey] counts same-creator duplicates
-    _placement_fwd.forward_completion(conn, task_id, settled=placement_settled)
-    _clear_failure_counter(conn, task_id)  # success wipes the breaker counter (history stays on the event log)
+    # Success wipes the breaker counter (history stays on the event log).
+    _clear_failure_counter(conn, task_id)
     recompute_ready(conn)  # separate txn so children see ``done``
     _cleanup_workspace(conn, task_id)
     _done_task = get_task(conn, task_id)
@@ -2530,8 +2703,6 @@ def complete_task(
     return True
 
 
-# Capability belongs to this loaded writer, not to helper files newly on disk.
-complete_task.completion_receipt_admission = 1
 _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
 
 
@@ -2562,14 +2733,90 @@ def _substantive_text(value: Optional[str]) -> bool:
     return bool(value is not None and str(value).strip())
 
 
-from hermes_cli.kanban_completion_evidence import gate_empty_completion as _gate_empty_completion
-from hermes_cli.kanban_artifact_prestage import prestaged as _prestaged  # large files are read before the write lock
+def _gate_empty_completion(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    result: Optional[str],
+    summary: Optional[str],
+) -> None:
+    """Refuse a completion that would leave the card with no evidence.
+
+    Review approvals are exempt: a human vouches for the card and
+    ``_REVIEW_APPROVED_NOTE`` is the documented record.
+    """
+    row = conn.execute(
+        "SELECT status, result FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return
+    if row["status"] == "review":
+        return
+    stored = row["result"]
+    if _substantive_text(result) or _substantive_text(summary) or _substantive_text(stored):
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "completion_blocked_empty_result",
+            {
+                "result_preview": _first_line(result, 200) or None,
+                "summary_preview": _first_line(summary, 200) or None,
+            },
+        )
+    raise EmptyCompletionError(task_id)
 
 
-from hermes_cli.kanban_metadata_files import stage_completion_artifacts as _stage_completion_artifacts
+def _stage_completion_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
+    uploaded_by: str = "kanban_complete",
+) -> list[Path]:
+    """Copy scratch artifacts to the attachments dir and record each as an
+    attachment row; returns the copies so the caller can discard them if its
+    transaction rolls back."""
+    _persist_scratch_completion_artifacts(conn, task_id, metadata)
+    staged = [Path(stored_path) for stored_path in metadata.pop("_staged_artifacts", [])]
+    for path in staged:
+        _insert_completion_attachment(
+            conn, task_id, filename=path.name, stored_path=str(path),
+            size=path.stat().st_size, created_at=now, uploaded_by=uploaded_by,
+        )
+    return staged
 
 
-from hermes_cli.kanban_metadata_files import cleaned_artifact_paths as _cleaned_artifact_paths
+def _cleaned_artifact_paths(metadata: Any) -> list[str]:
+    """Non-blank string paths declared in ``metadata["artifacts"]``."""
+    if not isinstance(metadata, dict):
+        return []
+    raw = metadata.get("artifacts")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(p).strip() for p in raw if isinstance(p, str) and str(p).strip()]
+
+
+def _completed_event_payload(
+    result: Optional[str], event_summary: Optional[str], verified_cards: list[str], metadata: Any,
+) -> dict:
+    """``completed`` event payload: first summary line (400 chars) so gateway
+    notifiers / dashboard WS render without a second round-trip; verified
+    cards; and ``metadata["artifacts"]`` promoted so the notifier can upload
+    them as native attachments without fetching the run row."""
+    # Mirror CLI's _show_voice_status: include STT/TTS provider availability so the user can tell at a
+    # glance *why* voice mode isn't working ("STT provider: MISSING ..." is the common case). ``record_key``
+    # mirrors the configured ``voice.record_key`` so the TUI can both bind it (frontend
+    # ``isVoiceToggleKey``) and display it in /voice status — previously the TUI hardcoded Ctrl+B and
+    # ignored the config (#18994).
+    payload: dict = {
+        "result_len": len(result) if result else 0,
+        "summary": _first_line(event_summary, 400) or None,
+    }
+    if verified_cards:
+        payload["verified_cards"] = verified_cards
+    if isinstance(metadata, dict):
+        cleaned = _cleaned_artifact_paths(metadata)
+        if cleaned:
+            payload["artifacts"] = cleaned
+    return payload
 
 
 def _flag_phantom_prose_refs(
@@ -2591,7 +2838,40 @@ def _flag_phantom_prose_refs(
             )
 
 
-from hermes_cli.kanban_metadata_files import merge_completion_prose_artifacts as _merge_completion_prose_artifacts
+def _merge_completion_prose_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], *, summary: Optional[str],
+    result: Optional[str],
+) -> Optional[dict]:
+    """Legacy workers named deliverables only by absolute path in prose; add
+    those that exist under the scratch workspace to ``metadata["artifacts"]``
+    before cleanup can erase them."""
+    workspace = _scratch_workspace(conn, task_id)
+    if workspace is None:
+        return metadata
+    if not _is_managed_scratch_path(workspace):
+        return metadata
+    text = "\n".join(part for part in (summary, result) if part)
+    if not text:
+        return metadata
+    prefix = re.escape(str(workspace))
+    discovered: list[str] = []
+    for match in re.finditer(prefix + r"(?:[/\\][^\s`\"'<>]+)", text):
+        raw = match.group(0).rstrip(".,;:!?)]}")
+        candidate = Path(raw)
+        if candidate.is_file():
+            discovered.append(str(candidate))
+    if not discovered:
+        return metadata
+    updated = dict(metadata) if isinstance(metadata, dict) else {}
+    existing = updated.get("artifacts")
+    merged = list(existing) if isinstance(existing, (list, tuple)) else []
+    seen = {str(path) for path in merged}
+    for path in discovered:
+        if path not in seen:
+            merged.append(path)
+            seen.add(path)
+    updated["artifacts"] = merged
+    return updated
 
 
 def _persist_scratch_completion_artifacts(
@@ -2724,55 +3004,93 @@ def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> 
     return candidate
 
 
-def _has_probe(wake_check: Optional[str], clock_only: bool) -> bool:
-    return bool(wake_check and str(wake_check).strip()) or bool(clock_only)
+def edit_task(
+    conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
+    body: Optional[str] = None, priority: Optional[int] = None,
+    result: Optional[str] = None, summary: Optional[str] = None,
+    metadata: Optional[dict] = None, board: Optional[str] = None,
+) -> bool:
+    """Edit task fields, optionally backfilling a completed task's result."""
+    changed_fields = [
+        field for field, value in (("title", title), ("body", body), ("priority", priority))
+        if value is not None
+    ]
+    with write_txn(conn):
+        status = _task_status(conn, task_id)
+        if status is None or (result is not None and status != "done"):
+            return False
+        assignments = []
+        params = []
+        for field, value in (("title", title), ("body", body), ("priority", priority)):
+            if value is not None:
+                assignments.append(f"{field} = ?")
+                params.append(value)
+        if result is not None:
+            assignments.append("result = ?")
+            params.append(result)
+            changed_fields.append("result")
+        if not assignments:
+            return False
+        conn.execute(
+            f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
+            (*params, task_id),
+        )
+        if priority is not None:
+            _append_event(conn, task_id, "reprioritized", {"priority": priority})
+        if result is None:
+            non_priority_fields = [field for field in changed_fields if field != "priority"]
+            if non_priority_fields:
+                _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
+        else:
+            handoff_summary = summary if summary is not None else result
+            changed_fields.append("summary")
+            if metadata is not None:
+                changed_fields.append("metadata")
+            run = conn.execute(
+            """
+            SELECT id FROM task_runs
+             WHERE task_id = ?
+               AND outcome = 'completed'
+             ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC
+             LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+            if run is None:
+                run_id = _synthesize_ended_run(
+                    conn, task_id, outcome="completed", summary=handoff_summary, metadata=metadata,
+                )
+            else:
+                run_id = int(run["id"])
+                conn.execute("UPDATE task_runs SET summary = ? WHERE id = ?", (handoff_summary, run_id))
+                if metadata is not None:
+                    conn.execute(
+                        "UPDATE task_runs SET metadata = ? WHERE id = ?",
+                        (json.dumps(metadata, ensure_ascii=False), run_id),
+                    )
+            _append_event(
+                conn, task_id, "edited",
+                {
+                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else []),
+                    "result_len": len(result) if result else 0,
+                    "summary": _first_line(handoff_summary, 400) or None,
+                },
+                run_id=run_id,
+            )
+    notify_task_updated(conn, task_id, changed_fields, board=board)
+    return True
 
 
-def _probe_parks(kind: Optional[str], wake_check: Optional[str], clock_only: bool,
-                 human_request: Optional[dict]) -> bool:
-    """An agent-owned block (no kind, capability, transient, needs_input) with no human ask that
-    brings a wake_check / clock_only is a wait on that probe: park it scheduled so the probe runs.
-    [daveey]"""
-    from hermes_cli.kanban_block_policy import AGENT_OWNED_KINDS
-    return _has_probe(wake_check, clock_only) and not human_request and kind in AGENT_OWNED_KINDS
-
-
-def _refuse_untimed_probe(kind: Optional[str], wake_check: Optional[str], clock_only: bool) -> None:
-    """A wake_check / clock_only only means something on a park. On a block that lands
-    ``blocked`` (a human ask, an assignment, a dependency on an open parent) it would be dropped
-    and nothing would run it, so refuse instead. [daveey]"""
-    if not _has_probe(wake_check, clock_only):
-        return
-    what = "wake_check" if wake_check and str(wake_check).strip() else "clock_only"
-    raise ValueError(
-        f"refused: {what} only applies to a timed park (kind='time', a SCHEDULED_UNTIL=<ISO8601> "
-        f"reason, or an agent-owned block with no human_request). This block (kind={kind!r}) would "
-        f"land '{'todo' if kind == 'dependency' else 'blocked'}' and drop the {what}, so nothing "
-        "would run it. Use kind='time' (with its wake reason in awaiting) to wait on it; for a human ask, put it in human_request.resolved_check.")
-
-
-@publication_guard
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
-    blocker_id: Optional[str] = None, wake_check: Optional[str] = None,
-    check_every: Optional[int] = None, clock_only: bool = False,
-    human_request: Optional[dict] = None, awaiting: Any = None, clear_blocker: bool = False,
-    comment: Optional[tuple[str, str]] = None, goal_rejection=None,
-    blocker_provider: Optional[str] = None, blocker_model: Optional[str] = None,
-    blocker_lane: Optional[str] = None, actor: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
-    :func:`kanban_block_routing.route_block`). A wait on time -- ``kind='time'``, a ``dependency``
-    with no open parent, or a ``SCHEDULED_UNTIL=`` reason -- parks ``scheduled``
-    with a wake time instead (``kanban_timed_park``). ``transient`` still counts
-    toward the loop breaker. True on any transition. ``blocker_id`` names a
-    shared external blocker (``kanban_shared_blockers``), stored on the closed
-    run's metadata and the event payload. A blocker never cancels the timed park,
-    and a blocker park with no human ask and no open parent is given a wake
-    (``kanban_timed_park.needs_blocker_wake``): every parked card keeps a way back.
-    ``clear_blocker`` records on the run that the caller saw the card's shared
-    blocker gone (the only way a park without the id clears it). [daveey]
+    :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
+    re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
+    promote it into a context-free respawn. ``transient`` still counts
+    toward the loop breaker so a forever-flaky task escalates. True on any
+    transition.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -2780,34 +3098,15 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
-    ``assignment`` is agent-owned: a capable configured supervisor receives a
-    durable repair card and the original waits in ``todo`` on that dependency
-    (including explicit classification of a breaker-parked card).
-
-    ``comment`` (``(author, body)``) is written in the same txn only when the block lands (``kanban_reason_comment``).
     """
-    from hermes_cli.kanban_ask_resolved import filing_fields, request_json, sync_row
-    from hermes_cli.kanban_human_request import reject_timed_request
-    from hermes_cli.kanban_block_routing import clear_meta, validate_block_request
-    from hermes_cli.kanban_goal_recovery import record_block
-    from hermes_cli.kanban_reason_comment import reason_comment
-    human_request = validate_block_request(human_request, kind)
-    pin = _park_pin.plan(conn, task_id, reason)  # git reads stay outside the write txn
-    from hermes_cli.kanban_home_transfer import mutable_writer
-    with write_txn(conn), mutable_writer(conn, task_id), reason_comment(conn, task_id, comment) as noted:
-        if not record_block(conn, task_id, goal_rejection, reason, expected_run_id, kind, human_request):
-            return False
-        cur_row = conn.execute("SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if kind is not None and kind not in VALID_BLOCK_KINDS:
+        raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    with write_txn(conn):
+        cur_row = conn.execute(
+            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
         if cur_row is None:
             return False
-        _park_pin.apply(conn, task_id, pin)  # unpushed state keeps a pooled card on this worker (same run only)
-        from hermes_cli.kanban_dependency_validation import validate_dependency_block
-        validate_dependency_block(conn, task_id, kind)
-        from hermes_cli import kanban_assignment_routing as assignment_routing
-        from hermes_cli.kanban_blocker_metadata import blocker_metadata
-        run_meta = blocker_metadata(conn, task_id, reason=reason, metadata=clear_meta(clear_blocker),
-                                    blocker_id=blocker_id, blocker_provider=blocker_provider,
-                                    blocker_model=blocker_model, blocker_lane=blocker_lane)
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the
         # supervisor's, not the kernel's -- but the transition guard below only
@@ -2818,140 +3117,104 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
-
-            # [daveey] Park untyped clock waits as scheduled too, not blocked + kind=time;
-            # otherwise Desktop lists them under "For you" with an unblock button.
-            from hermes_cli import kanban_timed_park as ktp
-            from hermes_cli.kanban_shared_blockers import normalize_blocker_id
-            blocker_id = normalize_blocker_id(blocker_id)
-            satisfied = _parents_satisfied(conn, task_id)
-            mode = ktp.park_mode(kind, reason, parents_satisfied=satisfied, blocker_id=blocker_id,
-                                 human_request=human_request, wake_check=wake_check, clock_only=clock_only)
-            if mode is None and _probe_parks(kind, wake_check, clock_only, human_request):
-                mode = "timed"
-            if mode is not None:
-                reject_timed_request(human_request)
-                return noted.keep(ktp.park(
-                    conn, task_id, reason=reason, requested_kind=kind, source_status="ready",
-                    from_untyped_block=True, wake_check=wake_check,
-                    check_every=check_every, clock_only=clock_only, awaiting=awaiting,
-                    blocker_id=blocker_id, blocker_wake=mode == "blocker",
-                    run_metadata=run_meta))
-            _refuse_untimed_probe(kind, wake_check, clock_only)
-            requested_kind, rekind_reason = kind, None
-            if kind == "assignment":
-                kind, rekind_reason = assignment_routing.classify(get_task(conn, task_id), kind, reason, human_request=human_request)
-
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, human_request = ? "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, json.dumps(human_request) if human_request else None, task_id),
+                (kind, task_id),
             ).rowcount
             if classified != 1:
                 return False
-            sync_row(conn, task_id)
-            payload = {"kind": kind, "reason": reason, "classified_in_place": True,
-                       "human_request": human_request, **filing_fields(conn, human_request), **run_meta, **({"actor": actor} if actor else {})}
-            if requested_kind == "assignment":
-                payload.update(requested_kind=requested_kind, rekind_reason=rekind_reason)
-            if kind == "assignment":
-                assignment_routing.route(conn, get_task(conn, task_id), payload)
-            run_id = (_end_or_synthesize_run(conn, task_id, outcome="blocked", status="blocked",
-                                            summary=reason, metadata=run_meta, synthesize=True)
-                      if run_meta else None)
-            _append_event(conn, task_id, "blocked", payload, run_id=run_id)
-            return noted.keep(True)
-        source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else cur_row["status"]
-        requested_kind, rekind_reason = kind, None
-        from hermes_cli.kanban_block_routing import classify_stop
-        kind, rekind_reason, exhausted_budget = classify_stop(conn, task_id, kind, reason, blocker_id, human_request=human_request)
-        no_open_parent = _parents_satisfied(conn, task_id)
-        from hermes_cli import kanban_timed_park as ktp
-        from hermes_cli.kanban_shared_blockers import normalize_blocker_id
-        blocker_id = normalize_blocker_id(blocker_id)
-        # A blocker never cancels the timed park, and a blocker park with no wake of its own
-        # wakes on the probe cadence (``kanban_timed_park.park_mode``). An agent-owned block
-        # that brings a wake_check / clock_only parks on that probe. [daveey]
-        mode = None if exhausted_budget else ktp.park_mode(
-            kind, reason, parents_satisfied=no_open_parent, blocker_id=blocker_id,
-            human_request=human_request, wake_check=wake_check, clock_only=clock_only)
-        if (mode is None and not exhausted_budget
-                and _probe_parks(requested_kind, wake_check, clock_only, human_request)):
-            mode = "timed"
-        if mode is not None:
-            reject_timed_request(human_request)
-            return noted.keep(ktp.park(
-                conn, task_id, reason=reason, requested_kind=kind,
-                source_status=source_status, expected_run_id=expected_run_id,
-                wake_check=wake_check, check_every=check_every, clock_only=clock_only, awaiting=awaiting,
-                blocker_id=blocker_id, blocker_wake=mode == "blocker",
-                run_metadata=run_meta))
-        _refuse_untimed_probe(kind, wake_check, clock_only)
-        # Parent-less ``dependency`` behind a shared blocker with a human ask: sticky ``needs_input``.
-        if kind == "dependency" and no_open_parent:
+            _append_event(conn, task_id, "blocked", {
+                "kind": kind, "reason": reason, "classified_in_place": True,
+            })
+            return True
+        source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
+        requested_kind = kind
+        rekind_reason = None
+        # ``dependency`` only waits on incomplete parents. A worker filing that
+        # kind with none open would park in ``todo`` and ``recompute_ready``
+        # would promote+respawn it context-free on the next tick. Re-kind to
+        # ``needs_input`` so it is sticky until a human unblocks.
+        if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
-        from hermes_cli.kanban_block_routing import (
-            latest_block_reason, latest_run_blocker, route_block,
-        )
-        new_status, event_kind, set_sql, params, payload = route_block(
+        new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
-            prev_reason=latest_block_reason(conn, task_id),
-            # A dependency re-kinded to needs_input is an impossible wait, not a
-            # human question: its rewording is no progress.
-            compare_reason=requested_kind == "needs_input",
         )
-        if exhausted_budget:
-            new_status, event_kind = "triage", "blocked"
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
-        if blocker_id:
-            payload["blocker_id"] = blocker_id
-            if (new_status == "triage" and _row_get(cur_row, "block_kind") == payload.get("kind") == kind
-                    and latest_run_blocker(conn, task_id) == blocker_id):
-                # A probe re-asserting the shared blocker it was parked behind is the
-                # dispatcher's bounded probe cadence, not an unblock loop: keep the
-                # recurrence count where it was and stay ``blocked``. [daveey]
-                prev = max(int(_row_get(cur_row, "block_recurrences") or 0), 1)
-                new_status, event_kind = "blocked", "blocked"
-                params = (kind, prev)
-                payload["recurrences"] = prev
-                payload.pop("limit", None)
-                payload["shared_blocker_probe"] = True
-        from hermes_cli.kanban_dependency_review import apply_block_update
-        if not apply_block_update(  # one row op: a status and its ask never travel apart [daveey]
-                conn, task_id, expected_run_id, kind, new_status, set_sql + ", human_request = ?",
-                (*params, request_json(human_request)), payload):
+        sql = f"""
+                UPDATE tasks
+                   SET status        = '{new_status}',
+                       claim_lock    = NULL,
+                       claim_expires = NULL,
+                       worker_pid    = NULL,
+                       {set_sql}
+                 WHERE id = ?
+                   AND status IN ('running', 'ready')
+                """
+        params = (*params, task_id)
+        if expected_run_id is not None:
+            sql += " AND current_run_id = ?"
+            params = (*params, int(expected_run_id))
+        if conn.execute(sql, params).rowcount != 1:
             return False
-        sync_row(conn, task_id)
-        payload.update(status=new_status, human_request=human_request, **({"actor": actor} if actor else {}), **(filing_fields(conn, human_request) if new_status == "blocked" else {}))  # status: where it landed, read by the sync heal [daveey]
-        from hermes_cli.kanban_shared_blockers import CLEAR_FLAG
-        payload.update(run_meta)
-        if clear_blocker:
-            payload[CLEAR_FLAG] = True
         run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="blocked", status="blocked", summary=reason,
-            metadata=run_meta or None,
-            synthesize=bool(reason or run_meta),
+            conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
-        if kind == "assignment":
-            payload["requested_kind"] = requested_kind
-            payload["rekind_reason"] = rekind_reason
-            assignment_routing.route(conn, get_task(conn, task_id), payload)
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
-        noted.keep()
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
 
 
-from hermes_cli.kanban_review_model import redact_review_value
+def _route_block(
+    kind: Optional[str], reason: Optional[str], source_status: str, *,
+    prev_kind: Optional[str], prev_recurrences: int,
+) -> tuple[str, str, str, tuple, dict]:
+    """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
+
+    ``dependency`` never enters the human ``blocked`` bucket: it waits in
+    ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
+    as something to "unblock". Callers that pass ``dependency`` with no
+    incomplete parent are re-kinded to ``needs_input`` before this runs
+    (see :func:`block_task`). Every other kind counts unblock-loop
+    recurrences: block_task only fires from running/ready (AFTER an unblock
+    returned the task to the pool), so a stored ``block_kind`` equal to the
+    incoming one means blocked -> unblocked -> re-block for the same cause
+    (un-typed None compares equal to a prior un-typed block). At
+    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    """
+    payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    if kind == "dependency":
+        return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
+    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
+    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    if recurrences >= BLOCK_RECURRENCE_LIMIT:
+        payload["limit"] = BLOCK_RECURRENCE_LIMIT
+        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
+    return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
 
-@publication_guard
+def redact_review_value(value: Any) -> Any:
+    """Redact secrets at the domain boundary for durable review handoffs."""
+    if isinstance(value, str):
+        from agent.redact import redact_sensitive_text
+
+        return redact_sensitive_text(value, force=True)
+    if isinstance(value, dict):
+        return {key: redact_review_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_review_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_review_value(item) for item in value)
+    return value
+
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -2980,11 +3243,6 @@ def request_review(
 
     summary = redact_review_value(summary)
     metadata = redact_review_value(metadata)
-    from hermes_cli.kanban_review_model import ReviewModelUnavailable, validate_review_override
-    try:
-        validate_review_override(metadata or {})
-    except ReviewModelUnavailable as exc:
-        return _ret(False, str(exc))
     # Declared (metadata["artifacts"]) and prose-referenced files
     # must be durable BEFORE anything can clean the scratch workspace up: for a
     # review-bound card the reviewer's completion is the cleanup trigger.
@@ -2994,7 +3252,7 @@ def request_review(
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
     staged_copies: list[Path] = []
     try:
-        with _prestaged(conn, task_id, metadata), write_txn(conn):
+        with write_txn(conn):
             if not _parents_satisfied(conn, task_id):
                 return _ret(False, "parent dependencies are not satisfied")
             trow = conn.execute(
@@ -3021,18 +3279,6 @@ def request_review(
                         "malformed); pass reviewer= explicitly",
                     )
             reviewer = _canonical_assignee(reviewer)
-            if trow["status"] not in ("running", "ready") or (
-                expected_run_id is not None and trow["current_run_id"] != int(expected_run_id)
-            ):
-                return _ret(
-                    False, "task is not in running/ready (or expected_run_id did not match the current run)",
-                )
-            if reviewer is not None:
-                from hermes_cli.kanban_capabilities import validate_assignment
-
-                task = get_task(conn, task_id)
-                validate_assignment(reviewer, requires=task.requires,
-                                    workspace_kind=task.workspace_kind, workspace_path=task.workspace_path, skills=task.skills)
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is
             # whoever the operator assigned -- possibly the reviewer itself,
@@ -3056,11 +3302,10 @@ def request_review(
                 *(() if reviewer is None else (reviewer,)), task_id,
                 *(() if expected_run_id is None else (int(expected_run_id),)),
             )
-            cur = _sr.with_source_receipt(conn, task_id, lambda: conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE tasks
                    SET status        = 'review',
-                       human_request = NULL,
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL
@@ -3069,7 +3314,7 @@ def request_review(
                    AND status IN ('running', 'ready')
                 """ + run_guard,
                 params,
-            ))
+            )
             if cur.rowcount != 1:
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
@@ -3119,7 +3364,6 @@ def _nonblank_str(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and value.strip() else None
 
 
-@source_receipt_preflight
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
 ) -> tuple[bool, Optional[str]]:
@@ -3154,13 +3398,11 @@ def request_changes(
         if implementer is None:
             return False, "review handoff has no valid implementer provenance"
         reviewer = _canonical_assignee(_nonblank_str(task_row["assignee"]))
-        from hermes_cli.kanban_runs_on_capabilities import verdict_warning  # [daveey] never refuse a verdict
-        capability_warning = verdict_warning(implementer, get_task(conn, task_id))
 
         new_status = _landing_status_after_parents(conn, task_id)
         # consecutive_failures deliberately PRESERVED: a review transition is
         # not evidence the pathology cleared; only complete_task resets it.
-        cur = _sr.with_source_receipt(conn, task_id, lambda: conn.execute(
+        cur = conn.execute(
             """
             UPDATE tasks
                SET status = ?,
@@ -3171,11 +3413,12 @@ def request_changes(
              WHERE id = ? AND status = 'running' AND current_run_id = ?
             """,
             (new_status, implementer, task_id, int(current_run_id)),
-        ))
+        )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"
-        run_id = _end_run(conn, task_id, outcome="changes_requested", status=new_status, summary=reason)
-        _run_end_lease.note(conn, task_id, run_id)  # [daveey] free the Board lease after commit
+        run_id = _end_run(
+            conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
+        )
         _append_event(
             conn,
             task_id,
@@ -3185,17 +3428,59 @@ def request_changes(
                 "implementer": implementer,
                 "reviewer": reviewer,
                 "status": new_status,
-                **capability_warning,
             },
             run_id=run_id,
         )
     return True, implementer
 
 
-_PROMOTABLE_STATUSES = ("todo", "blocked", "triage")
+def promote_task(
+    conn: sqlite3.Connection, task_id: str, *, actor: str, reason: Optional[str] = None,
+    dry_run: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """Operator promotion ``todo``/``blocked`` -> ``ready`` with an audit event.
+    Refused while a parent is unfinished; ``dry_run`` only validates.
+    Returns ``(ok, reason)``."""
+    cur_status = _task_status(conn, task_id)
+    if cur_status is None:
+        return False, f"task {task_id} not found"
 
+    if cur_status not in ("todo", "blocked"):
+        return False, (
+            f"task {task_id} is {cur_status!r}; promote only applies to "
+            f"'todo' or 'blocked'"
+        )
 
-from hermes_cli.kanban_db_promote import promote_task
+    # No override: claim_task demotes ready -> todo on an undone parent whichever
+    # writer set 'ready', so a forced promotion would only report a success the
+    # first claim silently reverts (#106195). The dependency itself is the knob.
+    parents = conn.execute(
+        "SELECT t.id, t.status FROM tasks t "
+        "JOIN task_links l ON l.parent_id = t.id "
+        "WHERE l.child_id = ?", (task_id,),
+    ).fetchall()
+    unsatisfied = [p["id"] for p in parents if p["status"] not in ("done", "archived")]
+    if unsatisfied:
+        return False, (
+            f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
+            f"(the ready -> running claim re-checks parents, so promotion cannot "
+            f"bypass them; complete the parents or drop the link with "
+            f"`hermes kanban unlink <parent_id> {task_id}`)"
+        )
+
+    if dry_run:
+        return True, None
+
+    with write_txn(conn):
+        upd = conn.execute(
+            "UPDATE tasks SET status = 'ready' "
+            "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
+        )
+        if upd.rowcount != 1:
+            return False, f"task {task_id} status changed during promotion"
+        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+
+    return True, None
 
 
 def _reclaim_dangling_run(
@@ -3228,49 +3513,84 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str, *, comment: ReasonComment = None,
-                 event_extra: Optional[dict] = None,
-                 precondition: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
-                 force: bool = False) -> bool:
-    """``blocked``/``scheduled``/``triage`` -> its resumable phase (parent re-gated; ``review`` when
-    that is where it left off), closing any leaked run first. ``comment`` is written in the same txn.
-    ``force=True`` bypasses terminal/precondition holds and grants a spend override. [daveey]"""
-    from hermes_cli.kanban_db_fence import grant_force_spend_override
-    from hermes_cli.kanban_reason_comment import reason_comment
-    from hermes_cli.kanban_terminal_guard import unblock_held
+def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
+    when that is where it left off), closing any leaked run first."""
     now = int(time.time())
-    # ``held`` is decided in the write txn, before ``precondition`` and the comment savepoint (its rollback drops notes).
     with write_txn(conn):
-        held = False if force else unblock_held(conn, task_id, event_extra=event_extra)
-        with reason_comment(conn, task_id, None if held else comment) as noted:
-            if not force and (held or (precondition is not None and precondition(conn))):
-                return False
-            resume_status = (_resume_status_from_events(conn, task_id)
-                             if _task_status(conn, task_id) in ("blocked", "triage", "scheduled") else "ready")
-            _reclaim_dangling_run(
-                conn, task_id, statuses=("blocked", "scheduled", "triage"), now=now,
-                note="invariant recovery on unblock",
-            )
-            # Re-gate on parent completion before restoring the source phase.
-            landing_status = "ready" if force else _landing_status_after_parents(conn, task_id)
-            new_status = "review" if landing_status == "ready" and resume_status == "review" else landing_status
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, current_run_id = NULL, "
-                "consecutive_failures = 0, last_failure_error = NULL, human_request = NULL "
-                "WHERE id = ? AND status IN ('blocked', 'scheduled', 'triage')", (new_status, task_id),
-            )
-            if cur.rowcount != 1:
-                return False
-            if force:
-                grant_force_spend_override(conn, task_id, now)
-            payload = ({"status": new_status, "resume_status": resume_status}
-                       if new_status != "ready" or resume_status != "ready" else None)
-            if force:
-                payload = {**(payload or {}), "forced": True}
-            if event_extra:
-                payload = {**(payload or {}), **event_extra}
-            _append_event(conn, task_id, "unblocked", payload)
-            return noted.keep(True)
+        resume_status = (
+            _resume_status_from_events(conn, task_id)
+            if _task_status(conn, task_id) == "blocked"
+            else "ready"
+        )
+        _reclaim_dangling_run(
+            conn, task_id, statuses=("blocked", "scheduled"), now=now,
+            note="invariant recovery on unblock",
+        )
+        # Re-gate on parent completion before restoring the source phase.
+        landing_status = _landing_status_after_parents(conn, task_id)
+        new_status = (
+            "review"
+            if landing_status == "ready" and resume_status == "review"
+            else landing_status
+        )
+        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
+        # resetting them is the amnesia that let cron-unblock <-> re-block loop
+        # unbounded; only complete_task clears them. ``consecutive_failures``
+        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
+        # is a fresh start for the retry budget.
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
+            "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn, task_id, "unblocked",
+            (
+                {"status": new_status, "resume_status": resume_status}
+                if new_status != "ready" or resume_status != "ready"
+                else None
+            ),
+        )
+        return True
+
+
+def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
+    comments; restores the implementer from the ``review_requested`` event.
+    Preserves ``consecutive_failures`` and the block loop counter (review is
+    not a block; only :func:`complete_task` clears them)."""
+    now = int(time.time())
+    with write_txn(conn):
+        _reclaim_dangling_run(
+            conn, task_id, statuses=("review",), now=now,
+            note="invariant recovery on review reopen",
+        )
+        new_status = _landing_status_after_parents(conn, task_id)
+        review_event = _latest_event(conn, task_id, "review_requested")
+        handoff = _json_dict(_row_get(review_event, "payload"))
+        implementer = _nonblank_str(handoff.get("implementer"))
+        params: tuple[Any, ...] = (new_status, *((implementer,) if implementer else ()), task_id)
+        cur = conn.execute(
+            # consecutive_failures deliberately PRESERVED: review reopen is not
+            # a success signal; only complete_task resets the breaker (#35072).
+            "UPDATE tasks SET status = ?, current_run_id = NULL, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            + (", assignee = ?" if implementer else "")
+            + " WHERE id = ? AND status = 'review'",
+            params,
+        )
+        if cur.rowcount != 1:
+            return False
+        payload: dict[str, Any] = {"status": new_status}
+        if implementer:
+            payload["implementer"] = implementer
+        _append_event(
+            conn, task_id, "review_reopened", payload if payload != {"status": "ready"} else None,
+        )
+        return True
 
 
 def invalidate_descendants_for_parent_reopen(
@@ -3292,14 +3612,11 @@ def invalidate_descendants_for_parent_reopen(
     Returns ``{"invalidated": [{id, prior_status, new_status, resume_status}],
     "terminations": [(worker_pid, claim_lock, worker_started_at)]}``.
     """
-    from hermes_cli.kanban_priority import bound_reopened
-
     caller_owns_txn = bool(conn.in_transaction)
     now = int(time.time())
     invalidated: list[dict[str, Any]] = []
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     with write_txn(conn, allow_nested=True):
-        bound_reopened(conn, task_id)
         rows = conn.execute(
             """
             WITH RECURSIVE descendants(id) AS (
@@ -3327,17 +3644,17 @@ def invalidate_descendants_for_parent_reopen(
             elif previous_status == "running":
                 resume_status = _retry_status_for_run(conn, row["id"], row["current_run_id"])
                 terminations.append((row["worker_pid"], row["claim_lock"], row["worker_started_at"]))
-                run_id = _end_run(conn, row["id"], outcome="reclaimed", status="todo",
-                                  summary=f"ancestor {task_id} reopened")
-                _run_end_lease.note(conn, row["id"], run_id)  # [daveey] free the Board lease after commit
+                run_id = _end_run(
+                    conn, row["id"], outcome="reclaimed", status="todo",
+                    summary=f"ancestor {task_id} reopened",
+                )
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(
                 "UPDATE tasks SET status = 'todo', completed_at = NULL, "
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "current_run_id = NULL, consecutive_failures = 0, human_request = NULL WHERE id = ?", (row["id"],),
+                "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
             )
-            bound_reopened(conn, row["id"])
             entry = {
                 "id": row["id"], "prior_status": previous_status,
                 "new_status": "todo", "resume_status": resume_status,
@@ -3371,74 +3688,17 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
-# Events after a ``block_loop_detected`` that count as new human input on a
-# triage card: a comment, an edit, or a manual status move. Worker comments land
-# before the escalation (same txn window), so anything later came from someone else.
-_HUMAN_INPUT_EVENT_KINDS = ("commented", "edited", "status")
-
-
-def awaiting_human_after_block_loop(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when a triage card was escalated by ``block_loop_detected`` and has had
-    no human input (comment/edit/status move) since. The auto-decomposer must leave
-    such cards alone: re-specifying them re-promotes the same blocked work and the
-    worker just re-blocks, burning a run every couple of minutes.
-    """
-    row = conn.execute(
-        "SELECT MAX(id) AS eid FROM task_events WHERE task_id = ? AND kind = 'block_loop_detected'",
-        (task_id,),
-    ).fetchone()
-    loop_eid = row[0] if row is not None else None
-    if loop_eid is None:
-        return False
-    kinds = ", ".join("?" for _ in _HUMAN_INPUT_EVENT_KINDS)
-    later = conn.execute(
-        f"SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({kinds}) LIMIT 1",
-        (task_id, loop_eid, *_HUMAN_INPUT_EVENT_KINDS),
-    ).fetchone()
-    return later is None
-
-
-def decomposition_refusal(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """Why *task_id* must not be specified/decomposed by the aux LLM, or None.
-
-    Only never-started cards are candidates. A card that has run (``started_at``
-    set or any ``task_runs`` row) carries shipped work and handoffs the LLM does
-    not see; re-decomposing it from its body re-implements the shipped feature.
-    A ``block_loop_detected`` escalation is a wait for a human, not a request
-    for a new spec. Either way the exit is ``hermes kanban promote`` / ``kanban_unblock`` (triage -> ready). [daveey]
-    """
-    from hermes_cli.kanban_lanes import gate_refusal
-    row = conn.execute("SELECT started_at FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if row is None or (held := (_containment.refusal(conn, task_id) or gate_refusal(conn, task_id))):
-        return held if row is not None else None
-    ran = row["started_at"] is not None or conn.execute(
-        "SELECT 1 FROM task_runs WHERE task_id = ? LIMIT 1", (task_id,),
-    ).fetchone() is not None
-    if ran:
-        return ("task has already run; decomposing it would redo its shipped work. "
-                f"Return it to work with `hermes kanban promote {task_id}` or kanban_unblock")
-    if conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'block_loop_detected' LIMIT 1",
-        (task_id,),
-    ).fetchone() is not None:
-        return ("task was escalated to triage by block-loop detection and is waiting for a human; "
-                f"return it to work with `hermes kanban promote {task_id}` or kanban_unblock")
-    return None
-
-
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
 ) -> bool:
-    """Update title/body/assignee (when given) and move ``triage -> todo`` in one txn; False when not in triage.
-    Lands in ``todo`` (not ``ready``) so parent gating still applies; the audit comment only when a field changed.
+    """Update title/body/assignee (when given) and move ``triage -> todo`` in one
+    txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
+    gating still applies; the audit comment is written only when a field changed.
     """
-    from hermes_cli.kanban_model_neutral import validate_text
-    validate_text(title, body)
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
-    from hermes_cli.kanban_gate_only import create_assignee
-    assignee = create_assignee(_canonical_assignee(assignee))  # promotion is not the gate: gate-only -> queue [daveey]
+    assignee = _canonical_assignee(assignee)
     with write_txn(conn):
         existing = conn.execute(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
@@ -3446,11 +3706,6 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
-        from hermes_cli.kanban_capabilities import validate_assignment
-        task = get_task(conn, task_id)
-        validate_assignment(assignee or task.assignee, requires=task.requires,
-                            workspace_kind=task.workspace_kind,
-                            workspace_path=task.workspace_path, skills=task.skills)
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
         changed_fields: list[str] = []
@@ -3490,18 +3745,58 @@ def specify_triage_task(
     return True
 
 
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+    """Archive a task; a *running* task's host-local worker is terminated.
+
+    Clearing ``worker_pid`` in the DB alone left the OS process running past its
+    own archive — it kept executing (and pushing work) against a task nothing
+    tracked anymore (#76196). Snapshot pid+claim inside the archive txn so the
+    kill is contingent on THIS caller winning the archive transition (a losing
+    concurrent archiver must never signal the pid); the kill itself runs after
+    commit — ``_poll_worker_exit`` can wait ~5 s and must not hold the write
+    lock. Post-release kill is safe here because ``archived`` is terminal: no
+    dispatcher can spawn a duplicate worker off the released claim. The
+    termination outcome lands as its own ``archive_worker_termination`` event so
+    the ``archived`` event stays atomic with the status flip.
+    """
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return False
+        was_running = row["status"] == "running"
+        prev_pid, prev_lock, prev_started = row["worker_pid"], row["claim_lock"], row["worker_started_at"]
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'archived', "
+            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status != 'archived'", (task_id,),
+        )
+        if cur.rowcount != 1:
+            return False
+        # Archived mid-run (dashboard): close the run so history isn't orphaned.
+        run_id = _end_run(
+            conn, task_id, outcome="reclaimed", status="reclaimed",
+            summary="task archived with run still active",
+        )
+        _append_event(conn, task_id, "archived", None, run_id=run_id)
+    if was_running:
+        termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
+        with write_txn(conn):
+            _append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
+    # ``archived`` parents no longer block children; promote them now.
+    recompute_ready(conn)
+    # Reap the workspace on archive too (never-completed tasks kept it forever).
+    _cleanup_workspace(conn, task_id)
+    return True
+
+
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
-    from hermes_cli.kanban_containment_connections import released_history_delete
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
-        if table == "task_events":
-            with released_history_delete(conn, task_id):
-                conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
-            continue
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
-    with contextlib.suppress(sqlite3.OperationalError):  # board predating condition wakes
-        conn.execute("DELETE FROM task_wake_checks WHERE task_id = ?", (task_id,))
 
 
 def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3526,63 +3821,89 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
+def schedule_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    expected_run_id: Optional[int] = None,
+) -> bool:
+    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
+    until ``unblock_task`` re-gates it."""
+    with write_txn(conn):
+        params: list[Any] = [task_id]
+        sql = """
+            UPDATE tasks
+               SET status       = 'scheduled',
+                   claim_lock   = NULL,
+                   claim_expires= NULL,
+                   worker_pid   = NULL
+             WHERE id = ?
+               AND status IN ('todo', 'ready', 'running', 'blocked')
+        """
+        if expected_run_id is not None:
+            sql += " AND current_run_id = ?"
+            params.append(int(expected_run_id))
+        if conn.execute(sql, params).rowcount != 1:
+            return False
+        run_id = _end_or_synthesize_run(
+            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
+        )
+        _append_event(conn, task_id, "scheduled", {"reason": reason}, run_id=run_id)
+        return True
+
+
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(conn: sqlite3.Connection, task_id: str, *, recovery_tail: bool = True,
-                         compact: bool = False) -> str:
-    """Everything a worker should read about its task: header, body, attachments, prior attempts,
-    done-parent handoffs, the assignee's recent work, comments. Lists are tail-capped and fields char-capped
-    (``_CTX_MAX_*``) so the prompt stays bounded. ``recovery_tail=False`` omits the transcript tail (a run
-    resumed after an owner restart carries the lost run's whole conversation instead). [daveey]"""
+def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
+    """Everything a worker should read about its task: header, body,
+    attachments, prior attempts, done-parent handoffs, the assignee's recent
+    work, comments. Lists are tail-capped and fields char-capped
+    (``_CTX_MAX_*``) so the prompt stays bounded on pathological boards."""
     task = get_task(conn, task_id)
     if not task:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import (
-        _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts, _ctx_release,
-        _ctx_role_history, _ctx_standing,
+        _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts,
+        _ctx_role_history,
     )
-    if compact:
-        from hermes_cli.kanban_worker_brief import render
-        return render(conn, task, recovery_tail=recovery_tail)
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
     lines: list[str] = []
-    _ctx_header(lines, task, conn=conn)
-    from hermes_cli.kanban_containment_authority import render_context
-    lines += [n for n in (render_context(conn, task_id),) if n]  # containment authority notice
-    _ctx_standing(lines, task, list_comments(conn, task_id))  # [daveey]
-    _ctx_release(lines, conn, task_id, now)  # the newest release mandate, above older stops [daveey]
-    from hermes_cli.kanban_continuation import render_checkpoint_context
-    checkpoint = render_checkpoint_context(conn, task_id)
-    if checkpoint:
-        lines.append(checkpoint)
-    from hermes_cli.kanban_wake_check import render_wake_context
-    lines += [w for w in (render_wake_context(conn, task_id),) if w]  # condition wake [daveey]
-    from hermes_cli.kanban_shared_blockers import render_blocker_context
-    try:
-        blockers = render_blocker_context(conn, task_id)
-    except Exception:  # advisory only; never break context assembly
-        _log.debug("shared blocker context failed for %s", task_id, exc_info=True)
-        blockers = ""
-    if blockers:
-        lines.append(blockers)
+    _ctx_header(lines, task)
     _ctx_attachments(lines, list_attachments(conn, task_id))
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
-    _ctx_comments(lines, conn, task_id, now)
-    from hermes_cli.kanban_worker_recovery import build_recovery_context
-    return "\n".join(lines).rstrip() + "\n" + (build_recovery_context(conn, task_id) if recovery_tail else "")
-
+    _ctx_comments(lines, list_comments(conn, task_id), now)
+    return "\n".join(lines).rstrip() + "\n"
 
 
 # --- Stats + SLA helpers ---
 
 def board_stats(conn: sqlite3.Connection) -> dict:
-    """Public board summary entry point."""
-    from hermes_cli.kanban_db_stats import board_stats as summarize
-    return summarize(conn)
+    """Per-status + per-assignee counts and the oldest ``ready`` age (staleness signal)."""
+    by_status: dict[str, int] = {}
+    for row in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM tasks "
+        "WHERE status != 'archived' GROUP BY status"
+    ):
+        by_status[row["status"]] = int(row["n"])
 
+    by_assignee = _counts_by_assignee(conn)
+
+    oldest_row = conn.execute(
+        "SELECT MIN(created_at) AS ts FROM tasks WHERE status = 'ready'"
+    ).fetchone()
+    now = int(time.time())
+    oldest_ready_age = (
+        (now - int(oldest_row["ts"]))
+        if oldest_row and oldest_row["ts"] is not None else None
+    )
+
+    return {
+        "by_status": by_status,
+        "by_assignee": by_assignee,
+        "oldest_ready_age_seconds": oldest_ready_age,
+        "now": now,
+    }
 
 
 def _counts_by_assignee(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
@@ -3649,13 +3970,18 @@ def _retention_seconds(older_than_seconds: int) -> int:
 
 
 def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600) -> int:
-    """Prune old done/archived events, retaining decomposition identity and carried origin intents until task deletion.
+    """Prune old done/archived events, retaining decomposition identity until task deletion.
 
     ``older_than_seconds=0`` means everything older than now; the CLI maps
     ``--event-retention-days 0`` to "disabled" before calling this.
     """
-    from hermes_cli.kanban_event_gc import gc_events as prune
-    return prune(conn, older_than_seconds=older_than_seconds)
+    cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
+    with write_txn(conn):
+        cur = conn.execute(
+            "DELETE FROM task_events WHERE created_at < ? AND kind != 'decomposed' AND task_id IN "
+            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))", (cutoff,),
+        )
+    return int(cur.rowcount or 0)
 
 
 def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[str] = None) -> int:
@@ -3828,15 +4154,6 @@ def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -
 
 
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---
-from hermes_cli.kanban_db_comment_ids import (
-    add_comment, agent_comment_ids, comment_id_before_run_start, delivered_comment_ids, own_comment_ids, writer_provenance)
-from hermes_cli.kanban_db_archive import archive_task
-from hermes_cli.kanban_db_list import list_task_rows, list_tasks
-from hermes_cli.kanban_db_schedule import schedule_task
-from hermes_cli.kanban_db_review_reopen import reopen_review_task
-from hermes_cli.kanban_db_edit import PriorityLowerRefused, PriorityRaisePacedRefused, edit_task, paced_raise_refusal
-from hermes_cli.kanban_reason_comment import Comment as ReasonComment, _awaiting_human_answer
-from hermes_cli.kanban_db_notify import _inherit_notify_subs, _owning_sub_clause
 from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
@@ -3858,8 +4175,6 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
-from hermes_cli.kanban_db_stale_claims import _stale_claim_kept
-from hermes_cli.kanban_db_heartbeat import heartbeat_claim
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

@@ -1,6 +1,5 @@
 import { mediaDisplayLabel, mediaMarkdownHref } from '@/lib/media'
 
-import { admitStreamText, type StreamSpan } from './stream-span'
 import type { ChatMessage, ChatMessagePart } from './types'
 
 export function textPart(text: string, timestamp?: number): ChatMessagePart {
@@ -303,8 +302,12 @@ export function mediaTagValues(text: string): string[] {
     })
 }
 
+/** A reply part with its MEDIA tags rendered; the raw text rides along as `mediaSource`,
+ *  as on a streamed part, so a later delta or a live row adopting it re-renders from the source. */
 export function assistantTextPart(text: string, timestamp?: number): ChatMessagePart {
-  return textPart(renderMediaTags(text), timestamp)
+  const rendered = renderMediaTags(text)
+
+  return rendered === text ? textPart(text, timestamp) : { ...textPart(rendered, timestamp), mediaSource: text }
 }
 
 export function partsText(parts: ChatMessagePart[]): string {
@@ -632,41 +635,71 @@ export function appendReasoningPart(parts: ChatMessagePart[], delta: string, tim
   return appendStreamPart(parts, 'reasoning', delta, timestamp).parts
 }
 
-export function appendAssistantTextPart(
+/**
+ * `delta` less what the tail part's adopted stored reply already shows, and the
+ * parts after that. A stamped delta is placed by its segment `offset`, so a
+ * chunk past one the reconnect lost is still recognised as covered; an
+ * unstamped one is matched against the covered raw text.
+ */
+function consumeStoredTail(
   parts: ChatMessagePart[],
   delta: string,
-  timestamp?: number,
-  span?: StreamSpan
-): ChatMessagePart[] {
+  offset?: number
+): { delta: string; parts: ChatMessagePart[] } {
   const tail = parts.at(-1)
-  const openTail = tail?.type === 'text' && tail.completedAt === undefined ? tail : undefined
 
-  // A stamped delta lands by offset: a chunk this part already holds (a
-  // replay, the resume snapshot it was cut into) adds only its unseen tail.
-  const admitted = span ? admitStreamText(openTail?.streamSpan, span, delta) : null
-  const text = admitted ? admitted.text : delta
+  if (tail?.type !== 'text' || !tail.storedTail) {
+    return { delta, parts }
+  }
 
-  if (!text) {
+  const { storedTail: covered, ...plain } = tail
+  const keep = (text: string) => [...parts.slice(0, -1), text ? { ...tail, storedTail: { ...covered, text } } : plain]
+
+  if (offset !== undefined) {
+    const left = covered.end - (offset + delta.length)
+
+    return {
+      delta: delta.slice(Math.max(0, covered.end - offset)),
+      parts: keep(left > 0 ? covered.text.slice(-left) : '')
+    }
+  }
+
+  const rest = covered.text.startsWith(delta) ? covered.text.slice(delta.length) : ''
+
+  // A delta that diverges from the stored reply is new text: it applies whole.
+  const unseen = covered.text.startsWith(delta)
+    ? ''
+    : delta.startsWith(covered.text)
+      ? delta.slice(covered.text.length)
+      : delta
+
+  return { delta: unseen, parts: keep(rest) }
+}
+
+export function appendAssistantTextPart(
+  streamParts: ChatMessagePart[],
+  streamDelta: string,
+  timestamp?: number,
+  offset?: number
+): ChatMessagePart[] {
+  const { delta, parts } = consumeStoredTail(streamParts, streamDelta, offset)
+
+  if (!delta) {
     return parts
   }
 
-  const { index, parts: next } = appendStreamPart(parts, 'text', text, timestamp)
-  const appended = next[index]
+  const { index, parts: next } = appendStreamPart(parts, 'text', delta, timestamp)
+  const part = next[index]
 
-  if (appended?.type !== 'text') {
+  if (part?.type !== 'text') {
     return next
   }
-
-  // Unstamped text after a claimed run breaks the claim that the part ends with it.
-  const { streamSpan: _unclaimed, ...unclaimedPart } = appended
-  const part = admitted ? { ...appended, streamSpan: admitted.span } : appended.streamSpan ? unclaimedPart : appended
-  next[index] = part
 
   // Re-render from the raw stream, never from the previous render: an unquoted
   // spaced path (`MEDIA:/tmp/AI Brain/report.pdf`) split across deltas would
   // otherwise settle on a card for `/tmp/AI` and keep the rest as prose (#96657).
   const previous = parts[index]
-  const source = `${previous?.type === 'text' ? (previous.mediaSource ?? previous.text) : ''}${text}`
+  const source = `${previous?.type === 'text' ? (previous.mediaSource ?? previous.text) : ''}${delta}`
 
   if (!source.includes('MEDIA:')) {
     return next

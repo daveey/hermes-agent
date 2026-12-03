@@ -18,13 +18,10 @@ import pytest
 
 from hermes_cli import _early_recovery as er
 from hermes_cli import update_cmd
-from hermes_cli.update_custody import GIT_NO_DETACH
 
 
 def _git(root: Path, *args: str) -> str:
-    # A fixture commit of 100+ loose objects makes git >= 2.54 fork a detached geometric repack that
-    # packs and deletes those loose files while the next `git clone` of the repo is still copying them.
-    return subprocess.run(["git", *GIT_NO_DETACH, "-C", str(root), *args], check=True, capture_output=True,
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
                           text=True, encoding="utf-8").stdout.strip()
 
 
@@ -214,7 +211,7 @@ def test_restore_never_touches_user_work_when_git_wrote_nothing(checkout, capsys
     # following the printed advice leaves a merge in progress, and edits git never wrote are theirs.
     stale = f"pid=0\npre={_git(root, 'rev-parse', 'HEAD')}\ntarget={b}\nstash=\n"
     marker.write_text(stale, encoding="utf-8", newline="")
-    merge = subprocess.run(["git", *GIT_NO_DETACH, "-C", str(root), "merge", "origin/main"],
+    merge = subprocess.run(["git", "-C", str(root), "merge", "origin/main"],
                            capture_output=True, text=True, encoding="utf-8", check=False)
     assert (root / ".git" / "MERGE_HEAD").exists(), merge.stdout + merge.stderr
     (root / "utils.py").write_text("OLD = 1  # resolved by hand\n", encoding="utf-8", newline="")
@@ -594,17 +591,14 @@ def test_an_empty_head_answer_keeps_the_marker(tmp_path, monkeypatch, capsys):
     stub = tmp_path / "silent-git"
     stub.write_text("", encoding="utf-8")
     monkeypatch.setattr(er, "_git_executable", lambda recorded="": str(stub))
-    from hermes_cli import update_custody
-
-    real_run = update_custody.run_git
+    real_run = subprocess.run
 
     def silent(argv, *args, **kwargs):  # every git call "succeeds" with no output
         if argv and argv[0] == str(stub):
             return subprocess.CompletedProcess(argv, 0, "", "")
         return real_run(argv, *args, **kwargs)
 
-    # Custody uses Popen on macOS; subprocess.run is not the shared boundary.
-    monkeypatch.setattr(update_custody, "run_git", silent)
+    monkeypatch.setattr(subprocess, "run", silent)
     assert er.restore_interrupted_pull(root) is False
     assert marker.exists(), "an empty `rev-parse HEAD` deleted the marker over a torn tree"
     assert "Could not read HEAD" in capsys.readouterr().err

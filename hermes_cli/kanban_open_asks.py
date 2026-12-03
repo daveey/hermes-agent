@@ -19,11 +19,15 @@ def card_is_open_human_ask(status: Any, block_kind: Any, human_request: Any) -> 
     dict or its stored JSON text; anything undecodable is not an ask."""
     if status not in BLOCKED_STATUSES:
         return False
-    # The status-independent leaf is shared with the annotation cache's board rows (``_board_rows`` stores this
-    # verdict beside the status and gates on status where it reads it), so there is one decode/validate path.
-    from hermes_cli.kanban_session_wait_rows import _stored_needs_human
+    import json
+    from hermes_cli.kanban_human_request import needs_human
 
-    return bool(_stored_needs_human(human_request, block_kind))
+    if isinstance(human_request, str):
+        try:
+            human_request = json.loads(human_request)
+        except ValueError:
+            return False
+    return bool(needs_human(human_request, kind=block_kind))
 
 
 def needs_you(card: dict) -> bool:

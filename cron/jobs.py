@@ -35,10 +35,14 @@ from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedule_knobs
+from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_normalize import (
+    _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+)
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, store_health
+from cron import extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -426,15 +430,6 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
 # update could leak ``../escape``/absolute/nested values into output writes/deletes.
 _IMMUTABLE_JOB_FIELDS = frozenset({"id"})
-# With the authored fields (cron/job_definition.py), the operator edits update_job stamps as
-# ``edited_at``: pause, resume and run-now all rewrite these.
-_LIFECYCLE_EDIT_FIELDS = frozenset({"enabled", "state", "next_run_at"})
-
-
-def stamp_edited(job: dict[str, Any]) -> None:
-    """Record an operator edit (cron/restart_rerun.py: an attempt cut off by a restart is not
-    rerun over an edit, pause, resume, re-arm or run-now made since it was claimed)."""
-    job["edited_at"] = _hermes_now().isoformat()
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -1686,23 +1681,6 @@ def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
     return str(resolved)
 
 
-def _normalize_job_optional_text(
-    value: Any, *, strip_trailing_slash: bool = False
-) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    return (value.strip().rstrip("/") if strip_trailing_slash else value.strip()) or None
-
-
-def _normalize_base_url(value: Any) -> Optional[str]:
-    return _normalize_job_optional_text(value, strip_trailing_slash=True)
-
-
-def _normalize_str_list(items: Any) -> Optional[list[str]]:
-    """Non-blank stripped items of *items*, or None when nothing remains."""
-    return [str(j).strip() for j in items if str(j).strip()] or None
-
-
 def _normalize_enabled_toolsets(value: Any) -> Optional[list[str]]:
     """Per-job toolset allowlist. An explicitly-set EMPTY list means 'nothing allowed' and must
     persist as [] — normalizing it to None would read back as 'no restriction' (#82010). Absent
@@ -1712,22 +1690,6 @@ def _normalize_enabled_toolsets(value: Any) -> Optional[list[str]]:
     if not isinstance(value, list):
         raise ValueError("enabled_toolsets must be a list of toolset names (or [] for none).")
     return [str(j).strip() for j in value if str(j).strip()]
-
-
-def _normalize_context_from(value: Any) -> Optional[list[str]]:
-    """Accept a job id or a list of ids; anything else is None."""
-    if isinstance(value, str):
-        value = [value]
-    return _normalize_str_list(value) if isinstance(value, list) else None
-
-
-def _normalize_failure_deliver(value: Any) -> Optional[str]:
-    """failure_deliver shares deliver's value grammar; flatten str/list like the tool layer's
-    _normalize_deliver_param for direct create_job callers. Semantic validation happens at
-    resolution time via the shared deliver path."""
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(p).strip() for p in value if str(p).strip()) or None
-    return _normalize_job_optional_text(value)
 
 
 def _normalize_reasoning_effort(value: Any) -> Optional[str]:
@@ -1753,13 +1715,6 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
-def _normalize_catch_up(value: Any) -> Optional[bool]:
-    """``catch_up``: True runs one catch-up for missed slots, False skips them, None = default."""
-    if value is None or isinstance(value, bool):
-        return value
-    raise ValueError("catch_up must be true, false, or null (use the default).")
-
-
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1776,6 +1731,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "wrap_response": normalize_wrap_response,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1790,6 +1746,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "wrap_response": normalize_wrap_response,
 }
 
 
@@ -1842,9 +1799,9 @@ def create_job(
     paused_reason: Optional[str] = None,
     pinned: bool = False,
     interpreter: Optional[str] = None,
-    owner_session_id: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
+    wrap_response: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1857,8 +1814,7 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). owner_session_id: the session that created the job (persisted only
-    when set); the desktop sidebar marks that session periodic. [daveey]"""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1948,9 +1904,8 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
-        ("owner_session_id", (owner_session_id or "").strip() or None),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
-        ("catch_up", f["catch_up"]),
+        ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
     ):
         if value is not None:
             job[key] = value
@@ -1996,42 +1951,16 @@ def resolve_job_ref(ref: str) -> Optional[dict[str, Any]]:
     return _normalize_job_record(name_matches[0])
 
 
-_LIST_MEMO: dict[Path, tuple[tuple[int, int, int], list[dict[str, Any]]]] = {}
-_LIST_MEMO_LOCK = threading.Lock()
-
-
-def _listed_records() -> list[dict[str, Any]]:
-    """Normalized jobs, memoized on the jobs file's (mtime_ns, size, ino): a Desktop cron poll re-parsed
-    jobs.json (and re-ran ensure_dirs) per profile on every read (t_01a1d59ed9eb75fe). A write renames a new
-    file in (new ino), so it is picked up by the next call. Only a read no write raced is remembered. P1 pass
-    ``cron.list_jobs``: a skip is a memo hit. [daveey]"""
-    from hermes_cli import loop_accounting as la
-    jobs_file = _current_cron_store().jobs_file
-    stamp = _jobs_file_stamp(jobs_file)
-    with _LIST_MEMO_LOCK:
-        hit = _LIST_MEMO.get(jobs_file)
-    with la.pass_("cron.list_jobs") as p:
-        if stamp is not None and hit is not None and hit[0] == stamp:
-            p.skip()
-            _record_load_stamp(stamp)
-            return copy.deepcopy(hit[1])
-        p.change()
-        jobs = [_normalize_job_record(j) for j in load_jobs()]
-        if stamp is not None and _jobs_file_stamp(jobs_file) == stamp:
-            with _LIST_MEMO_LOCK:
-                _LIST_MEMO[jobs_file] = (stamp, copy.deepcopy(jobs))
-        return jobs
-
-
 def list_jobs(include_disabled: bool = False) -> list[dict[str, Any]]:
     """List all jobs, optionally including disabled ones."""
-    jobs = _listed_records()
+    jobs = [_normalize_job_record(j) for j in load_jobs()]
     if not include_disabled:
         jobs = [j for j in jobs if j.get("enabled", True)]
     try:
-        from cron.executions import listed_executions
+        from cron.executions import latest_executions, live_executions
 
-        latest, live = listed_executions([job.get("id", "") for job in jobs])
+        ids = [job.get("id", "") for job in jobs]
+        latest, live = latest_executions(ids), live_executions(ids)
     except Exception:
         latest, live = {}, {}
     for job in jobs:
@@ -2200,10 +2129,6 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
             # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
             updated.pop("pending_slot", None)
-        from cron.job_definition import JOB_DEFINITION_FIELDS
-
-        if (JOB_DEFINITION_FIELDS | _LIFECYCLE_EDIT_FIELDS).intersection(updates):
-            stamp_edited(updated)
         _fill_missing_next_run(updated)
         _reject_terminal_activation(job, updated, job_id)
         jobs[i] = updated
@@ -2214,10 +2139,19 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
 
 
 def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """Pause a job without deleting it. Accepts a job ID or name."""
+    """Pause a job without deleting it. Accepts a job ID or name.
+
+    A job that has finished has nothing to pause. Saying so here keeps the caller from the
+    terminal-activation guard in ``update_job``, whose message is about resuming and which a
+    surface that does not expect it turned into a 500.
+    """
     job = resolve_job_ref(job_id)
     if not job:
         return None
+    if is_terminal_job(job) and not _is_recoverable_error_job(job):
+        raise ValueError(
+            f"Cannot pause '{job.get('name', job['id'])}': it has finished and has no scheduled "
+            "runs left.")
     return update_job(job["id"], {
         "enabled": False,
         "state": "paused",
@@ -2340,7 +2274,6 @@ def rearm_oneshot(job_id: str, run_at: Any) -> Optional[dict[str, Any]]:
             repeat=repeat, run_claim=None, fire_claim=None)
         _activate_job_record(job)
         job["next_run_at"] = next_run_at
-        stamp_edited(job)
         save_jobs(jobs)
         return _normalize_job_record(job)
 
@@ -2426,66 +2359,35 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     clears it."""
     def apply(jobs, _i, job):
         job["last_fire_error"] = {
-            "at": _hermes_now().isoformat(), "detail": str(detail or "")[:500]}
+            "at": _hermes_now().isoformat(), "detail": jobs_error_text.sanitize_persisted_error(str(detail or ""))[:500]}
         save_jobs(jobs)
         return True
 
     return _with_job(job_id, apply, False)
 
 
-# Failure kinds that never reached the agent: a later gate tick may clear a streak made only of them.
-_PRE_AGENT_ERROR_KINDS = ("fire", "gate")
-# ``last_failure.kind`` of a run its owner gateway's shutdown/restart stopped (shutdown_interrupted).
-LIFECYCLE_INTERRUPT_KIND = "lifecycle_interrupt"
-
-
 def _record_run_outcome(
     job: dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
-    status: Optional[str], now: str, *, agent_skipped: bool = False, fire_error: bool = False,
-    gate_error: bool = False, shutdown_interrupted: bool = False,
+    status: Optional[str], now: str,
 ) -> None:
-    """Stamp one completed run onto *job*: status fields, failure streak, alert markers, claims.
-
-    ``last_error_kind`` says what the current failure streak is made of: ``"fire"`` while every
-    failure in it was a fire that never reached the agent (*fire_error*: the owner refused or could
-    not be reached before admission), ``"gate"`` once a pre-agent gate failed in it (*gate_error*:
-    monitor source, unparseable config) and every other failure was a fire, ``"agent"`` once any
-    failure in it is the agent's own. A gate tick clears a fire/gate streak. [daveey]"""
+    """Stamp one completed run onto *job*: status fields, failure streak, alert markers, claims."""
     job["last_run_at"] = now
     job.pop("manual_run_at", None)
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
     job.pop("manual_run_prompt", None)
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
+    job["last_status"] = status or (
+        "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
     cancelled = status == "cancelled"  # an operator stop is not a failure
-    # Gated ticks keep the last real verdict, except an infra-only failure streak.
-    keep_verdict = agent_skipped and success and job.get("last_status") is not None
-    if keep_verdict and job.get("last_error_kind") in _PRE_AGENT_ERROR_KINDS:
-        keep_verdict = False
-    if not keep_verdict:
-        job["last_status"] = status or (
-            "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
-        job["last_error"] = None if success or cancelled else error
-    if keep_verdict:
-        job.pop("last_fire_error", None)
-    elif success:
+    job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
+    if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
         job.pop("preflight_alerted", None)
         job.pop("last_fire_error", None)
         job["failure_streak"] = 0
-        job.pop("last_error_kind", None)
-    elif shutdown_interrupted:
-        # Preserve diagnostic evidence without blaming the job for its owner's shutdown. The typed
-        # ``kind`` lets consumers tell this apart without matching the prose detail.
-        job["last_failure"] = {"at": now, "detail": error or (status or "run failed"),
-                               "kind": LIFECYCLE_INTERRUPT_KIND}
     elif not cancelled:
-        prior = job.get("last_error_kind") if int(job.get("failure_streak") or 0) else None
-        if not (fire_error or gate_error) or prior not in (None, *_PRE_AGENT_ERROR_KINDS):
-            job["last_error_kind"] = "agent"
-        else:
-            job["last_error_kind"] = "gate" if gate_error or prior == "gate" else "fire"
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
@@ -2494,13 +2396,8 @@ def _record_run_outcome(
         # a monitor sampling jobs.json then sees a permanently green job. last_failure
         # survives success (latest failure wins); the recency window is the consumer's
         # call. Delivery failures keep their own sticky last_delivery_error.
-        job["last_failure"] = {"at": now, "detail": error or (status or "run failed")}
-    if not keep_verdict:
-        job["last_delivery_error"] = delivery_error
-    if not shutdown_interrupted:
-        # A run reached a real outcome: a restart rerun is settled (cron/restart_rerun.py), so a
-        # later interruption may be rescheduled again. A shutdown stop settles nothing.
-        job.pop("restart_rerun", None)
+        job["last_failure"] = {"at": now, "detail": jobs_error_text.sanitize_persisted_error(error) or (status or "run failed")}
+    job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
     job["fire_claim"] = None
     job.pop("pending_slot", None)
@@ -2570,14 +2467,10 @@ def mark_job_run(
     expected_fire_owner: Optional[str] = None,
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
+    storage_busy: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
-    quota_hold_route: Optional[dict[str, str]] = None,
-    agent_skipped: bool = False,
-    fire_error: bool = False,
-    gate_error: bool = False,
-    shutdown_interrupted: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2588,34 +2481,18 @@ def mark_job_run(
     explicit ``status`` (e.g. "blocked_config") overrides the derived value. False when the fence
     can't be taken, the job is missing, or ``expected_fire_owner`` no longer holds the fire claim.
 
-    ``model_unreachable``: this failed run never reached the model (transient network/DNS error,
-    zero API calls). Recurring jobs then get a bounded automatic re-run — ``next_run_at`` is pulled
-    earlier per ``cron.unreachable_retry.RETRY_DELAYS_SECONDS`` — instead of waiting a full period
-    (Cowork-style; see cron/unreachable_retry.py). ``ladder_rung``: this run IS one of those
-    re-runs (``is_retry_run``); its occurrence already counted, so ``repeat.completed`` is not
-    bumped again.
+    ``model_unreachable`` / ``storage_busy``: this failed run is proven pre-tool (the model was
+    never reached, or session storage stayed locked before any tool ran). Recurring jobs then
+    get a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
+    cron/unreachable_retry.py — instead of waiting a full period. ``ladder_rung``: this run IS
+    one of those re-runs (``is_retry_run``); its occurrence already counted, so
+    ``repeat.completed`` is not bumped again.
 
     ``quota_hold_seconds``: the provider said it stays closed for this long (a quota 429 with
     ``retry after <N>s``). Recurring jobs are parked through the window instead of re-firing into
     it on every tick. ``recover_consumed_fire`` lets a scheduled sparse cron recover its
     consumed fire when the provider reopens; manual runs retain the natural schedule
-    (cron/quota_hold.py, #89376). ``quota_hold_route`` ({provider, model} of the refusing route)
-    is stamped on the hold so the due scan can release it once that pool serves again.
-
-    ``agent_skipped``: a gate (``wakeAgent=false`` script, unchanged monitor) suppressed the agent,
-    so this successful tick is not evidence of agent health. ``last_status``, ``last_error``,
-    ``failure_streak`` and ``preflight_alerted`` keep the last real run's values, unless every
-    failure in the streak was a *fire_error* or *gate_error*: then the tick heals the job like a
-    success.
-
-    ``fire_error``: this failed run never reached the agent (the owner gateway refused or could not
-    be reached before admission); booked as ``last_error_kind = "fire"``. [daveey]
-
-    ``gate_error``: this failed run stopped at a pre-agent gate (monitor source failure,
-    unparseable config); booked as ``last_error_kind = "gate"``. [daveey]
-
-    ``shutdown_interrupted``: the gateway stopped this execution; preserve its error evidence
-    without changing ``failure_streak`` or ``last_error_kind``. [daveey]
+    (cron/quota_hold.py, #89376).
     """
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
@@ -2630,9 +2507,7 @@ def mark_job_run(
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
-        _record_run_outcome(job, success, error, delivery_error, status, now,
-                            agent_skipped=agent_skipped, fire_error=fire_error,
-                            gate_error=gate_error, shutdown_interrupted=shutdown_interrupted)
+        _record_run_outcome(job, success, error, delivery_error, status, now)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
             from cron.scheduler_authority import replayable_completions as live
@@ -2644,16 +2519,18 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and model_unreachable and not is_terminal_job(job):
-            plan_retry(job)
+        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
+            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
-            # Any run that reached the model (either outcome) resets the re-run ladder.
+            # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
         if not success and quota_hold_seconds and not is_terminal_job(job):
-            quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire,
-                                 route=quota_hold_route)
+            quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        # A run rewrites all jobs, including legacy failure stamps on idle siblings.
+        for stored_job in jobs:
+            jobs_error_text.scrub_retained_stamps(stored_job)
         save_jobs(jobs)
         return True
 
@@ -2689,9 +2566,6 @@ def claim_dispatch(job_id: str) -> bool:
         completed = repeat.get("completed", 0)
         label = job.get("name", job.get("id", "?"))
         if completed >= times:
-            from cron.scheduler_authority import admission_holds
-            if admission_holds(job, logger):
-                return False  # settlement owns the record; no dispatch and no retirement
             if job.get("last_run_at") is not None:
                 # A prior run completed normally (mark_job_run raced this tick). Retain the terminal
                 # record, as mark_job_run's repeat-limit branch does, instead of deleting the
@@ -2729,15 +2603,10 @@ def claim_dispatch(job_id: str) -> bool:
 
 
 def _refresh_claim(jobs: list[dict[str, Any]], claim: Any, expected_owner: str) -> bool:
-    """Compare-and-refresh a claim's ``at`` stamp; False unless *expected_owner* still holds it.
-
-    Also stamps ``runner``, the process refreshing it: a restart-safe external worker runs the fire
-    under its claiming gateway's ``by`` and outlives that gateway, so liveness must see the runner
-    too (``_claim_owner_is_dead``) or the next gateway's tick re-fires the job over the live run."""
+    """Compare-and-refresh a claim's ``at`` stamp; False unless *expected_owner* still holds it."""
     if not isinstance(claim, dict) or claim.get("by") != expected_owner:
         return False
     claim["at"] = _hermes_now().isoformat()
-    claim["runner"] = _machine_id()
     save_jobs(jobs)
     return True
 
@@ -2833,7 +2702,7 @@ def _machine_id() -> str:
 
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
-    manual: bool = False, return_job: bool = False,
+    manual: bool = False, return_job: bool = False, occurrence: Optional[str] = None,
 ) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
@@ -2843,7 +2712,7 @@ def claim_job_for_fire(
     resume: no occurrence stamp, so the still-pending ``next_run_at`` slot is not skipped. Lose if a claim younger than
     ``claim_ttl_seconds`` exists (the TTL lets another fire reclaim after a crash; mark_job_run
     clears the claim). Otherwise stamp ``fire_claim`` and, for recurring jobs, advance
-    ``next_run_at`` so a stale re-delivery cannot re-fire."""
+    ``next_run_at``; a re-delivery naming a slot a run already took (``occurrence``) loses too."""
     def apply(jobs, _i, job):
         if is_terminal_job(job) and not _is_recoverable_error_job(job):
             return False
@@ -2854,28 +2723,25 @@ def claim_job_for_fire(
         now = _hermes_now()
         if _claim_is_live(job.get("fire_claim"), now, claim_ttl_seconds):
             return False  # someone holds a fresh claim
-        from cron.occurrences import completed_occurrence, scheduled_instant
+        from cron.occurrences import completed_occurrence, redelivered_occurrence_taken, scheduled_instant
 
         # ``manual`` (an off-tick run-now) must NOT stamp an occurrence identity: outside a
         # scheduler tick ``next_run_at`` is the NEXT occurrence, not the one being run, so
         # stamping it would make completed_occurrence() skip that slot when it arrives.
         manual_fire = force or manual or job.get("manual_run_at") == job.get("next_run_at")
         instant = None if manual_fire else scheduled_instant(job.get("next_run_at"))
-        # A scheduled tick only ever fires when now >= next_run_at
-        # (_evaluate_due_job returns False while the stored occurrence is still
-        # in the future), so a claim arriving BEFORE the stored next occurrence
-        # cannot be the tick that owns it — it is a manual / dashboard / webhook
-        # fire and must stay occurrence-free. Binding it would make run_one_job
-        # stamp that FUTURE instant completed in the ledger: later manual fires
-        # are then refused ("Job is already being fired by the scheduler") and
-        # the scheduled tick dedupe-skips its real delivery (2026-09-08 live:
-        # a manual run at 19:53 consumed the next day's 19:00 occurrence).
-        # A claim within FIRE_CLAIM_SKEW_SECONDS of the slot is the fire for that slot
-        # (provider clock skew); dropping its identity would leave the slot unrecorded, so
-        # mark_job_run recomputes the same cron slot and the misfire backstop runs it twice.
+        # A tick only fires when now >= next_run_at (_evaluate_due_job), so a claim BEFORE the stored
+        # occurrence is a manual / dashboard / webhook fire and stays occurrence-free. Binding it would
+        # make run_one_job stamp that FUTURE instant completed: later manual fires are refused ("Job is
+        # already being fired by the scheduler") and the tick dedupe-skips its real delivery (2026-09-08
+        # live: a manual run at 19:53 consumed the next day's 19:00 occurrence). A claim within
+        # FIRE_CLAIM_SKEW_SECONDS of the slot is the fire for that slot (provider clock skew); dropping
+        # its identity leaves the slot unrecorded and the misfire backstop runs it twice.
         if (instant is not None
                 and datetime.fromisoformat(instant) - now >= timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)):
             instant = None
+        if not manual_fire and redelivered_occurrence_taken(job, occurrence, instant):
+            return False
         if instant and completed_occurrence(job, instant):
             if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
                 nxt = compute_next_run(
@@ -3181,23 +3047,6 @@ def _rearm_stale_error_recurring(d: _DueJob) -> datetime:
     return recovered_next_dt
 
 
-def _release_recovered_quota_hold(d: _DueJob) -> bool:
-    """A cron job parked by a quota hold whose refusing pool is serving again moves to its next
-    natural occurrence (never "now"); True when released, so this tick does not fire it."""
-    if not d.job.get("quota_hold_until"):
-        return False
-    from cron.quota_hold import clear_state, release_if_serving
-
-    natural_next = d.recompute_next()
-    if not release_if_serving(d.job, d.scan.now, natural_next):
-        return False
-    rj = d.scan.find(d.job["id"])
-    if rj is not None:
-        clear_state(rj)
-    d.scan.persist(d.job["id"], next_run_at=natural_next)
-    return True
-
-
 def _reanchor_stale_cron(d: _DueJob) -> bool:
     """Stale-schedule guard for a due cron instant; True when re-anchored without firing.
 
@@ -3247,9 +3096,6 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
     completed = repeat.get("completed", 0)
     if times is None or times <= 0 or completed < times:
         return False
-    from cron.scheduler_authority import admission_holds
-    if admission_holds(job, logger):
-        return True  # a dead firer can still have a canonical receipt awaiting reconciliation
     name = job.get("name", job.get("id", "?"))
     # A live run must never have its job record deleted underneath it (#62002): a run that outlives the
     # run_claim TTL (stream stall, laptop asleep mid-run) satisfies the same completed >= times +
@@ -3347,15 +3193,10 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # misfire on it — skip it entirely.
     if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
         return False
-    if kind == "cron" and not manual_run and _release_recovered_quota_hold(d):
-        return False
     d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now):
         return False
-    from cron.restart_rerun import hold_for_wake, pending_rerun
-    if hold_for_wake(job, scan):  # [daveey] a restart rerun never fires into a DarkWake
-        return False
-    rerun = pending_rerun(job)  # [daveey] a held one-shot rerun is redone work, never "missed"
+
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
     job["_scheduled_instant"] = None if manual_run else scheduled_instant(job.get("next_run_at"))
 
@@ -3367,15 +3208,14 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if not manual_run and recurring and fast_forward_missed_recurring(d, grace):
         return False
     if kind == "once":
-        from cron.planned_pause import covers
-        if (not covers(job) and not rerun and retire_expired_oneshot(d)) or _oneshot_dispatch_limit_reached(job, scan):
+        if retire_expired_oneshot(d) or _oneshot_dispatch_limit_reached(job, scan):
             return False
         # Durably claim the one-shot for the DURATION of its run: a second scheduler process on the
         # same HERMES_HOME must not re-dispatch it while in flight, and advancing next_run_at by a
         # fixed window is not enough for a run that outlives a tick. The other process sees the
         # fresh claim and skips; mark_job_run() clears it. The TTL only covers a tick that DIES.
         claim = {"at": now.isoformat(), "by": _machine_id()}
-        if not covers(job) and _elapsed_seconds(now, d.next_run_dt) > ONESHOT_GRACE_SECONDS:
+        if _elapsed_seconds(now, d.next_run_dt) > ONESHOT_GRACE_SECONDS:  # only an outage lets it through
             claim["outage"] = True
         job["run_claim"] = claim
         scan.persist(job["id"], run_claim=claim)
@@ -3408,11 +3248,6 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
     raw_jobs = load_jobs()
     scan = _DueScan(raw_jobs, _hermes_now())
     scan.needs_save = _normalize_due_scan_records(raw_jobs)
-    from cron import planned_pause
-    recovered_pause = planned_pause.recover(raw_jobs, scan.now)
-    if recovered_pause is None:
-        return []  # the interval must be durable before any covered slot can be retired
-    scan.needs_save |= recovered_pause[0]
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
@@ -3450,7 +3285,6 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
             return due
     # Only now is a skipped one-shot claimed or durably due on disk: normal grace applies again.
     store_health.end_recovery_window(_current_cron_store().cron_dir)
-    planned_pause.finish_recovery(recovered_pause[1])
     for emit in scan.on_saved:
         emit()
     return due

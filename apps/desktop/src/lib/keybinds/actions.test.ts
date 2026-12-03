@@ -28,11 +28,11 @@ describe('KEYBIND_ACTIONS', () => {
     expect(missing).toEqual([])
   })
 
-  it('keeps session archive registered and bound to ⌘⇧A by default', () => {
+  it('keeps session archive registered and unbound by default', () => {
     const action = keybindAction('session.archive')
 
-    expect(action).toMatchObject({ category: 'session', defaults: ['mod+shift+a'] })
-    expect(defaultBindings()['session.archive']).toEqual(['mod+shift+a'])
+    expect(action).toMatchObject({ category: 'session', defaults: [] })
+    expect(defaultBindings()['session.archive']).toEqual([])
     expect(en.keybinds.actions['session.archive']).toBe('Archive current session')
     expect(KEYBIND_ACTIONS.filter(candidate => candidate.id === 'session.archive')).toHaveLength(1)
   })
@@ -133,13 +133,5 @@ describe('view.tabSlot.N layers over profile.switch.N on ⌘1…⌘9 (#92569)', 
 
     expect(firstTabSlot).toBeGreaterThanOrEqual(0)
     expect(firstProfileSwitch).toBeGreaterThan(firstTabSlot)
-  })
-
-  it('fork: ⌘R is session.resume, ⇧⌘R is app.reloadAll, both work from the composer', () => {
-    expect(KEYBIND_ACTIONS.filter(a => a.defaults.includes('mod+r')).map(a => a.id)).toEqual(['session.resume'])
-    expect(keybindActionAllowedInEditableTarget('session.resume', 'mod+r')).toBe(true)
-    expect(KEYBIND_ACTIONS.filter(a => a.defaults.includes('mod+shift+r')).map(a => a.id)).toEqual(['app.reloadAll'])
-    expect(keybindActionAllowedInEditableTarget('app.reloadAll', 'mod+shift+r')).toBe(true)
-    expect(KEYBIND_ACTIONS.filter(a => a.defaults.includes('mod+alt+r'))).toEqual([])
   })
 })

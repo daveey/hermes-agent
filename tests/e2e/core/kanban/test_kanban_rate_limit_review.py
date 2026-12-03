@@ -1,5 +1,7 @@
 """A rate-limited implementer run must stay a neutral, once-billed requeue — and must not strand the
-card's later review handoff (#119070).
+card's later review handoff (#119070 — the stale ``last_failure_error`` stamp
+used to park the review spawn as ``blocker_auth``; the guard now judges the
+latest run's own ``error``).
 
 Real processes end to end: every tick is a real ``hermes kanban dispatch`` process, every worker a
 real ``hermes chat -q`` process spawned by it, talking to the recording fake provider (the only
@@ -10,8 +12,7 @@ review lane preloads that skill into the worker it spawns, so only a reviewer's 
 Flow under test (``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS=0``, ``agent.api_max_retries: 1``):
 
 1. tick: implementer spawned; the provider answers HTTP 429; the worker exits 75.
-2. tick: the dead worker is reaped as ``rate_limited`` (no failure tick); once the provider's
-   Retry-After expires it is respawned. The retry
+2. tick: the dead worker is reaped as ``rate_limited`` (no failure tick) and respawned; the retry
    calls ``kanban_request_review`` -> the card moves to ``review``.
 3. tick: the review lane must spawn the reviewer, which approves (``kanban_complete``) -> ``done``.
 
@@ -30,7 +31,6 @@ from typing import Any
 
 import pytest
 
-from tests.e2e.core._pending_fixes import known_gate
 from tests.e2e.core.kanban._helpers import Board
 from tests.fakes.fake_llm_provider import Error, FakeLLMServer, Text, ToolCall
 
@@ -45,22 +45,8 @@ pytestmark = [
 # with a marker in the scratch home tells a reviewer's prompt apart without reading prompt wording.
 REVIEW_SKILL = "sdlc-review"
 REVIEW_MARK = "E2E_REVIEW_LANE_SKILL_5d21c9"
-REVIEW_MODEL = "fake-model"  # independence is a separate execution, not a model name
 RATE_LIMIT_EXIT_CODE = 75  # KANBAN_RATE_LIMIT_EXIT_CODE — documented worker exit contract
-MAX_TICKS = 6  # includes a possible provider-quota hold before retrying
-RETRY_AFTER_SECONDS = 1
-
-# Scenario -> (pattern, reason) for ``known_gate``; it only matches ``ReviewerNeverSpawned``.
-KNOWN: dict[str, tuple[str, str]] = {
-    "rate_limited_then_review": (
-        r"reviewer attempts=0, respawn_guarded=\[[^\]]*'blocker_auth'",
-        "#119070 stale rate-limit stamp parks the review handoff as blocker_auth"),
-}
-
-
-class ReviewerNeverSpawned(AssertionError):
-    """The card reached ``review`` but the review lane never started a reviewer (#119070); the only
-    type ``known_gate`` accepts here."""
+MAX_TICKS = 6  # a healthy rate-limited card is done on tick 3; the rest prove "forever"
 
 
 # fake provider -----------------------------------------------------------------------------------
@@ -99,7 +85,6 @@ class TwoRoleModel:
         body = rec["body"]
         msgs = body.get("messages", [])
         role = "review" if REVIEW_MARK in json.dumps(msgs) else "impl"
-        assert body.get("model") == (REVIEW_MODEL if role == "review" else "fake-model")
         with self._lock:
             last = self.attempts[-1] if self.attempts else None
             if last is None or (last.tick, last.role) != (self.tick, role):
@@ -117,14 +102,8 @@ class TwoRoleModel:
             return ToolCall("kanban_complete", {"summary": "review: approved"})
         impl_no = sum(1 for a in self.attempts if a.role == "impl")
         if impl_no <= self.rate_limited_attempts:
-            # A zero/expired hint correctly falls back to the real pool's default cooldown.
-            # Give the server a short future reset so the next process tick can retry.
-            return Error(status=429, message="Rate limit exceeded: quota for this key",
-                         retry_after=RETRY_AFTER_SECONDS)
-        return ToolCall("kanban_request_review", {
-            "summary": "implementation ready for review",
-            "metadata": {"review_model": "class:deep"},
-        })
+            return Error(status=429, message="Rate limit exceeded: quota for this key", retry_after=0)
+        return ToolCall("kanban_request_review", {"summary": "implementation ready for review"})
 
     def by_role(self, role: str) -> list[Attempt]:
         return [a for a in self.attempts if a.role == role]
@@ -174,10 +153,6 @@ def drive(board: Board, tid: str, model: TwoRoleModel, max_ticks: int = MAX_TICK
         })
         if t["status"] == "done":
             break
-        if ticks[-1]["guarded"] == ["subscription_quota_reset"]:
-            # A real provider wall is independent of the zero dispatcher cooldown. Do not burn
-            # every bounded driver tick while that wall is still active on a fast runner.
-            threading.Event().wait(RETRY_AFTER_SECONDS)
     return ticks
 
 
@@ -218,17 +193,13 @@ def test_rate_limited_attempt_is_billed_once_and_requeued_without_a_failure(rate
     assert b.task(tid)["consecutive_failures"] == 0, diag
     for kind in ("crashed", "gave_up", "blocked", "protocol_violation"):
         assert not b.events(tid, kind), f"{kind} event on a rate-limited card\n{diag}"
-    # Dispatcher cooldown is zero, but the real credential pool must still honor Retry-After.
-    # Fast CI process startup can reach a tick before that independent one-second wall expires.
-    retry_tick = f.model.by_role("impl")[1].tick
-    assert f.ticks[0]["spawned"] == 1, diag
-    assert all(t["spawned"] == 0 and t["guarded"] == ["subscription_quota_reset"]
-               for t in f.ticks[1:retry_tick - 1]), diag
+    # Cooldown is 0: the reap and the respawn happen on the SAME tick right after the 429 worker died.
+    assert [t["spawned"] for t in f.ticks[:2]] == [1, 1], diag
     # Provider-side billing: the 429 attempt is ONE request (api_max_retries: 1, no retry loop and
     # no fallback re-send); the retry opens with the handoff call and at most one closing turn.
     impl = f.model.by_role("impl")
     assert [(a.tick, a.requests, a.answers) for a in impl[:1]] == [(1, 1, ["Error"])], diag
-    assert [a.tick for a in impl] == [1, retry_tick] and one_terminal_turn(impl[1], "kanban_request_review"), diag
+    assert [a.tick for a in impl] == [1, 2] and one_terminal_turn(impl[1], "kanban_request_review"), diag
     assert len(runs) - 2 == len(f.model.by_role("review")), diag
 
 
@@ -239,11 +210,6 @@ def test_clean_handoff_spawns_the_reviewer_on_the_next_tick(tmp_path: Path) -> N
     b, tid, diag = f.board, f.tid, f.diag()
     assert b.task(tid)["status"] == "done", diag
     assert f.run_outcomes() == ["review_requested", "completed"], diag
-    tiers = [e["payload"] for e in b.events(tid, "model_tier")]
-    assert [(t["model"], t["provider"]) for t in tiers] == [
-        ("class:standard", "auto"), (REVIEW_MODEL, "custom")], diag
-    owners = b.events(tid, "owner_admitted")
-    assert len(owners) == 2 and len({e["payload"]["session_id"] for e in owners}) == 2, diag
     assert [t["spawned"] for t in f.ticks] == [1, 1], diag
     assert not any(t["guarded"] for t in f.ticks), diag
     assert [(a.role, a.tick) for a in f.model.attempts] == [("impl", 1), ("review", 2)], diag
@@ -252,8 +218,7 @@ def test_clean_handoff_spawns_the_reviewer_on_the_next_tick(tmp_path: Path) -> N
     assert b.task(tid)["consecutive_failures"] == 0, diag
 
 
-@pytest.mark.parametrize("scenario", ["rate_limited_then_review"])
-def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow: Flow, scenario: str) -> None:
+def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow: Flow) -> None:
     f = rate_limited_flow
     b, tid, diag = f.board, f.tid, f.diag()
     # Precondition (harness, stays red if broken): the card really got to the review lane via a
@@ -261,16 +226,10 @@ def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow
     assert f.run_outcomes()[:2] == ["rate_limited", "review_requested"], diag
     reviewers = f.model.by_role("review")
     guarded = [g for t in f.ticks for g in t["guarded"]]
-    with known_gate(KNOWN, scenario, raises=ReviewerNeverSpawned):
-        if not reviewers or b.task(tid)["status"] != "done":
-            raise ReviewerNeverSpawned(
-                f"{scenario}: status={b.task(tid)['status']} after {len(f.ticks)} ticks, "
-                f"reviewer attempts={len(reviewers)}, respawn_guarded={guarded}\n{diag}")
+    assert reviewers and b.task(tid)["status"] == "done", diag
     # Once fixed, the whole contract must hold, not just "something spawned".
     assert f.run_outcomes() == ["rate_limited", "review_requested", "completed"], diag
-    # The reviewer still starts on the very next tick after handoff, billed one tool turn.
-    handoff_tick = f.model.by_role("impl")[-1].tick
-    assert [a.tick for a in reviewers] == [handoff_tick + 1], diag
-    assert one_terminal_turn(reviewers[0], "kanban_complete"), diag
+    # The reviewer starts on the tick right after the handoff (cooldown 0), billed one tool turn.
+    assert [a.tick for a in reviewers] == [3] and one_terminal_turn(reviewers[0], "kanban_complete"), diag
     assert "blocker_auth" not in guarded, diag
     assert not b.events(tid, "gave_up") and b.task(tid)["consecutive_failures"] == 0, diag

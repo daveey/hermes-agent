@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Cut over a drained host; never restart a gateway or delete legacy units.
+
+Run with a Hermes dependency interpreter (ruamel.yaml required).
+Do not pass a script filename to `hermes --run-module` (it takes module names).
+Endpoints come from existing config or the established control-plane/pool URL envs.
+Backups are immutable, private, self-contained Git bundles; retained indefinitely
+(at least seven days). See docs/hermes-bootstrap-host.md for rollback.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+# Thin command guards do not own boards/sessions. Unknown plugins fail closed.
+THIN_PLUGINS = frozenset("""
+advanced-delegation anthropic-pool-status backend-restart-guard blocked-panel branch-pin-guard
+browser-focus busy-tree-guard camofox chrome-recycle-guard codemode compute-rentals cpu-budget
+cpu-load-guard crontab-guard evidence-clobber-guard fast-rate-limit-fallback ha-critical-gate
+hermes-security homeassistant hub-status hub-sync kanban-db-hint kanban-pr-wake-guard
+kanban-wait-chain-guard kanban-worker-nice latency live-checkout-guard llm-split mac-heavy-guard
+mac-ops mcp-file-access midbrain oauth-keepalive open-asks orchestrator owner-recommendation-guard
+pool-llm push-guard quiet-mode remote-screen risk-log service-owner-guard ship-only-guard
+skill-size-budget skill-triggers slack-workspace sqlite-live-guard stash-worktree-guard
+system-one tailnet topic-shift user-chat-probe-guard weixin workflow-state-hint
+""".split())
+TIMERS = {
+    "worker": ("hermes-core-update.timer", "hermes-hub-sync.timer", "hermes-hub-watch.service", "hermes-gateway.service"),
+    "hub": ("hermes-core-update-poll.timer", "hermes-core-update.timer", "hermes-worker-core-rollout.timer"),
+    "mac-mini": (),
+}
+BRANCH = "realign/upstream-v2"
+
+
+def run(*args, cwd=None, check=True):
+    return subprocess.run([str(a) for a in args], cwd=cwd, check=check,
+                          text=True, capture_output=True, timeout=600)
+
+
+def git(repo, *args):
+    return run("git", "--no-optional-locks", "-C", repo, *args).stdout.strip()
+
+
+def atomic(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".bootstrap-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def config_plan(path):
+    try:
+        from ruamel.yaml import YAML
+    except ImportError as exc:
+        raise ValueError("Use the Hermes runtime interpreter: ruamel.yaml is required") from exc
+    yaml = YAML()
+    yaml.allow_duplicate_keys = False
+    before = path.read_bytes() if path.exists() else b""
+    cfg = yaml.load(before.decode("utf-8")) if before else {}
+    if not isinstance(cfg, dict):
+        raise ValueError("config.yaml must be a mapping")
+    for key in ("control_plane", "pool_llm", "updates", "plugins"):
+        if key not in cfg:
+            cfg[key] = {}
+        if not isinstance(cfg[key], dict):
+            raise ValueError(f"{key} must be a mapping")
+    if isinstance(cfg.get("model"), str):
+        cfg["model"] = {"default": cfg["model"]}
+    cfg.setdefault("model", {})
+    if not isinstance(cfg["model"], dict):
+        raise ValueError("model must be a mapping or model name")
+    for section, key, envs in (
+        ("control_plane", "url", ("HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_URL")),
+        ("pool_llm", "base_url", ("HERMES_POOL_LLM_BASE_URL",)),
+    ):
+        value = next((os.environ[e].strip() for e in envs if os.environ.get(e, "").strip()),
+                     str(cfg[section].get(key) or "").strip()).rstrip("/")
+        url = urlsplit(value)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password:
+            raise ValueError(f"Configure {section}.{key} (HTTP(S) URL without credentials)")
+        cfg[section][key] = value
+    cp = cfg["control_plane"]
+    cp.setdefault("token_env", next((e for e in ("HERMES_CONTROL_PLANE_TOKEN", "HERMES_CP_API_TOKEN",
+                                                 "HERMES_AURORA_CP_TOKEN") if os.environ.get(e)),
+                                    "HERMES_CONTROL_PLANE_TOKEN"))
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(cp["token_env"])):
+        raise ValueError("control_plane.token_env must name an environment variable")
+    cfg["model"]["provider"] = "pool-llm"
+    cfg["updates"]["fork_merge_upstream"] = False
+    plugins = cfg["plugins"]
+    enabled = plugins.get("enabled", [])
+    disabled = plugins.get("disabled", [])
+    if not all(isinstance(v, list) and all(isinstance(n, str) for n in v) for v in (enabled, disabled)):
+        raise ValueError("plugins.enabled/disabled must be lists of names")
+    plugins["enabled"] = sorted(set(enabled) & THIN_PLUGINS - set(disabled))
+    plugins["disabled"] = sorted(set(disabled) | (set(enabled) - THIN_PLUGINS))
+    out = io.StringIO()
+    yaml.dump(cfg, out)
+    return before, out.getvalue().encode("utf-8")
+
+
+def worker_dropin():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user/hermes-worker-daemon.service.d/80-realign-upstream.conf"
+
+
+def snapshot(repo, config, backup_root, launcher):
+    backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="bootstrap-", dir=backup_root))
+    now = dt.datetime.now(dt.UTC)
+    metadata = {"head": git(repo, "rev-parse", "HEAD"),
+                "ref": run("git", "-C", repo, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip(),
+                "created_at": now.isoformat(), "retain_until": (now + dt.timedelta(days=7)).isoformat(),
+                "config_existed": config.exists(), "launcher": str(launcher),
+                "launcher_symlink": os.readlink(launcher) if launcher.is_symlink() else None}
+    # Bundle survives ref movement and GC, including a detached old HEAD.
+    git(repo, "bundle", "create", str(backup / "checkout.bundle"), "HEAD")
+    git(repo, "bundle", "verify", str(backup / "checkout.bundle"))
+    if config.exists():
+        shutil.copy2(config, backup / "config.yaml", follow_symlinks=True)
+        os.chmod(backup / "config.yaml", 0o600)
+    if launcher.is_file():
+        shutil.copy2(launcher, backup / "hermes", follow_symlinks=True)
+    if worker_dropin().exists():
+        shutil.copy2(worker_dropin(), backup / "80-realign-upstream.conf")
+    atomic(backup / "manifest.json", (json.dumps(metadata, indent=2) + "\n").encode())
+    print(f"Rollback backup: {backup}")
+    return backup
+
+
+def disable_systemd(role):
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    units = tuple(dict.fromkeys((*TIMERS[role], *(u.removesuffix(".timer") + ".service" for u in TIMERS[role] if u.endswith(".timer")))))
+    for scope in (("--user",), ()):
+        for unit in units:
+            prefix = ("systemctl", *scope)
+            state = run(*prefix, "show", unit, "--property=LoadState", "--value", check=False)
+            if state.returncode:
+                # An absent system/user manager has no loaded timers. Do not hide authorization errors.
+                roots = [Path("/etc/systemd/system"), Path("/usr/lib/systemd/system"), Path("/run/systemd/system")]
+                if scope:
+                    roots = [Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user",
+                             Path("/etc/systemd/user"), Path("/usr/lib/systemd/user"), Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"]
+                if (any(s in state.stderr for s in ("Failed to connect to", "not been booted with systemd"))
+                        and not any((r / unit).exists() for r in roots)):
+                    continue
+                raise RuntimeError(state.stderr)
+            if state.stdout.strip() in ("", "not-found"):
+                continue
+            run(*prefix, "disable", "--now", unit)
+            enabled = run(*prefix, "is-enabled", unit, check=False).stdout.strip()
+            active = run(*prefix, "is-active", unit, check=False).stdout.strip()
+            if enabled not in ("disabled", "masked", "static", "not-found") or active not in ("inactive", "failed", "unknown"):
+                raise RuntimeError(f"Legacy unit still enabled/active: {unit}: {enabled}/{active}")
+
+
+def disable_launchagent():
+    label = f"gui/{os.getuid()}/com.daveey.hermes-sync"
+    loaded = run("launchctl", "print", label, check=False).returncode == 0
+    run("launchctl", "disable", label)
+    if loaded:
+        run("launchctl", "bootout", label)
+    if run("launchctl", "print", label, check=False).returncode == 0:
+        raise RuntimeError("Legacy LaunchAgent remains loaded")
+    disabled = run("launchctl", "print-disabled", label.rsplit("/", 1)[0]).stdout
+    if not re.search(r'"com\.daveey\.hermes-sync"\s*=>\s*true', disabled):
+        raise RuntimeError("Legacy LaunchAgent disable override was not persisted")
+
+
+def ensure_runtime(repo, launcher):
+    if not launcher.exists():
+        venv = repo / ".venv"
+        if not (venv / "bin" / "python").exists():
+            run(sys.executable, "-m", "pm.build_env", "--source", repo, "--out", venv, cwd=repo)
+        code = (f"import sys,runpy;sys.path.insert(0,{str(repo)!r});\n"
+                "if sys.argv[1:2] == ['--run-module']:\n"
+                " module=sys.argv.pop(2);del sys.argv[1];runpy.run_module(module,run_name='__main__',alter_sys=True)\n"
+                "else:\n from hermes_cli.main import main\n main()\n")
+        wrapper = f"#!/bin/sh\nexec {shlex.quote(str(venv / 'bin' / 'python'))} -I -c {shlex.quote(code)} \"$@\"\n"
+        atomic(launcher, wrapper.encode(), 0o755)
+    # Existing worker wrappers select ~/.hermes/installs themselves: never replace with .venv.
+    for args in (("--help",), ("chat", "--help")):
+        result = run(launcher, *args, cwd=repo)
+        if any(s in result.stderr for s in ("ImportError", "ModuleNotFoundError", "Traceback")):
+            raise RuntimeError(result.stderr)
+    # Discover eagerly: --help alone does not import enabled plugins.
+    probe = ("import logging; from hermes_cli.plugins import get_plugin_manager; "
+             "logging.basicConfig(level=logging.WARNING); "
+             "m=get_plugin_manager(); m.discover_and_load(); "
+             "bad=[(n,p.error) for n,p in m._plugins.items() if p.load_failed or p.error == 'no register() function']; "
+             "assert not bad, bad")
+    resolved = run(launcher, "--print-runtime-command", check=False)
+    if resolved.returncode == 0 and resolved.stdout.lstrip().startswith("["):
+        python = json.loads(resolved.stdout)[0]
+    else:
+        python = repo / ".venv/bin/python"
+        if not python.exists():
+            raise RuntimeError("HERMES_BIN cannot resolve its managed runtime")
+    code = f"import sys;sys.path.insert(0,{str(repo)!r});import hermes_bootstrap;" + probe
+    result = run(python, "-I", "-B", "-c", code, cwd=repo)
+    if any(s in result.stderr for s in ("Failed to load", "ImportError", "ModuleNotFoundError", "Traceback")):
+        raise RuntimeError(result.stderr)
+
+
+def apply(args, home, repo, launcher, backup_root):
+    config = (home / "config.yaml").resolve()
+    before, after = config_plan(config)
+    if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("Checkout is dirty; preserve/resolve edits before bootstrapping")
+    sha = bool(re.fullmatch(r"[0-9a-fA-F]{40}", args.ref))
+    branch = args.ref.removeprefix("origin/")
+    ref = args.ref if sha else f"refs/remotes/origin/{branch}"
+    print(f"{args.role}: {repo} -> {args.ref}; HERMES_BIN={launcher}")
+    print(f"Config: {config}; Category (B) allowlist: {', '.join(sorted(THIN_PLUGINS))}")
+    print(f"Disable legacy services: {', '.join(TIMERS[args.role]) or 'com.daveey.hermes-sync'}; backup: {backup_root}")
+    if args.dry_run:
+        target = git(repo, "rev-parse", "--verify", ref + "^{commit}")
+        run("git", "-C", repo, "merge-base", "--is-ancestor", target, f"origin/{BRANCH}")
+        print(f"DRY RUN: cached target {target}; no writes, fetches, installs or service changes")
+        return
+    receipt = home / "bootstrap-host.json"
+    pending = home / "bootstrap-host.pending.json"
+    old = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
+    signature = hashlib.sha256(before).hexdigest()
+    unchanged = (old.get("config_sha256") == signature and old.get("role") == args.role
+                 and old.get("target") == git(repo, "rev-parse", "HEAD")
+                 and Path(old.get("backup", "missing")).joinpath("manifest.json").is_file())
+    if pending.exists():
+        backup = Path(json.loads(pending.read_text(encoding="utf-8"))["backup"])
+        if not (backup / "manifest.json").is_file():
+            raise ValueError("Pending rollback backup is missing; recover before retrying")
+    else:
+        backup = Path(old["backup"]) if unchanged else snapshot(repo, config, backup_root, launcher)
+        atomic(pending, json.dumps({"backup": str(backup)}).encode())
+    print(f"Rollback retained: {backup} (pending marker remains on failure)")
+    git(repo, "fetch", "origin", f"+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}")
+    if not sha and branch != BRANCH:
+        git(repo, "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    target = git(repo, "rev-parse", "--verify", ref + "^{commit}")
+    run("git", "-C", repo, "merge-base", "--is-ancestor", target, f"origin/{BRANCH}")
+    if args.role == "mac-mini":
+        disable_launchagent()
+    else:
+        disable_systemd(args.role)
+    if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("Checkout changed during preflight; refusing cutover")
+    git(repo, "checkout", "--detach", target)
+    if before != after:
+        atomic(config, after, config.stat().st_mode & 0o777 if config.exists() else 0o600)
+    if args.role == "worker":
+        dropin = worker_dropin()
+        value = b"[Service]\nEnvironment=HERMES_WORKER_RESOLVE_CLASS_ROUTES=1\n"
+        if not dropin.exists() or dropin.read_bytes() != value:
+            atomic(dropin, value)
+            run("systemctl", "--user", "daemon-reload")
+    ensure_runtime(repo, launcher)
+    atomic(receipt, (json.dumps({"target": target, "role": args.role, "backup": str(backup),
+                                "config_sha256": hashlib.sha256(after).hexdigest()}, indent=2) + "\n").encode())
+    pending.unlink()
+    print(f"Verified {target}; restart the drained worker/gateway via its supervisor separately")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", required=True, choices=TIMERS)
+    parser.add_argument("--ref", default=BRANCH)
+    parser.add_argument("--backup-dir", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if args.ref.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_./-]+", args.ref):
+        parser.error("--ref must be a SHA or branch name")
+    if (args.role == "mac-mini") != (sys.platform == "darwin"):
+        parser.error("mac-mini requires macOS; worker/hub require Linux")
+    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser().absolute()
+    repo = (home / "hermes-agent").resolve()
+    launcher = Path(os.environ.get("HERMES_BIN") or repo / ".hermes/bin/hermes").expanduser().absolute()
+    backups = (args.backup_dir or home / "backups/host-cutover").expanduser().resolve()
+    if backups == repo or repo in backups.parents:
+        parser.error("--backup-dir must be outside the checkout")
+    try:
+        if args.dry_run:
+            apply(args, home, repo, launcher, backups)
+        else:
+            with (home / ".bootstrap-host.lock").open("a", encoding="utf-8") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                apply(args, home, repo, launcher, backups)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"bootstrap failed (rollback backups preserved): {exc}", file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError):
+            print(exc.stderr, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

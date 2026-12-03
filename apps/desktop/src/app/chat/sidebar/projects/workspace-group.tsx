@@ -13,7 +13,7 @@ import { notifyError } from '@/store/notifications'
 import { type AgentProfileRoute, newSessionInProfile, pinNewChatProfile, selectProfile } from '@/store/profile'
 import { listRepoBranches, switchBranchInRepo } from '@/store/projects'
 import { $sessionProfilesUsage } from '@/store/session'
-import { $sidebarSessionRank } from '@/store/sidebar-sort'
+import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
 import { SidebarGroupRow, SidebarRowLead, SidebarRowLink, SidebarRowStack } from '../chrome'
 import { rankSessions } from '../order'
@@ -76,7 +76,7 @@ export function SidebarWorkspaceGroup({
   // Totals for the whole profile, not the loaded page — a selector so a refresh
   // that leaves this profile's spend unchanged doesn't repaint its header.
   const usage = useStoreSelector($sessionProfilesUsage, all => all[group.id])
-  const rank = useStore($sidebarSessionRank)
+  const rankIds = useStore($sidebarSessionRankIds)
   // The sidebar's "Show all sessions" preference lifts the lane's page too —
   // the same switch that widens the project overview, read at the leaf like
   // overview-row does.
@@ -89,17 +89,17 @@ export function SidebarWorkspaceGroup({
 
   // A lane ranks by whatever the sort key says before it trims itself, so the
   // rows it hides are the ones the sort ranked last.
-  const sessions = rankSessions(group.sessions, rank)
+  const sessions = rankSessions(group.sessions, rankIds)
   // A lane opens on its first few rows and pages the rest in on demand.
   const lane = useRevealedRows(sessions, SIDEBAR_GROUP_PAGE)
 
   // A profile previews the same handful a project does, and clicking its label
   // is how you see the rest. Workspace groups page within what's loaded unless
   // the user asked for everything.
-  const visibleSessions = showAllSessions
-    ? sessions
-    : isProfileGroup
-      ? sessions.slice(0, PROJECT_PREVIEW_COUNT)
+  const visibleSessions = isProfileGroup
+    ? sessions.slice(0, PROJECT_PREVIEW_COUNT)
+    : showAllSessions
+      ? sessions
       : lane.shown
 
   const nextCount = isProfileGroup || showAllSessions ? 0 : lane.more

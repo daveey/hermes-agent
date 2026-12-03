@@ -1,4 +1,4 @@
-import type { GatewayWsUrlResult, StartupConnectionResult } from '@hermes/shared'
+import type { GatewayWsUrlResult } from '@hermes/shared'
 import type { HermesSkin } from '@hermes/shared/skin'
 import type { TranslucencyState } from '@hermes/shared/translucency'
 
@@ -8,6 +8,7 @@ import type { HudModifierApi } from '../electron/hud-modifier-types'
 import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
+import type { PresenceSnapshot } from '../electron/presence'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
 import type { WindowSizeMode } from '../electron/window-size-types'
@@ -37,29 +38,21 @@ declare global {
       // Resolve a backend connection. Omit `profile` (or pass the primary) for
       // the window's backend; pass a named profile to dial/reuse that profile's
       // cached gateway descriptor.
-      getStartupConnection?: (route?: { connectionId?: null | string; profile?: null | string } | null) => Promise<StartupConnectionResult<HermesConnection>>
-      getConnection: (profile?: string | null, opts?: { inheritsPrimary?: boolean }) => Promise<HermesConnection>
+      getConnection: (profile?: string | null) => Promise<HermesConnection>
       // Registry-scoped backend resolution: dial (connectionId, profile). An
       // empty/local connectionId delegates to the legacy getConnection path.
       getConnectionFor?: (payload: {
         connectionId?: null | string
         profile?: null | string
       }) => Promise<HermesConnection>
-      // A user action (open, new chat, send) on a registry route: the one renderer signal Desktop main counts as
-      // use of that remote profile (prewarm recent set + 30-min keep-alive hold). Plain dials and reads never count.
-      noteRemoteUse?: (payload: { connectionId: string; profile: string }) => Promise<boolean>
       // Registry-scoped fresh WS URL (same result contract as getGatewayWsUrl).
-      getGatewayWsUrlFor?: (payload: {
-        connectionId?: null | string
-        profile?: null | string
-      }) => Promise<GatewayWsUrlResult>
-      // [daveey] Connect limit (ms) for one chat WebSocket dial: 15 s, up to 60 s while that SSH link is slow.
-      gatewayConnectLimit?: (wsUrl: string) => number
-      // How that dial ended: an open is an answer, a timeout a slow-link strike (electron/slow-link.ts).
-      noteGatewayConnect?: (
-        wsUrl: string,
-        outcome: { elapsedMs: number; kind: 'opened' } | { kind: 'timed-out' }
-      ) => void
+      getGatewayWsUrlFor?: (
+        payload: {
+          connectionId?: null | string
+          profile?: null | string
+        },
+        options?: { signal?: AbortSignal }
+      ) => Promise<GatewayWsUrlResult>
       // One-use plugin socket URL for a local gateway (its native grant rides
       // a header main attaches to that dial); null for every other backend;
       // { refused: 'permission' } when main refused the grant mint for a
@@ -93,44 +86,7 @@ declare global {
       // self-heal via the child 'exit' handler). `rebuilt` is true when a stale
       // remote cache was dropped.
       revalidateConnection: () => Promise<{ ok: boolean; rebuilt: boolean }>
-      // [daveey] Sidebar boot snapshot (Electron main): hub.db session rows + the last projects tree, read once
-      // by the first window so the sidebar paints before the backend is up.
-      bootSnapshot?: {
-        read: () => null | {
-          appStartMs: number
-          hub: null | {
-            available: true
-            gateway: null | string
-            sessions: Record<string, unknown>[]
-            stale: boolean
-            synced_at: null | number
-          }
-          readMs: number
-          tree: null | { activeProjectId: null | string; connectionId: string; savedAt: number; tree: unknown[] }
-        }
-        saveTree: (payload: { activeProjectId: null | string; connectionId: string; tree: unknown[] }) => void
-      }
-      // [daveey] Local transcript cache (Electron main, SQLite). Raw /messages rows keyed by
-      // (connection, profile, stored session id); '' connection means the registry primary.
-      transcriptCache?: {
-        read: (key: TranscriptCacheBridgeKey) => null | {
-          activity: null | number
-          messageCount: null | number
-          messages: unknown[]
-          savedAt: number
-        }
-        put: (key: TranscriptCacheBridgeKey, messages: unknown[], kind: 'latest' | 'older') => void
-        drop: (key: TranscriptCacheBridgeKey) => void
-        dropEverywhere: (sessionId: string) => void
-        migrateProfile: (connectionId: string, from: string, to: string) => void
-        clear: () => void
-        stats: () => Promise<{ bytes: number; sessions: number }>
-        /** [daveey] Warm a session's latest page in main (fire-and-forget; main dedupes and backs off). */
-        prefetch?: (key: TranscriptCacheBridgeKey) => void
-        /** [daveey] Forward a gateway socket's `sessions.moved` push to main's prefetcher ('' = registry primary). */
-        sessionsMoved?: (connectionId: string, sessions: unknown[]) => void
-      }
-      getGatewayWsUrl: (profile?: null | string, opts?: { inheritsPrimary?: boolean }) => Promise<GatewayWsUrlResult>
+      getGatewayWsUrl: (profile?: null | string, options?: { signal?: AbortSignal }) => Promise<GatewayWsUrlResult>
       // Browser host only: before a pick routes `profile`, re-read the served
       // set when its cached answer does not serve that profile. Bounded, and
       // never rejects: on a timeout or failure the cached set stands.
@@ -274,6 +230,12 @@ declare global {
       saveConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
       applyConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
       testConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionTestResult>
+      // Plugin SDK host.setProfileBackend / clearProfileBackend. Main confirms
+      // natively; `confirm*` asks first and returns a one-time grant.
+      setProfileBackend?: (payload: DesktopProfileBackendInput) => Promise<{ applied: boolean }>
+      confirmSetProfileBackend?: (payload: DesktopProfileBackendTarget) => Promise<DesktopProfileBackendConfirm>
+      clearProfileBackend?: (payload: DesktopProfileBackendTarget & { grant?: string }) => Promise<{ applied: boolean }>
+      confirmClearProfileBackend?: (payload: DesktopProfileBackendTarget) => Promise<DesktopProfileBackendConfirm>
       // Opt-in OS-keychain encryption for stored gateway secrets (default
       // off). `get` never touches the OS keychain; `set` re-encodes stored
       // secrets and can throw when the keychain is unusable.
@@ -295,8 +257,6 @@ declare global {
         test: (id: string) => Promise<DesktopConnectionTestResult>
         // Drain/update/restore one Desktop-managed SSH install. External URL
         // and cloud sources are refused without touching their processes.
-        reconnectTarget?: (id: string, profile: string) => Promise<{ connectionId: string; profile: string; generation: string } | null>
-        reconnect?: (target: { connectionId: string; profile: string; generation: string }) => Promise<{ ok: boolean; generation?: string }>
         updateManaged?: (id: string) => Promise<DesktopManagedConnectionUpdateResult>
         // Fan out `hermes update` to every eligible registered connection;
         // cloud entries are skipped (platform-managed), each row independent.
@@ -348,9 +308,10 @@ declare global {
         set: (name: string | null) => Promise<DesktopActiveProfile>
       }
       api: <T>(request: HermesApiRequest) => Promise<T>
-      /** A WS-RPC session write is starting or has settled: main's REST read sharing starts a new generation. */
-      noteBackendWrite?: () => void
       notify: (payload: HermesNotification) => Promise<boolean>
+      /** Whether main can show an OS notification at all (`hermes:notify` answers false when not). Missing
+       *  on an older preload and in a browser. */
+      notifySupported?: () => Promise<boolean>
       /** Launch -> ready ms for the first caller per app launch, null afterwards. Absent on older shells. */
       claimStartupLatency?: () => Promise<null | number>
       requestMicrophoneAccess: () => Promise<boolean>
@@ -374,13 +335,7 @@ declare global {
         get: () => Promise<{ defaultMaxMb: number; maxBytes: number; maxMb: number }>
         set: (maxMb: number) => Promise<{ defaultMaxMb: number; maxBytes: number; maxMb: number }>
       }
-      /** Preview read: truncates at 512 KiB (`truncated: true`). `{ full: true }`
-       *  reads the whole file up to 16 MiB and fails EFBIG above that. Older
-       *  shells ignore the option, so full callers must still reject `truncated`. */
-      readFileText: (
-        filePath: string,
-        options?: { full?: boolean }
-      ) => Promise<HermesReadFileTextResult | HermesReadFileErrorResult>
+      readFileText: (filePath: string) => Promise<HermesReadFileTextResult | HermesReadFileErrorResult>
       /** Full-source read for runtime desktop plugins (readFileText truncates
        *  at the 512 KiB preview cap). Absent on older shells — callers fall
        *  back to readFileText and must reject a `truncated` result. */
@@ -403,6 +358,9 @@ declare global {
       readClipboard: () => Promise<string>
       saveGatewayFile?: (payload: {
         connectionId?: null | string
+        /** A route that serves this file from the host that wrote it (an allow-listed
+         *  `/api/ops/...` download), read instead of the workspace's `/api/fs/download`. */
+        downloadPath?: string
         path: string
         profile?: null | string
         sessionId?: string
@@ -481,6 +439,8 @@ declare global {
       localModelsEnabled?: boolean
       /** Dev-only launch flag (`--fresh-install`, unpackaged builds): onboarding treats this launch as a fresh install. */
       assumeFreshInstall?: boolean
+      /** Main-process fact: this app launch's id, the same in every window until the app quits. */
+      launchId?: string
       /** Sanitized local `display.skin`, available before any gateway connects. */
       localSkin?: { profile: string; skin: HermesSkin } | null
       /** This machine's shared UI preferences store (#145213): preload IPC natively,
@@ -706,20 +666,6 @@ declare global {
           restoreKey?: string
           resumeOnly?: boolean
         }) => Promise<HermesTerminalSession>
-        /** Account recovery: main runs `hermes auth reauth <provider> <row>` on
-         *  the named gateway and nothing else; the caller supplies no command.
-         *  Absent on a Desktop without it. `unavailable` names why nothing ran
-         *  (`invalid`, `missing`, `no-shell`, `no-runtime`, `unsupported`); a
-         *  gateway without a shell is never replaced by this device. Output is
-         *  delivered only through `onData` to the window that started it. */
-        startRecovery?: (options: {
-          cols?: number
-          connectionId: string
-          credentialId: string
-          profile?: string
-          provider: string
-          rows?: number
-        }) => Promise<{ connectionId?: string; id: string; recovery: true; unavailable?: string }>
         write: (id: string, data: string) => Promise<boolean>
       }
       reachPreviewUrl?: (url: string) => Promise<string>
@@ -802,10 +748,16 @@ declare global {
       onBackendExit: (callback: (payload: BackendExit) => void) => () => void
       // Soft gateway-mode apply: primary backend was torn down without a window
       // reload. Wipe session lists (skeletons) and re-dial.
-      onConnectionApplied?: (callback: () => void) => () => void
+      // `detail.profile`: only that profile's route moved (a plugin's setProfileBackend).
+      onConnectionApplied?: (callback: (detail?: { profile?: string }) => void) => () => void
       onPowerResume?: (callback: () => void) => () => void
       getOnBattery?: () => Promise<boolean>
       onBatteryChanged?: (callback: (onBattery: boolean) => void) => () => void
+      /** Main's OS idle clock (`electron/presence.ts`); missing on an older preload. */
+      presence?: {
+        get: () => Promise<PresenceSnapshot>
+        onChange: (callback: (snapshot: PresenceSnapshot) => void) => () => void
+      }
       onBootProgress: (callback: (payload: DesktopBootProgress) => void) => () => void
       getBootstrapState: () => Promise<DesktopBootstrapState>
       /** Resolve This device without starting an install. Missing on an older preload. */
@@ -910,12 +862,6 @@ export interface DesktopMarketplaceThemeResult {
   extensionId: string
   displayName: string
   themes: DesktopMarketplaceThemeFile[]
-}
-
-export interface TranscriptCacheBridgeKey {
-  connectionId: string
-  profile: string
-  sessionId: string
 }
 
 export type HermesTerminalState = 'open' | 'reconnecting' | 'disconnected'
@@ -1165,8 +1111,6 @@ export interface DesktopUpdateApplyResult {
 export type DesktopUpdateStage =
   | 'idle'
   | 'prepare'
-  /** The emergency state.db backup before the update (progress in `backup`). */
-  | 'backup'
   | 'fetch'
   | 'pull'
   | 'pydeps'
@@ -1179,18 +1123,7 @@ export type DesktopUpdateStage =
    *  changed — the user must update/reinstall the desktop app. Terminal,
    *  closeable; never claims the GUI was updated. (#45205) */
   | 'guiSkew'
-  /** [daveey] Handed to hermes-sync (it applies updates on this host): terminal, closeable; `message` says what it does. */
-  | 'synced'
   | 'error'
-
-/** The emergency state.db backup's progress: bytes copied (or cloned), then the backup check. */
-export interface DesktopUpdateBackupProgress {
-  /** 'start': under way, no size yet (indeterminate); 'copy': bytes so far; 'check': verifying. */
-  phase: 'start' | 'copy' | 'check'
-  doneBytes: number
-  totalBytes: number
-  method: 'clone' | 'copy' | null
-}
 
 export interface DesktopUpdateProgress {
   stage: DesktopUpdateStage
@@ -1198,8 +1131,6 @@ export interface DesktopUpdateProgress {
   percent: number | null
   error: string | null
   at: number
-  /** Present on stage 'backup'. */
-  backup?: DesktopUpdateBackupProgress
 }
 
 export interface DesktopPluginProfileRoute {
@@ -1250,12 +1181,13 @@ export interface HermesConnection {
   // secondaries carry it directly; legacy primary remotes preserve it from
   // their selected stored route before dialing.
   connectionId?: string
+  // A desktop plugin runs this profile's backend on this computer
+  // (host.setProfileBackend). It lists this host's profiles, not its own.
+  launcher?: { plugin: string }
   // True only when getConnectionFor explicitly resolved a v2 registry route.
   // An inferred connectionId identifies the visible source but its v1 profile
   // name may still be a client-side routing alias rather than a backend profile.
   registryScoped?: boolean
-  // Retain legacy primary ownership: profile can be a client-side alias.
-  inheritsPrimary?: boolean
   // True only when `profile` is a request scope on the shared primary backend.
   // A pooled backend also carries `profile`, so presence alone cannot identify
   // the shared-primary routing case.
@@ -1336,6 +1268,29 @@ export interface DesktopConnectionConfig {
   sshKeyPath: string
   sshRemoteHermesPath: string
   sshRemoteProfile: string
+  // Per-profile scope only: the plugin that runs this profile's backend, or null.
+  launcher?: null | { plugin: string }
+}
+
+export interface DesktopProfileBackendTarget {
+  /** The plugin that runs the profile's backend; the confirm names it. */
+  plugin: string
+  profile: string
+  /** The plugin's own one-line reason, shown in the confirm as its words. */
+  purpose?: string
+}
+
+export interface DesktopProfileBackendConfirm {
+  confirmed: boolean
+  /** One-time: stands for this answer in the set or clear that follows. */
+  grant?: string
+}
+
+export interface DesktopProfileBackendInput extends DesktopProfileBackendTarget {
+  grant?: string
+  token: string
+  /** A loopback base URL (http://127.0.0.1:<port>). */
+  url: string
 }
 
 export interface DesktopConnectionConfigInput {
@@ -1660,6 +1615,8 @@ export interface DesktopCloudAgentSignInResult {
   baseUrl: string
   // Whether the agent's gateway session cookie landed (silent cascade done).
   connected: boolean
+  // The saved connection the sign-in authenticated, when the sign-in itself saved one (Webapp).
+  connectionId?: string
 }
 
 export interface DesktopBootProgress {
@@ -2000,7 +1957,4 @@ export interface HermesSelectPathsOptions {
 export interface BackendExit {
   code: number | null
   signal: string | null
-  error?: string
-  // [daveey] Set by main when a core update / update hand-off stopped the backend on purpose.
-  planned?: 'update'
 }

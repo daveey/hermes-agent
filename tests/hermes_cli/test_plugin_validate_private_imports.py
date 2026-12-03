@@ -24,21 +24,6 @@ def _private_warnings(report) -> list[str]:
     return [w for w in report.warnings if w.startswith("private core imports")]
 
 
-def test_dashboard_lane_runner_only_is_public(tmp_path):
-    plugin = _plugin(tmp_path / "bounded", {"__init__.py": (
-        "from hermes_cli.web_thread_lanes import lane_runner\n"
-        "def register(ctx):\n    return lane_runner\n"
-    )})
-    assert not _private_warnings(validate_plugin_dir(plugin))
-    for index, statement in enumerate((
-        "import hermes_cli.web_thread_lanes",
-        "from hermes_cli.web_thread_lanes import configure",
-        "from hermes_cli.web_thread_lanes import _Lane",
-    )):
-        private = _plugin(tmp_path / f"private{index}", {"__init__.py": statement + "\n"})
-        assert _private_warnings(validate_plugin_dir(private)), statement
-
-
 def test_private_core_import_warns_with_file_and_line_but_validate_passes(tmp_path):
     plugin = _plugin(tmp_path / "router", {"lib/agent_runner.py": (
         "import json\n"
@@ -86,6 +71,7 @@ def test_documented_public_stdlib_and_own_package_imports_are_not_flagged(tmp_pa
 
 
 _PLATFORM_PLUGIN_SEAMS = (
+    ("hermes_time", "deadline_clock"),
     ("gateway.platforms.access_policy_mixin", "OwnAccessPolicyMixin"),
     ("tools.approval", "resolve_gateway_approval"),
     ("tools.clarify_gateway", "get_pending"),
@@ -108,33 +94,14 @@ def test_platform_plugin_seams_are_public_and_exist(tmp_path):
     """The documented platform-plugin helpers import cleanly AND raise no private-import finding."""
     import importlib
 
+    from hermes_agent.compat.paths import current_module
+
     for module, name in _PLATFORM_PLUGIN_SEAMS:
-        assert hasattr(importlib.import_module(module), name), f"{module}.{name}"
+        assert hasattr(importlib.import_module(current_module(module)), name), f"{module}.{name}"
     imports = "".join(f"from {module} import {name}\n" for module, name in _PLATFORM_PLUGIN_SEAMS)
     plugin = _plugin(tmp_path / "chatplat", {"adapter.py": imports})
 
     assert _private_warnings(validate_plugin_dir(plugin)) == []
-
-
-def test_kanban_pure_validation_exports_are_name_scoped(tmp_path):
-    """Publish validation, not routing or a whole-module exemption."""
-    from hermes_cli import kanban_model_neutral as neutral
-
-    validators = ("validate_selector", "validate_text", "validate_review",
-                  "validate_explicit_selector", "validate_update_flags")
-    assert all(callable(getattr(neutral, name)) for name in validators)
-    assert neutral.MANDATORY_FLAGS == ("pin_mandatory", "model_pin_mandatory", "require_model")
-    names = (*validators, "MANDATORY_FLAGS")
-    imports = "".join(f"from hermes_cli.kanban_model_neutral import {name}\n" for name in names)
-    assert _private_warnings(validate_plugin_dir(_plugin(tmp_path / "validation", {"view.py": imports}))) == []
-    private = _plugin(tmp_path / "routing", {"view.py": (
-        "from hermes_cli.kanban_model_neutral import effective_selector, routing_view\n"
-        "import hermes_cli.kanban_model_neutral\n"
-    )})
-    [warning] = _private_warnings(validate_plugin_dir(private))
-    for name in ("effective_selector", "routing_view"):
-        assert f"hermes_cli.kanban_model_neutral.{name}" in warning
-    assert "view.py:2 hermes_cli.kanban_model_neutral" in warning
 
 
 _SKILL_CATALOG_SEAMS = (
@@ -222,6 +189,57 @@ def test_plugin_guide_file_safety_and_yaml_example_validates_clean(tmp_path):
 
     whole = _plugin(tmp_path / "whole", {"example.py": "import agent.file_safety\n"})
     assert _private_warnings(validate_plugin_dir(whole)), "a whole-module import of file_safety must still warn"
+
+
+def test_retry_after_parser_is_public_but_the_rest_of_retry_utils_is_not(tmp_path):
+    """A plugin that honours a rate limit's Retry-After header with Hermes's parser gets no
+    private-import warning; another name from the same module still warns."""
+    clean = _plugin(tmp_path / "graph", {"client.py": (
+        "from agent.retry_utils import parse_retry_after_seconds\n"
+        "def wait_for(response):\n"
+        "    return parse_retry_after_seconds(response.headers)\n"
+    )})
+    assert _private_warnings(validate_plugin_dir(clean)) == []
+
+    sibling = _plugin(tmp_path / "backoff", {"client.py": "from agent.retry_utils import jittered_backoff\n"})
+    [warning] = _private_warnings(validate_plugin_dir(sibling))
+    assert "agent.retry_utils.jittered_backoff" in warning
+
+
+def test_silence_helpers_are_public_text_checks_and_the_rest_of_response_filters_is_not(tmp_path):
+    """A plugin that imports Hermes's silence-marker text helpers gets no private-import warning;
+    delivery-policy helpers from the same module (such as ``silence_allowed``) still warn. The
+    helpers answer what the docs row says."""
+    clean = _plugin(tmp_path / "notifier", {"markers.py": (
+        "from gateway.response_filters import (\n"
+        "    is_autonomous_silence_response,\n"
+        "    is_intentional_silence_response,\n"
+        "    strip_trailing_silence_marker,\n"
+        ")\n"
+        "def check_markers(reply, *, autonomous=False):\n"
+        "    silent = is_autonomous_silence_response if autonomous else is_intentional_silence_response\n"
+        "    return silent(reply), strip_trailing_silence_marker(reply)\n"
+    )})
+    assert _private_warnings(validate_plugin_dir(clean)) == []
+
+    sibling = _plugin(tmp_path / "gate", {"deliver.py": "from gateway.response_filters import silence_allowed\n"})
+    [warning] = _private_warnings(validate_plugin_dir(sibling))
+    assert "gateway.response_filters.silence_allowed" in warning
+
+    from gateway.response_filters import (
+        is_autonomous_silence_response,
+        is_intentional_silence_response,
+        strip_trailing_silence_marker,
+    )
+
+    assert is_intentional_silence_response("NO_REPLY")
+    assert strip_trailing_silence_marker("NO_REPLY") == "NO_REPLY"
+    assert strip_trailing_silence_marker("Here is the answer.\n\nNO_REPLY") == "Here is the answer."
+    prose = "I will answer with NO_REPLY when there is nothing to add."
+    assert not is_intentional_silence_response(prose)
+    assert strip_trailing_silence_marker(prose) == prose
+    assert is_autonomous_silence_response("[SILENT] nothing new since the last run")
+    assert not is_intentional_silence_response("[SILENT] nothing new since the last run")
 
 
 def test_private_method_calls_on_core_handles_warn_but_own_helpers_do_not(tmp_path):

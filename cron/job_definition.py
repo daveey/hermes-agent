@@ -6,15 +6,7 @@ into a live one (profile distributions) import this rather than duplicating the 
 """
 from typing import Any, Dict
 
-from cron.jobs import (
-    _apply_schedule_update,
-    _jobs_lock,
-    is_job_runnable,
-    load_jobs,
-    parse_schedule,
-    save_jobs,
-    stamp_edited,
-)
+from cron.jobs import _apply_schedule_update, _jobs_lock, is_job_runnable, load_jobs, parse_schedule, save_jobs
 from cron.jobs_time import normalize_timezone, prune_inherited_knobs
 from cron.quota_hold import clear_state as _clear_quota_hold
 from hermes_time import now as _hermes_now
@@ -24,7 +16,7 @@ JOB_DEFINITION_FIELDS = frozenset({
     "script", "no_agent", "monitor_script", "monitor_url", "context_from",
     "schedule", "schedule_display", "deliver", "origin", "enabled_toolsets",
     "workdir", "attach_to_session", "reasoning_effort", "failure_deliver",
-    "timezone", "grace_minutes", "catch_up",
+    "timezone", "grace_minutes", "catch_up", "wrap_response",
 })
 
 
@@ -61,9 +53,6 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
             _apply_schedule_update(merged, updates, str(merged.get("id") or "imported job"))
         else:
             merged["next_run_at"] = None
-    if (any(local.get(key) != merged.get(key) for key in JOB_DEFINITION_FIELDS)
-            or (local.get("repeat") or {}).get("times") != merged["repeat"]["times"]):
-        stamp_edited(merged)  # a re-shipped identical definition is no edit
     return merged
 
 

@@ -1,5 +1,4 @@
 """Scratch dir contract: TMPDIR/TMP/TEMP follow HERMES_HOME/cache/scratch unless the user set them."""
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import contextlib
 import os
@@ -36,9 +35,6 @@ def test_boot_hook_and_prompt_hand_the_prune_to_one_child(scratch_prune_spawns, 
     hints = _local_host_hints()
     assert env["TMPDIR"] == str(scratch) and scratch.is_dir()
     assert f"Scratch directory: {scratch} (TMPDIR points here" in hints[0]
-    # One dir for every session on the host: a generic name (suite.sh) silently runs another
-    # session's leftover file when this session's write never happened.
-    assert "shared by every session on this host" in hints[0] and "mktemp" in hints[0]
     assert scratch_prune_spawns == [scratch]
 
     monkeypatch.setattr(constants, "_scratch_pruned_once", False)  # the routed caller's own process
@@ -369,18 +365,39 @@ def test_prune_reaps_process_living_in_idle_entry_and_spares_live_tree(tmp_path)
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
     doomed = subprocess.Popen(sleeper, cwd=str(idle), stdin=subprocess.DEVNULL)
     spared = subprocess.Popen(sleeper, cwd=str(live), stdin=subprocess.DEVNULL)
-    import psutil
-
-    # Scan real children, not unrelated host workers protected by the home-I/O guard.
-    children = [psutil.Process(doomed.pid), psutil.Process(spared.pid)]
     try:
-        with patch("psutil.process_iter", return_value=children):
-            assert prune_scratch_dir(scratch) == 1
+        assert prune_scratch_dir(scratch) == 1
         assert doomed.wait(timeout=10) is not None
         assert spared.poll() is None
         assert not idle.parent.exists() and live.exists()
     finally:
         for proc in (doomed, spared):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+@pytest.mark.platforms("posix")  # Windows cannot delete a directory a process works in
+def test_prune_spares_a_deleted_cwd_inside_a_live_entry_and_reaps_one_whose_entry_is_gone(tmp_path):
+    """A deleted cwd is an orphan only when its whole entry is gone. A live entry's job may
+    delete its own working dir (a concurrent pytest run's tmp_path under the shared runner
+    root); TERMing it from another run's prune made that job's tracked exit a false -1."""
+    scratch = get_scratch_dir(tmp_path, prune=False)
+    live_sub, gone_sub = scratch / "live-lane" / "wt", scratch / "gone-lane" / "wt"
+    for path in (live_sub, gone_sub):
+        path.mkdir(parents=True)
+    (scratch / "live-lane" / "log").write_text("still writing", encoding="utf-8")
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    spared = subprocess.Popen(sleeper, cwd=str(live_sub), stdin=subprocess.DEVNULL)
+    orphan = subprocess.Popen(sleeper, cwd=str(gone_sub), stdin=subprocess.DEVNULL)
+    shutil.rmtree(live_sub)
+    shutil.rmtree(gone_sub.parent)
+    try:
+        assert prune_scratch_dir(scratch) == 0
+        assert orphan.wait(timeout=10) is not None
+        assert spared.poll() is None
+    finally:
+        for proc in (spared, orphan):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
@@ -409,13 +426,8 @@ def test_prune_records_removals_and_kills_in_scratch_prune_log(tmp_path: Path) -
         if os.path.realpath(path) != os.path.realpath(stuck):
             real_rmtree(path, *args, **kwargs)
 
-    import psutil
-
-    children = [psutil.Process(worker.pid)]
     try:
-        with patch("hermes_constants_scratch.shutil.rmtree", rmtree), patch(
-            "psutil.process_iter", return_value=children,
-        ):
+        with patch("hermes_constants_scratch.shutil.rmtree", rmtree):
             assert prune_scratch_dir(scratch) == 1
         assert worker.wait(timeout=10) is not None
     finally:
@@ -528,62 +540,6 @@ def test_prune_releases_git_worktree_registration_of_idle_entry(tmp_path):
     assert str(tree) not in listing and not tree.exists()
 
 
-@pytest.mark.platforms("macos")
-class TestSpotlightNoindexScratch:
-    """[daveey] On macOS the scratch dir's real home is ``cache/scratch.noindex`` (Spotlight skips
-    ``*.noindex``) and ``cache/scratch`` is a symlink to it, so TMPDIR churn is never indexed while
-    every ``cache/scratch`` path keeps working."""
-
-    def test_fresh_home_gets_noindex_dir_and_symlink(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("HERMES_SPOTLIGHT_INDEX_CACHE", raising=False)
-        scratch = get_scratch_dir(tmp_path, prune=False)
-        assert scratch == tmp_path / "cache" / "scratch"
-        assert scratch.is_symlink() and os.readlink(scratch) == "scratch.noindex"
-        assert (tmp_path / "cache" / "scratch.noindex").is_dir()
-        (scratch / "f").write_text("x", encoding="utf-8")
-        assert (tmp_path / "cache" / "scratch.noindex" / "f").read_text(encoding="utf-8") == "x"
-
-    def test_existing_real_dir_is_moved_keeping_its_contents_and_open_files(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("HERMES_SPOTLIGHT_INDEX_CACHE", raising=False)
-        old = tmp_path / "cache" / "scratch"
-        (old / "lane").mkdir(parents=True)
-        fh = open(old / "lane" / "log", "w", encoding="utf-8")
-        scratch = get_scratch_dir(tmp_path, prune=False)
-        fh.write("still writing")
-        fh.close()
-        assert scratch.is_symlink()
-        assert (tmp_path / "cache" / "scratch.noindex" / "lane" / "log").read_text(encoding="utf-8") == "still writing"
-        assert (scratch / "lane" / "log").is_file()
-        # idempotent; the reaper still sees entries through the link
-        assert get_scratch_dir(tmp_path, prune=False).is_symlink()
-        idle = scratch / "idle"
-        idle.mkdir()
-        ancient = time.time() - 30 * 3600
-        os.utime(idle, (ancient, ancient))
-        assert prune_scratch_dir(scratch) == 1 and not idle.exists() and scratch.is_symlink()
-
-    def test_dangling_link_is_repaired_and_conflicts_are_left_alone(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("HERMES_SPOTLIGHT_INDEX_CACHE", raising=False)
-        cache = tmp_path / "cache"
-        cache.mkdir()
-        os.symlink("scratch.noindex", cache / "scratch")
-        assert get_scratch_dir(tmp_path, prune=False).is_dir()
-        assert (cache / "scratch.noindex").is_dir()
-        # a real dir next to an existing .noindex sibling: never merged or moved
-        other = tmp_path / "o"
-        (other / "cache" / "scratch").mkdir(parents=True)
-        (other / "cache" / "scratch.noindex").mkdir()
-        assert not get_scratch_dir(other, prune=False).is_symlink()
-
-    def test_opt_out_keeps_a_plain_dir(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HERMES_SPOTLIGHT_INDEX_CACHE", "1")
-        assert not get_scratch_dir(tmp_path / "b", prune=False).is_symlink()
-
-
-@pytest.mark.platforms("not macos")
-def test_other_platforms_keep_a_plain_scratch_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv("HERMES_SPOTLIGHT_INDEX_CACHE", raising=False)
-    assert not get_scratch_dir(tmp_path, prune=False).is_symlink()
 
 def test_write_during_size_walk_is_rescued(tmp_path: Path) -> None:
     """F6 on #139850: no full-tree walk may sit between the final re-check and rmtree.
@@ -756,7 +712,7 @@ def test_prune_keeps_entry_a_registered_hermes_process_works_in_but_reaps_orphan
     process registry's ``processes.json``) is never reaped, and the idle entry it works in is
     kept with an audit line. The orphaned grandchild of a registered shell that already exited
     is no longer Hermes' — it is still reaped and its entry removed. Red on the cwd-only reap."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     scratch = get_scratch_dir(tmp_path, prune=False)
@@ -816,7 +772,7 @@ def test_prune_owner_lookup_survives_symlinked_scratch_and_drops_orphaned_mcp_he
     symlink onto another disk, and an MCP helper whose recorded spawner died is an orphan again
     (reaped, entry removed) while a live background worker keeps its entry."""
     from hermes_cli import process_identity
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     home = tmp_path / "home"
     home.mkdir()

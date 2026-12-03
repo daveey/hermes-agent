@@ -91,14 +91,6 @@ def forked_exit_status(proc, timeout: float | None) -> int | None:
     """Wait for a fork-server child, then read its status under _fork_lock (None on timeout)."""
     from multiprocessing.connection import wait
 
-    # The status bytes can already be consumed while the forkserver still has
-    # its writer open: an empty sentinel is then not readable, even after join.
-    # exitcode polls/caches status, so protect it from Process.start's cleanup.
-    with _fork_lock:
-        status = proc.exitcode
-        if status is not None:
-            proc.join()
-            return status
     if not wait([proc.sentinel], timeout):
         return None
     with _fork_lock:
@@ -137,10 +129,6 @@ class _ForkedPytest:
         finally:
             os.unlink(self._out)
 
-    def poll(self) -> int | None:
-        self.returncode = forked_exit_status(self._proc, 0)
-        return self.returncode
-
     def kill(self) -> None:
         import signal as _signal
 
@@ -154,30 +142,23 @@ class _ForkedPytest:
 
 def start_pytest(
     file: Path, pytest_args: list[str], repo_root: Path, env: dict[str, str], scratch_dir: str,
-    *, targets: list[str] | None = None,
 ) -> tuple[Any, int | None]:
     """Start ``python -m pytest <file> <pytest_args>``; return it and its process group.
-
-    ``targets`` replaces ``<file>`` with those node ids of it (the runner's retry). [daveey]
 
     The group is None on Windows, where the runner kills the tree another way.
     *scratch_dir* holds a forked child's output file until the runner reads it.
     """
     server = _fork_server_for_run(repo_root)
-    # Temporary, targeted evidence for tests passing then hanging at interpreter exit.
-    if file.resolve() == (repo_root / "tests/gateway/test_derived_session_after_delete.py").resolve():
-        pytest_args = [*pytest_args, "-p", "scripts.pytest_exit_diagnostics"]
-    selection = list(targets) if targets else [str(file)]
     # The first files copied os.environ before the knob was popped; no test sees it.
     env.pop("HERMES_TEST_FORKSERVER", None)
     if server is not None:
-        proc = _ForkedPytest(server, [server.argv0, *selection, *pytest_args], repo_root, env, scratch_dir)
+        proc = _ForkedPytest(server, [server.argv0, str(file), *pytest_args], repo_root, env, scratch_dir)
         # The child's first act is setsid(), so its pid is its group. Never ask
         # getpgid here: until setsid runs it reports the fork server's group,
         # which is the runner's own.
         return proc, proc.pid
     proc = subprocess.Popen(
-        [sys.executable, "-m", "pytest", *selection, *pytest_args],
+        [sys.executable, "-m", "pytest", str(file), *pytest_args],
         cwd=repo_root,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

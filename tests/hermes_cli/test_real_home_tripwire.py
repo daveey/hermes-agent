@@ -131,83 +131,6 @@ def test_explicit_opt_out_allows_only_the_disposable_canary(protected_home):
     assert target.read_text(encoding="utf-8") == "opted out"
 
 
-@pytest.mark.parametrize("keyword_database", [False, True])
-def test_sqlite_uri_reads_isolated_replica_from_protected_cwd(tmp_path, monkeypatch, keyword_database):
-    from tests.home_io_guard import HomeIOGuard
-
-    replica = tmp_path / "hub # replica.db"
-    connection = sqlite3.connect(replica)
-    try:
-        connection.execute("CREATE TABLE replica (value TEXT)")
-        connection.execute("INSERT INTO replica VALUES ('isolated')")
-        connection.commit()
-    finally:
-        connection.close()
-    protected = tmp_path / "protected-cwd"
-    protected.mkdir()
-    monkeypatch.chdir(protected)
-    with monkeypatch.context() as patcher:
-        HomeIOGuard(lambda: [protected]).install(patcher)
-        uri = replica.as_uri() + "?mode=ro"
-        connection = (sqlite3.connect(database=uri, uri=True) if keyword_database
-                      else sqlite3.connect(uri, uri=True))
-        try:
-            assert connection.execute("SELECT value FROM replica").fetchone() == ("isolated",)
-        finally:
-            connection.close()
-
-
-@pytest.mark.parametrize("form", ["absolute", "encoded", "localhost", "relative", "symlink", "symlink-nul"])
-def test_sqlite_uri_denies_protected_database_from_checkout(tmp_path, monkeypatch, form):
-    from tests.home_io_guard import HomeIOGuard
-
-    protected = tmp_path / "protected uri"
-    protected.mkdir()
-    target = protected / "state.db"
-    connection = sqlite3.connect(target)
-    connection.close()
-    monkeypatch.chdir(PROJECT_ROOT)  # The checkout is an allowed source/interpreter prefix.
-    if form in ("symlink", "symlink-nul"):
-        link = tmp_path / "replica-link.db"
-        try:
-            link.symlink_to(target)
-        except OSError as exc:
-            pytest.skip(f"symlinks unavailable: {exc}")
-        uri = link.as_uri() + ("%00suffix" if form == "symlink-nul" else "")
-    else:
-        uri = {
-            "absolute": lambda: f"file:{target}",
-            "encoded": lambda: target.as_uri().replace("state.db", "%73tate.db"),
-            "localhost": lambda: target.as_uri().replace("file:///", "file://localhost/", 1),
-            "relative": lambda: "file:" + os.path.relpath(target, PROJECT_ROOT).replace(os.sep, "/"),
-        }[form]()
-    with monkeypatch.context() as patcher:
-        HomeIOGuard(lambda: [protected]).install(patcher)
-        with pytest.raises(AssertionError, match="REAL hermes home"):
-            sqlite3.connect(uri + "?mode=ro", uri=True).close()
-
-
-@pytest.mark.platforms("windows")
-@pytest.mark.parametrize("encoded", ["letter", "colon"])
-def test_sqlite_uri_denies_encoded_windows_drive(tmp_path, monkeypatch, encoded):
-    from tests.home_io_guard import HomeIOGuard
-
-    protected = tmp_path / "protected"
-    protected.mkdir()
-    target = protected / "state.db"
-    connection = sqlite3.connect(target)
-    connection.close()
-    uri = target.as_uri()
-    letter = target.drive[0]
-    replacements = {"letter": (letter, f"%{ord(letter):02X}"), "colon": (":", "%3A")}
-    before, after = replacements[encoded]
-    uri = uri.replace("/" + target.drive, "/" + target.drive.replace(before, after), 1)
-    with monkeypatch.context() as patcher:
-        HomeIOGuard(lambda: [protected]).install(patcher)
-        with pytest.raises(AssertionError, match="REAL hermes home"):
-            sqlite3.connect(uri + "?mode=ro", uri=True).close()
-
-
 def test_close_keeps_a_reused_descriptors_new_owner(tmp_path, monkeypatch):
     from tests.home_io_guard import HomeIOGuard
 
@@ -245,23 +168,6 @@ def test_path_metadata_exemption_tracks_path_changes(protected_home, monkeypatch
     monkeypatch.setenv("PATH", str(protected_home.parent))
     with pytest.raises(AssertionError, match="REAL hermes home"):
         guard.check(target, metadata=True)
-
-
-def test_path_entry_itself_is_lookup_metadata_but_not_readable(protected_home, monkeypatch):
-    """A dev shell with the live venv's bin on PATH: ``isdir(dirname(which("hermes")))`` stats
-    the PATH entry itself. That is command lookup; listing or writing inside it is not."""
-    from tests.home_io_guard import HomeIOGuard
-
-    bin_dir = protected_home / "empty"
-    guard = HomeIOGuard(lambda: [protected_home])
-    monkeypatch.setenv("PATH", str(bin_dir))
-    guard.check(bin_dir, metadata=True)
-    for value, kwargs in ((bin_dir, {}), (bin_dir / "state.db", {"destructive": True})):
-        with pytest.raises(AssertionError, match="REAL hermes home"):
-            guard.check(value, **kwargs)
-    monkeypatch.setenv("PATH", str(protected_home.parent))
-    with pytest.raises(AssertionError, match="REAL hermes home"):
-        guard.check(bin_dir, metadata=True)
 
 
 def test_relative_path_metadata_exemption_tracks_working_directory(protected_home, tmp_path, monkeypatch):
@@ -310,43 +216,6 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
-def test_payload_manifest_beside_a_guarded_checkout_is_readable_not_writable():
-    """hermes_bootstrap's sealed-payload probe reads ``<checkout>/../manifest.json`` on first import,
-    often lazily mid-test. With the checkout inside a guarded root (default install, or a worktree
-    under ~/.hermes/cache/scratch) that read is the checkout's own layout probe: allowed. Writing or
-    deleting it, and any other sibling, are still refused."""
-    from tests.home_io_guard import HomeIOGuard
-
-    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
-    manifest = PROJECT_ROOT.parent / "manifest.json"
-    guard.check(manifest)
-    with pytest.raises(AssertionError, match="REAL hermes home"):
-        guard.check(manifest, destructive=True)
-    with pytest.raises(AssertionError, match="REAL hermes home"):
-        guard.check(PROJECT_ROOT.parent / "manifest.json.bak")
-
-
-def test_checkout_identity_probes_are_readable_not_writable():
-    """pm.environments.store_root walks the checkout and every ancestor for ``install-stamp.json``;
-    owning_home_root reads ``<checkout parent>/installs/<key>/facts.json``. With the checkout in a
-    guarded root (a worktree under the scratch TMPDIR, or the live install) those reads are the
-    checkout's own probes: allowed. Writes and other siblings stay refused."""
-    from tests.home_io_guard import HomeIOGuard
-
-    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
-    stamp = PROJECT_ROOT.parent / "install-stamp.json"
-    facts = PROJECT_ROOT.parent / "installs" / "abc123" / "facts.json"
-    guard.check(stamp)
-    guard.check(facts)
-    for path in (stamp, facts):
-        with pytest.raises(AssertionError, match="REAL hermes home"):
-            guard.check(path, destructive=True)
-    with pytest.raises(AssertionError, match="REAL hermes home"):
-        guard.check(PROJECT_ROOT.parent / "installs" / "abc123" / "other.json")
-    with pytest.raises(AssertionError, match="REAL hermes home"):
-        guard.check(PROJECT_ROOT.parent / "install-stamp.json.bak")
-
-
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the
@@ -391,67 +260,3 @@ def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
-
-
-def test_hermes_home_nested_in_the_real_root_is_sandboxed(tmp_path):
-    """``HERMES_HOME=$(mktemp -d)`` from a Hermes worker shell (TMPDIR=<real root>/cache/scratch)
-    hands pytest a "custom" home INSIDE the real root. Honoring it froze import-time homes
-    (``tui_gateway.server._hermes_home``) there, so resolving or writing them tripped the
-    real-home guard on ``<root>/cache``. The conftest must sandbox it like the root itself."""
-    fake_user = tmp_path / "user"
-    scratch = fake_user / ".hermes" / "cache" / "scratch"
-    nested_home = scratch / "tmp.abc123"
-    nested_home.mkdir(parents=True)
-    probe = tmp_path / "test_probe.py"
-    probe.write_text(textwrap.dedent(f"""
-        import os
-        from pathlib import Path
-
-        # Collection-time, like any test module importing tui_gateway.server at the top.
-        from tui_gateway import server
-        COLLECTION_HOME = os.environ["HERMES_HOME"]
-
-        def test_session_home_is_outside_the_real_root():
-            real_root = Path({str(fake_user / ".hermes")!r}).resolve()
-            home = Path(COLLECTION_HOME).resolve()
-            assert not home.is_relative_to(real_root), home
-            (home / "probe.txt").write_text("ok")
-
-        def test_import_time_home_resolves_under_the_guard():
-            # process_consumer_health.register() does exactly this for the session home.
-            Path(server._hermes_home).resolve()
-        """), encoding="utf-8")
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("TMPDIR", "TMP", "TEMP", "HERMES_SCRATCH_DIR", "HERMES_TEST_SANDBOX_HOME")}
-    env.update(HOME=str(fake_user), HERMES_HOME=str(nested_home), TMPDIR=str(scratch))
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", str(probe)],
-        cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=180,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "2 passed" in result.stdout
-    assert not (nested_home / "probe.txt").exists()
-
-
-def test_linked_worktree_git_dir_is_the_checkouts_own_metadata(tmp_path):
-    """A linked worktree's ``.git`` file names its git dir (under the home's checkout for
-    hermes-core-wt trees); that dir counts as the checkout's, a plain clone contributes nothing,
-    and the rest of the home stays refused."""
-    from tests.home_io_guard import linked_worktree_git_dirs
-
-    home = tmp_path / "home"
-    own = home / "hermes-agent" / ".git" / "worktrees" / "mine"
-    own.mkdir(parents=True)
-    tree = tmp_path / "wt"
-    tree.mkdir()
-    (tree / ".git").write_text(f"gitdir: {own}\n")
-    assert linked_worktree_git_dirs(tree) == {own.resolve()}
-    relative = tmp_path / "rel"
-    relative.mkdir()
-    (relative / ".git").write_text("gitdir: ../home/hermes-agent/.git/worktrees/mine\n")
-    assert linked_worktree_git_dirs(relative) == {own.resolve()}
-    plain = tmp_path / "plain"
-    (plain / ".git").mkdir(parents=True)
-    assert linked_worktree_git_dirs(plain) == set()
-    assert linked_worktree_git_dirs(tmp_path / "absent") == set()

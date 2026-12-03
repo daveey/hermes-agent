@@ -2,7 +2,6 @@
 
 from agent import chat_completion_helpers as h
 from agent import chat_completion_wait_notice as wn
-from agent.usage_execution import AccountingFatal
 
 
 class _NonStreamRequest:
@@ -76,10 +75,6 @@ class _NonStreamRequest:
                 watchdog_context_token = watchdog_state_var.set(self.codex_watchdog_state)
             self.result["response"] = h._dispatch_nonstreaming_api_request(
                 self.agent, self.api_kwargs, make_client=self._make_client)
-        except AccountingFatal as error:
-            # A fatal journal/ACK failure is not a provider failure, even after
-            # cancellation. Transfer it to the caller; never lose it in a daemon.
-            self.result["error"] = error
         except Exception as e:
             # Our own force-close caused this error: swallow it, the main
             # thread raises InterruptedError (#6600). Retirement logs at info

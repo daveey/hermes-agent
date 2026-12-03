@@ -106,7 +106,7 @@ class ComputeHost:
         # Every caller hard-exits next (os._exit skips atexit): a foreground command still
         # running in its own process group would outlive the host.
         with contextlib.suppress(Exception):
-            from tools.environments.base import kill_live_foreground_processes
+            from terminal_backends.environment import kill_live_foreground_processes
             kill_live_foreground_processes()
         # ...and the opt-in shared-metrics rows that atexit hook would have written (bounded).
         from hermes_cli.observability.shared_metrics_process import flush_before_hard_exit
@@ -200,10 +200,7 @@ class ComputeHost:
                 return
             # In the child the shared helper interrupts the local agent and releases this
             # process's pending clarify Event (the parent only has a metadata mirror).
-            # [daveey] The parent already applied the durable Stop fence for a plain Stop before sending this
-            # frame (its frame carries no origin); the child must never write one for send-now/rewind/plugin.
-            server._interrupt_session_turn(sid, session, reason=frame.get("reason") or None,
-                                           cancel_automation_replays=False)
+            server._interrupt_session_turn(sid, session)
             self._reply("interrupt.ack", sid, request_id, applied=True, applied_ns=now_ns())
         self._guarded(frame, "interrupt.ack", body, applied=False)
 
@@ -280,9 +277,7 @@ class ComputeHost:
             server._run_prompt_submit(
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 display_metadata=(frame.get("display_metadata")
-                                  if isinstance(frame.get("display_metadata"), dict) else None),
-                input_origin=str(frame.get("input_origin") or ""),  # [daveey] the parent prompt.submit's origin
-                latency_ids=_frame_latency_ids(frame))
+                                  if isinstance(frame.get("display_metadata"), dict) else None))
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 while run_thread.is_alive():
@@ -353,14 +348,14 @@ class ComputeHost:
         key = str(frame.get("session_key") or sid)
         history = frame.get("history") if isinstance(frame.get("history"), list) else []
         profile_home = str(frame.get("profile_home") or "")
-        session_db = home_token = secret_token = None
+        session_db = persistence = home_token = secret_token = None
         owns_db = False
         try:
             if profile_home:
                 from hermes_constants import set_hermes_home_override
                 from agent.secret_scope import build_profile_secret_scope, set_secret_scope
                 from hermes_cli.env_loader import hydrate_profile_secret_sources
-                from hermes_state_registry import acquire
+                from persistence_assembly import open_persistence, profile_scope
                 home_token = set_hermes_home_override(profile_home)
                 # External sources first (1Password / Bitwarden / secrets.command): this isolated
                 # turn process never ran the launch dotenv path for the routed profile, so without
@@ -372,8 +367,9 @@ class ComputeHost:
                     build_profile_secret_scope(Path(profile_home)), profile_home=profile_home)
                 # DEDICATED handle — ours only until _make_agent succeeds, then the agent owns
                 # it. A RAISING _make_agent is the one path where nothing takes it (``owns_db``).
-                session_db = acquire(Path(profile_home) / "state.db")
+                session_db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
                 owns_db = True
+                persistence = server._persistence_beside(session_db)
             agent = server._make_agent(
                 sid, key, session_id=key, model_override=frame.get("model_override"),
                 reasoning_config_override=frame.get("reasoning_config_override"),
@@ -382,14 +378,14 @@ class ComputeHost:
                 cwd_override=str(frame.get("cwd") or "") or None,
                 context_cwd_is_launch_artifact=bool(
                     frame.get("context_cwd_is_launch_artifact", False)),
-                session_db=session_db, auth_user_id=frame.get("auth_user_id"))
+                session_db=session_db, persistence=persistence, auth_user_id=frame.get("auth_user_id"))
             if server._transfer_db_to_agent(agent, session_db):
                 owns_db = False
         finally:
             if owns_db and session_db is not None:
                 with contextlib.suppress(Exception):
-                    from hermes_state_registry import release_or_close
-                    release_or_close(session_db)
+                    session_db.close()
+                server._release_persistence(persistence)
             if home_token is not None:
                 with contextlib.suppress(Exception):
                     from hermes_constants import reset_hermes_home_override
@@ -532,15 +528,6 @@ class ComputeHost:
                 self.emit({"type": "orphan", "old_ppid": self._parent_pid, "ppid": ppid})
                 self.shutdown(reason="orphan")
                 os._exit(0)
-
-
-def _frame_latency_ids(frame: dict) -> dict | None:
-    """[daveey] The parent's validated trace; a malformed one is observation only and never fails the turn."""
-    from hermes_cli.web_turn_stages import admit_trace
-    try:
-        return admit_trace(frame).get("latency_trace")
-    except ValueError:
-        return None
 
 
 def _history_meta(session: dict) -> dict[str, Any]:

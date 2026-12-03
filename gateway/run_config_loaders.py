@@ -10,20 +10,19 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
-import time
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+import hermes_time
 
 from gateway.config import Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, DEFAULT_GATEWAY_POST_INTERRUPT_GRACE_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT, DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
-    DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT, EXTERNAL_GATEWAY_SUPERVISOR_ENV,
-    LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S, parse_cron_drain_timeout,
+    DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT, parse_cron_drain_timeout,
     parse_restart_after_turn_timeout, parse_restart_drain_timeout,
-    launchd_service_label, parse_signal_interrupt_grace_timeout, read_launchd_exit_timeout_with_source,
+    launchd_service_label, parse_signal_interrupt_grace_timeout, read_launchd_exit_timeout_s,
     resolve_launchd_capped_drain,
 )
 from gateway.session import SessionSource
@@ -46,24 +45,33 @@ def _profile_channel_overrides(home: Path, platform: Platform):
     ``platform_section`` picks (a top-level ``<platform>:`` block first) wins for the overrides and
     the platform keys it sets. ``GatewayConfig.from_dict(raw)`` alone reads only the nested form."""
     from gateway.config import GatewayConfig, PlatformConfig
-    from gateway.config_loader import merge_platform_sections, platform_section
+    from gateway.config_loader import merge_platform_sections, platform_section, with_yaml_fallback
     from gateway.run import _load_gateway_config
-    raw = _load_gateway_config(home / "config.yaml")
-    name, gateway_section = str(platform.value), raw.get("gateway")
-    merged = merge_platform_sections(raw, gateway_section, {}).get(name) or {}
-    overrides, extra = merged.get("channel_overrides"), PlatformConfig.from_dict(merged).extra
-    section, toplevel = platform_section(raw, name, (
-        gateway_section.get("platforms") if isinstance(gateway_section, dict) else None))
-    if isinstance(section, dict) and isinstance(section.get("channel_overrides"), dict):
-        overrides = section["channel_overrides"]
-    if toplevel and isinstance(section, dict):
-        # A root block's keys win, except over what the user authored under ``platforms.<p>.extra``.
-        authored = merged.get("extra")
-        extra = {**extra, **PlatformConfig.from_dict(section).extra,
-                 **(authored if isinstance(authored, dict) else {})}
-    return GatewayConfig.from_dict({"platforms": {name: {
-        "channel_overrides": overrides if isinstance(overrides, dict) else {},
-        "allow_silence": extra.get("allow_silence")}}})
+    name = str(platform.value)
+
+    def only(overrides: Any, allow_silence: Any) -> GatewayConfig:
+        return GatewayConfig.from_dict({"platforms": {name: {
+            "channel_overrides": overrides if isinstance(overrides, dict) else {},
+            "allow_silence": allow_silence}}})
+
+    def read() -> GatewayConfig:
+        raw = _load_gateway_config(home / "config.yaml")
+        gateway_section = raw.get("gateway")
+        merged = merge_platform_sections(raw, gateway_section, {}).get(name) or {}
+        overrides, extra = merged.get("channel_overrides"), PlatformConfig.from_dict(merged).extra
+        section, toplevel = platform_section(raw, name, (
+            gateway_section.get("platforms") if isinstance(gateway_section, dict) else None))
+        if isinstance(section, dict) and isinstance(section.get("channel_overrides"), dict):
+            overrides = section["channel_overrides"]
+        if toplevel and isinstance(section, dict):
+            # A root block's keys win, except over what the user authored under ``platforms.<p>.extra``.
+            authored = merged.get("extra")
+            extra = {**extra, **PlatformConfig.from_dict(section).extra,
+                     **(authored if isinstance(authored, dict) else {})}
+        return only(overrides, extra.get("allow_silence"))
+
+    # That profile's own gateway load drops a config.yaml it cannot process, overrides included.
+    return with_yaml_fallback(home, read, lambda: only(None, None))
 
 
 DEFAULT_HUMAN_DELAY_RANGE_MS: tuple[int, int] = (800, 2500)
@@ -190,6 +198,21 @@ class GatewayConfigLoadersMixin:
         if not config:
             return None
         return _get_channel_override(config, platform, chat_id, thread_id=thread_id, parent_id=parent_id)
+
+    def _idle_compact_after_for_source(self, source: SessionSource, user_config: dict) -> int:
+        """``compression.idle_compact_after_seconds`` for *source*'s chat: the first ``channel_overrides``
+        entry along chat -> thread -> parent that sets it (0 = off in that channel), else the global
+        value from the turn's *user_config*. A channel policy, so it outlives ``/new``."""
+        override = self._channel_override(source.platform, source.chat_id or "", source.thread_id,
+                                          source.parent_chat_id, source)
+        value = getattr(override, "idle_compact_after_seconds", None)
+        if value is not None:
+            return value
+        configured = cfg_get(user_config or {}, "compression", "idle_compact_after_seconds", default=0)
+        try:
+            return max(0, int(configured or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def _serving_channel_config(self, source: SessionSource, *, unbound_reads_home: bool = False):
         """The config whose ``channel_overrides`` serve *source*.
@@ -566,7 +589,7 @@ class GatewayConfigLoadersMixin:
         return value
 
     @staticmethod
-    def _load_launchd_exit_timeout(drain_timeout: float, *, platform: Optional[str] = None) -> Optional[float]:
+    def _load_launchd_exit_timeout(drain_timeout: float) -> Optional[float]:
         """Read the live launchd ``ExitTimeOut`` this job runs under, if any.
 
         launchd is the one supervisor the gateway cannot size from config: the per-user (gui)
@@ -576,58 +599,27 @@ class GatewayConfigLoadersMixin:
         when ``launchctl print`` is unavailable. Logs a WARNING when the configured drain exceeds
         the live budget so the misconfiguration is visible at boot, not at the next SIGKILL.
         """
-        platform = sys.platform if platform is None else platform  # data, so both arms test on any host
-        label = launchd_service_label(platform=platform)
-        # Fail-open (None on any probe failure). [daveey] A sandboxed gateway cannot exec launchctl; its
-        # unsandboxed launcher's HERMES_LAUNCHD_EXIT_TIMEOUT_S stands in then (source "launcher").
-        exit_timeout, source = (read_launchd_exit_timeout_with_source(label, platform=platform)
-                                if label else (None, None))
+        label = launchd_service_label()
+        if label is None:
+            return None
+        # read_launchd_exit_timeout_s is already fail-open (returns None on any probe failure).
+        exit_timeout = read_launchd_exit_timeout_s(label)
         if exit_timeout is None:
-            return GatewayConfigLoadersMixin._assumed_launchd_exit_timeout(label, platform)
-        via = " (from launcher)" if source == "launcher" else ""
+            return None
         effective = resolve_launchd_capped_drain(drain_timeout, exit_timeout)
         if effective < drain_timeout:
             logger.warning(
-                "restart_drain_timeout=%.0fs exceeds the live launchd exit timeout (%.0fs) for %s%s; "
+                "restart_drain_timeout=%.0fs exceeds the live launchd exit timeout (%.0fs) for %s; "
                 "signal-driven stops will drain at most %.0fs so teardown finishes before launchd "
                 "SIGKILLs (launchd clamps ExitTimeOut in the per-user domain).",
-                drain_timeout, exit_timeout, label, via, effective,
+                drain_timeout, exit_timeout, label, effective,
             )
         else:
             logger.info(
-                "launchd exit timeout for %s is %.0fs%s (drain %.0fs fits)",
-                label, exit_timeout, via, drain_timeout,
+                "launchd exit timeout for %s is %.0fs (drain %.0fs fits)",
+                label, exit_timeout, drain_timeout,
             )
         return exit_timeout
-
-    @staticmethod
-    def _assumed_launchd_exit_timeout(label: Optional[str], platform: str) -> Optional[float]:
-        """[daveey] Budget for a darwin ``--external-supervisor`` gateway that cannot read its live ``ExitTimeOut``.
-
-        Under the generated plist that gateway IS a launchd job, and the gui domain clamps every job to at most
-        ``LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S``. "No limit" there let a SIGTERM drain run its full configured
-        length past launchd's SIGKILL of the job, so launchd restarted into a gateway still tearing down
-        (gateway-cc28b19bca). Assume the clamp instead, and leave a ``gateway.launchd_budget_missing`` exit-diag
-        row so the coach files the lost label as a defect. Any other gateway keeps ``None`` (fail-open).
-        """
-        external = str(os.environ.get(EXTERNAL_GATEWAY_SUPERVISOR_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}
-        if platform != "darwin" or not external:
-            return None
-        assumed = float(LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S)
-        reason = "probe_failed" if label else "no_label"
-        logger.warning(
-            "launchd_budget_missing: --external-supervisor gateway could not read its launchd exit timeout "
-            "(%s, label %s); assuming the per-user clamp of %.0fs so signal-driven stops end before launchd SIGKILLs",
-            reason, label or "unset", assumed,
-        )
-        try:
-            from hermes_cli.gateway_exit_diag import make_exit_diag
-            make_exit_diag()("gateway.launchd_budget_missing", reason=reason, label=label,
-                             assumed_exit_timeout_s=int(assumed),
-                             xpc_service_name=os.environ.get("XPC_SERVICE_NAME"))
-        except Exception:  # health: allow BLE001 -- the diag row must never break gateway boot
-            logger.debug("launchd_budget_missing diag write failed", exc_info=True)
-        return assumed
 
     @classmethod
     def _load_env_or_agent_cfg_timeout(cls, env_var: str, cfg_key: str, parse, default: float) -> float:
@@ -776,14 +768,9 @@ class GatewayConfigLoadersMixin:
         """
         if agent is None:
             return
-        if isinstance(getattr(agent, "model_routing", None), dict):
-            # Class recovery alone owns billing/class policy, including cached turns.
-            agent._fallback_chain = []
-            agent._fallback_model = None
-            return
         new_chain = list(chain or [])
         rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
-        if getattr(agent, "_fallback_activated", False) and rate_limited_until > time.monotonic():
+        if getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock():
             return
         old_chain = list(getattr(agent, "_fallback_chain", []) or [])
         agent._fallback_chain = new_chain

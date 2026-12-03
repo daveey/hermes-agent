@@ -14,10 +14,6 @@ import contextlib
 import copy
 import functools
 from hermes_cli.web_read_coalescing import coalesced_read
-from hermes_cli.web_thread_lanes import lane_runner, run_in_lane
-from hermes_cli import loop_accounting as _la  # [daveey] per-route pass accounting
-from hermes_cli import sessions_display_carry as _display_carry  # [daveey] successor boot carry (legacy writer)
-from hermes_cli.web_json_response import encoded_in_thread, native_json_response, per_request_response
 import inspect
 import json
 import logging
@@ -32,38 +28,28 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query
 
-from hermes_cli.session_listing import (
-    INTERACTIVE_SIDEBAR_SOURCES, MESSAGING_SIDEBAR_SOURCES, SUBAGENT_SOURCE,
-    automated_listing_exclusion, automated_policy_key, automated_session_sources,
-    sidebar_recents_sources, stamp_automated, subagent_listing_scope)
-from hermes_cli.profile_session_scan_cache import ProfileSessionScanCache
-from hermes_cli.sessions_fact_routes import ScopedSessionsRoutes
 from hermes_cli import sessions_projection
+from hermes_cli.session_listing import (
+    INTERACTIVE_SIDEBAR_SOURCES,
+    MESSAGING_SIDEBAR_SOURCES,
+    SUBAGENT_SOURCE,
+    automated_session_sources,
+    sidebar_recents_sources,
+    stamp_automated,
+    subagent_listing_scope,
+)
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.profiles import ProfileIdentitySettlementPending
-from hermes_cli.kanban_session_activity import annotate_kanban_activity as _raw_annotate_kanban_activity, one_annotation_snapshot
-from hermes_cli.cron_session_activity import annotate_cron_activity as _raw_annotate_cron_activity
-from hermes_cli.goal_session_activity import annotate_goal_activity as _raw_annotate_goal_activity
-from hermes_cli.process_session_activity import annotate_background_activity as _raw_annotate_background_activity
-from hermes_cli.subagent_session_activity import annotate_subagent_activity as _raw_annotate_subagent_activity
-from hermes_cli.turn_session_activity import annotate_turn_activity as _raw_annotate_turn_activity
-from hermes_cli.review_session_activity import annotate_review_wait as _raw_annotate_review_wait
-from hermes_cli.kanban_annotation_facts import best_effort as _best_effort
-# [daveey] Optional enrichment: an unavailable fact projection never fails the list/sidebar (see best_effort).
-annotate_kanban_activity = _best_effort(_raw_annotate_kanban_activity, "kanban")
-annotate_cron_activity = _best_effort(_raw_annotate_cron_activity, "cron")
-annotate_goal_activity = _best_effort(_raw_annotate_goal_activity, "goal")
-annotate_background_activity = _best_effort(_raw_annotate_background_activity, "background")
-annotate_subagent_activity = _best_effort(_raw_annotate_subagent_activity, "subagent")
-annotate_turn_activity = _best_effort(_raw_annotate_turn_activity, "turn")
-annotate_review_wait = _best_effort(_raw_annotate_review_wait, "review")
+from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
-from hermes_cli.web_server_sessions import _open_session_db_at_path
-from hermes_state_health import STORAGE_CORRUPT, note_storage_error, storage_state
+from hermes_cli.web_server_sessions import _open_session_db_at_path, _session_rows
+from persistence import StorageState
+from persistence.conversation.sessions import SessionCountQuery
+from persistence_assembly import profile_scope, storage_health, store_location
 from starlette.concurrency import run_in_threadpool
 from hermes_cli.web_models import (
     ProfileCreate, ProfileActiveUpdate, ProfileExport, ProfileImport, ProfileRename,
@@ -189,9 +175,6 @@ def _profile_targets(log_label: str) -> list[tuple[str, Path]]:
         targets = []
     if not targets:
         targets.append(("default", profiles_mod.get_profile_dir("default")))
-    # [daveey] D2: keep every profile's ranked-id memo resident across a fan-out (+4 for transient stores).
-    import hermes_state_recency
-    hermes_state_recency.reserve_stores(len(targets) + 4)
     return scope_to_launch_profile(targets, lambda target: target[0])
 
 
@@ -217,50 +200,53 @@ def _tag_rows(rows: list[dict[str, Any]], name: str, now: float) -> list[dict[st
     return rows
 
 
+def _pinned_window(rows: list[dict[str, Any]], offset: int, cap: int) -> list[dict[str, Any]]:
+    """``rows[offset:offset+cap]`` plus every pinned row past it: the per-profile queries
+    back-fill pinned rows past their LIMIT, so truncating on recency alone would drop them."""
+    window = rows[offset:offset + cap]
+    if len(rows) > offset + cap:
+        seen = {id(s) for s in window}
+        window.extend(s for s in rows[offset + cap:] if s.get("pinned") and id(s) not in seen)
+    return window
+
+
 def _recency(s: dict[str, Any]) -> Any:
     return s.get("last_active") or s.get("started_at") or 0
 
 
 def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
                      fn: Callable[[Any], Any]) -> Any:
-    """``fn(db)`` against the profile's read-only state.db; None when the file is missing,
-    the open fails or ``fn`` raises (warned once, recorded in ``errors`` when given).
+    """``fn(store)`` against a storage interface reader on the profile's state.db; None when the file is
+    missing, the open fails or ``fn`` raises (warned once, recorded in ``errors`` when given).
 
     Read-only on the healthy path: this runs on every sidebar refresh, so it must not
     routinely DDL/write-lock another profile's live DB. A store that predates a schema addition
     gets the missing declared tables/columns ONCE from the open helper, and only while no gateway
     owns it; an owned store is reported in ``errors`` with the restart remedy (#140315)."""
-    db_path = Path(home) / "state.db"
-    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-    primary_mode = is_aurora_primary_enabled()
-    if not primary_mode and not db_path.exists():
+    db_path = _profile_state_db(home)
+    if db_path is not None and not db_path.exists():
         return None
-    db = None
+    target = db_path if db_path is not None else Path(home) / "state.db"
+    store = None
     try:
-        if primary_mode:
-            from hermes_state import SessionDB
-            db = SessionDB(db_path=db_path, read_only=True)
-        else:
-            db = _open_session_db_at_path(db_path, read_only=True)
-        return fn(db)
+        store = _open_session_db_at_path(target, read_only=True)
+        return fn(store)
     except Exception as exc:
-        # An open that dies on a damaged file never reaches SessionDB's read helpers.
-        note_storage_error(db_path, exc)
         _warn_profile_read_error(name, exc)
         if errors is not None:
             errors.append({"profile": name, "error": str(exc)})
         return None
     finally:
-        if db is not None:
-            db.close()
+        if store is not None:
+            store.close()
 
 
 def _corrupt_profile_stores(targets) -> dict[str, str]:
     """``{profile: "corrupt"}`` for every scanned profile whose state.db this process has latched
-    as structurally corrupt (``hermes_state_health``). Lets Desktop tell an empty or partial list
+    as structurally corrupt (the store's health latch). Lets Desktop tell an empty or partial list
     from a damaged store, including when some reads still succeed (#72046)."""
-    return {name: STORAGE_CORRUPT for name, home in targets
-            if storage_state(Path(home) / "state.db") == STORAGE_CORRUPT}
+    return {name: StorageState.CORRUPT.value for name, home in targets
+            if storage_health(profile_scope(home=Path(home))).storage_state() is StorageState.CORRUPT}
 
 
 # Sidebar scan cache TTL: short enough that the UI never shows meaningfully stale data, long
@@ -315,8 +301,8 @@ def _sidebar_profile_cache_clear():
         _SIDEBAR_PROFILE_CACHE.clear()
 
 
-def _profile_state_db(home) -> Path:
-    return Path(home) / "state.db"
+def _profile_state_db(home) -> Optional[Path]:
+    return store_location(profile_scope(home=Path(home)))
 
 
 def _slice_has_rows(slices: dict[str, Any]) -> bool:
@@ -327,6 +313,18 @@ def _retryable_profile_errors(errors: list[dict[str, str]], scanned) -> list[dic
     """Scan failures Retry can re-attempt. A latched corrupt store has its own notice."""
     corrupt = set(_corrupt_profile_stores(scanned))
     return [dict(err) for err in errors if err.get("profile") not in corrupt]
+
+
+def _failed_load_slice(errors: list[dict[str, str]], **extra) -> dict[str, Any]:
+    """Failed load: no ``sessions`` key. An empty list would read as data loss."""
+    return {"failed": True, "retry": True, "errors": [dict(err) for err in errors], **extra}
+
+
+def _profiles_failed(errors: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+    return {
+        err["profile"]: {"failed": True, "retry": True, "error": err.get("error", "")}
+        for err in errors if err.get("profile")
+    }
 
 
 def _sidebar_singleflight_cache(func):
@@ -356,18 +354,18 @@ def _sidebar_singleflight_cache(func):
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
         ttl = _SIDEBAR_CACHE_TTL_SECONDS
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        if ttl <= 0 or bound.arguments.get("list_slices") is True:
+        if ttl <= 0:
             return func(*args, **kwargs)
 
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
         key = tuple(bound.arguments.items())
         cached = _lookup(key)
         if cached is not miss:
             return cached
 
-        # Direct synchronous callers still share the refresh lock. HTTP contenders
-        # are admitted asynchronously below, before consuming a worker slot.
+        # A plain Lock is intentional: FastAPI executes this sync handler in the AnyIO
+        # worker pool, so contenders sleep without holding the GIL.
         with refresh_lock:
             cached = _lookup(key)
             if cached is not miss:
@@ -390,32 +388,63 @@ def _sidebar_singleflight_cache(func):
                     cache.popitem(last=False)
             return result
 
-    # The HTTP path JSON-encodes in the worker thread (web_json_response), never on the loop.
-    # Misses read state.db per profile: the sessions lane. A fresh hit is an in-memory copy: control, so it
-    # never queues behind a slow miss. (web_thread_lanes) [daveey]
-    admitted = coalesced_read(encoded_in_thread(wrapped), thread_runner=lane_runner("sessions"))
-
-    def _lookup_encoded(key):
-        cached = _lookup(key)
-        return cached if cached is miss else native_json_response(cached)
-
-    @functools.wraps(admitted)
-    async def http_endpoint(*args, **kwargs):
-        # Fresh hits must not queue behind an unrelated slow cache miss.
-        if _SIDEBAR_CACHE_TTL_SECONDS > 0:
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            cached = await run_in_lane("control", _lookup_encoded, tuple(bound.arguments.items()))
-            if cached is not miss:
-                return per_request_response(cached)
-        return per_request_response(await admitted(*args, **kwargs))
-
-    wrapped.http_endpoint = http_endpoint
     return wrapped
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
+
+
+def annotate_kanban_activity(rows: list[dict[str, Any]], display: bool = True) -> list[dict[str, Any]]:
+    """Stamp Aurora kanban activity fields on session rows when Aurora kanban is active."""
+    try:
+        from hermes_cli import aurora_kanban
+
+        if aurora_kanban.is_aurora_kanban_enabled():
+            return aurora_kanban.annotate_kanban_activity_aurora(rows, display=display)
+    except Exception:  # health: allow BLE001 -- session listing must render even if kanban annotation fails
+        _log.debug("failed to annotate kanban activity", exc_info=True)
+    return rows
+
+
+def annotate_goal_activity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def annotate_cron_activity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def annotate_background_activity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def annotate_turn_activity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def annotate_subagent_activity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def annotate_review_wait(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def _annotate_list_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    annotate_kanban_activity(rows, display=True)
+    annotate_goal_activity(rows)
+    annotate_cron_activity(rows)
+    annotate_background_activity(rows)
+    annotate_turn_activity(rows)
+    annotate_subagent_activity(rows)
+    return annotate_review_wait(rows)
+
+
+def _annotate_sidebar_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    annotate_subagent_activity(rows)
+    return annotate_review_wait(annotate_turn_activity(annotate_background_activity(
+        annotate_cron_activity(annotate_goal_activity(annotate_kanban_activity(rows, display=True))))))
 
 
 def _aurora_profile_automated_policy(
@@ -537,31 +566,128 @@ def _fetch_aurora_sidebar_recents(
     return rows, totals
 
 
-_PROFILE_SESSION_SCAN_LOCK = threading.Lock()
-_PROFILE_SESSION_SCAN_CACHE = ProfileSessionScanCache()
-# [daveey] The project tree's rows per profile, on their own lock: a tree scan of a large store must not hold up
-# ``/api/profiles/sessions``' scans (t_01a21ab4eb964866).
-_PROJECT_TREE_SCAN_LOCK = threading.Lock()
-_PROJECT_TREE_SCAN_CACHE = ProfileSessionScanCache()
+def _profiles_sessions_aurora(
+    aurora_sessions: Any,
+    *,
+    limit: int,
+    offset: int,
+    min_messages: int,
+    archived: str,
+    order: str,
+    profile: str,
+    source: str | None,
+    sources: str | None,
+    exclude_sources: str | None,
+    full: bool,
+    automated: str,
+) -> Optional[dict[str, Any]]:
+    scope_profile = (profile or "all").strip() or "all"
+    try:
+        aurora_res = aurora_sessions.list_sessions(
+            profile_name=None if scope_profile == "all" else scope_profile,
+            archived=archived,
+            order=order,
+            offset=offset,
+            limit=limit,
+            min_messages=max(0, min_messages),
+            source=source or None,
+            sources=_csv_list(sources) or None,
+            exclude_sources=_csv_list(exclude_sources) or None,
+            include_children=False,
+            include_subagents=False,
+            full=full,
+        )
+    except aurora_sessions.AuroraSessionsError as exc:
+        if aurora_sessions.is_aurora_primary_enabled():
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        _log.warning("GET /api/profiles/sessions Aurora read failed, falling back to SQLite: %s", exc)
+        return None
+    profile_homes = dict(_profile_targets("GET /api/profiles/sessions"))
+    auto_cache: dict[str, Any] = {}
+    filtered_rows: list[dict[str, Any]] = []
+    for row in aurora_res["sessions"]:
+        pname = str(row.get("profile") or row.get("profile_name") or "default")
+        policy = _aurora_profile_automated_policy(pname, profile_homes, auto_cache)
+        stamp_automated([row], automated_sources=policy)
+        if automated == "exclude" and row.get("automated"):
+            continue
+        filtered_rows.append(row)
+    if not full:
+        _strip_session_list_rows(filtered_rows)
+    _annotate_list_rows(filtered_rows)
+    return sessions_projection.assemble_sessions(
+        filtered_rows, aurora_res["profile_totals"], limit, offset, [], {},
+    )
 
 
-def _clone_tree_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Copy ``project_tree_rows`` for one response: annotation and tree building stamp these dicts, and their only
-    container values are small lists (``_lineage_ids``). Much cheaper than a deep copy of 2,000 rows."""
-    return [{k: (copy.deepcopy(v) if isinstance(v, (list, dict, set)) else v) for k, v in row.items()}
-            for row in rows]
+def _profiles_sidebar_aurora(
+    aurora_sessions: Any,
+    *,
+    recents_scope: str,
+    recents_exclude_list: list[str],
+    messaging_exclude_list: list[str],
+    cap: dict[str, int],
+) -> Optional[dict[str, Any]]:
+    prof_filter = None if recents_scope == "all" else recents_scope
+    profile_homes = dict(_profile_targets("GET /api/profiles/sessions/sidebar"))
+    auto_cache: dict[str, Any] = {}
+    try:
+        recents_rows, prof_totals_rec = _fetch_aurora_sidebar_recents(
+            aurora_sessions,
+            recents_scope=recents_scope,
+            prof_filter=prof_filter,
+            limit=cap["recents"],
+            profile_homes=profile_homes,
+            recents_exclude_list=recents_exclude_list,
+            auto_cache=auto_cache,
+        )
+        cron_res = aurora_sessions.list_sessions(
+            profile_name=prof_filter, archived="exclude", order="recent",
+            limit=cap["cron"], min_messages=1, source="cron",
+            include_children=False, include_subagents=False,
+        )
+        msg_res = aurora_sessions.list_sessions(
+            profile_name=prof_filter, archived="exclude", order="recent",
+            limit=cap["messaging"], min_messages=1,
+            sources=list(MESSAGING_SIDEBAR_SOURCES), exclude_sources=messaging_exclude_list or None,
+            include_children=False, include_subagents=False,
+        )
+        usage_res = aurora_sessions.get_usage_totals(
+            profile_name=prof_filter, min_messages=1, include_archived=False,
+        )
+    except aurora_sessions.AuroraSessionsError as exc:
+        if aurora_sessions.is_aurora_primary_enabled():
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        _log.warning("GET /api/profiles/sessions/sidebar Aurora failed, falling back to SQLite: %s", exc)
+        return None
+    slice_rows = {
+        "recents": _stamp_aurora_rows(recents_rows, profile_homes, auto_cache),
+        "cron": _stamp_aurora_rows(cron_res["sessions"], profile_homes, auto_cache),
+        "messaging": _stamp_aurora_rows(msg_res["sessions"], profile_homes, auto_cache),
+    }
+    windows = {
+        key: _annotate_sidebar_rows(sessions_projection.select_sidebar_window(slice_rows[key], cap[key]))
+        for key in sessions_projection.SIDEBAR_SLICES
+    }
+    scanned_names = sorted(prof_totals_rec.keys()) or ([recents_scope] if recents_scope != "all" else ["default"])
+    recents_truncated = {name: int(prof_totals_rec.get(name, 0)) > cap["recents"] for name in scanned_names}
+    profile_usage = usage_res.get("by_profile") or {}
+    contributed = {name for name in scanned_names if int(prof_totals_rec.get(name, 0)) > 0}
+    return sessions_projection.assemble_sidebar(
+        windows,
+        recents_scope=recents_scope,
+        errors=[],
+        retryable=[],
+        storage={},
+        scanned=scanned_names,
+        contributed=contributed,
+        truncated=recents_truncated,
+        usage=profile_usage,
+        messaging_total=len(slice_rows["messaging"]),
+    )
 
 
-def _read_serial_profile_db(name, home, errors, read, cache_key):
-    # Keep PR476's serialization, including observer access across AnyIO threads.
-    # Cache only DB projections; time/config/activity stamps remain per-request.
-    with _PROFILE_SESSION_SCAN_LOCK:
-        return _PROFILE_SESSION_SCAN_CACHE.read(
-            home, cache_key, lambda: _read_profile_db(name, home, errors, read))
-
-
-@_display_carry.offers("sessions")
-@_la.accounted("route/profiles.sessions")
+@sessions_router.get("/api/profiles/sessions")
 def get_profiles_sessions(
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
@@ -573,8 +699,7 @@ def get_profiles_sessions(
     """Unified, read-only session list aggregated across ALL profiles: opens each profile's
     ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
     ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``. ``automated=exclude`` leaves out, per profile, the rows its
-    own automated-source policy marks automated (a wholly automated profile contributes nothing)."""
+    projection as ``/api/sessions``."""
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if automated not in ("include", "exclude"):
@@ -585,49 +710,13 @@ def get_profiles_sessions(
     from hermes_cli import aurora_sessions
 
     if aurora_sessions.is_aurora_sessions_enabled():
-        scope_profile = (profile or "all").strip() or "all"
-        try:
-            aurora_res = aurora_sessions.list_sessions(
-                profile_name=None if scope_profile == "all" else scope_profile,
-                archived=archived,
-                order=order,
-                offset=offset,
-                limit=limit,
-                min_messages=max(0, min_messages),
-                source=source or None,
-                sources=_csv_list(sources) or None,
-                exclude_sources=_csv_list(exclude_sources) or None,
-                include_children=False,
-                include_subagents=False,
-                full=full,
-            )
-        except aurora_sessions.AuroraSessionsError as exc:
-            _log.warning("GET /api/profiles/sessions Aurora read failed, falling back to SQLite: %s", exc)
-        else:
-            rows = aurora_res["sessions"]
-            profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions")}
-            auto_cache: dict[str, Any] = {}
-            filtered_rows: list[dict[str, Any]] = []
-            for row in rows:
-                pname = str(row.get("profile") or row.get("profile_name") or "default")
-                policy = _aurora_profile_automated_policy(pname, profile_homes, auto_cache)
-                stamp_automated([row], automated_sources=policy)
-                if automated == "exclude" and row.get("automated"):
-                    continue
-                filtered_rows.append(row)
-            if not full:
-                from hermes_cli.web_server_gateway import _strip_session_list_rows
-                _strip_session_list_rows(filtered_rows)
-            annotate_kanban_activity(filtered_rows, display=True)
-            annotate_goal_activity(filtered_rows)
-            annotate_cron_activity(filtered_rows)
-            annotate_background_activity(filtered_rows)
-            annotate_turn_activity(filtered_rows)
-            annotate_subagent_activity(filtered_rows)
-            annotate_review_wait(filtered_rows)
-            return sessions_projection.assemble_sessions(
-                filtered_rows, aurora_res["profile_totals"], limit, offset, [], {},
-            )
+        aurora_out = _profiles_sessions_aurora(
+            aurora_sessions, limit=limit, offset=offset, min_messages=min_messages,
+            archived=archived, order=order, profile=profile, source=source,
+            sources=sources, exclude_sources=exclude_sources, full=full, automated=automated,
+        )
+        if aurora_out is not None:
+            return aurora_out
 
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
@@ -650,87 +739,47 @@ def get_profiles_sessions(
     errors: list[dict[str, str]] = []
     now = time.time()
     for name, home in targets:
-        include_subagents, exclude = (subagent_listing_scope(
-            home, source=source or None, sources=_csv_list(sources) or None,
-            exclude_sources=_csv_list(exclude_sources) or None)
-            if home is not None else (False, filters["exclude_sources"]))
-        scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
-        # The policy is read here, not in the cached read: it lives in config.yaml, which changes
-        # without moving state.db's data_version, so it has to be part of the key.
-        policy = automated_session_sources(home) if automated == "exclude" and home is not None else None
-        cache_key = (per_profile, order, full, automated_policy_key(policy) if policy is not None else None, tuple(
-            (key, tuple(value) if isinstance(value, list) else value) for key, value in scoped.items()))
-
-        def _read(db, scoped=scoped, home=home, policy=policy):
-            if policy is not None:
-                skip, automated_sources, excluded_pairs = automated_listing_exclusion(home, db, policy)
-                if skip:
-                    return [], 0
-                scoped = {**scoped, "exclude_sources": sorted(
-                    {*(scoped["exclude_sources"] or []), *automated_sources}) or None}
-                if excluded_pairs:
-                    scoped["exclude_source_pairs"] = excluded_pairs
-            rows = db.list_sessions_rich(
-                limit=per_profile, offset=0, order_by_last_active=order == "recent",
+        def _read(store, name=name, home=home):
+            include_subagents, exclude = subagent_listing_scope(
+                home, source=filters["source"], sources=filters["sources"],
+                exclude_sources=filters["exclude_sources"])
+            scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
+            rows = _session_rows(
+                store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
                 # Same SQL-level blob skip as /api/sessions.
                 compact_rows=not full, include_pinned=True, **scoped)
-            return rows, db.session_count(exclude_children=True, **scoped)
+            sources_in = [filters["source"]] if filters["source"] else (filters["sources"] or [])
+            totals[name] = store.sessions.count_sessions(SessionCountQuery(
+                sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
+                min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
+                archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
+            tagged = stamp_automated(_tag_rows(rows, name, now), home)
+            if automated == "exclude":
+                tagged = [r for r in tagged if not r.get("automated")]
+            merged.extend(tagged)
+        _read_profile_db(name, home, errors, _read)
 
-        result = _read_serial_profile_db(name, home, errors, _read, cache_key)
-        if result:
-            rows, totals[name] = result
-            merged.extend(stamp_automated(_tag_rows(rows, name, now), home))
-
-    window = sessions_projection.select_list_window(merged, limit, offset, order, archived, full)
-    annotate_kanban_activity(window, display=True)
-    annotate_goal_activity(window)
-    annotate_cron_activity(window)
-    annotate_background_activity(window)
-    annotate_turn_activity(window)
-    annotate_subagent_activity(window)
-    annotate_review_wait(window)
-    return sessions_projection.assemble_sessions(
-        window, totals, limit, offset, errors, _corrupt_profile_stores(targets))
-
-
-# [daveey] Row columns a stamp answer carries besides the annotators' own keys: the project placement (cwd/git) and
-# the stored outcome, which a replica record also lacks.
-_SESSION_STAMP_COLUMNS = sessions_projection.SESSION_STAMP_COLUMNS
-
-
-# Admit scan contenders on the event loop, before they consume AnyIO slots.
-# Keep the synchronous entry point and cross-loop DB lock for direct callers.
-# The body is JSON-encoded once per coalesced read, in the worker thread: FastAPI's
-# jsonable_encoder walk of a 200-row page on the loop was most of this route's CPU. [daveey]
-_profiles_sessions_admitted = coalesced_read(
-    encoded_in_thread(get_profiles_sessions), thread_runner=lane_runner("sessions"))
+    sort_key = "last_active" if order == "recent" else "started_at"
+    merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
+    if archived == "only":
+        # Pinned live chats back-fill this view, but cannot consume positions
+        # in its archived-only cursor (whose total counts only archived rows).
+        window = _pinned_window([s for s in merged if s.get("archived")], offset, limit)
+        # Keep backfill after the window: clients retain only limit rows plus pins.
+        window.extend(s for s in merged if s.get("pinned") and not s.get("archived"))
+    else:
+        window = _pinned_window(merged, offset, limit)
+    if not full:
+        _strip_session_list_rows(window)
+    _annotate_list_rows(window)
+    return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
+            "limit": limit, "offset": offset, "errors": errors,
+            "storage": _corrupt_profile_stores(targets)}
 
 
-@functools.wraps(_profiles_sessions_admitted)
-async def _profiles_sessions_http(*args, **kwargs):
-    # Joined requests share the rendered body; each sends its own Response object.
-    return per_request_response(await _profiles_sessions_admitted(*args, **kwargs))
-
-
-_SESSION_FACT_ROUTES = ScopedSessionsRoutes()
-
-
-def bind_sessions_facts(handle, scope):
-    """Create a scoped binding; authorized middleware selects it with use(binding)."""
-    return _SESSION_FACT_ROUTES.install(handle, scope)
-
-
-_profiles_sessions_http = _SESSION_FACT_ROUTES.wrap("sessions", _profiles_sessions_http)
-sessions_router.add_api_route("/api/profiles/sessions", _profiles_sessions_http, methods=["GET"])
-
-
+@sessions_router.get("/api/profiles/sessions/stamps")
 def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile: str = "default"):
-    """[daveey] Activity stamps (kanban_*, goal/cron/background/turn/review, outcome, cwd) of the named sessions of
-    one profile, read the way the list endpoints annotate their rows. The Desktop sidebar shows another gateway's
-    older chats from the hub replica, whose records carry none of these; the projects tree carries only a few
-    previews per project, so a replica row outside it painted no waiting/stuck stripe. Missing ids are omitted."""
-    from hermes_state_outcome import stamp_outcome_rows
-
+    """Activity stamps (kanban_*, outcome, muted, cwd, git_*) for named sessions of one profile."""
     wanted = list(dict.fromkeys(s.strip() for s in ids.split(",") if s.strip()))[:100]
     from hermes_cli import aurora_sessions
 
@@ -738,7 +787,7 @@ def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile:
         scope_prof = (profile or "default").strip() or "default"
         try:
             batch = aurora_sessions.get_sessions_batch(
-                wanted, profile_name=scope_prof, include_lineage=True
+                wanted, profile_name=scope_prof, include_lineage=True,
             )
             rows = [batch[sid] for sid in wanted if sid in batch]
         except aurora_sessions.AuroraSessionsError as exc:
@@ -746,53 +795,35 @@ def get_profiles_session_stamps(ids: str = Query(..., max_length=8000), profile:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             _log.warning("GET /api/profiles/sessions/stamps Aurora failed, falling back to SQLite: %s", exc)
         else:
-            profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions/stamps")}
+            profile_homes = dict(_profile_targets("GET /api/profiles/sessions/stamps"))
             _stamp_aurora_rows(rows, profile_homes, {})
             base = [set(row) for row in rows]
-            annotate_subagent_activity(rows)
-            annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
-                annotate_goal_activity(annotate_kanban_activity(rows, display=True))))))
+            _annotate_sidebar_rows(rows)
             return sessions_projection.assemble_stamps(rows, base, scope_prof)
+
     name, home = _cron_profile_home(profile or "default")
     now = time.time()
 
-    def _read(db) -> list[dict[str, Any]]:
-        found = []
+    def _read(store) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
         for sid in wanted:
-            row = db.get_session(sid)
-            if row:
-                row["_lineage_ids"] = db.get_compression_chain(sid)
-                found.append(row)
+            rec = store.sessions.get(sid)
+            if rec is not None:
+                found.append(rec.as_session_row())
         return found
 
     rows = _read_profile_db(name, home, None, _read) or []
-    stamp_outcome_rows(_tag_rows(rows, name, now))
-    stamp_automated(rows, home)
+    stamp_automated(_tag_rows(rows, name, now), home)
     base = [set(row) for row in rows]
-    annotate_subagent_activity(rows)
-    annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
-        annotate_goal_activity(annotate_kanban_activity(rows, display=True))))))
+    _annotate_sidebar_rows(rows)
     return sessions_projection.assemble_stamps(rows, base, name)
 
 
-async def _session_stamps_legacy(**kwargs):
-    return await run_in_threadpool(get_profiles_session_stamps, **kwargs)
-
-
-sessions_router.add_api_route(
-    "/api/profiles/sessions/stamps",
-    _SESSION_FACT_ROUTES.wrap("sessions_stamps", _session_stamps_legacy,
-                              signature=inspect.signature(get_profiles_session_stamps)),
-    methods=["GET"])
-
-
+@sessions_router.get("/api/profiles/sessions/sidebar")
 @_sidebar_singleflight_cache
-@_display_carry.offers("sessions_sidebar")
-@_la.accounted("route/profiles.sessions.sidebar")
 def get_profiles_sessions_sidebar(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
-    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
-    list_slices: bool = False):
+    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
     refresh instead of three ``/api/profiles/sessions`` calls. Same row projection and 300s
     active heuristic as the per-slice endpoint; all slices use ``min_messages=1`` /
@@ -804,132 +835,74 @@ def get_profiles_sessions_sidebar(
 
     See #42651, #65710, #70629.
     """
-    if list_slices:
-        from hermes_cli.profile_session_list_slices import read_list_slices
-        return read_list_slices(
-            get_profiles_sessions, one_annotation_snapshot, profile=recents_profile,
-            recents_limit=min(max(recents_limit, 1), 500), cron_limit=min(max(cron_limit, 1), 500),
-            messaging_limit=min(max(messaging_limit, 1), 500),
-            recents_exclude=recents_exclude, messaging_exclude=messaging_exclude)
-    from hermes_cli import aurora_sessions
-
-    if aurora_sessions.is_aurora_sessions_enabled():
-        recents_scope = (recents_profile or "all").strip() or "all"
-        prof_filter = None if recents_scope == "all" else recents_scope
-        recents_exclude_list = _csv_list(recents_exclude)
-        messaging_exclude_list = _csv_list(messaging_exclude)
-        cap = {
-            "recents": min(max(recents_limit, 1), 500),
-            "cron": min(max(cron_limit, 1), 500),
-            "messaging": min(max(messaging_limit, 1), 500),
-        }
-        profile_homes = {name: home for name, home in _profile_targets("GET /api/profiles/sessions/sidebar")}
-        auto_cache: dict[str, Any] = {}
-        try:
-            recents_rows, prof_totals_rec = _fetch_aurora_sidebar_recents(
-                aurora_sessions,
-                recents_scope=recents_scope,
-                prof_filter=prof_filter,
-                limit=cap["recents"],
-                profile_homes=profile_homes,
-                recents_exclude_list=recents_exclude_list,
-                auto_cache=auto_cache,
-            )
-            cron_res = aurora_sessions.list_sessions(
-                profile_name=prof_filter, archived="exclude", order="recent",
-                limit=cap["cron"], min_messages=1, source="cron",
-                include_children=False, include_subagents=False,
-            )
-            msg_res = aurora_sessions.list_sessions(
-                profile_name=prof_filter, archived="exclude", order="recent",
-                limit=cap["messaging"], min_messages=1,
-                sources=list(MESSAGING_SIDEBAR_SOURCES), exclude_sources=messaging_exclude_list or None,
-                include_children=False, include_subagents=False,
-            )
-            usage_res = aurora_sessions.get_usage_totals(profile_name=prof_filter, min_messages=1, include_archived=False)
-        except aurora_sessions.AuroraSessionsError as exc:
-            if aurora_sessions.is_aurora_primary_enabled():
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
-            _log.warning("GET /api/profiles/sessions/sidebar Aurora failed, falling back to SQLite: %s", exc)
-        else:
-            def _window_aurora(win: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                annotate_subagent_activity(win)
-                return annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
-                    annotate_goal_activity(annotate_kanban_activity(win, display=True))))))
-
-            slice_rows = {
-                "recents": _stamp_aurora_rows(recents_rows, profile_homes, auto_cache),
-                "cron": _stamp_aurora_rows(cron_res["sessions"], profile_homes, auto_cache),
-                "messaging": _stamp_aurora_rows(msg_res["sessions"], profile_homes, auto_cache),
-            }
-            from hermes_cli import kanban_activity_identity, kanban_external_activity
-
-            with one_annotation_snapshot():
-                selected = {
-                    key: sessions_projection.select_sidebar_window(slice_rows[key], cap[key])
-                    for key in sessions_projection.SIDEBAR_SLICES
-                }
-                kanban_external_activity.declare_sessions(
-                    sid for win in selected.values() for row in win for sid in kanban_activity_identity.row_ids(row)
-                )
-                windows = {key: _window_aurora(win) for key, win in selected.items()}
-            scanned_names = sorted(prof_totals_rec.keys()) or ([recents_scope] if recents_scope != "all" else ["default"])
-            recents_truncated = {name: int(prof_totals_rec.get(name, 0)) > cap["recents"] for name in scanned_names}
-            profile_usage = usage_res.get("by_profile") or {}
-            return sessions_projection.assemble_sidebar(
-                windows,
-                recents_scope=recents_scope,
-                errors=[],
-                retryable=[],
-                storage={},
-                scanned=scanned_names,
-                contributed=set(scanned_names),
-                truncated=recents_truncated,
-                usage=profile_usage,
-                messaging_total=int(msg_res.get("total") or len(msg_res["sessions"])),
-            )
-    targets = _profile_targets("GET /api/profiles/sessions/sidebar")
-
     recents_scope = (recents_profile or "all").strip() or "all"
     recents_exclude_list = _csv_list(recents_exclude)
     messaging_exclude_list = _csv_list(messaging_exclude)
-    # (source, sources, exclude) per slice: explicit allowlists keep synthetic probes, test
-    # harnesses, and ad-hoc ``--source <label>`` runs out of recents and messaging even when
-    # a profile has not configured ``sessions.interactive_sources``; ``source=cron`` is cron.
-    slice_scope = {
-        "recents": (None, INTERACTIVE_SIDEBAR_SOURCES, recents_exclude_list),
-        "cron": ("cron", None, None),
-        "messaging": (None, MESSAGING_SIDEBAR_SOURCES, messaging_exclude_list),
-    }
     cap = {"recents": min(max(recents_limit, 1), 500), "cron": min(max(cron_limit, 1), 500),
            "messaging": min(max(messaging_limit, 1), 500)}
+
+    from hermes_cli import aurora_sessions
+
+    if aurora_sessions.is_aurora_sessions_enabled():
+        aurora_out = _profiles_sidebar_aurora(
+            aurora_sessions,
+            recents_scope=recents_scope,
+            recents_exclude_list=recents_exclude_list,
+            messaging_exclude_list=messaging_exclude_list,
+            cap=cap,
+        )
+        if aurora_out is not None:
+            return aurora_out
+
+    targets = _profile_targets("GET /api/profiles/sessions/sidebar")
+    # (sources, exclude) per slice: explicit source allowlists keep synthetic probes, test
+    # harnesses, and ad-hoc ``--source <label>`` runs (e.g. ``askeve-review-probe``, ``test``,
+    # ``scratch``) out of recents and messaging even when callers pass a denylist.
+    slice_scope = {
+        "recents": (INTERACTIVE_SIDEBAR_SOURCES, recents_exclude_list),
+        "cron": (("cron",), None),
+        "messaging": (MESSAGING_SIDEBAR_SOURCES, messaging_exclude_list),
+    }
     rows: dict[str, list[dict[str, Any]]] = {k: [] for k in slice_scope}
     recents_truncated: dict[str, bool] = {}
     profile_totals: dict[str, dict[str, float]] = {}
     errors: list[dict[str, str]] = []
     now = time.time()
 
-    def _slice(db, key, recents_subagents=(False, None), recents_sources=None):
-        source, sources, exclude = slice_scope[key]
+    def _slice(store, key, recents_subagents=(False, None), recents_sources=None):
+        sources, exclude = slice_scope[key]
         # Only recents takes subagent runs (sessions.show_subagents); cron/messaging keep shape.
         include_subagents, exclude = recents_subagents if key == "recents" else (False, exclude)
-        if key == "recents" and recents_sources is not None:
-            sources = recents_sources
+        if key == "recents":
+            sources = recents_sources if recents_sources is not None else (
+                (*sources, SUBAGENT_SOURCE) if include_subagents else sources
+            )
         # include_pinned: a pinned conversation must reach the sidebar even when it has aged
         # past the window, or its Pinned row renders empty.
-        return db.list_sessions_rich(
-            source=source, sources=list(sources) if sources is not None else None,
-            exclude_sources=exclude or None, limit=cap[key], offset=0,
+        return _session_rows(
+            store, sources=sources, exclude_sources=exclude or None, limit=cap[key], offset=0,
             min_message_count=1, include_archived=False, archived_only=False,
             order_by_last_active=True, compact_rows=True, include_pinned=True,
             include_subagents=include_subagents)
 
-    def _build_slices(db, cache_key, recents_subagents, recents_sources):
+    def _build_slices(store, cache_key, recents_subagents, recents_sources):
         # ``usage`` is aggregated in SQL rather than over the recents window: the window is a
         # page, and a total that shrank when you scrolled would be worse than no total at all.
-        slices = {"recents": _slice(db, "recents", recents_subagents, recents_sources), "usage": db.usage_totals(),
-                  "cron": _slice(db, "cron"), "messaging": _slice(db, "messaging")}
-        _sidebar_profile_cache_put(cache_key, slices)
+        recents = _slice(store, "recents", recents_subagents, recents_sources)
+        usage = store.usage.usage_totals()
+        # How many rows the recents slice would hold unpaged, so a header can state the profile's
+        # real size. Counted here, inside the per-store cache, so it costs one COUNT per change
+        # of the store and nothing per refresh.
+        include_subagents, exclude = recents_subagents
+        sessions = store.sessions.count_sessions(SessionCountQuery(
+            sources=tuple(recents_sources) if recents_sources is not None else None,
+            exclude_sources=tuple(exclude or ()), min_message_count=1, exclude_children=True,
+            include_subagents=include_subagents))
+        slices = {"recents": recents,
+                  "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions},
+                  "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
+        if cache_key is not None:
+            _sidebar_profile_cache_put(cache_key, slices)
         return slices
 
     scanned = []
@@ -939,19 +912,23 @@ def get_profiles_sessions_sidebar(
             continue
         scanned.append((name, home))
         db_path = _profile_state_db(home)
-        if not db_path.exists():
+        if db_path is not None and not db_path.exists():
             continue
-        automated = automated_session_sources(home)
+        automated_pol = automated_session_sources(home)
         recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
-        recents_sources = tuple(sidebar_recents_sources(automated, include_subagents=recents_subagents[0]))
-        profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
-                             tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-                             tuple(messaging_exclude_list), recents_subagents[0], recents_sources)
-        slices = _sidebar_profile_cache_get(profile_cache_key)
+        recents_sources = tuple(sidebar_recents_sources(automated_pol, include_subagents=recents_subagents[0]))
+        if db_path is not None:
+            profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
+                                 tuple(recents_exclude_list), cap["cron"], cap["messaging"],
+                                 tuple(messaging_exclude_list), recents_subagents[0], recents_sources)
+            slices = _sidebar_profile_cache_get(profile_cache_key)
+        else:
+            profile_cache_key = None
+            slices = None
         if slices is None:
             slices = _read_profile_db(
                 name, home, errors,
-                lambda db: _build_slices(db, profile_cache_key, recents_subagents, recents_sources))
+                lambda store: _build_slices(store, profile_cache_key, recents_subagents, recents_sources))
             if slices is None:
                 continue
         if _slice_has_rows(slices):
@@ -963,33 +940,58 @@ def get_profiles_sessions_sidebar(
         recents_truncated[name] = len(slices["recents"]) >= cap["recents"]
         profile_totals[name] = slices["usage"]
         for key in slice_scope:
-            rows[key].extend(stamp_automated(
-                _tag_rows(slices[key], name, now), automated_sources=automated))
+            rows[key].extend(
+                stamp_automated(_tag_rows(slices[key], name, now), automated_sources=automated_pol)
+            )
 
-    def _window(win: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        annotate_subagent_activity(win)
-        return annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
-            annotate_goal_activity(annotate_kanban_activity(win, display=True))))))
+    def _window(key: str) -> list[dict[str, Any]]:
+        rows[key].sort(key=_recency, reverse=True)
+        win = _pinned_window(rows[key], 0, cap[key])
+        _strip_session_list_rows(win)
+        _annotate_sidebar_rows(win)
+        return win
 
     storage = _corrupt_profile_stores(scanned)
     retryable = _retryable_profile_errors(errors, scanned)
-    scanned_names = [name for name, _home in scanned]
-    windows = {}
-    if not sessions_projection.sidebar_failed(
-            recents_scope, retryable, storage, scanned_names, contributed):
-        from hermes_cli import kanban_activity_identity, kanban_external_activity
+    failed_names = {err["profile"] for err in retryable if err.get("profile")}
+    corrupt = set(storage)
+    live = [name for name, _home in scanned if name not in corrupt]
+    scoped_failed = (
+        recents_scope != "all"
+        and recents_scope in failed_names
+        and recents_scope not in contributed
+    )
+    all_failed = (
+        recents_scope == "all"
+        and bool(live)
+        and not contributed
+        and all(name in failed_names for name in live)
+    )
+    if scoped_failed or all_failed:
+        # The whole answer is this profile's (or every profile's) failed scan.
+        # Do not include ``sessions``: an empty list is a successful read.
+        return {
+            "recents": _failed_load_slice(
+                retryable, profiles_truncated={}, profiles_usage={}),
+            "cron": _failed_load_slice(retryable),
+            "messaging": _failed_load_slice(retryable, total=0),
+            "errors": errors, "storage": storage}
 
-        with one_annotation_snapshot():
-            selected = {key: sessions_projection.select_sidebar_window(rows[key], cap[key])
-                        for key in sessions_projection.SIDEBAR_SLICES}
-            # [daveey] The slices' one board read need cover only these sessions (t_01a21ab4eb964866).
-            kanban_external_activity.declare_sessions(
-                sid for win in selected.values() for row in win for sid in kanban_activity_identity.row_ids(row))
-            windows = {key: _window(win) for key, win in selected.items()}
-    return sessions_projection.assemble_sidebar(
-        windows, recents_scope=recents_scope, errors=errors, retryable=retryable,
-        storage=storage, scanned=scanned_names, contributed=contributed,
-        truncated=recents_truncated, usage=profile_totals, messaging_total=len(rows["messaging"]))
+    body = {
+        "recents": {"sessions": _window("recents"), "profiles_truncated": recents_truncated,
+                    "profiles_usage": profile_totals},
+        "cron": {"sessions": _window("cron")},
+        "messaging": {"sessions": _window("messaging"), "total": len(rows["messaging"])},
+        "errors": errors, "storage": storage}
+    # A sibling profile still listed does not make the failed profile's absence
+    # a successful empty slice. Stamp that profile as a failed load with Retry.
+    failed = _profiles_failed(retryable)
+    if failed:
+        body["profiles_failed"] = failed
+        for key in ("recents", "cron", "messaging"):
+            body[key]["profiles_failed"] = failed
+            body[key]["errors"] = [dict(err) for err in retryable]
+    return body
 
 
 def _merge_by_id(into: dict[str, dict[str, Any]], entries: list[dict[str, Any]], child_key: str) -> None:
@@ -1019,8 +1021,6 @@ def _merge_profile_tree(
     a declared project (``p_<hash>``) folds with another profile's auto entry for the same
     folder. Sessions carry the owning profile; a group header never claims a single owner."""
     for project in projects:
-        project["sessionMembership"] = project.get("sessionMembership", [
-            {"id": sid, "profile": profile} for sid in project.get("sessionIds") or []])
         lane_sessions = (s for r in project.get("repos") or []
                          for lane in r.get("groups") or []
                          for s in lane.get("sessions") or [])
@@ -1046,8 +1046,6 @@ def _merge_profile_tree(
             existing, project = project, existing
             merged[key] = existing
 
-        existing["sessionMembership"].extend(project["sessionMembership"])
-        existing["sessionIds"] = list(dict.fromkeys((existing.get("sessionIds") or []) + (project.get("sessionIds") or [])))
         repos: dict[str, dict[str, Any]] = {r["id"]: r for r in existing.get("repos") or []}
         _merge_by_id(repos, project.get("repos") or [], "groups")
         existing["repos"] = list(repos.values())
@@ -1059,68 +1057,8 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
-def profile_project_trees(
-    preview_limit: int = 3, session_limit: int = 2000, errors: Optional[list[dict[str, str]]] = None, *,
-    log_label: str = "profile project trees", profile: Optional[str] = None,
-) -> list[tuple[str, Optional[dict[str, Any]]]]:
-    """``(profile, tree)`` for every profile (or only ``profile``, see ``_scoped_profile_targets``):
-    each profile's own, unmerged ``build_tree`` result (``hydrate=False``, discovery off, so
-    read-only). ``tree`` is None when the profile's state.db could not be read; a profile with no
-    state.db yet has an empty tree. [daveey]"""
-    from tui_gateway import server as gateway_server
-    out: list[tuple[str, Optional[dict[str, Any]]]] = []
-    for name, home in _scoped_profile_targets(log_label, profile):
-        failed: list[dict[str, str]] = []
-        tree = _profile_project_tree(gateway_server, name, home, failed, preview_limit, session_limit)
-        if errors is not None:
-            errors.extend(failed)
-        out.append((name, None if failed else (tree or {"projects": [], "scoped_session_ids": []})))
-    return out
-
-
-def _profile_project_tree(gateway_server, name, home, failed, preview_limit, session_limit):
-    """One profile's tree. Its session rows are a pure projection of its state.db (and config, in the key), so they
-    are kept until that store commits [daveey]: on the hub 12 of 13 stores are idle between the Desktop's tree
-    refreshes, yet every response re-ranked and re-projected each one (~2,000 rows, t_01a21ab4eb964866). The
-    activity annotation and the build run on every response; only the store read is reused."""
-    with _hermes_home_scope(home):
-        key = gateway_server.project_tree_rows_key(session_limit)
-
-    def scan():
-        def read(db):
-            with _hermes_home_scope(home):
-                return gateway_server.project_tree_rows(db, session_limit)
-        return _read_profile_db(name, home, failed, read)
-
-    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-
-    if is_aurora_primary_enabled():
-        rows = scan()
-    else:
-        with _PROJECT_TREE_SCAN_LOCK:
-            rows = _PROJECT_TREE_SCAN_CACHE.read(home, key, scan, clone=_clone_tree_rows)
-    if rows is None:  # no state.db yet (an empty tree), or the read failed (``failed`` says so)
-        return None
-    try:
-        with _hermes_home_scope(home):
-            tree, _active_id = gateway_server._build_project_tree(
-                None, preview_limit=preview_limit, hydrate=False,
-                session_limit=session_limit, include_discovered=False, rows=rows)
-        return tree
-    except Exception as exc:  # health: allow BLE001 -- _read_profile_db's boundary: a broken profile drops out alone
-        _log.debug("project tree build failed for profile %s", name, exc_info=True)
-        _warn_profile_read_error(name, exc)
-        failed.append({"profile": name, "error": str(exc)})
-        return None
-
-
-from hermes_cli import projects_fact_routes
-
-
-@projects_fact_routes.route
+@sessions_router.get("/api/profiles/projects/tree")
 @_sidebar_singleflight_cache
-@projects_fact_routes.legacy_reader
-@_la.accounted("route/profiles.projects.tree")
 def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
@@ -1134,34 +1072,25 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     ``profile`` limits the scan to that one profile: a native grant may read only its own, so
     the Desktop merges one such read per profile by each project's ``mergeKey``.
     """
+    from tui_gateway import server as gateway_server
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
 
-    from hermes_cli.goal_session_activity import one_goal_read
-    from hermes_cli.kanban_external_activity import one_board_read
-
-    # One read of each (root-pinned) board's external state, and of every store's goals, for every profile's
-    # annotation in this response.
-    with one_board_read(), one_goal_read():
-        trees = profile_project_trees(
-            preview_limit, session_limit, errors, log_label="GET /api/profiles/projects/tree", profile=profile)
-    for name, tree in trees:
-        if tree is not None:
-            _merge_profile_tree(merged, tree["projects"], name, preview_limit)
-            scoped_session_ids.extend(tree["scoped_session_ids"])
+    for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
+        def _read(store, name=name, home=home):
+            with _hermes_home_scope(home):
+                tree, _active_id = gateway_server._build_project_tree(
+                    None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
+                    include_discovered=False, persistence=store)
+                _merge_profile_tree(merged, tree["projects"], name, preview_limit)
+                scoped_session_ids.extend(tree["scoped_session_ids"])
+        _read_profile_db(name, home, errors, _read)
 
     # active_id is None: ownership is per profile, so no project is "the active one" here.
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
             "errors": errors}
-
-
-sessions_router.add_api_route(
-    "/api/profiles/sessions/sidebar",
-    _SESSION_FACT_ROUTES.wrap("sessions_sidebar", get_profiles_sessions_sidebar.http_endpoint), methods=["GET"])
-sessions_router.add_api_route(
-    "/api/profiles/projects/tree", get_profiles_projects_tree.http_endpoint, methods=["GET"])
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a
@@ -1193,12 +1122,12 @@ def post_profiles_sessions_pull_requests(body: SessionPrScanBody, profile: Optio
 
     found: dict[str, dict[str, Any]] = {}
 
-    def _read(db):
-        for pr in db.find_pr_url_messages(wanted):
-            parsed = _pr_url_from_tool_output(pr["content"])
+    def _read(store):
+        for pr in store.messages.find_pr_url_hits(wanted):
+            parsed = _pr_url_from_tool_output(pr.content)
             if parsed:
                 # Oldest-first, so a later `gh pr create` (the replacement PR) wins.
-                found[pr["session_id"]] = {"number": parsed[0], "url": parsed[1]}
+                found[pr.session_id] = {"number": parsed[0], "url": parsed[1]}
 
     for name, home in _scoped_profile_targets("POST /api/profiles/sessions/pull-requests", profile):
         _read_profile_db(name, home, None, _read)
@@ -1257,7 +1186,7 @@ async def create_profile_endpoint(body: ProfileCreate):
     # skills_hub.SKILLS_DIR at import). PIDs go back for the UI to poll.
     def _spawn_install(ident: str):
         return _spawn_hermes_action(["-p", body.name, "skills", "install", ident, "--yes"],
-                                    _hub_action_name("install", ident)).pid
+                                    _hub_action_name("install", ident, body.name)).pid
 
     hub_installs: list[dict[str, Any]] = [
         {"identifier": ident, "pid": _best_effort(

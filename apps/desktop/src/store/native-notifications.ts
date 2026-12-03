@@ -1,13 +1,14 @@
 import { atom } from 'nanostores'
 
 import { translateNow } from '@/i18n'
+import { browserNotificationsAllowed } from '@/lib/browser-notifications'
 import { type HermesOpenTarget, resolveHermesOpenPath } from '@/lib/hermes-open-target'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { persistString, storedString } from '@/lib/storage'
 
 import { recordFeatureToggle } from './desktop-metrics'
-import { $gateway, primaryGatewayConnectionId } from './gateway'
+import { $gateway } from './gateway'
 import { $hapticsMuted } from './haptics'
-import { hasFreshKanbanObservation } from './kanban-observation'
 import { withinNativeNotifyBaseline } from './notify-baseline'
 import {
   answerApproval,
@@ -17,20 +18,15 @@ import {
   sessionApprovalRequests
 } from './prompts'
 import { isSessionGone, isSessionGoneForBackgroundPolling, markSessionGone } from './runtime-gone'
-import {
-  $activeSessionId, $cronSessions, $messagingSessions, $sessions,
-  ownerLookupSessionRows, sessionMatchesStoredId
-} from './session'
-import {
-  $sessionStates, holdsTurnClaim, knownOwnerForSession, runtimeSessionOwner, storedSessionIdForRuntimeId
-} from './session-states'
+import { $activeSessionId, ownerLookupSessionRows, sessionMatchesStoredId } from './session'
+import { storedSessionIdForRuntimeId } from './session-states'
 
 export type { HermesOpenTarget }
 
 // Native OS notifications (Electron `Notification`), separate from the in-app
 // toast feed in `notifications.ts`. Each kind toggles independently.
 export type NativeNotificationKind =
-  'approval' | 'backgroundDone' | 'credits' | 'input' | 'plugin' | 'turnDone' | 'turnError'
+  'approval' | 'backgroundDone' | 'credits' | 'inbox' | 'input' | 'plugin' | 'turnDone' | 'turnError'
 
 export const NATIVE_NOTIFICATION_KINDS: readonly NativeNotificationKind[] = [
   'approval',
@@ -38,6 +34,7 @@ export const NATIVE_NOTIFICATION_KINDS: readonly NativeNotificationKind[] = [
   'turnDone',
   'turnError',
   'backgroundDone',
+  'inbox',
   'credits',
   'plugin'
 ]
@@ -58,6 +55,7 @@ const DEFAULT_PREFS: NativeNotificationPrefs = {
     approval: true,
     backgroundDone: true,
     credits: true,
+    inbox: true,
     input: true,
     plugin: true,
     turnDone: true,
@@ -199,12 +197,10 @@ export interface NativeNotificationAction {
 export interface NativeNotificationInput {
   kind: NativeNotificationKind
   title: string
+  /** Named-title template (session name appended) overriding the kind's default. */
+  namedTitleKey?: string
   body?: string
   sessionId?: null | string
-  /** Wait for an origin projection observed after this turn ended (epoch seconds). */
-  projectionAfter?: number
-  /** Existing session-list refresh, retained for background release checks. */
-  refreshProjection?: (shouldPublish?: () => boolean) => Promise<void>
   /**
    * Not tied to a chat session (e.g. pet generation). Fires whenever the user
    * is away, bypassing the session-match gate that completion kinds normally
@@ -230,199 +226,72 @@ export interface NativeNotificationInput {
   notifyId?: string
 }
 
-type DeferredCompletion = { input: NativeNotificationInput; storedId: string; owner: string }
-const deferredCompletions = new Map<string, DeferredCompletion>()
-let stopCompletionWatch: (() => void) | undefined
+/** Every guard dispatch applies before its throttle: the preference and kind, the post-connect quiet
+ *  interval and the focus/active-session condition. Reads only, so it can be asked ahead of time. */
+function nativeNotificationPasses({ global, kind, sessionId }: Pick<NativeNotificationInput, 'global' | 'kind' | 'sessionId'>) {
+  const prefs = $nativeNotifyPrefs.get()
 
-function projectionOwner(row: { connection_id?: string; profile?: string }): string {
-  return JSON.stringify([row.connection_id ?? primaryGatewayConnectionId(), row.profile ?? 'default'])
+  return prefs.enabled && prefs.kinds[kind] && !withinNativeNotifyBaseline() && shouldFire(kind, sessionId, global)
 }
 
-function deferCompletion(input: NativeNotificationInput, storedId: string, owner: string): void {
-  const runtime = input.sessionId
+// Main's answer to whether it can show an OS notification, asked once per window (bridge); false
+// until it arrives.
+const hostNotifySupport = new WeakMap<NonNullable<Window['hermesDesktop']>, { known: Promise<void>; supported: boolean }>()
 
-  if (!runtime || !$sessionStates.get()[runtime]) {
-    return
+/** Ask main, once per window, whether it can show OS notifications. Resolves when the answer is in
+ *  (never rejects); undefined where there is nothing to ask (no bridge, or a browser, which checks
+ *  its permission live). */
+export function readHostNotifySupport(): Promise<void> | undefined {
+  const bridge = window.hermesDesktop
+
+  if (!bridge?.notify || isBrowserHostedDesktop()) {
+    return undefined
   }
 
-  // Bounded, in-memory pending notices; never restore an old turn on app restart.
-  if (deferredCompletions.size >= 128 && !deferredCompletions.has(runtime)) {
-    return
+  let entry = hostNotifySupport.get(bridge)
+
+  if (!entry) {
+    const created = { known: Promise.resolve(), supported: false }
+    created.known = (bridge.notifySupported?.() ?? Promise.resolve(false)).then(
+      supported => void (created.supported = supported === true),
+      () => undefined
+    )
+    hostNotifySupport.set(bridge, (entry = created))
   }
 
-  deferredCompletions.set(runtime, { input: { ...input }, storedId, owner })
-
-  if (stopCompletionWatch) {
-    return
-  }
-
-  const retry = () => {
-    for (const [id, pending] of [...deferredCompletions]) {
-      const state = $sessionStates.get()[id]
-
-      if (!state || holdsTurnClaim(state)) {
-        deferredCompletions.delete(id)
-
-        continue
-      }
-
-      const currentId = storedSessionIdForRuntimeId(id)
-      const owner = runtimeSessionOwner(id)
-
-      const runtimePin = typeof owner === 'string' ? projectionOwner({ profile: owner })
-        : owner ? projectionOwner({ connection_id: owner.connectionId, profile: owner.profile }) : undefined
-
-      if (runtimePin !== undefined && runtimePin !== pending.owner) {
-        deferredCompletions.delete(id)
-
-        continue
-      }
-
-      const candidates = ownerLookupSessionRows().filter(row => sessionMatchesStoredId(row, pending.storedId))
-      const rows = candidates.filter(row => projectionOwner(row) === pending.owner)
-
-      if (currentId !== pending.storedId) {
-        // Compression may rotate the durable id without starting a new turn.
-        // Only one same-owner row proving BOTH aliases can carry the notice.
-        if (!currentId || rows.length !== 1 || !sessionMatchesStoredId(rows[0], currentId)) {
-          deferredCompletions.delete(id)
-
-          continue
-        }
-
-        pending.storedId = currentId
-      }
-
-      if (rows.length !== 1) {
-        if (candidates.length === 1 && runtimePin === undefined) {
-          deferredCompletions.delete(id)
-        }
-
-        continue
-      }
-
-      // Delete before dispatch: it may requeue only if the projection is still
-      // unfinished. Preference/focus changes intentionally discard the notice.
-      deferredCompletions.delete(id)
-      dispatchNativeNotification(pending.input)
-    }
-
-    if (!deferredCompletions.size) {
-      stopCompletionWatch?.()
-      stopCompletionWatch = undefined
-    }
-  }
-
-  const stops = [$sessions.listen(retry), $cronSessions.listen(retry),
-    $messagingSessions.listen(retry), $sessionStates.listen(retry)]
-
-  let stopped = false
-  let timer: ReturnType<typeof setTimeout>
-
-  const refresh = async () => {
-    retry()
-
-    if (stopped) {
-      return
-    }
-
-    const callbacks = new Set([...deferredCompletions.values()].map(p => p.input.refreshProjection))
-    // refreshSessions already accepts a publication guard. Time out this read
-    // without allowing a late page to overwrite a newer retry or owner state.
-    let current = true
-    let deadline: ReturnType<typeof setTimeout> | undefined
-
-    try {
-      await Promise.race([
-        Promise.allSettled([...callbacks].filter(Boolean).map(callback =>
-          Promise.resolve().then(() => callback?.(() => current && !stopped)))),
-        new Promise<void>(resolve => { deadline = setTimeout(resolve, 15000) })
-      ])
-    } finally {
-      current = false
-      clearTimeout(deadline)
-    }
-
-    if (!stopped) {
-      retry()
-
-      if (!stopped) {
-        timer = setTimeout(() => { void refresh() }, 15000)
-      }
-    }
-  }
-
-  timer = setTimeout(() => { void refresh() }, 15000)
-
-  stopCompletionWatch = () => {
-    stopped = true
-    clearTimeout(timer)
-    stops.forEach(stop => stop())
-  }
+  return entry.known
 }
 
-function completionOwnerPin(sessionId: string): string | undefined {
-  const owner = runtimeSessionOwner(sessionId) ?? knownOwnerForSession(sessionId)
+/** Whether the host could show a notification handed to it now. Not known yet counts as no. */
+function hostCanNotify(): boolean {
+  const bridge = window.hermesDesktop
 
-  return typeof owner === 'string' ? projectionOwner({ profile: owner })
-    : owner ? projectionOwner({ connection_id: owner.connectionId, profile: owner.profile }) : undefined
-}
-
-/** A terminal turn is not completion of its dispatched work: consult the ledger projection. */
-function deferUnfinishedCompletion(input: NativeNotificationInput): boolean {
-  if (input.kind !== 'turnDone' || !input.sessionId) {
+  if (!bridge?.notify) {
     return false
   }
 
-  const storedId = storedSessionIdForRuntimeId(input.sessionId) ?? input.sessionId
-  const ownerPin = completionOwnerPin(input.sessionId)
-
-  const rows = ownerLookupSessionRows().filter(row => sessionMatchesStoredId(row, storedId) &&
-    (ownerPin === undefined || projectionOwner(row) === ownerPin))
-
-  const row = rows.length === 1 ? rows[0] : undefined
-  const known = hasFreshKanbanObservation(row, input.projectionAfter)
-
-  const unfinished = !row || !known || row.kanban_unknown === true ||
-    (row.kanban_active ?? 0) > 0 || (row.kanban_blocked ?? 0) > 0 ||
-    (row.kanban_remote_stale ?? 0) > 0
-
-  if (unfinished) {
-    if (input.projectionAfter !== undefined) {
-      const pin = ownerPin ?? (row ? projectionOwner(row) : undefined)
-
-      if (pin !== undefined) {
-        deferCompletion(input, storedId, pin)
-      }
-    }
-
-    return true
+  if (isBrowserHostedDesktop()) {
+    return browserNotificationsAllowed()
   }
 
-  deferredCompletions.delete(input.sessionId)
+  void readHostNotifySupport()
 
-  return false
+  return hostNotifySupport.get(bridge)?.supported === true
+}
+
+/** Whether this client's turn-done notification for `sessionId` passes every guard dispatch applies
+ *  before handing it to the host, and the host could show it: in a browser the live permission the
+ *  browser bridge checks, on Desktop main's OS notification support. The dispatch throttle is not
+ *  predicted (asking must not spend it), nor whether the OS then displays it. */
+export function turnDoneNotificationWouldFire(sessionId: string): boolean {
+  return nativeNotificationPasses({ kind: 'turnDone', sessionId }) && hostCanNotify()
 }
 
 /** Returns true when the notification passed every guard and was handed to the
  *  OS bridge — callers registering per-notification state (plugin handlers)
  *  must only do so on true, or suppressed/throttled notifications leak it. */
 export function dispatchNativeNotification(input: NativeNotificationInput): boolean {
-  const prefs = $nativeNotifyPrefs.get()
-
-  if (!prefs.enabled || !prefs.kinds[input.kind]) {
-    return false
-  }
-
-  if (withinNativeNotifyBaseline()) {
-    return false
-  }
-
-  if (!shouldFire(input.kind, input.sessionId, input.global)) {
-    return false
-  }
-
-  if (deferUnfinishedCompletion(input)) {
+  if (!nativeNotificationPasses(input)) {
     return false
   }
 
@@ -430,7 +299,7 @@ export function dispatchNativeNotification(input: NativeNotificationInput): bool
     return false
   }
 
-  const namedKey = input.sessionId ? NAMED_TITLE_KEYS[input.kind] : undefined
+  const namedKey = input.sessionId ? (input.namedTitleKey ?? NAMED_TITLE_KEYS[input.kind]) : undefined
   const title = namedKey && input.sessionId ? withSessionLabel(namedKey, input.sessionId) : input.title
 
   void window.hermesDesktop?.notify({

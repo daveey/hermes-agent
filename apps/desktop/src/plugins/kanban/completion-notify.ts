@@ -30,7 +30,6 @@
 import { host, type PluginOs, type PluginRestOptions, type PluginTranslate } from '@hermes/plugin-sdk'
 
 import { en } from './i18n'
-import { $openTaskRequest } from './open-task'
 
 type Rest = <T>(path: string, opts?: PluginRestOptions) => Promise<T>
 
@@ -43,33 +42,16 @@ export interface CompletionEvent {
 
 type ToastKind = 'error' | 'success' | 'warning'
 
-interface NotifySpec {
-  titleKey: string
-  toast: ToastKind
-  /** Codicon + tint for the toast's leading icon, so the task's state reads at a
-   *  glance: green check = done, yellow ? = blocked / waiting on someone,
-   *  red X = routed to triage or failed. */
-  icon: string
-  accentColor: string
-  /** Same glyph for the native OS notification title (no custom icon there). */
-  glyph: string
-}
-
-const DONE = { accentColor: 'var(--ui-green)', glyph: '\u2705', icon: 'pass-filled' } as const
-const WAITING = { accentColor: 'var(--ui-yellow)', glyph: '\u2753', icon: 'question' } as const
-const TRIAGE = { accentColor: 'var(--ui-red)', glyph: '\u274C', icon: 'error' } as const
-
-/** Terminal kinds → toast severity + i18n title key + status icon. Mirrors the
- *  gateway watcher's ping set (gateway/kanban_watchers.py) minus the
- *  intentionally silent kinds (status/archived/unblocked, which only advance
- *  the cursor). `block_loop_detected` is the routed-to-triage handoff. */
-const TERMINAL_NOTIFY = new Map<string, NotifySpec>([
-  ['blocked', { titleKey: 'notify.blockedTitle', toast: 'warning', ...WAITING }],
-  ['block_loop_detected', { titleKey: 'notify.blockLoopTitle', toast: 'warning', ...TRIAGE }],
-  ['completed', { titleKey: 'notify.completedTitle', toast: 'success', ...DONE }],
-  ['crashed', { titleKey: 'notify.crashedTitle', toast: 'error', ...TRIAGE }],
-  ['gave_up', { titleKey: 'notify.gaveUpTitle', toast: 'error', ...TRIAGE }],
-  ['timed_out', { titleKey: 'notify.timedOutTitle', toast: 'warning', ...WAITING }]
+/** Terminal kinds → toast severity + i18n title key. Mirrors the gateway
+ *  watcher's ping set (gateway/kanban_watchers.py) minus the intentionally
+ *  silent kinds (status/archived/unblocked, which only advance the cursor). */
+const TERMINAL_NOTIFY = new Map<string, { titleKey: string; toast: ToastKind }>([
+  ['blocked', { titleKey: 'notify.blockedTitle', toast: 'warning' }],
+  ['block_loop_detected', { titleKey: 'notify.blockLoopTitle', toast: 'warning' }],
+  ['completed', { titleKey: 'notify.completedTitle', toast: 'success' }],
+  ['crashed', { titleKey: 'notify.crashedTitle', toast: 'error' }],
+  ['gave_up', { titleKey: 'notify.gaveUpTitle', toast: 'error' }],
+  ['timed_out', { titleKey: 'notify.timedOutTitle', toast: 'warning' }]
 ])
 
 const seenEventIdByBoard = new Map<string, number>()
@@ -78,17 +60,6 @@ const baselinePending = new Set<string>()
 let rest: Rest | null = null
 let translate: PluginTranslate | null = null
 let osDoor: PluginOs | null = null
-let silentKinds: ReadonlySet<string> = new Set()
-let toastlessKinds: ReadonlySet<string> = new Set()
-
-/** [daveey] Per-kind delivery overrides. `silent` kinds fire nothing (no toast,
- *  no OS notification); `toastless` kinds skip the in-app toast but keep the
- *  native OS notification the shell shows only while the user is away. Both
- *  still advance the cursor. Unset = every terminal kind toasts (upstream). */
-export interface CompletionNotifyQuiet {
-  silent?: readonly string[]
-  toastless?: readonly string[]
-}
 
 /** Resolve a dot-path against the plugin's own English bundle — the same
  *  last-rung fallback the plugin i18n registry applies, usable before (or
@@ -114,17 +85,10 @@ function t(key: string, ...args: unknown[]): string {
   return translated && translated !== key ? translated : fallbackT(key, ...args)
 }
 
-export function bindCompletionNotify(
-  r: Rest,
-  pluginTranslate?: PluginTranslate,
-  os?: PluginOs,
-  quiet?: CompletionNotifyQuiet
-): void {
+export function bindCompletionNotify(r: Rest, pluginTranslate?: PluginTranslate, os?: PluginOs): void {
   rest = r
   translate = pluginTranslate ?? null
   osDoor = os ?? null
-  silentKinds = new Set(quiet?.silent ?? [])
-  toastlessKinds = new Set(quiet?.toastless ?? [])
 }
 
 async function ensureBaseline(slug: string): Promise<void> {
@@ -162,13 +126,7 @@ function bodyFor(kind: string, ev: CompletionEvent): string {
     return trimmed(payload?.summary)
   }
 
-  // [daveey] A block's user-facing step comes only from its structured ask (human_request.action). The
-  // payload `reason` is the agent's own status note ("Architecture choice settled; …") and is never the body.
-  if (kind === 'blocked') {
-    return humanAsk(payload)?.action ?? t('notify.pausedBody')
-  }
-
-  if (kind === 'block_loop_detected') {
+  if (kind === 'blocked' || kind === 'block_loop_detected') {
     return trimmed(payload?.reason)
   }
 
@@ -179,47 +137,12 @@ function bodyFor(kind: string, ev: CompletionEvent): string {
   return ''
 }
 
-const ASK_MAX = 300
-
-/** [daveey] The block's structured ask: `human_request.action` (+ `why_human`), clipped for a notification.
- *  A dict or JSON text; anything without a string action is no ask. */
-export function humanAsk(payload: Record<string, unknown> | null | undefined): { action: string; why: string } | null {
-  let r: unknown = payload?.human_request
-
-  if (typeof r === 'string') {
-    try {
-      r = JSON.parse(r)
-    } catch {
-      return null
-    }
-  }
-
-  if (!r || typeof r !== 'object' || Array.isArray(r)) {
-    return null
-  }
-
-  const clip = (v: unknown) => {
-    const s = trimmed(v).replace(/\s+/g, ' ')
-
-    return s.length > ASK_MAX ? `${s.slice(0, ASK_MAX - 1).trimEnd()}\u2026` : s
-  }
-
-  const action = clip((r as Record<string, unknown>).action)
-
-  return action ? { action, why: clip((r as Record<string, unknown>).why_human) } : null
-}
-
 /** Raw machine text that must never be the toast body — surfaced muted in `detail`. */
 function rawErrorFor(kind: string, ev: CompletionEvent): string {
   return kind === 'gave_up' ? trimmed(ev.payload?.error) : ''
 }
 
-function notifyOne(
-  slug: string,
-  kind: string,
-  spec: NotifySpec,
-  ev: CompletionEvent
-): void {
+function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, ev: CompletionEvent): void {
   const taskId = (ev.task_id ?? '').trim()
   const body = bodyFor(kind, ev)
 
@@ -237,40 +160,22 @@ function notifyOne(
         ? t('notify.artifacts', artifacts.length)
         : ''
 
-  const ask = kind === 'blocked' ? humanAsk(ev.payload) : null
-  const why = ask?.why ? t('notify.whyYou', ask.why) : ''
-  const detail = [why, taskId, artifactText, rawErrorFor(kind, ev)].filter(Boolean).join(' · ')
-  const title = kind === 'blocked' && !ask ? t('notify.pausedTitle') : t(spec.titleKey)
+  const detail = [taskId, artifactText, rawErrorFor(kind, ev)].filter(Boolean).join(' · ')
+  const title = t(spec.titleKey)
   const message = body || taskId || title
-
-  if (!toastlessKinds.has(kind)) {
-    host.notify({
-      kind: spec.toast,
-      icon: spec.icon,
-      accentColor: spec.accentColor,
-      title,
-      message,
-      ...(detail ? { detail } : {}),
-      action: {
-        label: t('notify.openKanban'),
-        onClick: () => {
-          // Land on the event's board with the task's drawer open, not just
-          // whatever board the page last showed.
-          if (taskId) {
-            $openTaskRequest.set({ board: slug, taskId })
-          }
-
-          host.navigate('/kanban')
-        }
-      }
-    })
-  }
+  host.notify({
+    kind: spec.toast,
+    title,
+    message,
+    ...(detail ? { detail } : {}),
+    action: { label: t('notify.openKanban'), onClick: () => host.navigate('/kanban') }
+  })
 
   // Native OS notification — the desktop shell fires it only while the user
   // is away from Hermes (the toast above covers the foreground case). Isolated:
   // a missing/broken shell must not mark the toast as unfired.
   try {
-    osDoor?.notify({ title: `${spec.glyph} ${title}`, body: [message, detail].filter(Boolean).join('\n') })
+    osDoor?.notify({ title, body: [message, detail].filter(Boolean).join('\n') })
   } catch {
     /* swallowed */
   }
@@ -303,9 +208,9 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
     seenEventIdByBoard.set(slug, cursor)
     const spec = TERMINAL_NOTIFY.get(ev.kind ?? '')
 
-    if (spec && !silentKinds.has(ev.kind!)) {
+    if (spec) {
       try {
-        notifyOne(slug, ev.kind!, spec, ev)
+        notifyOne(ev.kind!, spec, ev)
         fired = true
       } catch {
         /* swallowed */

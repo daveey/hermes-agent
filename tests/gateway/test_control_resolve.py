@@ -335,7 +335,7 @@ def test_a_server_without_the_handler_keeps_the_unknown_verb_answer(layout):
     line = server.handle_request_line(json.dumps(
         {"protocol": 1, "id": 1, "verb": "resolve-profile", "params": {"home": str(solo)}}).encode())
     assert json.loads(line) == {"ok": False, "error": "unknown verb: 'resolve-profile'", "protocol": 1,
-                                "supported_verbs": ["identify", "profile", "status"], "id": 1}
+                                "supported_verbs": ["identify", "status"], "id": 1}
 
 
 def test_the_gateway_bootstrap_installs_the_verb_over_its_identify_descriptor(tmp_path, monkeypatch):

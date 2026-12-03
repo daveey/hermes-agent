@@ -30,7 +30,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from tests.gateway.test_normal_runtime_boot import control
-from tests.child_log import ChildLog
+from tests.fixtures.child_env import hermes_child_env
 
 
 @contextmanager
@@ -52,10 +52,10 @@ def multiplex_daemon(tmp_path, profiles=('warm', 'cold'), env=None):
         'auxiliary': {'title_generation': {'enabled': False}},
     }))
     root = Path(__file__).resolve().parents[2]
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                PYTHONUNBUFFERED='1', **extra_env)
-    with ChildLog(tmp_path / 'gateway.log') as log:
+    with (tmp_path / 'gateway.log').open('w+') as log:
         process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -69,7 +69,8 @@ def multiplex_daemon(tmp_path, profiles=('warm', 'cold'), env=None):
                 except (OSError, ValueError):
                     pass
                 time.sleep(.1)
-            assert descriptor.get('state') == 'ready', (descriptor, log.text())
+            log.seek(0)
+            assert descriptor.get('state') == 'ready', (descriptor, log.read())
             yield home, descriptor, env
         finally:
             if process.poll() is None:

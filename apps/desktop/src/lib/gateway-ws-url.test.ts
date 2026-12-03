@@ -199,20 +199,21 @@ describe('resolveGatewayWsUrl', () => {
     })
   })
 
-  // Local Electron's unminted descriptor is also credential-free: retain the mint failure.
+  // Local Electron dials its own gateway through main: a failed mint falls back to the descriptor
+  // URL, so the reconnect loop owns the retry.
   describe('local Electron native dial', () => {
     const localConn = { authMode: 'native' as const, wsUrl: 'ws://127.0.0.1:8642/api/ws?native_dial=unminted' }
 
-    it('surfaces the original error when the mint rejects', async () => {
+    it('falls back to the descriptor URL when the mint rejects', async () => {
       const getGatewayWsUrl = vi.fn().mockRejectedValue(new Error('control socket busy'))
 
-      await expect(resolveGatewayWsUrl({ getGatewayWsUrl }, localConn)).rejects.toThrow('control socket busy')
+      await expect(resolveGatewayWsUrl({ getGatewayWsUrl }, localConn)).resolves.toBe(localConn.wsUrl)
     })
 
-    it('surfaces the original error when the mint refuses', async () => {
+    it('falls back to the descriptor URL when the mint refuses', async () => {
       const getGatewayWsUrl = vi.fn().mockResolvedValue({ error: 'gateway restarting', ok: false })
 
-      await expect(resolveGatewayWsUrl({ getGatewayWsUrl }, localConn)).rejects.toThrow('gateway restarting')
+      await expect(resolveGatewayWsUrl({ getGatewayWsUrl }, localConn)).resolves.toBe(localConn.wsUrl)
     })
 
     it('dials the freshly minted URL', async () => {

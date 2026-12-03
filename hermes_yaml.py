@@ -1,15 +1,11 @@
 """Shared YAML 1.1 policy for config, manifests, and frontmatter.
 
 Ruamel's native schema includes bare y/n booleans and rejects duplicate keys.
-Loaders are reused per thread; emitters/editors remain operation-owned.
+Every operation owns its parser/emitter; instances must not be shared by threads.
 """
 
-import hashlib
-import marshal
-import os
-import threading
+from contextlib import suppress
 from io import StringIO
-from pathlib import Path
 from typing import Any, IO, overload
 
 from ruamel.yaml import YAML
@@ -24,72 +20,49 @@ class _Yaml11Resolver(VersionedResolver):
         return (1, 1)
 
 
-_loaders = threading.local()
+# Loader attributes that form the self-referencing graph ``YAML.load`` leaves behind (see
+# ``_release_loader``): the composer/parser/constructor/resolver aliases are the loader itself, the rest
+# are its per-document state. The attributes are deleted, not set to None, so the lazy properties that
+# rebuild them still work if a caller keeps the instance. Only names a loader declares are touched.
+_LOADER_GRAPH_ATTRS = (
+    "_parser", "_composer", "_constructor", "_resolver",  # C parser: aliases of the loader itself
+    "loader", "loadumper",                                # pure parser: the same aliases by their public names
+    "_reader", "_scanner", "_stream",                     # the stream the loader still shows
+    "constructed_objects", "recursive_objects", "state_generators",  # per-document construction state
+    "resolver_exact_paths", "resolver_prefix_paths",
+)
+# The loader is also parked on the ``YAML`` instance itself; delete those too.
+_YAML_LOADER_ATTRS = ("_scanner", "_stream", "_reader", "_parser", "_composer", "_constructor", "_resolver")
+
+
+def _release_loader(yaml: YAML) -> None:
+    """Unlink the loader graph ``YAML.load`` leaves behind so refcounting frees it with the call.
+
+    Ruamel parks the loader on ``yaml._scanner`` and gives the loader self-references
+    (``loader._parser = loader._composer = loader``, with the constructor and resolver pointing back at it
+    too), so no reference count ever reaches zero: the loader, the parsed document text and its libyaml
+    buffers all survive until a gen-2 cyclic collection. A process that re-reads configs — the gateway's
+    change watcher does ~590 reads/min across served homes — therefore accumulates them (#159451).
+    Nothing reads the loader once ``load`` returns (the result is plain dicts/lists), and deleting rather
+    than clearing the attributes keeps a reused instance working: the properties rebuild on next access.
+    """
+    loader = getattr(yaml, "_scanner", None)
+    if loader is not None:
+        for attr in _LOADER_GRAPH_ATTRS:
+            with suppress(AttributeError):  # slots class without that attribute
+                delattr(loader, attr)
+    for attr in _YAML_LOADER_ATTRS:
+        with suppress(AttributeError):
+            delattr(yaml, attr)
 
 
 def _load(document: str | bytes, *, pure: bool) -> Any:
-    # Reuse only successful parsers, per thread and parser implementation. Pop
-    # while loading so reentrant calls also own a distinct instance. Ruamel
-    # documents that an instance may not be reusable after a parse error.
-    if not hasattr(_loaders, 'parsers'):
-        _loaders.parsers = {}
-    yaml = _loaders.parsers.pop(pure, None)
-    if yaml is None:
-        yaml = YAML(typ="safe", pure=pure)
+    yaml = YAML(typ="safe", pure=pure)
     yaml.version = (1, 1)
-    yaml.doc_infos.clear()
-    value = yaml.load(document)
-    _loaders.parsers[pure] = yaml
-    return value
-
-
-# Parsed-document cache. The pure-Python parser costs ~0.07 s per 120 KB config and ~0.4 s for the
-# largest bundled locale; a freshly started backend parses every profile's config plus every locale
-# while serving its first requests, so those parses compete with them for the GIL. Large documents are
-# therefore kept on disk, keyed by the sha256 of their exact bytes (+ parser version), so a restart
-# re-reads instead of re-parsing. ``marshal`` only round-trips plain str/int/float/bool/None/list/dict
-# and loads without executing code; a document with anything else (timestamps, ...) is not cached.
-_CACHE_MIN_BYTES = 16 * 1024
-_CACHE_MAX_ENTRIES = 256
-_CACHE_TAG = "hy1"
-
-
-def _cache_dir() -> Path | None:
     try:
-        from hermes_constants import get_default_hermes_root
-
-        return get_default_hermes_root() / "cache" / "yaml-parse"
-    except (ImportError, OSError):
-        return None
-
-
-def _cache_key(document: bytes) -> str:
-    import ruamel.yaml
-
-    h = hashlib.sha256(f"{_CACHE_TAG}|{ruamel.yaml.__version__}|".encode())
-    h.update(document)
-    return h.hexdigest()
-
-
-def _cache_read(path: Path) -> tuple[bool, Any]:
-    try:
-        return True, marshal.loads(path.read_bytes())
-    except (OSError, ValueError, EOFError, TypeError):
-        return False, None
-
-
-def _cache_write(directory: Path, path: Path, value: Any) -> None:
-    try:
-        blob = marshal.dumps(value)
-        directory.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(blob)
-        os.replace(tmp, path)
-        entries = sorted(directory.glob("*.bin"), key=lambda p: p.stat().st_mtime)
-        for old in entries[: max(0, len(entries) - _CACHE_MAX_ENTRIES)]:
-            old.unlink(missing_ok=True)
-    except (OSError, ValueError):
-        pass
+        return yaml.load(document)
+    finally:
+        _release_loader(yaml)
 
 
 def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
@@ -99,20 +72,10 @@ def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
     documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure.
     """
     document = stream if isinstance(stream, (str, bytes)) else stream.read()
-    raw = document.encode("utf-8") if isinstance(document, str) else document
-    directory = _cache_dir() if len(raw) >= _CACHE_MIN_BYTES else None
-    path = directory / f"{_cache_key(raw)}.bin" if directory is not None else None
-    if path is not None:
-        hit, value = _cache_read(path)
-        if hit:
-            return value
     try:
-        value = _load(document, pure=False)
+        return _load(document, pure=False)
     except YAMLError:
-        value = _load(document, pure=True)
-    if path is not None:
-        _cache_write(directory, path, value)
-    return value
+        return _load(document, pure=True)
 
 
 @overload

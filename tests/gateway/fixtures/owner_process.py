@@ -7,13 +7,13 @@ import signal
 import subprocess
 import sys
 import time
-from tests.child_log import ChildLog
+from tests.fixtures.child_env import hermes_child_env
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def owner_env(home: Path, user: Path, model_url: str) -> dict:
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(ROOT),
                PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=model_url)
     return env
@@ -41,7 +41,7 @@ def running_owner(tmp_path: Path, model_peer, *, prepare=None, extra_env=None):
     if prepare is not None:
         prepare(home)
     env = {**owner_env(home, user, model_url), **(extra_env or {})}
-    with ChildLog(tmp_path / 'gateway.log') as log:
+    with (tmp_path / 'gateway.log').open('w+') as log:
         process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=ROOT, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -54,7 +54,9 @@ def running_owner(tmp_path: Path, model_peer, *, prepare=None, extra_env=None):
                 except (OSError, ValueError, AssertionError):
                     pass
                 time.sleep(.1)
-            assert descriptor.get('state') == 'ready', (descriptor, log.text())
+            log.flush()
+            log.seek(0)
+            assert descriptor.get('state') == 'ready', (descriptor, log.read())
             yield home, descriptor, env
         finally:
             if process.poll() is None:

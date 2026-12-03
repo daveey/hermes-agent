@@ -132,6 +132,16 @@ class TestForwardRelayFrontedRun:
             )
         assert sent["json"] == {"prompt": "focus on EU numbers"}
 
+    def test_paused_job_is_not_forwarded(self):
+        """The gateway's run route resumes the job and a local run has no relay sender: refuse."""
+        paused = {"id": "j1", "enabled": False, "state": "paused", "paused_at": "2026-11-24T00:00:00"}
+        with patch.object(
+            cronjob_tools, "_relay_fronted_delivery_platforms", return_value={"discord"}
+        ), patch("httpx.post") as post:
+            out = json.loads(cronjob_tools._forward_relay_fronted_run(paused))
+        post.assert_not_called()
+        assert out == {"success": False, "error": "Job is paused/disabled; resume it before running."}
+
 
 
 class TestManualRunPromptConsumption:
@@ -153,7 +163,7 @@ class TestManualRunPromptConsumption:
             "manual_run_prompt": "focus on EU numbers",
         }
         with patch.object(scheduler, "_run_one_job_body", side_effect=fake_body), patch.object(
-            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn, **_kw: fn(None)
+            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn: fn(None)
         ):
             assert scheduler.run_one_job(job) is True
         assert captured["extra_prompt"] == "focus on EU numbers"
@@ -173,7 +183,7 @@ class TestManualRunPromptConsumption:
             "manual_run_prompt": "stale stamp",
         }
         with patch.object(scheduler, "_run_one_job_body", side_effect=fake_body), patch.object(
-            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn, **_kw: fn(None)
+            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn: fn(None)
         ):
             scheduler.run_one_job(job, extra_prompt="direct context")
         assert captured["extra_prompt"] == "direct context"
@@ -190,7 +200,7 @@ class TestManualRunPromptConsumption:
 
         job = {"id": "j1", "manual_run_prompt": "orphaned"}
         with patch.object(scheduler, "_run_one_job_body", side_effect=fake_body), patch.object(
-            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn, **_kw: fn(None)
+            scheduler, "_run_with_fire_claim_heartbeat", side_effect=lambda j, fn: fn(None)
         ):
             scheduler.run_one_job(job)
         assert captured["extra_prompt"] is None

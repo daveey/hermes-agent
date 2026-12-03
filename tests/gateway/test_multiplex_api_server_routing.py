@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pytest
-pytest.importorskip("aiohttp.test_utils", reason="aiohttp not installed (optional 'messaging' extra)")
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -97,7 +96,7 @@ class TestApiServerProfileResolution:
         )
 
 
-_UNKNOWN = {"error": "Unknown or unconfigured profile"}
+_UNKNOWN = {"error": "Unknown or unconfigured profile", "code": "profile_unknown"}
 _NOT_SERVED = "profile_not_served"
 
 

@@ -9,30 +9,41 @@ import logging
 
 import contextlib
 
-from agent.context_compressor_turns import TURN_STARTING_NOTICE_KINDS
-
 from .method_ctx import bind_module
 
 
 @contextlib.contextmanager
-def _session_turn_admission(session: dict, *, busy_wait_s=None):
-    """Retain admission from the running claim through terminal cleanup."""
-    from tui_gateway.turn_admission import admission
-    with admission(session, busy_wait_s=busy_wait_s) as admitted:
+def _session_turn_admission(session: dict):
+    """Hold process admission until the history-locked running claim is visible to idle probes."""
+    from hermes_cli.backend_retirement import retirement
+
+    with retirement.work() as admitted, session["history_lock"]:
         yield admitted
 
 
-def _start_session_work(target, *, name: str, session: dict | None = None, home=None, busy_wait_s=None):
-    """Adopt accepted admission, or reserve fresh work, through worker cleanup."""
-    from tui_gateway.turn_admission import start_work
-    return start_work(target, name=name, session=session, home=home, busy_wait_s=busy_wait_s)
+def _start_session_work(target, *, name: str, session: dict | None = None):
+    """Reserve before spawning; release only after the worker (including cleanup) has unwound."""
+    from agent.memory_provider import spawn_context_thread
+    from hermes_cli.backend_retirement import retirement
 
+    if not retirement.acquire():
+        return None
 
-def _prepare_session_work(target, *, name: str, session: dict, busy_wait_s=None):
-    """``_start_session_work`` for a caller that spawns under ``_sessions_lock``: retain the admission here
-    (takes ``history_lock``, so BEFORE ``_sessions_lock``), then ``start()``/``cancel()`` the returned work."""
-    from tui_gateway.turn_admission import prepare_work
-    return prepare_work(target, name=name, session=session, busy_wait_s=busy_wait_s)
+    def run():
+        try:
+            target()
+        finally:
+            retirement.release()
+
+    try:
+        thread = spawn_context_thread(run, name=name)
+        if session is not None:
+            session["_run_thread"] = thread
+        thread.start()
+        return thread
+    except BaseException:
+        retirement.release()
+        raise
 
 
 def _notify_session_boundary(event_type: str, session_id: str | None, platform: str | None = None) -> list[str]:
@@ -47,9 +58,6 @@ def _notify_session_boundary(event_type: str, session_id: str | None, platform: 
 
 _SESSION_OWNERSHIP_UNAVAILABLE = "Hermes could not safely reserve this session. Try again."
 _AUTOMATIC_SESSION_END_REASONS = frozenset({"ws_orphan_reap", "ws_disconnect", "idle_timeout", "lru_evict", "tui_shutdown"})
-# In-memory automatic ends skip the DB orphan sweep (that sweep refreshes). tui_shutdown is too
-# many rows for a blocking judge; tui_close already ran turn_end on the last prompt.
-_OUTCOME_REFRESH_END_REASONS = frozenset({"ws_orphan_reap", "ws_disconnect", "idle_timeout", "lru_evict"})
 
 
 def _lease_metadata(live_session_id: str) -> dict:
@@ -110,141 +118,13 @@ def _install_borrowed_lease(sid: str, session: dict, frame: dict) -> None:
         surface=str(frame.get("source") or "desktop"), enabled=False)
 
 
-def _transient_ownership_refusal(refusal) -> bool:
-    from tui_gateway.update_marker_owner import is_transient
-    return is_transient(refusal)
-
-
-def _foreign_turn_owner(session: dict):
-    key = str(session.get("session_key") or "")
-    if not key:
-        return None
-    from agent.turn_facade_lease import turn_admission_lock
-    from agent.turn_lease_recovery import settle_failed_release
-    agent = session.get("agent")
-    with turn_admission_lock(agent) if agent is not None else contextlib.nullcontext():
-        with _session_db(session) as db:
-            owner = db.session_turn_lease_owner(key)
-            own_holder = getattr(agent, "_active_session_turn_lease_holder", None)
-            if owner and owner["holder"] != own_holder and settle_failed_release(agent, db, owner):
-                owner = db.session_turn_lease_owner(key)
-        return owner if owner and owner["holder"] != own_holder else None
-
-
-def _durable_owner_refusal(session: dict):
-    from hermes_cli.active_sessions import ActiveSessionRefusal, SESSION_NOT_OWNED, SESSION_COORDINATION_UNAVAILABLE
-    from agent.turn_lease_recovery import FailedTurnReleasePending
-    try:
-        owner = _foreign_turn_owner(session)
-    except FailedTurnReleasePending as exc:
-        logger.warning("Could not settle ended self turn lease", exc_info=True)
-        refusal = ActiveSessionRefusal(_SESSION_OWNERSHIP_UNAVAILABLE, SESSION_COORDINATION_UNAVAILABLE)
-        refusal.ownership_cause = "lease_self_orphan"
-        refusal.holder_pid = exc.receipt.pid
-        return refusal
-    except Exception:
-        logger.warning("Could not inspect durable turn owner", exc_info=True)
-        return _SESSION_OWNERSHIP_UNAVAILABLE
-    if owner is None:
-        return None
-    holder = owner["holder"]
-    surface = holder.rsplit(":platform=", 1)[-1] if ":platform=" in holder else "unknown"
-    refusal = ActiveSessionRefusal(
-        "This chat is active in another Hermes window/terminal. Use Take over here "
-        "(session.take_over), or wait for that turn to finish.\n"
-        f"Details: session {owner['conversation_id']} opened by {surface}. "
-        f"Writer: {holder}", SESSION_NOT_OWNED)
-    refusal.ownership_cause = "lease_foreign"
-    from tui_gateway.gateway_background_holder import _durable_holder_pid
-    refusal.holder_pid = _durable_holder_pid(holder)
-    # A namespace-qualified remote writer is positive foreign evidence. An opaque
-    # holder is not: keep its fence, but do not offer a destructive takeover.
-    from hermes_state_pidns import pid_namespace_id
-    namespace = next((part[6:] for part in holder.split(":") if part.startswith("pidns=")), None)
-    refusal.holder_remote = bool(namespace and pid_namespace_id() and namespace != pid_namespace_id())
-    from tui_gateway.update_marker_owner import classify_refusal
-    return classify_refusal(_session_home(session), str(session.get("session_key") or ""), refusal)
-
-
-#: Display kinds of turns Hermes starts on its own (no human typed them): the turn-starting notices
-#: (a Kanban/internal notice, a finished background process or delegation) and a paused turn
-#: continuing after a core update. Not ``loop_tick``: a /loop the user started is their own work. [daveey]
-AUTOMATED_TURN_KINDS = frozenset((TURN_STARTING_NOTICE_KINDS - {"loop_tick"}) | {"auto_continue"})
-
-# Content is read only as far as the legacy prefix sniff needs.
-_LATEST_USER_KIND_SQL = """SELECT display_kind, substr(content, 1, 200) FROM messages WHERE session_id=?
-    AND role='user' AND COALESCE(active, 1)=1 ORDER BY id DESC LIMIT 1"""
-
-
-def latest_user_turn_kind(conn, session_key: str) -> str | None:
-    """``display_kind`` of the newest live user row of ``session_key`` (None: a typed row, or no row).
-    An untyped continuation note (older rows, pause replays) is recognised by its prefix, as history does."""
-    row = conn.execute(_LATEST_USER_KIND_SQL, (session_key,)).fetchone()
-    if row is None:
-        return None
-    if row[0]:
-        return row[0]
-    # Split-module helpers must use the facade's rebound globals.
-    from tui_gateway import server
-    return server._legacy_display_kind("user", row[1] or "") if isinstance(row[1], str) else None
-
-
-def _automation_holder_kind(session: dict) -> str | None:
-    """The automated kind of the chat's newest turn when Hermes, not a person, started it; else None.
-
-    A chat refused SESSION_NOT_OWNED because another window's backend took it for a background wake
-    (Kanban notice, finished process, post-update continuation) has no person typing there: the newest
-    user row is that wake's. Desktop takes such a chat over on the user's typed send instead of showing
-    the card. A typed newest row (someone is chatting in the other window), an unreadable store or a
-    missing key keep the card. [daveey]"""
-    key = str(session.get("session_key") or "")
-    if not key:
-        return None
-    try:
-        with _session_db(session) as db:
-            read_ctx = getattr(db, "_read_ctx", None)
-            if read_ctx is None:
-                return None
-            with read_ctx() as conn:
-                kind = latest_user_turn_kind(conn, key)
-    except Exception:
-        logger.warning("Could not read the newest turn kind for %s", key, exc_info=True)
-        return None
-    return kind if kind in AUTOMATED_TURN_KINDS else None
-
-
-def _session_moved_refusal(session: dict):
-    """``SESSION_MOVED`` when the Board's owner record for this chat's lineage names another gateway (it was handed
-    over with ``hermes sessions move``), else None. No record, sync off or an unreachable Board without a cached
-    answer admit the turn (hermes_cli.session_owner). [daveey]"""
-    key = str(session.get("session_key") or "")
-    if not key:
-        return None
-    from hermes_cli import session_owner
-    try:
-        with _session_db(session) as db:
-            return session_owner.refusal(key, db=db)
-    except Exception:
-        logger.warning("Could not check the session owner record for %s", key, exc_info=True)
-        return None
-
-
-def _ensure_active_session_slot(sid: str, session: dict, *, allow_takeover: bool = True,
-                                takeover_idle_only: bool = False) -> str | None:
+def _ensure_active_session_slot(sid: str, session: dict) -> str | None:
     """Claim this session's cap slot on its first real turn; None when ok. session.create/resume deliberately
     do NOT claim: tile paints, reconnect-resumes and abandoned drafts would hold invisible slots (no DB row)
     that starve the messaging gateway sharing the cap. Anything holding a slot must be user-visible. An
-    inert borrowed token (see _install_borrowed_lease) also lands here: present = slot held upstream.
-    Exact admission passes allow_takeover=False: it must not move a detached owner's lease,
-    and already holds the non-reentrant resume lock used by takeover. ``takeover_idle_only`` takes over
-    only a detached sibling that is not mid-turn (a paused-turn continuation must never interrupt a
-    notice or another reader's continuation, but must not wait out an idle holder's reap either)."""
+    inert borrowed token (see _install_borrowed_lease) also lands here: present = slot held upstream."""
     if (canonical := _canonical_ledger_refusal(session)) is not None:
         return canonical
-    # A registry slot is not the SQLite writer lease. Check even on a warm Desktop session.
-    # Its own running agent is excluded by exact holder, preserving ordinary steer/stop.
-    if (refusal := _durable_owner_refusal(session)) is not None:
-        return refusal
     if session.get("active_session_lease") is not None:
         return None
     key = str(session.get("session_key") or "")
@@ -254,20 +134,12 @@ def _ensure_active_session_slot(sid: str, session: dict, *, allow_takeover: bool
         _attach_lease(session, lease)
         return None
     from hermes_cli.active_sessions import SESSION_NOT_OWNED
-    if (allow_takeover and getattr(limit_message, "reason", None) == SESSION_NOT_OWNED
-            and _take_over_detached_runtime_lease(sid, session, key, idle_only=takeover_idle_only)):
+    if getattr(limit_message, "reason", None) == SESSION_NOT_OWNED and _take_over_detached_runtime_lease(sid, session, key):
         return None
-    from tui_gateway.update_marker_owner import classify_refusal
-    return classify_refusal(_session_home(session), key, limit_message)
+    return limit_message
 
 
-# Whether an id has a non-terminal ledger row (existence only: ``LIMIT 1`` returns an arbitrary row, so a status is
-# read through ``kanban_leg_custody.ledger_status``).
-_CANONICAL_PENDING_SQL = """SELECT status FROM session_admissions WHERE target_session_id=? AND status!='terminal'
-    UNION ALL SELECT status FROM worker_executions WHERE session_id=? AND status!='terminal' LIMIT 1"""
-
-
-def _end_unless_ledger_busy(db, session_id: str, session_key, end_reason: str) -> bool:
+def _end_unless_ledger_busy(persistence, session_id: str, session_key, end_reason: str) -> bool:
     """End *session_id*'s row unless the gateway's durable ledger still holds work for it; True when
     the row may end (ended now, or already ended). The check and the stamp share one write txn.
 
@@ -276,26 +148,7 @@ def _end_unless_ledger_busy(db, session_id: str, session_key, end_reason: str) -
     route as stale (#54878) and replace the conversation (#140642). The ledger names a local session
     by its logical id (the row's ``chat_id``), so the physical id, the key and that id are checked: a
     ``local-`` id, or the lineage owner its receipt names (an adopted conversation keeps its legacy id)."""
-    execute_write = getattr(db, "_execute_write", None)
-    if execute_write is None:
-        db.end_session(session_id, end_reason)
-        return True
-
-    def write(conn):
-        row = conn.execute("SELECT chat_id FROM sessions WHERE id=?", (session_id,)).fetchone()
-        ids = {session_id, str(session_key or "")}
-        if row is not None and str(row[0] or "").startswith("local-"):
-            ids.add(str(row[0]))
-        from hermes_state_local import local_lineage_owner
-        ids.add(local_lineage_owner(conn, session_id))
-        for sid in filter(None, ids):
-            if conn.execute(_CANONICAL_PENDING_SQL, (sid, sid)).fetchone() is not None:
-                return False
-        db._end_and_bump(conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
-                         (time.time(), end_reason, session_id), session_id, end_reason)
-        return True
-
-    if execute_write(write):
+    if persistence.runtime.end_unless_ledger_busy(session_id, session_key=session_key, end_reason=end_reason):
         return True
     logger.info("Preserving session %s during %s: the gateway's ledger still holds its turn", session_id, end_reason)
     return False
@@ -309,23 +162,18 @@ def _canonical_ledger_refusal(session: dict):
     resolves it), queued input or a running worker; a legacy turn would run past that barrier
     and write the transcript beside the canonical FIFO. Checked on every turn, not only at the
     first claim, because a gateway may admit work while this backend still holds its lease."""
-    import sqlite3
     from hermes_cli.active_sessions import (
         ActiveSessionRefusal, SESSION_COORDINATION_UNAVAILABLE, SESSION_NOT_OWNED)
+    from persistence.core.errors import STORE_FAILURES
     key = str(session.get("session_key") or "")
     if not key:
         return None
     try:
-        with _session_db(session) as db:
-            read_ctx = getattr(db, "_read_ctx", None)
-            if read_ctx is None:
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None:
                 return None
-            from tui_gateway.kanban_leg_custody import ledger_status
-            with read_ctx() as conn:
-                # Every row, non-forwardable first: one arbitrary row (``LIMIT 1``) let a ``queued`` row beside
-                # an ``unknown`` admission forward past it (review 5890229371 nit 1).
-                status = ledger_status(conn, key)
-    except sqlite3.Error:
+            status = persistence.runtime.pending_ledger_status(key)
+    except STORE_FAILURES:
         logger.warning("canonical ledger read failed for %s", key, exc_info=True)
         return ActiveSessionRefusal(_SESSION_OWNERSHIP_UNAVAILABLE, SESSION_COORDINATION_UNAVAILABLE)
     if status is None:
@@ -438,7 +286,7 @@ def _detached_lease_holder(session: dict, key: str) -> tuple[str, dict] | None:
     return None
 
 
-def _take_over_detached_runtime_lease(sid: str, session: dict, key: str, *, idle_only: bool = False) -> bool:
+def _take_over_detached_runtime_lease(sid: str, session: dict, key: str) -> bool:
     """Hand a detached sibling runtime's lease for ``key`` to ``session``; True when it now owns the slot.
 
     Lease identity is (pid, live_session_id), so a client that reconnects under a NEW runtime — Desktop
@@ -455,8 +303,6 @@ def _take_over_detached_runtime_lease(sid: str, session: dict, key: str, *, idle
         if (found := _detached_lease_holder(session, key)) is None:
             return False
         other_sid, other = found
-        if idle_only and other.get("running"):
-            return False
         lease = other["active_session_lease"]
         if not transfer_active_session(lease, session_id=key, metadata=_lease_metadata(sid)):
             return False
@@ -465,7 +311,7 @@ def _take_over_detached_runtime_lease(sid: str, session: dict, key: str, *, idle
         _attach_lease(session, lease)
     logger.info("Session %s took over lease for %s from detached runtime %s", sid, key, other_sid)
     try:
-        _interrupt_session_turn(other_sid, other, request_id=f"lease-takeover-{sid}", reason="lease_takeover")
+        _interrupt_session_turn(other_sid, other, request_id=f"lease-takeover-{sid}")
     except Exception:
         logger.exception("lease-takeover interrupt failed sid=%s", other_sid)
     return True
@@ -641,8 +487,6 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     if not session or session.get("_finalized"):
         return
     session["_finalized"] = True
-    from tui_gateway import kanban_consumer_health
-    kanban_consumer_health.invalidate(session)
     _lock_vault_managers(session)
     if (history_ready := session.get("resume_history_ready")) is not None and not history_ready.is_set():
         session["resume_history_error"] = "session resume cancelled"
@@ -679,15 +523,11 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
         if agent is not None and history and hasattr(agent, "commit_memory_session"):
             with contextlib.suppress(Exception):
                 agent.commit_memory_session(history)
-        # ``on_session_finalize`` resolves profile state at call time — plugin hooks and Relay's
-        # ``current_profile_key`` — so it has to run in this same scope. The gateway binds the
-        # owning profile for that reason (``_finalize_session_off_loop``). Outside it, a reaper
-        # with an empty context discovers and fires the LAUNCH profile's plugins for a secondary
-        # session: a second full manifest scan on the first teardown of that profile.
-        session_key = session.get("session_key")
-        session_id = getattr(agent, "session_id", None) or session_key
-        # Returned to the client by ``session.close`` (the TUI shows them after its /new reset); reaper paths have no client.
-        session["_end_msgs"] = _notify_session_boundary("on_session_finalize", session_id, _session_source(session)) or []
+
+    session_key = session.get("session_key")
+    session_id = getattr(agent, "session_id", None) or session_key
+    # Returned to the client by ``session.close`` (the TUI shows them after its /new reset); reaper paths have no client.
+    session["_end_msgs"] = _notify_session_boundary("on_session_finalize", session_id, _session_source(session)) or []
     # End the state.db row so it doesn't linger as a ghost in /resume. Use session_id (agent.session_id), not
     # session_key: after compression the key may be the stale ended parent while session_id is the live continuation.
     # Fix for #20001.
@@ -703,18 +543,18 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
             logger.info("Preserving session %s during %s: another backend owns an active lease", session_id, end_reason)
         if session_id:
             # The *session's* profile state.db (app-global remote mode), not the launch profile's.
-            with contextlib.suppress(Exception), _session_db(session) as db:
-                if db is not None:
+            with contextlib.suppress(Exception), _session_db(session) as db, _persistence_for(db) as persistence:
+                if persistence is not None:
                     # Never end gateway-originated sessions: Groundhog Day loop (gateway self-heals to the parent,
                     # compression splits back to the reaped child, forever).
-                    if _is_gateway_owned_source((db.get_session(session_id) or {}).get("source", "")):
+                    if _is_gateway_owned_source(getattr(persistence.sessions.get(session_id), "source", "")):
                         _tui_owns_lifecycle = False
                     elif _tui_owns_lifecycle and not _desktop_automatic_cleanup:
                         # Automatic Desktop cleanup (ws_orphan_reap, idle_timeout, etc.) reclaims
                         # runtime but must not end the durable row — the conversation stays open
                         # and resumable until the user explicitly closes or archives it.  #105588
                         # A turn the gateway's ledger still holds keeps the row open too (#140642).
-                        if not _end_unless_ledger_busy(db, session_id, session_key, end_reason):
+                        if not _end_unless_ledger_busy(persistence, session_id, session_key, end_reason):
                             _tui_owns_lifecycle = False
     # ``_teardown_session`` follows with ``agent.close()``, whose ``_finalize_owned_session_row`` ends the row as
     # ``agent_close`` through the agent's own handle — every spare decision above would be undone one call later.
@@ -723,7 +563,7 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     # In-flight async delegations end WITH the session (no return address left). Always interrupt by THIS live UI
     # sid; by durable session_key only when the TUI owns the lifecycle — a viewer tab must not kill gateway work.
     with contextlib.suppress(Exception):
-        from tools.async_delegation import interrupt_for_session
+        from agent.subagents.background import interrupt_for_session
         interrupt_for_session(
             session_key=str(session_key or "") if _tui_owns_lifecycle else "",
             origin_ui_session_id=_lifecycle_own_sid(session), reason=end_reason)
@@ -733,7 +573,7 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
     # gateway-owned session must not kill the gateway's kernels.
     if _tui_owns_lifecycle and session_key:
         with contextlib.suppress(Exception):
-            from tools.approval import clear_session
+            from approval.gate import clear_session
             clear_session(str(session_key))
     # A session's in-flight background memory/skill review ends WITH the session too (#102895): the
     # review fork is a SEPARATE AIAgent instance tracked only on the parent's
@@ -786,7 +626,7 @@ def _announce_cancelled_gateway_approvals(session: dict, reason: str, *, session
     if not session_key:
         return
     try:
-        from tools.approval import list_gateway_approvals
+        from approval.gate import list_gateway_approvals
         pending = list_gateway_approvals(session_key)
     except Exception:
         logger.debug("list_gateway_approvals failed", exc_info=True)
@@ -818,7 +658,7 @@ def _teardown_session(session: dict | None, *, end_reason: str = "tui_close") ->
         # popped by unregister must not just vanish from every surface without a notice.
         _announce_cancelled_gateway_approvals(session, end_reason)
     with contextlib.suppress(Exception):
-        from tools.approval import unregister_gateway_notify
+        from approval.gate import unregister_gateway_notify
         # One approval callback per key: after a takeover it is the new runtime's registration.
         if (key := session.get("session_key")) and not session.get("_lease_taken_over"):
             unregister_gateway_notify(key)
@@ -862,8 +702,6 @@ def _teardown_popped_session(session: dict | None, *, end_reason: str = "tui_clo
     """Finish a close after the caller has atomically detached the session."""
     if session is None:
         return False
-    from tui_gateway.detached_turn_cleanup import cancel
-    cancel(session)
     run_thread = session.get("_run_thread")
     if end_reason != "tui_shutdown" and run_thread is not None and run_thread is not threading.current_thread():
         try:
@@ -882,9 +720,6 @@ def _teardown_popped_session(session: dict | None, *, end_reason: str = "tui_clo
         # finally: a raising finalize (callers log and move on) must still free the ring.
         from tui_gateway.event_replay import forget_session
         forget_session(session.get("_sid") or "")
-        if end_reason in _OUTCOME_REFRESH_END_REASONS:
-            from tui_gateway.turn_outcome import refresh_closed_session_outcome
-            refresh_closed_session_outcome(session)
     return True
 
 
@@ -902,7 +737,7 @@ def _settle_isolated_turn_before_close(session: dict) -> None:
     if not session.get("_compute_host_turn_id") or not _session_uses_compute_host(session):
         return
     with contextlib.suppress(Exception):
-        _interrupt_session_turn(_lifecycle_own_sid(session), session, reason="session_close")
+        _interrupt_session_turn(_lifecycle_own_sid(session), session)
     deadline = time.monotonic() + _TURN_SETTLE_BEFORE_CLOSE_SECONDS
     while session.get("_compute_host_turn_id") and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -987,88 +822,29 @@ def _ws_session_is_orphaned(session: dict | None) -> bool:
     return bool(_ws_session_is_detached(session) and not session.get("running"))
 
 
-def _cancel_background_review_on_stop(session: dict) -> None:
-    """Stop's reach into this session's background memory/skill review. The review fork is invisible to the
-    foreground gates (``running``/``_run_thread``): a user hitting Stop while only the post-turn review still
-    runs (the common case: the main turn already finished) would see "stopped" while the review keeps calling
-    the model. Fires for both compute-host and in-process sessions (on this process's agent); never raises."""
-    if (agent_for_review := session.get("agent")) is not None:
-        with contextlib.suppress(Exception):
-            from agent.background_review import cancel_background_review_for_live_turn
-            cancel_background_review_for_live_turn(
-                agent_for_review, message="session interrupted", tool_reason="session interrupted")
-
-
 def _interrupt_session_turn(
-    sid: str, session: dict, *, request_id: str | None = None, orphan: bool = False, reason: str | None = None,
-    keep_update_held_queue: bool = False, outcome: dict | None = None, cancel_automation_replays: bool = True,
+    sid: str, session: dict, *, request_id: str | None = None, orphan: bool = False,
 ) -> bool:
     """Apply the shared ``session.interrupt`` contract to one claimed session; returns whether the compute-host control
     channel was used. The WS orphan reaper reuses this so a dead client gets the same partial-history/queue semantics.
 
     ``orphan=True`` (reaper path) labels dropped approvals ``ws_orphan_reap``; the label comes from the
     caller, never from request_id prefix sniffing — a future orphan caller may use another id (#106678).
-    ``reason`` [daveey]: fixed slug for WHY the turn is stopped (``user_stop`` default, ``ws_orphan`` for the
-    orphan reaper, ``backend_exit``, ``lease_takeover``, ``session_close``). A non-user reason reaches the agent as
-    its ``tool_reason`` so the interrupted row and agent.log name the producer, not a bare user Stop.
-    ``keep_update_held_queue`` (the ``session.interrupt`` RPC for a plain Stop/Esc gesture): an IDLE user Stop
-    leaves a queue the core-update admission hold is holding (``_update_held_queue``) untouched, with no cancel
-    flag or queue-generation bump either; that message is the user's next turn, sent before the update, not
-    the run being stopped. A running turn, a non-user reason and any other caller clear the queue as before.
-    The keep is decided ONCE, under ``history_lock`` and before any compute-host I/O, and a kept Stop is a
-    no-op for the turn machinery: no child interrupt frame (the child would bump its own queue generation
-    while the parent's stays, so the drained turn would arrive stale and end as ``interrupted`` unseen).
-    ``cancel_automation_replays`` is false for interrupts serving send-now/rewind/delete/plugin operations:
-    those stop the current turn, not automation deliveries that never reached its transcript.
-    ``outcome`` (optional, filled in place): ``kept_update_held_queue`` (that decision) and
-    ``stale_marker_key`` (an ``_active_turn_marker_key`` of an earlier turn, taken under the same lock when
-    kept), so a caller acts on this Stop's decision instead of re-reading state a drain may have changed since.
     """
-    reason = reason or ("ws_orphan" if orphan else "user_stop")
-    agent_tool_reason = None if reason == "user_stop" else reason.replace("_", " ")
-    if reason == "user_stop" and cancel_automation_replays:  # [daveey] only a plain Stop cancels undelivered work
-        from tui_gateway import automation_replay
-        import time as _time
-        automation_replay.cancel_durable(session.get("profile_home"), (session.get("session_key"),),
-                                         _time.time(), stop=True)
-    from tui_gateway.process_consumer_health import invalidate
-    invalidate(session)
     use_compute_host = _session_uses_compute_host(session)
     # A manual compaction holds `running` with no run thread and its own finally releases it: Stop must not
     # abort it nor clear `running` under it, or the next submit is admitted idle and loses its reply (#133504).
     compressing = bool(session.get("_manual_compress_active"))
-    run_thread_alive = not use_compute_host and (rt := session.get("_run_thread")) is not None and rt.is_alive()
-    keep_queue, stale_marker_key = False, ""
-    if keep_update_held_queue and reason == "user_stop" and not orphan and not compressing:
-        with session["history_lock"]:
-            # Idle = no parent turn (a drain claims `running` under this lock), no in-process run thread and no
-            # compute-host turn in flight: `_compute_host_turn_id` lives from dispatch to its completion, even
-            # when the parent's `running` mirror lags. `_compute_host_active` is NOT activity: it outlives the
-            # previous turn. A turn admitted after this point started after the Stop, so it is not this Stop's.
-            keep_queue = (not session.get("running") and not run_thread_alive
-                          and not session.get("_compute_host_turn_id") and _update_held_queue(session))
-            if keep_queue:
-                stale_marker_key = str(session.pop("_active_turn_marker_key", "") or "")
-    if outcome is not None:
-        outcome.update(kept_update_held_queue=keep_queue, stale_marker_key=stale_marker_key)
-    should_interrupt = bool(session.get("running")) and not compressing and not keep_queue
-    if use_compute_host and not keep_queue:
+    should_interrupt = bool(session.get("running")) and not compressing
+    run_thread_alive = False
+    if use_compute_host:
         # The host owns the live turn (parent `running` can lag a blocked tool), so let it decide. Gate on
         # `_compute_host_active`: HostSupervisor.interrupt() calls start(), so a lazy session would spawn a child to interrupt.
         if should_interrupt or session.get("_compute_host_active"):
-            # Only a non-default reason rides on the frame (the child defaults to user_stop).
-            _get_compute_host_supervisor().interrupt(
-                sid, request_id=request_id, **({} if reason == "user_stop" else {"reason": reason}))
-    if keep_queue:
-        # Nothing this Stop could stop is running: only the local post-turn background review is cancelled.
-        # A turn a drain admitted after the decision is not this Stop's (no running reset, no pending/approval deny).
-        logger.info("session.interrupt: idle Stop kept the update-held queued prompt for session %s", sid)
-        _cancel_background_review_on_stop(session)
-        return use_compute_host
+            _get_compute_host_supervisor().interrupt(sid, request_id=request_id)
+    else:
+        run_thread_alive = (rt := session.get("_run_thread")) is not None and rt.is_alive()
     with session["history_lock"]:
-        if reason == "user_stop":
-            from tui_gateway.admission_retry import discard_update_queue_marker
-            discard_update_queue_marker(session)
         session["_turn_cancel_requested"] = True
         session["queued_prompt"] = None
         session.pop("queued_prompts", None)
@@ -1085,14 +861,14 @@ def _interrupt_session_turn(
             with _session_profile_runtime_scope(session, hydrate_secrets=False):
                 _invoke_hook(
                     "agent_loop_stopped", session_key=session.get("session_key", ""), platform="tui",
-                    reason=reason, invalidation_reason="session_interrupt",
+                    reason="user_stop", invalidation_reason="session_interrupt",
                 )
         except Exception:
             logger.debug("agent_loop_stopped hook dispatch failed", exc_info=True)
     if not use_compute_host:
         if should_interrupt:
             from agent.interrupt_compat import request_hard_interrupt
-            request_hard_interrupt(session.get("agent"), tool_reason=agent_tool_reason)  # this turn only
+            request_hard_interrupt(session.get("agent"))
         if not run_thread_alive and not compressing:
             with session["history_lock"]:
                 if session.get("running"):
@@ -1100,12 +876,17 @@ def _interrupt_session_turn(
                     _clear_inflight_turn(session)
     # Sibling of the #102895 finalize-path fix above: an explicit /stop (or the WS-orphan reaper's
     # interrupt-at-grace) must also reach a background memory/skill review, not just the foreground
-    # turn (``_cancel_background_review_on_stop``).
-    _cancel_background_review_on_stop(session)
-    # A takeover / close / backend exit must not read as a plain Stop in the stored clarify result.
-    pending_why = {"lease_takeover": "taken_over", "session_close": "session_closed",
-                   "backend_exit": "shutdown"}.get(reason or "")
-    _clear_pending(sid, reason=pending_why) if pending_why else _clear_pending(sid)
+    # turn. The review fork is invisible to `should_interrupt`/`run_thread_alive` above (both gated
+    # on the FOREGROUND turn's session["running"]/_run_thread) — a user hitting Stop while only the
+    # post-turn review is still running (the common case: the main turn already finished) would see
+    # "stopped" while the review keeps calling the model. Fires unconditionally (both compute-host
+    # and in-process turns) since the review is always local to this process.
+    if (agent_for_review := session.get("agent")) is not None:
+        with contextlib.suppress(Exception):
+            from agent.background_review import cancel_background_review_for_live_turn
+            cancel_background_review_for_live_turn(
+                agent_for_review, message="session interrupted", tool_reason="session interrupted")
+    _clear_pending(sid)
     with contextlib.suppress(Exception):
         # Deny-resolve every pending approval so no agent thread blocks on the queue. The
         # deny is silent without the broadcast: a reconnecting client sees a bare 4001 on
@@ -1113,7 +894,7 @@ def _interrupt_session_turn(
         # Announce BEFORE the queue is drained, or there is nothing left to name.
         reason = "ws_orphan_reap" if orphan else "interrupt"
         _announce_cancelled_gateway_approvals(session, reason, session_id=sid)
-        from tools.approval import resolve_gateway_approval
+        from approval.gate import resolve_gateway_approval
         resolve_gateway_approval(session["session_key"], "deny", resolve_all=True)
     return use_compute_host
 
@@ -1137,13 +918,14 @@ def _session_has_active_delegations(sid: str, session: dict | None = None) -> bo
         # viewer there). Unknown DB state -> assume ownership.
         # The row lives in the session's OWN store (a named-profile session's row is invisible to
         # the launch handle, which would leave this guard permanently dead).
-        with contextlib.suppress(Exception), _session_db(session) as db:
-            if db is not None and _is_gateway_owned_source((db.get_session(session_id) or {}).get("source", "")):
+        with contextlib.suppress(Exception), _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is not None and _is_gateway_owned_source(
+                    getattr(persistence.sessions.get(session_id), "source", "")):
                 owned_session_key = ""
     if not own_sid and not owned_session_key:
         return False
     try:
-        from tools.async_delegation import has_live_for_session
+        from agent.subagents.background import has_live_for_session
         return has_live_for_session(session_key=owned_session_key, origin_ui_session_id=own_sid)
     except Exception:
         logger.debug("Failed to query active delegations for UI session %s", sid, exc_info=True)
@@ -1179,7 +961,7 @@ def _reattach_refusal(rid, sid: str, session: dict) -> dict | None:
 def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> None:
     """Attach a live peer without displacing existing subscribers (caller holds ``history_lock``).
     Subagent control authority needs no bookkeeping here: it resolves against ``session["transport"]``
-    at RPC time (``tools.delegate_tool_registry._subagent_transport_matches``)."""
+    at RPC time (``agent.subagents.registry._subagent_transport_matches``)."""
     if transport is not _detached_ws_transport and _transport_is_dead(transport):
         # The rebinding socket already closed: its disconnect cleanup ran before this late RPC (a
         # resume-then-drop burst), so nothing will detach it again. The client is NOT back — re-arm the
@@ -1189,8 +971,6 @@ def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> Non
                 _schedule_ws_orphan_reap(sid)
         return
     _attach_session_transport(session, transport)
-    from tui_gateway.detached_turn_cleanup import cancel
-    cancel(session)
     # Every transport that showed this session (pop-outs resume the same sid); on disconnect the last
     # viewer becomes the transport instead of the drop sentinel.
     session.setdefault("viewers", {})[transport] = time.time()
@@ -1217,20 +997,7 @@ def _ws_orphan_turn_activity_is_fresh(session: dict) -> bool:
             stamp = session.get("_compute_host_activity_ns")
             return (session.get("running", False) and isinstance(stamp, int)
                     and 0 <= (time.perf_counter_ns() - stamp) / 1_000_000_000 < _WS_ORPHAN_ACTIVITY_STALE_S)
-    agent = session.get("agent")
-    if agent is None and _agent_build_in_flight(session):
-        # An accepted prompt parked on the deferred build has no activity clock yet, so the checks below read it
-        # as wedged and the reaper interrupted it at grace: the user's message was dropped with only a bare error
-        # to the dead socket. The build is live work, and the prompt's own wait is bounded
-        # (_agent_build_wait_cap), so keep it running detached. [daveey]
-        return True
-    # Awake-time first: the wall-clock summary counts host sleep as idleness, so a turn that was healthy when
-    # the lid closed looked >600s stale the instant the Mac woke and got interrupted before the Desktop could
-    # reattach (same sleep/wake class as #44183, but on the activity clock instead of the reap Timer).
-    mono = getattr(agent, "_last_activity_mono", None)
-    if isinstance(mono, (int, float)) and not isinstance(mono, bool):
-        return 0 <= time.monotonic() - float(mono) < _WS_ORPHAN_ACTIVITY_STALE_S
-    if not callable(summary_fn := getattr(agent, "get_activity_summary", None)):
+    if not callable(summary_fn := getattr(session.get("agent"), "get_activity_summary", None)):
         return False
     try:
         elapsed = summary_fn().get("seconds_since_activity")
@@ -1302,12 +1069,10 @@ def _schedule_ws_orphan_reap(
                     not current.get("running")
                     and not current.get("_client_gone_interrupt_requested")
                     and (_session_owns_live_wakeup_schedule(current)
-                         or _session_owns_pending_process_notification(current)
-                         or _session_owns_running_process(current))):
+                         or _session_owns_pending_process_notification(current))):
                 # Live background work, or a wake-up only this process's poller can deliver: an active /loop or
-                # /heartbeat, or a running process that will notify this session; [daveey] or any running
-                # background job that closing the agent would kill. A settled client-gone interrupt wins over
-                # these: its latches block every tick and reattach.
+                # /heartbeat, or a running process that will notify this session. A settled client-gone interrupt
+                # wins over both: its latches block every tick and reattach.
                 reschedule_delay = _WS_ORPHAN_REAP_GRACE_S
             elif not current.get("running"):
                 session = _pop_session_by_id(sid)

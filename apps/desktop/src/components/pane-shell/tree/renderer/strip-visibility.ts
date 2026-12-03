@@ -10,9 +10,8 @@
  */
 
 import type { Contribution } from '@/contrib/types'
-import { $tabStripDefault, effectiveTabStripMode } from '@/store/tabstrip-prefs'
+import { effectiveTabStripMode } from '@/store/tabstrip-prefs'
 
-import { isPreviewOnlyZone } from '../main-tab-policy'
 import type { TabStripMode } from '../model'
 
 import { paneChrome } from './track-model'
@@ -111,18 +110,6 @@ export function tabStripVisibleForZone(zone: {
   /** Panes currently rendered as chips. */
   shown: readonly string[]
 }): boolean {
-  // Single's session slot has no tab-strip chrome. Side/tool-panel strips and
-  // preview-only zones still resolve through the existing Auto/Always/Never
-  // ladder: Browser tabs need chips and "+" to switch.
-  if (
-    $tabStripDefault.get() === 'single' &&
-    zone.shown.length > 0 &&
-    zone.shown.every(id => paneChrome(zone.paneFor(id)).placement === 'main') &&
-    !isPreviewOnlyZone(zone.shown)
-  ) {
-    return false
-  }
-
   return resolveTabStripVisible({
     headerVeto: paneChrome(zone.paneFor(zone.active)).headerVeto,
     mode: effectiveTabStripMode(zone.mode),

@@ -9,13 +9,12 @@ Both share one handler (``cmd_dashboard`` → ``start_server``).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 from typing import Callable
 
 
 def _add_server_runtime_args(parser) -> None:
     """Runtime flags shared by ``dashboard`` and ``serve`` (same ``web_server.start_server``)."""
-    parser.add_argument("--proof-home", metavar="DIR", default=None,
-                        help="Use an existing disposable home for restart proofs (never production state)")
     parser.add_argument(
         "--port", type=int, default=9119, help="Port (default 9119, 0 for auto-assign by OS)")
     parser.add_argument("--host", default="127.0.0.1", help="Host (default 127.0.0.1)")
@@ -48,12 +47,7 @@ def _add_server_runtime_args(parser) -> None:
 
 
 def _configure_serve_parser(parser, *, cmd_dashboard: Callable) -> None:
-    """Canonical ``serve`` arguments; shared by the full tree and Desktop's lean hot-path parser.
-
-    Both callers build ``parser`` with ``allow_abbrev=False``: argv-shape readers
-    (``_startup_fast.is_desktop_ssh_backend_argv``) match exact flags, so a prefix the parser
-    accepted would set ``--ssh-session-token-file`` while the shape check missed it.
-    """
+    """Canonical ``serve`` arguments; shared by the full tree and Desktop's lean hot-path parser."""
     _add_server_runtime_args(parser)
     # Redundant (serve is always headless) but accepted so legacy callers don't error.
     parser.add_argument("--no-open", action="store_true", help=argparse.SUPPRESS)
@@ -75,9 +69,16 @@ def build_serve_parser(
         description="Run the Hermes backend server - the JSON-RPC/WebSocket gateway the "
             "desktop app and remote clients connect to. Headless: it never opens "
             "a browser UI.",
-        add_help=add_help, exit_on_error=exit_on_error, allow_abbrev=False)
+        add_help=add_help, exit_on_error=exit_on_error)
     _configure_serve_parser(parser, cmd_dashboard=cmd_dashboard)
     return parser
+
+
+def _cmd_dashboard_password(args):
+    import sys
+
+    from hermes_cli.dashboard_password import cmd_dashboard_password
+    sys.exit(cmd_dashboard_password(args))
 
 
 def build_dashboard_parser(
@@ -90,6 +91,9 @@ def build_dashboard_parser(
     _add_server_runtime_args(dashboard_parser)
     dashboard_parser.add_argument(
         "--no-open", action="store_true", help="Don't open browser automatically")
+    # Set by a supervisor that restarts the dashboard when it exits (the container's s6 run script):
+    # the dashboard may then retire itself, between sessions, to load a newer dependency generation.
+    dashboard_parser.add_argument("--external-supervisor", action="store_true", help=argparse.SUPPRESS)
     # Compat shim: desktop shells <= 0.15.x spawn `hermes dashboard --no-open --tui ...`;
     # `--tui` was removed (embedded chat always on). Accept + ignore so an old app with a
     # new CLI doesn't die on "unrecognized arguments". Drop once the app floor is > 0.16.0.
@@ -104,8 +108,7 @@ def build_dashboard_parser(
         help="Start the Hermes backend server (headless; powers the desktop app and remote backends)",
         description="Run the Hermes backend server — the JSON-RPC/WebSocket gateway the "
             "desktop app and remote clients connect to. Headless: it never opens "
-            "a browser UI.",
-        allow_abbrev=False)
+            "a browser UI.")
     _configure_serve_parser(serve_parser, cmd_dashboard=cmd_dashboard)
 
     # `register` is nested so bare `hermes dashboard` keeps launching the server.
@@ -131,3 +134,23 @@ def build_dashboard_parser(
             "portal. Also settable via HERMES_DASHBOARD_PORTAL_URL. Mainly for "
             "testing against a staging/preview portal.")
     dashboard_register_parser.set_defaults(func=cmd_dashboard_register)
+
+    dashboard_password_parser = dashboard_subparsers.add_parser(
+        "password",
+        help="Set or change the dashboard username and password (also the gateway Webapp's sign-in)",
+        description="Set or change the username and password the dashboard sign-in asks for, on "
+            "hermes dashboard / hermes serve and on the gateway's Webapp. Stores only a password hash "
+            "(config.yaml, dashboard.basic_auth) and creates the signing secret when missing. Reads the "
+            "password from a hidden prompt, or from standard input with --password-stdin; never from "
+            "the command line. A running gateway or backend must be restarted to use it.")
+    dashboard_password_parser.add_argument(
+        "--username", default=None,
+        help="Username to sign in with (default: the configured one, else 'admin')")
+    dashboard_password_parser.add_argument(
+        "--password-stdin", dest="password_stdin", action="store_true",
+        help="Read the password from the first line of standard input (for scripts and UIs)")
+    dashboard_password_parser.set_defaults(func=_cmd_dashboard_password)
+
+    if importlib.util.find_spec("hermes_cli.always_on_dashboard") is not None:
+        from hermes_cli.always_on_dashboard import build_always_on_dashboard_parser  # type: ignore[import-not-found]
+        build_always_on_dashboard_parser(subparsers)

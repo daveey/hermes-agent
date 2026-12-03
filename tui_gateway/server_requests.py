@@ -45,7 +45,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from tools.clarify_batch import settle_batch
+from approval.clarify_batch import settle_batch
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,6 @@ class ServerRequest:
         "replayable",
         "result",
         "sid",
-        "target",
         "transport",
         "withdrawn",
         "writing",
@@ -75,7 +74,6 @@ class ServerRequest:
                  on_result: Callable[[dict | None], None] | None = None) -> None:
         self.id = f"srq-{uuid.uuid4().hex[:12]}"
         self.sid = sid
-        self.target = None
         self.method = method
         self.params = dict(params)
         self.replayable = can_replay_request(method, params)
@@ -127,7 +125,6 @@ _answerable: Callable[[str], bool] = lambda sid: True
 # ``clients(sid)``: the attached client transports that answer server→client requests — the set whose
 # unanimous NOT_SHOWN_CODE decline settles a window-owned request (session_transports.py).
 _clients: Callable[[str], list] = lambda sid: []
-_preview_client: Callable[[str], Any] = lambda sid: None
 
 # Error code a client answers when none of its windows shows the request's session, and the refusal the
 # tool reports once every attached client said so. Mirrored in apps/desktop server-requests.ts.
@@ -141,14 +138,11 @@ _answering_clients: set = set()
 
 
 def bind_sinks(write_json: Callable[[dict], Any], emit: Callable[[str, str, dict], Any],
-               answerable: Callable[[str], bool], clients: Callable[[str], list] | None = None,
-               preview_client: Callable[[str], Any] | None = None) -> None:
-    global _write, _emit, _answerable, _clients, _preview_client
+               answerable: Callable[[str], bool], clients: Callable[[str], list] | None = None) -> None:
+    global _write, _emit, _answerable, _clients
     _write, _emit, _answerable = write_json, emit, answerable
     if clients is not None:
         _clients = clients
-    if preview_client is not None:
-        _preview_client = preview_client
 
 
 def advertise(transport: Any, server_requests: bool) -> None:
@@ -200,12 +194,8 @@ def _register(req: ServerRequest) -> None:
     with _lock:
         req.writing = True
         _open[req.id] = req
-    delivered = True
     try:
-        if req.target is None:
-            (req.transport.write if req.transport is not None else _write)(frame)
-        else:
-            delivered = bool(req.target.write(frame))
+        (req.transport.write if req.transport is not None else _write)(frame)
     finally:
         with _lock:
             req.writing = False
@@ -213,8 +203,6 @@ def _register(req: ServerRequest) -> None:
     if withdrawn is not None:
         # cancel() landed between publish and write: its request.cancel must follow the frame, not precede it.
         _emit_cancel(req, withdrawn)
-    elif not delivered:
-        resolve_response({"id": req.id, "error": {"message": "Desktop window disconnected"}}, req.target)
 
 
 def send(method: str, sid: str, params: dict, *, timeout: float | None,
@@ -229,21 +217,11 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
     calling back into its own caller's window): the frame goes only there, only its response settles
     it, and any error from it (a decline included) is a refusal.
     """
-    target = (transport if transport is not None else _preview_client(sid)) if method == "preview.open" else None
-    if method == "preview.open" and target is None:
-        return None
-    if target is None and transport is None and _unanswerable(method, sid):
+    if transport is None and _unanswerable(method, sid):
         return None
     req = ServerRequest(sid, method, params, qids=qids)
-    req.target = target
     req.transport = transport
-    try:
-        _register(req)
-    except BaseException:
-        with _lock:
-            _open.pop(req.id, None)
-        raise
-
+    _register(req)
     try:
         req.event.wait(timeout)
     except BaseException:
@@ -266,7 +244,7 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
     if timed_out:
         _emit_cancel(req, "timeout")
         if req.qids is not None:
-            return settle_batch(locked, ended="timed_out", reason="timeout")
+            return settle_batch(locked, ended="timed_out")
     return None
 
 
@@ -329,13 +307,11 @@ def resolve_response(frame: dict, transport: Any = None) -> bool:
     if not isinstance(rid, str):
         return False
     with _lock:
-        pending = _open.get(rid)
-        if pending is not None and pending.target is not None and pending.target is not transport:
-            return False
-    if pending is not None and pending.transport is not None and pending.transport is not transport:
+        pinned = _open.get(rid)
+    if pinned is not None and pinned.transport is not None and pinned.transport is not transport:
         logger.debug("server request %s: response from a client it was not sent to dropped", rid)
         return False
-    if _is_not_shown(frame) and (pending is None or (pending.target is None and pending.transport is None)):
+    if _is_not_shown(frame) and (pinned is None or pinned.transport is None):
         return _decline(rid, transport)
     with _lock:
         req = _open.get(rid)
@@ -356,7 +332,7 @@ def resolve_response(frame: dict, transport: Any = None) -> bool:
             if req.qids:
                 # Batch clarify: answers locked early via clarify.lock belong to the final set even when
                 # the closing response only carries the tail the user answered last (one rule with the
-                # session owner's registry: ``tools.clarify_batch``).
+                # session owner's registry: ``approval.clarify_batch``).
                 req.result = settle_batch(req.locked, req.result)
             req.answered = True
     if "error" in frame:
@@ -400,7 +376,7 @@ def cancel(sid: str | None = None, reason: str = "interrupted", *, method: str |
         for req in targets:
             _open.pop(req.id, None)
             if req.qids is not None:
-                req.result, req.answered = settle_batch(req.locked, ended="cancelled", reason=reason), True
+                req.result, req.answered = settle_batch(req.locked, ended="cancelled"), True
             else:
                 req.result, req.answered = None, False
             if req.writing:
@@ -416,10 +392,9 @@ def cancel(sid: str | None = None, reason: str = "interrupted", *, method: str |
 
 
 def open_requests(sid: str) -> list[dict]:
-    """Replayable requests for *sid*, oldest first. Targeted creation must not replay
-    into a different window and create a duplicate tab."""
+    """Unanswered requests for *sid*, oldest first."""
     with _lock:
-        reqs = sorted((req for req in _open.values() if req.sid == sid and req.target is None and req.replayable),
+        reqs = sorted((req for req in _open.values() if req.sid == sid and req.replayable),
                       key=lambda r: r.created_at)
     return [req.snapshot() for req in reqs]
 

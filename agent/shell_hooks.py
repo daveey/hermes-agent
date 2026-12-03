@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -478,34 +477,8 @@ def _windows_script_argv(argv: list[str]) -> list[str]:
         return [sys.executable, *argv]
     # Resolved inside the caller's try: no Git for Windows raises RuntimeError carrying the
     # installer's own actionable guidance, which is a better diagnostic than any we could add.
-    from tools.environments.local import _find_bash
+    from terminal_backends.local import _find_bash
     return [_find_bash(), *argv]
-
-
-@contextmanager
-def _defer_hook_spawn_sigint() -> Iterator[None]:
-    """Publish the child handle before a main-thread SIGINT may unwind spawn.
-
-    A caught (not ignored/blocked) signal resets to default at child exec, so
-    hooks do not inherit an ignored SIGINT. Worker threads cannot run Python
-    signal handlers; leave their process-wide handler untouched.
-    """
-    previous = signal.getsignal(signal.SIGINT)
-    if threading.current_thread() is not threading.main_thread() or not callable(previous):
-        yield
-        return
-    pending = []
-
-    def remember(signum, frame):
-        pending[:] = [(signum, frame)]
-
-    signal.signal(signal.SIGINT, remember)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, previous)
-        if pending:
-            previous(*pending[0])
 
 
 def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
@@ -522,7 +495,7 @@ def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
         return failed(f"command {spec.command!r} cannot be parsed: {exc}")
     if not argv:
         return failed("empty command")
-    from tools.hosted_tool_policy import host_feature_refusal
+    from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("shell_hooks", "A shell hook"):  # the one subprocess site
         return failed(refusal)
     t0 = time.monotonic()
@@ -534,33 +507,29 @@ def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
     # under multiplexing os.environ carries the DEFAULT profile's secrets, which a secondary's hook
     # script must not inherit; single-profile runs keep the process env byte-for-byte as before.
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import build_subprocess_env
-    proc = None
+    from terminal_backends.local import build_subprocess_env
     try:
-        with _defer_hook_spawn_sigint():
-            try:
-                if IS_WINDOWS:
-                    argv = _windows_script_argv(argv)
-                from hermes_cli.worker_drain_fence import popen_worker  # DrainRefused is a spawn failure
-                proc = popen_worker(subprocess.Popen, argv, drain_purpose='shell_hook',
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, encoding='utf-8', errors='replace', shell=False,
-                                    env=build_subprocess_env(scrub_secrets=is_multiplex_active()), **popen_kwargs)
-            except Exception as exc:
-                for cls, msg in _POPEN_ERRORS:
-                    if isinstance(exc, cls):
-                        return failed(msg)
-                if getattr(exc, "winerror", None) == 193:
-                    # Unmapped script suffix: retain the actionable interpreter guidance.
-                    return failed(f"{argv[0]!r} {_NOT_DIRECTLY_EXECUTABLE}")
-                return failed(str(exc))
+        if IS_WINDOWS:
+            argv = _windows_script_argv(argv)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding='utf-8', errors='replace', shell=False,
+                                env=build_subprocess_env(scrub_secrets=is_multiplex_active()), **popen_kwargs)
+    except Exception as exc:
+        for cls, msg in _POPEN_ERRORS:
+            if isinstance(exc, cls):
+                return failed(msg)
+        if getattr(exc, "winerror", None) == 193:
+            # Unmapped suffix (.zsh, .fish, .rb, …) — the raw WinError text is localized, so an
+            # operator on a non-English Windows could not act on it at all.
+            return failed(f"{argv[0]!r} {_NOT_DIRECTLY_EXECUTABLE}")
+        return failed(str(exc))
+    try:
         stdout, stderr = proc.communicate(input=stdin_json, timeout=spec.timeout)
     except BaseException as exc:
-        # Include spawn handoff: SIGINT must not escape before we own the child.
-        if proc is not None:
-            kill_process_tree(proc)
-            with suppress(Exception):
-                proc.communicate(timeout=1)
+        # BaseException: the hook leads its own process group, so Ctrl+C's SIGINT never reaches it — only we can.
+        kill_process_tree(proc)  # the whole tree — forked helpers holding the pipes would stall the drain
+        with suppress(Exception):
+            proc.communicate(timeout=1)
         if not isinstance(exc, Exception):
             raise
         if not isinstance(exc, subprocess.TimeoutExpired):  # pragma: no cover — defensive
@@ -576,7 +545,7 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
 
     def _callback(**kwargs: Any) -> Optional[dict[str, Any]]:
         from agent.safe_worker_policy import safe_worker_enabled
-        from tools.hosted_tool_policy import host_feature_enabled
+        from tools.context import host_feature_enabled
 
         # A hosted scope's events carry the tenant's payload; a shell hook is a process on this host.
         if safe_worker_enabled() or not host_feature_enabled("shell_hooks"):

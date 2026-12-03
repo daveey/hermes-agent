@@ -75,14 +75,15 @@ class GatewaySessionAgentMixin:
     def _current_message_count(self):
         """Cross-process write guard input: the session's current DB message_count (or None)."""
         ctx = self._ctx
-        if self._runner._session_db is None or not ctx.session_id:
+        store = getattr(self._runner, "persistence", None)
+        if store is None or not ctx.session_id:
             return None
         count = None
         with suppress(Exception):
             # run_sync is off-loop (executor); sync DB is fine.
-            row = self._runner._session_db._db.get_session(ctx.session_id)
+            row = store.sessions.get(ctx.session_id)
             if row:
-                count = row.get("message_count", 0)
+                count = row.message_count
         return count
 
     def _pop_cached_agent_for_eviction(self):
@@ -170,7 +171,7 @@ class GatewaySessionAgentMixin:
             ephemeral_system_prompt=combined_ephemeral or None,
             prefill_messages=(session_prefill(active_authority(runner), policy, src.chat_id) if policy
                               else runner._prefill_messages) or None,
-            reasoning_config=reasoning_config, service_tier=runner._service_tier,
+            reasoning_config=reasoning_config, service_tier=turn_route.get("service_tier"),
             request_overrides=turn_route.get("request_overrides"),
             providers_allowed=pr.get("only"), providers_ignored=pr.get("ignore"), providers_order=pr.get("order"),
             provider_sort=pr.get("sort"), provider_require_parameters=pr.get("require_parameters", False),
@@ -178,11 +179,10 @@ class GatewaySessionAgentMixin:
             session_id=ctx.session_id, platform=platform_key,
             user_id=src.user_id, user_id_alt=src.user_id_alt, user_name=src.user_name,
             chat_id=src.chat_id, chat_name=src.chat_name, chat_type=src.chat_type, thread_id=src.thread_id,
-            gateway_session_key=ctx.session_key,
-            session_db=getattr(runner._session_db, "_db", runner._session_db),
+            gateway_session_key=ctx.session_key, persistence=getattr(runner, "persistence", None),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.
-            fallback_model=None if api_runtime_locked() else self._runner._refresh_fallback_model(),
+            fallback_model=None if api_runtime_locked() or turn_route.get("class_route") else self._runner._refresh_fallback_model(),
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=not bool(policy and policy.ignore_rules),
@@ -215,7 +215,7 @@ class GatewaySessionAgentMixin:
         # Lock released — refresh the reused agent's fallback chain from disk OUTSIDE the cache lock
         # (disk I/O under the lock stalls the idle-sweep watcher and Discord heartbeats). A chain
         # configured after caching must reach the next turn; per-session serialization keeps it safe.
-        locked = api_runtime_locked() is not None
+        locked = api_runtime_locked() is not None or bool(turn_route.get("class_route"))
         if found.reused and agent is not None and locked and getattr(agent, "_fallback_activated", False):
             # A cached agent already moved onto a fallback provider cannot serve a confirmed lock.
             found.evicted, found.reused, agent = agent, False, None
@@ -226,20 +226,7 @@ class GatewaySessionAgentMixin:
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
-            # [daveey] A plugin enabled after the gateway booted loads before a fresh agent snapshots its
-            # tools (this session's home is bound here); a no-op stat check when nothing changed. A pass
-            # that ran can change what the signature reads (plugin toolsets), so recompute it: caching the
-            # new agent under the pre-pass signature made the very next turn miss and rebuild it.
-            from hermes_cli.plugins_refresh import refresh_plugins_for_new_session
-            if refresh_plugins_for_new_session():
-                sig = runner._agent_config_signature(
-                    turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
-                    cache_keys=runner._extract_cache_busting_config(ctx.user_config),
-                    user_id=getattr(ctx.source, "user_id", None),
-                    user_id_alt=getattr(ctx.source, "user_id_alt", None),
-                    skip_context_files=skip_context_files,
-                )
-            from tools.delegate_tool_config import gateway_delegation_inline, gateway_delegation_inline_scope
+            from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
             # delegation.gateway_mode from this turn's own (profile-scoped) config and the chat's resolved interim
             # setting (never muted for a heartbeat turn, which shares the user's session and its cached agent);
             # read once, by the agent's first tool build, then carried by its delegate_task schema and pin.
@@ -257,4 +244,7 @@ class GatewaySessionAgentMixin:
                     cache[ctx.session_key] = (agent, sig, msg_count, ctx.session_id)
                     runner._enforce_agent_cache_cap()
             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
+        # The chat's idle policy (a channel override, else the global key), read every turn: a cached
+        # agent keeps whatever its build saw, and the background idle run reads this value.
+        agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
         return agent, found.reused

@@ -123,9 +123,7 @@ def is_desktop_ssh_backend_argv(argv: list[str]) -> bool:
     ``HERMES_DASHBOARD_SESSION_TOKEN`` env var the local pool spawn uses. Every reader of
     "is this process Desktop's backend" needs both shapes; this is the argv half.
     """
-    # argparse also accepts the equals form (``--ssh-session-token-file=F``): the same shape.
-    flag = "--ssh-session-token-file"
-    return any(arg == flag or arg.startswith(flag + "=") for arg in argv)
+    return "--ssh-session-token-file" in argv
 
 
 def is_container_startup_environment() -> bool:
@@ -253,18 +251,6 @@ def print_fast_version_info(*, check_updates: bool = True) -> None:
             print("Up to date")
     except Exception:
         pass
-
-
-def try_fast_readonly(argv: list[str] | None = None) -> bool:
-    """Version and fresh snapshot diagnostics, without bypassing container routing."""
-    argv = sys.argv[1:] if argv is None else argv
-    if try_fast_version(argv):
-        return True
-    if argv[:2] != ["kanban", "why"] or container_mode_may_be_active():
-        return False
-    from hermes_cli.kanban_why_fast import try_cli
-
-    return try_cli(argv)
 
 
 def try_fast_version(argv: list[str] | None = None) -> bool:

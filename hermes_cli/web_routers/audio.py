@@ -7,8 +7,6 @@ Extracted from ``hermes_cli.web_server``; helpers/state that tests monkeypatch o
 import base64
 import binascii
 import contextlib
-import contextvars
-import functools
 import logging
 import queue
 import tempfile
@@ -41,7 +39,6 @@ router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
-config_profile_scope_async = late("config_profile_scope_async", "hermes_cli.web_server_profiles")
 _voice_list_error_logged_once = late("_voice_list_error_logged_once")
 load_env = late("load_env", "hermes_cli.config")
 
@@ -67,51 +64,7 @@ def _unlink_quietly(path: str) -> None:
         pass
 
 
-async def _run_reserved(source: str, fn, *, copy_context: bool = True):
-    """Run ``fn()`` on the default executor holding a local-work reservation.
-
-    The reservation is taken BEFORE the thread is scheduled and released only by the worker's own
-    ``finally`` (physical completion), never by a cancelled/abandoned waiter. A submit that raises
-    never scheduled the thread, so only then is it released here. No registry installed: plain hop.
-    """
-    from tools import code_kernel_scope
-
-    handle = code_kernel_scope.reserve("audio", source)
-    custody = threading.Lock()
-    state = ["pending"]  # pending -> running (worker owns release) | abandoned (never ran)
-
-    def _held():
-        with custody:
-            if state[0] != "pending":
-                return None  # the awaiting request was cancelled while queued: already released
-            state[0] = "running"
-        try:
-            return fn()
-        finally:
-            code_kernel_scope.finish(handle)
-
-    def _abandoned(fut):
-        # A cancelled waiter cancels a still-queued job: it will never run _held, so release here.
-        # A job that already started keeps custody until its own finally.
-        if fut.cancelled():
-            with custody:
-                if state[0] == "pending":
-                    state[0] = "abandoned"
-                    code_kernel_scope.finish(handle)
-
-    target = _held
-    if copy_context:  # what asyncio.to_thread does: the request context reaches the worker
-        target = functools.partial(contextvars.copy_context().run, _held)
-    try:
-        future = asyncio.get_running_loop().run_in_executor(None, target)
-    except BaseException:
-        code_kernel_scope.finish(handle)
-        raise
-    future.add_done_callback(_abandoned)
-    return await future
-
-
-async def _run_config_scoped(profile: Optional[str], fn, *, source: str = "audio.provider_call"):
+async def _run_config_scoped(profile: Optional[str], fn):
     """Run ``fn()`` on a worker thread under the config-only profile scope.
 
     Home-only contextvar scope, NOT ``_profile_scope``: these calls block for a
@@ -122,10 +75,10 @@ async def _run_config_scoped(profile: Optional[str], fn, *, source: str = "audio
         with _config_profile_scope(profile):
             return fn()
 
-    # The request context is copied: a secondary-profile native ticket's implicit
+    # to_thread copies the request context: a secondary-profile native ticket's implicit
     # scope (native_profile_scope's home override) must reach the worker, which
-    # a bare run_in_executor drops, silently resolving the LAUNCH profile's config and keys.
-    return await _run_reserved(source, _scoped)
+    # run_in_executor drops, silently resolving the LAUNCH profile's config and keys.
+    return await asyncio.to_thread(_scoped)
 
 
 def _audio_extension_for_mime(mime_type: str) -> str:
@@ -174,10 +127,9 @@ async def transcribe_audio_upload(
             # hallucinations and maps provider "empty transcript" errors to a
             # successful empty result — the live voice loop treats "" as silence
             # and re-listens instead of surfacing a 400 on every quiet turn.
-            from tools.voice_mode import transcribe_recording
+            from speech.voice.mode import transcribe_recording
 
-            result = await _run_config_scoped(
-                profile, lambda: transcribe_recording(temp_path), source="audio.transcribe")
+            result = await _run_config_scoped(profile, lambda: transcribe_recording(temp_path))
     finally:
         if temp_path:
             _unlink_quietly(temp_path)
@@ -214,7 +166,7 @@ async def get_client_voice_config(request: Request, profile: Optional[str] = Non
     Gate: ``voice.client_direct`` in config.yaml (default true), and the
     serving surface (``client_direct_voice``: the Webapp always relays).
     """
-    from tools.voice_client_config import resolve_client_voice_config
+    from speech.voice.client_config import resolve_client_voice_config
     client_direct = policy(request.app.state).client_direct_voice
     try:
         result = await _run_config_scoped(profile, lambda: resolve_client_voice_config(client_direct))
@@ -232,7 +184,7 @@ async def get_client_voice_config(request: Request, profile: Optional[str] = Non
 async def get_voice_live_status(profile: Optional[str] = None):
     """Which voice chat mode the profile selected (``chained`` | ``gpt-live``) and whether GPT-Live
     can start. Non-secret: the desktop decides which conversation engine to mount from this."""
-    from tools.voice_live import resolve_gpt_live_status
+    from speech.voice.live import resolve_gpt_live_status
     with http_failure("GPT-Live status resolution failed", 500, "GPT-Live status failed"):
         result = await _run_config_scoped(profile, resolve_gpt_live_status)
     return {"ok": True, **result}
@@ -246,7 +198,7 @@ async def create_voice_live_session(payload: VoiceLiveSessionRequest, profile: O
     SDP answer. Client delegation is fixed at creation: every ``session.delegation.created`` the
     renderer receives becomes a Hermes turn on the session it belongs to.
     """
-    from tools.voice_live import create_webrtc_session
+    from speech.voice.live import create_webrtc_session
     # Validate emptiness only: the vendor's SDP parser needs the offer byte-exact, including the
     # trailing CRLF (a stripped offer answers 400 "failed to unmarshal SDP: EOF").
     sdp = payload.sdp or ""
@@ -277,7 +229,7 @@ async def get_elevenlabs_voices(profile: Optional[str] = None):
     """
     # Config-only scope (await-safe): the key lookup reads the requested
     # profile's .env, matching the profile the settings UI writes to.
-    async with config_profile_scope_async(profile):
+    with _config_profile_scope(profile):
         api_key = (load_env().get("ELEVENLABS_API_KEY") or "").strip()
     if not api_key:
         # Fallback for env-only deployments — scope-aware: under multiplex
@@ -360,7 +312,7 @@ async def speak_text(payload: TTSSpeakRequest, profile: Optional[str] = None):
     with http_failure("Desktop voice TTS failed", 500, "Speech synthesis failed"):
         from tools.tts_tool import text_to_speech_tool
 
-        result_json = await _run_config_scoped(profile, lambda: text_to_speech_tool(text), source="audio.speak")
+        result_json = await _run_config_scoped(profile, lambda: text_to_speech_tool(text))
 
     try:
         result = json.loads(result_json) if isinstance(result_json, str) else result_json
@@ -416,12 +368,15 @@ async def tts_lease(payload: TTSLeaseRequest, profile: Optional[str] = None):
         raise HTTPException(status_code=400, detail="lease is required")
 
     def _apply():
-        from tools.tts_tool_lifecycle import acquire_tts_lease, release_tts_lease
+        from speech.synthesis.lifecycle import acquire_tts_lease, release_tts_lease
         if payload.active:
             with _config_profile_scope(profile):
                 return acquire_tts_lease(lease)
-        # Release reads the requester's keep_warm_seconds, but must drop the lease even when
-        # that profile is gone — a stuck lease pins the local model in memory.
+        # The keep-warm window, release hook and unload follow the profiles that ACQUIRED the lease
+        # (speech/synthesis/lifecycle.py), not this requester. The requester scope is still entered as
+        # before (it resolves the profile, activates multi-profile hosting and hydrates its secret
+        # sources). A profile that is gone must still drop the lease: a stuck lease pins the local
+        # model in memory.
         try:
             with _config_profile_scope(profile):
                 return release_tts_lease(lease)
@@ -518,7 +473,7 @@ def _wav_s16le_mono(path: str) -> tuple:
 def _ffmpeg_s16le_mono(path: str) -> tuple:
     import shutil
 
-    from tools.tts_tool_delivery import _ffmpeg_run
+    from speech.synthesis.delivery import _ffmpeg_run
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -536,27 +491,26 @@ def _ffmpeg_s16le_mono(path: str) -> tuple:
 
 @router.post("/api/audio/stt-lease")
 async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
-    """Desktop voice-input sessions as STT warm-up / release signals.
+    """Desktop voice-input sessions as STT warm-up signals.
 
-    ``active: true`` registers a lease and pre-loads the configured local STT
-    model (first-use download + load) so the transcription request doesn't pay
-    the cold cost inside its timeout; ``active: false`` drops the lease. The
-    model stays resident after the last release — it is shared with the
-    gateway/CLI surfaces in this process, and ``stt.local.unload_after_idle_seconds``
-    still governs eviction. Blocking work runs off the event loop. Warm-up
-    failures are reported in the body, never as an HTTP error — recording must
-    start even when preload fails.
+    ``active: true`` pre-loads the configured local STT model (first-use
+    download + load) so the transcription request doesn't pay the cold cost
+    inside its timeout; ``active: false`` is acknowledged and does nothing. The
+    model stays resident: it is shared with the gateway/CLI surfaces in this
+    process, and ``stt.local.unload_after_idle_seconds`` governs eviction.
+    Blocking work runs off the event loop. Warm-up failures are reported in the
+    body, never as an HTTP error — recording must start even when preload fails.
     """
     lease = (payload.lease or "").strip()
     if not lease:
         raise HTTPException(status_code=400, detail="lease is required")
 
     def _apply():
-        from tools.stt_lease import acquire_stt_lease, release_stt_lease
-        if payload.active:
-            with _config_profile_scope(profile):
-                return acquire_stt_lease(lease)
-        return release_stt_lease(lease)
+        from speech.transcription.lease import warm_stt_provider
+        if not payload.active:
+            return {}
+        with _config_profile_scope(profile):
+            return warm_stt_provider()
 
     try:
         result = await asyncio.to_thread(_apply)
@@ -564,7 +518,7 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
         raise
     except Exception as exc:
         _log.warning("STT lease %s (%s) failed: %s", lease, payload.active, exc)
-        result = {"leases": None, "action": "error", "error": str(exc)}
+        result = {"action": "error", "error": str(exc)}
     if result.get("error"):  # warm-up never raises: a load failure returns as error=str(exc)
         result = {**result, "error": client_error(result["error"])}
     return {"ok": True, "lease": lease, "active": payload.active, **result}
@@ -590,27 +544,20 @@ async def transcribe_stream_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
     await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
-    # The live STT session (provider stream) holds a reservation for the whole socket, opened
-    # before the provider is touched and released when the handler (and so the session) ends.
-    from tools import code_kernel_scope
-    with code_kernel_scope.scope("audio", "audio.transcribe_stream"):
-        await _transcribe_stream_session(ws)
 
-
-async def _transcribe_stream_session(ws: WebSocket) -> None:
     profile = (ws.query_params.get("profile") or "").strip() or None
     grant = getattr(ws, "_hermes_native_grant", None)
     loop = asyncio.get_running_loop()
     partials: asyncio.Queue = asyncio.Queue()
 
     def _open():
-        from tools.transcription_streaming import open_streaming_session
+        from speech.transcription.streaming import open_streaming_session
         with grant_home_scope(grant), _config_profile_scope(profile):
             return open_streaming_session(on_partial=lambda text: loop.call_soon_threadsafe(partials.put_nowait, text))
 
     session = None
     with contextlib.suppress(Exception):
-        session = await _run_reserved("audio.transcribe_stream.open", _open, copy_context=False)
+        session = await loop.run_in_executor(None, _open)
     if session is None:
         with contextlib.suppress(Exception):
             await ws.send_json({"type": "error", "message": "no live STT for the configured provider"})
@@ -648,7 +595,7 @@ async def _transcribe_stream_session(ws: WebSocket) -> None:
         with grant_home_scope(grant), _config_profile_scope(profile):
             return session.finalize()
 
-    result = await _run_reserved("audio.transcribe_stream.finalize", _finalize, copy_context=False)
+    result = await loop.run_in_executor(None, _finalize)
     await asyncio.sleep(0)  # let the last partial flush before the final frame
     forwarder.cancel()
     with contextlib.suppress(Exception):
@@ -689,12 +636,7 @@ async def speak_stream_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
     await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
-    from tools import code_kernel_scope
-    with code_kernel_scope.scope("audio", "audio.speak_stream"):
-        await _speak_stream_session(ws)
 
-
-async def _speak_stream_session(ws: WebSocket) -> None:
     # Profile via query param, like /api/pty and /api/console: the provider
     # chain + API keys must resolve from the requesting profile's config, not
     # the dashboard's own — at resolve time AND in the synthesis thread. A
@@ -705,7 +647,7 @@ async def _speak_stream_session(ws: WebSocket) -> None:
     loop = asyncio.get_running_loop()
 
     def _resolve():
-        from tools.tts_streaming import resolve_streaming_provider
+        from speech.synthesis.streaming import resolve_streaming_provider
         from tools.tts_tool import _get_provider, _load_tts_config, _resolve_max_text_length
         with grant_home_scope(grant), _config_profile_scope(profile):
             cfg = _load_tts_config()
@@ -714,8 +656,8 @@ async def _speak_stream_session(ws: WebSocket) -> None:
         return streamer, cap, cfg
 
     try:
-        streamer, cap, cfg = await _run_reserved("audio.speak_stream.resolve", _resolve)
-    except Exception:  # health: allow BLE001 -- unchanged logged boundary (_log.exception); resolve failure falls back to per-sentence synthesis
+        streamer, cap, cfg = await asyncio.to_thread(_resolve)
+    except Exception:
         _log.exception("speak-stream provider resolution failed")
         streamer, cap, cfg = None, 0, {}
     if streamer is None:
@@ -754,8 +696,8 @@ async def _speak_stream_session(ws: WebSocket) -> None:
 
     def _synthesize():
         nonlocal produced_audio, synthesis_failed
-        from tools.tts_streaming import SentenceChunker
-        from tools.tts_text_normalize import _strip_markdown_for_tts
+        from speech.synthesis.streaming import SentenceChunker
+        from speech.synthesis.text_normalize import _strip_markdown_for_tts
 
         chunker = SentenceChunker.from_config(cfg)  # the requesting profile's tts.streaming.min_len
 
@@ -804,10 +746,7 @@ async def _speak_stream_session(ws: WebSocket) -> None:
         finally:
             loop.call_soon_threadsafe(chunks.put_nowait, None)
 
-    # Reserved at construction-start, released by the thread's own exit: a barge-in/disconnect that
-    # leaves the provider call running keeps the reservation until the thread truly ends.
-    from tools import code_kernel_scope
-    code_kernel_scope.tracked_thread("audio", "audio.speak_stream.produce", target=_produce, daemon=True).start()
+    threading.Thread(target=_produce, daemon=True).start()
 
     async def _pump_client():
         # Text frames feed synthesis; done ends the text; stop/disconnect

@@ -3,6 +3,7 @@
 import threading
 import types
 
+from tests.waiting import DEFAULT_TIMEOUT
 from tui_gateway import server
 
 
@@ -36,10 +37,9 @@ def test_session_rebuild_stops_previous_notification_poller(monkeypatch):
         assert second_stop is not first_stop
         assert first_stop.is_set()  # the previous poller was stopped, not orphaned
 
-        # The queue's 0.5s poll interval does not bound thread scheduling, lazy imports,
-        # tick I/O or the shutdown drain. These are watchdogs, not latency assertions:
-        # allow throttled CI to run the real loop; join still returns as soon as it exits.
-        first_thread.join(timeout=30.0)
+        # Stop is checked between iterations, and the first one is cold (kanban DB, loop and heartbeat
+        # polls, then a 0.5s queue wait): a loaded box stretches it past seconds. Join to the hang deadline.
+        first_thread.join(timeout=DEFAULT_TIMEOUT)
         assert not first_thread.is_alive(), "the stopped previous poller never exited"
         live = [
             thread
@@ -50,10 +50,10 @@ def test_session_rebuild_stops_previous_notification_poller(monkeypatch):
 
         # Session close can only signal the newest stop event — which now stops the only live poller.
         second_stop.set()
-        live[0].join(timeout=30.0)
+        live[0].join(timeout=DEFAULT_TIMEOUT)
         assert not live[0].is_alive()
     finally:
         server._sessions.pop("sid_rebuild", None)
         for stop, thread in list(server._notification_pollers):
             stop.set()
-            thread.join(timeout=30.0)
+            thread.join(timeout=1.0)

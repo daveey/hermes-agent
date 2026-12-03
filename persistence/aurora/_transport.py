@@ -1,0 +1,176 @@
+"""The one HTTP door of the Aurora backend: control-plane requests and their typed errors.
+
+Every verb of this backend is one or a few control-plane REST calls made through ``AuroraTransport``; nothing is cached
+and nothing is written to a local file. A failed call surfaces as a member of the persistence error taxonomy, never as
+a transport exception:
+
+* no HTTP status (connection refused, timeout, non-JSON body)  -> ``StoreUnavailable``
+* 400 / 422                                                     -> ``AuthorityRefusal('invalid_params')``
+* 401 / 403                                                     -> ``AuthorityRefusal('permission_denied')``
+* 404                                                           -> the caller's typed absence (``None`` or ``NotFound``)
+* 409                                                           -> ``AuthorityRefusal(<reason>)`` for a bounded wire reason, else ``Conflict``
+* 408 / 429 / 502 / 503 / 504                                   -> ``TransientStoreError``
+* any other status                                              -> ``PermanentStoreError``
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import urllib.parse
+from typing import Any, Callable, Mapping, Optional
+
+from ..core.errors import (
+    AuthorityRefusal,
+    Conflict,
+    NotFound,
+    PermanentStoreError,
+    StoreUnavailable,
+    TransientStoreError,
+)
+
+__all__ = ["DEFAULT_CONTROL_PLANE_URL", "AuroraTransport", "quote"]
+
+logger = logging.getLogger(__name__)
+
+#: Where the control plane listens when nothing configures it (the fork adapter's default).
+DEFAULT_CONTROL_PLANE_URL = "http://127.0.0.1:8780"
+
+#: Bounded wire reasons a 409/400 body may name (``AuthorityRefusal`` codes the control plane raises).
+_REFUSAL_REASONS = frozenset({
+    "revision_conflict", "stale_epoch", "stale_generation", "admission_conflict", "queue_full", "not_found",
+    "invalid_params", "session_idle", "session_busy", "admission_started", "unknown_execution",
+    "ownership_conflict", "permission_denied", "runtime_coordination_required", "storage_unavailable",
+    "turn_lease_lost", "session_deleted",
+})
+_TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
+_BUSY_STATUSES = frozenset({429, 503})
+_GET_RETRY_DELAYS_S = (0.15, 0.5, 1.0)
+
+#: Raised by a request whose answer is a missing row and whose caller wants the typed absence instead.
+Missing = Callable[[], Exception]
+
+
+def quote(value: str) -> str:
+    """A path segment, fully percent-encoded (an id may hold ``/``)."""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _detail(exc: Any) -> tuple[Optional[str], Optional[str]]:
+    """``(reason, text)`` of an error body: ``{"detail": "x"}`` or ``{"detail": {"reason": r, "detail": t}}``."""
+    body = getattr(exc, "detail", None)
+    detail = body.get("detail") if isinstance(body, Mapping) else body
+    if isinstance(detail, Mapping):
+        reason = detail.get("reason")
+        text = detail.get("detail")
+        return (str(reason) if reason else None), (str(text) if text is not None else None)
+    if isinstance(detail, str):
+        return (detail if detail in _REFUSAL_REASONS else None), detail
+    if detail is None:
+        return None, None
+    return None, str(detail)
+
+
+class AuroraTransport:
+    """Control-plane requests over a lazily built ``hermes_cli.control_plane.ControlPlaneClient``.
+
+    ``client`` (anything with ``request(method, path, *, query, body)`` raising ``ControlPlaneError``) is injectable;
+    without one the client is built on first use from the environment (``HERMES_CONTROL_PLANE_URL`` /
+    ``HERMES_AURORA_CP_URL``, else ``control_plane.url``, else the loopback default; the bearer token likewise).
+    """
+
+    def __init__(self, client: Any = None, *, base_url: Optional[str] = None, timeout: Optional[float] = None) -> None:
+        self._client = client
+        self._base_url = base_url
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def base_url(self) -> str:
+        client = self._client
+        return str(getattr(client, "base_url", "") or self._base_url or "")
+
+    def close(self) -> None:
+        self._closed = True
+
+    def _get_client(self) -> Any:
+        if self._closed:
+            raise StoreUnavailable("aurora backend is closed")
+        with self._lock:
+            if self._client is None:
+                # Imported here: the contracts never import the application layer; only a live transport does.
+                from hermes_cli.control_plane import ControlPlaneClient, configured_url
+
+                url = self._base_url or configured_url() or DEFAULT_CONTROL_PLANE_URL
+                self._client = ControlPlaneClient(url, timeout=self._timeout) if self._timeout else ControlPlaneClient(url)
+            return self._client
+
+    @staticmethod
+    def _is_retryable_get_error(exc: Any) -> bool:
+        status = getattr(exc, "status", None)
+        if status in _TRANSIENT_STATUSES:
+            return True
+        return status is None and not str(exc).endswith(": non-JSON response")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+        entity: str = "session",
+        entity_id: str = "",
+        missing: Optional[Missing] = None,
+    ) -> Optional[dict[str, Any]]:
+        """One call, its JSON object answer. A 404 returns ``None`` when ``missing`` is None, else raises ``missing()``.
+
+        Idempotent ``GET`` requests perform bounded retries on transient disconnects/5xx so brief control-plane
+        restarts do not cascade into session stalls.
+        """
+        from hermes_cli.control_plane import ControlPlaneError
+
+        retry_delays: tuple[Optional[float], ...] = (*_GET_RETRY_DELAYS_S, None) if method.upper() == "GET" else (None,)
+        query_dict = dict(query or {})
+        out: Any = None
+        for delay in retry_delays:
+            client = self._get_client()
+            try:
+                out = client.request(method, path, query=query_dict, body=body)
+                break
+            except ControlPlaneError as exc:
+                status = exc.status
+                if status == 404:
+                    if missing is not None:
+                        raise missing() from exc
+                    return None
+                if delay is not None and self._is_retryable_get_error(exc):
+                    logger.warning("Aurora %s %s transient failure (%s); retrying in %.2fs", method, path, exc, delay)
+                    time.sleep(delay)
+                    continue
+                raise self._translate(exc, status, entity, entity_id) from exc
+        if not isinstance(out, dict):
+            raise PermanentStoreError(f"aurora {method} {path}: expected a JSON object, got {type(out).__name__}")
+        return out
+
+    @staticmethod
+    def _translate(exc: Any, status: Optional[int], entity: str, entity_id: str) -> Exception:
+        reason, text = _detail(exc)
+        message = f"aurora {status}: {text or exc}"
+        if status is None:
+            return StoreUnavailable(str(exc))
+        if status in (400, 422):
+            return AuthorityRefusal(reason or "invalid_params", detail=text)
+        if status in (401, 403):
+            return AuthorityRefusal("permission_denied", detail=text)
+        if status == 404:
+            return NotFound(entity, entity_id)
+        if status == 409:
+            if reason in _REFUSAL_REASONS:
+                return AuthorityRefusal(str(reason), detail=text)
+            return Conflict(entity, entity_id)
+        if status in _TRANSIENT_STATUSES:
+            return TransientStoreError(message, reason="busy" if status in _BUSY_STATUSES else None)
+        return PermanentStoreError(message)

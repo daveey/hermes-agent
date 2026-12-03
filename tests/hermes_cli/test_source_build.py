@@ -178,11 +178,7 @@ def source_checkout(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def source_products(source_checkout, monkeypatch):
-    # Product builds must not enumerate or stop the host's real desktop processes.
-    # Keep the swap/install path real; process-table behavior has separate desktop tests.
-    import psutil
-    monkeypatch.setattr(psutil, "process_iter", lambda *args, **kwargs: iter(()))
+def source_products(source_checkout):
     root, acquired = source_checkout
     (root / "product.mjs").write_text(
         "import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';\n"
@@ -425,11 +421,10 @@ def test_module_cli_builds_the_requested_products(source_products, desktop, monk
     assert (root / "apps/desktop/release/linux-unpacked/hermes").exists() == desktop
 
 
-@pytest.mark.platforms("macos")
+@pytest.mark.platforms("posix")
 def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypatch):
-    """The update skips the desktop build only when the shipped app's baked commit is HEAD, or
-    [daveey] an ancestor of HEAD that no desktop input changed since, and its receipt is current.
-    A desktop input change, an unrelated commit or an unreadable stamp means build."""
+    """The update skips the desktop build only when the shipped app's baked commit is HEAD
+    and its receipt is current; a moved HEAD or an unreadable stamp means build."""
     from hermes_cli import main_desktop
 
     root = tmp_path / "checkout"
@@ -437,7 +432,6 @@ def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypat
     git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
     subprocess.run([*git[:3], "init", "-q"], check=True)
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "one"], check=True)
-    (root / ".git/info/exclude").write_text("apps/desktop/release/\n", encoding="utf-8")  # as in the repo
     desktop_dir = root / "apps/desktop"
     exe = desktop_dir / "release/app/Hermes"
     monkeypatch.setattr(main_desktop, "_desktop_packaged_executable", lambda _d: exe)
@@ -450,12 +444,6 @@ def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypat
     def head():
         return subprocess.run([*git[:3], "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
-    def commit_file(rel):
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(rel, encoding="utf-8")
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", rel], check=True)
-
     def reused():
         return main_desktop._packaged_desktop_current_for_head(desktop_dir, root)
 
@@ -466,323 +454,7 @@ def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypat
     assert not reused()
     receipt_current["value"] = True
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "two"], check=True)
-    commit_file("agent/run.py")
-    assert reused()  # HEAD moved, but nothing the desktop build reads changed
-    commit_file("apps/desktop/src/a.ts")
-    assert not reused()  # a desktop input changed after the baked commit
-    (resources / "install-stamp.json").write_text(json.dumps({"commit": head()}), encoding="utf-8")
-    assert reused()
-    subprocess.run([*git, "checkout", "-q", "--orphan", "other"], check=True)
-    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "unrelated"], check=True)
-    assert not reused()  # the baked commit is not an ancestor of HEAD
-
-
-def test_desktop_input_paths_mirror_the_desktop_source_hash():
-    """The git-level check covers exactly the inputs sourceHash('desktop') hashes."""
-    import re
-
-    from hermes_cli import main_desktop
-
-    src = (Path(__file__).resolve().parents[2] / "scripts/build/freshness.mjs").read_text(encoding="utf-8")
-    # productInputs() lists the inputs sourceHash(desktop) hashes after its workspace entry.
-    body = src[src.index("function productInputs"):]
-    listed = body[body.index("workspace,") + len("workspace,"):body.index("]\n}")]
-    listed = re.sub(r"//[^\n]*", "", listed)
-    paths = ["apps/desktop", *re.findall(r"'([^']+)'", listed)]
-    assert sorted(main_desktop.DESKTOP_SOURCE_INPUT_PATHS) == sorted(paths)
-
-
-def _prebuilt_fixture(tmp_path, monkeypatch, *, stamp_commit=None, head_change=None):
-    """A checkout at HEAD with a live packaged app, plus a prebuilt app staged elsewhere
-    (HERMES_DESKTOP_PREBUILT_APP). Records whether the normal desktop build ran."""
-    from hermes_cli import main_desktop, source_build
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    root = tmp_path / "checkout"
-    root.mkdir()
-    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-    subprocess.run([*git[:3], "init", "-q"], check=True)
-    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "one"], check=True)
-    head = subprocess.run([*git[:3], "rev-parse", "HEAD"], capture_output=True, text=True,
-                          check=True).stdout.strip()
-    if head_change:
-        # The prebuilt names commit "one"; HEAD moves past it with one change at ``head_change``.
-        stamp_commit = stamp_commit or head
-        (root / head_change).parent.mkdir(parents=True, exist_ok=True)
-        (root / head_change).write_text("changed", encoding="utf-8")
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", head_change], check=True)
-
-    def app_at(base, marker, commit):
-        app = base / "mac-arm64/Hermes.app"
-        (app / "Contents/MacOS").mkdir(parents=True)
-        (app / "Contents/MacOS/Hermes").write_text(marker)
-        dist = app / "Contents/Resources/app.asar.unpacked/dist"
-        dist.mkdir(parents=True)
-        (app / "Contents/Resources/install-stamp.json").write_text(json.dumps({"commit": commit}))
-        return app
-
-    desktop_dir = root / "apps/desktop"
-    app_at(desktop_dir / "release", "previous app", "0" * 40)
-    prebuilt = app_at(tmp_path / "stage-release", "prebuilt app", stamp_commit or head)
-    monkeypatch.setenv("HERMES_DESKTOP_PREBUILT_APP", str(prebuilt))
-
-    # Receipt/signature/bundle-shape checks are covered by their own tests; here they pass.
-    monkeypatch.setattr(source_build, "source_product_current", lambda *_a, **_k: True)
-    monkeypatch.setattr(main_desktop, "_renderer_bundle_torn", lambda _d: False)
-    monkeypatch.setattr(main_desktop, "_packaged_node_pty_missing", lambda _d: False)
-    monkeypatch.setattr(main_desktop, "_prebuilt_signature_error", lambda _app: None, raising=False)
-    monkeypatch.setattr(main_desktop, "_stage_macos_bundle_copy",
-                        lambda src, dst: shutil.copytree(src, dst, symlinks=True))
-    monkeypatch.setattr(main_desktop, "_refresh_installed_desktop_apps", lambda _d: None)
-    monkeypatch.setattr(main_desktop, "_packaged_desktop_current_for_head", lambda *_a: False)
-    built = []
-    monkeypatch.setattr(main_desktop, "build_prepared_desktop", lambda *a, **k: built.append(a))
-    return root, desktop_dir, built
-
-
-@pytest.mark.platforms("macos")
-def test_update_swaps_in_a_prebuilt_desktop_app_that_names_head(tmp_path, monkeypatch, capsys):
-    """HERMES_DESKTOP_PREBUILT_APP built from HEAD (hermes-sync's background stage) is swapped in
-    through the stage-and-swap path instead of running npm."""
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch)
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert built == []
-    live = desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes"
-    assert live.read_text() == "prebuilt app"
-    assert not list(desktop_dir.glob(".staging-*"))
-    assert not (desktop_dir / "release/mac-arm64.previous").exists()
-    # The prebuilt stays where it was: a failed apply can retry with it.
-    assert Path(os.environ["HERMES_DESKTOP_PREBUILT_APP"], "Contents/MacOS/Hermes").read_text() == "prebuilt app"
-    assert "prebuilt desktop app" in capsys.readouterr().out.lower()
-
-
-@pytest.mark.platforms("macos")
-def test_update_builds_when_the_prebuilt_desktop_app_names_another_commit(tmp_path, monkeypatch, capsys):
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch, stamp_commit="f" * 40)
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert len(built) == 1
-    live = desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes"
-    assert live.read_text() == "previous app"
-    assert "not used" in capsys.readouterr().out
-
-
-@pytest.mark.platforms("macos")
-def test_update_builds_when_the_prebuilt_desktop_app_fails_its_signature(tmp_path, monkeypatch):
-    from hermes_cli import main_desktop
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch)
-    monkeypatch.setattr(main_desktop, "_prebuilt_signature_error", lambda _app: "signature does not verify")
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert len(built) == 1
-    assert (desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes").read_text() == "previous app"
-
-
-@pytest.mark.platforms("macos")
-def test_update_builds_without_a_prebuilt_desktop_app(tmp_path, monkeypatch):
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, _desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch)
-    monkeypatch.delenv("HERMES_DESKTOP_PREBUILT_APP")
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert len(built) == 1
-
-
-@pytest.mark.platforms("macos")
-def test_update_swaps_in_a_prebuilt_from_an_ancestor_with_unchanged_desktop_inputs(tmp_path, monkeypatch, capsys):
-    """[daveey] hermes-sync keeps one build while new heads touch no desktop input. A prebuilt
-    stamped with such an ancestor of HEAD is installed, and nothing afterwards rebuilds it: the
-    re-entered update reuses it and `hermes desktop` launch reads it as current."""
-    from hermes_cli import main_desktop
-    from hermes_cli.source_build import _build_desktop_product
-
-    real_head_gate = main_desktop._packaged_desktop_current_for_head
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch, head_change="agent/run.py")
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert built == []
-    live = desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes"
-    assert live.read_text() == "prebuilt app"
-    assert "installed the prebuilt desktop app" in capsys.readouterr().out.lower()
-
-    # After install: the real HEAD gate (an "Already up to date" re-entry, a retried tail) and
-    # the launch freshness gate both keep the installed app.
-    monkeypatch.setattr(main_desktop, "_packaged_desktop_current_for_head", real_head_gate)
-    assert main_desktop._packaged_desktop_current_for_head(desktop_dir, root)
-    assert not main_desktop._desktop_build_needed(desktop_dir, root, source_mode=False)
-    monkeypatch.delenv("HERMES_DESKTOP_PREBUILT_APP")
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert built == []
-    assert live.read_text() == "prebuilt app"
-
-
-@pytest.mark.platforms("macos")
-def test_defer_desktop_swap_leaves_a_running_desktop_alone(tmp_path, monkeypatch, capsys):
-    """[daveey] HERMES_UPDATE_DEFER_DESKTOP_SWAP=1 (hermes-sync, while Desktop is open): the core update
-    lands but the bundle is neither built nor swapped, so the running Desktop is never stopped
-    (t_01a1825a82e472f6). hermes-sync swaps it on the next quit or while the user is away."""
-    from hermes_cli import main_desktop
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch)
-    monkeypatch.setenv("HERMES_UPDATE_DEFER_DESKTOP_SWAP", "1")
-    monkeypatch.setattr(main_desktop, "_desktop_main_launches", lambda _d: {4242: []})
-    stopped = []
-    monkeypatch.setattr(main_desktop, "_stop_desktop_processes_locking_build",
-                        lambda *a, **k: stopped.append(a) or [4242])
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert built == [] and stopped == []
-    assert (desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes").read_text() == "previous app"
-    assert "desktop app swap deferred" in capsys.readouterr().out.lower()
-
-
-@pytest.mark.platforms("macos")
-def test_defer_desktop_swap_still_installs_when_desktop_is_not_running(tmp_path, monkeypatch):
-    """With the flag but no Desktop main process (it quit), the swap runs as usual."""
-    from hermes_cli import main_desktop
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, _built = _prebuilt_fixture(tmp_path, monkeypatch)
-    monkeypatch.setenv("HERMES_UPDATE_DEFER_DESKTOP_SWAP", "1")
-    monkeypatch.setattr(main_desktop, "_desktop_main_launches", lambda _d: {})
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert (desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes").read_text() == "prebuilt app"
-
-
-@pytest.mark.platforms("macos")
-def test_without_the_defer_flag_a_running_desktop_is_swapped_as_upstream(tmp_path, monkeypatch):
-    from hermes_cli import main_desktop
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, _built = _prebuilt_fixture(tmp_path, monkeypatch)
-    monkeypatch.delenv("HERMES_UPDATE_DEFER_DESKTOP_SWAP", raising=False)
-    monkeypatch.setattr(main_desktop, "_desktop_main_launches", lambda _d: {4242: []})
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert (desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes").read_text() == "prebuilt app"
-
-
-@pytest.mark.platforms("macos")
-@pytest.mark.parametrize("change", ["apps/desktop/src/a.ts", "apps/shared/src/x.ts", "pnpm-lock.yaml", "pnpm-workspace.yaml"])
-def test_update_builds_when_a_desktop_input_changed_since_the_prebuilt_commit(tmp_path, monkeypatch, capsys, change):
-    from hermes_cli.source_build import _build_desktop_product
-
-    root, desktop_dir, built = _prebuilt_fixture(tmp_path, monkeypatch, head_change=change)
-    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _label: None)
-    assert len(built) == 1
-    assert (desktop_dir / "release/mac-arm64/Hermes.app/Contents/MacOS/Hermes").read_text() == "previous app"
-    assert "not used" in capsys.readouterr().out
-
-
-def _record_packaged_desktop(source, app, *, builder=None):
-    """[daveey] Pack-shaped desktop product: ``builder`` (a checkout with prepared inputs) compiles
-    into ``app``'s Resources/app.asar.unpacked/dist and records its receipt there, and the bundle
-    carries the baked stamp as Resources/install-stamp.json (electron-builder extraResources)."""
-    builder = builder or source
-    build = builder / "apps/desktop/build"
-    prepared = {"icons": str(builder / "apps/desktop/public"), "nativeDeps": str(build / "native-deps"),
-                "stamp": str(build / "install-stamp.json")}
-    dist = app / "Contents/Resources/app.asar.unpacked/dist"
-    dist.mkdir(parents=True)
-    (dist / "main.js").write_text("main", encoding="utf-8")
-    clock = json.loads(Path(prepared["stamp"]).read_text(encoding="utf-8"))["builtAt"]
-    script = (builder / "scripts/build/freshness.mjs").as_uri()
-    subprocess.run([shutil.which("node"), "--input-type=module", "-e",
-                    f"import {{recordProduct, buildInputs}} from {json.dumps(script)};"
-                    "const [source, out, prepared, stampClock] = process.argv.slice(1);"
-                    "recordProduct({source, product: 'desktop', out,"
-                    " inputs: buildInputs(source, 'desktop', JSON.parse(prepared)), stampClock});",
-                    str(builder), str(dist), json.dumps(prepared), clock], check=True)
-    shutil.copy2(prepared["stamp"], app / "Contents/Resources/install-stamp.json")
-    return dist
-
-
-def _desktop_checkout(root, commit, clock):
-    copy_freshness_scripts(root)
-    for rel, text in {"apps/desktop/src/a.ts": "a", "apps/desktop/public/icon.png": "icon",
-                      "apps/desktop/build/native-deps/pty.node": "pty", "package.json": "{}"}.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(text, encoding="utf-8")
-    _write_stamp(root / "apps/desktop/build/install-stamp.json", commit, clock)
-    return root
-
-
-def _write_stamp(path, commit, clock):
-    path.write_text(json.dumps({"schemaVersion": 1, "commit": commit, "builtAt": clock}), encoding="utf-8")
-
-
-def test_installed_prebuilt_desktop_stays_current_after_the_stage_moves(tmp_path, monkeypatch):
-    """[daveey] hermes-sync packs the next origin/main in its stage worktree, so a prebuilt app's
-    receipt names prepared inputs (icons, native deps, the baked stamp) in that stage. Once the
-    app is installed in the live checkout, the stage moving on to another commit must not make it
-    read stale: the bundle's own Resources/install-stamp.json is the stamp it shipped. A changed
-    desktop input in the live checkout, or a bundle stamp whose clock is not the baked one
-    (#123308), still reads stale."""
-    from hermes_cli.source_build import source_product_current
-
-    use_host_node_as_pm_node(monkeypatch)
-    live = _desktop_checkout(tmp_path / "live", "a" * 40, "2026-01-01T00:00:00.000Z")
-    stage = _desktop_checkout(tmp_path / "stage", "b" * 40, "2026-01-02T00:00:00.000Z")
-    app = live / "apps/desktop/release/mac-arm64/Hermes.app"
-    dist = _record_packaged_desktop(live, app, builder=stage)
-
-    def current():
-        return source_product_current(live, "desktop", dist)
-
-    assert current()
-    # The stage checks out and stamps a newer commit, regenerating its prepared inputs.
-    _write_stamp(stage / "apps/desktop/build/install-stamp.json", "c" * 40, "2026-01-03T00:00:00.000Z")
-    (stage / "apps/desktop/public/icon.png").write_text("new icon", encoding="utf-8")
-    (stage / "apps/desktop/build/native-deps/pty.node").write_text("new pty", encoding="utf-8")
-    assert current()
-    shutil.rmtree(stage)  # pruned altogether
-    assert current()
-
-    # The bundle's shipped stamp still has to be the one the build baked.
-    shipped = app / "Contents/Resources/install-stamp.json"
-    original = shipped.read_bytes()
-    _write_stamp(shipped, "b" * 40, "2026-01-09T00:00:00.000Z")
-    assert not current()
-    _write_stamp(shipped, "d" * 40, "2026-01-02T00:00:00.000Z")
-    assert not current()  # same clock, different provenance
-    shipped.unlink()
-    assert not current()
-    shipped.write_bytes(original)
-    assert current()
-
-    # A desktop input that changed in the live checkout still means rebuild.
-    (live / "apps/desktop/src/a.ts").write_text("changed", encoding="utf-8")
-    assert not current()
-
-
-def test_in_place_packaged_desktop_still_tracks_its_own_prepared_inputs(tmp_path, monkeypatch):
-    """[daveey] Control: an app packed in the live checkout itself keeps re-hashing that checkout's
-    prepared inputs, as before."""
-    from hermes_cli.source_build import source_product_current
-
-    use_host_node_as_pm_node(monkeypatch)
-    live = _desktop_checkout(tmp_path / "live", "a" * 40, "2026-01-01T00:00:00.000Z")
-    dist = _record_packaged_desktop(live, live / "apps/desktop/release/mac-arm64/Hermes.app")
-    assert source_product_current(live, "desktop", dist)
-    (live / "apps/desktop/build/native-deps/pty.node").write_text("new pty", encoding="utf-8")
-    assert not source_product_current(live, "desktop", dist)
-
-
-@pytest.mark.platforms("linux", "macos")
-def test_product_freshness_reads_through_a_symlinked_checkout(tmp_path, monkeypatch):
-    """[daveey] freshness.mjs only runs its CLI when argv[1] is its real path, so a checkout reached
-    through a symlink (/var vs /private/var) used to read as never current."""
-    from hermes_cli.source_build import source_product_current
-
-    use_host_node_as_pm_node(monkeypatch)
-    live = _desktop_checkout(tmp_path / "live", "a" * 40, "2026-01-01T00:00:00.000Z")
-    dist = _record_packaged_desktop(live, live / "apps/desktop/release/mac-arm64/Hermes.app")
-    link = tmp_path / "link"
-    link.symlink_to(live, target_is_directory=True)
-    assert source_product_current(link, "desktop", link / dist.relative_to(live))
+    assert not reused()
 
 
 @pytest.mark.parametrize("enabled", [False, True])

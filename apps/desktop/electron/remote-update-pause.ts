@@ -133,49 +133,53 @@ export class RemoteUpdatePause {
 
       return result
     } catch (error: any) {
-      const reason = classifyRemoteDialFailure(error)
+      this.#handleDialFailure(key, state, error)
+    }
+  }
 
-      if (reason) {
-        const existing = this.#states.get(key)
+  #handleDialFailure(key: string, state: PauseState | undefined, error: any): never {
+    const reason = classifyRemoteDialFailure(error)
 
-        // A dial that started before another caller recorded the pause (a parallel first dial for another profile
-        // of the same host) confirms it; only the first failure and each probe advance the backoff.
-        if (!state && existing) {
-          if (existing.reason === reason) {
-            existing.error = error
-          }
+    if (reason) {
+      const existing = this.#states.get(key)
 
-          error.retryAt = existing.retryAt
-
-          throw error
+      // A dial that started before another caller recorded the pause (a parallel first dial for another profile
+      // of the same host) confirms it; only the first failure and each probe advance the backoff.
+      if (!state && existing) {
+        if (existing.reason === reason) {
+          existing.error = error
         }
 
-        const current =
-          existing && existing.reason === reason
-            ? existing
-            : { error, failures: 0, pausedAt: this.#now(), probing: false, reason, retryAt: 0 }
+        error.retryAt = existing.retryAt
 
-        const schedule = reason === 'update' ? UPDATE_PAUSE_BACKOFF_MS : UNREACHABLE_BACKOFF_MS
-        const delay = schedule[Math.min(current.failures, schedule.length - 1)]
-        current.error = error
-        current.failures += 1
-        current.probing = false
-        current.retryAt = this.#now() + delay
-        // Callers that pace themselves (remote-prewarm) wait for the same window the gate opens.
-        error.retryAt = current.retryAt
-        this.#states.set(key, current)
-        this.#log(
-          reason === 'update'
-            ? `[remote-update-pause] ${key} ${current.failures === 1 ? 'paused' : 'still paused'} (${error?.message || error}); requests fail fast, next probe in ${delay} ms`
-            : `[remote-dial-backoff] ${key} ${current.failures === 1 ? 'unreachable' : 'still unreachable'} (${error?.kind}: ${error?.message || error}); requests fail fast, next probe in ${delay} ms`
-        )
-      } else if (state && this.#states.get(key) === state) {
-        // The probe failed some other way: the cached failure no longer explains it, so stop answering for it.
-        this.#states.delete(key)
+        throw error
       }
 
-      throw error
+      const current =
+        existing && existing.reason === reason
+          ? existing
+          : { error, failures: 0, pausedAt: this.#now(), probing: false, reason, retryAt: 0 }
+
+      const schedule = reason === 'update' ? UPDATE_PAUSE_BACKOFF_MS : UNREACHABLE_BACKOFF_MS
+      const delay = schedule[Math.min(current.failures, schedule.length - 1)]
+      current.error = error
+      current.failures += 1
+      current.probing = false
+      current.retryAt = this.#now() + delay
+      // Callers that pace themselves (remote-prewarm) wait for the same window the gate opens.
+      error.retryAt = current.retryAt
+      this.#states.set(key, current)
+      this.#log(
+        reason === 'update'
+          ? `[remote-update-pause] ${key} ${current.failures === 1 ? 'paused' : 'still paused'} (${error?.message || error}); requests fail fast, next probe in ${delay} ms`
+          : `[remote-dial-backoff] ${key} ${current.failures === 1 ? 'unreachable' : 'still unreachable'} (${error?.kind}: ${error?.message || error}); requests fail fast, next probe in ${delay} ms`
+      )
+    } else if (state && this.#states.get(key) === state) {
+      // The probe failed some other way: the cached failure no longer explains it, so stop answering for it.
+      this.#states.delete(key)
     }
+
+    throw error
   }
 
   #pausedError(state: PauseState): Error {

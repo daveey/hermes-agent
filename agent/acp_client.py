@@ -108,7 +108,7 @@ def _build_subprocess_env() -> dict[str, str]:
     # Lazy: the env policy imports hermes_cli.config, and provider plugins import this module
     # while hermes_cli.config is still initializing (discovery runs from it).
     from hermes_constants import apply_subprocess_home_env
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
 
     # An ACP agent drives a model and needs LLM provider credentials; the central helper still
     # strips Tier-1 secrets (bot tokens, GitHub auth, infra).
@@ -440,9 +440,7 @@ class ACPClient:
             for line in stream or ():
                 sink(line)
 
-        stdout_pump = threading.Thread(
-            target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True)
-        stdout_pump.start()
+        threading.Thread(target=_pump, args=(proc.stdout, lambda line: inbox.put(_decode(line))), daemon=True).start()
         stderr_pump = threading.Thread(
             target=_pump, args=(proc.stderr, lambda line: stderr_tail.append(line.rstrip("\n"))), daemon=True)
         stderr_pump.start()
@@ -465,15 +463,10 @@ class ACPClient:
                 if proc.poll() is None:  # alive but deaf: fail now, not after the whole request timeout
                     raise
             deadline = session_deadline
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and proc.poll() is None:
                 try:
                     msg = inbox.get(timeout=0.1)
                 except queue.Empty:
-                    # [daveey] Exit can precede delivery of the final response. Only declare
-                    # a crash after the stdout producer has finished AND its queue
-                    # is empty (it may have enqueued after get() timed out).
-                    if proc.poll() is not None and not stdout_pump.is_alive() and inbox.empty():
-                        break
                     continue
                 if self._handle_server_message(
                     msg, process=proc, cwd=self._acp_cwd, text_parts=text_parts,

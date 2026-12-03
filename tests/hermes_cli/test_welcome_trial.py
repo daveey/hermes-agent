@@ -57,6 +57,43 @@ def test_the_trial_is_never_claimed_outside_a_first_desktop_install(portal, monk
     assert not anon_auth.free_inference_active()
 
 
+def _person_at_terminal(mp):
+    """A person answering ``hermes setup``: a TTY stdin, no container, no CI, not spawned."""
+    import io
+    import sys
+
+    tty = io.StringIO()
+    tty.isatty = lambda: True
+    mp.setattr(sys, "stdin", tty)
+    mp.setattr("hermes_constants.is_container", lambda: False)
+    mp.delenv("CI", raising=False)
+    mp.delenv("HERMES_NONINTERACTIVE", raising=False)
+
+
+CLI_BLOCKED = {
+    "a container": lambda mp: mp.setattr("hermes_constants.is_container", lambda: True),
+    "CI": lambda mp: mp.setenv("CI", "true"),
+    "piped stdin": lambda mp: mp.setattr("hermes_cli.setup.is_interactive_stdin", lambda: False),
+    "a dashboard-spawned run": lambda mp: mp.setenv("HERMES_NONINTERACTIVE", "1"),
+}
+
+
+@pytest.mark.parametrize("case", [None, *CLI_BLOCKED])
+def test_cli_setup_claims_only_for_a_person_at_a_terminal_once(portal, monkeypatch, case):
+    """First-run ``hermes setup`` may claim the trial when a person answers it in a real terminal;
+    scripted, CI and container runs cannot, and the once-per-user rule still holds."""
+    _person_at_terminal(monkeypatch)
+    if case:
+        CLI_BLOCKED[case](monkeypatch)
+        assert welcome_trial.claim_desktop_free_tier(surface="cli_setup") is None
+        assert portal.creates() == 0
+        return
+    assert welcome_trial.claim_desktop_free_tier(surface="cli_setup")[anon_auth.WELCOME_CLAIM_FLAG] is True
+    assert anon_auth.free_inference_active()
+    assert welcome_trial.claim_blocker(surface="cli_setup") == "a Nous identity exists"
+    assert portal.creates() == 1
+
+
 def test_a_connector_guest_neither_claims_nor_carries_inference(portal, monkeypatch):
     as_local_desktop_backend(monkeypatch)
     anon_auth.ensure_portal_identity(explicit=True)  # the first hosted connector action
@@ -77,12 +114,12 @@ def test_a_claimed_trial_carries_inference_outside_the_desktop_too(portal, monke
 
 
 def _chat(db_path, model: str) -> None:
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    db = SessionDB(db_path)
-    db.create_session("s1", "desktop", model=model)
-    db.append_message("s1", "user", "hi")
-    db.close()
+    with open_persistence(profile_scope(home=db_path.parent)) as db:
+        seed_session(db, "s1", "desktop", model=model)
+        seed_messages(db, "s1", {"role": "user", "content": "hi"})
 
 
 def test_a_lost_claim_is_not_replaced(portal, monkeypatch):
@@ -308,7 +345,7 @@ def _cron_model() -> str:
     return _load_cron_job_config({"id": "j", "name": "j", "prompt": "x"}, "j", "j").model
 
 
-def _kanban_worker_policy(monkeypatch, tmp_path):
+def _kanban_worker_model(monkeypatch, tmp_path) -> str:
     from dataclasses import asdict
     from types import SimpleNamespace
     from contextlib import closing
@@ -324,11 +361,6 @@ def _kanban_worker_policy(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kanban"))
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: home)
-    # Fork: dir workspaces need terminal/file/host_repo proven by the assignee's profile config.yaml
-    # (hermes_cli.kanban_capabilities fails closed on a missing file); that gate is not what this
-    # upstream trial-model test covers, so the assignee has them.
-    monkeypatch.setattr("hermes_cli.kanban_capabilities._profile_capabilities",
-                        lambda name, *_required: {"terminal", "file", "git", "host_repo", "kanban"})
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     kb.create_board("trial")
@@ -340,12 +372,7 @@ def _kanban_worker_policy(monkeypatch, tmp_path):
                                  actor=SessionActor("owner", home, frozenset({"session:create"}), "transport"))
     params = dict(board="trial", task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
     policy, _ = build_kanban_policy(connection, params, load_config())
-    with closing(connect(board="trial")) as conn:
-        stored = kb.get_task(conn, task_id)
-        assert (stored.model_override, stored.provider_override) == (None, None)
-    frozen = restore_policy(asdict(policy))
-    assert (frozen.model, frozen.provider) == ('class:standard', 'auto')
-    return frozen
+    return restore_policy(asdict(policy)).model
 
 
 @pytest.fixture
@@ -364,15 +391,8 @@ def test_a_claimed_trial_runs_a_default_cron_job_when_no_model_is_configured(unc
     assert _cron_model() == anon_auth.GUEST_MODEL
 
 
-def test_a_trial_does_not_bypass_missing_kanban_class_registry(unconfigured_trial, monkeypatch, tmp_path):
-    import json
-    from agent.model_routing import ModelRoutingError
-    from agent.model_routing_runtime import resolve_class_runtime
-
-    policy = _kanban_worker_policy(monkeypatch, tmp_path)
-    with pytest.raises(ModelRoutingError, match='disabled|enabled'):
-        resolve_class_runtime(policy.model, policy.provider, config=json.loads(policy.config_json),
-                              session_id='unconfigured-trial-worker')
+def test_a_claimed_trial_runs_a_kanban_worker_when_no_model_is_configured(unconfigured_trial, monkeypatch, tmp_path):
+    assert _kanban_worker_model(monkeypatch, tmp_path) == anon_auth.GUEST_MODEL
 
 
 def test_a_configured_model_beats_the_trial_for_cron_jobs_and_kanban_workers(portal, monkeypatch, tmp_path):
@@ -385,25 +405,45 @@ def test_a_configured_model_beats_the_trial_for_cron_jobs_and_kanban_workers(por
         "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4\n", encoding="utf-8")
 
     assert _cron_model() == "anthropic/claude-sonnet-4"
-    # Concrete interactive/cron defaults never become Kanban restrictions.
-    # Supply a real isolated class registry and dummy native OAuth pool, not an eligibility mock.
-    import json
-    from agent.model_routing_runtime import resolve_class_runtime
-    from hermes_cli.auth import _load_auth_store, _save_auth_store
-    from tests.hermes_cli.test_kanban_managed_pin_policy import _managed_yaml
+    assert _kanban_worker_model(monkeypatch, tmp_path) == "anthropic/claude-sonnet-4"
 
-    config_path = get_hermes_home() / 'config.yaml'
-    config_path.write_text(config_path.read_text() + _managed_yaml())
-    store = _load_auth_store()
-    store.setdefault('credential_pool', {})['anthropic'] = [{
-        'id': 'trial-test-subscription', 'label': 'disposable test OAuth', 'priority': 0,
-        'auth_type': 'oauth', 'source': 'manual', 'access_token': 'sk-ant-oat01-fixture-not-live'}]
-    _save_auth_store(store)
-    policy = _kanban_worker_policy(monkeypatch, tmp_path)
-    runtime = resolve_class_runtime(policy.model, policy.provider, config=json.loads(policy.config_json),
-                                    session_id='configured-trial-worker')
-    assert (runtime['provider'], runtime['model']) == ('anthropic', 'claude-sonnet-5-5')
-    assert runtime['model_routing']['requested_class'] == 'standard'
-    assert not runtime['model_routing'].get('exact_pin')
-    assert runtime['credential_pool'].current().id == 'trial-test-subscription'
-    assert _cron_model() == 'anthropic/claude-sonnet-4'
+
+def test_a_claimed_cli_trial_counts_as_a_configured_provider(portal, monkeypatch):
+    """After "Free, start now", ``hermes`` chats instead of sending the user back to setup, even on a
+    home with no copied model template."""
+    from hermes_cli.main import _has_any_provider_configured
+
+    _person_at_terminal(monkeypatch)
+    assert not _has_any_provider_configured()
+    assert welcome_trial.claim_desktop_free_tier(surface="cli_setup") is not None
+    assert _has_any_provider_configured()
+
+
+def test_a_named_profile_never_looks_ready_on_the_default_profiles_trial(portal, monkeypatch, tmp_path):
+    """The Desktop asks per named profile (``strict_profile_scope``): the default profile's trial is
+    shared at runtime by the root ``auth.json`` fallback, but it is not that profile's setup."""
+    import os
+    from hermes_cli.main import _has_any_provider_configured
+
+    _person_at_terminal(monkeypatch)
+    assert welcome_trial.claim_desktop_free_tier(surface="cli_setup") is not None
+    root = os.environ["HERMES_HOME"]
+    named = tmp_path / "named"
+    (named / "profiles").mkdir(parents=True)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda **_kw: __import__("pathlib").Path(root))
+    monkeypatch.setenv("HERMES_HOME", str(named))
+
+    assert anon_auth.free_inference_active()  # runtime still shares the root trial
+    assert not _has_any_provider_configured(strict_profile_scope=True)
+
+
+def test_first_run_on_the_free_tier_says_which_model_actually_answers(portal, monkeypatch, capsys):
+    """The free tier serves only ``nous/welcome``; the setup summary names it even when the seeded
+    config.yaml still carries the template's ``model.default``."""
+    from hermes_cli import setup_quick
+
+    _person_at_terminal(monkeypatch)
+    assert welcome_trial.claim_desktop_free_tier(surface="cli_setup") is not None
+    setup_quick._print_first_run_primer({"model": {"default": "anthropic/claude-opus-4.6"}})
+
+    assert f"Model: {anon_auth.GUEST_MODEL} (free)" in capsys.readouterr().out

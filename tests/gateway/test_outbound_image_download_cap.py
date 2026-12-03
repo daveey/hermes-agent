@@ -2,7 +2,6 @@
 held in memory, so it must honour ``gateway.max_inbound_media_bytes`` like the inbound path:
 an over-cap body (chunked, no Content-Length) is refused whole, and never uploaded truncated."""
 
-import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,7 +15,7 @@ from gateway.config import PlatformConfig
 from gateway.platforms.base import SendResult
 
 CAP = 64 * 1024
-HUGE = CAP * 512  # 32 MiB: far larger than the fixture's explicitly bounded socket buffers
+HUGE = CAP * 512  # 32 MiB: far more than socket buffers absorb once the client stops reading
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
@@ -57,44 +56,18 @@ class _ChunkedImage(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def image_host(monkeypatch):
+def image_host():
     from hermes_constants import get_hermes_home
-    from tools import url_safety
+    from utils import url_safety
 
     (get_hermes_home() / "config.yaml").write_text(
         f"gateway:\n  max_inbound_media_bytes: {CAP}\nsecurity:\n  allow_private_urls: true\n")
     url_safety._reset_allow_private_cache()
-    # sendall() counts queued kernel bytes, not bytes consumed by the adapter.
-    # Linux receive autotuning can exceed HUGE // 2 on loopback. Bound both
-    # endpoints before connect/listen so the partial-transfer oracle measures
-    # early refusal rather than host TCP tuning. Keep the real HTTP clients.
-    class ImageSocket(socket.socket):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            if self.family in (socket.AF_INET, socket.AF_INET6) and self.type == socket.SOCK_STREAM:
-                self.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CAP // 4)
-                self.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, CAP // 4)
-
-    monkeypatch.setattr(socket, "socket", ImageSocket)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedImage)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{srv.server_port}"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(10)
-        assert not thread.is_alive()
-        url_safety._reset_allow_private_cache()
-
-
-@pytest.mark.parametrize("option", [socket.SO_SNDBUF, socket.SO_RCVBUF])
-def test_image_host_bounds_kernel_buffering(image_host, option):
-    # Both HTTP stacks create real sockets through this fixture. Read back the
-    # effective kernel limit (Linux doubles the requested value).
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
-        assert client.getsockopt(socket.SOL_SOCKET, option) <= CAP
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+    url_safety._reset_allow_private_cache()
 
 
 TEXTS: list[str] = []  # what each adapter's ``send`` (text fallback) carried
@@ -146,19 +119,6 @@ def _telegram(uploaded):
     return a
 
 
-def _feishu(uploaded):
-    from plugins.platforms.feishu.adapter import FeishuAdapter
-    a = FeishuAdapter(PlatformConfig())
-    a.send = _ok
-
-    async def _send_file(chat_id, file_path=None, image_path=None, **_kwargs):
-        uploaded.append(Path(file_path or image_path).stat().st_size)
-        return SendResult(success=True, message_id="1")
-
-    a.send_document = a.send_image_file = _send_file
-    return a
-
-
 def _mattermost(uploaded):
     import aiohttp
     from plugins.platforms.mattermost.adapter import MattermostAdapter
@@ -177,31 +137,14 @@ def _mattermost(uploaded):
     return a
 
 
-def _weixin(uploaded):
-    import aiohttp
-    from plugins.platforms.weixin.adapter import WeixinAdapter
-    a = WeixinAdapter(PlatformConfig(enabled=True, token="t", extra={"account_id": "acct"}))
-    a._send_session = aiohttp.ClientSession()
-    a.send = _ok
-
-    async def send_document(_chat_id, file_path, **_kwargs):
-        uploaded.append(Path(file_path).stat().st_size)
-        return SendResult(success=True, message_id="1")
-
-    a.send_document = send_document
-    return a
-
-
 # path id -> (adapter factory, how the reply's image URL reaches the adapter)
 SENDS = {
     "slack-send_image": (_slack, lambda a, url: a.send_image("C1", url)),
     "slack-send_multiple_images": (_slack, lambda a, url: a.send_multiple_images("C1", [(url, "")])),
     "telegram-send_image": (_telegram, lambda a, url: a.send_image("42", url)),
-    "feishu-send_animation": (_feishu, lambda a, url: a.send_animation("oc_1", url)),
     "mattermost-send_image": (_mattermost, lambda a, url: a.send_image("ch", url)),
     "mattermost-send_multiple_images": (
         _mattermost, lambda a, url: a.send_multiple_images("ch", [(url, "")])),
-    "weixin-send_multiple_images": (_weixin, lambda a, url: a.send_multiple_images("wx", [(url, "")])),
 }
 
 

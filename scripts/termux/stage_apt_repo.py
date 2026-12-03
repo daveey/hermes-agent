@@ -36,6 +36,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.releases.versioning import parse_attempt_ref
+from scripts.termux.deb_version import _TAG_RE as RELEASE_TAG_RE
 
 ARCH = "aarch64"
 COMPONENT = "main"
@@ -222,6 +223,20 @@ def existing_published(out_dir: Path, suite: str) -> set:
     return published
 
 
+def pool_subdir_suite(pool_subdir: str) -> str | None:
+    """The APT suite a pool prefix may stage into, or None if it is not a claim tag.
+
+    A stable attempt ref (rc.<N>-vX.Y.Z) stages hermes-stable; a canary claim
+    (canary.<stamp>-vX.Y.Z, which is its own release tag) stages hermes-canary.
+    """
+    if parse_attempt_ref(pool_subdir) is not None:
+        return "hermes-stable"
+    match = RELEASE_TAG_RE.fullmatch(pool_subdir) if isinstance(pool_subdir, str) else None
+    if match is not None and match.group("kind") == "canary" and "\n" not in pool_subdir:
+        return "hermes-canary"
+    return None
+
+
 def stage(
     pool_dir: Path,
     out_dir: Path,
@@ -230,11 +245,16 @@ def stage(
     pool_subdir: str = "",
 ) -> int:
     # The pool upload is immutable with a one-year cache header, so a recut
-    # of the same version must not reuse a pool key; only an attempt ref
-    # (which names the build, not the version) may prefix the pool, and it
-    # doubles as the guard against path escapes.
-    if pool_subdir and parse_attempt_ref(pool_subdir) is None:
-        die(f"--pool-subdir must be an attempt ref (rc.<N>-vX.Y.Z), got {pool_subdir!r}")
+    # of the same version must not reuse a pool key; only a claim tag (which
+    # names the build, not the version) may prefix the pool, and it doubles as
+    # the guard against path escapes.
+    if pool_subdir:
+        expected = pool_subdir_suite(pool_subdir)
+        if expected is None:
+            die("--pool-subdir must be a claim tag (rc.<N>-vX.Y.Z or "
+                f"canary.<UTC stamp>-vX.Y.Z), got {pool_subdir!r}")
+        if suite != expected:
+            die(f"--pool-subdir {pool_subdir!r} belongs to suite {expected}, not {suite}")
     debs = sorted(pool_dir.glob("*.deb"))
     if not debs:
         die(f"no .deb files found in pool {pool_dir}")
@@ -356,19 +376,14 @@ def _gpg_run(
     *,
     stdin: bytes | None = None,
     passphrase: str | None = None,
-    batch: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run gpg with an explicit isolated homedir.
 
     The passphrase, when the key needs one, is fed on STDIN via
     ``--passphrase-fd 0`` -- it is never placed in argv (visible in
     /proc or error output) and never written to disk.
-
-    ``batch=False`` swaps ``--batch`` for ``--no-tty`` (still never
-    prompts); only the protected-key import needs it, see sign().
     """
-    mode = "--batch" if batch else "--no-tty"
-    cmd = ["gpg", mode, "--yes", "--homedir", _gpg_homedir_arg(homedir)]
+    cmd = ["gpg", "--batch", "--yes", "--homedir", _gpg_homedir_arg(homedir)]
     if passphrase is not None:
         cmd += ["--pinentry-mode", "loopback", "--passphrase-fd", "0"]
         if stdin is not None:
@@ -476,22 +491,8 @@ def sign(dists: Path, release_path: Path, gpg_key_file: Path) -> None:
     passphrase = os.environ.get("TERMUX_APT_GPG_PASSPHRASE", "")
     homedir = Path(tempfile.mkdtemp(prefix="apt-stage-gnupg-"))
     try:
-        if passphrase:
-            # Import a protected key WITH its passphrase and WITHOUT --batch,
-            # so gpg-agent unlocks and re-protects it at import time. A
-            # --batch import is "unattended": the agent stores the OpenPGP
-            # packet as-is ("openpgp-native") and its key-file writer
-            # (GnuPG 2.4 name-value.c nvc_set_private_key) drops spaces that
-            # follow "(", ")" or a space even inside quoted strings. A random
-            # S2K salt/IV printed as such a string (e.g. bytes "]) b") is
-            # stored corrupted, and signing then fails with "Bad passphrase"
-            # for that export only -- a key-dependent, random-looking failure.
-            _gpg_run(
-                homedir, ["--import", str(gpg_key_file)],
-                passphrase=passphrase, batch=False,
-            )
-        else:
-            _gpg_run(homedir, ["--import"], stdin=gpg_key_file.read_bytes())
+        secret = gpg_key_file.read_bytes()
+        _gpg_run(homedir, ["--import"], stdin=secret)
         key_id = _sole_secret_key_fingerprint(homedir)
 
         _gpg_run(

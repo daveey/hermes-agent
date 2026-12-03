@@ -17,10 +17,7 @@
  *    and the future seam for per-plugin capability grants.
  *  - `ui.*` — the design language, so plugin UI looks native by default.
  */
-
-import { useStore } from '@nanostores/react'
 import { computed, type ReadableAtom } from 'nanostores'
-import type { ReactNode } from 'react'
 
 import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
@@ -46,8 +43,8 @@ import {
 } from '@/components/pane-shell/workspace-scope'
 import { onGatewayEvent } from '@/contrib/events'
 import { registry } from '@/contrib/registry'
-import type { WorkspaceMode } from '@/contrib/types'
-import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway, type SessionInfo } from '@/hermes'
+import type { PluginWorkspaceOptions, WorkspaceMode } from '@/contrib/types'
+import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway } from '@/hermes'
 import { traceIdentityChange } from '@/lib/identity-trace'
 import { completeMcpDesktopOAuth } from '@/lib/mcp-dashboard-oauth'
 import {
@@ -93,7 +90,6 @@ import {
   setResumeExhaustedSessionId,
   setSessionOwnerHint
 } from '@/store/session'
-import { $sidebarSessionsPrePlugin } from '@/store/session-filter'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import {
   $focusedRuntimeId,
@@ -104,22 +100,22 @@ import {
   focusWorkspaceOwnerSessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
-import { $renderedSidebarSessions, type RenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 import { runGatewayRestart } from '@/store/system-actions'
 import type { PaginatedSessions, UsageStats } from '@/types/hermes'
 
 import type { SessionMutationSnapshot } from '../../../shared/src/session-http-mutations'
 
-import { isBotWakeTimeout, logBotWake } from './bot-wake-log'
+import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
-import { $gateways, type PluginGateway } from './gateways'
 import { i18nHost } from './i18n'
 import { planPluginOpenSession } from './plugin-open-session-plan'
+import { profileBackendHost } from './profile-backend'
 import { dropLeftoverProfilePrefs, warmProfile } from './profile-local'
 import {
   type PluginProfileRequestOptions,
   type PluginProfileRoute,
+  pluginRouteGoneMessage,
   pluginRouteStillRegistered,
   requestPluginProfile
 } from './profile-request'
@@ -130,9 +126,6 @@ import { $viewport, type ViewportRect } from './viewport'
 
 /** Pane, status bar and titlebar slots; see `./areas` for the mount rules. */
 export * from './areas'
-export type { PluginGateway } from './gateways'
-export * from './hub-sync'
-export { KANBAN_TASK_DETAILS_AREA, type KanbanTaskDetails, useKanbanTaskDetails } from './kanban-task-details'
 /** The plugin authoring contract (`HermesPlugin`, `PluginContext`, `ctx.*` door types). */
 export type * from './plugin-contract'
 export type { PluginProfileRequestOptions, PluginProfileRoute } from './profile-request'
@@ -505,15 +498,65 @@ function waitForFocusedSessionHydration({
   })
 }
 
-import { readSessionTasksLoadedIdentity } from '@/contrib/runtime-loader'
-
 // Wait for a profile switch, but never longer than the wake budget.
 //
-import { awaitProfileActivation } from './profile-activation'
-import { sessionTasksHostCustody } from './session-tasks-custody'
+// ensureGatewayProfile awaits the store's dial, and HermesGateway.connect() has
+// no dial timeout of its own: a backend that accepts the socket and then never
+// completes the handshake leaves this promise pending for the life of the
+// window. That is not merely a slow open. waitForFocusedSessionHydration arms
+// the only timer on this path, and it is armed AFTER this await returns - so an
+// unbounded activation means the wake never settles at all, and the pane wedges
+// with no error, no Retry and no timeout (#89556: `ws accepted` in the gateway
+// log with no matching `ws closed`).
+//
+// The activation gets its OWN budget rather than sharing the hydration one. A
+// cold profile backend can legitimately spend most of the hydration budget
+// painting a large transcript - that race is already tight enough to lose
+// (#89617) - so charging activation to the same clock would turn a wedge into a
+// regression. The trade is that a wake that is slow in BOTH phases can now take
+// up to twice the budget before it surfaces; that is a maintainer call and is
+// called out in the PR rather than buried here.
+// The caller supplies the dial itself, because WHICH backend to open is a
+// routing decision (a workspace switch moves chrome; a plain bot navigation
+// only opens the gateway) while the deadline enforced here is the same either
+// way.
+async function awaitProfileActivation(
+  dial: () => Promise<void>,
+  targetProfile: string,
+  timeoutMs: number
+): Promise<void> {
+  const activation = dial()
+  let timer: number | undefined
+
+  try {
+    await Promise.race([
+      activation,
+      new Promise<never>((_resolve, reject) => {
+        // Same message shape as the hydration timeout on purpose: openSession's
+        // catch keys the core stranded-session surface off this prefix, and a
+        // wedged dial wants exactly that surface. The phase is distinguished in
+        // the [bot-wake] support log, not in the user-facing string.
+        timer = window.setTimeout(
+          () => reject(new Error(`Timed out loading ${targetProfile}'s session history.`)),
+          timeoutMs
+        )
+      })
+    ])
+  } finally {
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+    }
+  }
+
+  // No extra catch on the abandoned dial: an in-flight activation has no
+  // cancellation handle and keeps running after the budget expires, but
+  // Promise.race subscribes to every input, so a rejection that lands after the
+  // race has settled is already handled and cannot escape as an unhandled
+  // rejection. An explicit `activation.catch()` here was dead code - verified
+  // by mutation: removing it changed no test outcome.
+}
 
 export const host = {
-  diagnostics: { readSessionTasksLoadedIdentity },
   state: {
     /** Runtime id of the active chat session (null on a fresh draft). */
     activeSessionId: readonlyAtom<null | string>($activeSessionId),
@@ -554,9 +597,6 @@ export const host = {
     focusedUsage: readonlyAtom<null | UsageStats>($focusedUsage),
     /** Gateway socket state: 'idle' | 'connecting' | 'open' | …. Not turn-busy. */
     gateway: readonlyAtom<string>($gatewayState),
-    /** [daveey] Every registered gateway — read them all with
-     *  `ctx.rest(path, { connectionId })`. */
-    gateways: readonlyAtom<PluginGateway[]>($gateways),
     /** Current main model slug. */
     model: readonlyAtom<string>($currentModel),
     /** Profile the live gateway is routed to. */
@@ -577,7 +617,7 @@ export const host = {
   // rejection a plugin's .catch() sees, never an error-boundary crash.
 
   /** Tail an app log file (`agent` / `errors` / `gateway` / `gui` / …). */
-  logs: async (...args: Parameters<typeof getLogs>) => getLogs(...args),
+  logs: async (params: Parameters<typeof getLogs>[0]) => getLogs(params),
 
   /** Complete client-local MCP sign-in for a pinned bot profile, optionally
    *  installing its catalog entry first. Uses the same OAuth flow as Settings. */
@@ -709,6 +749,9 @@ export const host = {
     }
   },
 
+  // Route a profile to a backend this plugin runs on this computer (e.g. a sandbox), and back. See profile-backend.ts.
+  ...profileBackendHost,
+
   // ── Multi-source agents (the Bot Mode door) ───────────────────────────────
 
   /** Registry connection id serving the gateway `host.request` currently hits
@@ -751,8 +794,9 @@ export const host = {
 
   /** Pre-dial an agent's socket on ITS source — the (connection, profile)
    *  analogue of warmProfile. Fire-and-forget, same semantics, same guarded
-   *  resolver (prewarmProfileBackend): a pointer sweep across a
-   *  multi-source roster must not spawn past the pool cap either.
+   *  resolver (prewarmProfileBackend): its throttle covers a pointer sweep
+   *  across a multi-source roster, and an SSH source is never warmed
+   *  (connect-on-demand, #89756).
    *  `undefined` is accepted alongside `null` because a roster row's
    *  `connectionId` is optional; both mean "no explicit source". */
   warmAgent: (connectionId: null | string | undefined, profile: string): void => {
@@ -1060,7 +1104,8 @@ export const host = {
             options.awaitHydration &&
             generation === openSessionGeneration &&
             attempt < maxAttempts &&
-            isBotWakeTimeout(error)
+            error instanceof Error &&
+            error.message.startsWith('Timed out loading ')
 
           if (!retryable) {
             throw error
@@ -1070,7 +1115,7 @@ export const host = {
           // (explicit): a synthesized local route is never in getProfileRoutes,
           // so checking it would spuriously abort a local bot's hydration retry.
           if (explicitRoute && !(await pluginRouteStillRegistered(explicitRoute))) {
-            throw new Error(`The ${targetProfile} gateway is no longer available.`)
+            throw new Error(pluginRouteGoneMessage(targetProfile))
           }
 
           // Logged per attempt so a support bundle shows the retry happened at
@@ -1084,7 +1129,12 @@ export const host = {
         }
       }
     } catch (error) {
-      if (options.awaitHydration && openingStillCurrent() && isBotWakeTimeout(error)) {
+      if (
+        options.awaitHydration &&
+        openingStillCurrent() &&
+        error instanceof Error &&
+        error.message.startsWith('Timed out loading ')
+      ) {
         const timedOutAt = Date.now()
 
         logBotWake('hydration timed out', {
@@ -1127,18 +1177,7 @@ export const host = {
    *  fires `onClose`. Feature-detect on older desktops
    *  (`typeof host.openWorkspace === 'function'`) and keep an in-panel
    *  fallback. */
-  openWorkspace: (
-    id: string,
-    options: {
-      dock?: { before?: null | string; pane: string; pos: 'bottom' | 'center' | 'left' | 'right' | 'top' }
-      headerVeto?: boolean
-      minWidth?: string
-      onClose?: () => void
-      render: () => ReactNode
-      title?: string
-      uncloseable?: boolean
-    }
-  ): (() => void) => {
+  openWorkspace: (id: string, options: PluginWorkspaceOptions): (() => void) => {
     const key = (id ?? '').trim()
 
     if (!key || typeof options?.render !== 'function') {
@@ -1150,6 +1189,7 @@ export const host = {
     const dispose = registry.register({
       area: 'panes',
       data: {
+        approvalScope: options.approvalScope,
         // The session-tile shape: a full workspace surface docked beside main,
         // closeable so it keeps its tab when it lands in a zone of its own.
         dock: options.dock ?? { pane: 'workspace', pos: 'center' },
@@ -1490,21 +1530,12 @@ export const host = {
   i18n: i18nHost
 }
 
-const sessionTasksSdkCheck = sessionTasksHostCustody(host)
-
-export function sessionTasksSdkCurrent(): boolean {
-  return sessionTasksSdkCheck()
-}
-
 // -- react bridge -------------------------------------------------------------
 
 export type { DesktopSettingKey, DesktopSettingValues } from './settings'
-export * from './sidebar-sections'
 
 // -- ui: the design language --------------------------------------------------
 
-export * from './theme'
-export * from './ui-latency'
 export type { ViewportRect } from './viewport'
 /** THE whole Capabilities surface (Skills / Tools / MCP tabs, installed
  *  lists, full-skill detail pane, embedded hub picker with one-click
@@ -1566,12 +1597,12 @@ export { PALETTE_AREA, type PaletteContribution } from '@/app/command-palette/co
  *  over a raw `<Contribute area={WORKSPACE_PAGE_HEADER_AREA}>`, which nothing
  *  paints outside the workspace pane. */
 export { WorkspacePageHeaderControl } from '@/app/contrib/workspace-page-header'
-
 /** THE overdue test for a cron job's `next_run_at`: non-null once the stored slot
  *  sits past the scheduler grace and the job is expected to fire. Every surface
  *  that prints a next run switches its label on this (`t.cron.next` →
  *  `t.cron.overdueSince`) so a dead scheduler never reads as "Next: 7 hr ago". */
 export { nextRunOverdueMs } from '@/app/cron/job-state'
+
 /** Master-detail components for pane content; the overlay-bound Panel root is deliberately private. */
 export {
   PanelAction,
@@ -1591,7 +1622,6 @@ export {
   PanelRowMenu,
   PanelSectionLabel
 } from '@/app/overlays/panel'
-
 export {
   type ProfileGroupHeaderContribution,
   type ProfileGroupRoute,
@@ -1599,8 +1629,6 @@ export {
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
-  SIDEBAR_SECTIONS_AREA,
-  SIDEBAR_SECTIONS_TOP_AREA,
   type SidebarNavContribution,
   WORKSPACE_PAGE_HEADER_AREA
 } from '@/app/routes'
@@ -1660,18 +1688,11 @@ export { Wordmark } from '@/components/chat/wordmark'
  *  `width`/`height`. */
 export type { FloatingAnchor } from '@/components/pane-shell/tree/renderer/floating-rect'
 export { StatusDot, type StatusTone } from '@/components/status-dot'
+export { AgentMark } from '@/components/ui/agent-mark'
+export { AgentOrb } from '@/components/ui/agent-orb'
+export { AgentOrbPicker } from '@/components/ui/agent-orb-picker'
 export { Badge } from '@/components/ui/badge'
 export { Button } from '@/components/ui/button'
-/** Numbered card squares: the count inside an outline in a shared category colour (`red`, `pink`, `orange`,
- *  `green`, `amber`, `blue`, `grey`, `violet`, `unknown`, `outline`, `dashed`). Use `CardCountSquares` for a
- *  group with one tooltip, `CardCountSquare` for a single square inside your own button. */
-export {
-  CARD_COUNT_CATEGORIES,
-  type CardCountCategory,
-  type CardCountItem,
-  CardCountSquare,
-  CardCountSquares
-} from '@/components/ui/card-count-squares'
 export { Checkbox } from '@/components/ui/checkbox'
 export { Codicon } from '@/components/ui/codicon'
 /** THE color picker — swatch grid plus a clear row that means "back to the
@@ -1745,15 +1766,14 @@ export { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 export { Textarea } from '@/components/ui/textarea'
 export { Tip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 export type { GatewayEventListener } from '@/contrib/events'
+
+// -- contracts ----------------------------------------------------------------
 /** Mount-scoped contribution: while the rendering component is mounted, its
  *  children render in the target area's slot; unmount disposes it. Use for
  *  page-owned chrome (a page's titlebar control leaves with the page) —
  *  `ctx.register` stays the door for permanent contributions. Namespace the
  *  id with your plugin slug (`kanban:board-switcher`). */
 export { Contribute, type ContributeProps } from '@/contrib/react/contribute'
-
-// -- contracts ----------------------------------------------------------------
-
 /** Settings ▸ Plugins entries (`ctx.registerSettingsPage`); `pluginSettingsHref` deep-links one. */
 export { pluginSettingsHref, SETTINGS_PLUGINS_AREA } from '@/contrib/settings-pages'
 export type { Contribution } from '@/contrib/types'
@@ -1782,6 +1802,7 @@ export {
   type PluginLocaleBundles,
   type PluginMessages,
   type PluginMessageValue,
+  type PluginShellWording,
   type PluginTranslate,
   translateNow,
   useI18n,
@@ -1799,17 +1820,6 @@ export { CHAT_EMPTY_AREA, type ChatEmptyContribution, type ChatEmptyProps } from
  *  selection copy where an insecure origin has no Clipboard API. Never call
  *  `navigator.clipboard.writeText` directly. */
 export { writeClipboardText } from '@/lib/clipboard'
-/** Pure v1 work-observation projector (never reads clocks; pass epoch seconds). The same function the sidebar
- *  consumes, so a plugin classifies identical evidence identically. Feature-detect: older hosts lack it. */
-export {
-  executionIdentityKey,
-  type ExecutionObservation,
-  type ExecutionState,
-  type ObservationSourceClass,
-  projectExecutionObservation,
-  selectExecutionObservation,
-  summarizeExecutionObservations
-} from '@/lib/execution-observations'
 /** THE confirm flow for guarded model switches — when a gateway model-switch
  *  RPC answers `confirm_required` (data-policy / expensive-model guard),
  *  route it through this shared applier instead of forking a per-surface
@@ -1846,6 +1856,7 @@ export { catalogProviderMatches } from '@/lib/model-options'
  *  swatches share the deterministic palette's saturation/lightness, so a
  *  hand-picked color still sits with the generated ones; reach for them
  *  instead of literal hex, which can't follow the theme. */
+export { PORTAL_AGENT_MASKS, portalAgentSwatch } from '@/lib/portal-profile-color'
 export { PROFILE_SWATCHES, profileColor, profileColorSoft } from '@/lib/profile-color'
 /** The shared client itself, for invalidation OUTSIDE React (e.g. a
  *  `ctx.socket` frame invalidating a query). Inside components keep using
@@ -1855,7 +1866,6 @@ export { queryClient } from '@/lib/query-client'
 /** Compact labels for the reasoning levels exported from @hermes/shared, so a
  *  plugin surfacing a thinking depth uses the same spelling as the app. */
 export { reasoningEffortLabel } from '@/lib/reasoning-effort'
-
 /** The app's own gateway-readiness evaluation (setup.status +
  *  setup.runtime_check, reconciled) — pass `host.request`. Don't hand-roll
  *  readiness from raw RPC shapes. */
@@ -1883,13 +1893,10 @@ export {
 } from '@/lib/transcript-directives'
 export { cn } from '@/lib/utils'
 export { gatewayActivationEpoch, useGatewayActivationEpoch } from '@/store/gateway'
-/** `sessions.filter`: narrow the session list by CONTRIBUTING a predicate
- *  (`data: SessionFilterContribution` — `match(session)`, optional `label` and
- *  `onClear`). Every contribution is ANDed with core's own filters; a `match`
- *  that is not a function or throws counts as matching. `onClear` runs when
- *  the user resets the sidebar filters. `sessionHasOpenCards` is the same
- *  open-card test the row's card squares use. */
-export { SESSION_FILTER_AREA, type SessionFilterContribution, sessionHasOpenCards } from '@/store/session-filter'
+export {
+  defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
+} from '@/store/portal-agent-avatar'
+export { setProfileColor } from '@/store/profile'
 /** THE unread store behind `SessionStatusDot`'s emerald dot. A plugin that
  *  learns out-of-band that a session produced something the user hasn't seen
  *  (a roster poll's activity watermark, say) writes HERE rather than keeping
@@ -1903,42 +1910,51 @@ export { SESSION_FILTER_AREA, type SessionFilterContribution, sessionHasOpenCard
  *  is gone. Pass the owning profile — a hidden session has no row to read it
  *  from, and the persisted half is bucketed per profile. */
 export { ackStoredSessionId, forgetSessionUnread, markSessionUnreadFinished } from '@/store/session-unread'
+export { usePortalShell } from '@/store/shell-variant'
 /** `sidebarNav.prefs`: hide / re-order the sidebar's nav rows by CONTRIBUTING a
  *  preference (union of hides, `capabilities` never hidden; the first order
  *  in registry area order — lowest `order`, then registration — wins). A
  *  contribution, not a `host.sidebar` verb, so it is attributed and dropped
  *  on disable. */
 export { SIDEBAR_NAV_PREFS_AREA, type SidebarNavPrefsContribution } from '@/store/sidebar-nav'
-
-/** The sessions the sidebar would list for the active scope with every CORE
- *  filter applied (hidden gateways, automated, status / profile / PR /
- *  project filters) but WITHOUT any `sessions.filter` plugin contribution.
- *  Includes pinned rows; excludes cron and messaging-platform rows, which the
- *  sidebar lists separately. Empty until a ChatSidebar is mounted. */
-export function useSidebarSessions(): readonly SessionInfo[] {
-  return useStore($sidebarSessionsPrePlugin)
-}
-
-/** Actual committed sidebar row instances, including project-tree and expanded
- * Background rows. Collapsed/filtered rows are absent; duplicates retain their
- * qualified identity and mount lifetime. `stripe` is what core actually paints,
- * not merely what an outcome asks for (offline/local overrides may differ).
- * Read-only observation; must not drive `sessions.filter` (which changes mounts).
- * Not viewport telemetry: scrolling a row offscreen does not remove its home.
- */
-export function useRenderedSidebarSessions(): readonly RenderedSidebarSession[] {
-  return useStore($renderedSidebarSessions)
-}
-
-export type { RenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
-
+/** Live accent override — set a hex and the ACTIVE theme repaints with its
+ *  accent family re-seeded from it (see `retintTheme`); `null` restores the
+ *  authored palette. Deliberately not persisted: it is an authoring knob, not
+ *  a setting, so a plugin that sets it must clear it on dispose. */
+export { $accentOverride, setAccentOverride } from '@/themes/accent-override'
+/** OKLCH colour maths, for anything deriving a palette rather than hardcoding
+ *  one: perceptual conversion, the sRGB gamut boundary, and hue-stable
+ *  blending. `readableOn` is the SDK's public name for the desktop's ink pick
+ *  (`#161616` or `#ffffff`, whichever measures better on the background). */
+export {
+  hexToOklch,
+  hueDelta,
+  maxChroma,
+  mixOklab,
+  normalizeHex,
+  type Oklch,
+  oklchToHex,
+  oklchToSrgb255,
+  readableInk as readableOn
+} from '@/themes/color'
+/** The painted theme, its name, and the appearance it resolved to — plus
+ *  `setTheme` / `setMode` to change it from a component. */
+export { useTheme } from '@/themes/context'
+/** Switch the theme from outside React (a gateway event, a connection coming
+ *  up, any callback with no component around it). Returns false and leaves the
+ *  appearance alone when the name doesn't resolve, so it doubles as the "is
+ *  this theme installed?" check. */
+export { requestTheme } from '@/themes/request'
+export { retintTheme, themeHue } from '@/themes/retint'
+export type { DesktopTheme, DesktopThemeColors } from '@/themes/types'
+export { THEMES_AREA } from '@/themes/user-themes'
 export type { StatusResponse } from '@/types/hermes'
 /** Public SDK name for the shared gateway wire event; kept stable for plugins. */
 export type { GatewayEvent as RpcEvent } from '@hermes/shared'
 /** Bot Screen wire shapes, generated from `tui_gateway/contracts/display.py`. */
 export type { DisplayLease, DisplayObserveResult, DisplayStatus, DisplayThumbnailResult } from '@hermes/shared'
-/** `session.list` / `profiles.list` session rows, generated from `tui_gateway/contracts`. */
-export type { ProfileSessionPreview, SessionListRow } from '@hermes/shared'
+/** Profile creation and session rows, generated from `tui_gateway/contracts`. */
+export type { ProfilesCreateResult, ProfileSessionPreview, SessionListRow } from '@hermes/shared'
 /** THE compact-number formatter — every user-facing count/token figure goes
  *  through here (1230 → "1.2k", 1_500_000 → "1.5M"). Don't hand-roll `/1000`. */
 export { compactNumber } from '@hermes/shared'
@@ -1960,6 +1976,9 @@ export {
 /** WCAG contrast, from the sRGB primitives shared with the TUI (`null` for
  *  an unparseable colour, never a fake 0). */
 export { contrastRatio } from '@hermes/shared/color'
+/** THE profile-id grammar (`^[a-z0-9][a-z0-9_-]{0,63}$`, Python's PROFILE_ID_RE), so a plugin
+ *  that names a profile validates it exactly as the backend will. */
+export { PROFILE_ID_ARG_RE } from '@hermes/shared/profile-id'
 /** Subscribe a component to a `host.state` atom. */
 export { useStore as useValue } from '@nanostores/react'
 /** The app's data-fetching layer. Plugins share the ONE QueryClient mounted at

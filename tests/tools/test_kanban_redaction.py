@@ -31,11 +31,9 @@ def worker_env(monkeypatch, tmp_path):
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
-    from tests.tools.test_kanban_create_overlap import register_chat
-    chat = register_chat(home, "20261123_120000_worker_owner")
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker", session_id=chat)
+        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -78,19 +76,7 @@ def test_kanban_block_reason_scrubbed_jwt(worker_env):
         ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
         ".dozjgNryP4J3jVmNHl0w5N_5NjP1-iXkpHgcth826Iw"
     )
-    # An ownerless block is refused (agent_owned_block), so name the human ask.
-    out = kt._handle_block({
-        "reason": f"Bearer {jwt}",
-        "kind": "needs_input",
-        "human_request": {
-            "action": "Rotate the leaked token. Unblock = proceed; archive = drop it.",
-            "why_human": "Only the account owner can rotate it",
-            "interaction": "external",
-            "scope": "test token",
-            "evidence": "token appeared in a block reason",
-        },
-    })
-    assert "error" not in out, out
+    kt._handle_block({"reason": f"Bearer {jwt}"})
     conn = kbc.connect()
     try:
         run = kb.latest_run(conn, worker_env)
@@ -217,3 +203,72 @@ def test_kanban_create_secret_free_body_passthrough(worker_env):
         conn.close()
     assert task is not None
     assert task.body == body
+
+
+def test_kanban_complete_corrupting_metadata_stays_structured(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    response = json.loads(kt._handle_complete({
+        "summary": "done",
+        "metadata": {"headers": secret, "safe": "keep"},
+    }))
+    assert response["ok"] is True
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata["safe"] == "keep"
+    assert secret not in json.dumps(metadata)
+
+
+def test_kanban_request_review_corrupting_metadata_stays_structured(worker_env, monkeypatch):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    conn = connect()
+    try:
+        run = kb.latest_run(conn, worker_env)
+    finally:
+        conn.close()
+    assert run is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run.id))
+    response = json.loads(kt._handle_request_review({
+        "summary": "ready for review",
+        "metadata": {"headers": secret, "safe": "keep"},
+    }))
+    assert "error" not in response, response
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata is not None
+    assert metadata["safe"] == "keep"
+    assert secret not in json.dumps(metadata)
+
+
+def test_kanban_complete_list_held_secret_keeps_sibling_fields(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    response = json.loads(kt._handle_complete({
+        "summary": "done",
+        "metadata": {"commands_run": [secret, "ls"], "safe": "keep"},
+    }))
+    assert response["ok"] is True
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata["safe"] == "keep"
+    assert metadata["commands_run"][1] == "ls"
+    assert secret not in json.dumps(metadata)

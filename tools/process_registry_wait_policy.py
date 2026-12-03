@@ -104,9 +104,9 @@ def _caller_receives_completion(session) -> bool:
     suppressed unless handed off or ``delegation.surface_child_process_notifications`` is on). Fails
     closed: an unbound caller cannot prove ownership of a keyed process."""
     from gateway.session_context import get_session_env
-    from tools.environments.sandbox_scope import producer_fields
-    from tools.process_registry import ProcessRegistry
-    from tools.process_registry_notifications import should_surface_notification
+    from terminal_backends.hosted_scope import producer_fields
+    from terminal_backends.process_registry import ProcessRegistry
+    from agent.completion_notices.rendering import should_surface_notification
     caller_key = get_session_env("HERMES_SESSION_KEY", "")
     evt = {"type": "completion", "session_id": session.id, "session_key": session.session_key,
            "task_id": session.task_id, "owner_task_id": session.owner_task_id,
@@ -153,7 +153,7 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
     """Post-process one ``process_manage`` session action result (see module docstring)."""
     if not isinstance(result, dict) or not _enabled():
         return result
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     session = process_registry.get(session_id)
     if session is None:
         return result
@@ -187,22 +187,4 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
         result["timeout_note"] = clamp + note
     else:
         result["note"] = note
-    return result
-
-
-def with_masked_success_hint(result):
-    """*result* with the foreground terminal's masked-success ``hint`` when an exited-0
-    poll/wait/log shows a hidden failure (`| tail` over "command not found"). Advice only: the
-    exit code is unchanged (agent-dab059c232: a background `timeout ... | tail` reported exit 0
-    without ever running). Results with no output (write/submit/close) pass through."""
-    if not isinstance(result, dict) or result.get("exit_code") != 0 or "hint" in result:
-        return result
-    output = result.get("output") or result.get("output_preview")
-    if isinstance(output, str) and output:
-        try:
-            from tools.terminal_hints import annotate_masked_success
-            if note := annotate_masked_success(str(result.get("command") or ""), output):
-                result["hint"] = note
-        except Exception:
-            logger.debug("masked-success hint failed", exc_info=True)
     return result

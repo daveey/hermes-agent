@@ -51,11 +51,8 @@ def client(monkeypatch, profiles_on_disk):
     except ImportError:
         pytest.skip("fastapi/starlette not installed")
 
-    import hermes_state
     from hermes_cli.web_server import _SESSION_HEADER_NAME, _SESSION_TOKEN, app
-    from hermes_constants import get_hermes_home
 
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
     c = TestClient(app)
     c.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
@@ -69,31 +66,23 @@ def _seed_session(home, session_id, *, source, cwd=None, tokens=None, cost=None,
     ``tokens`` is an (input, output) pair; both it and ``cost`` are written
     straight to the row, the shape a finished turn leaves behind.
     """
-    import sqlite3
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    from hermes_state import SessionDB
-
-    db = SessionDB(db_path=home / "state.db")
-    try:
-        db.create_session(session_id, source=source, cwd=str(cwd) if cwd else None)
-        db.append_message(session_id=session_id, role="user", content="hi")
+    with open_persistence(profile_scope(home=home)) as db:
+        seed_session(db, session_id, source, cwd=str(cwd) if cwd else None)
+        seed_messages(db, session_id, {"role": "user", "content": "hi"})
         if pinned:
-            assert db.set_session_pinned(session_id, True)
-    finally:
-        db.close()
+            assert db.sessions.set_pinned(session_id, True)
 
-    if tokens is None and cost is None:
-        return
+        if tokens is None and cost is None:
+            return
 
-    conn = sqlite3.connect(home / "state.db")
-    try:
-        conn.execute(
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
             "UPDATE sessions SET input_tokens = ?, output_tokens = ?, estimated_cost_usd = ? WHERE id = ?",
             (*(tokens or (0, 0)), cost or 0.0, session_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+        ))
 
 
 def _seed_project(home, name, folder):
@@ -142,96 +131,7 @@ class TestSidebarScope:
         assert {row["profile"] for row in payload["messaging"]["sessions"]} == {"default", "worker"}
 
 
-class TestAutomatedSessions:
-    """[daveey] ``sessions.automated_sources`` stamps ``automated`` per profile on every sidebar
-    payload (recents/messaging slices, the unified list, the project tree); unset = all False."""
-
-    @pytest.fixture
-    def seeded(self, profiles_on_disk):
-        (profiles_on_disk["worker"] / "config.yaml").write_text(
-            "sessions:\n  automated_sources: ['*']\n", encoding="utf-8")
-        _seed_session(profiles_on_disk["worker"], "worker-chat", source="cli")
-        _seed_session(profiles_on_disk["worker"], "worker-slack", source="slack")
-        _seed_session(profiles_on_disk["default"], "default-chat", source="cli")
-        return profiles_on_disk
-
-    def test_sidebar_slices_flag_only_the_flagged_profile(self, client, seeded):
-        payload = client.get(
-            "/api/profiles/sessions/sidebar",
-            params={"recents_profile": "all", "recents_exclude": "slack", "messaging_exclude": "cli,cron"},
-        ).json()
-        recents = {r["id"]: r["automated"] for r in payload["recents"]["sessions"]}
-        messaging = {r["id"]: r["automated"] for r in payload["messaging"]["sessions"]}
-        assert recents == {"worker-chat": True, "default-chat": False}
-        assert messaging == {"worker-slack": True}
-
-    def test_unified_list_flags_rows(self, client, seeded):
-        rows = client.get("/api/profiles/sessions", params={"limit": 50}).json()["sessions"]
-        assert {r["id"]: r["automated"] for r in rows} == {
-            "worker-chat": True, "worker-slack": True, "default-chat": False}
-
-    def test_listed_source_only(self, client, profiles_on_disk):
-        (profiles_on_disk["worker"] / "config.yaml").write_text(
-            "sessions:\n  automated_sources: [slack]\n", encoding="utf-8")
-        _seed_session(profiles_on_disk["worker"], "worker-chat", source="cli")
-        _seed_session(profiles_on_disk["worker"], "worker-slack", source="slack")
-        rows = client.get("/api/profiles/sessions", params={"limit": 50}).json()["sessions"]
-        assert {r["id"]: r["automated"] for r in rows} == {"worker-chat": False, "worker-slack": True}
-
-    def test_project_tree_rows_flagged_per_profile(self, client, seeded):
-        payload = client.get("/api/profiles/projects/tree", params={"preview_limit": 50}).json()
-        assert payload["errors"] == []
-        rows = {s["id"]: s["automated"] for p in payload["projects"] for s in p.get("previewSessions") or []}
-        assert rows["worker-chat"] is True
-        assert rows["default-chat"] is False
-
-    def test_interactive_allowlist_flags_unlisted_sources_per_profile(self, client, profiles_on_disk):
-        # [daveey] worker allowlists desktop only; a new eval source there is automated while the
-        # default profile (no allowlist) keeps the same source visible.
-        (profiles_on_disk["worker"] / "config.yaml").write_text(
-            "sessions:\n  interactive_sources: [desktop]\n", encoding="utf-8")
-        _seed_session(profiles_on_disk["worker"], "worker-desk", source="desktop")
-        _seed_session(profiles_on_disk["worker"], "worker-eval", source="selfheal-replay")
-        _seed_session(profiles_on_disk["default"], "default-eval", source="selfheal-replay")
-        rows = client.get("/api/profiles/sessions", params={"limit": 50}).json()["sessions"]
-        assert {r["id"]: r["automated"] for r in rows} == {
-            "worker-desk": False, "worker-eval": True, "default-eval": False}
-        tree = client.get("/api/profiles/projects/tree", params={"preview_limit": 50}).json()
-        flags = {s["id"]: s["automated"] for p in tree["projects"] for s in p.get("previewSessions") or []}
-        assert flags["worker-eval"] is True and flags["worker-desk"] is False
-        assert flags["default-eval"] is False
-
-
-    def test_root_sidebar_profiles_hides_unlisted_profile(self, client, profiles_on_disk):
-        # [daveey] root sidebar_profiles: [default] -> the worker profile (no own policy) is
-        # automated on every payload; the default profile stays visible.
-        (profiles_on_disk["default"] / "config.yaml").write_text(
-            "sessions:\n  sidebar_profiles: [default]\n", encoding="utf-8")
-        _seed_session(profiles_on_disk["worker"], "worker-cli", source="cli")
-        _seed_session(profiles_on_disk["default"], "default-cli", source="cli")
-        rows = client.get("/api/profiles/sessions", params={"limit": 50}).json()["sessions"]
-        assert {r["id"]: r["automated"] for r in rows} == {"worker-cli": True, "default-cli": False}
-        one = client.get("/api/sessions", params={"profile": "worker", "limit": 5}).json()
-        assert {r["id"]: r["automated"] for r in one["sessions"]} == {"worker-cli": True}
-
 class TestCrossProfileProjectTree:
-
-    def test_profile_sidebar_exclude_sources_hides_its_machine_sessions(self, client, profiles_on_disk):
-        # A machine profile (an api_server backing another app) declares its traffic out of the
-        # sidebar; the list applies to that profile's own rows only.
-        (profiles_on_disk["worker"] / "config.yaml").write_text(
-            "sessions:\n  sidebar_exclude_sources: [api_server]\n", encoding="utf-8")
-        _seed_session(profiles_on_disk["worker"], "worker-api", source="api_server")
-        _seed_session(profiles_on_disk["worker"], "worker-chat", source="cli")
-        _seed_session(profiles_on_disk["default"], "default-api", source="api_server")
-
-        payload = client.get("/api/profiles/projects/tree", params={"preview_limit": 50}).json()
-
-        assert payload["errors"] == []
-        ids = set(payload["scoped_session_ids"]) | {
-            s["id"] for p in payload["projects"] for s in p.get("previewSessions") or []}
-        assert "worker-api" not in ids
-        assert {"worker-chat", "default-api"} <= ids
 
     def test_one_folder_worked_in_by_two_profiles_is_one_project(self, client, profiles_on_disk, tmp_path):
         # A folder is a folder no matter who opened it. Two profiles working the
@@ -285,6 +185,8 @@ class TestCrossProfileProjectTree:
         assert payload["recents"]["profiles_usage"]["worker"] == {
             "cost_usd": pytest.approx(4.5),
             "tokens": 45,
+            # The profile's chats, not the one row the window asked for.
+            "sessions": 3,
         }
 
     def test_home_is_one_bucket_across_profiles(self, client, profiles_on_disk):
@@ -393,16 +295,14 @@ class TestSidebarShowSubagents:
 
     @staticmethod
     def _seed_subagent(home, parent_id, child_id):
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_messages, seed_session
 
         _seed_session(home, parent_id, source="desktop")
-        db = SessionDB(db_path=home / "state.db")
-        try:
-            db.create_session(child_id, source="subagent", parent_session_id=parent_id,
-                              model_config={"_delegate_from": parent_id})
-            db.append_message(session_id=child_id, role="user", content="audit billing")
-        finally:
-            db.close()
+        with open_persistence(profile_scope(home=home)) as db:
+            seed_session(db, child_id, "subagent", parent_session_id=parent_id,
+                         model_config={"_delegate_from": parent_id})
+            seed_messages(db, child_id, {"role": "user", "content": "audit billing"})
 
     def test_recents_list_subagent_runs_only_for_the_profile_that_opted_in(self, client, profiles_on_disk):
         (profiles_on_disk["worker"] / "config.yaml").write_text("sessions:\n  show_subagents: true\n")
@@ -420,129 +320,55 @@ class TestSidebarShowSubagents:
         assert _slice_ids(payload, "messaging") == set()
 
 
-class TestProjectTreeCli:
-    """[daveey] ``hermes project tree``: each profile's own tree, unmerged, for the hub collector."""
+class TestSidebarSyntheticSourceFiltering:
+    """Synthetic probes, tests, scratch runs, and ad-hoc ``--source`` labels must never leak into sidebar slices or Home."""
 
-    def _tree(self, capsys):
-        import argparse
-        import json
+    def test_sidebar_and_projects_tree_exclude_synthetic_sources(self, client, profiles_on_disk):
+        default_home = profiles_on_disk["default"]
+        worker_home = profiles_on_disk["worker"]
 
-        from hermes_cli import projects_cmd
+        _seed_session(default_home, "real-desktop", source="desktop")
+        _seed_session(default_home, "real-local", source="local")
+        _seed_session(default_home, "real-cron", source="cron")
+        _seed_session(default_home, "real-slack", source="slack")
 
-        parser = argparse.ArgumentParser()
-        projects_cmd.build_parser(parser.add_subparsers(dest="command"))
-        assert projects_cmd.projects_command(parser.parse_args(["project", "tree"])) == 0
-        return {p["profile"]: p for p in json.loads(capsys.readouterr().out)["profiles"]}
+        synthetic_sources = (
+            "askeve-review-probe",
+            "test",
+            "scratch",
+            "tool",
+            "oneshot",
+            "kanban",
+            "acp",
+            "subagent",
+            "custom-probe-xyz",
+        )
+        for src in synthetic_sources:
+            _seed_session(worker_home, f"synth-{src}", source=src)
 
-    def test_each_profile_reports_its_own_nodes_without_merging(self, client, profiles_on_disk, tmp_path, capsys):
-        shared = tmp_path / "repos" / "shared"
-        shared.mkdir(parents=True)
-        ids = {}
-        for name, home in profiles_on_disk.items():
-            _seed_session(home, f"{name}-chat", source="cli", cwd=shared)
-            ids[name] = _seed_project(home, "Shared", shared)
+        sidebar = client.get(
+            "/api/profiles/sessions/sidebar",
+            params={
+                "recents_profile": "all",
+                "recents_exclude": "acp,cron,kanban,oneshot,subagent,tool,slack",
+                "messaging_exclude": "cron,cli,desktop,local",
+            },
+        ).json()
 
-        tree = self._tree(capsys)
-        merged = client.get("/api/profiles/projects/tree").json()
+        assert sidebar["errors"] == []
+        assert _slice_ids(sidebar, "recents") == {"real-desktop", "real-local"}
+        assert _slice_ids(sidebar, "cron") == {"real-cron"}
+        assert _slice_ids(sidebar, "messaging") == {"real-slack"}
 
-        assert set(tree) == {"default", "worker"}
-        for name in ("default", "worker"):
-            assert tree[name]["ok"] is True
-            node = next(n for n in tree[name]["nodes"] if n["id"].startswith("p_"))
-            assert node["id"] == ids[name] and node["label"] == "Shared"
-            assert node["sessionIds"] == [f"{name}-chat"] and node["previewIds"] == [f"{name}-chat"]
-            assert "previewSessions" not in node
-        # The route merges the same two per-profile nodes into one group.
-        declared = [p for p in merged["projects"] if not p["isNoProject"]]
-        assert len(declared) == 1 and declared[0]["sessionCount"] == 2
+        # Caller exclusions still narrow on top of the interactive allowlist.
+        narrowed = client.get(
+            "/api/profiles/sessions/sidebar",
+            params={"recents_profile": "all", "recents_exclude": "local"},
+        ).json()
+        assert _slice_ids(narrowed, "recents") == {"real-desktop"}
 
-    def test_tree_is_read_only(self, profiles_on_disk, tmp_path, capsys):
-        folder = tmp_path / "repo"
-        folder.mkdir()
-        home = profiles_on_disk["default"]
-        _seed_session(home, "chat", source="cli", cwd=folder)
-        _seed_project(home, "Repo", folder)
-        before = {f: (home / f).read_bytes() for f in ("state.db", "projects.db")}
-        self._tree(capsys)
-        assert {f: (home / f).read_bytes() for f in before} == before
-
-    def test_unreadable_profile_is_not_ok(self, profiles_on_disk, capsys):
-        (profiles_on_disk["worker"] / "state.db").write_bytes(b"not a database" * 100)
-        tree = self._tree(capsys)
-        assert tree["worker"]["ok"] is False and tree["worker"]["nodes"] == []
-        assert tree["default"]["ok"] is True
-
-
-def test_sidebar_slices_share_one_kanban_read(client, profiles_on_disk, monkeypatch):
-    """[daveey] The three slices stamp from one read of the kanban counts and waiting sources (a board write between
-    slices made each one recompute everything), and stamp what an unscoped annotation of the same rows stamps."""
-    from hermes_cli import kanban_session_activity as ksa
-
-    home = profiles_on_disk["default"]
-    _seed_session(home, "s_recent", source="cli")
-    _seed_session(home, "s_cron", source="cron")
-    _seed_session(home, "s_tg", source="telegram")
-    calls = {"counts": 0, "extra": 0}
-    real = ksa._all_counts
-
-    def counts(**kw):
-        calls["counts"] += 1
-        with ksa._cache_lock:
-            ksa._cache = None  # every unscoped call would recompute
-        return real(**kw)
-
-    def extra():
-        calls["extra"] += 1
-        return {sid: {f"t_{sid}"} for sid in ("s_recent", "s_cron", "s_tg")}
-
-    monkeypatch.setattr(ksa, "_all_counts", counts)
-    monkeypatch.setattr(ksa, "_extra_waiting", extra)
-    payload = client.get("/api/profiles/sessions/sidebar").json()
-    assert calls == {"counts": 1, "extra": 1}
-    for name, sid in (("recents", "s_recent"), ("cron", "s_cron"), ("messaging", "s_tg")):
-        row = next(r for r in payload[name]["sessions"] if r["id"] == sid)
-        alone = ksa.annotate_kanban_activity([{"id": sid}])[0]
-        assert row["kanban_waiting_on"] == alone["kanban_waiting_on"] == [f"t_{sid}"]
-        assert row["kanban_active"] == alone["kanban_active"] == 1
-
-
-def test_sidebar_and_projects_tree_exclude_synthetic_sources_without_config(client, profiles_on_disk):
-    """Synthetic probe/test/scratch/tool/peer-mail/mr-preflight sources must stay out of
-    sidebar recents, messaging, and projects tree even with empty default config."""
-    home = profiles_on_disk["default"]
-    for sid, source in (
-        ("real-desktop", "desktop"),
-        ("real-local", "local"),
-        ("real-tg", "telegram"),
-        ("real-cron", "cron"),
-        ("syn-probe", "askeve-review-probe"),
-        ("syn-test", "test"),
-        ("syn-scratch", "scratch"),
-        ("syn-tool", "tool"),
-        ("syn-mail", "peer-mail"),
-        ("syn-preflight", "mr-preflight"),
-        ("syn-dispatch", "upkeep-dispatch"),
-        ("syn-orphan-sub", "subagent"),
-        ("syn-acp", "acp"),
-        ("syn-custom-probe", "custom-probe"),
-    ):
-        _seed_session(home, sid, source=source)
-
-    sidebar = client.get("/api/profiles/sessions/sidebar", params={"recents_profile": "default"}).json()
-    assert sidebar["errors"] == []
-    assert {r["id"]: r["automated"] for r in sidebar["recents"]["sessions"]} == {
-        "real-desktop": False,
-        "real-local": False,
-    }
-    assert {r["id"]: r["automated"] for r in sidebar["messaging"]["sessions"]} == {"real-tg": False}
-    assert {r["id"]: r["automated"] for r in sidebar["cron"]["sessions"]} == {"real-cron": False}
-
-    tree = client.get("/api/profiles/projects/tree", params={"preview_limit": 50}).json()
-    assert tree["errors"] == []
-    tree_ids = set(tree["scoped_session_ids"])
-    assert {"real-desktop", "real-local"} <= tree_ids
-    for synthetic_id in (
-        "syn-probe", "syn-test", "syn-scratch", "syn-tool", "syn-mail",
-        "syn-preflight", "syn-dispatch", "syn-orphan-sub", "syn-acp", "syn-custom-probe",
-    ):
-        assert synthetic_id not in tree_ids
+        tree = client.get("/api/profiles/projects/tree", params={"profile": "all"}).json()
+        assert tree["errors"] == []
+        assert set(tree["scoped_session_ids"]) == {"real-desktop", "real-local"}
+        home = next(p for p in tree["projects"] if p.get("isNoProject"))
+        assert {s["id"] for s in home["previewSessions"]} == {"real-desktop", "real-local"}

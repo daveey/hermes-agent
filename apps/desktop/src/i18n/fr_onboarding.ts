@@ -1,14 +1,6 @@
 import type { TranslationOverrides } from './define-locale'
 
 export const frOnboarding: TranslationOverrides['onboarding'] = {
-  exhaustedProvider: 'Fournisseur',
-  exhaustedTitle: (provider: string) => `Capacité de ${provider} épuisée`,
-  exhaustedBody:
-    'Vos comptes sont connectés, mais aucun ne peut traiter cette demande pour le moment. Choisissez un autre modèle pour cette conversation ou ajoutez un compte.',
-  exhaustedReset: (time: string) => `Réinitialisation prévue : ${time}`,
-  exhaustedResetUnknown: 'Le fournisseur n’a pas indiqué d’heure de réinitialisation.',
-  exhaustedChooseModel: 'Choisir un modèle pour cette conversation',
-  exhaustedAddAccount: 'Ajouter un compte',
   headerTitle: 'Configurons Hermes Agent pour vous',
   headerDesc:
     'Connectez un fournisseur de modèles pour commencer à discuter. La plupart des options nécessitent un clic.',
@@ -93,6 +85,8 @@ export const frOnboarding: TranslationOverrides['onboarding'] = {
   waitingAuthorize: 'En attente de votre autorisation...',
   externalPending: provider =>
     `${provider} se connecte via sa propre CLI. Exécutez cette commande dans un terminal, puis revenez et choisissez « Je me suis connecté » :`,
+  qwenOAuthDiscontinued:
+    'La connexion OAuth de Qwen a été abandonnée. Exécutez cette commande dans un terminal, choisissez un fournisseur Qwen avec clé API, puis revenez et choisissez « Je me suis connecté » :',
   signedIn: 'Je me suis connecté',
   deviceCodeOpened: provider => `Nous avons ouvert ${provider} dans votre navigateur. Entrez ce code là-bas :`,
   reopenVerification: 'Rouvrir la page de vérification',
@@ -104,6 +98,5 @@ export const frOnboarding: TranslationOverrides['onboarding'] = {
   price: (input, output) => `${input} entrant / ${output} sortant par Mtok`,
   change: 'Modifier',
   startChatting: 'Commencer',
-  defaultChangeNote: model => `« Commencer » définit ${model} comme modèle par défaut pour les nouvelles conversations.`,
   docs: provider => `Documentation ${provider}`
 }

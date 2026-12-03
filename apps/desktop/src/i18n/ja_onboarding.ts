@@ -1,14 +1,6 @@
 import type { TranslationOverrides } from './define-locale'
 
 export const jaOnboarding: TranslationOverrides['onboarding'] = {
-  exhaustedProvider: 'プロバイダー',
-  exhaustedTitle: (provider: string) => `${provider} の利用上限に達しました`,
-  exhaustedBody:
-    'アカウントは接続されていますが、現在このリクエストを処理できるものがありません。このチャットで別のモデルを選択するか、アカウントを追加してください。',
-  exhaustedReset: (time: string) => `リセット予定: ${time}`,
-  exhaustedResetUnknown: 'プロバイダーはリセット時刻を通知していません。',
-  exhaustedChooseModel: 'このチャットのモデルを選択',
-  exhaustedAddAccount: 'アカウントを追加',
   headerTitle: 'Hermes Agent のセットアップをしましょう',
   headerDesc: 'チャットを始めるにはモデルプロバイダーを接続してください。ほとんどのオプションはワンクリックです。',
   preparingInstall: 'Hermes はインストールを完了中です。初回実行では通常 1 分以内に完了します。',
@@ -75,6 +67,8 @@ export const jaOnboarding: TranslationOverrides['onboarding'] = {
   waitingAuthorize: '承認を待っています...',
   externalPending: provider =>
     `${provider} は独自の CLI からサインインします。ターミナルでこのコマンドを実行してから、戻って「サインインしました」を選択してください:`,
+  qwenOAuthDiscontinued:
+    'Qwen OAuth サインインは提供終了しました。ターミナルでこのコマンドを実行し、API キーを使う Qwen プロバイダーを選んでから、戻って「サインインしました」を選択してください:',
   signedIn: 'サインインしました',
   deviceCodeOpened: provider => `${provider} をブラウザーで開きました。そこにこのコードを入力してください:`,
   reopenVerification: '確認ページを再度開く',
@@ -86,6 +80,5 @@ export const jaOnboarding: TranslationOverrides['onboarding'] = {
   price: (input, output) => `${input} 入力 / ${output} 出力 per Mtok`,
   change: '変更',
   startChatting: '始める',
-  defaultChangeNote: model => `「始める」を押すと、${model} が新しいチャットの既定モデルになります。`,
   docs: provider => `${provider} ドキュメント`
 }

@@ -72,14 +72,6 @@ A small, deterministic Electron suite that guards three issue classes end to end
   enough profiles to condense the sidebar rail; the profile menu lists the
   ACTIVE gateway's default (checked, home glyph) on both sides of a switch
   (#106017, #131632).
-- **Kanban model requirement** — `kanban-model-requirement.spec.ts`: the New
-  task form and the task drawer's Model row offer only the profile default and
-  `class:*`; the created card stores the class with the `auto` provider, the
-  drawer clears it, and a card seeded with a pre-rule concrete model reads as
-  the profile default and is replaced by the chosen class (read from the
-  sandbox board's database). Both cards stay unassigned in Triage and the test
-  ends on zero run rows: every Desktop write nudges `POST /dispatch`, which
-  ignores `kanban.dispatch_in_gateway`.
 - **Transcript images** — `transcript-image-frame.spec.ts`: a portrait image
   reply, reloaded so it mounts cold in its reserved 4:3 frame, scales into the
   frame instead of painting over the text below it (#154409).
@@ -89,16 +81,6 @@ A small, deterministic Electron suite that guards three issue classes end to end
   runs this checkout's Python backend, so it proves the packaged shell and
   renderer, not a bundled runtime. Skipped without a build unless
   `HERMES_E2E_REQUIRE_PACKAGED=1`.
-- **Main-pane strip layout** — `main-pane-top-layout.spec.ts`: the lane's one
-  Chromium spec (no Electron, no backend). It serves
-  `e2e/fixtures/main-pane-top-layout.html` from an in-process Vite server; the
-  fixture mounts the production shell, layout tree and CSS with fake pane
-  contents. It measures real rectangles with the `workspace.mainTop`
-  contribution absent, visible and rendering nothing: the sidebar and the side
-  zone keep their top edge and height, the strip is exactly as wide as the main
-  zone, an empty or null contribution takes zero height, no window-wide band is
-  reserved, and with the sidebar hidden the strip stays below the main zone's
-  titlebar band.
 
 Known open bugs (`known.ts`): a scenario that reproduces an OPEN issue keeps
 its correct assertion as the test's LAST assertion via `expectNoSymptom`. When

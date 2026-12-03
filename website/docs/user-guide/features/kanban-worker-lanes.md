@@ -9,25 +9,6 @@ This page is the contract. It exists for two audiences:
 
 If you're writing the worker code itself — the agent that runs *inside* a lane — the kanban lifecycle and reference details are injected into the worker's system prompt automatically (the `KANBAN_GUIDANCE` block in [`agent/prompt_builder.py`](https://github.com/NousResearch/hermes-agent/blob/main/agent/prompt_builder.py)).
 
-## Project-lane classification (fork)
-
-Project lanes (`kanban.admission.lanes`) are separate from executor profiles below.
-Each lane's `match` accepts OR-ed `creators`, `key_prefixes`, `repos`, `self_work`,
-`skills` (exact pinned skill names), and `title_patterns` (case-insensitive regular
-expressions over the title only). Repos match a basename, an optional `.git` suffix,
-or the repository immediately before `/.worktrees/`; arbitrary ancestor directories
-and mentions in the body do not count. Explicit user lane choices still win.
-
-Use `hermes kanban lanes reclassify --json` to preview new rule matches for open
-cards in the default lane whose latest assignment was unclassified or inherited.
-`--apply` repairs those labels with an audited `source=rule` assignment. It does not
-change priorities, lifecycle, claims, existing admission or holds, including containment;
-it never admits a held card. Manual/planner assignments, previous rule assignments,
-and completed/archived history are left alone. Run it on each owning board, not a
-read-only fleet replica. Usage is charged by the current card label, so repaired
-open cards also move their trailing-window run-hours; terminal history does not.
-Deploy matcher support before publishing policy keys to older clients.
-
 ## The hierarchy
 
 ```text
@@ -46,80 +27,6 @@ To be a kanban worker lane, an integration must provide three things:
 ### 1. An assignee string
 
 The dispatcher matches `task.assignee` against either a Hermes profile name (the default lane shape) or a registered non-spawnable identifier (the plugin lane shape — see [Adding an external CLI worker lane](#adding-an-external-cli-worker-lane) below). Tasks whose assignee doesn't resolve are left on `ready` with a `skipped_nonspawnable` event so a board operator can fix them; they are not silently dropped or executed by an arbitrary fallback.
-
-### Capability preflight and assignment repair
-
-Cards can declare `requires: [terminal, file, git, host_repo, kanban]` (any subset).
-The CLI accepts repeated `--requires` flags; the create tool and dashboard API accept
-an array. The stored requirements travel through decomposition and later assignment,
-including review handoffs. Agent create calls that omit the assignee use their own
-profile; a human CLI or dashboard may still create an unassigned draft.
-
-Preflight reads the assignee's actual CLI toolsets and profile-scoped terminal backend.
-A `dir` workspace implies `terminal`, `file`, and `host_repo`; a `worktree` additionally
-implies `git`. Explicit requirements augment these checks, never disable them.
-`git` means configured terminal access, not a successful binary or credential probe.
-`host_repo` means a local backend; remote/container mounts are not inferred from paths.
-Unknown or unreadable profiles fail closed for constrained tasks. Unconstrained scratch
-cards keep legacy behavior. Skills have no name-based capability contract: put their
-prerequisites in `requires`, rather than relying on skill-name heuristics. A pinned skill's
-structured `metadata.hermes.requires_toolsets` / `requires_tools` (the fields that already gate
-its visibility) do count: `terminal`, `file` and `kanban` toolsets, or a tool those toolsets own,
-are added to the card's requirements, even to an explicit `[]`.
-
-#### Attested SSH access on the worker pool (fork)
-
-The Board and core support exactly `ssh:mini` and `ssh:mbp`, mapped respectively to
-operator-owned `capability:ssh-mini` and `capability:ssh-mbp` registry labels. Deploy
-Board support before enabling these declarations in core. Other SSH spellings are not
-supported by Board pool selection. Preserve the exact `requires` list during a pool move;
-removing access requirements is not an assignment repair.
-
-These labels attest that access was granted, not that an SSH connection currently works.
-They do not install credentials or grant new permissions. On revocation or broken access,
-remove the corresponding operator registry label; selection and claim recheck it. Existing
-registry/heartbeat and metrics freshness checks remain mandatory for execution. Labels
-have no separate credential-expiry timestamp, and the registry read and claim transaction
-are not atomic with a concurrent label removal. A scoped pickup alarm may queue a listed
-card away from a held worker without lifting that hold; structural queue admission is not
-proof that a fresh, eligible worker has claimed it.
-
-#### Declaring requirements (`kanban.require_capability_declaration`)
-
-With `kanban.require_capability_declaration: true` (fork setting; default `false`; read from the
-active profile or the board home's `config.yaml`, so other profiles' workers follow the board), an
-agent-created card must say what it needs. That covers the `kanban_create` tool (in a chat or a
-worker), `hermes kanban create` run from an agent's terminal/execute_code or a worker, and the
-decomposer's children. If `requires` is omitted and nothing structured implies a profile
-capability (no `dir`/`worktree` workspace or project with a repo path, no capability-bearing pinned skill), the
-create is refused before anything is written. The tool returns `code: requires_declaration_missing`
-and `created: false`; the CLI exits 2 with the same code. Re-issue the call with an explicit list,
-or `requires: []` (CLI `--no-requires`) for capability-free work. The decomposer is re-asked once with
-the error, and its fan-out stays atomic. A missing declaration is never a human block. Interactive
-human CLI use, the dashboard, courier (cross-gateway) envelopes and kernel-made cards keep the
-legacy behavior. Cards stored before the setting are not migrated or redispatched. Reassigning
-one re-runs the preflight against its stored requirements and pinned skills.
-
-A mismatched create or reassignment fails before mutation; the create tool returns
-`code: assignee_capability_mismatch` with the missing capabilities. Fix the target
-profile or choose a compatible one; do not ask a human to supply credentials for
-what is actually a worker-tool mismatch.
-
-Use `kanban_block(kind="assignment", reason="Wrong worker")` when another agent can
-perform the work but this worker's tools/backend cannot. The kernel selects a compatible
-`kanban.orchestrator_profile`, then the creating profile as fallback; it must have both
-the original requirements and Kanban tools. It atomically reassigns the original,
-creates one ready assignment-verification card for that supervisor, and dependency-gates
-the original until verification completes. Completion rechecks policy drift. There is
-no recursive repair chain: unavailable/exhausted routing fails without ending the run
-or parking an invisible blocked card. The caller must resolve the existing assignment
-or identify the concrete external blocker, rather than claim the handoff succeeded.
-
-Legacy `kind="capability"` calls are reclassified only when a narrow worker-mismatch
-reason and the actual profile policy both prove the mismatch. Audit events preserve
-`requested_kind` and `rekind_reason`. Credentials, sign-in, payment, and human policy
-requests stay human-visible, even when mistakenly labeled assignment. Assignment waits
-are agent work, not human-blocked counts; time waits retain their scheduled behavior.
 
 ### 2. A spawn mechanism
 

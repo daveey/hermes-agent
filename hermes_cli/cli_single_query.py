@@ -50,14 +50,12 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
-def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None, turn_results=None) -> dict | None:
+def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:
     """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
 
     ``run_turn`` defaults to the bare ``-Q`` turn (final answer only). The ``-q`` worker path
     passes ``cli.chat`` so every follow-up turn keeps the tool activity feed that the Kanban
     worker log is made of. The caller swallows all errors: a broken loop must never wedge a worker.
-    Returns the loop's result (``failed`` = exit non-zero), None when no loop ran; the default
-    ``-Q`` turn appends each follow-up turn's raw result to ``turn_results``.
     """
     from cli import _int_or, _sync_cli_session_id_from_agent
     task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
@@ -84,8 +82,6 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _quiet_turn(prompt: str) -> dict:
         result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
-        if turn_results is not None:
-            turn_results.append(result)
         _sync_cli_session_id_from_agent(cli)
         resp = result.get("final_response", "") if isinstance(result, dict) else str(result)
         if resp:
@@ -104,23 +100,17 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _block(reason: str) -> None:
         with _kbc.connect_closing() as c:
-            from hermes_cli.kanban_goal_recovery import goal_block_kwargs
-            _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id, **goal_block_kwargs(reason))
+            _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id)
 
-    def _unachievable(reason: str) -> bool:
-        from hermes_cli.kanban_goal_recovery import park
-        with _kbc.connect_closing() as c:
-            return park(c, task, reason, expected_run_id=worker_run_id)
-
-    return _run_loop(
+    _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,
-        task_status_fn=_task_status, block_fn=_block, unachievable_fn=_unachievable,
+        task_status_fn=_task_status, block_fn=_block,
         max_turns=task.goal_max_turns or _DEF_TURNS, first_response=first_response or "",
         log=log or (lambda m: logger.info("%s", m)),
     )
 
 
-def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> dict | None:
+def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
     """``-q`` worker variant: follow-up turns go through ``cli.chat`` (tool feed stays on stdout,
     which is the Kanban worker log) and judge verdicts are printed there too, so a goal_mode card's
     log reads like any other worker's instead of staying blank until the final answer."""
@@ -130,7 +120,7 @@ def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> dict | No
         logger.info("%s", msg)
         print(msg, flush=True)
 
-    return _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
+    _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
 
 
 def _sync_cli_session_id_from_agent(cli) -> None:
@@ -323,17 +313,10 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     # reports "running" and a continue verdict would re-enter the model under an
     # authority this process can no longer prove (round-3 finding).
     if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _exit_code == 0:
-        _goal_turns: list = []
         try:
-            _goal_loop = _run_kanban_goal_loop_q(cli, response, turn_results=_goal_turns)
+            _run_kanban_goal_loop_q(cli, response)
         except Exception as _goal_exc:
             logger.debug("kanban goal loop failed: %s", _goal_exc)
-        else:
-            # [daveey] A broken loop exits non-zero (a failed follow-up turn keeps its own provider
-            # exit); a worker that parked itself or a dispatcher-owned status stays 0.
-            from hermes_cli.goals import kanban_goal_loop_turn_result
-            _last_turn = _goal_turns[-1] if _goal_turns else result
-            _exit_code = _single_query_exit_code(kanban_goal_loop_turn_result(_last_turn, _goal_loop)) or _exit_code
 
     if emitter is None:
         print(f"\nsession_id: {cli.session_id}", file=sys.stderr)
@@ -393,6 +376,9 @@ def _collect_kanban_task_images(single_query_images):
     _kanban_task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
     if not _kanban_task_id:
         return single_query_image_urls
+    from hermes_cli.kanban_aurora_tools import aurora_tools_enabled
+    if aurora_tools_enabled():
+        return single_query_image_urls
     try:
         from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
@@ -428,7 +414,7 @@ def _install_single_query_signal_handlers(cli):
     def _kill_foreground_and_exit(*_):
         # The worker's command runs in its own process group: SIGKILL it or it outlives os._exit.
         with suppress(Exception):
-            from tools.environments.base import kill_live_foreground_processes
+            from terminal_backends.environment import kill_live_foreground_processes
             kill_live_foreground_processes(now=True)
         os._exit(0)
 
@@ -595,19 +581,16 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         # interrupt, terminal settlement) — must reach the shared exit path below with zero
         # further model entry, because goal_run_status() checks run identity only and would
         # otherwise continue under an authority this process can no longer prove.
-        _goal_loop = None
         if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _single_query_exit_code(cli._last_turn_result) == 0:
             try:
-                _goal_loop = _run_kanban_goal_loop_chat(cli, response or "")
+                _run_kanban_goal_loop_chat(cli, response or "")
             except Exception as _goal_exc:
                 logger.debug("kanban goal loop failed: %s", _goal_exc)
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.
-        # [daveey] A broken goal loop exits non-zero; a parked or dispatcher-owned stop stays 0.
-        from hermes_cli.goals import kanban_goal_loop_turn_result
         exit_single_query(_single_query_exit_code(
-            kanban_goal_loop_turn_result(cli._last_turn_result, _goal_loop),
+            cli._last_turn_result,
             credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
             credentials_terminal=getattr(cli, "_credentials_terminal", False)))
     finally:

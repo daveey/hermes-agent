@@ -35,7 +35,6 @@ export const zhHantAssistant = {
     thread: {
       loadingSession: '正在載入工作階段',
       showEarlier: '顯示較早的訊息',
-      modelThinking: '模型正在思考 — 尚未收到推理內容',
       loadingResponse: 'Hermes 正在載入回覆',
       resumeWhenBackgroundDone: count =>
         count === 1 ? '背景工作完成後將自動繼續' : `${count} 個背景工作完成後將自動繼續`,
@@ -224,7 +223,7 @@ export const zhHantAssistant = {
         },
         usage_window: {
           title: '包含用量已用完',
-          body: '你的方案包含的用量已用完，將在重設後恢復。在 /topup 中新增額度即可繼續。'
+          body: '你的方案包含的用量已用完，將在重設後恢復。在 /billing topup 中新增額度即可繼續。'
         },
         workspace_unavailable: {
           title: '此聊天的資料夾已不存在',
@@ -239,10 +238,6 @@ export const zhHantAssistant = {
           body: '本機模型伺服器尚未執行：它可能仍在啟動中。請稍後重試，或切換到其他模型。',
           bodyNoRetry:
             '本機模型伺服器已關閉。請在 Hermes 桌面應用程式或終端機中的 `hermes model` 啟動它，或切換到其他模型。'
-        },
-        route_refused: {
-          title: '此聊天的模型無法使用',
-          body: '此聊天固定使用的模型目前無法接受請求，因此你的訊息未送出。請選擇其他模型，或在其恢復後重新傳送。'
         }
       },
       errorLayers: {
@@ -266,13 +261,8 @@ export const zhHantAssistant = {
       errorRetryScheduled: (time, wait) => `將於 ${time} 重試 — 還剩 ${wait}`,
       errorRetryScheduledCancel: '取消',
       errorStartNewSession: '開始新工作階段',
-      errorTakeOver: '在此接手',
-      errorTakeOverUnconfirmed: '另一個視窗未確認，可能仍在收尾。',
-      errorTakeOverFailed: '無法接手此對話',
       errorSwitchProvider: '切換服務商',
       errorSignInAgain: provider => `重新登入 ${provider}`,
-      errorSessionOwnedElsewhere: (surface, host, age) =>
-        `此對話已在 ${host} 上的 Hermes ${surface} 中開啟${age ? `（${age} 前）` : ''}。請在那裡繼續，或在此接管，或開始新對話。`,
       errorOauthExpired: provider => `你的 ${provider} 登入已過期或被撤銷。請重新登入以繼續聊天。`,
       errorOpenLogs: '開啟日誌',
       errorOpenLogsFailed: '無法開啟日誌資料夾',
@@ -313,7 +303,26 @@ export const zhHantAssistant = {
       alwaysTitle: '一律允許此指令？',
       alwaysDescription: pattern =>
         `這會將「${pattern}」模式加入永久允許清單（~/.hermes/config.yaml）。Hermes 對類似指令將不再詢問，包括目前工作階段和未來工作階段。`,
-      alwaysAllow: '一律允許'
+      alwaysAllow: '一律允許',
+      deny: '拒絕',
+      allow: '允許',
+      allowHint: '直到關閉沙箱',
+      denyReason: '拒絕原因',
+      denyReasonPlaceholder: '告訴 Hermes 原因（選填）',
+      access: {
+        title: '資料夾存取',
+        readOnly: '唯讀',
+        readWrite: '讀寫',
+        timedOut: folder => `要求已逾時 — 未授予資料夾 ${folder} 的存取權。請讓 Hermes 重試。`,
+        alwaysTitle: '一律允許此資料夾？',
+        alwaysDescription: '此資料夾將加入此設定檔的沙箱。Hermes 在任何對話中都不會再詢問。'
+      },
+      network: {
+        title: '網站存取',
+        timedOut: site => `要求已逾時 — 未授予 ${site} 的存取權。請讓 Hermes 重試。`,
+        alwaysTitle: '一律允許此網站？',
+        alwaysDescription: '此網站將加入此設定檔的允許網站。Hermes 在任何對話中都不會再詢問。'
+      }
     },
     clarify: {
       notReady: '澄清請求尚未就緒',

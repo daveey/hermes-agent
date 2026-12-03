@@ -73,10 +73,9 @@ def _install_signal_forwarders(proc: subprocess.Popen[bytes]) -> dict[int, objec
     # SIGUSR1 is the gateway's drain-aware restart request. launchd owns THIS wrapper's PID,
     # so `hermes update` signals us, not the gateway; an unforwarded SIGUSR1 kills the wrapper
     # (Python's default action), launchd tears the group down with SIGTERM and applies its
-    # ~60 s crash back-off per sibling profile (#101426). SIGUSR2 is the gateway's stack-dump
-    # request: a GIL-safe Python handler (gateway/sigusr2_stack_dump.py) appends every thread's
-    # stack to <log_dir>/gateway_faulthandler.log, at most once a second. Unforwarded it
-    # terminates the wrapper the same way instead of dumping stacks.
+    # ~60 s crash back-off per sibling profile (#101426). SIGUSR2 is the gateway's
+    # faulthandler stack-dump request (gateway/run_startup.py); unforwarded it terminates
+    # the wrapper the same way instead of dumping stacks.
     forwarded = (
         signal.SIGTERM,
         signal.SIGINT,
@@ -114,19 +113,15 @@ def _child_launchd_label_env(environ: Mapping[str, str] | None = None) -> dict[s
     interactive shell has none, the grandchild sees ``XPC_SERVICE_NAME=0``). Re-exporting the
     label lets the gateway resolve its job without it (the stop-drain cap reading the live
     ``ExitTimeOut``, the exit-75 restart route, the control-socket supervisor declaration — all
-    via ``gateway.restart.launchd_job_label``). ``XPC_SERVICE_NAME`` is exported only as an
-    ``ai.hermes.*`` label (app-coalition labels are meaningless as a job identity); [daveey] an
-    explicit ``HERMES_LAUNCHD_LABEL`` passes through whatever its prefix (hand-written
-    ``com.daveey.babybear.*`` plists, gateway-64b702b67e). Same rule as ``launchd_job_label``.
+    via ``gateway.restart.launchd_job_label``). Only ``ai.hermes.*`` labels are exported;
+    app-coalition labels are meaningless as a job identity.
     """
     env = os.environ if environ is None else environ
-    xpc = str(env.get("XPC_SERVICE_NAME", "") or "").strip()
-    if xpc.startswith("ai.hermes"):
-        return {_LAUNCHD_LABEL_ENV: xpc}
-    explicit = str(env.get(_LAUNCHD_LABEL_ENV, "") or "").strip()
-    if not explicit or explicit == "0" or explicit.startswith("application."):
-        return {}
-    return {_LAUNCHD_LABEL_ENV: explicit}
+    for variable in ("XPC_SERVICE_NAME", _LAUNCHD_LABEL_ENV):
+        label = str(env.get(variable, "") or "").strip()
+        if label.startswith("ai.hermes"):
+            return {_LAUNCHD_LABEL_ENV: label}
+    return {}
 
 
 def _prepare_child_command(command: Sequence[str], environ: Mapping[str, str] | None = None) -> list[str]:

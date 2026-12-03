@@ -57,7 +57,6 @@ def configure(sb: I.Sandbox, base_url: str, extra: str = "", env_extra: str = ""
                      "from hermes_cli.config_defaults import DEFAULT_CONFIG as D; print(D['_config_version'])"]))
     version = int(ver.stdout.strip().splitlines()[-1])
     (sb.hermes_home / "config.yaml").write_text(I.provider_config(base_url, version, extra), encoding="utf-8")
-    I.configure_kanban_routing(sb.hermes_home, base_url)
     (sb.hermes_home / ".env").write_text(f"OPENAI_API_KEY={I.FAKE_KEY}\n{env_extra}", encoding="utf-8")
     I.pin_main_channel(sb)
 
@@ -90,7 +89,7 @@ def lazy_env(sb: I.Sandbox) -> dict[str, str]:
     """The sandbox env WITHOUT the suite-wide ``HERMES_DISABLE_LAZY_INSTALLS``: a real user's
     launch, which finishes an owed source-update tail before it imports the app."""
     env = dict(sb.env)
-    env.pop("HERMES_DISABLE_LAZY_INSTALLS", None)
+    env["HERMES_DISABLE_LAZY_INSTALLS"] = "0"  # explicit: the suite's child fence re-adds a popped switch
     return env
 
 

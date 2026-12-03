@@ -1,9 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { SessionInfo } from '@/hermes'
-import { $sidebarShowAllSessions } from '@/store/layout'
 import type * as ProjectsStore from '@/store/projects'
 
 import type * as Model from './model'
@@ -13,9 +12,6 @@ import type { SidebarProjectTree } from './workspace-groups'
 afterEach(cleanup)
 
 const workspaceOpen = vi.hoisted(() => ({ value: false }))
-
-// The snapshot's lane rows the row falls back to when no preview override is given.
-const laneFallback = vi.hoisted(() => ({ rows: [] as SessionInfo[] }))
 
 const projectsStore = vi.hoisted(() => ({
   fetchProjectSessions:
@@ -50,7 +46,7 @@ vi.mock('@/store/projects', async importOriginal => ({
 // persisted open/collapse hook and the in-memory fallback preview.
 vi.mock('./model', async () => ({
   ...(await vi.importActual<typeof Model>('./model')),
-  latestProjectSessions: () => laneFallback.rows,
+  latestProjectSessions: () => [],
   useWorkspaceNodeOpen: () => [workspaceOpen.value, vi.fn()]
 }))
 
@@ -67,15 +63,9 @@ const project = { id: 'p1', label: 'Test D' } as unknown as SidebarProjectTree
 
 const session = (id: string, updated: number): SessionInfo => ({ id, updated_at: updated }) as unknown as SessionInfo
 
-// These cover the preview-capped mode ("Show all sessions" off).
-beforeEach(() => {
-  $sidebarShowAllSessions.set(false)
-})
-
 describe('ProjectOverviewRow', () => {
   afterEach(() => {
     workspaceOpen.value = false
-    laneFallback.rows = []
     projectsStore.fetchProjectSessions.mockReset()
     projectsStore.projectProfile.mockReset().mockReturnValue('default')
   })
@@ -84,25 +74,6 @@ describe('ProjectOverviewRow', () => {
     render(<ProjectOverviewRow project={project} />)
 
     expect(screen.queryByRole('button', { name: 'Show Test D sessions' })).toBeNull()
-  })
-
-  // `previewSessions` is the live overlay's answer for this project. An empty
-  // list means "nothing here now" (e.g. the only row moved to another
-  // project), so the row must not fall back to its stale snapshot lanes; only
-  // an absent override (undefined) falls back.
-  it('treats an empty preview override as authoritative and an absent one as lane fallback', () => {
-    workspaceOpen.value = true
-    laneFallback.rows = [session('stale', 100)]
-    const one = { ...project, sessionCount: 1 } as SidebarProjectTree
-    const rows = (items: SessionInfo[]) => <div data-testid="rows">{items.map(item => item.id).join(',')}</div>
-
-    const { rerender } = render(<ProjectOverviewRow previewSessions={[]} project={one} renderRows={rows} />)
-
-    expect(screen.queryByTestId('rows')).toBeNull()
-
-    rerender(<ProjectOverviewRow project={one} renderRows={rows} />)
-
-    expect(screen.getByTestId('rows').textContent).toBe('stale')
   })
 
   // Group by → Projects previews only the 3 most-recent sessions per project;
@@ -192,37 +163,6 @@ describe('ProjectOverviewRow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show all 3 sessions' }))
 
     await waitFor(() => expect(screen.getByTestId('rows').textContent).toBe('s1,s3,s4'))
-  })
-
-  it('hides stale pagination while filtered and restores paging when cleared', async () => {
-    workspaceOpen.value = true
-    const all = Array.from({ length: 120 }, (_, index) => session(`s${index + 1}`, 1000 - index))
-    const busy = { ...project, sessionCount: 120 } as SidebarProjectTree
-    projectsStore.fetchProjectSessions.mockResolvedValue({
-      ...busy,
-      repos: [{ groups: [{ sessions: all }] }]
-    } as unknown as SidebarProjectTree)
-    const rows = (items: SessionInfo[]) => <div data-testid="rows">{items.map(item => item.id).join(',')}</div>
-
-    const { rerender } = render(
-      <ProjectOverviewRow previewSessions={all.slice(0, 3)} project={busy} renderRows={rows} />
-    )
-
-    fireEvent.click(screen.getByText('Show all 120 sessions'))
-    await waitFor(() => expect(screen.getByTestId('rows').textContent?.split(',')).toHaveLength(50))
-    rerender(
-      <ProjectOverviewRow
-        previewSessions={all.slice(0, 60)}
-        project={{ ...busy, filteredOverview: true }}
-        renderRows={rows}
-      />
-    )
-    expect(screen.getByTestId('rows').textContent?.split(',')).toHaveLength(60)
-    expect(screen.queryByText(/Show .* more in Test D/)).toBeNull()
-    rerender(<ProjectOverviewRow previewSessions={all.slice(0, 3)} project={busy} renderRows={rows} />)
-    expect(screen.getByTestId('rows').textContent?.split(',')).toHaveLength(50)
-    fireEvent.click(screen.getByText('Show 50 more in Test D'))
-    expect(screen.getByTestId('rows').textContent?.split(',')).toHaveLength(100)
   })
 
   it('offers the "new session" add button on Home, which starts one with no folder', () => {

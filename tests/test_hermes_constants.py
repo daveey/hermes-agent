@@ -1,5 +1,4 @@
 """Tests for hermes_constants module."""
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import json
 import os
@@ -172,17 +171,12 @@ class TestNodeToolRunnable:
         assert node_tool_runnable("") is False
 
 
-# Captured at import (collection), before conftest's autouse fixture stubs it to "not a container".
-_REAL_DETECT_CONTAINER = host_runtime._detect_container
-
-
 class TestIsContainer:
     """Tests for is_container() — Docker/Podman detection."""
 
     def _reset_cache(self, monkeypatch):
-        """Reset the cached result and undo conftest's host-by-default stub so the real probes run."""
+        """Reset the cached detection result before each test."""
         monkeypatch.setattr(host_runtime, "_container_detected", None)
-        monkeypatch.setattr(host_runtime, "_detect_container", _REAL_DETECT_CONTAINER)
 
     def test_detects_dockerenv(self, monkeypatch, tmp_path):
         """/.dockerenv triggers container detection."""
@@ -455,7 +449,7 @@ class TestSecureParentDir:
         secure_parent_dir(target2)
         assert called_with2 == [], "must not chmod dirs inside the install tree"
 
-    def test_install_tree_siblings_still_hardened(self, tmp_path, monkeypatch):
+    def test_install_tree_siblings_still_hardened(self, monkeypatch):
         """Paths OUTSIDE the install tree must still be chmod'd.
 
         Negative boundary for the install-tree exclusion (#93050): the guard
@@ -464,11 +458,7 @@ class TestSecureParentDir:
         still receive parent-dir hardening. Pins that the exclusion cannot
         silently widen into a string-prefix match.
         """
-        # The checkout may itself live beneath the real Hermes home. Model the
-        # install boundary in disposable storage rather than touching its siblings.
-        install_root = tmp_path / "install"
-        install_root.mkdir()
-        monkeypatch.setattr(hermes_constants, "_INSTALL_ROOT", install_root)
+        install_root = Path(hermes_constants.__file__).resolve().parent
 
         # Prefix-named sibling of the install root (/opt/hermes-data/...).
         prefix_sibling = Path(str(install_root) + "-data")
@@ -677,3 +667,24 @@ def test_is_launch_only_env_key_folds_case(name):
 @pytest.mark.parametrize("name", ["HERMES_MANAGED_DIRX", "HERMES_HOMEDIR", "PATH", ""])
 def test_is_launch_only_env_key_rejects_other_names(name):
     assert not hermes_constants.is_launch_only_env_key(name)
+
+
+class TestProfileCliSelector:
+    """Copy-paste guidance must reach the profile that produced it, not the sticky one."""
+
+    @pytest.mark.parametrize("sticky, expected", [(None, ""), ("default", ""), ("work", "-p default ")])
+    def test_default_home_names_itself_only_when_another_profile_is_sticky(
+            self, tmp_path, monkeypatch, sticky, expected):
+        root = tmp_path / ".hermes"
+        (root / "profiles" / "work").mkdir(parents=True)
+        if sticky is not None:
+            (root / "active_profile").write_text(sticky + "\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(root))
+        assert hermes_constants.profile_cli_selector() == expected
+
+    def test_named_profile_home_keeps_its_own_selector(self, tmp_path, monkeypatch):
+        root = tmp_path / ".hermes"
+        (root / "profiles" / "work").mkdir(parents=True)
+        (root / "active_profile").write_text("other\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "work"))
+        assert hermes_constants.profile_cli_selector() == "-p work "

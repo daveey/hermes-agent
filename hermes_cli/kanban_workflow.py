@@ -123,9 +123,9 @@ DEFAULT_WORKFLOW = Workflow(
         Column("done", "Done", "✓"),
     ),
     manual=_frozen_manual({
-        "triage": ("todo", "scheduled", "ready", "blocked"),
+        "triage": ("todo", "ready"),
         "todo": ("triage", "scheduled", "ready"),
-        "scheduled": ("triage", "todo", "ready", "done"),  # done: force-complete a parked card
+        "scheduled": ("triage", "todo", "ready"),
         "ready": ("triage", "todo", "scheduled", "blocked", "review", "done"),
         "running": ("triage", "todo", "scheduled", "ready", "blocked", "review", "done"),
         "blocked": ("triage", "todo", "scheduled", "ready", "done"),

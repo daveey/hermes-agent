@@ -3,12 +3,12 @@ import { atom } from 'nanostores'
 import { useEffect, useRef, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
-import { useStoredModelSelection } from '@/app/chat/stored-model'
 import { useTourMarker } from '@/app/chat/tour-marker'
 import { ModelMenuCloseContext } from '@/app/shell/model-menu-panel'
 import { isElementInHiddenPane } from '@/components/pane-shell/pane-visibility'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { releaseTypingFocus } from '@/components/ui/keyboard-first'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
@@ -61,13 +61,8 @@ export function ModelPill({
   // to the live SessionView atoms so a mid-flight session.info still paints.
   const viewModel = useStore(view.$model)
   const viewProvider = useStore(view.$provider)
-  const liveModel = model.model || viewModel
-  // No live model yet (agent not loaded): fall back to the chat's STORED model
-  // rather than a bare spinner — the chat is still on it (#t_b319a52a).
-  const stored = useStoredModelSelection(view)
-  const loadingStored = !liveModel.trim() && Boolean(stored.model.trim())
-  const currentModel = liveModel || stored.model
-  const currentProvider = (liveModel ? model.provider || viewProvider : stored.provider) || viewProvider
+  const currentModel = model.model || viewModel
+  const currentProvider = model.provider || viewProvider
   const fastMode = useStore(view.$fast)
   const serviceTier = useStore(view.$serviceTier ?? UNKNOWN_TIER)
   const reasoningEffort = useStore(view.$reasoningEffort)
@@ -133,9 +128,11 @@ export function ModelPill({
   // live session's footer reflects that session's model, so no badge there.
   // Tiles always have a runtime — pin badge is primary-draft only.
   const pinnedOverride =
-    view.kind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(liveModel.trim())
+    view.kind === 'primary' && !runtimeId && modelSource === 'manual' && Boolean(currentModel.trim())
 
-  // Unknown does not imply a request is pending: keep the picker named.
+  // The model resolves a beat after the gateway/session comes up. Rather than
+  // flash a literal "No model", show a quiet loader (inherits the pill text
+  // color at half opacity) until a model lands.
   //
   // A `composer.modelPill` provider may override the LABEL (compact reasoning
   // label, custom naming) — the pill keeps its chrome, pin dot, and menu; only
@@ -147,15 +144,18 @@ export function ModelPill({
   ) : (
     <>
       {currentModel.trim() ? (
-        <span
-          aria-busy={loadingStored || undefined}
-          className={cn('truncate', loadingStored && 'animate-pulse opacity-60')}
-          data-testid={loadingStored ? 'model-pill-loading' : undefined}
-        >
-          {pillLabel ?? formatModelPillLabel(currentModel, { fastMode, serviceTier })}
+        <span className="truncate">
+          {pillLabel ??
+            formatModelPillLabel(currentModel, {
+              fastMode,
+              requireCapabilities: !runtimeId,
+              serviceTier,
+              supportsFast: model.supportsFast,
+              supportsUltrafast: model.supportsUltrafast
+            })}
         </span>
       ) : (
-        <span className="truncate">{copy.switchModel}</span>
+        <GlyphSpinner className="opacity-50" spinner="braille" />
       )}
       {pinnedOverride && (
         <span
@@ -182,27 +182,15 @@ export function ModelPill({
     ? copy.modelTitle(providerDisplayName(currentProvider), currentModel || copy.modelNone)
     : copy.switchModel
 
-  const title = loadingStored
-    ? copy.modelLoading(baseTitle)
-    : pinnedOverride
-      ? `${baseTitle} — ${copy.modelPinned}`
-      : baseTitle
+  const title = pinnedOverride ? `${baseTitle} — ${copy.modelPinned}` : baseTitle
 
   if (!model.modelMenuContent) {
     return (
-      <Tip
-        label={
-          loadingStored
-            ? copy.modelLoading(baseTitle)
-            : pinnedOverride
-              ? `${copy.openModelPicker} — ${copy.modelPinned}`
-              : copy.openModelPicker
-        }
-        side="top"
-      >
+      <Tip label={pinnedOverride ? `${copy.openModelPicker} — ${copy.modelPinned}` : copy.openModelPicker} side="top">
         <Button
           aria-label={copy.openModelPicker}
           className={pillClass}
+          data-testid="model-pill"
           data-tour={tourMarker}
           disabled={disabled}
           onClick={() => setModelPickerOpen(true)}
@@ -233,6 +221,7 @@ export function ModelPill({
           <Button
             aria-label={title}
             className={pillClass}
+            data-testid="model-pill"
             data-tour={tourMarker}
             disabled={disabled}
             type="button"

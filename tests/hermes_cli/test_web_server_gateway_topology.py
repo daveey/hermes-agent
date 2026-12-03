@@ -45,6 +45,21 @@ class TestProfilePlatformPorts:
         }
         assert _profile_platform_ports(tmp_path, runtime) == {"msgraph_webhook": 8646}
 
+    def test_a_plugin_platforms_published_bound_port_is_read_without_loading_plugins(self, tmp_path, monkeypatch):
+        # A parked or cold profile's plugin platform (WeCom callback): the gateway stamped the port it
+        # actually bound; the dashboard reports it and never touches that profile's plugin registry.
+        def no_registry(*_a, **_k):
+            raise AssertionError("the dashboard must not load or materialize a profile's plugins")
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", no_registry)
+        monkeypatch.setattr("gateway.platform_registry.platform_registry.get", no_registry)
+        runtime = {"platforms": {
+            "wecom_callback": {"state": "connected", "listener_base": "http://127.0.0.1:9876"},
+            "telegram": {"state": "connected"},
+            "webhook": {"state": "connected", "listener_base": "http://127.0.0.1:7777"},
+        }}
+        assert _profile_platform_ports(tmp_path, runtime) == {"wecom_callback": 9876, "webhook": 7777}
+
 
 # ---------------------------------------------------------------------------
 # _collect_profile_gateway_topology
@@ -279,13 +294,8 @@ class TestStatusEndpointTopology:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
 
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
@@ -894,19 +904,19 @@ class TestStatusEndpointTopology:
                 "gateways": [{"profile": "default", "ports": {"webhook": 8644}}],
             },
         )
-        # One setattr; monkeypatch's undo restores it. A second setattr in a
-        # `finally` breaks on pytest >= 9.2: it reads the old value from the
-        # instance __dict__, but Starlette's State keeps attributes in
-        # `_state`, so both calls record "absent" and undo deletes twice
-        # (KeyError: 'auth_required' at teardown).
         monkeypatch.setattr(web_server.app.state, "auth_required", True, raising=False)
-        resp = self.client.get("/api/status")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["profiles"] == ["default", "coder"]
-        assert data["gateway_mode"] == "multiplex"
-        # But the per-gateway detail (host ports = recon) stays gated,
-        # alongside hermes_home / gateway_pid.
-        assert "gateways" not in data
-        assert "hermes_home" not in data
-        assert "gateway_pid" not in data
+        try:
+            resp = self.client.get("/api/status")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["profiles"] == ["default", "coder"]
+            assert data["gateway_mode"] == "multiplex"
+            # But the per-gateway detail (host ports = recon) stays gated,
+            # alongside hermes_home / gateway_pid.
+            assert "gateways" not in data
+            assert "hermes_home" not in data
+            assert "gateway_pid" not in data
+        finally:
+            monkeypatch.setattr(
+                web_server.app.state, "auth_required", False, raising=False
+            )

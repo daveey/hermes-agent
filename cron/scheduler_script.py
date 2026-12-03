@@ -443,37 +443,9 @@ def _script_argv(
     return [python_exe, str(path)], env_overlay, None
 
 
-def with_sane_path(env: dict) -> dict:
-    """*env* with the terminal tool's PATH normalisation: missing standard dirs, managed runtimes
-    and ``~/.local/bin`` appended, the caller's own entries kept first. Whichever process wins the
-    cron tick lock (gateway, a Desktop-over-SSH ``hermes serve`` whose non-login shell PATH lacks
-    ``~/.local/bin``, the dashboard) must hand its children the same PATH, or a script that calls a
-    ``~/.local/bin`` CLI fails only on the runs that process picked up (hermes-hub, token-broker).
-    Windows env blocks are left as they are (the helper is a POSIX no-op there)."""
-    from tools.environments.local import _append_missing_sane_path_entries
-    if "PATH" in env:
-        env["PATH"] = _append_missing_sane_path_entries(env["PATH"])
-    return env
-
-
-def cron_runner_label() -> str:
-    """Which process runs this cron job, e.g. ``serve pid 123``: recorded in the run document and
-    agent.log so a failure that depends on the process that won the tick lock is visible."""
-    from cron.worker_bootstrap import WORKER_MARKER
-    from hermes_cli.update_cmd import _hermes_holder_subcommand
-    if os.environ.get(WORKER_MARKER):
-        kind = "cron-worker"
-    else:
-        # sys.argv[1:] are the entry point's own arguments for ``hermes X``, ``-m hermes_cli.main X``
-        # and the ``python -c <bootstrap> X`` launcher alike; argv[0] differs between them.
-        kind = _hermes_holder_subcommand(" ".join(["hermes", *sys.argv[1:]])) or "other"
-    return f"{kind} pid {os.getpid()}"
-
-
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
-    job_id: Optional[str] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
     error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
@@ -486,7 +458,7 @@ def _run_job_script(
     instead of the scripts-dir parent. See #69396. interpreter: the job's optional Python for
     ``.py`` scripts (#8714).
     """
-    from tools.hosted_tool_policy import host_feature_refusal
+    from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
         return False, refusal
     path, err = _resolve_script_path(script_path)
@@ -497,7 +469,7 @@ def _run_job_script(
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
             return False, err
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
         # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
         # ``errors=`` must not stay 'strict': one stray non-UTF-8 byte in the script's stdout
@@ -524,12 +496,8 @@ def _run_job_script(
         # semantics) before the sanitizer, which also overlays the names the owning profile declares
         # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
-        env = with_sane_path(build_subprocess_env(strip_launch_profile=True))
+        env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
-        if job_id:  # cards this script creates are owned by the job's standing owner chat (kanban_owner_chat)
-            from hermes_cli.kanban_owner_chat import ENV as _OWNER_ENV
-            env.setdefault(_OWNER_ENV, f"cron:{job_id}")
-        logger.info("Cron script %s running on %s", path.name, cron_runner_label())
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -611,7 +579,7 @@ def _run_job_script_with_claim_heartbeat(
     dispatched job, never re-read, so a stale runner cannot extend a replacement owner's claim."""
     def run() -> tuple[bool, str]:
         return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event,
-                               interpreter=job.get("interpreter"), job_id=str(job.get("id") or "") or None)
+                               interpreter=job.get("interpreter"))
 
     schedule = job.get("schedule")
     claim = job.get("run_claim")

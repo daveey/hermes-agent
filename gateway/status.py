@@ -18,18 +18,16 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, UTC
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 from hermes_dir_acl import make_user_dir
 
-from gateway.status_command_line import argv_to_command_line
 from gateway.status_inline_source import (
-    command_line_runs_inline_source,
-    inline_bootstrap_argv,
-    inline_source_flag_index,
+    command_line_runs_inline_source, inline_bootstrap_argv, inline_source_flag_index,
 )
 from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home
-from hermes_cli._subprocess_compat import pid_exists_stdlib
+from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
 from utils import atomic_json_write
 
@@ -161,11 +159,11 @@ _runtime_status_state: Optional[dict[str, Any]] = None
 
 
 def _merge_over_on_disk(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    """Lay the canonical snapshot over whatever is on disk right before writing. Out-of-process
-    writers (the migration's compensator clearing multiplex-owned status, container_boot
-    seeding ``desired_state``) stamp this file directly; the gateway's fields win, theirs survive."""
+    """Lay the snapshot over the file; a readable file's ``desired_state`` (operator intent, set out of process) wins."""
     existing = _read_json_file(path)
-    return {**existing, **payload} if isinstance(existing, dict) else payload
+    if not isinstance(existing, dict):
+        return payload
+    return {**existing, **{key: value for key, value in payload.items() if key != "desired_state"}}
 
 
 _runtime_status_writer: Optional[_RuntimeStatusWriter] = None
@@ -273,18 +271,15 @@ def recorded_gateway_home_conflicts(
         return True
 
 
-# Mirrors hermes_cli.profiles._PROFILE_ID_RE -- duplicated so gateway identity code
-# stays import-light (hermes_constants + stdlib only).
-_PROFILE_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-
-
 def _profile_label_for_home(home: Path | str) -> Optional[str]:
     """Best-effort label: ``<root>/profiles/<name>`` -> name, root home -> "default", else None."""
+    from hermes_constants import PROFILE_ID_RE
+
     try:
         canonical = _canonical_hermes_home(home)
     except Exception:
         return None
-    if canonical.parent.name == "profiles" and _PROFILE_LABEL_RE.match(canonical.name):
+    if canonical.parent.name == "profiles" and PROFILE_ID_RE.match(canonical.name):
         return canonical.name
     import hermes_constants
     default_homes = (hermes_constants.get_default_hermes_root, _get_platform_default_hermes_home)
@@ -298,10 +293,12 @@ def _profile_label_for_home(home: Path | str) -> Optional[str]:
 def scoped_lock_owner_label(record: Optional[dict[str, Any]]) -> Optional[str]:
     """Profile label of a scoped-lock owner (None: PID-only wording): the validated ``profile``
     field stamped by :func:`acquire_scoped_lock`, else inferred from ``hermes_home`` (old locks)."""
+    from hermes_constants import PROFILE_ID_RE
+
     if not isinstance(record, dict):
         return None
     profile = record.get("profile")
-    if isinstance(profile, str) and _PROFILE_LABEL_RE.match(profile.strip()):
+    if isinstance(profile, str) and PROFILE_ID_RE.match(profile.strip()):
         return profile.strip()
     home = record.get("hermes_home")
     return _profile_label_for_home(home) if isinstance(home, str) and home.strip() else None
@@ -376,6 +373,10 @@ def normalize_updated_at(value: Any) -> Optional[str]:
 # ``exit_reason`` values the out-of-loop watchdogs (gateway/shutdown_watchdog.py) stamp together with
 # ``gateway_state: degraded`` right before they hard-exit a wedged process (#113372).
 WATCHDOG_EXIT_REASONS = frozenset({"loop_liveness_watchdog", "shutdown_watchdog"})
+
+
+def is_watchdog_exit_reason(reason: Any) -> bool:  # str check first: an unhashable one would raise
+    return isinstance(reason, str) and reason in WATCHDOG_EXIT_REASONS
 
 
 def retained_gateway_state(runtime: Any) -> str:
@@ -458,12 +459,8 @@ START_TIME_DRIFT_TOLERANCE = 200
 def start_time_fingerprints_match(recorded: Any, current: Any, tolerance: int = START_TIME_DRIFT_TOLERANCE) -> bool:
     """Liveness-reconciliation comparator for :func:`get_process_start_time` fingerprints: the
     recorded owner and the current reading are the same incarnation when they agree within
-    ``tolerance``. Raises TypeError or ValueError on junk; callers decide what an unreadable
-    (``None``) side means."""
-    try:
-        return abs(int(current) - int(recorded)) <= tolerance
-    except OverflowError as exc:
-        raise ValueError("non-finite process start-time fingerprint") from exc
+    ``tolerance``. Raises on junk; callers decide what an unreadable (``None``) side means."""
+    return abs(int(current) - int(recorded)) <= tolerance
 
 
 def _scope_hash(identity: str) -> str:
@@ -492,12 +489,9 @@ def _get_process_start_time(pid: int) -> Optional[int]:
     spawn against the live value *on the same host*, the differing units across
     platforms are irrelevant — only same-source equality matters.
     """
-    stat_path = Path(f"/proc/{pid}/stat")
-    try:
-        # Field 22 (ticks) after comm's last ")": comm may hold spaces or non-UTF-8 bytes.
-        return int(stat_path.read_bytes().rsplit(b")", 1)[1].split()[19])
-    except (FileNotFoundError, IndexError, PermissionError, ValueError, OSError):
-        pass
+    ticks = process_start_time_stdlib(pid)
+    if ticks is not None:
+        return ticks
 
     # No /proc (macOS / Windows): psutil, quantized to centiseconds for stable equality.
     # process_birth: macOS's clock-step-stable kernel start (#140580); unchanged with no step.
@@ -525,12 +519,12 @@ def _read_process_cmdline(pid: int) -> Optional[str]:
     with contextlib.suppress(OSError):
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         if raw:
-            return argv_to_command_line(raw.decode("utf-8", errors="ignore").split("\x00"))
+            return raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
     with contextlib.suppress(Exception):
         import psutil  # type: ignore
         cmdline_parts = psutil.Process(pid).cmdline()
         if cmdline_parts:
-            return argv_to_command_line(cmdline_parts)
+            return " ".join(cmdline_parts)
     if not _IS_WINDOWS:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             result = subprocess.run(
@@ -543,10 +537,7 @@ def _read_process_cmdline(pid: int) -> Optional[str]:
     return None
 
 
-
-# [daveey] Unique fragment of the signed-bundle launchd wrapper's inline source (hermes_cli.gateway_launchd).
-SIGNED_LAUNCHD_WRAPPER_MARKER = "subprocess.Popen(['/bin/sh', '-c', sys.argv[1]])"
-
+@lru_cache(maxsize=1024)
 def _gateway_command_subcommand(command: str | None) -> str | None:
     """Hermes gateway lifecycle subcommand from a command line, or None. No loose substring matches
     (``"gateway" in cmdline`` also matched ``gateway status`` / ``python -m tui_gateway``): needs a
@@ -554,11 +545,6 @@ def _gateway_command_subcommand(command: str | None) -> str | None:
     quote-aware (Windows paths with spaces); ``--profile``/``-p`` selectors are stripped anywhere in
     argv since ``_apply_profile_override`` removes them before argparse."""
     if not command:
-        return None
-    # [daveey] The signed-bundle launchd wrapper (gateway_launchd.launchd_program_arguments) carries the gateway
-    # argv as data, like the osascript wrapper below; its interpreter path ("Hermes Python.app") has a space, so
-    # the token checks can't see it is a ``-c`` program. The gateway is its child, matched on its own line.
-    if SIGNED_LAUNCHD_WRAPPER_MARKER in command:
         return None
     try:
         raw_tokens = shlex.split(command, posix=False)
@@ -582,8 +568,8 @@ def _gateway_command_subcommand(command: str | None) -> str | None:
         tokens = [t.lower() for t in cased_tokens]
         basenames = [t.rsplit("/", 1)[-1] for t in tokens]
     # The launchd job's osascript wrapper (gateway_launchd.launchd_program_arguments) carries the gateway argv
-    # inside one JXA script string ([daveey] the core-update launcher after ``--``); the gateway is matched on its own line.
-    if basenames[0] == "osascript" or "hermes-gateway-launcher" in basenames[:2]:
+    # inside one JXA script string; the gateway itself is its child and is matched on its own command line.
+    if basenames[0] == "osascript":
         return None
     # Gateway-dedicated entrypoints carry no subcommand to inspect (``python -m gateway.run`` is the
     # module spelling of the same script: its PID record renders argv as ``gateway/run.py``, and a
@@ -794,7 +780,7 @@ def _record_argv() -> list[str]:
 
 
 def _build_pid_record() -> dict:
-    from hermes_state_pidns import pid_namespace_id  # ``pid`` is relative to its PID namespace (#123081)
+    from process_identity import pid_namespace_id  # ``pid`` is relative to its PID namespace (#123081)
     return {
         "pid": os.getpid(), "kind": _GATEWAY_KIND, "argv": _record_argv(),
         "start_time": _get_process_start_time(os.getpid()),
@@ -1095,11 +1081,11 @@ def _coerce_session_store(session_store: Any) -> dict[str, str]:
 
 def _prepare_runtime_status_update(
     *, gateway_state: Any = _UNSET, exit_reason: Any = _UNSET, restart_requested: Any = _UNSET,
-    active_agents: Any = _UNSET, active_work: Any = _UNSET, parked_work: Any = _UNSET, platform: Any = _UNSET, platform_state: Any = _UNSET,
+    active_agents: Any = _UNSET, active_work: Any = _UNSET, platform: Any = _UNSET, platform_state: Any = _UNSET,
     error_code: Any = _UNSET, error_message: Any = _UNSET, needs_attention: Any = _UNSET,
     retrying_since: Any = _UNSET, served_profiles: Any = _UNSET, session_store: Any = _UNSET,
     parked_profiles: Any = _UNSET, multiplex_standalone_reason: Any = _UNSET,
-    platform_metrics: Any = _UNSET, fd_headroom: Any = _UNSET,
+    platform_metrics: Any = _UNSET,
     ingress_url: Any = _UNSET, listener_base: Any = _UNSET, clear_profile_platforms: bool = False,
     drop_profile_platforms: Optional[str] = None, keep_platforms: Iterable[str] = (),
     load_existing: bool = True, reload_existing: bool = False,
@@ -1135,12 +1121,11 @@ def _prepare_runtime_status_update(
             ("restart_requested", restart_requested, bool),
             ("active_agents", active_agents, parse_active_agents),
             ("active_work", active_work, lambda v: list(v) if v else None),
-            ("parked_work", parked_work, lambda v: list(v) if v else None),
             ("served_profiles", served_profiles, lambda v: list(v or [])),
             # Profiles the multiplexer could not serve, name -> reason; clients fail fast on them.
             ("parked_profiles", parked_profiles, lambda v: {str(k): str(r) for k, r in dict(v or {}).items()}),
             ("multiplex_standalone_reason", multiplex_standalone_reason, lambda v: str(v) if v else None),
-            ("session_store", session_store, _coerce_session_store), ("fd_headroom", fd_headroom, dict),
+            ("session_store", session_store, _coerce_session_store),
         ))
         if platform is not _UNSET:
             platform_payload = copy.deepcopy(payload["platforms"].get(platform, {}))
@@ -1413,9 +1398,7 @@ def resolve_gateway_liveness(
         if alive:
             # Display-only PID: it belongs to the remote container.
             remote_pid = health_body.get("pid") if health_body else None
-            return GatewayLiveness(
-                running=True, pid=remote_pid, source="health", health_body=health_body
-            )
+            return GatewayLiveness(running=True, pid=remote_pid, source="health", health_body=health_body)
     if runtime is _UNSET:
         reader_kwargs = {"path": profile_dir / "gateway_state.json"} if scoped else {}
         runtime = guarded(_runtime_reader, **reader_kwargs)
@@ -1425,9 +1408,7 @@ def resolve_gateway_liveness(
     probe_kwargs = {"expected_home": profile_dir} if scoped else {}
     runtime_pid = guarded(_runtime_pid_probe, {} if (scoped and runtime is None) else runtime, **probe_kwargs)
     if runtime_pid is not None:
-        return GatewayLiveness(
-            running=True, pid=runtime_pid, source="runtime_status", health_body=health_body
-        )
+        return GatewayLiveness(running=True, pid=runtime_pid, source="runtime_status", health_body=health_body)
     # (4) A named profile served by the live default multiplexer: no identity files of its own, but
     # the multiplexer IS its gateway (mirrors `hermes -p X status` / `gateway list`). Unscoped, the
     # question is about the process's OWN home — which is a named profile inside a pooled
@@ -1898,7 +1879,33 @@ def write_planned_stop_marker(target_pid: int) -> bool:
     })
 
 
-from gateway.status_planned_stop_pause import _PLANNED_STOP_MUTEX_WAIT_S, _checkpoint_planned_stop, _update_pause_on_disk
+_PLANNED_STOP_MUTEX_WAIT_S = 2.0
+
+
+def _update_pause_on_disk() -> bool:
+    """A Windows update pause of this checkout is on disk (its record or a recovery's claim), or the
+    record directory cannot be listed. Only then does a consume need the pause lock and a checkpoint,
+    and only then can accepted-stop evidence beside a request still be owed: with none, every pause
+    was settled by recovery or the updater (or never made: every non-Windows host)."""
+    from hermes_cli import update_pause_record
+    record = update_pause_record.record_path()
+    try:
+        with os.scandir(record.parent) as entries:
+            return any(e.name == record.name or (e.name.startswith(record.name + ".") and e.name.endswith(".claim"))
+                       for e in entries)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _checkpoint_planned_stop(path: Path, record: dict[str, Any]) -> None:
+    """``on_consume``, decided after the request was read: an update writes its record before its
+    request, so a pause that appeared since the consumer first looked is checkpointed too."""
+    from hermes_cli import update_pause_record
+    if _update_pause_on_disk():
+        with update_pause_record._mutex(_PLANNED_STOP_MUTEX_WAIT_S):
+            update_pause_record.mark_stop_consumed(path, record)
 
 
 def consume_planned_stop_marker_for_self() -> bool:

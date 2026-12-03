@@ -49,13 +49,6 @@ _AUTHORITATIVE_NATIVE_PROVIDERS: frozenset[str] = frozenset({
 _MATCHING_PREFIX_STRIP_PROVIDERS: frozenset[str] = frozenset({
     "zai",
     "kimi-coding",
-    # Providers whose endpoint does not accept image input, even though the provider's broader ecosystem has
-    # vision models available elsewhere. When `auxiliary.vision.provider: auto` sees one of these as the
-    # main provider, it must skip straight to the aggregator chain instead of returning a client that will
-    # 404 on every vision request. kimi-coding / kimi-coding-cn: the Kimi Coding Plan routes through
-    # api.kimi.com/coding (Anthropic Messages wire) which Kimi's own docs describe as having no image_in
-    # capability. Vision lives on the separate Kimi Platform (api.moonshot.ai, OpenAI-wire, pay-as-you-go).
-    # See #17076.
     "kimi-coding-cn",
     "minimax",
     "minimax-oauth",
@@ -160,29 +153,6 @@ def detect_vendor(model_name: str) -> Optional[str]:
     return next((vendor for prefix, vendor in _VENDOR_PREFIXES.items() if name_lower.startswith(prefix)), None)
 
 
-# [daveey] Direct providers that serve only their own vendor's models. A model whose detected vendor is
-# another one (``claude-opus-5-5`` on ``gemini``) can never work there: the API 404s on every call.
-_SINGLE_VENDOR_PROVIDERS: dict[str, str] = {
-    "gemini": "google",
-    "anthropic": "anthropic"}
-
-
-def model_conflicts_with_provider(model_name: object, provider: str) -> bool:
-    """True only when ``model_name`` clearly belongs to another vendor than single-vendor ``provider``.
-
-    Unknown vendors, aggregators and every other provider return False: this is a "certainly wrong"
-    check (used when ``--provider`` is given without ``-m``), never a guess about an unfamiliar id."""
-    if not isinstance(model_name, str) or not model_name.strip():
-        return False
-    expected = _SINGLE_VENDOR_PROVIDERS.get(_normalize_provider_alias(provider or ""))
-    if not expected:
-        return False
-    vendor = detect_vendor(_strip_matching_provider_prefix(model_name.strip(), provider))
-    # Only vendors from the known table count: ``models/gemini-…`` (Gemini's own resource form) or a
-    # custom ``org/model`` prefix is no evidence of a mismatch.
-    return vendor in set(_VENDOR_PREFIXES.values()) and vendor != expected
-
-
 def _prepend_vendor(model_name: str) -> str:
     """Prepend the detected ``vendor/`` for aggregators; names with ``/`` or no detectable vendor
     pass through (the aggregator may still accept them)."""
@@ -198,13 +168,13 @@ def _repair_prefix_from_catalogue(model_name: str, provider: str) -> str:
     if "/" in model_name:
         return model_name
     try:
-        from hermes_cli.models import _PROVIDER_MODELS
+        from hermes_cli.models import static_catalog
     except Exception:
         return model_name
     # Compare against the catalogue's own suffix, tag included: a bare ``…:free`` id must resolve to
     # the ``:free`` entry, not its paid sibling.
     needle = model_name.strip().lower()
-    catalogue = _PROVIDER_MODELS.get(provider) or []
+    catalogue = static_catalog(provider) or []
     matches = {e for e in catalogue if "/" in e and e.split("/", 1)[1].strip().lower() == needle}
     return matches.pop() if len(matches) == 1 else model_name
 

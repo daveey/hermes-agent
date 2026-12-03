@@ -52,6 +52,7 @@ def _make_adapter():
     adapter._bridge_log = None
     adapter._bridge_process = None
     adapter._reply_prefix = None
+    adapter._web_version_pin = None
     adapter._send_read_receipts = False
     adapter._dm_policy = adapter._group_policy = "pairing"
     adapter._allow_from = adapter._group_allow_from = set()
@@ -487,16 +488,11 @@ class TestKillPortProcess:
              patch("plugins.platforms.whatsapp.adapter._pid_looks_like_node_bridge",
                    return_value=True), \
              patch("plugins.platforms.whatsapp.adapter.os.kill",
-                   side_effect=lambda pid, sig: kills.append((pid, sig))), \
-             patch("plugins.platforms.whatsapp.adapter._wait_pids_exit",
-                   return_value=[]) as mock_wait:
-            # PID 55555 is fake; without pinning the exit wait, the result depends on whether
-            # a real process with that PID exists on the host (extra os.kill(pid, 0) probe).
+                   side_effect=lambda pid, sig: kills.append((pid, sig))):
             wa._kill_port_process(3000)
 
         mock_listeners.assert_called_once_with(3000)
         assert kills == [(55555, signal.SIGTERM)]
-        assert mock_wait.call_args_list[0].args == ([55555],)
 
     @pytest.mark.platforms("linux")
     def test_non_bridge_listener_is_never_killed(self):
@@ -599,6 +595,7 @@ class TestNoCredsPreflight:
         adapter.platform = Platform.WHATSAPP
         adapter.config = MagicMock()
         adapter._bridge_port = 19877
+        adapter._web_version_pin = None
         bridge = tmp_path / "bridge.js"
         bridge.write_text("// stub", encoding="utf-8")
         adapter._bridge_script = str(bridge)

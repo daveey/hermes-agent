@@ -4,11 +4,10 @@ import {
   isGatewayWebSocketUrl,
   isStableOpen,
   JSON_RPC_METHOD_NOT_FOUND,
-  JsonRpcGatewayError,
+  LOCAL_CONNECTION_ID,
   reconnectBackoffDelayMs
 } from '@hermes/shared'
-import { backendReadinessTimeout, unwrapStartupConnection } from '@hermes/shared'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { canonicalOwnerProfile } from '@/api/canonical-protocol'
 import { createGatewayEventDedupe } from '@/app/gateway/gateway-event-dedupe'
@@ -17,33 +16,36 @@ import { shouldApplyPostBootProgressError } from '@/components/boot-failure-reau
 import type { DesktopBootProgress, HermesConnection, HermesWindowState } from '@/global'
 import { HermesGateway } from '@/hermes'
 import { translateNow } from '@/i18n'
+import { bootStepCopy } from '@/lib/boot-copy'
 import { desktopDefaultCwd } from '@/lib/desktop-fs'
-import {
-  decideLivenessForceClose,
-  LIVENESS_REPROBE_DELAY_MS,
-  probeGatewayLiveness
-} from '@/lib/gateway-liveness-policy'
+import { probeGatewayLiveness } from '@/lib/gateway-liveness-policy'
 import { resolveDesktopGatewayWsUrl } from '@/lib/gateway-ws-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { browserLaunchProfile } from '@/lib/platform'
-import { primaryReconnectConnection } from '@/lib/primary-reconnect-connection'
-import { BACKEND_BOOT_WAIT_TIMEOUT_MS, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
+import {
+  BACKEND_BOOT_WAIT_TIMEOUT_MS,
+  RECONNECT_ATTEMPT_TIMEOUT_MS,
+  withPausableTimeout,
+  withTimeout
+} from '@/lib/with-timeout'
 import {
   $desktopBoot,
   applyDesktopBootProgress,
   applyDesktopUpdateHold,
   completeDesktopBoot,
   failDesktopBoot,
+  markDesktopBootSessionsLoaded,
+  registerBootRetry,
   resumeDesktopBootForRetry,
   setDesktopBootStep
 } from '@/store/boot'
-import { flushCommittedStripeReports } from '@/store/committed-stripe-report'
 import { resetBackgroundPollingGuard } from '@/store/composer-status'
 import { primaryWireSource, recordConnectionWire } from '@/store/connection-wire'
 import { noteBackendDrop, noteBackendExited } from '@/store/desktop-metrics'
 import {
   $gateway,
   activeGateway,
+  activeGatewayConnectionId,
   closeLegacySecondaryGateways,
   closeSecondaryGateways,
   configureGatewayRegistry,
@@ -54,15 +56,16 @@ import {
   gatewayActivationEpoch,
   isActivePrimary,
   liveSecondaryConnectionIds,
+  primaryGatewayProfile,
   pruneSecondaryGateways,
   reconnectSecondaryGateways,
+  redialProfileGateway,
   reportPrimaryGatewayState,
   type ScopedServerRequest,
   setPrimaryGateway,
   setPrimaryGatewayConnection
 } from '@/store/gateway'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
-import { primarySocketConnectionId } from '@/store/gateway-primary-socket'
 import { type GatewayReconnectOptions, reconnectGateway, registerGatewayReconnect } from '@/store/gateway-reconnect'
 import {
   $gatewaySwitching,
@@ -71,13 +74,15 @@ import {
   isCurrentGatewaySwitch,
   registerGatewaySwitchLifecycle
 } from '@/store/gateway-switch'
+import { forgetItemIndexOwner } from '@/store/item-index'
 import { watchLocalRuntimeJobs } from '@/store/local-runtime-jobs'
-import { dismissNotification, notify, notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
-import { registerPrimaryGatewayRecovery } from '@/store/primary-gateway-recovery'
+import { notify, notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
+import { startPresenceReporter } from '@/store/presence'
 import {
   $activeGatewayProfile,
   currentProfileSelectionRevision,
   ensureGatewayProfile,
+  foregroundShows,
   normalizeProfileKey,
   refreshActiveProfile
 } from '@/store/profile'
@@ -113,13 +118,13 @@ import {
 import { warnIfTerminalBackendUnavailable } from '@/store/terminal-backend-warning'
 import { isPeerInstanceWindow, windowProfileOverride } from '@/store/windows'
 
-import { isRemoteUpdatePausedBootError, RemoteUpdateWait } from '../remote-update-wait'
-
-import { BootTimeoutRecovery, isBackendReadinessTimeout } from './boot-timeout-recovery'
 import { stashGatewaySurvivor, survivorIsStale, takeGatewaySurvivor } from './gateway-hmr-survivor'
 import { notifyPrimaryReauth } from './primary-reauth-notice'
 import { useConnectionsRegistry } from './use-connections-registry'
 import { useDefaultProfilePreference } from './use-default-profile-preference'
+import { useLauncherTransitions } from './use-launcher-transitions'
+import { createWakeRecovery, type ReconnectAttemptSource, type WakeSignalSource } from './wake-recovery'
+import { type BootStage, decideBootRetry, mintBootGatewayWsUrl } from './webapp-boot-mint-retry'
 
 // After the reconnect loop has been failing for this long, raise a NON-blocking
 // warning toast. Full-screen BootFailureOverlay used to lock the user out of
@@ -153,15 +158,12 @@ const WAKE_RECONNECT_HOLDOFF_MS = 15_000
 // The renderer re-attempts the whole boot with the same full-jitter backoff the
 // post-boot reconnect loop uses, up to this many attempts. Retries are bounded
 // and end in the real recovery affordance (the boot-failure overlay with
-// Retry / Settings), never an infinite spinner. Readiness timeouts instead keep
-// their recovery overlay visible while probing; reauth never retries.
+// Retry / Settings), never an infinite spinner. Local failures and confirmed
+// reauth rejections never enter this loop.
 const BOOT_RETRY_MAX_ATTEMPTS = 5
 // Base delay for boot retries. Deliberately slower than the socket reconnect
 // loop's 300ms: each attempt may rebuild an SSH master + remote dashboard.
 const BOOT_RETRY_BASE_DELAY_MS = 2_000
-// [daveey] Stable ids for the backend-exit notices: a repeat replaces, a reopen dismisses.
-export const BACKEND_EXIT_TOAST_ID = 'backend-exit'
-export const BACKEND_UPDATING_TOAST_ID = 'backend-updating'
 
 // While any of the RECONNECT_ATTEMPT_TIMEOUT_MS-bounded awaits below is
 // pending, `reconnecting` never clears, so scheduleReconnect()/
@@ -279,6 +281,78 @@ interface GatewayBootOptions {
   refreshSessions: (shouldPublish?: () => boolean) => Promise<void>
 }
 
+/**
+ * A plugin moved one profile's backend (host.setProfileBackend /
+ * clearProfileBackend): redial only that profile's socket, in place, so the
+ * page never blanks and the window stays on the profile it shows. Which socket
+ * serves the profile is this window's own record; main's primary can differ
+ * after a renderer reload. False: run the full switch instead.
+ *
+ * The profile is one of THIS computer's. `otherGateway`: the window's primary
+ * socket is a registered gateway's, whose profile of the same name did not
+ * move. That socket and whatever the window shows through it stay as they are;
+ * only a socket the window dialed for the local profile itself is redialed.
+ */
+// The newest move of a profile owns its redial.
+const redialTurns = new Map<string, number>()
+
+async function redialMovedProfile(
+  profile: string,
+  redialPrimary: (profile: string) => Promise<boolean>,
+  otherGateway: boolean,
+  stopped: () => boolean
+): Promise<boolean> {
+  const turn = (redialTurns.get(profile) ?? 0) + 1
+
+  redialTurns.set(profile, turn)
+
+  try {
+    if (!otherGateway && profile === normalizeProfileKey(primaryGatewayProfile())) {
+      // A socket the window dialed for the profile beside its primary one moved too.
+      await redialProfileGateway(profile)
+
+      return await redialPrimary(profile)
+    }
+  } catch (error) {
+    console.warn(`[gateway] redial of "${profile}" after its backend moved failed`, error)
+
+    return true
+  }
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      // The redial moves the window only while it shows the profile, and
+      // after a pick that is still connecting has landed.
+      const shown = await foregroundShows(profile)
+
+      await redialProfileGateway(profile, { shown: shown && !(otherGateway && isActivePrimary()) })
+
+      return true
+    } catch (error) {
+      console.warn(`[gateway] redial of "${profile}" after its backend moved failed`, error)
+    }
+
+    // The route could not be read, so a profile the window shows through the
+    // primary socket is still on the backend it left (this computer's own,
+    // when a plugin took the profile over). Ask again, with the reconnect
+    // backoff. A profile that reached a socket of its own meanwhile is left
+    // on it, one the window no longer shows asks nothing, and a redial that
+    // waited here stops once the profile has moved again.
+    await new Promise(resolve => setTimeout(resolve, reconnectBackoffDelayMs(attempt)))
+
+    if (stopped() || redialTurns.get(profile) !== turn || !isActivePrimary()) {
+      return true
+    }
+  }
+}
+
+/** A registered gateway on another machine, not this computer's own backend ("This device"). */
+function isOtherGateway(connection: HermesConnection | null): boolean {
+  return Boolean(
+    connection?.registryScoped && connection.connectionId && connection.connectionId !== LOCAL_CONNECTION_ID
+  )
+}
+
 export function useGatewayBoot({
   beforeConnectionSwitch,
   handleGatewayEvent,
@@ -311,8 +385,18 @@ export function useGatewayBoot({
     refreshSessions
   }
 
+  useLauncherTransitions()
+
+  // One presence reporter per window, beside the connection it reports on; it never renders.
+  useEffect(() => startPresenceReporter(), [])
+
+  const [bootNonce, setBootNonce] = useState(0)
+
+  useEffect(() => registerBootRetry(() => setBootNonce(n => n + 1)), [])
+
   useEffect(() => {
     let cancelled = false
+    const bootAbort = new AbortController()
     const desktop = window.hermesDesktop
 
     // Window-state IPC (fullscreen / traffic-light position) that lands while
@@ -386,11 +470,6 @@ export function useGatewayBoot({
     // wait (#112899). Cleared wherever a FRESH boot lifecycle starts: a soft
     // switch and the renderer's own bounded retry (#82679).
     let bootFailed = false
-    let reconnecting = false
-    // One redial per outage may be brought forward by a request waiting on the
-    // closed primary (registerPrimaryGatewayRecovery below); later waiters ride
-    // the backoff. Cleared when the socket opens.
-    let redialExpedited = false
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let reconnectAttempt = 0
     // Wall-clock of the current socket's 'open'; null while not open.
@@ -400,14 +479,6 @@ export function useGatewayBoot({
     // Why the next post-open close happens, when this hook closes the socket itself
     // (friction telemetry): a liveness timeout is a real drop, a manual reconnect is not.
     let ownCloseReason: 'manual' | 'timeout' | null = null
-    // Consecutive unanswered liveness probes (#95327): a busy-but-healthy
-    // backend can fail one probe; only a STREAK proves a genuinely dead
-    // socket while turns are in flight. Reset on any successful probe or a
-    // clean socket open.
-    let livenessProbeFailures = 0
-    // Bounded re-probe scheduled instead of an immediate teardown when a
-    // probe times out mid-turn (see gateway-liveness-policy.ts).
-    let livenessReprobeTimer: ReturnType<typeof setTimeout> | null = null
     // Wall-clock start of the current disconnect episode (first failed
     // reconnect attempt); null while healthy. Drives the time-based
     // escalation below. Reset on a stable open or a manual/wake reconnect.
@@ -445,9 +516,8 @@ export function useGatewayBoot({
 
     // Bounded automatic boot retry for transient REMOTE failures (#82679).
     let bootRetryAttempt = 0
+    let bootAttemptStartedAt: number | null = null
     let bootRetryTimer: ReturnType<typeof setTimeout> | null = null
-    const remoteUpdateWait = new RemoteUpdateWait()
-    const timeoutRecovery = new BootTimeoutRecovery()
 
     const clearBootRetryTimer = () => {
       if (bootRetryTimer !== null) {
@@ -482,34 +552,26 @@ export function useGatewayBoot({
       }
     }
 
-    const clearLivenessReprobeTimer = () => {
-      if (livenessReprobeTimer !== null) {
-        clearTimeout(livenessReprobeTimer)
-        livenessReprobeTimer = null
-      }
-    }
+    const wakeRecovery = createWakeRecovery({
+      canProbe: () => !cancelled && bootCompleted && gatewayOpen() && !$gatewaySwitching.get(),
+      canReconnect: () => !cancelled && !primaryReauthError && !gatewayOpen() && !$gatewaySwitching.get(),
+      getWorkingSessionCount: () => $workingSessionIds.get().length,
+      onReprobeForceClose: () => {
+        ownCloseReason = 'timeout'
+        gateway.close()
+      },
+      probe: () => probeGatewayLiveness(gateway)
+    })
 
-    // One bounded retry before a mid-turn teardown: the first probe timeout
-    // while work is in flight is inconclusive (a busy backend starves the
-    // loop without being dead), so re-probe once after a short delay instead
-    // of force-closing a socket a running turn still rides on (#95327).
-    const scheduleLivenessReprobe = () => {
-      if (cancelled || livenessReprobeTimer !== null || $gatewaySwitching.get()) {
+    const attemptReconnect = async (
+      manual?: { profile: string; activationEpoch: number },
+      source: ReconnectAttemptSource = 'backoff'
+    ) => {
+      const attempt = wakeRecovery.beginReconnectAttempt(source)
+
+      if (!attempt) {
         return
       }
-
-      livenessReprobeTimer = setTimeout(() => {
-        livenessReprobeTimer = null
-        void reconnectNow()
-      }, LIVENESS_REPROBE_DELAY_MS)
-    }
-
-    const attemptReconnect = async (manual?: { profile: string; activationEpoch: number }) => {
-      if (cancelled || primaryReauthError || reconnecting || gatewayOpen() || $gatewaySwitching.get()) {
-        return
-      }
-
-      reconnecting = true
 
       try {
         // Drop a stale REMOTE backend cache before re-dialing. After sleep/wake a
@@ -532,7 +594,12 @@ export function useGatewayBoot({
         const lookupRevision = primaryRouteRevision
 
         const conn = await withTimeout(
-          primaryReconnectConnection(desktop, primaryConnection),
+          primaryConnection?.registryScoped && primaryConnection.connectionId
+            ? (desktop.getConnectionFor?.({
+                connectionId: primaryConnection.connectionId,
+                profile: primaryConnection.profile
+              }) ?? Promise.reject(new Error('Registry gateway connection is unavailable')))
+            : desktop.getConnection(primaryConnection?.profile),
           RECONNECT_ATTEMPT_TIMEOUT_MS,
           'Timed out reconnecting to Hermes backend'
         )
@@ -605,20 +672,10 @@ export function useGatewayBoot({
         // A manual retry may finish after the user has moved to another route.
         if (!manual || (isActivePrimary() && gatewayActivationEpoch() === manual.activationEpoch)) {
           reconcileBusyStatesOnReconnect()
-          void flushCommittedStripeReports()
-          // Bounded: `reconnecting` stays set until these settle, and while it
-          // is set a drop of the socket just reopened is not redialed. A hung
-          // refresh would latch the primary closed until a reload.
-          await withTimeout(
-            callbacksRef.current.refreshHermesConfig(),
-            RECONNECT_ATTEMPT_TIMEOUT_MS,
-            'Timed out refreshing config after reconnect'
-          ).catch(() => undefined)
-          await withTimeout(
-            callbacksRef.current.refreshSessions(),
-            RECONNECT_ATTEMPT_TIMEOUT_MS,
-            'Timed out refreshing sessions after reconnect'
-          ).catch(() => undefined)
+          await Promise.all([
+            callbacksRef.current.refreshHermesConfig().catch(() => undefined),
+            callbacksRef.current.refreshSessions().catch(() => undefined)
+          ])
         }
       } catch (err) {
         // OAuth session expired mid-reconnect: surface the actionable "sign in
@@ -633,9 +690,9 @@ export function useGatewayBoot({
           notifyPrimaryReauth(primaryReauthError, () => primaryReauthError ?? '')
         }
       } finally {
-        reconnecting = false
+        const retryAction = wakeRecovery.finishReconnectAttempt(attempt)
 
-        if (!cancelled && !primaryReauthError && !gatewayOpen() && !$gatewaySwitching.get()) {
+        if (retryAction !== 'none') {
           if (reconnectFailingSince === null) {
             reconnectFailingSince = Date.now()
           }
@@ -657,7 +714,12 @@ export function useGatewayBoot({
             })
           }
 
-          scheduleReconnect(manual)
+          if (retryAction === 'prompt') {
+            clearReconnectTimer()
+            void attemptReconnect(manual, 'wake')
+          } else {
+            scheduleReconnect(manual)
+          }
         }
       }
     }
@@ -666,7 +728,7 @@ export function useGatewayBoot({
       if (
         cancelled ||
         primaryReauthError ||
-        reconnecting ||
+        wakeRecovery.isReconnecting() ||
         reconnectTimer !== null ||
         gatewayOpen() ||
         $gatewaySwitching.get()
@@ -682,11 +744,14 @@ export function useGatewayBoot({
       reconnectAttempt += 1
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null
-        void attemptReconnect(manual)
+        void attemptReconnect(manual, 'backoff')
       }, delay)
     }
 
-    const reconnectNow = async ({ forceOpenSocket = false }: { forceOpenSocket?: boolean } = {}) => {
+    const reconnectNow = async ({
+      forceOpenSocket = false,
+      source = 'focus'
+    }: { forceOpenSocket?: boolean; source?: WakeSignalSource } = {}) => {
       if (cancelled || !bootCompleted || $gatewaySwitching.get()) {
         return
       }
@@ -695,63 +760,21 @@ export function useGatewayBoot({
       resetReconnectBackoff()
       reconnectSecondaryGateways({ forceOpenSockets: forceOpenSocket })
 
-      // Browser WebSocket state can remain OPEN after sleep even though the OS
-      // discarded the underlying TCP connection. Strong recovery signals used
-      // to blind-close here, but that churned perfectly healthy connections on
-      // every wake/online blip — the liveness probe below now decides, closing
-      // only a socket that is provably dead.
-
       if (!gatewayOpen()) {
-        await attemptReconnect()
+        if (wakeRecovery.isReconnecting()) {
+          wakeRecovery.noteWakeWhileReconnecting(source)
+
+          return
+        }
+
+        await attemptReconnect(undefined, 'wake')
 
         return
       }
 
-      // The socket reports open, but sleep/wake (or a silent network drop)
-      // can leave a half-open TCP connection: no close event fires, so
-      // connectionState stays 'open' while every RPC hangs until its per-call
-      // timeout — prompt.submit's is 30 minutes, which reads as "enter does
-      // nothing until I restart the app". Probe liveness with a short-bounded
-      // ping; on failure force the socket down so the onState handler above
-      // schedules a reconnect (and resetTileRuntimeBindings re-resumes tiles),
-      // instead of letting the user's next submit hang against a dead socket.
-      //
-      // A TIMEOUT is not always proof of death, though (#95327): a backend
-      // mid-tool-call can starve its loop past this budget while perfectly
-      // alive, and tearing the socket down then feeds the gateway's
-      // ws_orphan_reap interrupt — the turn dies as a bare "Operation
-      // interrupted." placeholder. While any session still reports working,
-      // one inconclusive probe DEFERS the teardown behind a bounded re-probe;
-      // only an exhausted streak (or no in-flight work) closes.
-      try {
-        await probeGatewayLiveness(gateway)
-        livenessProbeFailures = 0
-      } catch (probeErr) {
-        // A version-skewed backend that predates the ping method answers
-        // -32601 (method not found) — a HEALTHY response, not a dead socket.
-        // Force-closing on it would spin the reconnect loop forever. Every
-        // other failure (timeout on a swallowed ping, transport error) means
-        // the socket is not PROVABLY alive and must eventually be rebuilt.
-        if (probeErr instanceof JsonRpcGatewayError && probeErr.code === -32601) {
-          livenessProbeFailures = 0
+      const outcome = await wakeRecovery.probeLiveness()
 
-          return
-        }
-
-        livenessProbeFailures += 1
-
-        const decision = decideLivenessForceClose({
-          workingSessionCount: $workingSessionIds.get().length,
-          consecutiveFailures: livenessProbeFailures
-        })
-
-        if (!decision.close) {
-          scheduleLivenessReprobe()
-
-          return
-        }
-
-        livenessProbeFailures = 0
+      if (outcome.status === 'dead' && wakeRecovery.consumeForceClose(outcome.token)) {
         ownCloseReason = 'timeout'
         gateway.close()
       }
@@ -785,10 +808,6 @@ export function useGatewayBoot({
 
       // Initial registry publication can precede boot. Resolve captured launch
       // intent explicitly rather than through that still-initializing mirror.
-      if (startup && desktop.getStartupConnection) {
-        return unwrapStartupConnection(await desktop.getStartupConnection(route))
-      }
-
       if (route?.connectionId && desktop.getConnectionFor) {
         return desktop.getConnectionFor(route)
       }
@@ -879,15 +898,66 @@ export function useGatewayBoot({
       }
     }
 
+    const redialPrimaryInPlace = async (profile: string): Promise<boolean> => {
+      // The window's primary profile moved; main already retired its backend.
+      // Redial the primary socket the way a manual reconnect does: the session
+      // lists, the open chat and the shown profile stay. False while booting,
+      // during a switch, or for a registry-scoped primary.
+      if (!bootCompleted || $gatewaySwitching.get() || primaryConnection?.registryScoped) {
+        return false
+      }
+
+      // A reconnect still looking up the OLD route drops it and looks again.
+      primaryRouteRevision += 1
+      primaryReauthError = null
+      reauthNotified = false
+      wakeRecovery.noteRouteChange()
+      ownCloseReason = 'manual'
+      gateway.close()
+      clearReconnectTimer()
+      resetReconnectBackoff()
+
+      if (wakeRecovery.isReconnecting()) {
+        return true
+      }
+
+      const shown = normalizeProfileKey($activeGatewayProfile.get())
+
+      await attemptReconnect({ profile: shown, activationEpoch: gatewayActivationEpoch() }, 'manual')
+
+      // A profile still shown THROUGH the primary socket (the shared host
+      // backend) resolves its own route again now that the primary moved.
+      if (!cancelled && shown !== profile && (await foregroundShows(shown)) && isActivePrimary()) {
+        await ensureGatewayProfile(shown).catch(error => {
+          console.warn(`[gateway] redial of "${shown}" after "${profile}" moved failed`, error)
+        })
+      }
+
+      return true
+    }
+
     // Soft gateway-mode apply: main tore down the primary without reloading.
     // Wipe session lists so skeletons retrigger, then re-dial in place.
-    const softSwitch = async () => {
+    const softSwitch = async (detail?: { profile?: string }) => {
       if (cancelled) {
         return
       }
 
+      // Only one profile's backend moved. Any other apply raises its switch
+      // barrier in this same tick.
+      if (
+        detail?.profile &&
+        (await redialMovedProfile(
+          normalizeProfileKey(detail.profile),
+          redialPrimaryInPlace,
+          isOtherGateway(primaryConnection),
+          () => cancelled
+        ))
+      ) {
+        return
+      }
+
       let switchToken: null | ReturnType<typeof beginGatewaySwitch> = null
-      let switchCompleted = false
 
       try {
         // Barrier up + machine-context reset + session wipe, in one synchronous
@@ -896,13 +966,11 @@ export function useGatewayBoot({
         // token is returned and must follow the normal boot-failure path.
         switchToken = beginGatewaySwitch()
         const ownsSwitch = () => !cancelled && switchToken !== null && isCurrentGatewaySwitch(switchToken)
-        timeoutRecovery.invalidate()
         clearReconnectTimer()
         clearBootRetryTimer()
-        clearLivenessReprobeTimer()
-        livenessProbeFailures = 0
+        wakeRecovery.noteRouteChange()
         bootRetryAttempt = 0
-        remoteUpdateWait.reset()
+        bootAttemptStartedAt = null
         resetReconnectBackoff()
         reauthNotified = false
         primaryReauthError = null
@@ -1000,7 +1068,6 @@ export function useGatewayBoot({
 
         completeDesktopBoot()
         bootCompleted = true
-        switchCompleted = true
         // Rediscover local-runtime jobs (model downloads, runtime installs)
         // that were running before a reload — the backend registry is the
         // authority; this just resumes following it.
@@ -1029,26 +1096,13 @@ export function useGatewayBoot({
         // returning. Never use token-less teardown here: it would force down a
         // newer switch started synchronously by error recovery/notification UI.
         if (switchToken !== null) {
-          const owned = isCurrentGatewaySwitch(switchToken)
           endGatewaySwitch(switchToken)
-
-          // A drop while the switch held the barrier was not redialed (the
-          // close handler defers to the switch). Arm the backoff now.
-          if (owned && switchCompleted) {
-            scheduleReconnect()
-          }
         }
       }
     }
 
     const onBootProgress = (payload: DesktopBootProgress) => {
       if (cancelled) {
-        return
-      }
-
-      if (payload.phase === 'bootstrap.reset') {
-        timeoutRecovery.expedite()
-
         return
       }
 
@@ -1098,18 +1152,22 @@ export function useGatewayBoot({
       })
       .catch(() => undefined)
 
-    function startBootProgress() {
-      setDesktopBootStep({
-        phase: 'renderer.boot',
-        message: translateNow('boot.steps.startingDesktopConnection'),
-        progress: 6
-      })
+    if (bootNonce > 0) {
+      resumeDesktopBootForRetry(translateNow('boot.steps.retryingRemoteBackend'))
     }
 
-    startBootProgress()
+    setDesktopBootStep({
+      phase: 'renderer.boot',
+      message: bootStepCopy('startingDesktopConnection'),
+      progress: 6
+    })
 
-    // HMR reuses the parked open socket to preserve live sessions; stale sockets
-    // boot fresh. Production has no import.meta.hot and eliminates this module.
+    // HMR adoption: in a dev hot update, the previous effect instance parked its
+    // still-open socket instead of closing it (see the cleanup below). Re-adopt
+    // it so an edit doesn't drop the live agent session. A stale (closed) parked
+    // socket is discarded and we boot fresh. No-op in production: import.meta.hot
+    // is undefined there, so this folds to `null` and the whole survivor module
+    // dead-code-eliminates out of the bundle.
     const survivor = import.meta.hot ? takeGatewaySurvivor() : null
     const adoptedFromHmr = Boolean(survivor && !survivorIsStale(survivor))
 
@@ -1216,17 +1274,12 @@ export function useGatewayBoot({
       reportPrimaryGatewayState(st)
 
       if (st === 'open') {
-        // [daveey] The backend is serving again: whatever exit notice is up is stale.
-        dismissNotification(BACKEND_EXIT_TOAST_ID)
-        dismissNotification(BACKEND_UPDATING_TOAST_ID)
         bootSnapshotSuperseded = true
         openedAt = Date.now()
         reauthNotified = false
         primaryReauthError = null
-        livenessProbeFailures = 0
-        redialExpedited = false
         clearReconnectTimer()
-        clearLivenessReprobeTimer()
+        wakeRecovery.noteSocketOpen()
 
         // A revalidate-driven reconnect can rebuild the backend in place when the
         // cached remote was found dead, which re-drives the boot-progress overlay.
@@ -1237,6 +1290,8 @@ export function useGatewayBoot({
           completeDesktopBoot()
         }
       } else if (st === 'closed' || st === 'error') {
+        wakeRecovery.noteSocketClosed()
+
         if (isStableOpen(openedAt)) {
           resetReconnectBackoff()
         }
@@ -1269,9 +1324,7 @@ export function useGatewayBoot({
         recordConnectionWire(primaryWireSource($primaryGatewayRoute.get(), $connection.get()), gateway.sessionWire)
       }
 
-      // The primary socket's own source, never the foregrounded one: a secondary in front made
-      // primary plugin pushes look like they came from that secondary.
-      const connectionId = primarySocketConnectionId()
+      const connectionId = activeGatewayConnectionId()
       const sourceProfile = canonicalOwnerProfile(event) ?? sourceProfileNow()
 
       const scopedEvent = {
@@ -1312,7 +1365,7 @@ export function useGatewayBoot({
     // nudges below.
     let lastForcedWakeReconnectAt = 0
 
-    const forceReconnectNow = () => {
+    const forceReconnectNow = (source: WakeSignalSource) => {
       // reconnectNow no-ops while boot is incomplete or a gateway switch is in
       // flight; stamping the holdoff then would burn the window and drop the
       // next 'online' (often the one with the network actually back), leaving
@@ -1332,27 +1385,11 @@ export function useGatewayBoot({
         lastForcedWakeReconnectAt = now
       }
 
-      void reconnectNow({ forceOpenSocket: forced })
+      void reconnectNow({ forceOpenSocket: forced, source })
     }
 
-    const offPowerResume = desktop.onPowerResume?.(() => void forceReconnectNow())
-    const offConnectionApplied = desktop.onConnectionApplied?.(() => void softSwitch())
-
-    // Owner-pinned store requests on the closed primary wait for THIS redial
-    // (fresh descriptor and ticket) instead of failing or dialing on their own.
-    const offPrimaryRecovery = registerPrimaryGatewayRecovery(gateway, () => {
-      if (cancelled || !bootCompleted || primaryReauthError || $gatewaySwitching.get()) {
-        return false
-      }
-
-      if (!reconnecting && !gatewayOpen() && !redialExpedited) {
-        redialExpedited = true
-        clearReconnectTimer()
-        void attemptReconnect()
-      }
-
-      return true
-    })
+    const offPowerResume = desktop.onPowerResume?.(() => void forceReconnectNow('power-resume'))
+    const offConnectionApplied = desktop.onConnectionApplied?.(detail => void softSwitch(detail))
 
     const offGatewayReconnect = registerGatewayReconnect(async (options?: GatewayReconnectOptions) => {
       if (cancelled || !bootCompleted || $gatewaySwitching.get()) {
@@ -1382,62 +1419,58 @@ export function useGatewayBoot({
         clearReconnectTimer()
         resetReconnectBackoff()
 
-        await attemptReconnect({
-          profile: normalizeProfileKey($activeGatewayProfile.get()),
-          activationEpoch: gatewayActivationEpoch()
-        })
-
-        return
-      }
-
-      // A restart follow-through does not automatically need a teardown.
-      // `serve` dies with the app but the messaging gateway survives it
-      // (apps/desktop/AGENTS.md), so in the common case this socket is still
-      // healthy — force-closing it would reject every in-flight RPC and
-      // self-inflict the reconnect the follow-through is meant to perform.
-      // Probe first: a provably-alive transport is left alone, and while a
-      // turn is in flight an inconclusive probe defers behind the same
-      // bounded re-probe the wake path uses (#95327) instead of
-      // deterministically killing it. A probe that stays unanswered with no
-      // work in flight still closes and re-dials, so a restart that DID take
-      // this socket down is recovered here and now.
-      try {
-        await probeGatewayLiveness(gateway)
-        livenessProbeFailures = 0
-
-        return
-      } catch (probeErr) {
-        // A version-skewed backend that predates the ping method answers
-        // -32601 (method not found) — a HEALTHY response, not a dead socket.
-        if (probeErr instanceof JsonRpcGatewayError && probeErr.code === -32601) {
-          livenessProbeFailures = 0
+        if (wakeRecovery.isReconnecting()) {
+          wakeRecovery.noteWakeWhileReconnecting('manual')
 
           return
         }
 
-        const decision = decideLivenessForceClose({
-          workingSessionCount: $workingSessionIds.get().length,
-          consecutiveFailures: livenessProbeFailures + 1
-        })
+        await attemptReconnect(
+          {
+            profile: normalizeProfileKey($activeGatewayProfile.get()),
+            activationEpoch: gatewayActivationEpoch()
+          },
+          'manual'
+        )
 
-        if (!decision.close) {
-          livenessProbeFailures += 1
-          scheduleLivenessReprobe()
+        return
+      }
 
+      if (gatewayOpen()) {
+        const outcome = await wakeRecovery.probeLiveness()
+
+        if (outcome.status !== 'dead') {
           return
         }
 
-        livenessProbeFailures = 0
+        if (wakeRecovery.consumeForceClose(outcome.token)) {
+          ownCloseReason = 'manual'
+          gateway.close()
+        } else if (!wakeRecovery.isRouteCurrent(outcome.token) || gatewayOpen()) {
+          return
+        }
       }
 
-      ownCloseReason = 'manual'
-      gateway.close()
+      if (cancelled || $gatewaySwitching.get()) {
+        return
+      }
+
       clearReconnectTimer()
       resetReconnectBackoff()
-      await attemptReconnect({
-        profile: normalizeProfileKey($activeGatewayProfile.get()),
-        activationEpoch: gatewayActivationEpoch()
-      })
+
+      if (wakeRecovery.isReconnecting()) {
+        wakeRecovery.noteWakeWhileReconnecting('manual')
+
+        return
+      }
+
+      await attemptReconnect(
+        {
+          profile: normalizeProfileKey($activeGatewayProfile.get()),
+          activationEpoch: gatewayActivationEpoch()
+        },
+        'manual'
+      )
     })
 
     // Registry lifecycle: a removed connection's secondaries must close NOW
@@ -1463,18 +1496,19 @@ export function useGatewayBoot({
         // owner hints naming it so its sessions are not pinned (fail-closed)
         // to a route that no longer exists.
         forgetSessionOwnerHintsForConnection(payload.connectionId)
+        forgetItemIndexOwner(payload.connectionId)
       }
     })
 
-    const onOnline = () => void forceReconnectNow()
+    const onOnline = () => void forceReconnectNow('online')
 
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void reconnectNow()
+        void reconnectNow({ source: 'visibility' })
       }
     }
 
-    const onFocus = () => void reconnectNow()
+    const onFocus = () => void reconnectNow({ source: 'focus' })
 
     window.addEventListener('online', onOnline)
     document.addEventListener('visibilitychange', onVisible)
@@ -1535,7 +1569,6 @@ export function useGatewayBoot({
     const offActiveSession = $activeSessionId.subscribe(() => recomputeKeptGateways())
     const offSessionTiles = $sessionTiles.subscribe(() => recomputeKeptGateways())
     const offActiveProfile = $activeGatewayProfile.subscribe(() => recomputeKeptGateways())
-    const offTiles = $sessionTiles.subscribe(() => recomputeKeptGateways())
     const offSelectedSession = $selectedStoredSessionId.subscribe(() => recomputeKeptGateways())
     const offSessionOwnerHolds = $sessionOwnerHoldRevision.subscribe(() => recomputeKeptGateways())
 
@@ -1549,27 +1582,8 @@ export function useGatewayBoot({
       }
     })
 
-    const offExit = desktop.onBackendExit(exit => {
+    const offExit = desktop.onBackendExit(() => {
       if ($gatewaySwitching.get()) {
-        return
-      }
-
-      // [daveey] A core update (or our own update hand-off) stopped the backend
-      // on purpose and main is already parked to respawn it when the update
-      // ends: not a crash. No red card and no failed boot overlay (main's boot
-      // progress already says "An update is finishing"); post-boot, one quiet
-      // notice that the socket's reopen dismisses.
-      if (exit?.planned === 'update') {
-        if (!$desktopBoot.get().running && !$desktopBoot.get().visible) {
-          notify({
-            id: BACKEND_UPDATING_TOAST_ID,
-            kind: 'info',
-            title: translateNow('boot.errors.backendUpdating'),
-            message: translateNow('boot.errors.backendUpdatingMessage'),
-            durationMs: 0
-          })
-        }
-
         return
       }
 
@@ -1591,10 +1605,7 @@ export function useGatewayBoot({
       // Post-boot: the shell's restart intent recycles a local service via main
       // (or re-dials a remote one) and does not depend on this hook's
       // reconnect gate, unlike reconnectGateway().
-      // [daveey] One card per outage: a repeat exit replaces it (stable id) and
-      // the socket's reopen dismisses it.
       notify({
-        id: BACKEND_EXIT_TOAST_ID,
         kind: 'error',
         title: translateNow('boot.errors.backendStopped'),
         message: translateNow('boot.errors.backgroundExited'),
@@ -1610,43 +1621,14 @@ export function useGatewayBoot({
       })
     })
 
-    function ownsBoot(revision: number) {
-      return !cancelled && revision === timeoutRecovery.revision
-    }
-
-    async function resolveBootBackend(recovering: boolean, revision: number) {
-      const conn = await withTimeout(
-        getWindowBackend(true),
-        recovering ? RECONNECT_ATTEMPT_TIMEOUT_MS : BACKEND_BOOT_WAIT_TIMEOUT_MS,
-        'Timed out connecting to Hermes backend',
-        error => { throw backendReadinessTimeout(error.message) }
-      )
-
-      if (!ownsBoot(revision)) {
-        return null
-      }
-
-      timeoutRecovery.stop()
-
-      if (recovering) {
-        bootFailed = false
-        resumeDesktopBootForRetry(translateNow('boot.steps.connectingGateway'))
-      }
-
-      return conn
-    }
-
-    function remoteDial(conn: HermesConnection, wsUrl: string) {
-      return conn.mode === 'remote' && isGatewayWebSocketUrl(wsUrl)
-    }
-
-    async function boot(recoveringTimeout = false) {
-      const revision = timeoutRecovery.revision
+    async function boot() {
       const selectionRevision = currentProfileSelectionRevision()
+      bootAttemptStartedAt ??= Date.now()
+      let bootConnection: HermesConnection | null = null
       // Where this boot attempt got to — a historical fact, not a late read of
       // gateway.connectionState. A socket can close after a successful dial;
       // later initialization errors must not be reclassified as boot dials.
-      let stage: 'resolving' | 'minting' | 'dialing' | 'connected' = 'resolving'
+      let stage: BootStage = 'resolving'
 
       try {
         // A profile-pinned helper window (the HUD) dials its target profile's
@@ -1656,12 +1638,21 @@ export function useGatewayBoot({
         // round-trip must not hang "Starting Hermes…" forever. Initial boot
         // rides out a full backend cold spawn, so it gets the shared 45s
         // backend-boot budget, not the 20s reconnect budget.
-        const conn = await resolveBootBackend(recoveringTimeout, revision)
+        const conn = await withPausableTimeout(
+          getWindowBackend(true),
+          BACKEND_BOOT_WAIT_TIMEOUT_MS,
+          'Timed out connecting to Hermes backend',
+          onChange => $desktopBoot.subscribe(onChange),
+          () => $desktopBoot.get().phase === 'backend.default-plugins',
+          undefined,
+          bootAbort.signal
+        )
 
-        if (!conn) {
+        if (cancelled) {
           return
         }
 
+        bootConnection = conn
         stage = 'minting'
 
         setDesktopBootStep({
@@ -1679,7 +1670,7 @@ export function useGatewayBoot({
         const profileLookup = lookupPrimaryProfile(conn)
         const primaryProfile = await profileLookup.catch(() => normalizeProfileKey(primaryProfileOverride(conn)))
 
-        if (!ownsBoot(revision)) {
+        if (cancelled) {
           return
         }
 
@@ -1708,16 +1699,12 @@ export function useGatewayBoot({
         // connecting with a dead ticket. Auth rejection asks for sign-in. This
         // await is bounded like the reconnect path (#93454) so a wedged mint
         // reaches the recovery affordance instead of hanging "Starting Hermes…".
-        const wsUrl = await withTimeout(
-          resolveDesktopGatewayWsUrl(desktop, conn),
-          RECONNECT_ATTEMPT_TIMEOUT_MS,
-          'Timed out minting the gateway WebSocket URL'
-        )
+        const wsUrl = await mintBootGatewayWsUrl(desktop, conn, bootAbort.signal)
 
         // Only a valid WebSocket dial against a remote descriptor counts as a
         // transient renderer-side failure; URL and capability failures stay
         // terminal at their own boundaries.
-        if (remoteDial(conn, wsUrl)) {
+        if (conn.mode === 'remote' && isGatewayWebSocketUrl(wsUrl)) {
           stage = 'dialing'
         }
 
@@ -1749,14 +1736,14 @@ export function useGatewayBoot({
 
               await gateway.connect(url)
             },
-            isCancelled: () => !ownsBoot(revision),
+            isCancelled: () => cancelled,
             initialUrl: wsUrl
           })
         }
 
         stage = 'connected'
 
-        if (!ownsBoot(revision)) {
+        if (cancelled) {
           return
         }
 
@@ -1787,59 +1774,33 @@ export function useGatewayBoot({
           // app usable with an empty sidebar (the reconnect/turn refreshes
           // retry it), not brick boot behind the "Hermes couldn't start"
           // overlay. Matches the reconnect + softSwitch call sites.
-          callbacksRef.current.refreshSessions().catch(() => {
-            setSessionsLoading(false)
-          })
+          callbacksRef.current
+            .refreshSessions()
+            .catch(() => {
+              setSessionsLoading(false)
+            })
+            .finally(() => {
+              if (!cancelled) {
+                markDesktopBootSessionsLoaded()
+              }
+            })
         ])
 
-        if (!ownsBoot(revision)) {
+        if (cancelled) {
           return
         }
 
         completeDesktopBoot()
         bootCompleted = true
         bootRetryAttempt = 0
-        remoteUpdateWait.reset()
-        // A drop before bootCompleted was not redialed by the close handler.
-        scheduleReconnect()
+        bootAttemptStartedAt = null
         // A Docker/SSH terminal backend that fails its probe means shell
         // commands silently cannot run — say so once, with a way out. Cold
         // launch is the common path, so it must warn too, not only softSwitch.
         void warnIfTerminalBackendUnavailable()
       } catch (err) {
-        if (ownsBoot(revision)) {
+        if (!cancelled) {
           const message = err instanceof Error ? err.message : String(err)
-
-          if (isBackendReadinessTimeout(err, stage)) {
-            bootFailed = true
-            failDesktopBoot(message)
-            setSessionsLoading(false)
-            timeoutRecovery.schedule(() => void boot(true))
-
-            return
-          }
-
-          timeoutRecovery.stop()
-          // A remote update pauses SSH startup: poll until it exits or its budget expires.
-          const updatePaused = isRemoteUpdatePausedBootError(err)
-          const updateDelay = updatePaused ? remoteUpdateWait.next() : null
-
-          if (updateDelay !== null) {
-            bootFailed = false
-            resumeDesktopBootForRetry(translateNow('boot.steps.waitingForRemoteUpdate'))
-            clearBootRetryTimer()
-            bootRetryTimer = setTimeout(() => {
-              bootRetryTimer = null
-              void boot()
-            }, updateDelay)
-
-            return
-          }
-
-          // Past the cap the wait stays spent, so the bounded retries below cannot restart a 30 min wait.
-          if (!updatePaused) {
-            remoteUpdateWait.reset()
-          }
 
           // Main's classification (#82679) still decides every failure it can
           // see. The one it cannot see is the renderer-owned WebSocket dial:
@@ -1847,11 +1808,19 @@ export function useGatewayBoot({
           // stale `backend.ready / retryable:false` snapshot, so a remote dial
           // that never became usable is retryable on its own. Anything after a
           // successful dial keeps the terminal recovery surface.
-          const canRetry = bootRetryAttempt < BOOT_RETRY_MAX_ATTEMPTS
-          const retryable = canRetry && (stage === 'dialing' || (await bootFailureIsRetryable()))
+          const decision = await decideBootRetry({
+            attempt: bootRetryAttempt,
+            bootFailureIsRetryable,
+            connection: bootConnection,
+            defaultBaseDelayMs: BOOT_RETRY_BASE_DELAY_MS,
+            error: err,
+            maxAttempts: BOOT_RETRY_MAX_ATTEMPTS,
+            signal: bootAbort.signal,
+            stage,
+            startedAt: bootAttemptStartedAt
+          })
 
-          if (retryable && !cancelled) {
-            const delay = reconnectBackoffDelayMs(bootRetryAttempt, { baseDelayMs: BOOT_RETRY_BASE_DELAY_MS })
+          if (decision.retry && !cancelled) {
             bootRetryAttempt += 1
             bootFailed = false
             resumeDesktopBootForRetry(translateNow('boot.steps.retryingRemoteBackend'))
@@ -1859,7 +1828,7 @@ export function useGatewayBoot({
             bootRetryTimer = setTimeout(() => {
               bootRetryTimer = null
               void boot()
-            }, delay)
+            }, decision.delayMs)
 
             return
           }
@@ -1916,26 +1885,20 @@ export function useGatewayBoot({
       void boot()
     }
 
-    function clearBootTimers() {
-      clearReconnectTimer()
-      clearBootRetryTimer()
-      clearLivenessReprobeTimer()
-      timeoutRecovery.stop()
-    }
-
     return () => {
       cancelled = true
-      offPrimaryRecovery()
+      bootAbort.abort()
       offSwitchLifecycle()
       endGatewaySwitch()
-      clearBootTimers()
+      clearReconnectTimer()
+      clearBootRetryTimer()
+      wakeRecovery.dispose()
       clearInterval(pruneTimer)
       offWorking()
       offAttention()
       offActiveSession()
       offSessionTiles()
       offActiveProfile()
-      offTiles()
       offSelectedSession()
       offSessionOwnerHolds()
       window.removeEventListener('online', onOnline)
@@ -1978,5 +1941,5 @@ export function useGatewayBoot({
       setPrimaryGateway(null)
       $gateway.set(null)
     }
-  }, [])
+  }, [bootNonce])
 }

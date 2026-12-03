@@ -7,7 +7,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 
 import os
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from typing import Any, Iterator
 
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
@@ -171,9 +171,8 @@ def set_session_vars(
     turn_event: Any = None,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
-    ``clear_session_vars(tokens)`` in a ``finally``.  Clearing resets every var to ``""``
-    rather than restoring prior values, EXCEPT a nested re-bind of the session already bound
-    here (same non-empty session key), which restores the outer binding. [daveey]
+    ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
+    to ``""`` rather than restoring prior values (tokens are accepted only for API compat).
 
     ``session_history_delivery`` declares whether the bound chat id is one the client can address again:
     ``"1"`` (audited producers — explicit session-id header, native API sessions, /v1/runs) or
@@ -191,28 +190,8 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
-    try:
-        from agent import runtime_cwd
-        tokens.append(runtime_cwd.set_session_cwd(cwd))
-    except Exception:
-        pass
+    _runtime_cwd("set_session_cwd", cwd)
     return tokens
-
-
-def _nested_rebind_tokens(tokens: list) -> dict | None:
-    """``{var: token}`` when *tokens* re-bound the session key that was already bound (a
-    helper re-binding the turn's own session, e.g. the system-prompt refresh a queued model
-    switch runs on the turn thread), else None.  Only that case restores prior values: a
-    clear after binding a DIFFERENT session must still wipe, so an asyncio task that inherited
-    another session's vars never falls back to that identity. [daveey]"""
-    by_var = {tok.var: tok for tok in tokens or () if isinstance(tok, Token)}
-    key_tok = by_var.get(_SESSION_KEY)
-    if key_tok is None:
-        return None
-    prior = key_tok.old_value
-    if prior is Token.MISSING or prior is _UNSET or not prior or prior != _SESSION_KEY.get():
-        return None
-    return by_var
 
 
 def clear_session_vars(tokens: list) -> None:
@@ -220,20 +199,7 @@ def clear_session_vars(tokens: list) -> None:
     ``get_session_env`` returns empty instead of stale ``os.environ`` values.  Async-delivery
     goes back to ``_UNSET``: a cleared context is default-supported, not opted-out.  Wake
     capability goes back to ``_UNSET`` too — but for the opposite reason: a cleared context has
-    declared nothing, and an undeclared capability FAILS CLOSED (#98619).
-
-    A nested re-bind of the same session restores the outer binding instead: wiping it
-    left the rest of a Desktop turn with no ``HERMES_SESSION_KEY``/``ID``, so its
-    ``kanban_create`` cards were neither stamped nor subscribed. [daveey]"""
-    nested = _nested_rebind_tokens(tokens)
-    if nested is not None:
-        for var, tok in nested.items():
-            prior = tok.old_value
-            if prior is Token.MISSING:  # never bound in this context: own module's "unset"
-                prior = _UNSET if var.name in _VAR_MAP or var in (
-                    _SESSION_ASYNC_DELIVERY, _SESSION_HISTORY_DELIVERY) else ""
-            var.set(prior)
-        return
+    declared nothing, and an undeclared capability FAILS CLOSED (#98619)."""
     for var in _SESSION_VARS:
         var.set("")
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
@@ -264,6 +230,20 @@ def _bound_session_value(name: str) -> Any:
         return ""  # another sender's input joined the running turn: it has no single actor any more
     var = _VAR_MAP.get(name)
     return _UNSET if var is None else var.get()
+
+
+def bound_turn_origin() -> str | None:
+    """``MessageEvent.turn_origin`` of the turn this context runs, ``None`` with no turn bound (a
+    managed worker, cron, the CLI or a plugin's slash command bind no event)."""
+    event = _SESSION_TURN_EVENT.get()
+    return event.turn_origin() if event is not None else None
+
+
+def bound_session_env(name: str) -> str:
+    """``get_session_env`` without the ``os.environ`` fallback: ``""`` when THIS context never bound
+    *name*, so a caller outside a turn never reads the process's (or another session's) values."""
+    value = _bound_session_value(name)
+    return "" if value is _UNSET else value
 
 
 def get_session_env(name: str, default: str = "") -> str:

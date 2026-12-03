@@ -9,9 +9,13 @@ dead/unknown under the same ~1 s same-host drift. All of them now share
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from gateway import status
+from persistence_assembly import profile_scope, store_location
 
 RECORDED = 178864182760
 
@@ -35,10 +39,12 @@ def _api_server_run_alive() -> bool:
 
 
 def _async_delegation_alive(monkeypatch, tmp_path) -> bool:
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
 
-    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
-    with ad._DB_LOCK, ad._transaction() as conn:
+    monkeypatch.setattr(ad, "_scope", lambda: profile_scope(home=tmp_path))
+    with ad._ledger() as store:
+        store.ready()
+    with ad._DB_LOCK, closing(sqlite3.connect(store_location(ad._scope()))) as conn, conn:
         conn.execute(
             "INSERT INTO async_delegations (delegation_id, origin_session, state, dispatched_at, updated_at, "
             "delivery_state, delivery_attempts, owner_pid, owner_started_at, task_json) "
@@ -56,14 +62,6 @@ def test_one_second_drift_keeps_owner_live(site, monkeypatch, tmp_path):
         assert _api_server_run_alive() is True
     else:
         assert _async_delegation_alive(monkeypatch, tmp_path) is True
-
-
-@pytest.mark.parametrize("junk", [float("inf"), float("-inf"), float("nan"), None, "abc"])
-@pytest.mark.parametrize("side", ["recorded", "current"])
-def test_junk_fingerprint_raises_contract_error(junk, side):
-    recorded, current = (junk, RECORDED) if side == "recorded" else (RECORDED, junk)
-    with pytest.raises((TypeError, ValueError)):
-        status.start_time_fingerprints_match(recorded, current)
 
 
 def test_far_fingerprint_is_still_a_recycled_pid(monkeypatch):

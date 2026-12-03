@@ -12,7 +12,6 @@ import { isSlashCommandText, pathLabel } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { triggerHaptic } from '@/lib/haptics'
 import { setMutableRef } from '@/lib/mutable-ref'
-import { interruptParams, type StopOrigin } from '@/lib/stop-origin'
 import { normalize } from '@/lib/text'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { clearClarifyRequest } from '@/store/clarify'
@@ -24,13 +23,13 @@ import {
   setComposerAttachmentUploadState,
   updateComposerAttachment
 } from '@/store/composer'
-import { getQueuedPrompts, serverOwnsComposerQueue } from '@/store/composer-queue'
+import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { confirm } from '@/store/confirm'
+import { holdPrompt } from '@/store/held-prompt'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
-import { withdrawRefusedSend } from '@/store/refused-sends'
 import {
   $busy,
   $currentCwd,
@@ -48,6 +47,7 @@ import { pruneFinishedSessionSubagents } from '@/store/subagents'
 import { runGatewayRestart } from '@/store/system-actions'
 import { clearSessionTodos } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
+import { $signUpRequired } from '@/store/visitor-access'
 
 import type {
   ClientSessionState,
@@ -77,7 +77,6 @@ import {
   retryKeepsDeepConfirm,
   runRewindSubmit,
   sealAcceptedCorrection,
-  stopLatchesInterrupt,
   type SurvivorUserRowIds
 } from './rewind'
 import { useSlashCommand } from './slash'
@@ -700,7 +699,23 @@ export function usePromptActions({
   const submitText = useCallback(
     async (rawText: string, options?: SubmitTextOptions) => {
       const visibleText = sanitizeComposerInput(rawText).trim()
+
       const attachments = options?.attachments ?? $composerAttachments.get()
+
+      // Nothing runs for a visitor who must sign up: the composer, a starter idea and a queue drain all
+      // send through here, so the message is held for after sign up and never reaches the gateway.
+      // Attachments are memory-only and cannot survive that navigation (or a checkout), so an
+      // attachment send is refused instead: the draft stays intact rather than losing its files
+      // behind a "sent" that never happened.
+      if ($signUpRequired.get()) {
+        if (attachments.length) {
+          return false
+        }
+
+        holdPrompt(visibleText)
+
+        return true
+      }
 
       if (isSlashCommandText(visibleText)) {
         if (attachments.length) {
@@ -753,7 +768,7 @@ export function usePromptActions({
     [copy.sttDisabled, sttEnabled]
   )
 
-  const cancelRun = useCallback(async (origin?: StopOrigin) => {
+  const cancelRun = useCallback(async () => {
     // Read from the ref, not the closure-captured `activeSessionId`. The
     // actions bag is a stable ref mutated in place (Object.assign on each
     // ContribWiring render), and ChatRoutesSurface is memoized on that stable
@@ -799,7 +814,7 @@ export function usePromptActions({
         streamId: null,
         pendingBranchGroup: null,
         needsInput: false,
-        interrupted: stopLatchesInterrupt(state, getQueuedPrompts(state.storedSessionId ?? selectedStoredSessionIdRef.current)),
+        interrupted: true,
         turnStartedAt: null,
         turnLive: false
       }
@@ -831,7 +846,7 @@ export function usePromptActions({
       await withSessionNotFoundResume(
         sessionId,
         selectedStoredSessionIdRef.current,
-        liveId => requestGateway('session.interrupt', interruptParams(liveId, origin)),
+        liveId => requestGateway('session.interrupt', { session_id: liveId }),
         {
           requestGateway,
           onRecovered: recoveredId => {
@@ -1068,7 +1083,8 @@ export function usePromptActions({
       truncateRowId?: number,
       sourceText?: string,
       rebindRowIds?: readonly number[],
-      confirmDeepTruncate?: boolean
+      confirmDeepTruncate?: boolean,
+      submissionId?: string
     ) =>
       runRewindSubmit(
         requestGateway,
@@ -1087,7 +1103,8 @@ export function usePromptActions({
         truncateRowId,
         sourceText,
         rebindRowIds,
-        confirmDeepTruncate
+        confirmDeepTruncate,
+        submissionId
       ),
     [activeSessionIdRef, requestGateway, selectedStoredSessionIdRef]
   )
@@ -1126,9 +1143,6 @@ export function usePromptActions({
       clearPreviewArtifacts(sessionId)
 
       clearNotifications()
-      // Re-running a refused send (Take over here, Retry): the composer must not keep the copy it
-      // was offered back, or one more Enter would run the same message twice.
-      withdrawRefusedSend($sessionStates.get()[sessionId]?.storedSessionId ?? sessionId, plan.text)
       updateSessionState(sessionId, state => applyReloadOptimistic(state, plan))
 
       try {
@@ -1141,7 +1155,8 @@ export function usePromptActions({
           plan.truncateRowId,
           plan.sourceText,
           durableRowIdsForRebind(messages),
-          plan.confirmDeepTruncate
+          plan.confirmDeepTruncate,
+          plan.submissionId
         )
 
         applySurvivorRowIds(sessionId, survivorRowIds)

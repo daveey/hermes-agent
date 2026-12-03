@@ -17,7 +17,6 @@ from unittest.mock import patch
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
-from tests.waiting import wait_until
 from tui_gateway.server import (
     _collect_kanban_notifications,
     _format_kanban_event_text,
@@ -269,8 +268,7 @@ class TestNotificationPollerLoopKanbanWiring:
         monkeypatch.setattr(
             server, "_emit", lambda event, sid, payload=None: emits.append((event, payload))
         )
-        # Fork: upstream's submit path now passes report_ownership_refusal (and other kwargs) through.
-        def accept(rid, sid, sess, text, **_kwargs):
+        def accept(rid, sid, sess, text):
             # Model execution is replaced, including its concrete admission receipt.
             server._emit("message.start", sid)
             submits.append(text)
@@ -285,16 +283,16 @@ class TestNotificationPollerLoopKanbanWiring:
         thread.start()
         return stop, thread, emits, submits
 
-    # A deadline, not a delay: each wait returns the moment its condition holds. The poller's first pass
-    # (imports + board read + persist) takes ~0.4 s idle but ~7 s on a CPU-throttled runner, so the old fixed
-    # 5 s deadline failed there ("agent turn was never dispatched", CI run 41010503776).
-    _DEADLINE_S = 60.0
+    @staticmethod
+    def _wait_for(predicate, timeout: float = 5.0) -> bool:
+        import time as _time
 
-    @classmethod
-    def _stop_poller(cls, stop, thread) -> None:
-        stop.set()
-        thread.join(timeout=cls._DEADLINE_S)
-        assert not thread.is_alive(), "poller thread did not stop"
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            if predicate():
+                return True
+            _time.sleep(0.02)
+        return False
 
     def _poller_session(self, *, running: bool = False) -> dict:
         import threading
@@ -312,9 +310,10 @@ class TestNotificationPollerLoopKanbanWiring:
 
         stop, thread, emits, submits = self._start_poller(session, monkeypatch)
         try:
-            wait_until(lambda: submits, timeout=self._DEADLINE_S, what="agent turn dispatched")
+            assert self._wait_for(lambda: submits), "agent turn was never dispatched"
         finally:
-            self._stop_poller(stop, thread)
+            stop.set()
+            thread.join(timeout=5)
 
         status_texts = [p["text"] for e, p in emits if e == "status.update" and p]
         assert any(tid in t for t in status_texts), status_texts
@@ -332,88 +331,20 @@ class TestNotificationPollerLoopKanbanWiring:
         try:
             # Busy: the status line appears and the event is buffered, but no
             # agent turn is dispatched while another turn is running.
-            wait_until(
+            assert self._wait_for(
                 lambda: any(e == "status.update" for e, _ in emits)
-                and session.get("_kanban_pending"),
-                timeout=self._DEADLINE_S, what="status line and buffered notice",
+                and session.get("_kanban_pending")
             )
             assert not submits
 
             with session["history_lock"]:
                 session["running"] = False
 
-            wait_until(lambda: submits, timeout=self._DEADLINE_S, what="pending batch flushed")
+            assert self._wait_for(lambda: submits), "pending batch never flushed"
         finally:
-            self._stop_poller(stop, thread)
+            stop.set()
+            thread.join(timeout=5)
 
         assert any(tid in text for text in submits), submits
         assert session["_kanban_pending"] == []
         assert session["running"] is True
-
-
-class TestPollerReadsOnlyItsOwnSubscriptions:
-    """Every open chat's poller polls the board every 5 s. It used to fetch every subscription row on the board
-    and filter in Python: 2,465 rows per poll, each row re-taking the GIL, from ~20 pollers at once, which kept a
-    Desktop backend at ~200% system CPU in a GIL convoy (2026-10-27)."""
-
-    def test_list_notify_subs_filters_platform_and_chat_in_sql(self):
-        mine = _create_subscribed_task(platform="TUI")
-        _create_subscribed_task(chat_id="someone-else")
-        _create_subscribed_task(platform="telegram")
-        conn = kbc.connect()
-        try:
-            rows = kbn.list_notify_subs(conn, platform="tui", chat_id=SESSION_KEY)
-            everything = kbn.list_notify_subs(conn)
-        finally:
-            conn.close()
-        assert [r["task_id"] for r in rows] == [mine]
-        assert len(everything) == 3
-
-    def test_poller_fetches_only_this_sessions_rows_and_still_delivers(self):
-        tid = _create_subscribed_task()
-        for n in range(40):
-            _create_subscribed_task(chat_id=f"other-chat-{n}")
-        _complete(tid, summary="mine finished")
-        fetched: list = []
-        real = kbn.list_notify_subs
-
-        def _spy(conn, *args, **kwargs):
-            rows = real(conn, *args, **kwargs)
-            fetched.append(len(rows))
-            return rows
-
-        with patch.object(kbn, "list_notify_subs", _spy):
-            texts = _collect_kanban_notifications(_session())
-
-        assert fetched == [1]
-        assert len(texts) == 1 and tid in texts[0] and "mine finished" in texts[0]
-
-
-class TestUnchangedBoardSkip:
-    """A live chat polls every board every 5 s; a board whose files have not moved since its last poll is skipped
-    (no writable open, no claim), and any commit (a completion) is picked up on the next tick."""
-
-    def test_unchanged_board_is_not_reopened_and_a_commit_is_delivered(self):
-        tid = _create_subscribed_task()
-        session = _session()
-        assert _collect_kanban_notifications(session) == []  # first poll: nothing yet, records the board signature
-        assert _collect_kanban_notifications(session) == []  # its own (empty) claim may move the files once
-        with patch.object(kbc, "connect", wraps=kbc.connect) as opened, \
-                patch.object(kbn, "count_notify_subs", wraps=kbn.count_notify_subs) as probed:
-            assert _collect_kanban_notifications(session) == []
-            assert opened.call_count == 0 and probed.call_count == 0
-        _complete(tid)
-        texts = _collect_kanban_notifications(session)
-        assert len(texts) == 1 and tid in texts[0]
-        assert session["_kb_board_seen"]
-
-    def test_skip_is_per_session(self):
-        tid = _create_subscribed_task()
-        quiet = _session()
-        _collect_kanban_notifications(quiet)
-        _collect_kanban_notifications(quiet)
-        _complete(tid)
-        # a different session (no recorded signature) still polls; the subscribed one delivers once
-        assert _collect_kanban_notifications(_session("someone-else")) == []
-        texts = _collect_kanban_notifications(quiet)
-        assert len(texts) == 1 and tid in texts[0]

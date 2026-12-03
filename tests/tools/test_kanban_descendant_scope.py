@@ -9,7 +9,7 @@ import sys
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect
 from tools import kanban_tools
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,8 +43,7 @@ def test_terminal_descendants_cannot_mutate_even_after_task_is_removed(tmp_path,
         f"own, foreign = {own!r}, {foreign!r}\n"
         "out = {'owner': is_dispatcher_owned_worker_context(), 'default': kt._default_task_id(None),"
         " 'db': os.getenv('HERMES_KANBAN_DB'), 'board': os.getenv('HERMES_KANBAN_BOARD')}\n"
-        # Only the asserted field: inline-shell/hook output is capped, and the full show payload is not under test.
-        "out['show'] = {'task': {'id': json.loads(kt._handle_show({'task_id':own}))['task']['id']}}\n"
+        "out['show'] = json.loads(kt._handle_show({'task_id':own}))\n"
         "out['tools'] = [json.loads(kt._handle_complete({'task_id': t, 'summary':'must refuse'})) for t in (own,foreign)]\n"
         "os.environ.pop('HERMES_KANBAN_TASK', None)\n"
         f"p = subprocess.run([sys.executable, '-m', 'hermes_cli.main', 'kanban', 'complete', foreign, '--result', 'must refuse'], cwd={str(ROOT)!r}, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=45)\n"
@@ -59,7 +58,7 @@ def test_terminal_descendants_cannot_mutate_even_after_task_is_removed(tmp_path,
     from agent.skill_preprocessing import run_inline_shell
     from agent.shell_hooks import ShellHookSpec, _spawn
     from tools.code_execution_env import _build_child_env
-    from tools.mcp_tool_config import _build_safe_env
+    from tools.mcp.config import _build_safe_env
 
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
     outputs = [result.get("output", ""), run_inline_shell(command, tmp_path, 45),

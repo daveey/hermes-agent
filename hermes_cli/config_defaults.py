@@ -1,10 +1,11 @@
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
-Pure-data leaf module: no hermes_cli.config imports. Comments document config.yaml.
+Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
+docs of config.yaml.
 """
 
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_retries import AGENT_RETRY_DEFAULTS
+from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
 #: user pins one. LEGACY_SANDBOX_IMAGES are the plain defaults that preceded the desktop stack
@@ -17,20 +18,11 @@ LEGACY_SANDBOX_IMAGE = LEGACY_SANDBOX_IMAGES[0]
 DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
 
-from hermes_cli.config_env_registry import EnvVarRegistry as _EnvVarRegistry
-from hermes_cli.config_defaults_routing import routing_defaults
-from hermes_cli.kanban_workspace_source_config import DEFAULTS as _WORKSPACE_SOURCE_DEFAULTS
-from hermes_cli.kanban_pacing_defaults import DEFAULTS as _PACING_DEFAULTS
-from hermes_cli.fd_headroom_config import DEFAULTS as _FD_HEADROOM_DEFAULTS
 
 DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
     "fallback_providers": [],
-    "update": {"upstream_conflict_reporting": None},  # None retains legacy per-checkout owners.
-    # Opt-in class selectors; exact pins retain legacy behavior. Empty manifests
-    # fail closed. Eligibility/funding attestations are host-specific, not keys.
-    "model_routing": routing_defaults(),
     # min_switch_reset_seconds: opt-in (0 = off). When a rate-limited primary declares a reset
     # sooner than this many seconds, stay on it (the retry backoff rides out the window) instead
     # of switching the turn to a fallback model.
@@ -45,7 +37,8 @@ DEFAULT_CONFIG = {
         "wal_autocheckpoint": None,
         "journal_size_limit": None,
     },
-    "runtime": {"nofile_soft_limit": 4096, "malloc_arena_max": 4, "fd_headroom": _FD_HEADROOM_DEFAULTS},
+    # Server-process fd soft limit (clamped to the hard limit) + glibc arena cap; 0/false/null = off.
+    "runtime": {"nofile_soft_limit": 4096, "malloc_arena_max": 4},
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. Above it the gateway evicts the
@@ -79,9 +72,6 @@ DEFAULT_CONFIG = {
         # elapsed; implicit provider stale timeouts capped to remaining budget. CLI equivalent:
         # `hermes chat --run-budget N`.
         "run_budget_seconds": None,
-        # [daveey] Refuse a bare vendor id (claude-*) routed to OpenRouter / Nous Portal at agent init,
-        # naming provider, base URL and route, instead of sending a request that can only 400.
-        "model_provider_guard": True,
         # Gateway inactivity timeout (seconds). Only fires when the agent is completely idle — not
         # while calling tools or receiving API responses. 0 = unlimited.
         "gateway_timeout": 1800,
@@ -114,11 +104,11 @@ DEFAULT_CONFIG = {
         # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
         # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
         "cron_drain_timeout": 30,
-        # In-band restart (/restart, SIGUSR1): refuse new work, then wait up to this many seconds
-        # for in-flight agents/cron/api runs to finish before stop(). 0 = enter stop() at once. 30
-        # min is a safety valve for wedged agents, not a target; raise for long unattended turns.
-        # Default 30 min is a safety valve for wedged agents, not a target latency — an interactive `hermes
-        # gateway restart` must never block for hours on a turn that wedged (#79133).
+        # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
+        # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
+        # no work is in flight. Live work is never interrupted on a timer: each time this many seconds
+        # pass with work still running, a WARNING names every unit and the wait continues. Only a
+        # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
         "restart_after_turn_timeout": 1800,
         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
@@ -126,7 +116,16 @@ DEFAULT_CONFIG = {
         # many slow/unreachable MCP servers.
         # See #63078.
         "build_wait_timeout": 600,
-        **AGENT_RETRY_DEFAULTS,
+        # Hermes-level retries for API errors (connection drops, timeouts, 5xx) around the whole call; the
+        # SDK also retries (max_retries=2). Set 1 for fast failover to fallbacks; raise for longer hiccups.
+        "api_max_retries": 3,
+        "codex_request_compression": True,  # zstd to official Codex; a bare-400 frame resends as JSON
+        # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx,
+        # overloaded/529, connect/read timeouts) with nothing delivered yet, wait and retry this many
+        # more cycles (jittered 15/30/60/60/60s; a provider Retry-After wins up to 120s) with a
+        # visible "retrying automatically" countdown instead of ending the turn. Esc/interrupt stops
+        # the wait; auth/format/billing/policy errors never enter. 0 disables.
+        "auto_recovery_cycles": 5,
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response
@@ -203,17 +202,6 @@ DEFAULT_CONFIG = {
         "verify_guidance": True,
         # Max consecutive `pre_verify` "continue" nudges per turn (hooks can't trap the loop).
         "max_verify_nudges": 3,
-        # Also fire `pre_verify` on turns without file edits (changed_paths=[]), so a plugin can check
-        # any final answer (e.g. a hand-off or an unverified "done"). False = upstream: edits only.
-        "pre_verify_every_turn": False,
-        # [daveey] User-level instruction files (e.g. ["~/AGENTS.md"]) loaded for EVERY session of this profile
-        # whatever its cwd (Kanban scratch dirs, cron jobs included), before the project chain; content identical
-        # to a loaded project file is loaded once. [] = upstream: only the git-root -> cwd chain.
-        "global_context_files": [],
-        # [daveey] Max silent `pre_final_gate` holds per turn; the next text stop delivers.
-        "pre_final_gate_max": 2,
-        # [daveey] Seconds one `pre_final_gate` callback may take before it is skipped (delivers).
-        "pre_final_gate_timeout": 30,
         # Verification closure: after code edits in a workspace, refuse a final answer until fresh
         # verification evidence exists or the agent explains why it can't check (bounded loop,
         # passive ledger). False (default) because the nudges proved more noise than signal; true =
@@ -224,7 +212,7 @@ DEFAULT_CONFIG = {
         "gateway_timeout_warning": 900,
         # Max seconds any surface (CLI, TUI/Desktop, messaging gateway) blocks an agent awaiting a
         # clarify-tool reply; then it unblocks with "[user did not respond within Xm]". 0 or less =
-        # unlimited. Resolved by tools/clarify_gateway.py::resolve_clarify_timeout (a legacy
+        # unlimited. Resolved by approval/clarify_gateway.py::resolve_clarify_timeout (a legacy
         # top-level ``clarify.timeout`` still wins when explicitly set).
         # 90s: an unanswered question must not hold the turn (and the chat) for long. A user who
         # writes anything instead of answering cancels the question at once and their message runs.
@@ -312,9 +300,9 @@ DEFAULT_CONFIG = {
         # Menlo, Consolas, monospace"). Lets users use a Nerd Font without patching the app.
         "font_family": "",
         "timeout": 180,
-        # Seconds between SIGTERM and escalated SIGKILL for host process trees (browser daemons); 0 = SIGTERM only.
+        # Seconds between SIGTERM and escalated SIGKILL for host process trees (browser daemons). 0
+        # = SIGTERM only.
         "daemon_term_grace_seconds": 2.0,
-        "update_survivable_processes": False,  # survive a restart (tools/process_registry_survivable.py)
         # Max seconds a one-shot CLI run (-q/-Q/-z) lingers for tracked notify_on_complete
         # background processes to finish. The dying parent owns their stdout pipes, so exiting
         # immediately kills the delivery (e.g. Bot Mode handoff replies via message_agent /
@@ -332,14 +320,17 @@ DEFAULT_CONFIG = {
         # HERMES_HOME/home; "real" = force real HOME; "profile" = force HERMES_HOME/home when it
         # exists (strict per-profile isolation).
         "home_mode": "auto",
-        # Extra files sourced in the login shell when building the per-session env snapshot — for nvm/pyenv/asdf/PATH
-        # entries registered by files a bash login shell skips (~/.bashrc, ~/.zshrc, ~/.zprofile). Supports ~ and
-        # ${VAR}; missing files skipped. When empty and the shell is bash, ~/.profile, ~/.bash_profile, ~/.bashrc are
-        # auto-sourced in that order (see auto_source_bashrc).
+        # Extra files sourced in the login shell when building the per-session env snapshot — for
+        # nvm/pyenv/asdf/PATH entries registered by files a bash login shell skips (~/.bashrc,
+        # ~/.zshrc, ~/.zprofile). Supports ~ and ${VAR}; missing files skipped. When empty and the
+        # shell is bash, ~/.profile, ~/.bash_profile, ~/.bashrc are auto-sourced in that order (see
+        # auto_source_bashrc).
         "shell_init_files": [],
-        # Source ~/.profile, ~/.bash_profile, ~/.bashrc in the snapshot login shell for PATH, functions and aliases
-        # `bash -l -c` misses (non-interactive bash skips bashrc; Debian ~/.bashrc short-circuits). The profiles go
-        # first (n/nvm/asdf write PATH there unguarded). Turn off if an rc file misbehaves non-interactively.
+        # Source ~/.profile, ~/.bash_profile, ~/.bashrc in the snapshot login shell to capture PATH
+        # additions, functions, and aliases that `bash -l -c` misses (bash skips bashrc when
+        # non-interactive; Debian/Ubuntu ~/.bashrc short-circuits). ~/.profile and ~/.bash_profile
+        # go first because n/nvm/asdf write PATH exports there without an interactivity guard. Turn
+        # off if an rc file misbehaves when sourced non-interactively (exits on TTY check).
         "auto_source_bashrc": True,
         # The default sandbox for every container backend: the nikolaik/python-nodejs base
         # (Python 3.13 / Node 26) plus a display stack, so Bot Screen, computer_use and the
@@ -366,12 +357,14 @@ DEFAULT_CONFIG = {
         "docker_mount_cwd_to_workspace": False,  # mount host cwd at /workspace (weakens isolation)
         "docker_network": True,  # false = --network=none, no network access from commands
         "docker_extra_args": [],        # Extra flags passed verbatim to docker run
-        # /dev/shm size for the Docker sandbox. Docker's 64 MB default silently breaks Chromium/Playwright and
-        # PyTorch DataLoader workers; tmpfs is lazily allocated. "" or "0" = omit the flag (Docker default).
+        # /dev/shm size for the Docker sandbox. Docker's 64 MB default silently breaks
+        # Chromium/Playwright and PyTorch DataLoader workers; tmpfs is lazily allocated so the
+        # higher ceiling is free until used. "" or "0" = omit the flag (Docker default).
         "docker_shm_size": "1g",
-        # Run the container as the host uid:gid (`--user`) so bind-mount writes (docker_volumes, persistent
-        # workspace, mounted cwd) are yours, not root's. Off by default for images whose entrypoints must start
-        # as root (the bundled image drops to `hermes` via s6-setuidgid). On omits the SETUID/SETGID caps.
+        # Run the container as the host uid:gid (`--user`) so files written to bind mounts
+        # (docker_volumes, persistent workspace, mounted cwd) are owned by you, not root. Off by
+        # default for images whose entrypoints must start as root (e.g. the bundled Hermes image,
+        # which drops to `hermes` via s6-setuidgid). When on, SETUID/SETGID caps are omitted.
         "docker_run_as_host_user": False,
         # Snap-packaged Docker under AppArmor (Ubuntu cloud images; LP#1908448) refuses to exec
         # anything under `--init` or `--security-opt no-new-privileges` ("operation not
@@ -379,14 +372,9 @@ DEFAULT_CONFIG = {
         "docker_snap_compat": False,
         # Trusted profiles sharing one Docker container identity; empty = per-profile boundary.
         "docker_shared_container_key": "",
-        # SSH: carry exported env vars between commands (cwd always carries). false = every command starts from the
-        # login env, profile functions included. Local: TERMINAL_LOCAL_PERSISTENT.
+        # SSH: carry exported env vars between commands (cwd always carries). false = every command
+        # starts from the login env, profile functions included. Local: TERMINAL_LOCAL_PERSISTENT.
         "persistent_shell": True,
-        # kubernetes: pod per session; namespace+image required (namespace only from here); workspace_pvc: existing
-        "kubernetes": {"namespace": "", "image": "", "cpu": "1", "memory": "2Gi", "ephemeral_storage": "10Gi",
-                       "idle_timeout": 1800, "context": "", "kubeconfig": "", "labels": {}, "workspace_pvc": "",
-                       "workspace_subpath": "", "run_as_user": 1000, "run_as_group": 1000, "fs_group": 1000,
-                       "node_selector": {}, "tolerations": []},
     },
 
     "web": {
@@ -447,7 +435,6 @@ DEFAULT_CONFIG = {
         # Cloud provider: LAN/localhost URLs open in a local Chromium (ignores allow_private_urls; False refuses)
         "auto_local_for_private_urls": True,
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
-        "managed_agent": {"endpoint": "", "installation_id": ""},
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -541,10 +528,10 @@ DEFAULT_CONFIG = {
         # Auto-reload MCP connections when config.yaml's mcp_servers changes (CLI watcher). Every
         # reload rebuilds the tool surface and INVALIDATES the provider prompt cache (next message
         # re-sends the full prefix) — costly on long-context models. When false the watcher still
-        # detects the change and prints /reload-mcp guidance.
+        # detects the change and prints /reload mcp guidance.
         "auto_reload_on_config_change": True,
         # Max MCP servers connected (and their stdio child trees spawned) at once per discovery
-        # pass — at boot, on /reload-mcp and on the config watcher's reconcile. Unbounded, a config
+        # pass — at boot, on /reload mcp and on the config watcher's reconcile. Unbounded, a config
         # with N servers spawns N process trees in the same instant (RAM/CPU spike, 429 fan-out on
         # multi-profile fleets). 0 = unlimited.
         "discovery_concurrency": 4,
@@ -553,13 +540,13 @@ DEFAULT_CONFIG = {
     # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
     # max_line_length: per-line cap in read_file's line-numbered view (chars).
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
-    # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
-    # are always on; hard stops are opt-in so interactive sessions keep flowing.
+    # Tool loop guardrails: warnings and the identical-call steer (not run again, turn continues) are
+    # on everywhere; hard_stop_enabled only governs the same_tool_failure turn halt.
     "tool_loop_guardrails": {
         "warnings_enabled": True,
         "hard_stop_enabled": False,
-        # Unattended gateway/cron platforms hard-stop by default (nobody can /stop a model that
-        # ignores warnings); interactive cli/tui/desktop/acp stay warning-only.
+        # Unattended gateway/cron platforms halt on same_tool_failure by default (nobody can /stop a
+        # model that ignores warnings); interactive cli/tui/desktop/acp stay warning-only there.
         "non_interactive_hard_stop_enabled": True,
         "warn_after": {"exact_failure": 2, "same_tool_failure": 3, "idempotent_no_progress": 2},
         "hard_stop_after": {
@@ -695,11 +682,11 @@ DEFAULT_CONFIG = {
         # Opt-in: write the next summary in the background near the trigger; compaction uses (or waits for) it if it still covers the same messages.
         "prepare_ahead": False,
     },
-    # Anthropic prompt caching (Claude via OpenRouter or native API). cache_ttl: "5m" | "1h" | "auto"
+    # Anthropic prompt caching (Claude via OpenRouter or native API). cache_ttl: "auto" (default) | "5m" | "1h"
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,
-    # oneshot, webhook, kanban, api, tool, batch); other non-falsy values are ignored; falsy (false, null, "off",
-    # "disabled", "no", "none") disables caching.
-    "prompt_caching": {"cache_ttl": "5m"},
+    # oneshot, webhook, kanban, api_server, tool, batch, curator); falsy ("off", null, ...) disables caching.
+    # route_ttl_ceilings {<provider>: "5m"|"1h"} overrides a profile's prompt_cache_max_ttl.
+    "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {}},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):
@@ -806,10 +793,7 @@ DEFAULT_CONFIG = {
         # conversation's reasoning config verbatim so its request bytes keep the parent's warm
         # prompt-cache prefix (#30532). Set provider/model below to route the review to another model
         # if you want a different effort level; a one-time warning says so when the key is set.
-        # [daveey] require_evidence: gate skill edits on a specific observed moment instead of
-        # upstream's "Be ACTIVE" push (agent/background_review.py build_review_prompt). Off =
-        # upstream prompts byte-for-byte.
-        "background_review": {"enabled": True, "require_evidence": False, **_aux(120)},
+        "background_review": {"enabled": True, **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),
@@ -851,8 +835,8 @@ DEFAULT_CONFIG = {
         "tui_agents_nudge": True,
         "bell_on_complete": False,
         "bell_on_prompt": False,   # bell when a blocking prompt opens (clarify/approval/sudo)
-        # Stream reasoning live before the response; otherwise thinking models show only a spinner
-        # for tens of seconds.
+        "program_status": True, "program_resume": True,  # OSC 7501 status & OSC 7577 resume reports
+        # Stream reasoning live before the response; otherwise thinking models show a bare spinner.
         "show_reasoning": True,
         # Post-response "Reasoning" recap collapses to 10 lines; true prints it all (live streaming
         # is always full).
@@ -892,16 +876,16 @@ DEFAULT_CONFIG = {
         "turn_completion_explainer": True,
         "show_cost": False,       # $ cost in the status bar
         "battery": False,         # battery read-out first in status bar; no-op w/o battery
-        # Focus view (/focus): display-only. Pins tool_progress to "off", reports per-turn
+        # Focus view (/verbose focus): display-only. Pins tool_progress to "off", reports per-turn
         # hidden-line count, pins a "focus" status segment. focus_saved_tool_progress holds the mode
-        # /focus off restores. Never affects what the model sees (focus_view.py).
+        # /verbose focus off restores. Never affects what the model sees (focus_view.py).
         "focus_view": False,
         "focus_saved_tool_progress": "all",
         "skin": "default",
         # UI language for static messages (approval prompts, some gateway slash replies); not agent
         # responses/logs/tool outputs. en, zh, ja, de, es, fr, tr, uk; unknown → en.
         "language": "en",
-        # TUI busy indicator: kaomoji | emoji | unicode (braille) | ascii. `/indicator <style>`.
+        # TUI busy indicator: kaomoji | emoji | unicode (braille) | ascii. `/statusbar indicator <style>`.
         "tui_status_indicator": "kaomoji",
         # Seconds between idle prompt_toolkit redraws in the classic CLI; keeps wall-clock
         # status-bar read-outs ticking and the bottom chrome from going stale. 0 disables it if it
@@ -915,12 +899,12 @@ DEFAULT_CONFIG = {
             "first_lines": 2,
             "last_lines": 2,
         },
-        # Gateway interim status messages; Desktop keeps mid-turn narration between tool calls.
+        # Gateway: natural mid-turn assistant status messages. Desktop: keep mid-turn narration
+        # between tool calls instead of collapsing to the final message.
         "interim_assistant_messages": True,
-        # Warnings stay visible unless opted out; task results, manual commands and logs are unaffected.
+        # Engine warning/failure notifications stay visible unless an operator opts in.
+        # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,
-        "loaded_notification_f": False,  # incident containment: legacy until shared source cost is corrected
-        "gateway_notification_f": False,  # dormant native host notifications; explicit opt-in only
         # Codex Responses commentary channel: true delivers completed commentary as mid-turn interim
         # updates; false routes it to reasoning (visible only with show_reasoning).
         "show_commentary": True,
@@ -961,8 +945,6 @@ DEFAULT_CONFIG = {
             "telegram": {"streaming": True},
             "discord": {"streaming": False},
             "slack": {"streaming": False},
-            # WeCom native streaming (msgtype "stream" via aibot_respond_msg).
-            "wecom": {"streaming": True},
         },
         # Gateway runtime footer on the FINAL message, e.g. `model · 68% · ~/projects/hermes`.
         # Per-platform: display.platforms.<platform>.runtime_footer.
@@ -1211,41 +1193,7 @@ DEFAULT_CONFIG = {
         },
     },
 
-    "voice": {
-        # How the Desktop voice conversation is wired:
-        #   chained  — STT → Hermes turn → TTS (the stt.* / tts.* providers below)
-        #   gpt-live — one full-duplex voice model (OpenAI GPT-Live) owns the mic and speaker and
-        #              DELEGATES every real request to Hermes (any model / provider you have
-        #              selected); needs an OpenAI API key. $0.05/min voice layer billing.
-        "voice_chat_mode": "chained",
-        "gpt_live": {
-            "model": "gpt-live-1",
-            "voice": "marin",  # marin | quartz | ripple | vesper | willow | stone | gleam | meridian | ...
-            # Extra sentences appended to the live model's conversation persona (tone, pacing, language).
-            "instructions": "",
-            # optional "api_key" / "base_url" keys override the OpenAI audio credentials for this mode only
-        },
-        "record_key": "ctrl+b",
-        "submit_mode": "direct",  # TUI: direct submits immediately; draft = editable transcript
-        "max_recording_seconds": 120,
-        "auto_tts": False,
-        # Desktop remote clients call STT/TTS providers DIRECTLY (config + key fetched over
-        # authenticated REST at session start) instead of relaying via the gateway.
-        "client_direct": True,
-        "beep_enabled": True,  # record start/stop beeps in CLI voice mode
-        "beep_volume": 0.3,  # beep amplitude multiplier, 0.0-1.0
-        "thinking_sound": True,  # ambient bubble sound while the agent works (volume = beep_volume)
-        "silence_threshold": 200,  # RMS below this = silence (0-32767)
-        "silence_duration": 3.0,  # seconds of silence before auto-stop
-        "barge_in": True,  # interrupt the agent / stop TTS when the user starts talking
-        # Trip suppression after TTS onset (mic stays live the whole turn).
-        "barge_in_grace_seconds": 0.5,
-        # Speech trigger = quiet-room floor x this (floor calibrated BEFORE playback).
-        "barge_in_threshold_multiplier": 3.0,
-        # Saying EXACTLY one of these (case-insensitive, punctuation ignored) ends the voice chat
-        # instead of going to the agent. [] disables.
-        "stop_phrases": ["stop"],
-    },
+    "voice": VOICE_DEFAULTS,
     # Native images (vision_analyze, browser screenshots, replayed user images) are re-sent on every later call.
     "vision": {
         # Byte budget for one embedded image (clamped 64 KiB..4 MiB). Raise it for dense phone
@@ -1320,8 +1268,8 @@ DEFAULT_CONFIG = {
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
         # Periodic built-in memory review; 0 when an external provider auto-extracts.
         "nudge_interval": 10,
-        # One external provider: bundled (retaindb, byterover) or catalog-installed (honcho,
-        # hindsight, supermemory, mem0, openviking, holographic). Empty = built-in only.
+        # One catalog-installed external provider (honcho, hindsight, supermemory, mem0,
+        # openviking, holographic). Empty = built-in only.
         "provider": "",
     },
     # Subagent delegation: `backend` = task-routing strategy ("default": keys below), `backends.<name>` = its settings.
@@ -1330,17 +1278,13 @@ DEFAULT_CONFIG = {
         "backends": {},
         "model": "",  # e.g. "google/gemini-3-flash-preview" (empty = inherit parent)
         "provider": "",  # e.g. "openrouter" (empty = inherit parent provider + credentials)
-        # [daveey] Let the model pin `model` (and `provider`) per tasks[] entry, overriding the two keys
-        # above for that child only (e.g. Opus for an adversarial review, a cheaper tier otherwise).
-        # Off upstream: no model-facing field can then carry a route, and pins are stripped.
-        "allow_task_model": False,
         # Fallback chain for delegated children (same entry format as the top-level list).
         # For an unpinned child, null = inherit the parent chain; [] = disable fallback.
         # A child pinned by provider, endpoint, or model gets no fallback unless this
         # setting declares one explicitly.
         "fallback_providers": None,
         "base_url": "",  # direct OpenAI-compatible endpoint for subagents
-        "api_key": "",  # key for delegation.base_url (falls back to OPENAI_API_KEY)
+        "api_key": "",  # key for delegation.base_url (empty = the parent's key, or the named provider's own)
         # Wire protocol for delegation.base_url: "chat_completions" | "codex_responses" |
         # "anthropic_messages". Empty = auto-detect from URL (e.g. /anthropic suffix); set
         # explicitly for non-standard endpoints.
@@ -1382,7 +1326,7 @@ DEFAULT_CONFIG = {
         "gateway_mode": "auto",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off
         # Orchestrator role controls. Depth floored at 1, no ceiling; each level multiplies cost.
         "max_spawn_depth": 1,  # 1 = flat, 2 = orchestrator→leaf, 3+ = deeper
-        "orchestrator_enabled": True,  # kill switch for role="orchestrator"
+        "orchestrator_enabled": True,  # false = every child is a leaf, whatever max_spawn_depth says
         # Total subagents a finite one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited.
         # Each child re-pays a cold system prompt and re-explores the repo, and one-shot spawns are mostly
         # "review my own work" rather than parallel work (agent/oneshot_footprint.py).
@@ -1438,7 +1382,7 @@ DEFAULT_CONFIG = {
         "presets": {
             "default": {
                 "reference_models": [
-                    {"provider": "openai-codex", "model": "gpt-5.5"},
+                    {"provider": "openai-codex", "model": "gpt-6.1-sol"},
                     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"},
                 ],
                 "aggregator": {"provider": "openrouter", "model": "anthropic/claude-opus-4.8"},
@@ -1451,13 +1395,12 @@ DEFAULT_CONFIG = {
     # and resolved; read-only — creation goes to ~/.hermes/skills/ unless create_dir redirects it.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
-        # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills
-        # land here AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to
-        # HERMES_HOME, scanned alongside the local dir.
+        "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
+        # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
-        # In a git checkout, <root>/.hermes/skills/ and <root>/.agents/skills/ load as the
-        # highest-precedence tier — ONLY if the root is in trusted_project_dirs. false = no scan, no
-        # untrusted-skills notice.
+        # In a git checkout, <root>/.hermes/skills/ and <root>/.agents/skills/ load as the highest-precedence
+        # tier — ONLY if the root is in trusted_project_dirs. false = no scan, no untrusted-skills notice.
         "project_discovery": True,
         # Trusted project roots; managed by `hermes skills trust` / `untrust`.
         "trusted_project_dirs": [],
@@ -1467,7 +1410,6 @@ DEFAULT_CONFIG = {
         "auto_load": [],
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
-        "index_triggers": True,  # index rows show `triggers:` frontmatter (Asks: ... Not for: ...)
         # Pre-execute !`cmd` snippets in SKILL.md, inlining stdout (dates, git state...). Off:
         # host-unapproved skill-author code; community hub installs never auto-execute (#63307).
         "inline_shell": False,
@@ -1487,7 +1429,8 @@ DEFAULT_CONFIG = {
         "write_approval": False,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
-        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block. See #79686.
+        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
+        # See #79686.
         "ledger": True,
         # Size cap for that ledger: once the file grows past this, the next append rewrites it
         # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
@@ -1621,7 +1564,7 @@ DEFAULT_CONFIG = {
     },
 
     "whatsapp": {
-        # reply_prefix: None = built-in "☤ *Hermes Agent*" header; "" disables; \n allowed.
+        # reply_prefix: None = built-in header, "" disables; web_version: "2.3000.N" pins the WhatsApp Web build.
     },
 
     "telegram": {
@@ -1691,11 +1634,11 @@ DEFAULT_CONFIG = {
         "deny": [],
         # Who may answer a chat approval/slash confirm/clarify: ["*"] any admitted member; [] requester + admins (+ ids).
         "approvers": ["*"],
-        # /reload-mcp confirms before rebuilding the MCP tool set (it invalidates the prompt cache). "Always Approve" → false.
+        "approvers_only": False,  # opt-in: exec approvals need a listed approver/admin, never just the requester (peer bot)
+        # /reload mcp confirms before rebuilding the MCP tool set (it invalidates the prompt cache). "Always Approve" → false.
         "mcp_reload_confirm": True,
-        # /clear, /new, /reset, /undo confirm before discarding state (Approve Once / Always Approve
-        # / Cancel via tools.slash_confirm; native buttons on Telegram/ Discord/Slack). "Always
-        # Approve" → false. HERMES_TUI_NO_CONFIRM=1 skips the TUI modal.
+        # /clear, /new, /reset, /undo confirm before discarding state (Approve Once / Always Approve / Cancel via
+        # approval.slash_confirm; native buttons on Telegram/Discord/Slack). "Always Approve" → false; HERMES_TUI_NO_CONFIRM=1 skips the TUI modal.
         "destructive_slash_confirm": True,
     },
     # Permanently allowed dangerous command patterns (added via "always" approval).
@@ -1772,8 +1715,8 @@ DEFAULT_CONFIG = {
         # dials them instead of rejecting them as private. Empty = normal private-address verdict.
         "fake_ip_ranges": [],
         "redact_secrets": True,
-        # Persisted acknowledgement for unattended model overrides whose tier lets the vendor train
-        # on prompts. The startup guard still warns every run; cost guards are unaffected.
+        "redact_phone_numbers": True,  # false: E.164 numbers shown in replies/chat only, never other secrets
+        # Ack for unattended model overrides on a vendor-trains-on-prompts tier (startup still warns).
         "allow_data_training_tiers_noninteractive": False,
         # Human-approval presentation transport. "builtin" = CLI/TUI/gateway/ACP surfaces; a plugin
         # transport is used only when named explicitly. Transport timeout/error/invalid response
@@ -1875,35 +1818,18 @@ DEFAULT_CONFIG = {
         # A job failing with the SAME error alerts once, then stays silent for this many hours
         # before one reminder ping (the run is still recorded; `hermes cron incidents` shows it).
         # A green run or a different error alerts again immediately; `hermes cron incidents ack`
-        # silences a signature for good. 0 = re-alert every failure. Sync: cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
+        # silences a signature for good. 0 = re-alert on every failing run. Keep in sync with
+        # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
     },
-    "bb_owner_response": {"source": None},
-    "kanban": {"usage_protocol": 1,  # [daveey] Opt-in 2: future frozen policies require synced run identity.
-        # Evidence only; never changes urgency or starts capture without explicit activation.
-        "fairness_capture": {"enabled": False, "capture_id": None, "directory": None, "max_bytes": 536870912},
-        "self_work": {"sample_rate": 0.2, "freeze_guards": True},  # Reversible self-work policies. [daveey]
-        "wake_check_notice_hours": 6,  # Passive premise notice, once per park, only with a far backstop.
-        "wake_check_stale_hours": 48,  # Reconsider a never-passing probe; same-probe re-parks retain age.
-        "passive_intake": {},  # Exact task ID -> exact wake_check for standing external listeners.
-        "sync": {"enabled": False},  # New boards get sync tables + outbox triggers when enabled. [daveey]
-        "create_overlap_check": True,  # kanban_create refuses work open cards already own (kanban_overlap) [daveey]
-        # Failed TABLE integrity pauses dispatch; true also starts `hermes kanban recover` (child salvage,
-        # healthy backup, in-place restore, loss report + follow-up + sync reconcile). [daveey]
-        "auto_recover_corruption": True,
-        "recovery_card_assignee": "default",  # assignee of the card an automatic recovery files [daveey]
-        # Opt-in per-profile broker argv before gh (empty = ordinary login); never include tokens.
-        "pr_acceptance": {"gh_command_prefix": []},
-        "worktree_retention_days": 7,  # terminal worktrees: archive before reaping; 0 disables age GC
-        "worktree_retention_hours": None,  # null = unset (days apply); hours >= 0 override days when set
+    # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
+    # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
+    # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
+    "kanban": {
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         "auto_subscribe_on_create": True,
-        # Also subscribe a chat session that comments on, unblocks or links an EXISTING card
-        # (it is shepherding that card): it wakes on completion/block and its sidebar row stays
-        # busy until the card lands. Off upstream; dispatcher workers never subscribe. [daveey]
-        "auto_subscribe_on_touch": False,
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,
@@ -1915,41 +1841,37 @@ DEFAULT_CONFIG = {
         "review_dispatch": True,
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
-        # Auto-block after N consecutive non-success runs (spawn_failed/timed_out/crashed) per task/profile; reassign resets.
+        # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
+        # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
-        # Worker stdout/stderr log rotation at spawn (2 MiB + one backup); raise to keep more early failure evidence.
+        # Worker stdout/stderr log rotation at spawn time (2 MiB + one backup). Raise to keep more
+        # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
-        # Root/orchestration task profile after Triage decomposition ("" = default); not the decomposer LLM path.
+        # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
+        # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
-        # kanban_stranded_park: parked > stranded_park_seconds, no valid request/live owner -> one request per episode (sweep
-        # interval; ended chats own until idle; stale triage waited for <= defer; desk "<gw>/<profile>/<session>").
-        "stranded_park_seconds": 7200, "stranded_sweep_interval_seconds": 300, "stranded_owner_idle_seconds": 86400,
-        "stranded_stale_defer_seconds": 21600, "triage_owner_chat": "",
-        # Assignee when the orchestrator can't match one to an installed profile ("" = default); never None.
+        # Assignee when the orchestrator can't match one to an installed profile; "" = default
+        # profile. A task never ends up with assignee=None.
         "default_assignee": "",
-        # Global concurrency cap (#33488): a positive int caps the HOST's 'running' tasks across every active board
-        # and both ready/review lanes (workers share one machine's memory; OOF-30). Unset (None) derives it from
-        # memory (OOF-30/OOF-77): about MemTotal / 512 MiB clamped to [2, 8]; no cap where memory can't be read
-        # (macOS/Windows). An explicit value overrides the derived default in either direction.
+        # Global cap: positive int = the HOST never has more than N tasks 'running' across all
+        # boards and both dispatch lanes. None = ~MemTotal / 512 MiB clamped to [2, 8]; where
+        # MemTotal is unreadable (macOS/Windows) None means no cap.
+        # Global concurrency cap (#33488): when set to a positive int, the HOST never has more than N tasks
+        # in 'running' at once — counted across every active board and across both the ready and review
+        # dispatch lanes (workers are OS processes sharing one machine's memory, so the cap bounds the
+        # machine, not each board; OOF-30). Unset (None) means "derive from system memory" (OOF-30/OOF-77):
+        # the dispatcher caps concurrency at roughly MemTotal / 512 MiB, clamped to [2, 8] — e.g. 2 workers
+        # on a 1 GiB VM. On hosts where total memory can't be read (macOS/Windows), unset falls back to no
+        # cap. Set an explicit value to override the derived default in either direction.
         "max_in_progress": None,
-        # [daveey] Hub CPU gate (docs/worker-first-v1.md; installation-root config only): 0 < value <= 100 = every new
-        # claim here needs measured CPU busy strictly below it (~1 s sample under admission.lock). None/absent = off.
-        "admission": {"cpu_busy_below_pct": None},
         # Per-profile cap: positive int = no single profile runs more than N workers even if the
         # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
-        # when fan-out would saturate one profile's model/API quota/browser pool. See #21582.
+        # when fan-out would saturate one profile's model/API quota/browser pool.
+        # Unset (None) means "no per-profile cap" — backward-compatible with existing installs. Useful for
+        # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
+        # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
-        # [daveey] Default placement (hermes_cli/kanban_placement.py): ``route`` maps this gateway's
-        # hermes-hub name to a target gateway (e.g. {"macbook": "hub"}); kanban_create then creates a
-        # card with no local-only need on the target, bound to the creating chat. Other keys:
-        # creator_session ({target: session id}), local_markers / extra_local_markers /
-        # local_skill_markers (regex lists), auto_overridable_skill_markers (skill regexes an explicit 'auto'
-        # ignores; default ^babybear, ^bb-), assignees (always placed; any profile the target advertises), carried_requires
-        # (profile tools the target is trusted to satisfy when it publishes no profile-tools; default terminal/file/git/kanban),
-        # hub_live_seconds, wait_seconds, hub_cli; worker_pools maps origins to Board-worker lists.
-        # Empty = upstream behaviour; an enrolled empty pool queues, never overflows locally.
-        "placement": {},
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a
@@ -1959,37 +1881,12 @@ DEFAULT_CONFIG = {
         # Auto-run the decomposer on Triage tasks every tick. False = manual via `hermes kanban
         # decompose <id>` or the dashboard's Decompose button.
         "auto_decompose": True,
-        # Max triage tasks decomposed per tick (bounds the aux-LLM burst); excess defers to next tick.
+        # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
+        # defers to the next tick.
         "auto_decompose_per_tick": 3,
-        "auto_decompose_min_age_seconds": 120,  # sweep skips younger triage cards; 0 = immediate
-        # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to ready on the next
-        # tick; a still-running local worker is terminated first. 0 = off. ``workspace_source``: see its config module.
+        # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
+        # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,
-        "workspace_source": dict(_WORKSPACE_SOURCE_DEFAULTS),
-        # Soft deadline for max_runtime_seconds cards: at this fraction of the cap the worker gets an OUT-OF-BAND steer
-        # to checkpoint with kanban_continue (a fresh run, not a failure) before the hard kill at 100%. 0 = off.
-        "soft_deadline_fraction": 0.85,
-        # Bound on back-to-back kanban_continue runs without a completion; past it the worker must complete or block.
-        "max_continuations": 12,
-        "shared_blocker_probe_seconds": 1800,  # One worker probe per interval; see docs/shared-blocker-recovery.md.
-        "shared_blocker_checks": {},  # Command overrides; empty string disables a built-in check.
-        "shared_blocker_aliases": {},  # One-hop aliases; built-in GitHub aliases cannot be split.
-        # Default model tier [daveey] (hermes_cli/kanban_model_tier.py): model (+ optional provider) the
-        # dispatcher runs a card on when the card pins no model. "" = upstream (the profile's own model).
-        # Cards keep the profile model when pinned, in the review lane, retried after a failed run or
-        # changes_requested, or matching a keep pattern. default_model_profiles limits it to those
-        # assignees ([] = all); default_model_keep_patterns are case-insensitive regexes on title+body.
-        # With a class default, review/retry/keep-pattern work requests class:deep instead;
-        # exact card pins remain unchanged. Class providers must be auto (or unset).
-        "default_model": "", "default_provider": "",
-        "default_model_profiles": [], "default_model_keep_patterns": [],
-        # Strong tier [daveey]: the model (+ optional provider; "" = inferred from the model) that
-        # review-lane, retry-after-failure and keep-pattern cards run on while default_model is set.
-        # "" = the old behaviour (the profile's own model, or class:deep with a class default), which
-        # silently followed every change of the profile's default model.
-        "strong_model": "", "strong_provider": "",
-        "pin_quota_reroute_min_hours": 6,  # a card pin walled this long runs on a same-class peer (kanban_pin_reroute)
-        "llm_pacing": dict(_PACING_DEFAULTS, providers=list(_PACING_DEFAULTS["providers"]), tokens_per_percent={}, ratio_route_models={}),  # claim-time quota pacing + ratio routing
         # Each tick, requeue 'running' cards with broken claim bookkeeping (claim_lock or
         # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
         # keeps orphans frozen for manual forensics.
@@ -1999,7 +1896,7 @@ DEFAULT_CONFIG = {
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
     },
-    # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
+    # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
     "bot_mode": {
         # Drain-time TTL (seconds): older envelopes are NOT delivered on drain; the sender gets an
@@ -2059,7 +1956,7 @@ DEFAULT_CONFIG = {
             "listing_max_tokens": 4000,
             # Tools replaced by the bridge by default. This list intentionally includes cold,
             # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
-            # tool eager. The runtime fallback in tools/tool_search.py derives from this value.
+            # tool eager. The runtime fallback in tools/deferral.py derives from this value.
             "defer": [
                 "computer_use", "session_search", "image_generate",
                 "todo_list", "process_manage", "cronjob_manage", "browser_vault", "text_to_speech", "manage_connections",
@@ -2068,18 +1965,6 @@ DEFAULT_CONFIG = {
                 "show_tip", "desktop_project", "close_terminal",
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
-            # [daveey] Tools that are never deferred, even plugin/MCP tools (which otherwise always
-            # defer behind the bridge). Wins over ``defer``. [] = upstream behavior.
-            "eager": [],
-            # [daveey] A tool_call naming a directly-listed (non-deferred) tool runs it instead of
-            # refusing with "call it directly". The split is read from the live config, so a
-            # defer/eager edit mid-session otherwise breaks calls the model already made through
-            # the bridge. Session toolset scope still applies. False = upstream behavior.
-            "forward_direct_calls": False,
-            # [daveey] Extra tool names deferred only outside a dispatcher-spawned Kanban worker
-            # (HERMES_KANBAN_TASK unset), e.g. worker-lifecycle tools chats rarely call. Workers
-            # keep them direct; chats reach them via tool_call. [] = upstream behavior.
-            "defer_outside_kanban_worker": [],
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires
@@ -2088,8 +1973,8 @@ DEFAULT_CONFIG = {
     },
     "logging": {  # File logging to ~/.hermes/logs/: agent.log captures INFO+, errors.log WARNING+.
         "level": "INFO",       # minimum level for agent.log: DEBUG, INFO, WARNING
-        "max_size_mb": 5, "backup_count": 3,  # rotate each log file at max_size_mb, keeping backup_count backups
-        "debug_ssl_close": False,  # debug: log a stack when a TLS socket is closed under another thread's read
+        "max_size_mb": 5,      # max size per log file before rotation
+        "backup_count": 3,     # rotated backups to keep
     },
     # Remote model-catalog manifest: curated OpenRouter / Nous Portal model lists fetched from this
     # URL (falls back to the in-repo snapshot on network failure), so picker lists update without a
@@ -2325,7 +2210,8 @@ DEFAULT_CONFIG = {
         # edit is sent as a fresh message so the timestamp reflects completion.
         "fresh_final_after_seconds": 0.0,
     },
-    # Automatic state.db cleanup bounds history and keeps FTS5, /resume and insights fast.
+    # Automatic cleanup of ~/.hermes/state.db, which otherwise grows without bound and slows FTS5
+    # inserts, /resume listing, and insights queries.
     "sessions": {
         # Prune ENDED sessions inactive for retention_days (activity = freshest of live activity /
         # latest message / creation) about once per min_interval_hours at CLI/gateway/cron startup.
@@ -2335,34 +2221,16 @@ DEFAULT_CONFIG = {
         # auto_prune key, every surface asks once the disk holding state.db runs low
         # (hermes_cli/prune_advisor.py); either answer writes the key and ends the question.
         "auto_prune": False,
-        "retention_days": 90,  # inactive days of ended-session history to keep (= `hermes sessions prune`)
-        # {source: days} for automation sources only, applied even with auto_prune off (docs: sessions.md)
-        "source_retention_days": {},
-        "intern_policy_configs": False,  # Verify ALL readers before enabling; hydrate before downgrade (policy-config-storage.md).
-        # Soft-hide idle sessions once per min_interval_hours; never delete. Pinned sessions are exempt.
+        # Inactive days of ended-session history to keep (= `hermes sessions prune`).
+        "retention_days": 90,
+        # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,
+        # once per min_interval_hours. Pinned sessions are exempt.
         "auto_archive": False,
-        "auto_archive_days": 3,  # idle days before auto-archive hides a session (only when auto_archive is true)
+        # Idle days before auto-archive hides a session (only when auto_archive is true).
+        "auto_archive_days": 3,
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,
-        # Extra session sources this profile keeps out of the desktop sidebar's project tree
-        # (cron/kanban/oneshot are always out). For machine profiles whose sessions are app
-        # traffic, e.g. ["api_server"] on a profile serving another app's LLM calls. [daveey]
-        "sidebar_exclude_sources": [],
-        # Session sources this profile marks `automated` (bot / smoke-test traffic): the desktop
-        # sidebar hides those rows unless "Show automated & test sessions" is on (pinned and
-        # blocked / needs-input rows stay). "*" = every session in this profile. [daveey]
-        "automated_sources": [],
-        # Allowlist twin of automated_sources: when non-empty, every session whose source is NOT
-        # listed is `automated` too (hidden behind the same toggle), so a new bot / eval / scratch
-        # source writing into a human profile stays out of the sidebar by default. Rows with no
-        # source are never flagged by this list. [] = off (only automated_sources applies). [daveey]
-        "interactive_sources": [],
-        # ROOT home only (ignored in a profile's own config): the profiles whose sessions belong in
-        # the desktop sidebar. When non-empty, every profile NOT listed is treated as
-        # automated_sources: ["*"] unless its own config sets automated_sources or
-        # interactive_sources explicitly, so a new bot profile starts hidden. [] = off. [daveey]
-        "sidebar_profiles": [],
         # VACUUM after a prune that deleted rows (SQLite never reclaims disk on DELETE, #54189). It blocks
         # writes (~seconds per 100MB): only at startup, only when ≥1 session went AND freelist/page_count > 25%.
         "vacuum_after_prune": True,
@@ -2393,12 +2261,12 @@ DEFAULT_CONFIG = {
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
     },
-    # First-touch onboarding hints (agent/onboarding.py), each latched under `seen` once shown.
     "onboarding": {
         "seen": {},
         "profile_build": "ask",  # first-ever message: ask = offer; off = plain intro only
         # Desktop first run, root profile only (onboarding_run.py): None = fresh install; true = next launch; false = done
         "run": None,
+        "step": None,  # preferences | model after explicit guide start; None preserves remote eligibility
     },
     # Privacy-safe aggregate metrics in this profile's local telemetry dir. Collection (`enabled`)
     # and upload to Nous (`send`) are separate keys that every consent surface sets together; see
@@ -2637,7 +2505,7 @@ DEFAULT_CONFIG = {
         # spills the rest to a cache file, so an unbounded walk pays for nodes the model never sees:
         # measured on macOS (cua-driver 0.28.2, M-series) a 1,444-node Chrome window went 540 ms -> 83 ms
         # and a 456-node Finder window 6.9 s -> 0.6 s at 200, with the returned elements a prefix of the
-        # unbounded walk. 0 = driver default (2,000 elements / depth 25) — the pre-fix behaviour.
+        # unbounded walk. 0 omits max_elements: driver default (250 nodes on Cua >= 0.35), not unlimited.
         # ~400 keeps the full first 100 visible elements on a pathological tree, at ~1.4 s on Finder;
         # the walk's cost grows with the bound, so keep it in the low hundreds. This caps the nodes
         # COLLECTED, not the walk's wall clock: a target whose AX surface exceeds the driver's own 20 s
@@ -2745,14 +2613,7 @@ DEFAULT_CONFIG = {
             # How recent the interruption must be to auto-continue (minutes).
             "freshness_minutes": 15,
             "max_attempts": 2,  # Crash-loop breaker: max automatic re-runs of one interrupted turn.
-            # Resume every interrupted session when the backend starts (app relaunch, `hermes update`),
-            # not only the ones the user re-opens. Same freshness/attempt guards apply. [daveey] on by default.
-            "resume_on_startup": True,
         },
-        # Reopen a desktop app that `hermes update` / `hermes desktop --build-only` had to stop to
-        # swap in the rebuilt bundle (macOS/Linux). Off = upstream behaviour: a headless update
-        # (CLI, launchd, cron) leaves the app closed; only the in-app Update hand-off reopens it.
-        "relaunch_after_rebuild": False,
     },
 
     "nous": {
@@ -2799,7 +2660,7 @@ DEFAULT_CONFIG = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    "_config_version": 53,  # Config schema version - bump this when adding new required fields
+    "_config_version": 56,  # Config schema version - bump this when adding new required fields
 }
 
 
@@ -2808,8 +2669,8 @@ from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _ms
 
 # Optional environment variables that enhance functionality. Feeds the dashboard keys page and setup
 # checklists; category: provider|tool|skill|messaging|setting, advanced=True hides from checklists,
-# tools=[...] lists the model tools the key unlocks.
-OPTIONAL_ENV_VARS = _EnvVarRegistry({  # its import-time additions run on first use [daveey]
+# tools=[...] lists the model tools the key unlocks. Provider entries: config_provider_env (on first read).
+OPTIONAL_ENV_VARS = OptionalEnvVars({
     # ── Provider (handled in provider selection, not shown in checklists) ──
     "NOUS_BASE_URL": _base_url("Nous Portal"),
     "HERMES_ANON_API_SECRET": _env(
@@ -3007,8 +2868,8 @@ OPTIONAL_ENV_VARS = _EnvVarRegistry({  # its import-time additions run on first 
     "GITHUB_TOKEN": _tool("GitHub token for Skills Hub (higher API rate limits, skill publish)",
         "GitHub Token", "https://github.com/settings/tokens"),
     # ── Bundled skills (opt-in) ── category="skill" (not "tool") so the sandbox env blocklist in
-    # tools/environments/local.py does NOT rewrite them; skills need them passed through to curl
-    # via tools/env_passthrough.py.
+    # terminal_backends/local.py does NOT rewrite them; skills need them passed through to curl
+    # via terminal_backends/env_passthrough.py.
     "NOTION_API_KEY": _skill("Notion integration token (used by the Teams meeting pipeline's Notion sink)",
         "Notion API key", "https://www.notion.so/my-integrations"),
     "LINEAR_API_KEY": _skill("Linear personal API key (used by the `linear` skill)",
@@ -3032,15 +2893,6 @@ OPTIONAL_ENV_VARS = _EnvVarRegistry({  # its import-time additions run on first 
     # ── Mem0 ──
     "MEM0_API_KEY": _tool("Mem0 Platform API key for semantic persistent memory", "Mem0 API key",
         "https://app.mem0.ai", tools=["mem0_search"]),
-    # ── RetainDB ──
-    "RETAINDB_API_KEY": _tool("RetainDB API key for persistent memory", "RetainDB API key",
-        "https://retaindb.com", tools=["retaindb_search"]),
-    "RETAINDB_BASE_URL": _tool(
-        "Base URL for self-hosted RetainDB instances (default: https://api.retaindb.com)",
-        "RetainDB base URL", password=None, advanced=True),
-    # ── ByteRover ──
-    "BRV_API_KEY": _tool("ByteRover API key (optional, for cloud sync — local-first by default)",
-        "ByteRover API key", "https://app.byterover.dev", tools=["brv_query"]),
     # ── OpenViking ──
     "OPENVIKING_API_KEY": _tool("OpenViking API key (leave blank for local dev mode)",
         "OpenViking API key", tools=["viking_search"]),
@@ -3134,22 +2986,6 @@ OPTIONAL_ENV_VARS = _EnvVarRegistry({  # its import-time additions run on first 
         "Allowed iMessage addresses (comma-separated)", None),
     "BLUEBUBBLES_ALLOW_ALL_USERS": _msg("Allow all BlueBubbles users without allowlist",
         "Allow All BlueBubbles Users", password=None),
-    "QQ_APP_ID": _msg("QQ Bot App ID from QQ Open Platform (q.qq.com)", "QQ App ID",
-        "https://q.qq.com", password=None),
-    "QQ_CLIENT_SECRET": _msg("QQ Bot Client Secret from QQ Open Platform", "QQ Client Secret",
-        password=True),
-    "QQ_ALLOWED_USERS": _msg("Comma-separated QQ user IDs allowed to use the bot",
-        "QQ Allowed Users", password=None),
-    "QQ_GROUP_ALLOWED_USERS": _msg("Comma-separated QQ group IDs allowed to interact with the bot",
-        "QQ Group Allowed Users", password=None),
-    "QQ_ALLOW_ALL_USERS": _msg("Allow all QQ users without an allowlist (true/false)",
-        "Allow All QQ Users", password=None),
-    "QQBOT_HOME_CHANNEL": _msg("Default QQ channel/group for cron delivery and notifications",
-        "QQ Home Channel", password=None),
-    "QQBOT_HOME_CHANNEL_NAME": _msg("Display name for the QQ home channel", "QQ Home Channel Name",
-        password=None),
-    "QQ_SANDBOX": _msg("Enable QQ sandbox mode for development testing (true/false)",
-        "QQ Sandbox Mode", password=None),
     "IRC_SERVER": _msg("IRC server hostname (e.g. irc.libera.chat)", "IRC server", None),
     "IRC_CHANNEL": _msg("IRC channel to join (e.g. #hermes)", "IRC channel", None),
     "IRC_NICKNAME": _msg("Bot nickname on IRC (default: hermes-bot)", "IRC nickname", None),

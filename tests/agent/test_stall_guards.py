@@ -15,11 +15,7 @@ Two guards, both notice/re-prompt-only:
 These assert behavior contracts, not message snapshots.
 """
 
-from unittest.mock import MagicMock, patch
-
-import pytest
-
-from agent.stall_tail_detectors import trailing_continue_intent
+from agent.agent_runtime_helpers import trailing_continue_intent
 from agent.tool_guardrails import (
     IDENTICAL_RESULT_STUB_MIN_CHARS,
     STALL_GUARD_IDENTICAL_CALL_THRESHOLD,
@@ -326,7 +322,7 @@ def test_multimodal_content_never_stubbed_and_breaks_streak():
 def test_extract_persisted_path_round_trip():
     # The stub's spillover reference is parsed from the <persisted-output>
     # block that maybe_persist_tool_result builds — assert the round trip.
-    from tools.tool_result_storage import (
+    from tools.results import (
         _build_persisted_message,
         extract_persisted_path,
     )
@@ -387,30 +383,32 @@ def test_ignores_conversational_future_offers():
 # ── batch-cycle loop breaker (port of can1357/oh-my-pi#10521) ───────────────
 
 
-def test_repeating_two_call_cycle_fires_notice_and_halts_under_hard_stop():
+def test_repeating_two_call_cycle_fires_notice_and_then_steers():
     """An A,B,A,B,... cycle of identical (args, result) pairs defeats the
     consecutive streak (every alternation resets it) but must still be caught:
-    notice at the threshold-th lap, halt at no_progress_block_after laps."""
+    notice at the threshold-th lap, steer (never a halt, #96247) at no_progress_block_after laps."""
     from agent.tool_guardrails import ToolCallGuardrailConfig
 
     c = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=True))
     pairs = (({"command": "make build"}, "error: X\n"),
              ({"command": "tail -5 build.log"}, "still broken\n"))
     first_notice_call = None
+    steer = None
     calls = 0
     for _ in range(30):
         for args, result in pairs:
             calls += 1
-            notice = c.observe_call("terminal", args, result).notice
-            if notice is not None and first_notice_call is None:
+            observation = c.observe_call("terminal", args, result)
+            if observation.notice is not None and first_notice_call is None:
                 first_notice_call = calls
-                assert "cycle" in notice
-        if c.halt_decision is not None:
+                assert "cycle" in observation.notice
+            steer = steer or observation.steer
+        if steer is not None:
             break
     # Notice on the last call of the threshold-th lap (period 2 × threshold 3).
     assert first_notice_call == 2 * STALL_GUARD_IDENTICAL_CALL_THRESHOLD
-    assert c.halt_decision is not None
-    assert c.halt_decision.code == "identical_cycle_halt"
+    assert steer is not None and steer.code == "identical_cycle_steer" and not steer.should_halt
+    assert c.halt_decision is None
 
 
 def test_cycle_guard_stays_silent_for_progressing_and_poller_cycles():
@@ -489,107 +487,3 @@ def test_promoted_reasoning_detector_ignores_thai_stated_answers():
         "พรุ่งนี้จะฝนตกทั่วประเทศ",  # "tomorrow it will rain" — not a first-person action verb
     ):
         assert not promoted_reasoning_announces_action(text), text
-
-
-# ── colon hand-off stall: a short reply ENDING on ":" with zero tool calls ──────────────────
-# Verbatim tail from defect agent-b6540f8eef: the reply announced its next step and stopped, and
-# the narrow "let me now" detector above returned False for it.
-
-INCIDENT_TAIL = "Verifying this one the same way: \u2026 Reading the card first, together with the PR:"
-
-
-def test_colon_handoff_detector_catches_announced_next_step():
-    from agent.stall_tail_detectors import trailing_colon_handoff
-
-    for text in (INCIDENT_TAIL, "Checking the PR now:", "Let me check the card first:  \n"):
-        assert not trailing_continue_intent(text), text  # the old detector misses every one
-        assert trailing_colon_handoff(text), text
-
-
-def test_colon_handoff_detector_ignores_answers_code_and_long_replies():
-    from agent.stall_tail_detectors import trailing_colon_handoff
-
-    for text in (
-        "Here's the answer: 42.",
-        "Status: green",
-        "",
-        None,
-        "```yaml\nkey:",  # unclosed fence: the colon is code, not prose
-        "Use this:\n```python\nd = {\n    'a':",
-        ("Here is the full analysis. " * 20) + "Next steps:",
-    ):
-        assert not trailing_colon_handoff(text), text
-
-
-@pytest.fixture()
-def colon_agent():
-    from run_agent import AIAgent
-    with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
-        patch("agent.process_bootstrap.OpenAI"),
-    ):
-        agent = AIAgent(
-            api_key="test-key-1234567890", base_url="http://127.0.0.1:8000/v1", model="test/model",
-            provider="vllm", quiet_mode=True, skip_context_files=True, skip_memory=True,
-        )
-    agent.client = MagicMock()
-    agent._cached_system_prompt = "You are helpful."
-    agent._use_prompt_caching = False
-    agent.compression_enabled = False
-    agent.save_trajectories = False
-    agent.valid_tool_names = {"terminal", "read_file"}
-    agent._stall_guards = True
-    return agent
-
-
-def _run_colon(agent, responses):
-    agent.client.chat.completions.create.side_effect = list(responses)
-    with (
-        patch.object(agent, "_persist_session"),
-        patch.object(agent, "_save_trajectory"),
-        patch.object(agent, "_cleanup_task_resources"),
-        patch("model_tools.handle_function_call", return_value="ok"),
-    ):
-        return agent.run_conversation("verify this card")
-
-
-@pytest.mark.parametrize("tail", [INCIDENT_TAIL, "Checking the PR now:"])
-def test_colon_tail_with_zero_tool_calls_reprompts(colon_agent, tail):
-    from tests.agent.test_run_agent import _mock_response
-
-    result = _run_colon(colon_agent, [
-        _mock_response(content=tail, finish_reason="stop"),
-        _mock_response(content="Card verified; PR merged.", finish_reason="stop"),
-    ])
-    assert result["api_calls"] == 2
-    assert result["final_response"] == "Card verified; PR merged."
-
-
-def test_colon_tail_stall_is_bounded_by_the_continuation_cap(colon_agent):
-    from tests.agent.test_run_agent import _mock_response
-
-    result = _run_colon(colon_agent, [_mock_response(content=INCIDENT_TAIL, finish_reason="stop") for _ in range(3)]
-                        + [_mock_response(content="NEVER REACHED", finish_reason="stop")])
-    assert result["api_calls"] == 3
-    assert result["final_response"] == INCIDENT_TAIL
-
-
-def test_colon_answer_and_colon_after_tool_calls_do_not_reprompt(colon_agent):
-    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
-
-    result = _run_colon(colon_agent, [
-        _mock_response(content="Here's the answer: 42.", finish_reason="stop"),
-        _mock_response(content="NEVER REACHED", finish_reason="stop"),
-    ])
-    assert result["api_calls"] == 1
-
-    colon_agent.client.chat.completions.create.reset_mock()
-    tc = _mock_tool_call(name="terminal", arguments='{"command": "true"}', call_id="c1")
-    result = _run_colon(colon_agent, [
-        _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc]),
-        _mock_response(content="Results are below:", finish_reason="stop"),
-        _mock_response(content="NEVER REACHED", finish_reason="stop"),
-    ])
-    assert result["api_calls"] == 2
-    assert result["final_response"] == "Results are below:"

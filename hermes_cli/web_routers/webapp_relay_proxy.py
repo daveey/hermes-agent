@@ -297,7 +297,6 @@ async def relay_ws(ws: WebSocket, connection_id: str, path: str) -> None:
     from websockets.typing import Origin, Subprotocol
 
     from hermes_cli.web_session_sockets import track
-    from hermes_cli.ws_logging import ws_logger
     from hermes_cli.web_host_terminal_ssh import serve_ssh_terminal
 
     admitted = _admit_browser(ws)
@@ -326,7 +325,7 @@ async def relay_ws(ws: WebSocket, connection_id: str, path: str) -> None:
     try:
         upstream = await connect(url, subprotocols=offered or None, additional_headers=extra or None,
                                  origin=Origin(f"{parts.scheme}://{parts.netloc}"), max_size=_MAX_FRAME,
-                                 open_timeout=15, compression=None, logger=ws_logger())
+                                 open_timeout=15, compression=None)
     except (OSError, TimeoutError, WebSocketException) as exc:  # refused there, or unreachable
         _log.info("Gateway relay socket to %s%s refused: %s", row.base_url, path, type(exc).__name__)
         await ws.close(code=4403)

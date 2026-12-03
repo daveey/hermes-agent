@@ -77,7 +77,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _report(repo: Path, head: str | None) -> int:
     paths = [p for p in gitio.tracked_files(repo, head) if in_scope(p)]
-    measurer = Measurer(repo, resolve_ruff(repo), known_env=gitio.known_env_names(repo, head))
+    measurer = Measurer(repo, resolve_ruff(repo), known_env=gitio.known_env_names(repo, head),
+                        first_party=gitio.first_party_names(repo, head))
     print(summarize_tree(measurer.measure(head, paths)))
     return 0
 
@@ -99,10 +100,11 @@ def _findings_against(repo: Path, base: str, head: str | None):
     # Base files are measured too: a deleted .py still needs ruff on the base side.
     needs_ruff = any(p.endswith(".py") for p in (*head_paths, *base_paths))
     ruff = resolve_ruff(repo) if needs_ruff else []
-    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base))
-    base_m = measurer.measure(base, base_paths)
+    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base),
+                        first_party=gitio.first_party_names(repo, base) | gitio.first_party_names(repo, head))
+    base_m = measurer.measure_base(base, base_paths)
     head_m = measurer.measure(head, head_paths)
-    findings = compare(base_m, head_m, changes, gitio.tree_moves(repo, head))
+    findings = compare(base_m, head_m, changes, gitio.module_moves(repo, head, changes))
     apply_allows(findings, head_m)
     return findings, head_paths
 
@@ -121,6 +123,28 @@ def _relax_to_most_permissive(findings, others) -> None:  # [daveey]
             if f.blocking and f.allowed_reason is None and _key(f) not in still:
                 f.blocking = False
                 f.detail += f" (within the cap against parent {other_base[:12]})"
+
+
+def _ci_merge_also_bases(repo: Path, base: str, head: str | None) -> tuple[str, ...]:
+    """Extra bases when CI checks ``--base HEAD^1`` on a merge-commit PR (e.g. an upstream sync).
+
+    GitHub checks out an ephemeral merge commit ``M(base_tip, pr_head)``. If ``pr_head`` is itself
+    a merge commit (``merge(main, upstream)``), include each incoming parent whose tree differs
+    from ``pr_head`` so untouched upstream code does not fail against ``base_tip`` while any PR
+    changes on top of that parent are still enforced."""
+    if head is not None:
+        return ()
+    resolved_head = gitio.commit_or_none(repo, "HEAD")
+    if not resolved_head:
+        return ()
+    parents = gitio.merge_parents(repo, resolved_head)
+    if len(parents) < 2 or parents[0] != base:
+        return ()
+    pr_parents = gitio.merge_parents(repo, parents[1])
+    if len(pr_parents) < 2:
+        return ()
+    pr_tree = gitio.resolve_tree(repo, parents[1])
+    return tuple(p for p in pr_parents[1:] if gitio.resolve_tree(repo, p) != pr_tree)
 
 
 def run(repo: Path, base: str, head: str | None, as_json: bool = False,
@@ -173,8 +197,9 @@ def main(argv: list[str] | None = None) -> int:
             return _report(repo, head)
         also = tuple(gitio.resolve_rev(repo, r) for r in args.also_base)
         if args.base:  # CI: the base is the target branch tip, which also holds the switch
-            return run(repo, gitio.resolve_rev(repo, args.base), head, as_json=args.json,
-                       also_bases=also)
+            base = gitio.resolve_rev(repo, args.base)
+            return run(repo, base, head, as_json=args.json,
+                       also_bases=also or _ci_merge_also_bases(repo, base, head))
         # Locally the base is the merge-base, which lags main; the switch comes from the main tip
         # so a flip on main reaches a branch without a rebase. The head never supplies it.
         tip = gitio.commit_or_none(repo, args.head) if args.head else None

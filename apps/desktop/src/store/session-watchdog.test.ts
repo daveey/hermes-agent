@@ -12,11 +12,8 @@ import {
   $stalledSessionIds,
   $workingSessionIds,
   clearAllSessionStates,
-  disproveNoReplyNotice,
-  ENDED_TURN_STORE_RETRY_MS,
   LIVE_TURN_EVENT_SILENCE_MS,
   LIVE_TURN_PROBE_TIMEOUT_MS,
-  liveTurnCheckLine,
   liveTurnVerdict,
   noteSessionEvent,
   publishSessionState,
@@ -79,6 +76,20 @@ describe('session watchdog', () => {
     vi.advanceTimersByTime(WATCHDOG_MS - 1)
     expect($stalledSessionIds.get()).not.toContain('s2')
     expect($workingSessionIds.get()).toContain('s2')
+  })
+
+  it('extends the busy deadline when activity arrives before the first timeout', () => {
+    const working = state({ busy: true })
+    publishSessionState('rt1', working)
+    const elapsed = Math.floor(WATCHDOG_MS / 2)
+    vi.advanceTimersByTime(elapsed)
+    publishSessionState('rt1', { ...working, awaitingResponse: true })
+
+    vi.advanceTimersByTime(WATCHDOG_MS - elapsed)
+    expect($stalledSessionIds.get()).not.toContain('s1')
+    vi.advanceTimersByTime(elapsed)
+    expect($stalledSessionIds.get()).toContain('s1')
+    expect($workingSessionIds.get()).toContain('s1')
   })
 
   it('clears both running and stalled on an authoritative terminal transition', () => {
@@ -205,35 +216,6 @@ describe('live turn event silence', () => {
     $activeSessionId.set(null)
   })
 
-  it.each(['authority', 'tui_gateway'])('keeps a %s turn through a 95-second event gap', async entry => {
-    const runtimeId = entry === 'authority' ? 'stored-quiet' : 'ui-quiet'
-    publishSessionState(runtimeId, partial('', { storedSessionId: 'stored-quiet' }))
-
-    const request = backend(async () => ({
-      sessions: [{ id: runtimeId, session_key: 'stored-quiet', status: 'working' }]
-    }))
-
-    noteSessionEvent(runtimeId)
-    await vi.advanceTimersByTimeAsync(95_000)
-    expect(request).toHaveBeenCalledTimes(2)
-    expect($workingSessionIds.get()).toContain('stored-quiet')
-    expect(card(runtimeId)).toBeUndefined()
-  })
-
-  it('uses the stored-key fallback throughout the silence recovery entry path', async () => {
-    publishSessionState('ui-alias', partial('', { storedSessionId: 'stored-quiet' }))
-
-    const request = backend(async () => ({
-      sessions: [{ id: 'stored-quiet', session_key: 'stored-quiet', status: 'working' }]
-    }))
-
-    noteSessionEvent('ui-alias')
-    await vi.advanceTimersByTimeAsync(95_000)
-    expect(request).toHaveBeenCalledTimes(2)
-    expect($workingSessionIds.get()).toContain('stored-quiet')
-    expect(card('ui-alias')).toBeUndefined()
-  })
-
   it('keeps a silent turn when nothing can answer for it', async () => {
     publishSessionState('rt-alone', partial('long tool call', { storedSessionId: 's-alone' }))
     noteSessionEvent('rt-alone')
@@ -258,64 +240,27 @@ describe('live turn event silence', () => {
     expect(card('rt-quiet')).toBeUndefined()
   })
 
-  // [daveey] A turn this window gets no events for (resumed by the backend after a restart, or run in a
-  // chat no pane streams) is silent HERE while the backend shows it busy. The silence check already asks the
-  // backend every window; its `last_active` decides the quiet hint, not the renderer's own silence. Red
-  // `stuck` on a turn that was active seconds ago was the sidebar auditor's false_red.
-  it('keeps a turn the backend reports recently active out of the quiet hint', async () => {
-    publishSessionState('rt-bgturn', partial('resumed turn', { storedSessionId: 's-bgturn' }))
-    backend(async () => ({
-      sessions: [{ id: 'rt-bgturn', last_active: Date.now() / 1000, session_key: 's-bgturn', status: 'working' }]
-    }))
-    noteSessionEvent('rt-bgturn')
+  it('waits a full silence window after the latest event before probing', async () => {
+    vi.setSystemTime(new Date('2026-11-10T12:00:00Z'))
+    publishSessionState('rt-active', partial('still streaming', { storedSessionId: 's-active' }))
+    const request = backend(async () => listing('rt-active', 'working'))
+    noteSessionEvent('rt-active')
 
-    await vi.advanceTimersByTimeAsync(WATCHDOG_MS * 3)
+    await vi.advanceTimersByTimeAsync(SILENCE_MS - 5_000)
+    noteSessionEvent('rt-active')
 
-    expect($workingSessionIds.get()).toContain('s-bgturn')
-    expect($stalledSessionIds.get()).not.toContain('s-bgturn')
-  })
+    // The original timer fires only five seconds after the latest event.
+    // Its re-armed remainder must use the same clock as the activity stamp.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(request).not.toHaveBeenCalled()
+    expect($workingSessionIds.get()).toContain('s-active')
 
-  it('clears a quiet hint the moment the backend reports fresh activity', async () => {
-    let lastActive = Date.now() / 1000
-    publishSessionState('rt-revive', partial('quiet tool call', { storedSessionId: 's-revive' }))
-    backend(async () => ({
-      sessions: [{ id: 'rt-revive', last_active: lastActive, session_key: 's-revive', status: 'working' }]
-    }))
-    noteSessionEvent('rt-revive')
+    await vi.advanceTimersByTimeAsync(SILENCE_MS - 5_001)
+    expect(request).not.toHaveBeenCalled()
 
-    // Backend quiet too: the hint is right.
-    await vi.advanceTimersByTimeAsync(WATCHDOG_MS + SILENCE_MS)
-    expect($stalledSessionIds.get()).toContain('s-revive')
-
-    // The backend's turn moves again; the next check clears the hint.
-    lastActive = Date.now() / 1000
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-    expect($stalledSessionIds.get()).not.toContain('s-revive')
-    expect($workingSessionIds.get()).toContain('s-revive')
-  })
-
-  it('still paints a turn quiet on the backend as stalled', async () => {
-    const startedAt = Date.now() / 1000
-    publishSessionState('rt-hung', partial('hung tool call', { storedSessionId: 's-hung' }))
-    backend(async () => ({
-      sessions: [{ id: 'rt-hung', last_active: startedAt, session_key: 's-hung', status: 'working' }]
-    }))
-    noteSessionEvent('rt-hung')
-
-    await vi.advanceTimersByTimeAsync(WATCHDOG_MS + SILENCE_MS)
-
-    expect($workingSessionIds.get()).toContain('s-hung')
-    expect($stalledSessionIds.get()).toContain('s-hung')
-  })
-
-  it('keeps the renderer watchdog when the backend reports no last_active', async () => {
-    publishSessionState('rt-old', partial('older backend', { storedSessionId: 's-old' }))
-    backend(async () => listing('rt-old', 'working'))
-    noteSessionEvent('rt-old')
-
-    await vi.advanceTimersByTimeAsync(WATCHDOG_MS)
-
-    expect($stalledSessionIds.get()).toContain('s-old')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('session.active_list', {}, LIVE_TURN_PROBE_TIMEOUT_MS)
   })
 
   it('keeps the turn when the check fails, and asks again next window', async () => {
@@ -413,170 +358,6 @@ describe('live turn event silence', () => {
 
     expect(refreshTranscript).toHaveBeenCalledWith('rt-screen', 's-screen')
     expect(card('rt-screen')).toBeUndefined()
-  })
-
-  it('does not offer a retry while the store has not said the turn had no reply', async () => {
-    $activeSessionId.set('rt-unread')
-    publishSessionState(
-      'rt-unread',
-      state({ awaitingResponse: true, busy: true, storedSessionId: 's-unread', turnLive: true })
-    )
-
-    // The first read is dropped (superseded, held or failed); the second lands the stored reply.
-    const refreshTranscript = vi
-      .fn<(runtimeId: string) => Promise<boolean>>()
-      .mockResolvedValueOnce(false)
-      .mockImplementationOnce(async runtimeId => {
-        publishSessionState(runtimeId, {
-          ...$sessionStates.get()[runtimeId]!,
-          messages: [{ id: 'stored-reply', parts: [textPart('finished on the backend')], role: 'assistant' }]
-        })
-
-        return true
-      })
-
-    backend(async () => ({ sessions: [] }), refreshTranscript)
-    noteSessionEvent('rt-unread')
-
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-
-    expect(refreshTranscript).toHaveBeenCalledTimes(1)
-    expect($workingSessionIds.get()).not.toContain('s-unread')
-    expect(card('rt-unread')).toBeUndefined()
-
-    await vi.advanceTimersByTimeAsync(ENDED_TURN_STORE_RETRY_MS[0])
-
-    expect(refreshTranscript).toHaveBeenCalledTimes(2)
-    expect(card('rt-unread')).toBeUndefined()
-    expect(chatMessageText($sessionStates.get()['rt-unread']!.messages[0])).toBe('finished on the backend')
-  })
-
-  it('never offers to rerun a prompt whose stored result could not be read', async () => {
-    $activeSessionId.set('rt-nostore')
-    publishSessionState(
-      'rt-nostore',
-      state({ awaitingResponse: true, busy: true, storedSessionId: 's-nostore', turnLive: true })
-    )
-
-    const refreshTranscript = vi.fn(async () => {
-      throw new Error('store unreachable')
-    })
-
-    backend(async () => ({ sessions: [] }), refreshTranscript)
-    noteSessionEvent('rt-nostore')
-
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-
-    const retries = ENDED_TURN_STORE_RETRY_MS.reduce((sum, ms) => sum + ms, 0)
-
-    await vi.advanceTimersByTimeAsync(retries - 1)
-    expect(card('rt-nostore')).toBeUndefined()
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(refreshTranscript).toHaveBeenCalledTimes(ENDED_TURN_STORE_RETRY_MS.length + 1)
-    expect(card('rt-nostore')).toBeUndefined()
-  })
-
-  it('does not stamp stale local state when the pane leaves during a failed store read', async () => {
-    $activeSessionId.set('rt-away')
-    publishSessionState('rt-away', state({ awaitingResponse: true, busy: true, storedSessionId: 's-away', turnLive: true }))
-    const refreshTranscript = vi.fn(async () => false)
-    backend(async () => ({ sessions: [] }), refreshTranscript)
-    noteSessionEvent('rt-away')
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-    $activeSessionId.set(null)
-    await vi.advanceTimersByTimeAsync(ENDED_TURN_STORE_RETRY_MS[0])
-    expect(refreshTranscript).toHaveBeenCalledTimes(1)
-    expect(card('rt-away')).toBeUndefined()
-  })
-
-  it('takes the retry card back when the turn it was stamped on turns out to be running', async () => {
-    $activeSessionId.set('rt-alive')
-    publishSessionState(
-      'rt-alive',
-      state({
-        awaitingResponse: true,
-        busy: true,
-        messages: [
-          { id: 'u1', parts: [textPart('resume')], role: 'user' },
-          { id: 'a1', parts: [{ type: 'text', text: '' }], pending: true, role: 'assistant' }
-        ],
-        storedSessionId: 's-alive',
-        streamId: 'a1',
-        turnLive: true
-      })
-    )
-    backend(async () => ({ sessions: [] }))
-    noteSessionEvent('rt-alive')
-
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-    expect(card('rt-alive')?.errorSurface?.code).toBe('no_reply')
-
-    disproveNoReplyNotice('rt-alive')
-
-    const messages = $sessionStates.get()['rt-alive']!.messages
-    expect(card('rt-alive')).toBeUndefined()
-    expect(messages.every(message => !message.error)).toBe(true)
-    expect(messages.map(message => message.id)).toEqual(['u1', 'a1'])
-  })
-
-  it('drops a pending store re-read once the turn is shown running', async () => {
-    $activeSessionId.set('rt-revived')
-    publishSessionState(
-      'rt-revived',
-      state({ awaitingResponse: true, busy: true, storedSessionId: 's-revived', turnLive: true })
-    )
-
-    const refreshTranscript = vi.fn(async () => false)
-
-    backend(async () => ({ sessions: [] }), refreshTranscript)
-    noteSessionEvent('rt-revived')
-
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-    disproveNoReplyNotice('rt-revived')
-    await vi.advanceTimersByTimeAsync(ENDED_TURN_STORE_RETRY_MS.reduce((sum, ms) => sum + ms, 0))
-
-    expect(refreshTranscript).toHaveBeenCalledTimes(1)
-    expect(card('rt-revived')).toBeUndefined()
-  })
-
-  it('does not stamp a newer turn that began while the store was being re-read', async () => {
-    $activeSessionId.set('rt-next')
-    publishSessionState(
-      'rt-next',
-      state({
-        awaitingResponse: true,
-        busy: true,
-        messages: [{ id: 'u1', parts: [textPart('first')], role: 'user' }],
-        storedSessionId: 's-next',
-        turnLive: true
-      })
-    )
-    backend(
-      async () => ({ sessions: [] }),
-      vi.fn(async () => false)
-    )
-    noteSessionEvent('rt-next')
-
-    await vi.advanceTimersByTimeAsync(SILENCE_MS)
-
-    // The user sends again; that turn stops at an approval prompt with a tool-only bubble.
-    publishSessionState('rt-next', {
-      ...$sessionStates.get()['rt-next']!,
-      awaitingResponse: false,
-      busy: true,
-      messages: [
-        { id: 'u1', parts: [textPart('first')], role: 'user' },
-        { id: 'u2', parts: [textPart('second')], role: 'user' },
-        { id: 'a2', parts: [], role: 'assistant' }
-      ],
-      needsInput: true,
-      turnLive: true
-    })
-
-    await vi.advanceTimersByTimeAsync(ENDED_TURN_STORE_RETRY_MS.reduce((sum, ms) => sum + ms, 0))
-
-    expect(card('rt-next')).toBeUndefined()
   })
 
   it('leaves a background session to read its history when opened', async () => {
@@ -682,48 +463,5 @@ describe('liveTurnVerdict', () => {
     expect(liveTurnVerdict(snapshot, 'e')).toBe('unknown')
     expect(liveTurnVerdict({}, 'a')).toBe('unknown')
     expect(liveTurnVerdict(null, 'a')).toBe('unknown')
-  })
-
-  // A backend can key its rows by the stored session id while this window
-  // addresses the chat by a runtime id: the chat's turn is still running.
-  it('finds the turn by the stored session id when no row carries the runtime id', () => {
-    const snapshot = {
-      sessions: [
-        { id: '20261111_055255_6e01c3', session_key: '20261111_055255_6e01c3', status: 'working' },
-        { id: 'other', session_key: '20261101_012339_5a8ef0', status: 'idle' }
-      ]
-    }
-
-    expect(liveTurnVerdict(snapshot, '8957fcb7', '20261111_055255_6e01c3')).toBe('running')
-    expect(liveTurnVerdict(snapshot, '8957fcb7', '20261101_012339_5a8ef0')).toBe('ended')
-    expect(liveTurnVerdict(snapshot, '8957fcb7', 'not-listed')).toBe('ended')
-    expect(liveTurnVerdict(snapshot, '8957fcb7')).toBe('ended')
-  })
-
-  it('prefers the row carrying the runtime id over a stored-id match', () => {
-    const snapshot = {
-      sessions: [
-        { id: 'stale', session_key: 'stored', status: 'working' },
-        { id: 'mine', session_key: 'stored', status: 'idle' }
-      ]
-    }
-
-    expect(liveTurnVerdict(snapshot, 'mine', 'stored')).toBe('ended')
-  })
-})
-
-describe('liveTurnCheckLine', () => {
-  it('names the row the verdict was read from, or that none matched', () => {
-    const snapshot = { sessions: [{ id: 'k', session_key: 'stored', status: 'working', last_active: 100 }] }
-
-    expect(liveTurnCheckLine(snapshot, 'rt', 'stored', 130_000)).toBe(
-      '[silent-turn] runtime=rt stored=stored verdict=running rows=1 match=session_key row=k status=working idle_s=30'
-    )
-    expect(liveTurnCheckLine(snapshot, 'rt', 'elsewhere', 130_000)).toBe(
-      '[silent-turn] runtime=rt stored=elsewhere verdict=ended rows=1 match=none'
-    )
-    expect(liveTurnCheckLine(null, 'rt', null, 130_000)).toBe(
-      '[silent-turn] runtime=rt stored=- verdict=unknown rows=- match=none'
-    )
   })
 })

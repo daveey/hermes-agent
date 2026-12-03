@@ -25,8 +25,6 @@ from hermes_cli import webapp_sign_in
 from hermes_cli.dashboard_auth import list_interactive_providers, list_session_providers
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import ProviderError
-from hermes_cli.dashboard_auth.cf_access import HEADER as CF_ACCESS_HEADER
-from hermes_cli.dashboard_auth.cf_access import session_from_request as cf_access_session
 from hermes_cli.dashboard_auth.cookies import (
     clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
     read_session_provider, read_sso_attempt_cookie, set_session_cookies,
@@ -285,36 +283,22 @@ async def gated_auth_middleware(
     """Engaged only when ``app.state.auth_required is True``."""
     if not getattr(request.app.state, "auth_required", False):
         return await call_next(request)
+    from hermes_cli.dashboard_auth.plugin_activation import has_plugin_activation_token
+    if has_plugin_activation_token(request):
+        return await call_next(request)
     # Already authenticated by the token-auth seam (service caller on a registered token
     # route): not a cookie session, must not bounce to /login.
     if (getattr(request.state, "token_authenticated", False)
             or getattr(request.state, "native_http_principal", None)):
         return await call_next(request)
-    path = request.url.path
-    # Opt-in Cloudflare Access trust: a verified, allowlisted Access login IS the session, so
-    # the user isn't asked to log in twice. ``/login`` is checked too so a stray bounce there
-    # goes straight back to the app instead of rendering the form. [daveey]
-    if (path == "/login" or not _path_is_public(path)) and request.headers.get(CF_ACCESS_HEADER):
-        cf_session = await run_in_threadpool(cf_access_session, request)
-        if cf_session is not None:
-            if path == "/login":
-                nxt = request.query_params.get("next", "")
-                target = nxt if nxt and is_safe_next_path(nxt) else f"{prefix_from_request(request)}/"
-                return RedirectResponse(url=target, status_code=302)
-            # Access asserts the login from the browser's own CF_Authorization cookie, so a write
-            # the browser itself says another page made is refused here as for a cookie session.
-            if request.method not in _SAFE_METHODS and _browser_says_other_page(request):
-                return JSONResponse(status_code=403, content={"detail": _OTHER_PAGE_WRITE_DETAIL})
-            request.state.session = cf_session
-            return await call_next(request)
     # Login/callback routes have their own credentials/state checks. Logout is public so an
     # expired session can leave; where cookie writes must come from the listener's own origin, or
     # the browser says another page sent it, it still consumes cookies, so it goes through that
     # check.
     own_origin = _own_origin_writes(request)
     other_page = not own_origin and _browser_says_other_page(request)
-    cookie_logout = (own_origin or other_page) and path == "/auth/logout"
-    if _path_is_public(path) and not cookie_logout:
+    cookie_logout = (own_origin or other_page) and request.url.path == "/auth/logout"
+    if _path_is_public(request.url.path) and not cookie_logout:
         return await call_next(request)
     # RFC 8252 native-app bearer path: the same provider-minted access token the cookie flow
     # stores, verified with the same provider stack, no cookie read or set. A presented-but-

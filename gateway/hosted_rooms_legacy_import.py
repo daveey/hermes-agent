@@ -35,9 +35,6 @@ def source_path(db_path: Path) -> Path | None:
     Only the shared coordination database has one: callers that pass any other path (older
     layouts, tests) own that file directly.
     """
-    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-    if is_aurora_primary_enabled():
-        return None
     return db_path.with_name(SOURCE_NAME) if db_path.name == "shared-state.db" else None
 
 

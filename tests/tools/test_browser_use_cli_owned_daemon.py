@@ -33,31 +33,37 @@ pytestmark = pytest.mark.platforms("posix")
 _DAEMON_PKG = "browser_harness_standin"
 
 
+def _spawn_daemon(tmp_path: Path, tag: dict) -> subprocess.Popen:
+    """Start the stand-in and return once its exec has finished. Popen can return while the kernel is
+    still setting up the new image (a vfork parent resumes at exec), and /proc/<pid>/cmdline reads
+    empty until then: the identity check rightly answers "nothing to own yet". A real harness daemon
+    publishes its own pid file from inside the running module, so it never hits that window."""
+    import psutil
+
+    proc = subprocess.Popen([sys.executable, "-m", "browser_harness.daemon"], cwd=str(tmp_path / "pkgroot"),
+                            stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, **tag})
+    try:
+        wait_until(lambda: "browser_harness.daemon" in psutil.Process(proc.pid).cmdline(), what="the daemon's exec")
+    except BaseException:
+        proc.kill()  # no caller ever sees proc, so nothing else would reap the detached stand-in
+        proc.wait()
+        raise
+    return proc
+
+
 @pytest.fixture
 def fake_daemon(tmp_path):
     pkg = tmp_path / "pkgroot" / "browser_harness"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "daemon.py").write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
-    proc = subprocess.Popen([sys.executable, "-m", "browser_harness.daemon"], cwd=str(tmp_path / "pkgroot"),
-                            stdin=subprocess.DEVNULL, start_new_session=True,
-                            env={**os.environ, **process_identity.spawn_env("browser-harness-daemon")})
-    # Popen returns once exec has begun, but the kernel publishes the new argv a moment later: a
-    # throttled CI container can read an empty /proc/<pid>/cmdline for both of a test's back-to-back
-    # ownership checks. The real harness publishes its pid file from the running daemon, so its argv
-    # is always visible by then; establish only that precondition, never retry the verdict under test.
-    import psutil
-
+    proc = _spawn_daemon(tmp_path, process_identity.spawn_env("browser-harness-daemon"))
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    try:
-        wait_until(lambda: "browser_harness.daemon" in psutil.Process(proc.pid).cmdline(), timeout=30,
-                   what="the stand-in harness daemon's argv to become visible")
-        yield proc, runtime
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=10)
+    yield proc, runtime
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
 
 
 @pytest.fixture
@@ -148,72 +154,97 @@ def _shared_runtime(tmp_path) -> tuple[Path, dict]:
     return runtime, {"BH_RUNTIME_DIR": str(runtime), "BH_RUNTIME_DIR_SHARED": "1"}
 
 
-@pytest.mark.live_system_guard_bypass
-@pytest.mark.parametrize("unpublished_argv", [False, True])
-def test_a_sigkilled_owner_takes_its_harness_daemon_with_it(tmp_path, unpublished_argv):
-    """End to end through the real supervisor: the owner registers its detached daemon, then dies
-    by SIGKILL (no Python cleanup runs), and the daemon must go with it."""
+_PUBLISHING_DAEMON = (  # publishes its own pid file from inside the running module, as the real harness does
+    "import json, os, sys, time\n"
+    "tmp = sys.argv[1] + '.tmp'\n"
+    "open(tmp, 'w', encoding='utf-8').write(json.dumps({'pid': os.getpid()}))\n"  # windows-footgun: ok — a write
+    "os.replace(tmp, sys.argv[1])\n"
+    "time.sleep(300)\n"
+)
+
+
+def _start_owner(tmp_path: Path, daemon_body: str, ready_s: float) -> tuple[subprocess.Popen, int]:
+    """A Hermes stand-in that starts a detached harness daemon and owns it once the daemon is ready;
+    returns the owner and the daemon pid. The pid comes first, so the test can reap the daemon
+    whatever happens next. Readiness is the daemon's own pid file plus the real identity check
+    passing: before its exec the daemon's argv reads empty and there is nothing to own yet. A setup
+    that never gets there kills and reaps the daemon before failing, so it never outlives the owner."""
     pkg = tmp_path / "pkgroot" / "browser_harness"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "daemon.py").write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+    (pkg / "daemon.py").write_text(daemon_body, encoding="utf-8")
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     owner_src = (
-        "import json, os, subprocess, sys, time\n"
-        "import psutil\n"
+        "import subprocess, sys, time\n"
         "from tools import browser_use_cli\n"
-        f"d = subprocess.Popen([sys.executable, '-m', 'browser_harness.daemon'], cwd={str(tmp_path / 'pkgroot')!r},"
-        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,"
-        " env=browser_use_cli._base_subprocess_env())\n"
-        f"open({str(runtime / 'bu.pid')!r}, 'w', encoding='utf-8').write(json.dumps({{'pid': d.pid}}))\n"  # windows-footgun: ok — a write
-        f"if {unpublished_argv!r}:\n"
-        # Popen returns once exec has begun, which can be before the kernel publishes the new
-        # image's argv/environ: replay that first empty read deterministically.
-        "    real_cmdline, pending = psutil.Process.cmdline, [True]\n"
-        "    def cmdline(p):\n"
-        "        if p.pid == d.pid and pending:\n"
-        "            pending.pop()\n"
-        "            return []\n"
-        "        return real_cmdline(p)\n"
-        "    psutil.Process.cmdline = cmdline\n"
-        # As browser_exec does while a call runs (_own_harness_daemon_until_owned): None means
-        # nothing ownable yet, so check again; a single check races the daemon's exec.
-        f"env, deadline, owned = {{'BH_RUNTIME_DIR': {str(runtime)!r}}}, time.monotonic() + 120, None\n"
-        "while owned is None and time.monotonic() < deadline:\n"
-        "    owned = browser_use_cli._own_harness_daemon(env)\n"
-        "    owned is None and time.sleep(0.05)\n"
-        "print(d.pid, owned, flush=True)\n"
+        f"d = subprocess.Popen([sys.executable, '-m', 'browser_harness.daemon', {str(runtime / 'bu.pid')!r}],"
+        f" cwd={str(tmp_path / 'pkgroot')!r}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+        " start_new_session=True, env=browser_use_cli._base_subprocess_env())\n"
+        "print(d.pid, flush=True)\n"
+        "try:\n"
+        f"    deadline = time.monotonic() + {ready_s!r}\n"
+        f"    while browser_use_cli._own_harness_daemon({{'BH_RUNTIME_DIR': {str(runtime)!r}}}) is not True:\n"
+        "        if d.poll() is not None or time.monotonic() > deadline:\n"
+        "            raise SystemExit('the harness daemon never became ownable')\n"
+        "        time.sleep(0.01)\n"
+        "except BaseException:\n"
+        "    d.kill()\n"
+        "    d.wait()\n"
+        "    raise\n"
+        "print('owned', flush=True)\n"
         "time.sleep(300)\n"
     )
     env = dict(os.environ, HERMES_HOME=str(tmp_path / "home"), PYTHONPATH=str(Path(__file__).resolve().parents[2]))
     owner = subprocess.Popen([sys.executable, "-c", owner_src], env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, text=True)
-    daemon_pid = None
     try:
-        reported = owner.stdout.readline().split()
-        assert reported, "the owner exited before reporting its daemon"
-        daemon_pid = int(reported[0])
-        assert reported[1:] == ["True"], f"the owner never took its daemon: {reported}"
+        return owner, int(owner.stdout.readline())
+    except BaseException:
         owner.kill()
         owner.wait(timeout=10)
-        wait_until(lambda: not _group_alive(daemon_pid), timeout=60,
+        raise
+
+
+def _reap(owner: subprocess.Popen, daemon_pid: int) -> None:
+    try:
+        os.killpg(daemon_pid, 9)  # windows-footgun: ok — posix-marked test
+    except (ProcessLookupError, PermissionError):
+        pass
+    if owner.poll() is None:
+        owner.kill()
+    owner.wait(timeout=10)
+    process_identity._supervised_pgids.clear()
+
+
+@pytest.mark.live_system_guard_bypass
+def test_a_sigkilled_owner_takes_its_harness_daemon_with_it(tmp_path):
+    """End to end through the real supervisor: the owner registers its detached daemon, then dies
+    by SIGKILL (no Python cleanup runs), and the daemon must go with it."""
+    owner, daemon_pid = _start_owner(tmp_path, _PUBLISHING_DAEMON, ready_s=60)
+    try:
+        assert owner.stdout.readline().strip() == "owned"
+        owner.kill()
+        owner.wait(timeout=10)
+        wait_until(lambda: not _group_alive(daemon_pid), timeout=15,
                    what="the harness daemon to die with the kill -9'd Hermes process that drove it")
     finally:
-        if daemon_pid is not None:
-            try:
-                os.killpg(daemon_pid, 9)  # windows-footgun: ok — posix-marked test
-            except (ProcessLookupError, PermissionError):
-                pass
-        if owner.poll() is None:
-            owner.kill()
-        owner.wait(timeout=10)
-        process_identity._supervised_pgids.clear()
+        _reap(owner, daemon_pid)
 
 
-@pytest.mark.parametrize("unpublished_argv", [False, True])
-def test_a_daemon_another_live_hermes_started_on_the_same_name_is_never_registered(
-        tmp_path, registered, monkeypatch, unpublished_argv):
+@pytest.mark.live_system_guard_bypass
+def test_a_daemon_that_never_becomes_ownable_is_reaped_by_the_failed_setup(tmp_path):
+    """The other side of waiting for readiness: a daemon that never publishes its pid must not be
+    left running detached when the owner gives up on it."""
+    owner, daemon_pid = _start_owner(tmp_path, "import time\ntime.sleep(300)\n", ready_s=0.5)
+    try:
+        assert owner.wait(timeout=30) != 0 and owner.stdout.read() == ""  # failed, never owned
+        assert not _group_alive(daemon_pid), "the failed setup left its harness daemon running"
+    finally:
+        _reap(owner, daemon_pid)
+
+
+def test_a_daemon_another_live_hermes_started_on_the_same_name_is_never_registered(tmp_path, registered):
     """Two Hermes processes on the default BU_NAME read the same bu-default.pid. The daemon belongs
     to the one whose CLI started it: the other must not hand it to its supervisor, or that Hermes
     dying would kill a browser session the first still uses."""
@@ -224,37 +255,20 @@ def test_a_daemon_another_live_hermes_started_on_the_same_name_is_never_register
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     other_hermes = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
-    tag = process_identity.spawn_env("browser-harness-daemon")
-    tag[process_identity.SPAWN_ENV_VAR] = tag[process_identity.SPAWN_ENV_VAR].replace(
-        f":{os.getpid()}:", f":{other_hermes.pid}:")
-    daemon = subprocess.Popen([sys.executable, "-m", "browser_harness.daemon"], cwd=str(tmp_path / "pkgroot"),
-                              stdin=subprocess.DEVNULL, start_new_session=True, env={**os.environ, **tag})
+    daemon = None
     try:
-        import psutil
-
-        if unpublished_argv:
-            # Reproduce the valid empty argv observation at the first post-Popen read.
-            original_cmdline = psutil.Process.cmdline
-            pending = [True]
-
-            def cmdline(proc):
-                if proc.pid == daemon.pid and pending:
-                    pending.pop()
-                    return []
-                return original_cmdline(proc)
-
-            monkeypatch.setattr(psutil.Process, "cmdline", cmdline)
-        # Popen's exec handshake can finish before argv is visible to psutil. Establish
-        # only that raw precondition; never retry the ownership verdict under test.
-        wait_until(lambda: bool(psutil.Process(daemon.pid).cmdline()), timeout=30,
-                   what="the stand-in harness daemon's argv to become visible")
+        tag = process_identity.spawn_env("browser-harness-daemon")
+        tag[process_identity.SPAWN_ENV_VAR] = tag[process_identity.SPAWN_ENV_VAR].replace(
+            f":{os.getpid()}:", f":{other_hermes.pid}:")
+        daemon = _spawn_daemon(tmp_path, tag)
         _publish(runtime, "bu-default", daemon.pid)
         # The in-call check stops too, instead of re-checking a daemon that is never ours every tick.
         assert browser_use_cli._own_harness_daemon_until_owned({"BH_HOME": str(runtime.parent)}) is False
         assert registered == []
     finally:
-        daemon.kill()
-        daemon.wait(timeout=10)
+        if daemon is not None:
+            daemon.kill()
+            daemon.wait(timeout=10)
         other_hermes.stdin.close()
         other_hermes.wait(timeout=10)
 

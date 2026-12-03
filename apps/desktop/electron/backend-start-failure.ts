@@ -22,10 +22,7 @@
  * without booting Electron or reading main.ts source text.
  */
 
-import { isBackendReadinessTimeout } from '../../shared/src/backend-readiness-timeout'
-
 export interface BackendStartFailureContext {
-  error?: unknown
   /**
    * True when the boot that just failed was resolving/dialing a REMOTE (or
    * cloud) primary backend rather than spawning a local child.
@@ -47,11 +44,10 @@ export interface BackendStartFailureContext {
  * A supervisor-owned respawn never latches either: it already has its own
  * bounded crash-loop budget, so a pre-ready child exit must not become a
  * permanent local boot latch before that budget can run. Initial and
- * user-driven starts keep the fail-closed latch except for readiness timeouts:
- * a service that missed the startup deadline may still answer a later probe.
+ * user-driven starts keep the fail-closed latch.
  */
 export function shouldLatchBackendStartFailure(context: BackendStartFailureContext): boolean {
-  return !context.attemptedRemote && !context.supervisorRecovery && !isBackendReadinessTimeout(context.error)
+  return !context.attemptedRemote && !context.supervisorRecovery
 }
 
 export interface RemoteReauthFailureContext {

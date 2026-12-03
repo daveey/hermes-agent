@@ -44,14 +44,12 @@ import {
   sessionMatchesStoredId,
   setCurrentCwd
 } from '@/store/session'
-import { markSessionListRefreshReason } from '@/store/session-dot-state'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import type { SessionOwnerRoute } from '@/store/session-request-router'
 import {
   $sessionStates,
   $sessionTiles,
   confirmReconnectSettlesExcept,
-  disproveNoReplyNotice,
   noteSessionEvent,
   publishSessionState,
   SESSION_WATCHDOG_TIMEOUT_MS,
@@ -229,7 +227,10 @@ function tileRowFingerprintKey(storedSessionId: string): string {
 }
 
 /** The session row backing a tile, if it is listed in the sidebar slices.
- *  Hidden bot chats have no row — they keep fetching every tick. */
+ *  Hidden bot chats have no row — they keep fetching every tick. Listed
+ *  slices only, never ownerLookupSessionRows(): its owner-only stubs include
+ *  parked hidden rows no list page refreshes, so their fingerprint would
+ *  freeze the tile. */
 function tileListRow(storedSessionId: string) {
   return (
     $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ??
@@ -447,9 +448,7 @@ export async function reconcileTileTranscripts({
   }
 }
 
-/** Best-effort post-turn fallback when the live stream did not carry an answer.
- *  Resolves true only when a stored page was read and applied: a superseded,
- *  held or failed read says nothing about whether the turn has a reply. */
+/** Best-effort post-turn fallback when the live stream did not carry an answer. */
 export async function hydrateStoredSessionTranscript({
   attempts,
   storedSessionId,
@@ -462,11 +461,11 @@ export async function hydrateStoredSessionTranscript({
   runtimeSessionId: string
   storedProfile: ProfileScope
   updateSessionState: ActiveTranscriptRefreshDeps['updateSessionState']
-}): Promise<boolean> {
+}): Promise<void> {
   const replay = pendingSessionReplay(runtimeSessionId)
 
   if (replay && !(await replay)) {
-    return false
+    return
   }
 
   const messagesAtRequest = $sessionStates.get()[runtimeSessionId]?.messages
@@ -481,7 +480,7 @@ export async function hydrateStoredSessionTranscript({
     }
 
     if (superseded()) {
-      return false
+      return
     }
 
     try {
@@ -489,13 +488,13 @@ export async function hydrateStoredSessionTranscript({
       const replayAtReturn = pendingSessionReplay(runtimeSessionId)
 
       if (replayAtReturn && !(await replayAtReturn)) {
-        return false
+        return
       }
 
       // This fallback belongs to the completed turn, not any subsequent turn
       // that ran during the read or retry delay. Its todo restore is stale too.
       if (superseded()) {
-        return false
+        return
       }
 
       // A zero-row page over the populated turn is a transient read, not the
@@ -511,7 +510,7 @@ export async function hydrateStoredSessionTranscript({
       )
 
       if (superseded()) {
-        return false
+        return
       }
 
       updateSessionState(
@@ -556,13 +555,11 @@ export async function hydrateStoredSessionTranscript({
         clearActiveSessionTodos(runtimeSessionId)
       }
 
-      return true
+      return
     } catch {
       // Best-effort fallback when live stream payloads are empty.
     }
   }
-
-  return false
 }
 
 /** Reconcile one persisted transcript snapshot into the currently viewed session. */
@@ -880,8 +877,6 @@ export function rehydrateLiveSessionStatuses(
       // feeds the clock without claiming a spinner, since a lazy resume
       // builds with no turn at all.
       noteSessionEvent(runtimeSessionId)
-
-
     }
 
     if (!working) {
@@ -890,8 +885,6 @@ export function rehydrateLiveSessionStatuses(
       continue
     }
 
-    // The backend lists the turn as running: a "no reply" stamp on it was wrong.
-    disproveNoReplyNotice(runtimeSessionId)
     const lastActiveMs = Number(session.last_active) * 1000
 
     const isQuiet =
@@ -1423,29 +1416,6 @@ export function useBackgroundSync({
     // not create a new request (and invalidate the old result) on every tick.
   }, [activeConnectionId, activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway])
 
-  // Kanban replica/release changes need not emit sessions.changed. Older chats can
-  // exist only in project previews (outside the capped sessions list), so refreshing
-  // live statuses alone leaves their badges frozen. Catch up on focus and bound
-  // staleness while viewed, without polling hidden windows. [daveey]
-  useEffect(() => {
-    if (gatewayState !== 'open') {
-      return
-    }
-
-    let inFlight = false
-
-    return visiblePoll(60_000, () => {
-      if (inFlight) {
-        return
-      }
-
-      inFlight = true
-      void refreshProjectTree().finally(() => {
-        inFlight = false
-      })
-    })
-  }, [activeConnectionId, activeGatewayProfile, gatewayState])
-
   // sessions.changed also means the *stored* list may have new rows (a cron
   // run's session, an inbound messaging turn creating a thread). The full list
   // refresh is heavier than the active_list snapshot, so trail it on a gap
@@ -1462,13 +1432,8 @@ export function useBackgroundSync({
 
     const run = () => {
       lastRunAt = Date.now()
-      markSessionListRefreshReason('sessions.changed')
-      // [daveey] refreshSessions' batched page already carries the messaging
-      // slice (same limit and excludes) and publishes it, so a second
-      // refreshMessagingSessions() here re-read every profile store for rows
-      // this pass had just fetched: one extra aggregate list read per tick,
-      // per window, for as long as the backend keeps changing.
       void refreshSessions()
+      void refreshMessagingSessions()
 
       // Archived sessions use their own capped query. Reload it only while the
       // sidebar is showing that view, matching the on-demand fetch contract.
@@ -1551,6 +1516,7 @@ export function useBackgroundSync({
   }, [
     changeEventsAvailable,
     gatewayState,
+    refreshMessagingSessions,
     refreshSessions,
     requestActiveTranscriptRefresh,
     updateSessionState

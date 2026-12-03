@@ -1,6 +1,6 @@
 /**
  * Kanban — the founding plugin use case, now pure SDK-consumer work: a
- * first-class `/kanban` board page + sidebar nav row + blocked-tasks section,
+ * first-class `/kanban` board page + sidebar nav row,
  * all reusing the existing `plugins/kanban/dashboard/plugin_api.py` REST router
  * through `ctx.rest` (namespace-scoped to `/api/plugins/kanban`). No new
  * backend, no core edits.
@@ -21,48 +21,22 @@ import {
   type RouteContribution,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
-  SIDEBAR_SECTIONS_AREA,
-  type SidebarNavContribution,
-  useValue
+  type SidebarNavContribution
 } from '@hermes/plugin-sdk'
 
-import { bindApi, rememberTaskOwner } from './api'
-import { $blockedSectionOpen, BlockedTasksSection } from './blocked-section'
+import { bindApi } from './api'
 import { KanbanBoardPage } from './board'
-import { $cardSet, CardSetBoard, installCardSetHook } from './card-set'
 import { KANBAN_LOCALES } from './i18n'
-import { $openTaskRequest, installOpenTaskHook } from './open-task'
 import { $newTaskLane } from './ui'
 
 const plugin: HermesPlugin = {
   id: 'kanban',
   name: 'Kanban',
-  description: 'Multi-agent task board — board page, sidebar entry, and blocked-tasks section.',
+  description: 'Multi-agent task board — board page and sidebar entry.',
   defaultEnabled: false,
   register(ctx) {
     ctx.i18n.register(KANBAN_LOCALES)
-    // [daveey] Completions never pop a card (the board/session already show
-    // them); blocked cards live in the left pane's Blocked section instead of
-    // a toast, keeping only the away-from-Hermes OS notification.
-    ctx.onDispose(
-      bindApi(ctx.rest, ctx.storage, ctx.socket, {
-        os: ctx.os,
-        quiet: { silent: ['completed'], toastless: ['blocked'] },
-        t: ctx.i18n.t
-      })
-    )
-
-    // [daveey] window.__hermesKanbanOpenTask(id, board?, gateway?) for disk plugins.
-    ctx.onDispose(installOpenTaskHook({ navigate: path => host.navigate(path), rememberOwner: rememberTaskOwner }))
-    // All existing intent producers (Blocked, notification Open, and New task) win over a card set.
-    ctx.onDispose($openTaskRequest.listen(request => { if (request) { $cardSet.set(null) } }))
-    ctx.onDispose($newTaskLane.listen(lane => { if (lane) { $cardSet.set(null) } }))
-    ctx.onDispose(installCardSetHook({ navigate: path => host.navigate(path) }))
-    ctx.onDispose(() => $cardSet.set(null))
-    const BoardPage = () => useValue($cardSet) ? <CardSetBoard rest={ctx.rest} /> : <KanbanBoardPage />
-
-    $blockedSectionOpen.set(ctx.storage.get('blockedSectionOpen', true))
-    ctx.onDispose($blockedSectionOpen.listen(value => ctx.storage.set('blockedSectionOpen', value)))
+    ctx.onDispose(bindApi(ctx.rest, ctx.storage, ctx.socket, { os: ctx.os, t: ctx.i18n.t }))
 
     // The plugin command pattern: ONE action id (`kanban.newTask`) wired into
     // two areas — a keybind (dispatch + rebindable panel row) and a palette row
@@ -81,20 +55,12 @@ const plugin: HermesPlugin = {
       host.navigate('/kanban')
     }
 
-    ctx.registerMany([
-      {
-        id: 'page',
-        area: ROUTES_AREA,
-        data: { path: '/kanban' } satisfies RouteContribution,
-        render: () => <BoardPage />
-      },
-      {
-        id: 'blocked',
-        area: SIDEBAR_SECTIONS_AREA,
-        order: 10,
-        render: () => <BlockedTasksSection />
-      }
-    ])
+    ctx.register({
+      id: 'page',
+      area: ROUTES_AREA,
+      data: { path: '/kanban' } satisfies RouteContribution,
+      render: () => <KanbanBoardPage />
+    })
 
     const registerLabels = () =>
       ctx.registerMany([
@@ -109,7 +75,6 @@ const plugin: HermesPlugin = {
           area: PALETTE_AREA,
           data: {
             id: 'kanban.open',
-            action: 'kanban.open',
             label: ctx.i18n.t('openBoard'),
             keywords: ['kanban', 'board', 'tasks', 'agents'],
             run: () => host.navigate('/kanban')
@@ -125,20 +90,6 @@ const plugin: HermesPlugin = {
             keywords: ['kanban', 'task', 'new', 'create', 'triage'],
             run: newTask
           } satisfies PaletteContribution
-        },
-        // [daveey] ⌘⇧K / Ctrl+Shift+K opens the board from anywhere. Fork:
-        // upstream's composer used this chord for "send next queued", which
-        // moved to ⌘⌥K so the board gets the shorter chord.
-        {
-          id: 'open',
-          area: KEYBINDS_AREA,
-          data: {
-            id: 'kanban.open',
-            category: 'navigation',
-            defaults: ['mod+shift+k'],
-            label: ctx.i18n.t('openBoard'),
-            run: () => host.navigate('/kanban')
-          } satisfies KeybindContribution
         },
         {
           id: 'new-task',

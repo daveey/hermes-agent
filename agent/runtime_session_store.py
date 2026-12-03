@@ -21,8 +21,14 @@ from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
 
+# How long, from its first attempt, a journal entry may keep being resent while the owner stays
+# silent. Same value as ``OWNER_WAIT_S`` in ``hermes_cli.kanban_worker_client`` (the submitter's
+# silence threshold), repeated because that module is a bootstrap entry point the agent
+# package must not import; the two clocks start at different moments.
+RECEIPT_RECOVERY_S = 180.0
+_RECOVERY_REDIAL_PAUSE_S = 1.0
+
 _worker_process = False
-_desktop_completion_owner = False  # Nonsecret keeper destination, never backend authentication.
 
 
 def is_worker_process():
@@ -36,6 +42,23 @@ def is_worker_process():
 
 
 
+# The worker's reply deadline for an owner RPC must outlast the owner's own transcript-
+# write patience: the owner answers worker.persist only after committing that write, and a
+# worker that gives up first poisons its own store while the save still lands, and the
+# admission books 'execution unknown' despite success, burning the card's retry budget
+# (#145022 field data: worker waited 20 s against the owner's own 60 s). The margin covers
+# dispatch, serialization and the reply hop; the wait stays finite and a genuinely dead
+# owner still fails fast through the socket close path. The base value comes through the
+# sanctioned persistence door so retuning the store's patience retunes this deadline with
+# it; tests/agent/test_worker_rpc_patience.py guards the outlast-and-bounded relation.
+_RPC_REPLY_MARGIN_S = 15.0
+
+
+def _worker_rpc_patience_s() -> float:
+    from persistence_assembly import transcript_write_patience_s
+    return transcript_write_patience_s() + _RPC_REPLY_MARGIN_S
+
+
 def apply_row_annotations(messages, annotations):
     """Mirror the owner's in-place row stamps onto the worker's dicts (None = the owner popped it)."""
     for message, annotation in zip(messages, annotations, strict=True):
@@ -46,85 +69,28 @@ def apply_row_annotations(messages, annotations):
                 message[key] = value
 
 class WorkerPersistenceError(RuntimeError):
-    code = None  # JSON-RPC code, retained for explicit old-owner compatibility only
-    data = {}  # the owner's structured ``error.data`` (field, detail, expected_sequence) when it refused
+    pass
 
 
-#: Receipted entries the journal keeps after their receipt, so a gap the owner reports (``expected N``
-#: while the journal is past N) can be re-sent instead of killing the worker. Bounded twice: a few
-#: entries, and a byte budget, since the journal is rewritten and fsynced on every receipt.
-_ACKED_KEEP = 4
-_ACKED_MAX_BYTES = 256 * 1024
-#: Operations whose result moved the worker's own identity (target, child, terminal status). A gap
-#: holding one is not re-sent: replaying it under the current scope would not be the same write.
-_UNREPLAYABLE = frozenset({'compression.publish', 'child.reserve', 'execution.finish'})
-#: Sends of one pending entry, inside the SAME call, while its outcome is unknown (no reply in the
-#: receipt budget, or a closed owner link) before the store latches like any other failure. The owner
-#: resolves an exact resend from its receipt row, so one stall need not end the run. The resend
-#: happens before the caller returns, never on a later write: a caller that saw the exception
-#: re-collects and re-sends its own payload (transcript rows carry no marker on failure), so a
-#: deferred resend would commit that payload twice. Two sends bound the wait at 2x the receipt
-#: budget (180 s), inside the turn lease's remaining authority at a refresh (300 s TTL, 60 s ticks).
-_RETRYABLE_ATTEMPTS = 2
+class WorkerRPCRefused(WorkerPersistenceError):
+    """Refused before the request left this process, so nothing reached the owner.
+
+    The owner's receipt state is untouched and the entry is still the journal's next pending one,
+    so the store may re-probe such a failure on a later call instead of carrying it. Every other failure (receipt timeout, journal write)
+    has an outcome the store cannot re-derive and stays sticky until retry or adoption.
+    """
 
 
-def is_retryable_owner_error(exc) -> bool:
-    """True when the owner's answer to the pending entry is unknown but a resend is safe: the
-    receipt budget ran out (``worker_receipt_timeout``) or the owner link closed. Never a refusal
-    the owner sent (``WorkerPersistenceError``), which an exact resend would only repeat."""
-    if isinstance(exc, TimeoutError):
-        return str(exc) == 'worker_receipt_timeout'
-    return isinstance(exc, _retryable_owner_errors())
+class WorkerOwnerUnavailable(WorkerPersistenceError):
+    """Gateway discovery failed before a worker RPC request was sent."""
 
 
-def _retryable_owner_errors():
-    """The exception types ``is_retryable_owner_error`` may accept (it narrows TimeoutError further).
-    websockets is a hard dependency here: ``WorkerRPC._call`` imports it unconditionally."""
-    from websockets.exceptions import ConnectionClosed
-    return (TimeoutError, ConnectionError, ConnectionClosed)
+class WorkerReceiptTimeout(TimeoutError):
+    """The owner did not answer a sent request within its receipt wait: its outcome is unknown.
 
-
-#: Wire code for a final resend whose owner link dropped. The raw ConnectionClosed/ConnectionError text
-#: (owner-chosen close reasons, errno strings) is not a stable code the dispatcher can match exactly.
-OWNER_LINK_CLOSED = 'owner_link_closed'
-#: Close codes that say the owner went away or failed (going away, abnormal, internal error, service
-#: restart, try again later). Any other code (1009 message too big, 1008 policy) may answer THIS frame,
-#: so its text is kept and the card still owns the failure.
-_OWNER_GONE_CLOSE_CODES = frozenset({1001, 1006, 1011, 1012, 1013})
-
-
-def exhausted_resend_code(exc) -> str:
-    """The wire code a final unknown-outcome resend latches (one ``is_retryable_owner_error`` accepted):
-    ``worker_receipt_timeout`` for a silent owner, ``owner_link_closed`` for a link the owner dropped,
-    else the raw text. The dispatcher books the first two as the owner's fault (kanban_owner_storage_refusal)."""
-    if isinstance(exc, TimeoutError):
-        return str(exc)
-    from websockets.exceptions import ConnectionClosed
-    if isinstance(exc, ConnectionClosed):
-        # The owner's close frame, else the one this side sent failing the link (1009 for an oversized
-        # reply); none at all is a dropped socket.
-        close = exc.rcvd or exc.sent
-        if close is not None and close.code not in _OWNER_GONE_CLOSE_CODES:
-            return str(exc)
-    return OWNER_LINK_CLOSED
-
-
-def is_retired_generation_error(exc) -> bool:
-    """True for the store's ``stale_generation`` fence: the owner retired this worker generation
-    (gateway restart / core update), so every later write is refused by design. Matches only the
-    store's own error types, never a bare string, so an unrelated error stays a fault."""
-    if isinstance(exc, WorkerPersistenceError):
-        return str(exc).strip() == 'stale_generation'
-    try:
-        from hermes_state_runtime import RuntimeStoreError
-    except ImportError:
-        return False
-    return isinstance(exc, RuntimeStoreError) and str(exc).strip() == 'stale_generation'
-
-
-def _receipt_timeout_s():
-    from hermes_state_runtime import worker_receipt_timeout_s
-    return worker_receipt_timeout_s()
+    Typically the owner's event loop stalled (memory pressure). Journal entries are idempotent per
+    (execution, sequence, digest), so ``RuntimeSessionStore`` resends the same entry on a new connection.
+    """
 
 
 def _caller_summary(limit=8):
@@ -143,8 +109,8 @@ def call_off_event_loop(fn, *args, **kwargs):
     """Call ``fn`` here, or on a worker thread when this thread is running an event loop.
 
     For synchronous best-effort writers that can run inside a callback Relay drives on its private
-    loop (provider/tool callbacks): there ``WorkerRPC`` refuses the call (``synchronous_rpc_on_event_loop``,
-    sticky for the rest of the turn; #139029). The callback already blocks that loop, so waiting for the
+    loop (provider/tool callbacks): there ``WorkerRPC`` refuses the call (``synchronous_rpc_on_event_loop``;
+    #139029). The callback already blocks that loop, so waiting for the
     thread costs it nothing; the context is copied so session-scoped state survives the hop, and errors
     re-raise here. Async code awaits ``asyncio.to_thread`` instead.
     """
@@ -176,13 +142,7 @@ class _OwnerLink:
                     frame = json.loads(self.ws.recv())
                 except ValueError:
                     continue
-                # Only a response (result/error, no method) answers the call, and only once: clearing
-                # ``awaiting`` before the put means a duplicate or late frame with the same id is
-                # dropped instead of queued as the NEXT call's reply (it would hand that call another
-                # write's result and the journal would advance past a write never committed).
-                if (isinstance(frame, dict) and self.awaiting is not None and frame.get('id') == self.awaiting
-                        and 'method' not in frame and ('result' in frame or 'error' in frame)):
-                    self.awaiting = None
+                if isinstance(frame, dict) and self.awaiting is not None and frame.get('id') == self.awaiting:
                     self.replies.put(frame)
         except Exception as exc:  # health: allow BLE001 -- handed to the caller, which raises it (ConnectionClosed included)
             self.replies.put(exc)
@@ -195,7 +155,7 @@ class _OwnerLink:
         try:
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
-            raise TimeoutError('worker_receipt_timeout') from None
+            raise WorkerReceiptTimeout('worker_receipt_timeout') from None
         if isinstance(reply, BaseException):
             raise reply
         return reply
@@ -224,25 +184,16 @@ class WorkerRPC:
         from hermes_cli.gateway_client import _session_ticket, gateway_ws_target
         from hermes_cli.gateway_runtime_discovery import query_identify
         from websockets.sync.client import connect
-        from hermes_cli.ws_logging import ws_logger
         # A served secondary has no socket; its multiplexer's descriptor names it.
         from hermes_cli.gateway_runtime import discover_gateway_endpoint
-        # Discovery, identify and the WebSocket upgrade share ONE deadline, the same owner-stall budget
-        # as a receipt: nothing is sent yet, so waiting is safe, while a fixed 5 s step failed the
-        # whole run whenever the owner's loop stalled longer (David-MBP 10-30, handshake timeout).
-        deadline = time.monotonic() + _receipt_timeout_s()
-
-        def remaining():
-            return max(0.1, deadline - time.monotonic())
-
-        discovery = discover_gateway_endpoint(self.home, timeout=remaining())
+        discovery = discover_gateway_endpoint(self.home, timeout=5)
         if discovery.state == 'ready' and discovery.endpoint is not None:
             self.endpoint = discovery.endpoint
         elif discovery.state != 'draining' or self.endpoint is None:
-            raise WorkerPersistenceError('owner_unavailable')
+            raise WorkerOwnerUnavailable('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
         endpoint = self.endpoint
-        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=remaining())
+        descriptor = query_identify(control_home_for(self.home, endpoint), timeout=5)
         if descriptor.get('pid') == os.getpid():
             raise WorkerPersistenceError('synchronous_self_rpc')
         ticket = _session_ticket(self.home, endpoint, purpose='worker-adoption')
@@ -250,9 +201,8 @@ class WorkerRPC:
         # The owner is loopback, like connect_gateway's peer: an inherited HTTPS_PROXY must not carry it.
         # No library keepalive: its pong deadline would run independently of (and could fail) a call
         # inside its receipt budget; that budget and the observed close are the liveness checks.
-        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=remaining(), close_timeout=1,
-                                       max_size=8 * 1024 * 1024, proxy=None, ping_interval=None,
-                                       logger=ws_logger()))
+        self.link = _OwnerLink(connect(url, subprotocols=protocols, open_timeout=5, close_timeout=1,
+                                       max_size=8 * 1024 * 1024, proxy=None, ping_interval=None))
         return self.link
 
     def _drop(self):
@@ -266,26 +216,6 @@ class WorkerRPC:
             self._drop()
 
     def __call__(self, method, **params):
-        if method != 'worker.persist':
-            return self._call(method, **params)
-        # A success reply is acknowledged only when it is THIS write's receipt: the owner stamps
-        # ``_receipt`` = (execution, sequence) after the commit returned. Anything else (another
-        # write's reply, a stale frame) is not durable proof (t_01a1a8fa8be4217f: the journal dropped
-        # 273 on a reply while the owner stayed at 272), so the exact entry is re-sent; the owner
-        # resolves that idempotently by (execution, sequence, digest).
-        expected = {'execution_id': params.get('execution_id'), 'sequence': params.get('sequence')}
-        for _attempt in range(3):
-            result = self._call(method, **params)
-            receipt = result.get('_receipt') if isinstance(result, dict) else None
-            if receipt is None or receipt == expected:
-                # No receipt at all is an owner from before the stamp (a rolling upgrade): accepted as
-                # before. A receipt naming another write is never this write's proof.
-                return {key: value for key, value in result.items() if key != '_receipt'} if receipt else result
-            logger.warning('worker.persist reply is not the receipt of sequence %s operation=%s (got %r); re-sending',
-                           expected['sequence'], params.get('operation'), receipt)
-        raise WorkerPersistenceError('receipt_mismatch')
-
-    def _call(self, method, **params):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -293,10 +223,7 @@ class WorkerRPC:
         else:
             logger.warning('synchronous_rpc_on_event_loop: %s on thread %s; caller: %s',
                            method, threading.current_thread().name, _caller_summary())
-            raise WorkerPersistenceError('synchronous_rpc_on_event_loop')
-        from agent.origin_observation_budget import remaining
-        if method in ('worker.nativeOrigin', 'worker.turnLease') and remaining() is not None:
-            return self._bounded_observation(method, params)
+            raise WorkerRPCRefused('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
         with self.lock:
             self.request_id += 1
@@ -313,64 +240,17 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                # Never shorter than the owner may take to answer (its write patience + a loop-stall
-                # margin): giving up first kills the run while the owner may still commit the write.
-                response = link.receive(_receipt_timeout_s())
+                response = link.receive(_worker_rpc_patience_s())
             except BaseException:
-                # Outcome unknown once sent: surface the error and never resend; the next call redials.
+                # Outcome unknown once sent: surface the error and never resend here; the next call
+                # redials. Only the store resends, and only a journal entry (an exact-retry receipt).
                 self._drop()
                 raise
             if 'error' in response:
-                error = response['error']
-                data = error.get('data') if isinstance(error.get('data'), dict) else {}
-                if data.get('field') or data.get('detail'):
-                    # The raised reason stays the bare wire code (callers compare it); the check that
-                    # fired goes to the log, where a sticky failure otherwise names nothing.
-                    logger.warning('worker owner refused %s operation=%s sequence=%s: %s field=%s detail=%s',
-                                   method, params.get('operation'), params.get('sequence'),
-                                   error.get('message'), data.get('field'), data.get('detail'))
-                failure = WorkerPersistenceError(error.get('message', 'persistence_failed'))
-                failure.code = error.get('code')
-                failure.data = data  # the str stays the bare wire code; recovery reads the structure
-                raise failure
+                raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
             if method in ('worker.register', 'worker.adopt') and params.get('pid') == os.getpid():
                 global _worker_process
                 _worker_process = True
-            return response['result']
-
-    def _bounded_observation(self, method, params):
-        """Optional record-time authority read on a link warmed by capture.
-
-        No discovery, ticketing, retry or close handshake under the board lock.
-        The normal persistence path redials a dead link with its usual patience.
-        """
-        from agent.origin_observation_budget import observation_lock, interrupt_at_deadline, remaining
-        from websockets.exceptions import ConnectionClosed
-        with observation_lock(self.lock):
-            link = self.link
-            if link is None or not link.reader.is_alive():
-                raise WorkerPersistenceError('origin_owner_link_cold')
-            self.request_id += 1
-            message = json.dumps({'jsonrpc': '2.0', 'id': self.request_id, 'method': method, 'params': params})
-            try:
-                with interrupt_at_deadline(link.ws):
-                    link.send(self.request_id, message)
-                    response = link.receive(remaining())
-            except BaseException as exc:
-                # Cancellation also abandons an outcome-unknown observation.
-                # Never let its queued reply answer a subsequent durable write.
-                link.awaiting = None
-                # Never reuse this reply queue: the reader may already have
-                # queued a late observation while the timer was joining.
-                self.link = None
-                import socket
-                with contextlib.suppress(OSError):
-                    link.ws.socket.shutdown(socket.SHUT_RDWR)
-                if isinstance(exc, (OSError, ConnectionClosed)):
-                    raise WorkerPersistenceError('origin_observation_unavailable') from exc
-                raise
-            if 'error' in response:
-                raise WorkerPersistenceError(response['error'].get('message', 'origin_observation_refused'))
             return response['result']
 
 
@@ -386,6 +266,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     A failed write remains pending, and failure is sticky until explicit retry or
     adoption. Local queue acceptance is never returned as canonical commit.
     Pending journals live outside age-pruned cache trees.
+
+    One class is not sticky: a refusal raised before the request left the process
+    (``WorkerRPCRefused``) never reached the owner, so the next call from a thread that can
+    run the RPC re-probes the pending entry instead of the refusal killing the worker for the
+    rest of the turn (#139029).
     """
     # The process's async-delegation ledger belongs to the adopted execution, never a reserved child.
     binds_delegation_ledger = True
@@ -396,7 +281,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
         self.failure = None
-        self._receipt_clear_dirty = False
+        self._failure_retryable = False
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -430,7 +315,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 # publication moves it to the child); anything else is not this successor's outbox.
                 raise WorkerPersistenceError('outbox_scope_mismatch')
             if is_worker_process() and self.binds_delegation_ledger:
-                from tools.async_delegation_worker import bind_worker_delegation_store
+                from agent.subagents.worker_ledger import bind_worker_delegation_store
                 bind_worker_delegation_store(self)
         except Exception:
             self._outbox_owner.close()
@@ -470,21 +355,40 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             raise WorkerPersistenceError('outbox_closed')
         encoded = json.dumps(journal, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode()
         if len(encoded) > self.max_bytes:
-            self.failure = 'outbox_full'
+            self._record_failure('outbox_full')
             raise WorkerPersistenceError(self.failure)
         from utils import atomic_write_bytes
         # Owner-only journal (the dir is 0700 too); the rename and its directory entry are durable.
         atomic_write_bytes(self.path, encoded, tmp_prefix='.pending-', mode=0o600, fsync_dir=True)
-        self._receipt_clear_dirty = False
 
     def _session(self, session_id):
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
 
+    def _record_failure(self, exc):
+        """Remember why writes stopped and whether a later call may re-probe (exc or its message)."""
+        self.failure = str(exc)
+        self._failure_retryable = isinstance(exc, WorkerRPCRefused)
+
+    def _raise_if_failed(self):
+        """Stop every later write on a failure, except one the store can re-derive (see class doc).
+
+        A receipt timeout that outlasted ``_send_entry``'s resends, or a failed journal write, has
+        an unknown outcome, so the pending entry must not
+        be overtaken: that failure stays sticky until ``retry_pending``, ``adopt`` or a successor
+        replays the journal. A guard refusal is the calling thread's loop rather than the store's
+        fault, and the pending entry is still exactly the next thing that must land, so a later
+        call re-probes it here instead of poisoning the worker (#139029).
+        """
+        if not self.failure:
+            return
+        if not self._failure_retryable:
+            raise WorkerPersistenceError(self.failure)
+        self.retry_pending()
+
     def _apply(self, operation, payload):
         with self.lock:
-            if self.failure:
-                raise WorkerPersistenceError(self.failure)
+            self._raise_if_failed()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             entry = {'sequence': self.journal['next_sequence'], 'operation': operation, 'payload': payload}
@@ -494,85 +398,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 self._save(candidate)
             except Exception as exc:
-                self.failure = str(exc)
+                self._record_failure(exc)
                 raise
             self.journal = candidate
             return self.retry_pending()[0]
-
-    def _strip_refused_child_provenance(self, entry, error):
-        """Version skew fallback at the actual refused receipt, shared by live writes and replay.
-
-        An old owner accepts only {'secret'}. Retain the sequence (nothing committed), and
-        durably remove provenance before re-sending; its absence bounds fallback across crashes.
-        Sticky failures from a later caller never reach this boundary or reissue another secret.
-        """
-        if (entry['operation'] != 'child.reserve' or entry['payload'].get('model_provenance') is None
-                or str(error) != 'invalid_params' or (getattr(error, 'data', None) or {}).get('field')):
-            return False
-        stripped = dict(entry, payload={k: v for k, v in entry['payload'].items() if k != 'model_provenance'})
-        candidate = dict(self.journal, pending=[stripped, *self.journal['pending'][1:]])
-        self._save(candidate)
-        self.journal = candidate
-        logger.warning('%s: provenance dropped because the owner refused it', entry['operation'])
-        return True
-
-    def _persist(self, entry):
-        return self.rpc('worker.persist', **self.scope, **entry)
-
-    def _resend_gap(self, error, entry):
-        """The owner refused ``entry`` because it still expects an earlier sequence: a receipt this
-        journal acknowledged never committed. Re-send the gap from the retained acknowledged entries,
-        or fail ``lost_receipt`` when they are gone (never re-number, never loosen the owner's fence)."""
-        data = getattr(error, 'data', None) or {}
-        expected = data.get('expected_sequence')
-        if str(error) != 'invalid_params' or data.get('field') != 'sequence' or type(expected) is not int:
-            return False
-        if expected >= entry['sequence']:
-            return False
-        held = {item['sequence']: item for item in self.journal.get('acked', [])}
-        gap = [held.get(number) for number in range(expected, entry['sequence'])]
-        if any(item is None or item['operation'] in _UNREPLAYABLE for item in gap):
-            logger.error('worker journal acknowledged sequences %s..%s the owner never committed; '
-                         'not held for re-send: lost_receipt', expected, entry['sequence'] - 1)
-            raise WorkerPersistenceError('lost_receipt') from error
-        logger.warning('worker owner expects sequence %s, journal at %s: re-sending the gap',
-                       expected, entry['sequence'])
-        for item in gap:
-            self._persist(item)
-        return True
-
-    def _acked(self, journal, entry):
-        acked = [*journal.get('acked', []), entry][-_ACKED_KEEP:]
-        while acked and len(json.dumps(acked)) > _ACKED_MAX_BYTES:
-            acked.pop(0)
-        return dict(journal, acked=acked)
-
-    def _persist_resending(self, entry):
-        """Send ``entry``; on an unknown outcome send the SAME entry again, inside this call.
-
-        The caller gets the real result (row annotations included) or the exception, never a
-        resend deferred to a later write that would duplicate a payload the caller re-sends.
-        """
-        stalled = None
-        for send in range(1, _RETRYABLE_ATTEMPTS + 1):
-            try:
-                result = self._persist(entry)
-            except _retryable_owner_errors() as exc:
-                if not is_retryable_owner_error(exc):
-                    raise
-                if send >= _RETRYABLE_ATTEMPTS:
-                    logger.error('worker receipt outcome still unknown after %d sends (op=%s): %s',
-                                 send, entry['operation'], exc)
-                    raise WorkerPersistenceError(exhausted_resend_code(exc)) from exc
-                stalled = time.monotonic()  # the recovery log measures from the last stall
-                logger.warning('worker receipt outcome unknown (op=%s, send %d/%d): %s; re-sending it',
-                               entry['operation'], send, _RETRYABLE_ATTEMPTS, exc)
-                continue  # same entry, same sequence: the owner resolves it from its receipt row
-            if stalled is not None:
-                logger.warning('worker receipt outcome recovered after %.1fs (op=%s, sends=%d)',
-                               time.monotonic() - stalled, entry['operation'], send)
-            return result
-        raise AssertionError('unreachable')  # the last send returns or raises
 
     def retry_pending(self):
         with self.lock:
@@ -580,37 +409,62 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    try:
-                        result = self._persist_resending(entry)
-                    except WorkerPersistenceError as exc:
-                        if self._strip_refused_child_provenance(entry, exc):
-                            continue
-                        if not self._resend_gap(exc, entry):
-                            raise
-                        continue  # the gap is committed now; send this entry again
+                    result = self._send_entry(entry)
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
-                    if candidate['scope'] == self.scope:
-                        candidate = self._acked(candidate, entry)
-                    else:
-                        candidate = {key: value for key, value in candidate.items() if key != 'acked'}
-                    # Only idempotent same-target startup metadata: keep the durable pending
-                    # entry until the next BEFORE-send save atomically carries its ACK forward.
-                    # A crash replays the exact sequence/digest through the unchanged owner fences.
-                    # Child, compression, transcript and terminal receipts retain immediate clears.
-                    if (entry['operation'] in {'session.prompt', 'session.model', 'session.sidecars', 'session.tools'}
-                            and candidate['scope'] == self.scope and not result.get('worker_assignment')):
-                        self._receipt_clear_dirty = True
-                    else:
-                        self._save(candidate)
+                    self._save(candidate)
                     self.scope = candidate['scope']
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                self.failure = str(exc)
+                self._record_failure(exc)
                 raise
             self.failure = None
+            self._failure_retryable = False
             return results
+
+    def _send_entry(self, entry):
+        """``worker.persist`` for one journal entry, resent while the owner stays silent.
+
+        A receipt timeout leaves the outcome unknown (the owner may have committed it), which is
+        exactly what the owner's exact-retry receipt resolves: the same scope, sequence and payload
+        return the stored result instead of writing twice. So a stalled owner is redialled and sent the
+        same entry while ``RECEIPT_RECOVERY_S`` (counted from the first attempt) still has room for
+        another attempt as long as the slowest unanswered one; otherwise the failure stands (and
+        sticks). That is a forecast, not a deadline: an attempt in flight is never cut short, so one
+        slower than every earlier one can finish past the window, holding the store lock the
+        turn-lease renewal needs until it does. After a receipt timeout, a redial that fails with a
+        refused, reset or missing socket, a timeout, a closed connection or a discovery that finds no
+        ready owner (discovery reports its own permission and trust failures that way too) is treated
+        as the same stall and retried after a short pause while the window allows. An owner refusal,
+        a PermissionError or TLS error raised by the redial itself, and any other error are final.
+        """
+        started, slowest = time.monotonic(), None  # slowest: the longest attempt the owner left unanswered
+        while True:
+            attempt = time.monotonic()
+            try:
+                return self.rpc('worker.persist', **self.scope, **entry)
+            except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
+                if isinstance(exc, WorkerReceiptTimeout):
+                    slowest = max(slowest or 0.0, time.monotonic() - attempt)
+                elif slowest is None or not self._owner_unreachable(exc):
+                    raise
+                remaining = RECEIPT_RECOVERY_S - (time.monotonic() - started)
+                if remaining >= slowest and not isinstance(exc, WorkerReceiptTimeout):
+                    time.sleep(min(_RECOVERY_REDIAL_PAUSE_S, remaining))
+                    remaining = RECEIPT_RECOVERY_S - (time.monotonic() - started)
+                if remaining <= 0 or remaining < slowest:
+                    raise
+                logger.warning('worker.persist seq %s: %s; resending on a new connection (%.0fs left)',
+                               entry['sequence'], exc, remaining)
+
+    @staticmethod
+    def _owner_unreachable(exc):
+        from websockets.exceptions import ConnectionClosed
+        # Not every OSError: a PermissionError or ssl.SSLError on redial is no stall. FileNotFoundError
+        # covers a control path a restart removed between discovery and the identify or ticket query.
+        return isinstance(exc, (TimeoutError, ConnectionError, FileNotFoundError, ConnectionClosed,
+                                WorkerOwnerUnavailable))
 
     def adopt(self, epoch):
         """Install only a separately verified worker.adopt result; never self-adopt."""
@@ -620,6 +474,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.scope = candidate['scope']
             self.journal = candidate
             self.failure = None
+            self._failure_retryable = False
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
@@ -640,39 +495,27 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0,
             wait_seconds=1800.0, poll_interval_seconds=1.0, on_wait=None,
             wait_notice_interval_seconds=15.0, should_abort=None, acquire_patience_s=0.5,
-            on_contended=None, contended_wait_seconds=0.0):
-        # Reuse only the local polling orchestrator, not the SQLite mixin surface. Same signature
+            on_contended=None):
+        # Reuse only the shared polling orchestrator over this store's RPC try. Same signature
         # as the owner's (``on_contended``: a busy-database notice; the RPC try never raises it).
-        from hermes_state_compression import SessionCompressionMixin
-        return SessionCompressionMixin.acquire_session_turn_lease(self, session_id, holder,
+        from types import SimpleNamespace
+        from persistence.authority.coordination import acquire_turn_lease_waiting
+        attempts = SimpleNamespace(try_acquire_turn_lease=lambda *, session_id, holder, ttl_seconds, patience_s:
+                                   self.try_acquire_session_turn_lease(session_id, holder, ttl_seconds=ttl_seconds,
+                                                                       patience_s=patience_s))
+        return acquire_turn_lease_waiting(attempts, session_id=session_id, holder=holder,
             ttl_seconds=ttl_seconds, wait_seconds=wait_seconds,
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
             should_abort=should_abort, acquire_patience_s=acquire_patience_s,
-            on_contended=on_contended, contended_wait_seconds=contended_wait_seconds)
+            on_contended=on_contended)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)
         return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
 
-    def native_origin_observation(self, session_id, holder):
-        """Fresh owner-classified source and publication lineage, never the write journal."""
-        from agent.origin_observation_budget import observation_lock
-        with observation_lock(self.lock):
-            self._session(session_id)
-            return self.rpc('worker.nativeOrigin', **self.scope, holder=holder)
-
-    def session_turn_lease_expires_at(self, session_id, holder):
-        """Observe current owner authority, never replay a journaled lease receipt."""
-        from agent.origin_observation_budget import observation_lock
-        with observation_lock(self.lock):
-            self._session(session_id)
-            result = self.rpc('worker.turnLease', **self.scope, holder=holder)
-            return float(result['expires_at']) if result['expires_at'] is not None else None
-
-    def release_session_turn_lease(self, session_id, holder, *, patience_s=None):
-        # DurableTurnLease retains its admission target across physical rotation. ``patience_s`` (the
-        # owner's local write-lock patience) has no meaning for a receipt RPC.
+    def release_session_turn_lease(self, session_id, holder):
+        # DurableTurnLease retains its admission target across physical rotation.
         self._apply('turn.cleanup', {'target': session_id, 'holder': holder})
 
     def queue_token_counts(self, session_id, **usage):
@@ -685,8 +528,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
-            if self.failure:
-                raise WorkerPersistenceError(self.failure)
+            self._raise_if_failed()
             if self.journal['pending']:
                 raise WorkerPersistenceError('pending_receipt')
             return True
@@ -710,7 +552,6 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 'error': row.get('compression_failure_error')}
 
     def get_compression_failure_cooldown(self, session_id):
-        import time
         now = time.time()
         row = self.get_compression_failure_cooldown_row(session_id)
         deadline = row['cooldown_until']
@@ -736,8 +577,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         return self._session_number(session_id, 'compression_recovery_deadline', float, 0.0)
 
     def get_session_model_config_value(self, session_id, key, default=None):
-        from hermes_state_sessions import _parse_model_config
-        return _parse_model_config(self.get_session(session_id).get('model_config')).get(key, default)
+        from persistence.conversation.sessions import parse_model_config
+        return parse_model_config(self.get_session(session_id).get('model_config')).get(key, default)
 
     def update_conversation_model_config_value(self, session_id, key, update):
         # A worker owns exactly its session row, so the read-modify-write is that row's; the owner applies
@@ -745,6 +586,18 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._session(session_id)
         self.patch_session_model_config(session_id, {key: update(self.get_session_model_config_value(session_id, key))})
         return session_id
+
+    def patch_model_config_at_tip(self, session_id, patch):
+        # The row a worker owns IS the live tip of its conversation; a rotation hands it a fresh owner,
+        # so there is no ended parent to resolve here.
+        self._session(session_id)
+        self.patch_session_model_config(session_id, dict(patch))
+        return session_id
+
+    def recent_model_config_key_ids(self, key, limit):
+        # The scan a worker can answer: its own session (it may read no other row).
+        sid = self.scope['session_id']
+        return [sid] if limit > 0 and self.get_session_model_config_value(sid, key) is not None else []
 
     def session_ids_with_model_config_key(self, key):
         # The scan a worker can answer: its own session (it may read no other row).
@@ -755,44 +608,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._session(session_id)
         self._apply('session.prompt', {'system_prompt': system_prompt})
 
-    def update_session_model(self, session_id, model, provider=None, *, base_url=None, api_mode=None,
-                             clear_model_routing=False):
-        self._session(session_id)
-        self._apply('session.model', {'model': model, 'provider': provider, 'base_url': base_url,
-                                      'api_mode': api_mode, 'clear_model_routing': bool(clear_model_routing)})
-
-    def route_switch_intent(self, session_id):
-        """The committed model-switch intent for this worker's own session (the owner reads it in-receipt)."""
-        self._session(session_id)
-        return self._apply('route_switch.pending', {})['value']
-
-    def consume_route_switch_intent(self, session_id, raw):
-        self._session(session_id)
-        return self._apply('route_switch.consume', {'raw': raw})['value']
-
-    def _session_turn_lease_key(self, session_id):
-        # The stand-down latch compares lineage keys; the owner answers only within this lineage.
-        if not session_id:
-            return session_id
-        return self._apply('session.lease_key', {'target': session_id})['value']
-
     def patch_session_model_config(self, session_id, patch):
         self._session(session_id)
-        # The owner refuses any key outside the shared registry; refusing here, before the patch is
-        # journaled, fails only this call. A journaled refusal latches ``failure`` and every later write
-        # and the close-time flush re-raise it, turning a best-effort sidecar into a dead worker.
-        from hermes_state_sidecar_keys import SIDECAR_KEYS
-        if not isinstance(patch, dict) or set(patch) - SIDECAR_KEYS:
-            raise WorkerPersistenceError('invalid_params')
         self._apply('session.sidecars', {'patch': patch})
-
-    def seed_session_model_config(self, session_id, defaults):
-        # [daveey] Seeding fills keys the row lacks: on a worker's row, which the owner reserved with
-        # its routing, lineage and policy config, that is an owner write. A worker's model_config writes
-        # are sidecar patches and, for a reserved child, the constructor set ``worker_create`` validates
-        # on ``session.create``; so a seed journals and writes nothing (the agent probes it on adopted
-        # rows, where a refusal would only log), and another session's row is refused as for any write.
-        self._session(session_id)
 
     def update_session_tool_names(self, session_id, pin):
         # The tools[] freeze pin ({"version", "tools"[, "delegation_backend"]}; None clears): without it every
@@ -807,7 +625,5 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         with self.lock:
             try:
                 self.flush_token_counts()
-                if self._receipt_clear_dirty:
-                    self._save(self.journal)
             finally:
                 self._outbox_owner.close()

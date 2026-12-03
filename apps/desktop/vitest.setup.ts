@@ -1,11 +1,9 @@
+import { setTimeout as nodeSetTimeout } from 'node:timers'
+
 import { configure } from '@testing-library/react'
 import { afterAll, afterEach } from 'vitest'
 
-import { resetRowTimersForTests } from './src/app/chat/sidebar/session-row-timer-memory'
-import { resetSubmissionIdSupportForTests } from './src/app/session/hooks/use-prompt-actions/submission-identity-support'
-import { resetSingleTabsForTests } from './src/components/pane-shell/tree/single-tab-memory'
 import { clearPlaybackSourceCache } from './src/lib/playback-source-cache'
-import { resetParkRowsForTests } from './src/store/session-park-rows'
 import { InertResizeObserver } from './src/test/jsdom'
 
 // Shared tooltips measure their arrow through Radix's useSize hook.
@@ -20,12 +18,6 @@ globalThis.ResizeObserver ??= InertResizeObserver as unknown as typeof ResizeObs
 // accessor shadows jsdom's Storage and every `localStorage.getItem(...)` in a
 // test throws "Cannot read properties of undefined". Install a real in-memory
 // Storage when the global resolves to nothing, before any test module reads it.
-//
-// This stand-in is a plain object, not a Storage instance. setItem/getItem live
-// on the object itself, so vi.spyOn(Storage.prototype, 'setItem') does not
-// intercept writes (CI: voice-prefs quota cases wrote "false"). Spy the live
-// function: window.localStorage.setItem === Storage.prototype.setItem means
-// jsdom (spy the prototype); otherwise spy the instance.
 if (typeof (globalThis as any).localStorage === 'undefined') {
   const store = new Map<string, string>()
 
@@ -91,14 +83,19 @@ if ('Element' in globalThis) {
 // genuinely hung await still surfaces as this assertion, not a test timeout.
 configure({ asyncUtilTimeout: 12_000 })
 
-// Flush Radix focus restoration before disposing jsdom.
-afterAll(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
-// Resolved media URLs must not leak between tests.
+// Resolved stream URLs outlive a mount on purpose; a test file reusing one path must not
+// inherit the previous case's source.
 afterEach(() => clearPlaybackSourceCache())
-afterEach(() => resetParkRowsForTests())
-// Module-global per-backend memo: a test whose backend refuses submission_id must not make the next
-// test's send skip identity.
-afterEach(() => resetSubmissionIdSupportForTests())
-// Single-tab bookkeeping must not restore a prior test's displaced panes.
-afterEach(() => resetSingleTabsForTests())
-afterEach(() => resetRowTimersForTests())
+
+// Radix overlays (menus, popovers, dialogs) hand focus back from a
+// `setTimeout(0)` scheduled when their FocusScope unmounts. When a file's last
+// test closes one, that timer can outlive the file and fire after the jsdom
+// environment is torn down: it builds a Node `CustomEvent`, dispatches it on a
+// jsdom node, and the run fails with an unhandled "parameter 1 is not of type
+// 'Event'" even though every test passed. Registered here, this hook runs after
+// the file's own hooks (cleanup included), and a same-delay timer created later
+// fires later, so every unmount timer already queued runs inside the live
+// environment. Node's own timer, not the global: a test that stubs or fakes
+// `setTimeout` and is not restored (a `-t` filter skipping the restore) must not
+// hang this hook; the real timer shares the queue Radix's timer sits in.
+afterAll(() => new Promise<void>(resolve => nodeSetTimeout(resolve, 0)))

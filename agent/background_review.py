@@ -12,7 +12,6 @@ import copy
 import json
 import logging
 import os
-import re
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -73,8 +72,6 @@ class _BackgroundReviewRun:
         self._lock = threading.Lock()
         self._review_agent = None
         self._request_finished = self._cancel_dispatched = False
-        # backend_retirement.BackgroundReviewHold while this review holds the retirement fence.
-        self.retirement_hold: Any = None
 
     def begin_request(self, review_agent: Any) -> bool:
         """Atomically admit the first provider-capable review phase."""
@@ -755,8 +752,6 @@ def _prior_tool_keys(prior_snapshot: list[dict]) -> tuple[set, set]:
 
 def _action_lines(data: dict, detail: dict, verbose: bool) -> list[str]:
     """Summary line(s) for one successful notify-tool result (``[]`` when nothing to report)."""
-    if data.get("no_change"):
-        return []
     if data.get("staged"):
         # The fork's own review summary is never published back, so an unattended-review
         # consolidation proposal must surface here or it is silently lost (#105921).
@@ -774,7 +769,7 @@ def _action_lines(data: dict, detail: dict, verbose: bool) -> list[str]:
             return []
         lines = []
         for result in results:
-            if not isinstance(result, dict) or result.get("success") is not True or result.get("no_change"):
+            if not isinstance(result, dict) or result.get("success") is not True:
                 continue
             verb_key = verbs.get(result.get("action"))
             if verb_key and result.get("name"):
@@ -867,10 +862,11 @@ def _snapshot_review_usage(review_agent: Any) -> dict[str, Any]:
 
 def _record_review_usage_to_parent(
     parent_agent: Any, usage: dict[str, Any], *, task: str = "background_review",
-    session_id: Optional[str] = None,
+    session_id: Optional[str] = None, store: Any = None,
 ) -> None:
     """Record a fork's usage against the parent session (or ``session_id`` when given) under
-    ``task`` (best-effort, never raises). The fork has ``_session_db = None`` so
+    ``task`` (best-effort, never raises), through ``store`` when given, else the parent's own
+    handle. The fork has ``_session_db = None`` so
     conversation_loop's DB-gated accounting never sees its calls; route them through the
     aux-accounting chokepoint, which writes only ``session_model_usage`` — never the transcript
     or ``sessions`` row."""
@@ -880,6 +876,17 @@ def _record_review_usage_to_parent(
         counts = {key: int(usage.get(key) or 0) for key in _USAGE_COUNTERS}
         if session_db is None or not session_id or not any(counts.values()):
             return  # no DB, or the fork made no successful API calls (e.g. failed at spawn)
+        from agent.agent_init_session import agent_interface
+        if (store := store if store is not None else agent_interface(parent_agent)) is not None:
+            from persistence.conversation.usage import TokenCounts
+            api_calls = counts.pop("api_calls")
+            store.usage.record_auxiliary_usage(
+                session_id, task, model=usage.get("model"),
+                billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
+                tokens=TokenCounts(**counts), estimated_cost_usd=usage.get("estimated_cost_usd"),
+                api_call_count=api_calls,
+            )
+            return
         session_db.record_auxiliary_usage(
             session_id, task=task, model=usage.get("model"),
             billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
@@ -1079,6 +1086,14 @@ def build_cache_parity_fork(
     if not _routed and write_origin == "background_review":
         _warn_ignored_reasoning_effort(agent, task_cfg)
     review_agent = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg))
+    # A same-route fork shares the parent's warmed prefix; a routed fork's own prefix is never warmed.
+    review_agent._skip_prompt_cache_warming = True
+    if _routed and getattr(review_agent, "_cache_ttl", None) == "1h":
+        # A routed fork's cache is cold and nobody pauses between its calls: 1h writes buy nothing (#104168).
+        review_agent._cache_ttl = "5m"
+    elif not _routed and getattr(agent, "_cache_ttl_adaptive", False):
+        # The parent's markers as they are now (5m before its first pause, 1h after): same bytes, same cache.
+        review_agent._cache_ttl = agent._cache_ttl
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise
@@ -1096,7 +1111,7 @@ def build_cache_parity_fork(
     # emits go via _print_fn/status_callback, which bypass the stdout redirect.
     review_agent._skip_mcp_refresh = review_agent._persist_disabled = review_agent.suppress_status_output = True
     review_agent._end_session_on_close = False
-    review_agent._session_db = None
+    review_agent._session_db = review_agent.persistence = None
     review_agent.session_id = agent.session_id
     # No DB, so the fork can't walk to the root itself: plugin tool hooks get the parent's conversation.
     review_agent._inherited_conversation_id = conversation_id(agent)
@@ -1112,7 +1127,6 @@ def build_cache_parity_fork(
     # routed fork build its own.
     if not _routed:
         review_agent._cached_system_prompt = agent._cached_system_prompt
-        review_agent._cache_full_system = getattr(agent, "_cache_full_system", False)
         review_agent.session_start = agent.session_start
         # Cache-scope parity (#109964): the fork shares the parent's physical session_id and
         # byte-identical prefix, but is _persist_disabled (declared scope fails closed) and
@@ -1145,7 +1159,7 @@ def build_cache_parity_fork(
 
 # Install a non-interactive approval callback on this worker thread so any dangerous-command guard the
 # review agent trips resolves to "deny" instead of falling back to input() -- which deadlocks against the
-# parent's prompt_toolkit TUI (#15216). Same pattern as _subagent_auto_deny in tools/delegate_tool.py.
+# parent's prompt_toolkit TUI (#15216). Same pattern as _subagent_auto_deny in agent/subagents/spawn.py.
 def _bg_review_auto_deny(command, description, **kwargs):
     """Non-interactive approval: dangerous-command guards resolve to "deny" instead of input(),
     which would deadlock against the parent's TUI."""
@@ -1200,7 +1214,7 @@ def _review_tool_whitelist(
 ) -> tuple[set, set]:
     """``(whitelist, configured_extra_tools)`` for the review fork — DISPATCH-side only, so the
     advertised ``tools[]`` stays byte-identical to the parent's (prompt-cache parity)."""
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
     # Gate the built-in memory tool on BOTH the profile's memory flags and the trigger that fired
     # (#105921): a skill-nudge review never gets the memory tool, so an unattended fork cannot
     # act on the memory tool's "consolidate now" hint and delete entries no one reviewed.
@@ -1245,6 +1259,7 @@ class _ReviewForkState:
     review_agent: Any = None
     review_messages: list[dict] = field(default_factory=list)
     review_usage: dict[str, Any] = field(default_factory=dict)
+    store: Any = None  # the fork's own reference on the parent's store, for its usage write
 
 
 def _release_fork_clients(review_agent: Any) -> None:
@@ -1281,13 +1296,6 @@ def _run_review_fork(
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
     st.review_agent._review_attended = explicit
-    st.review_agent._retirement_review_hold = getattr(review_run, "retirement_hold", None)
-    if st.review_agent._retirement_review_hold is not None:  # [daveey] its update-pause watcher interrupts this fork
-        st.review_agent._retirement_review_hold.review_agent = st.review_agent
-        if st.review_agent._retirement_review_hold.wind_down.is_set():
-            from hermes_cli.backend_retirement import stop_review_for_update
-            stop_review_for_update(st.review_agent._retirement_review_hold,
-                                   why="stopped while its fork was being built")
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
     review_whitelist, configured_extra_tools = _review_tool_whitelist(st.review_agent, task_cfg, review_memory)
@@ -1307,33 +1315,20 @@ def _run_review_fork(
             + memory_phrase_deny + "." + deny_extra + " Do not retry {tool_name}."
         ),
     )
-    # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
-    review_history = _digest_history(messages_snapshot) if _routed else messages_snapshot
-    stale_note = ""
     with suppress(Exception):
-        from tools.skill_manager_guards import (
-            _reset_background_review_read_marks, seed_background_review_reads_from_history,
-            stale_skill_views_note)
+        from tools.skill_manager_guards import _reset_background_review_read_marks
 
         _reset_background_review_read_marks()
-        # A skill_view result the fork replays byte-identical to the file on disk IS a read of the
-        # current content; without this every review re-viewed the parent's loaded skill (or got
-        # refused patching it) just to satisfy read-before-write. Stale copies stay unmarked, and
-        # the prompt names them so the fork re-views first instead of patching blind and being
-        # refused (long-lived sessions whose loaded skill other sessions' reviews keep editing).
-        stale: list = []
-        seed_background_review_reads_from_history(
-            review_history, session_id=getattr(agent, "session_id", None), stale=stale)
-        stale_note = stale_skill_views_note(stale)
     try:
         if review_run is None or review_run.begin_request(st.review_agent):
+            # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
             st.review_agent.run_conversation(
                 user_message=(
                     prompt + "\n\nYou can only call " + memory_phrase_prompt +
                     "management tools. Other tools will be denied "
-                    "at runtime — do not attempt them." + prompt_extra + stale_note
+                    "at runtime — do not attempt them." + prompt_extra
                 ),
-                conversation_history=review_history,
+                conversation_history=_digest_history(messages_snapshot) if _routed else messages_snapshot,
             )
     finally:
         clear_thread_tool_whitelist()
@@ -1342,7 +1337,7 @@ def _run_review_fork(
         # still attributed. The recorder never raises.
         if st.review_agent is not None:
             st.review_usage.update(_snapshot_review_usage(st.review_agent))
-            _record_review_usage_to_parent(agent, st.review_usage)
+            _record_review_usage_to_parent(agent, st.review_usage, store=st.store)
         # Publish completion as soon as the provider-capable phase has returned or startup
         # cancellation has fenced it out (unregister + finish are identity-scoped and idempotent).
         _track_review_fork(agent, st.review_agent, register=False)
@@ -1389,6 +1384,13 @@ def _run_review_in_thread(
         _set_thread_approval_callback(None)
         return
     st = _ReviewForkState()
+    # The gateway's stop may close the parent's handle while the review runs: the fork records its usage through its
+    # own reference on the same store, released when the fork finishes.
+    with suppress(Exception):
+        from agent.agent_init_session import agent_interface
+        if (parent_store := agent_interface(agent)) is not None:
+            from persistence_assembly import open_persistence
+            st.store = open_persistence(parent_store.scope)
     try:
         # Silence stdout/stderr for THIS thread only: a process-global redirect would blank every
         # other thread's console for the whole review.
@@ -1441,70 +1443,11 @@ def _run_review_in_thread(
         if st.review_agent is not None:
             with suppress(Exception), thread_scoped_silence():
                 _release_fork_clients(st.review_agent)
+        if st.store is not None:
+            with suppress(Exception):
+                st.store.close()
         # Clear the approval callback so a recycled thread-id doesn't inherit it.
         _set_thread_approval_callback(None)
-
-
-def _live_memory_budget_note(agent: Any) -> str:
-    """Live per-store free space for an unattended memory review. The fork replays the parent's
-    system prompt, whose memory header is frozen at session start, while only appends land
-    unattended — so without the live figures the fork tried bare adds into a store other
-    sessions had already filled, overflowed, then staged proposals nobody approved."""
-    store = getattr(agent, "_memory_store", None)
-    if store is None or not hasattr(store, "review_budget_note"):
-        return ""
-    try:
-        note = store.review_budget_note()
-        return note if isinstance(note, str) else ""
-    except Exception:
-        logger.debug("Could not read live memory budget for review prompt", exc_info=True)
-        return ""
-
-
-# [daveey] Optional evidence gate (``auxiliary.background_review.require_evidence``, default off =
-# upstream prompts byte-for-byte). When on, the skill-review and combined prompts swap their
-# "Be ACTIVE ... not a neutral outcome." push (and the closing "don't default to Nothing to save"
-# nudge) for a gate: edit a skill only when a specific moment in the conversation shows the
-# mechanism. The memory-only prompt is never touched.
-_EVIDENCE_GATE = (
-    "Update a skill only when a SPECIFIC moment in this conversation shows the mechanism: a "
-    "command that failed and the fix that worked, a user correction, a step that cost time. Name "
-    "that moment to yourself before writing. 'This looks like good practice' is not evidence. A "
-    "failure seen once that did not reproduce is noise; don't write a rule for it. 'Nothing to "
-    "save.' is a valid, neutral outcome: an edit the conversation doesn't support is a regression, "
-    "because it costs context on every later load. Always-on SKILL.md text is paid on every load; "
-    "if you add some, look for something to cut."
-)
-_BE_ACTIVE_RE = re.compile(r"Be ACTIVE — .*?not a neutral outcome\.", re.DOTALL)
-_GATED_CLOSINGS = (
-    ("'Nothing to save.' is a real option but should NOT be the default. If the session ran "
-     "smoothly with no corrections and produced no new technique, just say 'Nothing to save.' and "
-     "stop. Otherwise, act.",
-     "If no specific moment in this conversation supports an edit, say 'Nothing to save.' and stop."),
-    ("If genuinely nothing stands out on either, say 'Nothing to save.' and stop — but don't reach "
-     "for that conclusion as a default.",
-     "If nothing on either dimension has evidence behind it, say 'Nothing to save.' and stop."),
-)
-
-
-def _require_evidence(task_cfg: Optional[dict[str, Any]]) -> bool:
-    try:
-        from utils import is_truthy_value
-        return is_truthy_value(_background_review_task_config(task_cfg).get("require_evidence"),
-                               default=False)
-    except Exception:
-        return False
-
-
-def build_review_prompt(name: str, base: str, require_evidence: bool) -> str:
-    """Return review prompt ``name`` (``base`` is its text, possibly a per-agent override) with
-    the evidence gate applied when ``require_evidence`` and the prompt reviews skills."""
-    if not require_evidence or name == "_MEMORY_REVIEW_PROMPT":
-        return base
-    prompt = _BE_ACTIVE_RE.sub(lambda _m: _EVIDENCE_GATE, base, count=1)
-    for old, new in _GATED_CLOSINGS:
-        prompt = prompt.replace(old, new)
-    return prompt
 
 
 # (review_memory, review_skills) -> prompt attribute name; skills-only is also the default.
@@ -1530,10 +1473,7 @@ def spawn_background_review_thread(
         task_cfg = _background_review_task_config()
     # Per-agent overrides (agent._MEMORY_REVIEW_PROMPT etc.) keep working.
     name = _PROMPT_NAME_BY_SCOPE[(review_memory, review_skills)]
-    prompt = build_review_prompt(name, getattr(agent, name, globals()[name]),
-                                 _require_evidence(task_cfg))
-    if review_memory and not explicit and (budget := _live_memory_budget_note(agent)):
-        prompt = f"{prompt}\n\n{budget}"
+    prompt = getattr(agent, name, globals()[name])
     if focus := (focus or "").strip():
         prompt = (
             f"{prompt}\n\nThe user explicitly requested this review with the following "
@@ -1553,7 +1493,6 @@ __all__ = [
     "_MEMORY_REVIEW_PROMPT",
     "_SKILL_REVIEW_PROMPT",
     "build_memory_write_metadata",
-    "build_review_prompt",
     "load_background_review_settings",
     "spawn_background_review_thread",
     "summarize_background_review_actions",

@@ -82,8 +82,7 @@ _KILLED_AFTER_RECORDING = """
     m._discover_launchd = lambda: []
     m._left_running = lambda units, jobs: (units, jobs, [])
     m._discover_bare = lambda service_pids: ([] if kind == "systemd" else [entry], [])
-    def killed(token, entries, deadline=None, *, fence_checked=False):  # the update dies mid-stop
-        assert fence_checked  # custody already classified the entries
+    def killed(token, entries):  # the update dies mid-stop, after (or before) asking this gateway
         if asked:
             r.mark_stop_sent(token, pid)
         os.kill(os.getpid(), signal.SIGKILL)  # windows-footgun: ok — POSIX-only test
@@ -130,8 +129,10 @@ def test_a_killed_updates_record_owes_only_what_it_stopped(tmp_path, kind, asked
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes through a read-only dir")
 @pytest.mark.parametrize("prior", [{}, {"pause_id": "adopted-1", "resume_needed": True}], ids=["fresh", "adopted"])
-def test_a_record_that_cannot_be_written_refuses_without_stopping(tmp_path, monkeypatch, prior):
-    """No durable record, no stop or mutation; an adopted obligation survives unchanged."""
+def test_a_record_that_cannot_be_written_leaves_the_update_unpaused_and_ungated(tmp_path, monkeypatch, prior):
+    """No durable record, no stop. This attempt must leave nothing that arms the checkout's tree
+    gate (its required record write would then refuse the update), and an adopted obligation must
+    survive exactly as it was."""
     from hermes_cli import update_cmd_posix_pause as m
     gateway = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
     home = tmp_path / "home"
@@ -146,12 +147,51 @@ def test_a_record_that_cannot_be_written_refuses_without_stopping(tmp_path, monk
     before = json.loads(json.dumps(token))
     home.chmod(0o500)
     try:
-        assert "could not record" in m._pause(token)
+        assert m._pause(token) is None
     finally:
         home.chmod(0o700)
         gateway.kill()
         gateway.wait(timeout=10)
     assert token == before, f"the failed attempt left state behind: {token}"
+
+
+@pytest.mark.platforms("posix")
+def test_a_gateway_still_working_past_the_wait_is_left_running_with_its_restart_pending(tmp_path, monkeypatch,
+                                                                                        capsys):
+    """Owner ruling: a non-forced update never stops live work. Both gateways took the drain and are
+    still busy when the wait runs out: neither is stopped, SIGKILLed or relaunched beside itself by
+    the rollback, and the update continues unpaused naming what each is still running."""
+    from hermes_cli import update_cmd_posix_pause as m
+    gateways = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
+                for _ in range(2)]
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "gateway_state.json").write_text(json.dumps({"active_work": [
+        {"kind": "chat", "session": "agent:main:telegram:dm:1", "elapsed_s": 75}]}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    unit = {"kind": "systemd", "scope": "user", "unit": "hermes-gateway-p2probe.service", "pid": gateways[0].pid,
+            "cgroup": None, "home": str(home)}
+    bare = {"pid": gateways[1].pid, "argv": ["hermes", "gateway", "run"], "home": str(home)}
+    touched = []
+    monkeypatch.setattr(m, "_discover_systemd", lambda: [dict(unit)])
+    monkeypatch.setattr(m, "_discover_launchd", list)
+    monkeypatch.setattr(m, "_left_running", lambda units, jobs: (units, jobs, []))
+    monkeypatch.setattr(m, "_discover_bare", lambda service_pids: ([dict(bare)], []))
+    monkeypatch.setattr(m, "_ask_to_drain", lambda entry: True)
+    monkeypatch.setattr(m, "_drain_budget", lambda: 0.5)
+    for name in ("_stop_unit", "_stop_job", "_start_unit", "_start_job", "_relaunch_bare"):
+        monkeypatch.setattr(m, name, lambda *a, _n=name, **k: touched.append(_n) or 0)
+    try:
+        assert m._pause(m._empty_token()) is None
+        assert [g.poll() for g in gateways] == [None, None], "a busy gateway was killed"
+    finally:
+        for g in gateways:
+            g.kill()
+            g.wait(timeout=10)
+    assert touched == [], f"a busy gateway was stopped or a second copy started: {touched}"
+    out = capsys.readouterr().out
+    assert out.count("still running live work (chat turn agent:main:telegram:dm:1") == 2, out
+    assert "`hermes update --force` stops it now" in out
 
 
 @pytest.mark.platforms("posix")
@@ -185,7 +225,6 @@ def test_unknown_cgroup_membership_never_authorizes_stopping_the_unit():
 
 @pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
-@pytest.mark.macos_login_session
 def test_a_launchd_job_is_paused_through_launchd_and_restarted_through_it(tmp_path):
     """A KeepAlive job merely killed is respawned by launchd on the old code mid-update; the pause
     boots it out (no respawn) and the restart bootstraps the same plist (a fresh PID)."""
@@ -217,3 +256,49 @@ def test_a_launchd_job_is_paused_through_launchd_and_restarted_through_it(tmp_pa
         assert pid() and pid() != first, "the restart did not bring the job back under launchd"
     finally:
         subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, check=False)
+
+
+@pytest.mark.platforms("posix")
+def test_a_gateway_left_pending_by_the_pause_stays_pending_in_the_completion_process(tmp_path, monkeypatch, capsys):
+    """The fleet restart runs in a fresh completion interpreter: the gateways the pause left running
+    must reach it through the request's token, or it waits the full drain on the same busy gateway
+    again. Restored by (pid, start time): a PID now held by another process is dropped."""
+    from gateway.status import get_process_start_time
+    from hermes_cli import update_cmd_posix_pause as m
+    busy, recycled = (subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
+                      for _ in range(2))
+    try:
+        entries = [{"pid": p.pid, "ct": get_process_start_time(p.pid), "home": str(tmp_path)} for p in (busy, recycled)]
+        entries[1]["ct"] += 1  # the pause saw an earlier process under this PID
+        token = m._empty_token()
+        m._leave_running(token, entries)
+        request = json.dumps({"windows_resume": token})  # what the completion child reads
+        probe = _child("""
+            import json, sys
+            from hermes_cli import update_cmd_posix_pause as m
+            m.adopt_left_pending(json.loads(sys.argv[1])["windows_resume"])
+            print(json.dumps(sorted(pid for pid in m.left_pending() if m.is_left_pending(pid))))
+        """, request, env={"HERMES_HOME": str(tmp_path)})
+        out, _ = probe.communicate(timeout=60)
+        assert json.loads(out.strip().splitlines()[-1]) == [busy.pid], out
+    finally:
+        for p in (busy, recycled):
+            p.kill()
+            p.wait(timeout=10)
+
+
+@pytest.mark.platforms("posix")
+def test_a_pid_recycled_during_the_drain_wait_is_never_a_pending_restart():
+    """Liveness is (pid, start time): a PID that now belongs to another process held no restart, so
+    the caller's escalation stands instead of leaving it running as "restart pending"."""
+    from gateway.status import get_process_start_time
+    from hermes_cli.update_cmd_drain_report import restart_left_pending
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL)
+    try:
+        born = get_process_start_time(child.pid)
+        assert restart_left_pending(child.pid, start_time=born) is True, "premise: the signalled gateway is pending"
+        assert restart_left_pending(child.pid, start_time=born + 1) is False
+        assert restart_left_pending(child.pid, start_time=None) is False
+    finally:
+        child.kill()
+        child.wait(timeout=10)

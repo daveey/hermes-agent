@@ -28,17 +28,8 @@ def main():
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
     with tempfile.TemporaryDirectory(prefix="cron-owned-fork-") as root:
         os.environ["HERMES_HOME"] = root
-        # The cron timeout must outlast interpreter start-up of the spawner on a loaded
-        # host (it has to write its marker first); a fixed 2s budget flaked under CI
-        # contention. Every other wait below is event-driven with a generous ceiling.
-        timeout_s = int(os.environ.get("CRON_FORK_RACE_SCRIPT_TIMEOUT_S", "10"))
-        os.environ["HERMES_CRON_SCRIPT_TIMEOUT"] = str(timeout_s)
+        os.environ["HERMES_CRON_SCRIPT_TIMEOUT"] = "2"
         from cron.scheduler_script import _run_job_script
-
-        starved = os.environ.get("CRON_FORK_RACE_STOP_DEADLINE_S")
-        if starved is not None:  # model a host too loaded to stop the tree in time
-            import agent.deadline
-            agent.deadline._TREE_STOP_DEADLINE_S = float(starved)
 
         scripts = Path(root, "scripts")
         scripts.mkdir()
@@ -63,9 +54,7 @@ def main():
         def scheduling_map():
             mapping = original()
             release.touch()
-            # Wait for the late fork (or the stop to land), not for a fixed slice of
-            # wall clock; the ceiling only bounds a broken probe.
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 try:
                     ids = json.loads(marker.read_text(encoding="utf-8"))
@@ -101,7 +90,7 @@ def main():
                     states[pid] = "gone"
             print(json.dumps({"result": result, "elapsed": elapsed, "states": states,
                               "real_snapshot_sizes": schedules}), flush=True)
-            assert result[1].startswith(f"Script timed out after {timeout_s}s:"), result
+            assert result[1].startswith("Script timed out after 2s:"), result
             assert len(ids) >= 2, "pre-existing detached child did not start"
             exited = ("gone", psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
             assert all(state in exited for state in states.values()), states

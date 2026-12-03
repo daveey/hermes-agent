@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import logging
-from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +33,7 @@ def _start_update_prefetch():
 
 def _grouped(tools):
     """``{toolset: [tool names]}`` exactly as main's ``_session_info`` grouped ``agent.tools``."""
-    from model_tools import get_toolset_for_tool
+    from tools.schemas import get_toolset_for_tool
     grouped: dict[str, list[str]] = {}
     for tool in tools or []:
         name = tool["function"]["name"]
@@ -46,14 +44,14 @@ def _grouped(tools):
 def _policy_tools(policy, config):
     """The tool list the session's next agent build loads (``agent/agent_init.py`` tool snapshot):
     the policy's toolsets minus the configured, platform-gated and one-shot disabled ones."""
-    import model_tools
+    from tools import schemas as tool_schemas
     from agent.skill_utils import parse_config_string_list
-    from toolsets import session_disabled_toolsets, session_platform_tool_drops
+    from tools.toolsets import session_disabled_toolsets, session_platform_tool_drops
     enabled = list(policy.current_toolsets(config))
     disabled = session_disabled_toolsets(
         parse_config_string_list((config.get("agent") or {}).get("disabled_toolsets")) or None, policy.platform,
         oneshot=policy.source == "oneshot")
-    tools = model_tools.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=True)
+    tools = tool_schemas.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=True)
     drops = set(session_platform_tool_drops(policy.platform))
     return enabled, [tool for tool in tools or [] if tool["function"]["name"] not in drops]
 
@@ -81,9 +79,9 @@ def _cli_startup_notices(enabled):
     with contextlib.suppress(Exception):
         from hermes_cli.tool_availability_notices import (
             current_terminal_backend, filter_to_enabled_toolsets, tool_availability_warning_lines)
-        from model_tools import check_tool_availability
+        from tools.schemas import check_tool_availability
         from tools.terminal_tool import terminal_backend_unavailable_reason
-        from toolsets import resolve_toolset
+        from tools.toolsets import resolve_toolset
         _, unavailable = check_tool_availability()
         unavailable = filter_to_enabled_toolsets(unavailable, enabled or [], resolve_toolset)
         notices["tool_availability_warnings"] = tool_availability_warning_lines(
@@ -175,7 +173,7 @@ def session_inventory(authority, policy, agent, cwd):
                 from hermes_cli.banner import get_available_skills
                 info["skills"] = get_available_skills()
         with contextlib.suppress(Exception):
-            from tools.mcp_tool_discovery import get_mcp_status
+            from tools.mcp.discovery import get_mcp_status
             info["mcp_servers"] = get_mcp_status()
     with contextlib.suppress(Exception):
         from hermes_cli import __release_date__
@@ -191,159 +189,21 @@ def session_inventory(authority, policy, agent, cwd):
     return info
 
 
-async def _inventory_parts(authority, ref, cwd):
-    """The slow half of :func:`snapshot_info`: the inventory and usage, both off the owner loop."""
-    from gateway.session_policy import policy_for_source
-    from gateway.session_usage import snapshot_usage
-    policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
-    agent = authority.agent(ref)
-    inventory = await asyncio.to_thread(session_inventory, authority, policy, agent, cwd)
-    usage = await asyncio.to_thread(snapshot_usage, authority, ref, agent)
-    return inventory, usage
-
-
-def _compose(info, inventory, usage):
-    if info.get('tool_count') is None:
-        # A lazy session: the tools its first turn loads (the banner's own count).
-        info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
-    if usage is not None:
-        info['usage'] = usage
-    return {**inventory, **info}
-
-
 async def snapshot_info(authority, ref):
     """``local_session_info`` plus main's inventory, the builders run off the owner loop."""
     from gateway.session_local import local_session_info
-    info = local_session_info(authority, ref)
-    inventory, usage = await _inventory_parts(authority, ref, info.get("cwd"))
-    return _compose(info, inventory, usage)
-
-
-# How long a create/resume reply waits for the inventory. Its builders probe every tool's
-# ``check_fn``, walk the skills tree and run git; under GIL load that took 50-84 s on the mini, past
-# the client's 30 s RPC budget, and every retry paid it again. Past this budget the reply carries
-# the lazy shape and the full inventory follows as a ``session.info`` event.
-REPLY_INVENTORY_BUDGET_S = 2.0
-# Creation labels whose clients never render a banner or status bar (``--oneshot``, ``--source
-# tool``): their reply skips the inventory outright, so a loaded gateway spends nothing on it.
-NO_BANNER_SOURCES = frozenset({'oneshot', 'tool'})
-_pending: dict = {}  # (authority id, session id) -> in-flight inventory task, shared by concurrent opens
-# The RPC reply being built on this task (:func:`reply_scoped`): the pending inventories it promised.
-_REPLY_HOLDS: contextvars.ContextVar = contextvars.ContextVar('session_inventory_reply_holds', default=None)
-
-
-def _empty_inventory():
-    return {'tools': {}, 'skills': {}, 'mcp_servers': []}
-
-
-def _pending_shape(info):
-    """The reply before the inventory is known: main's lazy create shape (``tools: {}``)."""
-    return {**_empty_inventory(), **info, 'inventory_pending': True}
-
-
-def _failed_shape(info):
-    """A build that failed: the empty sections, settled (``inventory_pending: false``), so no viewer
-    waits on a ``session.info`` that will never come (the banner shows main's empty inventory)."""
-    return {**_compose(info, _empty_inventory(), None), 'inventory_pending': False}
-
-
-async def reply_scoped(call):
-    """Await one RPC handler (*call*); a late inventory its reply promised (``inventory_pending``)
-    publishes only after that reply. The release runs on a later loop pass than the handler's
-    return, and the transport queues the reply in the same pass it gets it (``WSTransport.write_async``
-    takes its send lock at once or waits in its FIFO), so the ``session.info`` can never reach the
-    client first: on create it would name a session the client does not know yet, and on resume the
-    reply's pending shape would overwrite the merged inventory (the banner stuck at "…")."""
-    holds: list = []
-    token = _REPLY_HOLDS.set(holds)
-    try:
-        return await call
-    finally:
-        _REPLY_HOLDS.reset(token)
-        if holds:
-            loop = asyncio.get_running_loop()
-            for hold in holds:
-                loop.call_soon(_release, *hold)
-
-
-async def reply_info(authority, ref, *, budget=None):
-    """``snapshot_info`` for a create / resume reply, bounded by *budget* seconds.
-
-    A no-banner source gets the pending shape at once and nothing is computed. Otherwise, when the
-    inventory is not ready within the budget, the reply gets the pending shape and the inventory
-    keeps building; when it finishes (and the pending reply is out, :func:`reply_scoped`), the
-    session publishes the full info as ``session.info`` (fresh ``local_session_info`` merged at
-    publish time, so a turn started meanwhile is not reported idle), or the empty settled shape when
-    the build failed. Concurrent opens of one session share one build."""
-    from gateway.session_local import local_session_info
     from gateway.session_policy import policy_for_source
     info = local_session_info(authority, ref)
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
-    if policy is not None and policy.source in NO_BANNER_SOURCES and authority.agent(ref) is None:
-        return _pending_shape(info)
-    key = (id(authority), ref.session_id)
-    entry = _pending.get(key)
-    if entry is None:
-        entry = _pending[key] = SimpleNamespace(
-            task=asyncio.ensure_future(_inventory_parts(authority, ref, info.get("cwd"))), deferred=False,
-            holds=0, published=False)
-        entry.task.add_done_callback(lambda task: _settle(authority, ref, key, entry))
-    task, answered = entry.task, False
-    try:
-        await asyncio.wait({task}, timeout=REPLY_INVENTORY_BUDGET_S if budget is None else budget)
-        # ``done()``, not the wait's done set: a build that finished in the timeout's own loop pass
-        # has not run ``_settle`` yet (done callbacks run on a later pass), so this reply carries it.
-        if task.done():
-            answered = True
-            if not task.cancelled() and task.exception() is None:
-                return _compose(info, *task.result())
-            logger.warning("session inventory failed for %s", ref.session_id,
-                           exc_info=None if task.cancelled() else task.exception())
-            return _failed_shape(info)
-        if (holds := _REPLY_HOLDS.get()) is not None:
-            entry.holds += 1
-            holds.append((authority, ref, key, entry))
-    finally:
-        if not answered:
-            entry.deferred = True  # some viewer got the pending shape: publish when it finishes
-    return _pending_shape(info)
-
-
-def _settle(authority, ref, key, entry):
-    """The build finished: publish it now unless a pending reply is still on its way out."""
-    if not entry.holds:
-        _publish(authority, ref, key, entry)
-
-
-def _release(authority, ref, key, entry):
-    """A pending reply is out (:func:`reply_scoped`): publish a build that finished meanwhile."""
-    entry.holds -= 1
-    if not entry.holds and entry.task.done():
-        _publish(authority, ref, key, entry)
-
-
-def _publish(authority, ref, key, entry):
-    """Publish a late inventory to the session's viewers when some reply went out without it; a
-    failed build publishes the settled empty shape, so no viewer stays pending."""
-    if entry.published:
-        return
-    entry.published = True
-    if _pending.get(key) is entry:
-        del _pending[key]
-    task = entry.task
-    if not entry.deferred:
-        return
-    failed = task.cancelled() or task.exception() is not None
-    if failed and not task.cancelled():
-        logger.warning("session inventory failed for %s", ref.session_id, exc_info=task.exception())
-    try:
-        from gateway.session_local import local_session_info
-        live = authority.sessions[ref.session_id]
-        info = local_session_info(authority, ref)
-        payload = _failed_shape(info) if failed else {**_compose(info, *task.result()), 'inventory_pending': False}
-        live.event_stream.publish(ref.session_id, payload, event_type='session.info')
-    except Exception:  # health: allow BLE001 -- a closed session or a failed publish leaves the lazy banner
-        logger.debug("late session inventory publish failed for %s", ref.session_id, exc_info=True)
+    agent = authority.agent(ref)
+    inventory = await asyncio.to_thread(session_inventory, authority, policy, agent, info.get("cwd"))
+    if info.get('tool_count') is None:
+        # A lazy session: the tools its first turn loads (the banner's own count).
+        info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
+    from gateway.session_usage import snapshot_usage
+    if (usage := await asyncio.to_thread(snapshot_usage, authority, ref, agent)) is not None:
+        info['usage'] = usage
+    return {**inventory, **info}
 
 
 def agent_inventory(agent) -> dict:

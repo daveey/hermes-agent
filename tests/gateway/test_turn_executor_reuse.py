@@ -8,9 +8,14 @@ bit, per-turn thread-locals, the thread-scoped sudo cache, context variables) is
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import threading
 import time
+
+import pytest
+
+from tests.waiting import wait_until
 
 from gateway.turn_executor import _UnboundedThreadExecutor
 
@@ -24,8 +29,8 @@ def _wait_parked(ex, n=1):
 
 def test_a_reused_worker_sees_none_of_the_previous_turns_thread_state():
     from hermes_constants import get_hermes_home, set_hermes_home_override
-    from tools import interrupt, terminal_tool
-    from tools import terminal_tool_sudo as sudo
+    from tools import context as interrupt, terminal_tool
+    from terminal_backends import sudo
 
     fresh_home = contextvars.Context().run(get_hermes_home)
     ex = _UnboundedThreadExecutor("reuse-probe")
@@ -110,84 +115,72 @@ def test_a_reused_worker_does_not_log_as_the_previous_turns_session():
         ex.shutdown(wait=True)
 
 
-def _hold_mid_import(monkeypatch, module_name):
-    """Re-import the real ``module_name`` on a helper thread and park it before its body runs.
+def _runner_executor():
+    from gateway.run import GatewayRunner
 
-    Python lists a module in ``sys.modules`` when its import starts, so until ``release`` is set
-    the name resolves to a module with none of its attributes: what a reused worker's reset saw
-    while another turn thread was importing it for the first time (gateway-06efb1e8d9).
-    """
-    import importlib.util
-    import sys
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._executor_lock = threading.Lock()
+    runner._executor = None
+    runner._housekeeping_executor = None
+    runner._executor_closing = False
+    return runner, runner._get_executor()
 
-    package, _, child = module_name.rpartition(".")
-    monkeypatch.delitem(sys.modules, module_name)  # restored (the original object) after the test
-    monkeypatch.delattr(sys.modules[package], child)
-    spec = importlib.util.find_spec(module_name)
-    real_exec = spec.loader.exec_module
-    started, release = threading.Event(), threading.Event()
 
-    class _GatedLoader:
-        def create_module(self, spec):
-            return None
+def test_a_cold_submit_starts_its_worker_off_the_event_loop(monkeypatch):
+    """With no parked worker, the loop must not wait in Thread.start for the GIL (#153063)."""
+    runner, ex = _runner_executor()
+    real_start = threading.Thread.start
+    starters = []
 
-        def exec_module(self, module):
-            started.set()
-            assert release.wait(10), "the test never released the import"
-            real_exec(module)
+    def recording_start(self):
+        starters.append(threading.current_thread())
+        return real_start(self)
 
-    class _Finder:
-        def find_spec(self, name, path=None, target=None):
-            if name != module_name:
-                return None
-            gated = importlib.util.spec_from_file_location(name, spec.origin, loader=_GatedLoader())
-            return gated
+    async def turn_burst():
+        loop_thread = threading.current_thread()
+        loop = asyncio.get_running_loop()
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", recording_start)
+            results = await asyncio.gather(*(loop.run_in_executor(ex, lambda i=i: i) for i in range(4)))
+        return loop_thread, results
 
-    finder = _Finder()
-    sys.meta_path.insert(0, finder)
-    importer = threading.Thread(target=importlib.import_module, args=(module_name,), daemon=True)
-    importer.start()
-    assert started.wait(5), "the import never started"
-    sys.meta_path.remove(finder)
+    loop_thread, results = asyncio.run(turn_burst())
+    assert results == [0, 1, 2, 3]
+    assert starters, "no worker was started"
+    assert loop_thread not in starters, "submit started a worker thread on the event loop"
+    assert runner._shutdown_executor(drain_timeout=5) == 0
 
-    def finish():
+
+def test_shutdown_waits_for_a_starting_worker_and_drops_queued_items(monkeypatch):
+    """A loop-side item whose worker is still starting when shutdown begins is counted by the drain;
+    one still queued behind it is cancelled (cancel_futures), never left running uncounted."""
+    runner, ex = _runner_executor()  # its starter thread is already running
+    real_start = threading.Thread.start
+    entered, release, hold = threading.Event(), threading.Event(), threading.Event()
+
+    def held_start(self):
+        if self.name.startswith("hermes-gateway_"):
+            entered.set()
+            assert release.wait(10)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", held_start)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        starting = loop.run_in_executor(ex, hold.wait, 10)
+        queued = loop.run_in_executor(ex, lambda: "ran")
+        await asyncio.to_thread(entered.wait, 10)
+        live = []
+        stopper = threading.Thread(target=lambda: live.append(runner._shutdown_executor(drain_timeout=0.5)))
+        real_start(stopper)
+        wait_until(lambda: ex._shutdown, what="shutdown began")
         release.set()
-        importer.join(10)
-        assert not importer.is_alive()
-        return sys.modules[module_name]
+        await asyncio.to_thread(stopper.join, 10)
+        assert live == [1], "the worker that was starting at shutdown was not counted"
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        hold.set()
+        assert await starting is True
 
-    return finish
-
-
-def test_reset_skips_a_sudo_module_another_thread_is_still_importing(monkeypatch):
-    import sys
-
-    from gateway.turn_thread_reset import reset_reused_thread_state
-
-    finish = _hold_mid_import(monkeypatch, "tools.terminal_tool_sudo")
-    try:
-        assert not hasattr(sys.modules["tools.terminal_tool_sudo"], "_sudo_password_cache_lock")
-        reset_reused_thread_state()  # was: AttributeError: partially initialized module ...
-    finally:
-        sudo = finish()
-    key = f"thread:{threading.get_ident()}"
-    sudo._sudo_password_cache[key] = "cached by this thread's turn"
-    reset_reused_thread_state()
-    assert key not in sudo._sudo_password_cache, "a fully loaded module's thread entry must still clear"
-
-
-def test_reset_skips_an_interrupt_module_another_thread_is_still_importing(monkeypatch):
-    import sys
-
-    from gateway.turn_thread_reset import reset_reused_thread_state
-
-    finish = _hold_mid_import(monkeypatch, "tools.interrupt")
-    try:
-        assert not hasattr(sys.modules["tools.interrupt"], "set_interrupt")
-        reset_reused_thread_state()  # was: AttributeError: partially initialized module ...
-    finally:
-        interrupt = finish()
-    interrupt.set_interrupt(True, reason="turn one's stop")
-    reset_reused_thread_state()
-    assert not interrupt.is_interrupted(), "a fully loaded module's interrupt bit must still clear"
-    assert interrupt.get_interrupt_reason() is None
+    asyncio.run(scenario())

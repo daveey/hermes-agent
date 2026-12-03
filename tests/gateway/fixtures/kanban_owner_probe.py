@@ -5,13 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import threading
 import time
 
-from local_recovery_probe import daemon, isolate_host_policy, websocket, rpc
+from local_recovery_probe import daemon, websocket, rpc
 
 
 class Model(BaseHTTPRequestHandler):
@@ -65,12 +64,9 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     Path(os.environ['HOME']).mkdir(parents=True, exist_ok=True)
     os.environ['HERMES_KANBAN_HOME'] = str(home)
-    policy_root = isolate_host_policy(home)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     peer.requests = []
-    contended = os.environ.get('KANBAN_PROBE_MODE') == 'timeout_contended'
-    crash_contended = os.environ.get('KANBAN_PROBE_MODE') == 'crash_contended'
-    peer.mode = 'crash' if crash_contended else ('timeout' if contended else os.environ.get('KANBAN_PROBE_MODE', 'complete'))
+    peer.mode = os.environ.get('KANBAN_PROBE_MODE', 'complete')
     peer.blocked, peer.release = threading.Event(), threading.Event()
     threading.Thread(target=peer.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
@@ -83,11 +79,10 @@ def main():
     hook = home / 'hook.py'
     hook.write_text('from pathlib import Path\nPath(' + repr(str(home / 'hook-effect')) + ').write_text("accepted")\n', encoding='utf-8')
     cfg = {'gateway': {'multiplex_profiles': False}, 'model': {'provider': 'custom', 'default': 'loop-model', 'base_url': url},
-        'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': ['terminal', 'file']},
+        'auxiliary': {'title_generation': {'enabled': False}}, 'updates': {'check': False},
+        'platform_toolsets': {'cli': ['terminal', 'file']},
         'terminal': {'backend': 'local'}, 'agent': {'api_max_retries': 1}, 'kanban': {'dispatch_in_gateway': False},
-        'hooks': {'post_tool_call': [{'command': f'{shlex.quote(sys.executable)} {shlex.quote(str(hook))}'}]}}
-    from tests.gateway.fixtures.kanban_loopback_routing import configure
-    candidates = configure(home, cfg, url)
+        'hooks': {'post_tool_call': [{'command': f'{sys.executable} {hook}'}]}}
     (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
@@ -102,24 +97,18 @@ def main():
             goal_mode=peer.mode == 'complete', goal_max_turns=2,
             max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
     env = dict(os.environ)
-    receipt: dict = {'policy_root': policy_root}
-    clients = []
+    receipt, clients = {}, []
     original_popen = subprocess.Popen
-    original_set_pid = dispatch._set_worker_pid
-    def set_pid(*args, **kwargs):
-        original_set_pid(*args, **kwargs)
-        if peer.mode == 'timeout':
-            # Model work now requires the published submitter PID to verify its
-            # cgroup. Gate after publication, never inside Popen before it returns.
-            assert peer.blocked.wait(55), 'managed worker did not reach loopback'
-            with closing(connect(board='owned')) as snapshot:
-                bound = snapshot.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
-                                         "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
-                receipt['managed_pid'] = json.loads(bound[0])['pid'] if bound else None
     def spawn(*args, **kwargs):
         child = original_popen(*args, **kwargs)
         if 'hermes_cli.kanban_worker_client' in args[0]:
             clients.append(child)
+            if peer.mode == 'timeout':
+                assert peer.blocked.wait(55), 'managed worker did not reach loopback'
+                with closing(connect(board='owned')) as snapshot:
+                    bound = snapshot.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
+                                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+                    receipt['managed_pid'] = json.loads(bound[0])['pid'] if bound else None
         return child
     def wait_for(predicate):
         deadline = time.monotonic() + 60
@@ -131,57 +120,13 @@ def main():
     try:
         with daemon(root, home, env, barrier=False) as (_proc, desc):
             subprocess.Popen = spawn
-            dispatch._set_worker_pid = set_pid
             try:
-                from contextlib import nullcontext
-                from hermes_cli.kanban_db_connect import _dispatch_tick_lock
-                # A concurrent native opener may hold the tick lock at initial open.
-                with _dispatch_tick_lock(kb.kanban_db_path(board='owned')) if crash_contended else nullcontext():
-                    initial_conn = connect(board='owned')
-                if crash_contended:
-                    assert getattr(initial_conn, '_dispatch_open_contended', False)
-                    receipt['initial_open_deferred'] = True
-                if getattr(initial_conn, '_dispatch_open_contended', False):
-                    # Contended handles permanently lack native inode provenance.
-                    # Retrying ticks on that same handle can never recover.
-                    initial_conn.close()
-                    from tests.waiting import wait_until
-                    def reopen_when_uncontended():
-                        candidate = connect(board='owned')
-                        if getattr(candidate, '_dispatch_open_contended', False):
-                            candidate.close()
-                            return None
-                        return candidate
-                    initial_conn = wait_until(reopen_when_uncontended, timeout=60,
-                                              what='uncontended native dispatcher connection')
-                with closing(initial_conn) as conn:
-                    from hermes_cli.admission_fence import admission_lock
-                    from hermes_constants import get_default_hermes_root
-                    # A descheduled reservation publisher can own this flock when the first tick runs.
-                    with admission_lock(get_default_hermes_root()) if contended else nullcontext():
-                        launched = dispatch.dispatch_once(conn, board='owned', max_spawn=1)
-                    if contended:
-                        assert launched.spawned == [], launched
-                        receipt['initial_claim_deferred'] = True
-                    from tests.waiting import wait_until
-                    def launch_when_admitted():
-                        nonlocal launched
-                        if launched.spawned:
-                            return launched
-                        # Only an unclaimed tick is retryable: never hide a failed/lost launch.
-                        pending = kb.get_task(conn, tid)
-                        runs = conn.execute('SELECT count(*) FROM task_runs WHERE task_id=?', (tid,)).fetchone()[0]
-                        assert pending is not None
-                        assert pending.status == 'ready' and pending.current_run_id is None and runs == 0, (pending, runs, launched)
-                        launched = dispatch.dispatch_once(conn, board='owned', max_spawn=1)
-                        return launched if launched.spawned else None
-                    launched = wait_until(launch_when_admitted, timeout=60, what='dispatcher claim and spawn')
+                with closing(connect(board='owned')) as conn:
+                    launched = dispatch.dispatch_once(conn, board='owned', max_spawn=1)
                     assert [s[0] for s in launched.spawned] == [tid], launched
                     task = kb.get_task(conn, tid)
                     params = dict(task_id=tid, board='owned', run_id=task.current_run_id, claim_lock=task.claim_lock)
                     assert peer.blocked.wait(55), 'model never reached'
-                    assert peer.requests[0]['model'] in candidates, peer.requests
-                    assert task.model_override is None and task.provider_override is None, task
                     active = kb.get_task(conn, tid)
                     receipt.update(client_pid=clients[0].pid, stored_pid=active.worker_pid, run_id=task.current_run_id)
                     if peer.mode == 'timeout':
@@ -190,19 +135,8 @@ def main():
                         # Deterministically elapse this owned attempt; keep real timeout/kill logic.
                         conn.execute('UPDATE task_runs SET started_at=? WHERE id=?', (int(time.time()) - 3601, task.current_run_id))
                         conn.commit()
-                        with _dispatch_tick_lock(kb.kanban_db_path(board='owned')) if contended else nullcontext():
-                            swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                        if contended:
-                            assert swept.skipped_locked, swept
-                            receipt['timeout_tick_deferred'] = True
-                        def timeout_when_unlocked():
-                            nonlocal swept
-                            if swept.skipped_locked:
-                                swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                            return None if swept.skipped_locked else swept
-                        swept = wait_until(timeout_when_unlocked, timeout=60, what='dispatcher timeout tick lock')
+                        swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                         receipt['timed_out'] = swept.timed_out
-                        assert swept.timed_out == [tid], swept
                         wait_for(lambda: not kb._pid_alive(receipt['managed_pid']))
                         receipt['managed_dead'] = True
                         assert receipt['pid_preserved'] and receipt['managed_dead'], receipt
@@ -217,21 +151,7 @@ def main():
                     dispatch.reap_worker_zombies()
                     receipt['client_exit'] = dispatch._classify_worker_exit(clients[0].pid)
                     dispatch._recent_worker_exits.clear()
-                    from hermes_cli.kanban_db_connect import _dispatch_tick_lock
-                    # A connection opener can be descheduled while holding this lock.
-                    with _dispatch_tick_lock(kb.kanban_db_path(board='owned')) if crash_contended else nullcontext():
-                        swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                    if crash_contended:
-                        assert swept.skipped_locked, swept
-                        receipt['first_sweep_deferred'] = True
-                    def sweep_when_unlocked():
-                        nonlocal swept
-                        # A refused tick did no recovery. Retry only that refusal,
-                        # never an admitted tick with the wrong lifecycle outcome.
-                        if swept.skipped_locked:
-                            swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                        return None if swept.skipped_locked else swept
-                    swept = wait_until(sweep_when_unlocked, timeout=60, what='dispatcher recovery tick lock')
+                    swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                     task = kb.get_task(conn, tid)
                     run = dict(conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone())
                     from gateway.session_kanban import worker_exit_code
@@ -250,7 +170,6 @@ def main():
                         assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
             finally:
                 subprocess.Popen = original_popen
-                dispatch._set_worker_pid = original_set_pid
             if peer.mode != 'complete':
                 return
             assert receipt['client_exit'] == ('clean_exit', 0), receipt

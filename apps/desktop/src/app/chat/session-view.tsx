@@ -1,5 +1,5 @@
 import { computed, type ReadableAtom } from 'nanostores'
-import { useContext } from 'react'
+import { createContext, useContext } from 'react'
 
 import type { ClientSessionState } from '@/app/types'
 import type { ChatMessage } from '@/lib/chat-messages'
@@ -20,7 +20,6 @@ import {
 } from '@/store/session'
 import { $sessionStates } from '@/store/session-states'
 
-import { SessionViewContext } from './session-view-context'
 import { lastVisibleMessageIsUser } from './thread-loading'
 
 /**
@@ -47,6 +46,10 @@ export interface SessionView {
   kind: 'primary' | 'tile'
   $runtimeId: ReadableAtom<string | null>
   $storedId: ReadableAtom<string | null>
+  /** The stored id of the chat whose messages this surface is painting, null while it has none yet.
+   *  It trails `$storedId` across a switch: the selection moves first, the transcript after, and
+   *  anything a message registers in that gap belongs to the chat that wrote it. */
+  $transcriptStoredId: ReadableAtom<string | null>
   $messages: ReadableAtom<ChatMessage[]>
   $busy: ReadableAtom<boolean>
   $awaitingResponse: ReadableAtom<boolean>
@@ -134,9 +137,12 @@ export const PRIMARY_SESSION_VIEW: SessionView = {
   $reasoningEffortWire: primaryField<string>(state => state.reasoningEffortWire ?? '', $currentReasoningEffortWire),
   $runtimeId: $activeSessionId,
   $storedId: $selectedStoredSessionId,
+  $transcriptStoredId: computed($primaryState, state => state?.storedSessionId ?? null),
   $turnStartedAt: primaryField<number | null>(state => state.turnStartedAt, $turnStartedAt)
 }
 
+const SessionViewContext = createContext<SessionView>(PRIMARY_SESSION_VIEW)
+
 export const SessionViewProvider = SessionViewContext.Provider
 
-export const useSessionView = (): SessionView => useContext(SessionViewContext) ?? PRIMARY_SESSION_VIEW
+export const useSessionView = (): SessionView => useContext(SessionViewContext)

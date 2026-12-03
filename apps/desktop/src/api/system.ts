@@ -1,4 +1,3 @@
-import type { UpdateProgressResponse } from '@/lib/background-update'
 import type {
   ActionResponse,
   ActionStatusResponse,
@@ -10,8 +9,6 @@ import type {
   CuratorStatusResponse,
   DebugShareResponse,
   ElevenLabsVoicesResponse,
-  ForceUpdateResponse,
-  ForceUpdateState,
   MemoryProviderConfig,
   MemoryProviderOAuthStatus,
   MemoryStatusResponse
@@ -60,9 +57,9 @@ export function audioTranscribeRequestTimeoutMs(dataUrl: string): number {
 }
 
 // surface=declared serves the curated desktop schema; the dashboard consumes the raw plugin schema.
-export function getMemoryProviderConfig(provider: string, profile?: null | string): Promise<MemoryProviderConfig> {
+export function getMemoryProviderConfig(provider: string, profile?: ProfileScope): Promise<MemoryProviderConfig> {
   return hermesApi<MemoryProviderConfig>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: `/api/memory/providers/${encodeURIComponent(provider)}/config?surface=declared`
   })
 }
@@ -70,10 +67,10 @@ export function getMemoryProviderConfig(provider: string, profile?: null | strin
 export function saveMemoryProviderConfig(
   provider: string,
   values: Record<string, string>,
-  profile?: null | string
+  profile?: ProfileScope
 ): Promise<{ ok: boolean }> {
   return hermesApi<{ ok: boolean }>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: `/api/memory/providers/${encodeURIComponent(provider)}/config?surface=declared`,
     method: 'PUT',
     body: { values }
@@ -82,12 +79,9 @@ export function saveMemoryProviderConfig(
 
 // Memory-provider OAuth connect (provider-keyed; 404s for providers without an
 // OAuth flow). Profile-scoped: the grant lands in the active profile's config.
-export function startMemoryProviderOAuth(
-  provider: string,
-  profile?: null | string
-): Promise<MemoryProviderOAuthStatus> {
+export function startMemoryProviderOAuth(provider: string, profile?: ProfileScope): Promise<MemoryProviderOAuthStatus> {
   return hermesApi<MemoryProviderOAuthStatus>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: `/api/memory/providers/${encodeURIComponent(provider)}/oauth/start`,
     method: 'POST'
   })
@@ -95,10 +89,10 @@ export function startMemoryProviderOAuth(
 
 export function getMemoryProviderOAuthStatus(
   provider: string,
-  profile?: null | string
+  profile?: ProfileScope
 ): Promise<MemoryProviderOAuthStatus> {
   return hermesApi<MemoryProviderOAuthStatus>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: `/api/memory/providers/${encodeURIComponent(provider)}/oauth/status`
   })
 }
@@ -107,9 +101,9 @@ export function getMemoryProviderOAuthStatus(
 // Memory data + curator (parity with `hermes memory` / `hermes curator`).
 // ---------------------------------------------------------------------------
 
-export function getMemoryStatus(profile?: null | string): Promise<MemoryStatusResponse> {
+export function getMemoryStatus(profile?: ProfileScope): Promise<MemoryStatusResponse> {
   return hermesApi<MemoryStatusResponse>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: '/api/memory'
   })
 }
@@ -148,9 +142,9 @@ export function runCurator(): Promise<ActionResponse> {
   })
 }
 
-export function restartGateway(profile?: null | string): Promise<ActionResponse> {
+export function restartGateway(profile?: ProfileScope): Promise<ActionResponse> {
   return hermesApi<ActionResponse>({
-    ...profileScoped(profile),
+    ...capabilityScoped(profile),
     path: '/api/gateway/restart',
     method: 'POST'
   })
@@ -161,38 +155,6 @@ export function updateHermes(): Promise<ActionResponse> {
     ...profileScoped(),
     path: '/api/hermes/update',
     method: 'POST'
-  })
-}
-
-/** [daveey] "Force update" on the backend version pill: whether hermes-sync owes an update on the active backend's
- *  host, how many turns forcing it would stop, and any request already pending. */
-export function getForceUpdateState(scope?: ProfileScope): Promise<ForceUpdateState> {
-  return hermesApi<ForceUpdateState>({
-    // A pinned host is read passively: Update must never cold-start a local backend just to ask (remote mode).
-    ...(scope ? { ...capabilityScoped(scope), passive: true } : profileScoped()),
-    path: '/api/hermes/update/force'
-  })
-}
-
-/** Ask hermes-sync to apply the pending core update now: running turns stop at their next step boundary. */
-export function forceHermesUpdate(scope?: ProfileScope): Promise<ForceUpdateResponse> {
-  return hermesApi<ForceUpdateResponse>({
-    ...(scope ? capabilityScoped(scope) : profileScoped()),
-    path: '/api/hermes/update/force',
-    method: 'POST'
-  })
-}
-
-/** [daveey] The host's own background core update (hermes-sync); `{ progress: null }` when none is owed.
- *  `scope` pins the host: `{ connectionId: 'local' }` for this machine, omitted for the active backend.
- *  A 10 s background poll: passive (never cold-starts a backend) and never `foreground` (that would count as
- *  user activity and open the sleep gate, electron/power-settle.ts). */
-export function getHermesUpdateProgress(scope?: ProfileScope): Promise<UpdateProgressResponse> {
-  return hermesApi<UpdateProgressResponse>({
-    ...(scope ? capabilityScoped(scope) : profileScoped()),
-    passive: true,
-    priority: undefined,
-    path: '/api/hermes/update/progress'
   })
 }
 
@@ -281,7 +243,8 @@ export const AUDIO_STT_LEASE_REQUEST_TIMEOUT_MS = 180_000
 
 /**
  * Tell the backend a voice-input session started (`active: true`) so it can
- * warm the STT engine, or ended (`active: false`) to drop the lease.
+ * warm the STT engine, or ended (`active: false`), which the backend only
+ * acknowledges: the model stays loaded.
  * `lease` names the session — `desktop:voice-input:<renderer>`. `owner` is
  * the voice operation's owner, resolved once when it started, so a queued call
  * is never re-routed by a later gateway/profile switch.
@@ -295,10 +258,10 @@ export function setSttLease(lease: string, active: boolean, owner: ResolvedOwner
   })
 }
 
-export function getElevenLabsVoices(profile?: null | string): Promise<ElevenLabsVoicesResponse> {
+export function getElevenLabsVoices(profile?: ProfileScope): Promise<ElevenLabsVoicesResponse> {
   return hermesApi<ElevenLabsVoicesResponse>({
     path: '/api/audio/elevenlabs/voices',
-    ...profileScoped(profile)
+    ...capabilityScoped(profile)
   })
 }
 

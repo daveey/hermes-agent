@@ -21,7 +21,8 @@ from typing import Any
 
 from hermes_constants import get_hermes_home
 from hermes_cli._startup_fast import project_root_str
-from tools.environments.local import hermes_subprocess_env
+from hermes_platform.resolver.git import inspect_git
+from terminal_backends.local import hermes_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,8 @@ def _check_output(argv: list[str], **kwargs: Any) -> str:
 
 def _build_sha() -> str:
     """HEAD sha or ``"unknown"``; shared with ``compute_host`` so the hello handshake agrees."""
+    if not inspect_git(cwd=_repo_root()).usable:
+        return "unknown"
     return _check_output(["git", "rev-parse", "HEAD"], cwd=str(_repo_root())) or "unknown"
 
 
@@ -253,12 +256,10 @@ class HostSupervisor:
             raise
         return request_id
 
-    def interrupt(self, sid: str, *, request_id: str | None = None, reason: str | None = None) -> None:
+    def interrupt(self, sid: str, *, request_id: str | None = None) -> None:
         self.start()
-        frame = {"type": "interrupt", "sid": sid, "request_id": request_id or uuid.uuid4().hex}
-        if reason:
-            frame["reason"] = reason  # [daveey] why the turn is stopped; the child records it on the row
-        self._send_frame(frame)
+        self._send_frame(
+            {"type": "interrupt", "sid": sid, "request_id": request_id or uuid.uuid4().hex})
 
     def has_pending_turn(self, sid: str) -> bool:
         """True when a host completion callback is still registered for ``sid``.
@@ -377,8 +378,7 @@ class HostSupervisor:
         if root not in env["PYTHONPATH"].split(os.pathsep):
             env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"]
         # Lossy UTF-8 decode: a locale-mismatched byte must not raise inside the drain threads.
-        from hermes_cli.worker_drain_fence import popen_worker
-        proc = popen_worker(subprocess.Popen,
+        proc = subprocess.Popen(
             self.argv, cwd=str(self.cwd), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
             # detached-spawn: ok — compute host exits on its own parent-guard (compute_host._parent_guard_loop) and flushes sessions; a supervisor KILL could cut that flush short

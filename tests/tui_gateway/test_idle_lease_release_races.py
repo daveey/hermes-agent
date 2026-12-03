@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli.active_sessions import try_acquire_active_session
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
 
 
@@ -45,11 +46,11 @@ def chat(monkeypatch):
     from hermes_constants import get_hermes_home
 
     monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
-    db = SessionDB(db_path=get_hermes_home() / "state.db")
+    db = open_persistence(profile_scope(home=get_hermes_home()))
     monkeypatch.setattr(server, "_db", db)
     competitors = []
     sid = "idle-race"
-    db.create_session(sid, source="desktop")
+    seed_session(db, sid, "desktop")
     ready = threading.Event()
     ready.set()
     long_ago = time.time() - 3600
@@ -151,9 +152,7 @@ def test_a_refused_loop_tick_never_clears_a_user_turn_that_started_in_the_gap(ch
     user_turn = []
 
     def emit(event, sid, payload=None, **_kw):
-        # [daveey] the fork closes a refused turn with an error message.complete frame (_emit_terminal_turn_error)
-        if (event == "error" or (event == "message.complete" and (payload or {}).get("status") == "error")) \
-                and not user_turn:  # the refusal frame: running is already False here
+        if event == "error" and not user_turn:  # the refusal frame: running is already False here
             competitor.release()
             err, _fields = server._lock_in_submit_turn(
                 "user", chat.sid, chat.record, "hello", {}, False, None, None, None)

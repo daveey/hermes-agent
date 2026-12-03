@@ -50,7 +50,7 @@ def _get_compute_host_supervisor(cfg: dict | None = None):
 def _compute_host_turn_frame(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None, input_origin: str = "", latency_ids: dict | None = None) -> dict:
+    display_metadata: dict | None = None) -> dict:
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
@@ -60,8 +60,6 @@ def _compute_host_turn_frame(
         "session_key": session.get("session_key") or sid, "text": text,
         **({"display_kind": display_kind} if display_kind else {}), "history": history,
         **({"display_metadata": display_metadata} if display_metadata else {}),
-        **({"input_origin": input_origin} if input_origin else {}),  # [daveey] the remote turn's pre_llm_call origin
-        **({"latency_trace": dict(latency_ids)} if latency_ids else {}),  # [daveey] observed in the child's turn scope
         "history_version": history_version, "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.
@@ -296,9 +294,6 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
 
 def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
     with session["history_lock"]:
-        from tui_gateway.turn_admission import owns
-        if not owns(session):
-            return
         _compute_host_adopt_frame_meta(session, frame)
         session["running"] = False
         session["last_active"] = time.time()
@@ -319,19 +314,16 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     if not frame.get("session_info_emitted"):
         _emit("session.info", sid, info)
     _drain_queued_prompt(rid, sid, session)
-    from tui_gateway.detached_turn_cleanup import settled
-    settled(session)
 
 
 def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None, input_origin: str = "", latency_ids: dict | None = None) -> dict:
+    display_metadata: dict | None = None) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
-                                     display_kind=display_kind, display_metadata=display_metadata,
-                                     input_origin=input_origin, latency_ids=latency_ids)
+                                     display_kind=display_kind, display_metadata=display_metadata)
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
@@ -349,12 +341,9 @@ def _submit_prompt_to_compute_host(
                 session.pop("_compute_host_turn_id", None)
                 session.pop("_compute_host_activity_ns", None)
             _on_compute_host_turn_done(rid, sid, session, done)
-    from tui_gateway.turn_admission import retained_callback
-    complete, cancel_admission = retained_callback(session, _complete, settle_on_error=True)
     try:
-        _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=complete)
+        _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=_complete)
     except Exception as exc:
-        cancel_admission()
         with session["history_lock"]:
             if session.get("_compute_host_turn_id") == turn_id:
                 session.pop("_compute_host_turn_id", None)

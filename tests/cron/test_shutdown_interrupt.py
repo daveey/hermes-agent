@@ -58,38 +58,6 @@ class TestGetRunningJobIds:
 
 
 class TestMarkRunningJobsInterrupted:
-    @pytest.mark.parametrize("streak,kind", [(0, None), (2, "gate"), (3, "agent")])
-    def test_shutdown_preserves_failure_accounting(self, tmp_path, streak, kind):
-        from cron import jobs
-        import cron.scheduler as sched
-
-        home = tmp_path / "profile"
-        home.mkdir()
-        with jobs.use_cron_store(home):
-            job = jobs.create_job(prompt="x", schedule="every 5m", name="owned")
-            job = jobs.claim_job_for_fire(job["id"], force=True, return_job=True)
-            assert isinstance(job, dict)
-            job["failure_streak"] = streak
-            if kind is not None:
-                job["last_error_kind"] = kind
-            jobs.save_jobs([job])
-            key = sched._inflight_key(job["id"])
-            sched._running_job_ids.add(key)
-            sched._running_fire_owners[key] = {object(): (job["fire_claim"]["by"], home)}
-            reason = "Gateway shutdown (post-interrupt) killed the job's tool subprocess."
-            assert sched.mark_running_jobs_interrupted(reason) == [job["id"]]
-            saved = jobs.load_jobs()[0]
-            assert saved["last_status"] == "error"
-            assert saved["last_failure"]["detail"] == reason
-            assert saved["last_failure"]["kind"] == "lifecycle_interrupt"
-            assert saved["failure_streak"] == streak
-            assert saved.get("last_error_kind") == kind
-            assert jobs.mark_job_run(job["id"], False, "real agent failure")
-            saved = jobs.load_jobs()[0]
-            assert saved["failure_streak"] == streak + 1
-            assert saved["last_error_kind"] == "agent"
-            assert "kind" not in saved["last_failure"], "a real failure replaces the typed interrupt"
-
     def test_no_op_when_nothing_running(self):
         import cron.scheduler as sched
 
@@ -202,7 +170,7 @@ class TestRunningFireOwnerRegistry:
             "fire_claim": {"at": "2026-07-12T12:00:00+00:00", "by": "owner-1"},
         }
 
-        def _observe_registry(current_job, run, **_kw):
+        def _observe_registry(current_job, run):
             assert list(sched._running_fire_owners[sched._inflight_key(current_job["id"])].values()) == [
                 ("owner-1", sched._get_hermes_home().resolve())
             ]
@@ -221,13 +189,12 @@ class TestRunningFireOwnerRegistry:
         release = threading.Event()
         marked_owners: list[str] = []
 
-        def hold_run(_job, _run, **_kw):
+        def hold_run(_job, _run):
             entered.wait(timeout=2)
             release.wait(timeout=2)
             return True
 
-        def mark(_job_id, _success, _reason, *, expected_fire_owner, shutdown_interrupted):
-            assert shutdown_interrupted is True
+        def mark(_job_id, _success, _reason, *, expected_fire_owner):
             marked_owners.append(expected_fire_owner)
             return True
 
@@ -265,8 +232,7 @@ class TestRunningFireOwnerRegistry:
             object(): ("owner-b", profile_b),
         }
 
-        def mark(job_id, success, reason, *, expected_fire_owner, shutdown_interrupted):
-            assert shutdown_interrupted is True
+        def mark(job_id, success, reason, *, expected_fire_owner):
             observed.append(
                 (
                     job_id,
@@ -434,7 +400,7 @@ class TestCombinedCancelEvent:
         with patch.object(
             sched,
             "_run_with_fire_claim_heartbeat",
-            side_effect=lambda job_arg, run, **_kw: run(threading.Event()),
+            side_effect=lambda job_arg, run: run(threading.Event()),
         ), patch.object(sched, "_run_one_job_body", return_value=True) as body:
             assert sched.run_one_job(job, cancel_event=external) is True
 
@@ -656,313 +622,3 @@ class TestRunOneJobHonoursInterruptedFlag:
 
         assert result is False
         mock_mark.assert_not_called()
-
-
-class TestRealHeartbeatThroughShutdownMark:
-    """cron-7c04faf754: a gateway shutdown's ``mark_running_jobs_interrupted`` clears the fire claim
-    of a run still in flight. The run's real fire-claim heartbeat then misses its claim and, before
-    this fix, stopped the run as "cron fire ownership was lost" (ERROR + traceback) although no
-    other process took the claim. These tests run the real heartbeat against the real store."""
-
-    @pytest.fixture
-    def fast_heartbeat(self, monkeypatch):
-        import cron.scheduler as sched
-
-        monkeypatch.setattr(sched, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.05)
-        monkeypatch.setattr(sched, "_FIRE_CLAIM_MISS_CONFIRM_SECONDS", 0.01)
-        # Run the body in-process: no restart-safe worker handoff.
-        monkeypatch.setattr(sched, "_launch_external_cron_worker", lambda job: False)
-
-    def _start_fire(self, monkeypatch):
-        """Claim a real job and start run_one_job with a body that waits for the cancel latch."""
-        import cron.scheduler as sched
-        from cron import jobs
-        from cron.cancellation import _CombinedCancelEvent, cancel_is_shutdown, cancel_reason
-
-        job = jobs.create_job(prompt="x", schedule="every 5m", name="hb-shutdown")
-        claimed = jobs.claim_job_for_fire(job["id"], force=True, return_job=True)
-        assert isinstance(claimed, dict)
-        started = threading.Event()
-        seen: dict = {}
-
-        def body(current_job, *, claim_lost, **_kw):
-            started.set()
-            seen["latched"] = claim_lost.wait(5)
-            combined = _CombinedCancelEvent(claim_lost)
-            seen["reason"] = cancel_reason(combined)
-            seen["shutdown"] = cancel_is_shutdown(combined)
-            return True
-
-        monkeypatch.setattr(sched, "_run_one_job_body", body)
-        thread = threading.Thread(target=sched.run_one_job, args=(claimed,))
-        thread.start()
-        assert started.wait(5)
-        return claimed, thread, seen
-
-    def test_shutdown_mark_stops_run_as_shutdown_not_lost_ownership(
-            self, fast_heartbeat, monkeypatch, caplog):
-        import logging
-
-        import cron.scheduler as sched
-        from cron import jobs
-
-        caplog.set_level(logging.DEBUG, logger="cron.scheduler")
-        claimed, thread, seen = self._start_fire(monkeypatch)
-        shutdown_text = "Gateway shutdown (test) killed the job's tool subprocess before the run finished."
-        assert sched.mark_running_jobs_interrupted(shutdown_text) == [claimed["id"]]
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-
-        assert seen["latched"] is True
-        assert "shutdown" in seen["reason"].lower()
-        assert "ownership was lost" not in seen["reason"]
-        assert seen["shutdown"] is True
-        assert not [r for r in caplog.records if "ownership lost" in r.getMessage()
-                    or "ownership was lost" in r.getMessage()]
-        assert [r for r in caplog.records if r.levelno == logging.WARNING
-                and "shutdown interrupted" in r.getMessage().lower()]
-        stored = jobs.get_job(claimed["id"])
-        assert shutdown_text in (stored.get("last_error") or "")
-
-    def test_foreign_takeover_still_reports_lost_ownership(
-            self, fast_heartbeat, monkeypatch, caplog):
-        import logging
-
-        from cron import jobs
-
-        caplog.set_level(logging.DEBUG, logger="cron.scheduler")
-        claimed, thread, seen = self._start_fire(monkeypatch)
-        # Another process takes the claim: rewrite fire_claim.by on disk.
-        stored = jobs.load_jobs()
-        for record in stored:
-            if record["id"] == claimed["id"]:
-                record["fire_claim"] = dict(record["fire_claim"], by="someone-else")
-        jobs.save_jobs(stored)
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-
-        assert seen["latched"] is True
-        assert seen["reason"] == "cron fire ownership was lost"
-        assert seen["shutdown"] is False
-        assert [r for r in caplog.records if r.levelno == logging.WARNING
-                and "ownership lost" in r.getMessage()]
-
-
-class TestOwnerSideShutdownCancel:
-    """The owner gateway runs the agent (gateway.session_cron.execute); the firer forwards its
-    latch as a reasonless ``cron.cancel``. When the owner is the same process whose shutdown
-    marked the fire interrupted, the owner's run must report the shutdown, not lost ownership."""
-
-    def _execute_with_cancel(self, monkeypatch, tmp_path, job_id):
-        import asyncio
-        import json
-        from types import SimpleNamespace
-
-        import cron.scheduler as sched
-        from cron.cancellation import cancel_is_shutdown, cancel_reason
-        from gateway import session_cron
-        from gateway.session_contract import SessionRef
-        from hermes_state_registry import acquire, release
-
-        captured = {}
-
-        def fake_run_job(job, *, cancel_event=None, **_kw):
-            captured["reason"] = cancel_reason(cancel_event)
-            captured["shutdown"] = cancel_is_shutdown(cancel_event)
-            return True, "doc", "answer", None
-
-        monkeypatch.setattr(sched, "run_job", fake_run_job)
-        db = acquire(sched._get_hermes_home() / "state.db")
-        ref = SessionRef("test-profile", "cron-owner-cancel")
-        db.create_session(ref.session_id, source="cron")
-        authority = SimpleNamespace(
-            db=db, sessions={ref.session_id: SimpleNamespace(
-                source=SimpleNamespace(user_id="cron-owner"))}, pending_results={})
-        cancel = threading.Event()
-        cancel.set()  # the firer's forwarded cron.cancel landed before the run checked it
-        authority._cron_cancellations = {"adm": cancel}
-        row = {"admission_id": "adm", "request_id": "req", "principal_id": "cron-owner",
-               "owner_epoch": 1, "generation": 1, "payload": {"text": ""}}
-        policy = SimpleNamespace(request_json=json.dumps({
-            "cron_job": {"id": job_id, "prompt": "x"}, "extra_prompt": None, "request_id": "req"}))
-        try:
-            asyncio.run(session_cron.execute(authority, ref, row, policy))
-        finally:
-            release(db)
-        return captured
-
-    def test_owner_reports_shutdown_when_this_process_interrupted_the_fire(self, monkeypatch, tmp_path):
-        import cron.scheduler as sched
-
-        token = object()
-        sched._running_fire_owners[sched._inflight_key("owner-job")] = {
-            token: ("owner-1", sched._get_hermes_home().resolve())}
-        sched._interrupted_job_ids.add(token)
-        captured = self._execute_with_cancel(monkeypatch, tmp_path, "owner-job")
-        assert "shutdown" in captured["reason"].lower()
-        assert captured["shutdown"] is True
-
-    def test_owner_keeps_lost_ownership_wording_without_shutdown(self, monkeypatch, tmp_path):
-        captured = self._execute_with_cancel(monkeypatch, tmp_path, "owner-job")
-        assert captured["reason"] == "cron fire ownership was lost"
-        assert captured["shutdown"] is False
-
-
-class TestOwnerStopWhileDraining:
-    """cron-7c04faf754 recurrence: the owner gateway's own restart drain stops an agent cron run
-    through ``stop_authority_work`` (a reasonless set of the run's cancel latch) while no scheduler
-    ``mark_running_jobs_interrupted`` flag exists. That stop is this gateway's shutdown, so it must log
-    one WARNING ``stopped by gateway shutdown`` (no ``Job '...' failed:`` ERROR) and still book the
-    run as a restart cut. An operator Stop during the drain and a takeover without a drain keep their
-    wording."""
-
-    def _run(self, monkeypatch, caplog, *, draining, operator_cancel=False, drain_ends_before_poll=False):
-        import asyncio
-        import json
-        import logging
-        from types import SimpleNamespace
-
-        import cron.scheduler as sched
-        from cron.cancellation import (CronShutdownInterrupted, cancel_is_shutdown, cancel_reason,
-                                       request_cancel)
-        from gateway import session_cron
-        from gateway.session_contract import SessionRef
-        from gateway.session_runtime_workers import stop_authority_work
-        from hermes_state_registry import acquire, release
-
-        captured = {}
-        holder = {}
-
-        def fake_run_job(job, *, cancel_event=None, **_kw):
-            # The drain timed out and stopped the profile's work mid-run (session_runtime_workers).
-            if operator_cancel:
-                request_cancel(job["execution_id"])
-            stop_authority_work(holder["authority"])
-            if drain_ends_before_poll:
-                # _stop_persist_exit_state resets the drain flag before the run's next 5 s poll.
-                holder["authority"].runner._draining = False
-            assert cancel_event is not None and cancel_event.is_set()
-            captured["reason"] = reason = cancel_reason(cancel_event)
-            captured["shutdown"] = cancel_is_shutdown(cancel_event)
-            # run_job's own stop + failure-log path (_abort_if_fire_claim_lost, run_job's except).
-            error = CronShutdownInterrupted if cancel_is_shutdown(cancel_event) else RuntimeError
-            exc = error(f"Cron job 'drain-job' was stopped: {reason}")
-            if not sched._log_expected_stop("drain-job", str(exc), exc):
-                try:
-                    raise exc
-                except RuntimeError:
-                    sched.logger.exception("Job '%s' failed: %s", "drain-job", str(exc))
-            return False, "doc", "", str(exc)
-
-        caplog.set_level(logging.DEBUG, logger="cron.scheduler")
-        monkeypatch.setattr(sched, "run_job", fake_run_job)
-        monkeypatch.setattr("gateway.run_runtime.stop_authority_turns", lambda *a, **k: None)
-        db = acquire(sched._get_hermes_home() / "state.db")
-        ref = SessionRef("test-profile", "cron-owner-drain")
-        db.create_session(ref.session_id, source="cron")
-        authority = holder["authority"] = SimpleNamespace(
-            db=db, sessions={ref.session_id: SimpleNamespace(
-                source=SimpleNamespace(user_id="cron-owner"))}, pending_results={},
-            runner=SimpleNamespace(_draining=draining, _interrupting_remaining_work=False))
-        row = {"admission_id": "adm", "request_id": "req-drain", "principal_id": "cron-owner",
-               "payload": {"text": ""}, "owner_epoch": 1, "generation": 1}
-        policy = SimpleNamespace(request_json=json.dumps({
-            "cron_job": {"id": "drain-job", "prompt": "x"}, "extra_prompt": None,
-            "request_id": "req-drain"}))
-        try:
-            with pytest.raises(RuntimeError):
-                asyncio.run(session_cron.execute(authority, ref, row, policy))
-        finally:
-            release(db)
-        captured["flags"] = authority.pending_results["adm"]["result"]["cron_job_flags"]
-        captured["records"] = [(r.levelno, r.getMessage(), r.exc_info is not None)
-                               for r in caplog.records if r.name == "cron.scheduler"]
-        return captured
-
-    def test_drain_stop_logs_shutdown_warning_not_failed_error(self, monkeypatch, caplog):
-        import logging
-
-        from cron.restart_cut import RESTART_CUT_FLAG
-
-        got = self._run(monkeypatch, caplog, draining=True)
-        assert "shutdown" in got["reason"].lower(), got["reason"]
-        assert got["shutdown"] is True
-        assert [(lvl, tb) for lvl, _msg, tb in got["records"]] == [(logging.WARNING, False)]
-        assert "stopped by gateway shutdown" in got["records"][0][1]
-        assert not any("failed:" in msg for _lvl, msg, _tb in got["records"])
-        assert got["flags"].get(RESTART_CUT_FLAG) is True
-
-    def test_drain_stop_read_after_drain_flag_reset_is_still_a_shutdown(self, monkeypatch, caplog):
-        """Live hub 2026-11-12: the stop landed while draining, but the run read its latch only after
-        ``_stop_persist_exit_state`` reset ``_draining``; the shutdown fact is latched at stop time."""
-        import logging
-
-        from cron.restart_cut import RESTART_CUT_FLAG
-
-        got = self._run(monkeypatch, caplog, draining=True, drain_ends_before_poll=True)
-        assert got["shutdown"] is True, got["reason"]
-        assert [(lvl, tb) for lvl, _msg, tb in got["records"]] == [(logging.WARNING, False)]
-        assert "stopped by gateway shutdown" in got["records"][0][1]
-        assert not any("failed:" in msg for _lvl, msg, _tb in got["records"])
-        assert got["flags"].get(RESTART_CUT_FLAG) is True
-
-    def test_operator_cancel_during_drain_keeps_cancelled_on_request(self, monkeypatch, caplog):
-        got = self._run(monkeypatch, caplog, draining=True, operator_cancel=True)
-        assert got["shutdown"] is False
-        assert "shutdown" not in got["reason"].lower()
-        assert got["reason"] != "cron fire ownership was lost"
-
-    def test_takeover_without_drain_keeps_lost_ownership_error(self, monkeypatch, caplog):
-        import logging
-
-        got = self._run(monkeypatch, caplog, draining=False)
-        assert got["reason"] == "cron fire ownership was lost"
-        assert got["shutdown"] is False
-        assert any(lvl == logging.ERROR and "failed:" in msg and tb
-                   for lvl, msg, tb in got["records"])
-
-
-class TestShutdownStopLogging:
-    def test_watchdog_raises_shutdown_interrupt_for_a_shutdown_latch(self):
-        import cron.scheduler as sched
-        from cron.cancellation import CronShutdownInterrupted, SHUTDOWN_INTERRUPT_REASON
-
-        latch = threading.Event()
-        latch.reason = SHUTDOWN_INTERRUPT_REASON
-        latch.shutdown_interrupted = True
-        latch.set()
-
-        class Agent:
-            def run_conversation(self, prompt, task_id=None):
-                return {"final_response": "late"}
-
-            def interrupt(self, message):
-                pass
-
-        with pytest.raises(CronShutdownInterrupted) as raised:
-            sched._run_agent_with_watchdog(
-                Agent(), "p", {"schedule": {"kind": "every"}}, "j", "job", "t", latch)
-        assert SHUTDOWN_INTERRUPT_REASON in str(raised.value)
-
-    def test_shutdown_stop_logs_one_warning_without_traceback(self, caplog):
-        import logging
-
-        import cron.scheduler as sched
-        from cron.cancellation import CronShutdownInterrupted
-
-        caplog.set_level(logging.DEBUG, logger="cron.scheduler")
-        assert sched._log_expected_stop("job", "stopped", CronShutdownInterrupted("stopped")) is True
-        records = [r for r in caplog.records if r.name == "cron.scheduler"]
-        assert [(r.levelno, r.exc_info) for r in records] == [(logging.WARNING, None)]
-        assert not records[0].getMessage().startswith("Job 'job' failed: ")
-
-    def test_other_failures_keep_run_jobs_error_traceback(self, caplog):
-        """Real ownership loss (plain RuntimeError) is not claimed: run_job's logger.exception runs."""
-        import logging
-
-        import cron.scheduler as sched
-
-        caplog.set_level(logging.DEBUG, logger="cron.scheduler")
-        exc = RuntimeError("Cron job 'job' was stopped: cron fire ownership was lost")
-        assert sched._log_expected_stop("job", str(exc), exc) is False
-        assert [r for r in caplog.records if r.name == "cron.scheduler"] == []

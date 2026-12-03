@@ -6,7 +6,7 @@ import { HermesGateway } from './client'
 // The owner asks a multi-question clarify as ONE request (the card's single form) only for a turn
 // whose submit declared `clarify_batch`; an older owner's closed submit params refuse the key, so the
 // Desktop declares it only where `client.capabilities` advertised `canonical_clarify_batch`.
-async function submitThrough(capabilities: Record<string, unknown> | null, dial = 'native_dial=fixture&ticket=t', extra: Record<string, unknown> = {}) {
+async function submitThrough(capabilities: Record<string, unknown> | null, dial = 'native_dial=fixture&ticket=t') {
   const wsPackage = 'ws'
   const { WebSocketServer } = await import(wsPackage)
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -45,8 +45,8 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
     await expect.poll(() => advertised).toBe(1)
     // Let the capability answer land before the turn, as the app's boot does.
     await new Promise(resolve => setTimeout(resolve, 20))
-    await client.request('prompt.submit', { session_id: 's', text: 'one', ...extra })
-    await client.request('prompt.submit', { session_id: 's', text: 'two', ...extra })
+    await client.request('prompt.submit', { session_id: 's', text: 'one' })
+    await client.request('prompt.submit', { session_id: 's', text: 'two' })
 
     return submits
   } finally {
@@ -57,34 +57,6 @@ async function submitThrough(capabilities: Record<string, unknown> | null, dial 
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 }
-
-test('optional trace identifiers reach only a capable canonical owner', async () => {
-  const ids = { trace_id: 'a'.repeat(32), root_span_id: 'b'.repeat(16) }
-  const capable = await submitThrough({ canonical_turn_latency: true }, undefined, { latency_trace: ids })
-  expect(capable.map(p => p.latency_trace)).toEqual([ids, ids])
-
-  for (const caps of [{}, null]) {
-    const old = await submitThrough(caps, undefined, { latency_trace: ids })
-    expect(old).toHaveLength(2)
-    expect(old.every(p => !('latency_trace' in p))).toBe(true)
-  }
-})
-
-test('legacy connections retain traces only with an advertised turn capability', async () => {
-  const ids = { trace_id: 'a'.repeat(32), root_span_id: 'b'.repeat(16) }
-
-  for (const caps of [{ turn_latency: true }, { turn_latency: true, canonical_turn_latency: true }]) {
-    const submits = await submitThrough(caps, '', { latency_trace: ids })
-    expect(submits.map(p => p.latency_trace)).toEqual([ids, ids])
-  }
-
-  // Previous legacy backends advertise canonical-only support but reject the trace param.
-  for (const caps of [{}, null, { canonical_turn_latency: true }, { turn_latency: false, canonical_turn_latency: true }, { turn_latency: 'true' }]) {
-    const submits = await submitThrough(caps, '', { latency_trace: ids })
-    expect(submits).toHaveLength(2)
-    expect(submits.every(p => !('latency_trace' in p))).toBe(true)
-  }
-})
 
 test('every turn declares clarify_batch to an owner advertising canonical_clarify_batch', async () => {
   const submits = await submitThrough({ declines_not_shown: true, canonical_clarify_batch: true })

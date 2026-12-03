@@ -14,7 +14,7 @@ vi.mock('@/hermes', async importOriginal => {
   }
 })
 
-import { clearSessionDraft, rotateFreshDraftKey, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $activeGatewayProfile, $profiles } from '@/store/profile'
@@ -125,26 +125,6 @@ describe('__runDeadSessionPrunePass', () => {
     expect(takeSessionDraft('__new__').text).toBe('brand new')
   })
 
-  it('never discards a per-lifecycle new-chat draft (__new__:<uuid>) — ⌘N must find it again', async () => {
-    // The user typed into a new chat and switched to another session: the
-    // unsent text now lives only in the stash under the rotated fresh key.
-    // The backend 404s on that key (it is not a session id), which must not
-    // read as "dead session".
-    $sessions.set([row('unrelated')])
-    const freshKey = rotateFreshDraftKey()
-    stashSessionDraft(freshKey, 'half-written prompt', [])
-    stashSessionDraft('dead-draft-session', 'stale text', [])
-    getSessionMock.mockRejectedValue(notFound())
-
-    await __runDeadSessionPrunePass()
-
-    expect(takeSessionDraft(freshKey).text).toBe('half-written prompt')
-    expect(getSessionMock).not.toHaveBeenCalledWith(freshKey, expect.anything())
-    // Control: a real dead session's draft is still pruned.
-    expect(takeSessionDraft('dead-draft-session').text).toBe('')
-    clearSessionDraft(freshKey)
-  })
-
   it('drops queued prompts for dead sessions and keeps live ones', async () => {
     $sessions.set([row('unrelated')])
     enqueueQueuedPrompt('dead-queue-session', { text: 'go', attachments: [] })
@@ -161,6 +141,20 @@ describe('__runDeadSessionPrunePass', () => {
 
     expect(getQueuedPrompts('dead-queue-session')).toEqual([])
     expect(getQueuedPrompts('live-queue-session')).toHaveLength(1)
+  })
+
+  it("never prunes a new chat's queue: its first message waits there while the profile's backend restarts", async () => {
+    // A new chat's queue is keyed by its fresh draft scope, not by a session id: probed by id, every backend
+    // that answers says "session not found". A first message held for a restart (use-composer-submit) waits
+    // under that key until the backend is back and the message has been sent.
+    $sessions.set([row('unrelated')])
+    enqueueQueuedPrompt('__new__:7759f487', { text: 'a first message', attachments: [] })
+    getSessionMock.mockRejectedValue(notFound())
+
+    await __runDeadSessionPrunePass()
+
+    expect(getQueuedPrompts('__new__:7759f487').map(entry => entry.text)).toEqual(['a first message'])
+    expect(getSessionMock).not.toHaveBeenCalledWith('__new__:7759f487', undefined)
   })
 
   it('skips ids already covered by loaded sidebar rows', async () => {

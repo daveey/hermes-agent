@@ -182,15 +182,6 @@ class _Parser:
             return json.dumps(args[0])
         if name == "fromJSON":
             return json.loads(args[0])
-        if name == "format":
-            template, *values = args
-
-            def _sub(match: re.Match[str]) -> str:
-                if match.group(0) in ("{{", "}}"):
-                    return match.group(0)[0]
-                return to_string(values[int(match.group(1))])
-
-            return re.sub(r"\{\{|\}\}|\{(\d+)\}", _sub, to_string(template))
         if name == "contains":
             hay, needle = args
             if isinstance(hay, list):
@@ -231,6 +222,7 @@ def render(text: Any, context: Mapping[str, Any]) -> Any:
     if not isinstance(text, str):
         return text
     whole = _TEMPLATE.fullmatch(text.strip())
-    if whole:
+    # '${{ a }}-${{ b }}' fullmatches too, with the lazy group stretched over '}}-${{'.
+    if whole and "${{" not in whole.group(1):
         return evaluate(whole.group(1), context)
     return _TEMPLATE.sub(lambda m: to_string(evaluate(m.group(1), context)), text)

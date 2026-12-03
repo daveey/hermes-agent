@@ -2,10 +2,9 @@ import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
 import { $restartPreviewServer } from '@/app/contrib/panes'
-import { $offViewPreviewTabs, $previewReloadRequest, $previewTabs, adoptPersistedBrowserTab } from '@/store/preview'
+import { $previewReloadRequest, $previewTabs, adoptPersistedBrowserTab } from '@/store/preview'
 import { isBrowserWindow } from '@/store/windows'
 
-import { registerPreviewPaneMount } from './preview-mount'
 import { PreviewPane } from './preview-pane'
 
 interface PreviewTilePaneProps {
@@ -28,8 +27,6 @@ interface PreviewTilePaneProps {
 export function PreviewTilePane({ onClose, tabId }: PreviewTilePaneProps) {
   const previewReloadRequest = useStore($previewReloadRequest)
   const previewTabs = useStore($previewTabs)
-  // Another profile's hidden agent page, parked while this profile is in view.
-  const offViewTabs = useStore($offViewPreviewTabs)
   const restartPreviewServer = useStore($restartPreviewServer)
 
   // A popped-out Browser is a fresh renderer: no session ever pushes a scope
@@ -42,10 +39,8 @@ export function PreviewTilePane({ onClose, tabId }: PreviewTilePaneProps) {
     }
   }, [previewTabs, tabId])
 
-  const tab = previewTabs.find(candidate => candidate.id === tabId) ?? offViewTabs.find(candidate => candidate.id === tabId)
+  const tab = previewTabs.find(candidate => candidate.id === tabId)
   const target = tab?.target
-
-  useEffect(() => (target ? registerPreviewPaneMount(tabId) : undefined), [tabId, target])
 
   // The tab closed while this pane was still mounted (the mirror disposes it a
   // tick later).

@@ -126,35 +126,6 @@ describe('ConfirmingModelPanel model pick', () => {
   })
 })
 
-describe('ConfirmingModelPanel default-change note', () => {
-  beforeEach(() => {
-    Object.defineProperty(window, 'hermesDesktop', {
-      configurable: true,
-      value: { api: async () => ({ providers: [] }) }
-    })
-  })
-
-  it('says plainly that Begin changes the default for new chats on a configured install', () => {
-    const state = confirmingModelState()
-
-    if (state.flow.status === 'confirming_model') {
-      state.flow.deferPersist = true
-    }
-
-    $desktopOnboarding.set(state)
-    render(<Harness />)
-
-    expect(screen.getByTestId('onboarding-default-change-note').textContent).toContain('gpt-5.6-terra')
-    expect(screen.getByTestId('onboarding-default-change-note').textContent).toMatch(/default model for new chats/i)
-  })
-
-  it('shows no note on a genuine first run', () => {
-    render(<Harness />)
-
-    expect(screen.queryByTestId('onboarding-default-change-note')).toBeNull()
-  })
-})
-
 describe('ConfirmingModelPanel sign-in result', () => {
   it('names the account and what moved before Begin', async () => {
     $desktopOnboarding.set({
@@ -173,5 +144,67 @@ describe('ConfirmingModelPanel sign-in result', () => {
 
     expect(screen.getByText('someone@example.com')).toBeTruthy()
     expect(screen.getByText('Your apps moved.')).toBeTruthy()
+  })
+})
+
+describe('external CLI sign-in step', () => {
+  const longCommand = '/Users/someone/.nvm/current/bin/claude auth login'
+
+  beforeEach(() => {
+    $desktopOnboarding.set({
+      ...confirmingModelState(),
+      flow: {
+        copied: false,
+        provider: {
+          cli_command: longCommand,
+          docs_url: '',
+          flow: 'external',
+          id: 'claude-subscription-directsdk-experimental',
+          name: 'Claude Subscription DirectSDK (Experimental)',
+          status: { logged_in: false }
+        },
+        status: 'external_pending'
+      }
+    })
+  })
+
+  it('keeps the command selectable and the Copy and continue actions rendered', () => {
+    render(<Harness />)
+
+    const command = screen.getByText(longCommand, { exact: false }).closest('code')
+
+    const selectable = command?.querySelector('[data-selectable-text="true"]')
+
+    // Only the command is selectable: a copied "$" prompt would not run in a shell.
+    expect(selectable?.textContent).toBe(longCommand)
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: "I've signed in" })).toBeTruthy()
+  })
+})
+
+describe('discontinued Qwen OAuth sign-in step', () => {
+  it('says the login was discontinued and to pick an API-key Qwen provider, not that it signs in itself', () => {
+    $desktopOnboarding.set({
+      ...confirmingModelState(),
+      flow: {
+        copied: false,
+        provider: {
+          cli_command: 'hermes model',
+          completion: 'saved_model',
+          docs_url: '',
+          flow: 'external',
+          id: 'qwen-oauth',
+          name: 'Qwen (legacy Qwen CLI login, discontinued)',
+          status: { logged_in: false }
+        },
+        status: 'external_pending'
+      }
+    })
+
+    render(<Harness />)
+
+    expect(screen.getByText(/Qwen OAuth sign-in was discontinued/)).toBeTruthy()
+    expect(screen.getByText(/pick an API-key Qwen provider/)).toBeTruthy()
+    expect(screen.queryByText(/signs in through its own CLI/)).toBeNull()
   })
 })

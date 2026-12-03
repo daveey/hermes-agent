@@ -8,20 +8,17 @@ import { atom } from 'nanostores'
 
 import { CANONICAL_GATEWAY_PROTOCOL } from '@/api/canonical-protocol'
 import { $apiRequestScope, connectionScoped, profileScoped } from '@/api/client'
-import { forceHermesUpdate, getForceUpdateState } from '@/api/system'
 import type {
   DesktopUpdateApplyOptions,
   DesktopUpdateApplyResult,
-  DesktopUpdateBackupProgress,
   DesktopUpdateProgress,
   DesktopUpdateStage,
   DesktopUpdateStatus,
   DesktopVersionInfo,
   HermesConnection
 } from '@/global'
-import { checkHermesUpdate, getActionStatus, getHermesUpdateProgress, updateHermes } from '@/hermes'
+import { checkHermesUpdate, getActionStatus, updateHermes } from '@/hermes'
 import { translateNow } from '@/i18n'
-import { type BackgroundUpdateProgress, mapUpdateProgress } from '@/lib/background-update'
 import { persistString, storedString } from '@/lib/storage'
 import { cloudOwnsUpdates, updateTargetFor } from '@/store/cloud-updates'
 import { $connectionsRegistry, refreshConnectionsRegistry } from '@/store/connections'
@@ -44,8 +41,6 @@ export interface UpdateApplyState {
   /** When the stage is 'manual': the exact command the user should run
    *  (CLI install with no staged updater). */
   command: string | null
-  /** The emergency state.db backup's progress while stage is 'backup'. */
-  backup?: DesktopUpdateBackupProgress | null
 
   log: readonly { stage: DesktopUpdateStage; message: string; at: number }[]
 }
@@ -70,11 +65,6 @@ export const $updateStatus = atom<DesktopUpdateStatus | null>(null)
 export const $backendUpdateStatus = atom<DesktopUpdateStatus | null>(null)
 export const $backendUpdateApply = atom<UpdateApplyState>(IDLE)
 export const $backendUpdateChecking = atom<boolean>(false)
-
-// [daveey] Core updates each host runs on its own (hermes-sync), polled from GET /api/hermes/update/progress:
-// the client pill reads this machine's, the backend pill the remote host's. Null = none in progress (or unknown).
-export const $clientUpdateProgress = atom<BackgroundUpdateProgress | null>(null)
-export const $backendUpdateProgress = atom<BackgroundUpdateProgress | null>(null)
 
 export type UpdateTarget = 'client' | 'backend'
 export const $updateOverlayTarget = atom<UpdateTarget>('client')
@@ -756,64 +746,6 @@ export async function setUpdateChannel(channel: SourceUpdateChannel): Promise<De
 
 const CLOUD_OWNED: DesktopUpdateApplyResult = { ok: false, error: 'cloud-managed' }
 
-/** [daveey] On a host whose core updates hermes-sync applies, Desktop's own update (`hermes update` via the detached
- *  handoff, or the backend's POST /api/hermes/update) only pauses idle gateways and so failed whenever a chat was busy
- *  ("Hermes couldn't finish updating ... busy or cannot acknowledge an idle pause", David-MBP 2026-11-20). Hand the
- *  update to hermes-sync's Force-update request instead: it pauses busy chats and continues them after the update.
- *  Null (the caller keeps its own path) when hermes-sync does not manage the host or its state cannot be read. */
-export async function routeUpdateToHermesSync(target: UpdateTarget): Promise<DesktopUpdateApplyResult | null> {
-  // The client pill hands off only where its own update is `hermes update` on this checkout: a packaged Desktop
-  // (app-installer, electron-updater, store) updates its bundle, which hermes-sync's core update does not do.
-  if (target === 'client' && $updateStatus.get()?.mechanism !== 'posix-handoff') {
-    return null
-  }
-
-  const scope = target === 'client' ? { connectionId: 'local' } : undefined
-  const apply = target === 'client' ? $updateApply : $backendUpdateApply
-  let state: Awaited<ReturnType<typeof getForceUpdateState>>
-
-  try {
-    state = await getForceUpdateState(scope)
-  } catch {
-    return null
-  }
-
-  if (!state.managed) {
-    return null
-  }
-
-  if (!state.available) {
-    const message = state.message || translateNow('shell.statusbar.forceUpdate.syncedApplying')
-    apply.set({ ...IDLE, applying: false, stage: 'synced', message })
-
-    return { ok: false, error: 'managed-by-hermes-sync', message }
-  }
-
-  try {
-    await forceHermesUpdate(scope)
-  } catch (error) {
-    // The owed update can land between the read and the request (409): say so rather than fail.
-    const after = await getForceUpdateState(scope).catch(() => null)
-
-    if (after?.managed && !after.available) {
-      const message = after.message || translateNow('shell.statusbar.forceUpdate.syncedApplying')
-      apply.set({ ...IDLE, applying: false, stage: 'synced', message })
-
-      return { ok: false, error: 'managed-by-hermes-sync', message }
-    }
-
-    const message = error instanceof Error ? error.message : String(error)
-    apply.set({ ...IDLE, applying: false, stage: 'error', message })
-
-    return { ok: false, error: 'force-request-failed', message }
-  }
-
-  const message = translateNow('shell.statusbar.forceUpdate.syncedApplying')
-  apply.set({ ...IDLE, applying: false, stage: 'synced', message })
-
-  return { ok: true, message }
-}
-
 export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promise<DesktopUpdateApplyResult> {
   if (cloudOwnsUpdates('client')) {
     return CLOUD_OWNED
@@ -834,14 +766,6 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
   dismissNotification(UPDATE_TOAST_ID)
   $updateApply.set({ ...IDLE, applying: true, stage: 'prepare', message: 'Starting update…' })
 
-  return (await routeUpdateToHermesSync('client')) ?? applyOwnUpdate(bridge, opts)
-}
-
-/** Desktop's own update (the detached `hermes update` handoff or a bundle swap): hosts hermes-sync does not manage. */
-async function applyOwnUpdate(
-  bridge: NonNullable<NonNullable<typeof window.hermesDesktop>['updates']>,
-  opts: DesktopUpdateApplyOptions
-): Promise<DesktopUpdateApplyResult> {
   try {
     const result = await bridge.apply(opts)
 
@@ -1103,19 +1027,6 @@ function legacyBackendReachedTarget(
 
 let backendUpdateInFlight: Promise<DesktopUpdateApplyResult> | null = null
 
-/** hermes-sync's Force update on a backend it manages, else the backend's own `POST /api/hermes/update`. */
-async function routeOrRunBackendUpdate(): Promise<DesktopUpdateApplyResult> {
-  dismissNotification(UPDATE_TOAST_ID)
-  $backendUpdateApply.set({
-    ...IDLE,
-    applying: true,
-    stage: 'prepare',
-    message: translateNow('updates.applyStatus.preparing')
-  })
-
-  return (await routeUpdateToHermesSync('backend')) ?? runBackendUpdate()
-}
-
 async function runBackendUpdate(): Promise<DesktopUpdateApplyResult> {
   dismissNotification(UPDATE_TOAST_ID)
   $backendUpdateApply.set({
@@ -1254,7 +1165,7 @@ export function applyBackendUpdate(): Promise<DesktopUpdateApplyResult> {
     return backendUpdateInFlight
   }
 
-  backendUpdateInFlight = routeOrRunBackendUpdate().finally(() => {
+  backendUpdateInFlight = runBackendUpdate().finally(() => {
     backendUpdateInFlight = null
   })
 
@@ -1428,10 +1339,7 @@ async function runEverythingUpdate(): Promise<void> {
 function ingestProgress(payload: DesktopUpdateProgress): void {
   const current = $updateApply.get()
   const entry = { stage: payload.stage, message: payload.message, at: payload.at }
-  // Backup progress ticks twice a second: each replaces the previous tick instead of flooding the log.
-  const previous = current.log.at(-1)
-  const kept = payload.stage === 'backup' && previous?.stage === 'backup' ? current.log.slice(0, -1) : current.log
-  const log = [...kept, entry].slice(-UPDATE_LOG_LINES)
+  const log = [...current.log, entry].slice(-UPDATE_LOG_LINES)
 
   const terminal =
     payload.stage === 'error' ||
@@ -1449,92 +1357,12 @@ function ingestProgress(payload: DesktopUpdateProgress): void {
     error: payload.error,
     // 'manual' carries the command to run in its message field.
     command: payload.stage === 'manual' ? payload.message : current.command,
-    backup: payload.stage === 'backup' ? (payload.backup ?? null) : null,
     log
   })
 }
 
 let pollerStarted = false
 let backgroundTimer: ReturnType<typeof setInterval> | null = null
-let progressTimer: ReturnType<typeof setInterval> | null = null
-
-/** [daveey] Detect completed host swaps and refresh version metadata; Hub owns update rendering. */
-export const UPDATE_PROGRESS_POLL_MS = 10_000
-
-const progressBusy = (p: BackgroundUpdateProgress | null): boolean => p?.state === 'draining' || p?.state === 'applying'
-
-const progressInFlight: Record<UpdateTarget, boolean> = { backend: false, client: false }
-const progressAnsweredAt: Record<UpdateTarget, number> = { backend: 0, client: 0 }
-// [daveey] A busy state dropped at the stale bound: the update it showed has not been seen to finish, so the host's
-// next answer that is not busy still refreshes the version (a long restart or a long sleep would otherwise skip it).
-const progressDroppedBusy: Record<UpdateTarget, boolean> = { backend: false, client: false }
-
-/** [daveey] How long a pill keeps its last update state while its host does not answer (restarting for the update
- *  takes a few minutes); past this the state is dropped, so a host that never comes back cannot spin forever. */
-export const UPDATE_PROGRESS_STALE_MS = 10 * 60_000
-
-async function pollProgressFor(target: UpdateTarget): Promise<void> {
-  const store = target === 'backend' ? $backendUpdateProgress : $clientUpdateProgress
-
-  if (cloudOwnsUpdates(target) || (target === 'backend' && !isRemoteMode())) {
-    store.set(null)
-
-    return
-  }
-
-  if (progressInFlight[target]) {
-    return // a slow host: never stack requests or let an older answer land after a newer one
-  }
-
-  progressInFlight[target] = true
-  const requestKey = connectionKey($connection.get())
-  let next: BackgroundUpdateProgress | null
-
-  try {
-    // The client pill is this machine: pin the local backend even while a remote one is primary.
-    next = mapUpdateProgress(
-      await getHermesUpdateProgress(target === 'client' ? { connectionId: 'local' } : undefined),
-      Date.now()
-    )
-  } catch {
-    // Unreachable (restarting for this very update, an older backend without the route, no warm local
-    // backend): keep what the pill shows for a while. Only a host that answers "nothing in progress" ends an
-    // update (and refreshes the version); one silent past the stale bound just drops its state.
-    if (store.get() && Date.now() - progressAnsweredAt[target] > UPDATE_PROGRESS_STALE_MS) {
-      progressDroppedBusy[target] ||= progressBusy(store.get())
-      store.set(null)
-    }
-
-    return
-  } finally {
-    progressInFlight[target] = false
-  }
-
-  if (target === 'backend' && connectionKey($connection.get()) !== requestKey) {
-    return
-  }
-
-  const finished = (progressBusy(store.get()) || progressDroppedBusy[target]) && !progressBusy(next)
-
-  progressDroppedBusy[target] = false // answered: the store holds the truth again
-  progressAnsweredAt[target] = Date.now()
-  store.set(next)
-
-  if (finished) {
-    // The swap just landed: refresh the version the pill names instead of waiting for the daily check.
-    void (target === 'backend' ? checkBackendUpdates({ force: true }) : checkUpdates({ force: true }))
-  }
-}
-
-/** One round for both pills; skipped while the window is hidden (the next visible tick catches up). */
-export function pollUpdateProgress(): Promise<void> {
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-    return Promise.resolve()
-  }
-
-  return Promise.all([pollProgressFor('client'), pollProgressFor('backend')]).then(() => undefined)
-}
-
 let connectionUnsub: (() => void) | null = null
 let lastConnectionKey: string | undefined
 let versionScopeUnsub: (() => void) | null = null
@@ -1599,13 +1427,9 @@ export function startUpdatePoller(): void {
     }
 
     lastConnectionKey = key
-    // Another host now: the previous remote's update state is not this one's.
-    $backendUpdateProgress.set(null)
-    progressDroppedBusy.backend = false
 
     if (conn?.mode === 'remote') {
       void checkBackendUpdates()
-      void pollProgressFor('backend')
     }
   })
 
@@ -1632,19 +1456,12 @@ export function startUpdatePoller(): void {
 
   window.addEventListener('focus', onFocus)
   backgroundTimer = setInterval(runPassiveChecks, BACKGROUND_UPDATE_CHECK_MS)
-  void pollUpdateProgress()
-  progressTimer = setInterval(() => void pollUpdateProgress(), UPDATE_PROGRESS_POLL_MS)
 }
 
 export function stopUpdatePoller(): void {
   if (backgroundTimer !== null) {
     clearInterval(backgroundTimer)
     backgroundTimer = null
-  }
-
-  if (progressTimer !== null) {
-    clearInterval(progressTimer)
-    progressTimer = null
   }
 
   connectionUnsub?.()

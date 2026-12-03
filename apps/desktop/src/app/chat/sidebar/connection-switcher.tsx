@@ -12,9 +12,6 @@ import {
   dropdownMenuRow,
   DropdownMenuSearch,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import type { DesktopRegistryConnection } from '@/global'
@@ -29,9 +26,8 @@ import { triggerHaptic } from '@/lib/haptics'
 import { Loader2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { $activeConnectionId, $connectionsRegistry, $pendingConnectionId, selectConnection } from '@/store/connections'
-import { $defaultProfileRoute, setDefaultProfile } from '@/store/default-profile'
 import { closeFindBar } from '@/store/find-in-page'
-import { notify, notifyError } from '@/store/notifications'
+import { notifyError } from '@/store/notifications'
 
 import { ConnectionGlyph } from './connection-glyph'
 import { useLocalDeviceSwitch } from './local-device-switch'
@@ -41,7 +37,6 @@ export function ConnectionSwitcher({ compact = false, onConnect }: { compact?: b
   const registry = useStore($connectionsRegistry)
   const activeConnectionId = useStore($activeConnectionId)
   const pendingConnectionId = useStore($pendingConnectionId)
-  const newSessionConnectionId = useStore($defaultProfileRoute)?.connectionId ?? null
   const [searchQuery, setSearchQuery] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
   const connectionListRef = useRef<HTMLDivElement>(null)
@@ -114,30 +109,6 @@ export function ConnectionSwitcher({ compact = false, onConnect }: { compact?: b
         notifyError(error, t.profiles.switchConnectionFailed(connection?.label ?? connectionId))
       )
     })()
-  }
-
-  // [daveey] "New sessions on ▸" picks the gateway new sessions start on. It only
-  // saves the app-wide default route (Electron-persisted); it never switches what
-  // is on screen, and opening a session elsewhere never changes it.
-  const newSessionConnection = connections.find(connection => connection.id === newSessionConnectionId)
-
-  const makeNewSessionTarget = async (connectionId: string) => {
-    const connection = connections.find(candidate => candidate.id === connectionId)
-
-    if (!connection || connectionId === newSessionConnectionId) {
-      return
-    }
-
-    try {
-      await setDefaultProfile({ connectionId: connection.id, profile: 'default' })
-      notify({
-        kind: 'success',
-        title: t.profiles.newSessionsSet(connection.label),
-        message: t.profiles.newSessionsDescription
-      })
-    } catch (error) {
-      notifyError(error, t.profiles.failedSetDefault)
-    }
   }
 
   return (
@@ -232,50 +203,18 @@ export function ConnectionSwitcher({ compact = false, onConnect }: { compact?: b
                 {t.settings.connections.noSearchResults}
               </div>
             ) : (
-              displayedConnections.map(connection => {
-                const isNewSessionTarget = connection.id === newSessionConnectionId
-
-                return (
-                  <DropdownMenuRadioItem
-                    className={cn('min-w-0', searchable && dropdownMenuRow)}
-                    data-new-session-target={isNewSessionTarget ? '' : undefined}
-                    key={connection.id}
-                    value={connection.id}
-                  >
-                    <ConnectionLabel connection={connection} />
-                    {isNewSessionTarget && <NewSessionTargetMark label={t.profiles.newSessionsStartHere} />}
-                  </DropdownMenuRadioItem>
-                )
-              })
+              displayedConnections.map(connection => (
+                <DropdownMenuRadioItem
+                  className={cn('min-w-0', searchable && dropdownMenuRow)}
+                  key={connection.id}
+                  value={connection.id}
+                >
+                  <ConnectionLabel connection={connection} />
+                </DropdownMenuRadioItem>
+              ))
             )}
           </DropdownMenuRadioGroup>
           <DropdownMenuSeparator className={searchable ? 'm-0' : undefined} />
-          {typeof window.hermesDesktop?.profile?.setDefault === 'function' && (
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger className={searchable ? dropdownMenuRow : undefined}>
-                <span className="flex min-w-0 items-center gap-1.5 text-(--ui-text-secondary)">
-                  <Codicon aria-hidden="true" name="home" size="0.875rem" />
-                  <span className="truncate">
-                    {newSessionConnection
-                      ? `${t.profiles.newSessionsOn}: ${newSessionConnection.label}`
-                      : t.profiles.newSessionsOn}
-                  </span>
-                </span>
-              </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="min-w-44 max-w-72">
-                <DropdownMenuRadioGroup
-                  onValueChange={connectionId => void makeNewSessionTarget(connectionId)}
-                  value={newSessionConnectionId ?? ''}
-                >
-                  {connections.map(connection => (
-                    <DropdownMenuRadioItem className="min-w-0" key={connection.id} value={connection.id}>
-                      <ConnectionLabel connection={connection} />
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-          )}
           <DropdownMenuItem className={searchable ? dropdownMenuRow : undefined} onSelect={onConnect}>
             <ManageGatewaysLabel label={t.profiles.connectGateway} />
           </DropdownMenuItem>
@@ -340,19 +279,6 @@ function ConnectionLabel({ connection }: { connection: DesktopRegistryConnection
     <span className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden" title={connectionTooltip(connection)}>
       <ConnectionGlyph connection={connection} />
       <span className="truncate">{connection.label}</span>
-    </span>
-  )
-}
-
-function NewSessionTargetMark({ label }: { label: string }) {
-  return (
-    <span
-      aria-label={label}
-      className="ml-auto flex shrink-0 items-center text-(--ui-text-tertiary)"
-      role="img"
-      title={label}
-    >
-      <Codicon aria-hidden="true" name="home" size="0.75rem" />
     </span>
   )
 }

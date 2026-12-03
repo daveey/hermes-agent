@@ -84,7 +84,6 @@ const {
   refreshConnectionsRegistry,
   _resetConnectionsForTests,
   selectConnection,
-  selectThisDeviceForNewChat,
   setConnectionsRegistry
 } = await import('./connections')
 
@@ -353,53 +352,6 @@ describe('connection registry cache', () => {
   })
 })
 
-describe('selectThisDeviceForNewChat (⌘N)', () => {
-  const stubProbe = (bootstrapNeeded: boolean) => {
-    const probeLocalBackend = vi.fn(async () => ({ bootstrapNeeded }))
-    vi.stubGlobal('window', {
-      hermesDesktop: { api, connections: { list, setLastUsed }, probeLocalBackend },
-      localStorage,
-      location: window.location
-    })
-
-    return probeLocalBackend
-  }
-
-  it('switches a remote selection to This device', async () => {
-    stubProbe(false)
-    setConnectionsRegistry(registry)
-    $connection.set({ connectionId: 'homelab', mode: 'remote', profile: 'default' })
-
-    await selectThisDeviceForNewChat()
-
-    expect(ensureGatewayAgent).toHaveBeenCalledWith('local', 'default', expect.anything())
-    expect($activeConnectionId.get()).toBe('local')
-    expect(requestFreshSession).toHaveBeenCalledTimes(1)
-  })
-
-  it('does nothing when This device is already selected', async () => {
-    const probe = stubProbe(false)
-    setConnectionsRegistry(registry)
-    $connection.set({ connectionId: 'local', mode: 'local' })
-
-    await selectThisDeviceForNewChat()
-
-    expect(probe).not.toHaveBeenCalled()
-    expect(ensureGatewayAgent).not.toHaveBeenCalled()
-  })
-
-  it('never starts the installer: an uninstalled local runtime keeps the remote selection', async () => {
-    stubProbe(true)
-    setConnectionsRegistry(registry)
-    $connection.set({ connectionId: 'homelab', mode: 'remote', profile: 'default' })
-
-    await selectThisDeviceForNewChat()
-
-    expect(ensureGatewayAgent).not.toHaveBeenCalled()
-    expect($activeConnectionId.get()).toBe('homelab')
-  })
-})
-
 describe('selectConnection', () => {
   it('activates the picked gateway in place and starts a fresh draft there, with no wipe', async () => {
     setConnectionsRegistry(registry)
@@ -416,6 +368,33 @@ describe('selectConnection', () => {
     expect(refreshActiveProfile).toHaveBeenCalledTimes(1)
     expect(setLastUsed).toHaveBeenCalledWith('homelab')
   })
+
+  it.each([false, true])(
+    'preserves the settings route through a fresh draft and activation rollback (fail=%s)',
+    async fail => {
+      setConnectionsRegistry(registry)
+      $connection.set({ connectionId: 'local', mode: 'local' })
+
+      if (fail) {
+        ensureGatewayAgent.mockImplementationOnce(async (_connectionId, _profile, options) => {
+          options?.beforeActivate?.()
+          throw new Error('offline')
+        })
+      }
+
+      const activation = selectConnection('homelab', { profile: 'research', preserveRoute: true })
+
+      if (fail) {
+        await expect(activation).rejects.toThrow('offline')
+      } else {
+        await activation
+      }
+
+      expect(requestFreshSession.mock.calls).toEqual(
+        Array.from({ length: fail ? 2 : 1 }, () => [{ preserveRoute: true }])
+      )
+    }
+  )
 
   it('does not reset or dial when the active source/profile is selected again', async () => {
     setConnectionsRegistry(registry)

@@ -126,7 +126,7 @@ class PtyBridge:
         os.set_blocking(self._fd, False)
         # A selector, never select.select() (ValueError at fd >= FD_SETSIZE, #94928) or poll()
         # (macOS poll() reports a PTY master as POLLNVAL, so read() would spin).
-        from tools.environments.fd_wait import open_fd_waiter
+        from terminal_backends.fd_wait import open_fd_waiter
 
         self._waiter = open_fd_waiter(self._fd)
 
@@ -149,7 +149,7 @@ class PtyBridge:
         # env=None: callers own env policy (process_registry already sanitizes), so inherit via the
         # factory with exact preservation. Backfill TERM when missing/blank — CI often lacks it and
         # probes like `tput cols` then fail before winsize reads; explicit overrides are kept.
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         spawn_env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False) if env is None else env.copy()
         if not spawn_env.get("TERM"):
             spawn_env["TERM"] = "xterm-256color"
@@ -158,26 +158,7 @@ class PtyBridge:
         # (xterm.js never drops frames, so under the dashboard that repaint was a visible flash on
         # every OS app-switch).
         spawn_env[PTY_HOST_ENV] = PTY_HOST_DASHBOARD
-        from hermes_cli.worker_drain_fence import admit
-        lease = admit('pty.spawn')
-        try:
-            extra = {}
-            if lease is not None:
-                fds = lease.pass_fds()
-
-                def inherit_lease_fds():
-                    # ptyprocess preserves pass_fds but does not clear CLOEXEC.
-                    # Change flags only in its fork child, never in this threaded host.
-                    for fd in fds:
-                        os.set_inheritable(fd, True)
-
-                extra = {'pass_fds': fds, 'preexec_fn': inherit_lease_fds}
-            child_env = spawn_env if lease is None else lease.child_env(spawn_env)
-            proc = ptyprocess.PtyProcess.spawn(list(argv), cwd=cwd, env=child_env,
-                                               dimensions=(rows, cols), **extra)  # type: ignore[union-attr]
-        finally:
-            if lease is not None:
-                lease.close()
+        proc = ptyprocess.PtyProcess.spawn(list(argv), cwd=cwd, env=spawn_env, dimensions=(rows, cols))  # type: ignore[union-attr]
         try:
             return cls(proc)
         except OSError:  # no safe readiness wait for the master (fd_wait): don't leak the child

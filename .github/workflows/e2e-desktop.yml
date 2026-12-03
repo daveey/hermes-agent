@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: e2e-desktop-${{ (github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
-  # fork: main pushes keep their own run; upstream: a stable dispatch (inputs.commit) never queues behind or cancels a push.
+  group: e2e-desktop-${{ inputs.commit != '' && github.run_id || github.ref }}
+  # A stable run is on the default branch. It must not queue behind or cancel a push.
   cancel-in-progress: ${{ inputs.commit == '' }}
 
 jobs:
@@ -25,13 +25,14 @@ jobs:
     name: Playwright E2E (Linux)
     # This job builds the renderer and the electron bundle, then drives a real
     # Electron app under xvfb. vite, tsc and the Playwright workers all scale
-    # with the core count.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # with the core count: on 16 vCPU it ran past the 20-minute timeout twice,
+    # against 13.3 min here.
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 20
     outputs:
       review_status: ${{ steps.review-status.outputs.review_status }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit }}
 
@@ -123,11 +124,10 @@ jobs:
         id: upload-report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        continue-on-error: true
         with:
-          name: playwright-report-${{ github.sha }}
+          name: playwright-report-${{ inputs.commit || github.sha }}
           path: apps/desktop/playwright-report
-          retention-days: 3
+          retention-days: 14
           overwrite: true
 
       # ── Upload test results (screenshots, traces, diffs) ───────────────
@@ -135,11 +135,10 @@ jobs:
         id: upload-results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        continue-on-error: true
         with:
-          name: playwright-test-results-${{ github.sha }}
+          name: playwright-test-results-${{ inputs.commit || github.sha }}
           path: apps/desktop/test-results
-          retention-days: 3
+          retention-days: 14
           overwrite: true
 
       # ── Upload just the visual diffs (small, fast to review) ──────────
@@ -147,14 +146,13 @@ jobs:
         id: upload-diffs
         if: always() && (github.ref_name != 'main' || inputs.commit != '')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        continue-on-error: true
         with:
-          name: visual-diffs-${{ github.sha }}
+          name: visual-diffs-${{ inputs.commit || github.sha }}
           path: |
             apps/desktop/test-results/**/*-diff.png
             apps/desktop/test-results/**/*-actual.png
             apps/desktop/test-results/**/*-expected.png
-          retention-days: 3
+          retention-days: 14
           overwrite: true
           if-no-files-found: ignore
 

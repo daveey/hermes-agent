@@ -51,11 +51,6 @@ KANBAN_ENV = (
 _FAR_FUTURE_EXPIRY = 4_102_444_800
 
 
-@pytest.fixture(autouse=True)
-def online_network(monkeypatch):
-    monkeypatch.setattr("agent.retry_utils.host_resolves", lambda *a, **k: True)
-
-
 @pytest.fixture
 def clear_kanban_env(monkeypatch):
     for var in KANBAN_ENV:
@@ -239,27 +234,6 @@ def test_claim_ownership_matrix(clear_kanban_env, tmp_path, overrides):
     assert worker_claim_is_live() is (overrides == {})
 
 
-def test_claim_check_uses_guarded_wal_reader(clear_kanban_env, tmp_path):
-    from hermes_cli import kanban_lockguard
-    from contextlib import closing
-    db = _make_board(tmp_path)
-    with closing(sqlite3.connect(db)) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-    _pin_carrier(clear_kanban_env, db)
-    real = kanban_lockguard.connect
-    calls = []
-
-    def checked(*args, **kwargs):
-        conn = real(*args, **kwargs)
-        assert kanban_lockguard.is_guarded(conn)
-        calls.append(True)
-        return conn
-
-    clear_kanban_env.setattr(kanban_lockguard, "connect", checked)
-    assert worker_claim_is_live()
-    assert calls == [True]
-
-
 def test_claim_check_fails_closed_without_a_board(clear_kanban_env, tmp_path):
     """No proof, no retry: a missing board must not authorise model re-entry."""
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_live")
@@ -334,7 +308,6 @@ def test_lease_expired_during_the_backoff_blocks_model_reentry(
     _pin_carrier(clear_kanban_env, db, run_id="1", lock="lk")
     clock = iter([1_000, 1_700])  # pre-backoff proof sees a live lease; the re-proof does not
     monkeypatch.setattr(rec, "_now", lambda: next(clock))
-    monkeypatch.setattr(rec, "LAPSED_CLAIM_WAIT_SECONDS", 0.0)  # nobody renews it here
     turns: list[str] = []
     emitted: list[str] = []
 
@@ -487,9 +460,6 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
                        ("HERMES_KANBAN_RUN_ID", "999"), ("HERMES_KANBAN_CLAIM_LOCK", "foreign")):
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(rec, "RECOVERY_DELAYS_SECONDS", (0.0,))
-    # An expired lease in these tests is never renewed: deny at once instead of waiting out the
-    # lapsed-lease budget (that wait is covered by tests/agent/test_kanban_darkwake_recovery.py).
-    monkeypatch.setattr(rec, "LAPSED_CLAIM_WAIT_SECONDS", 0.0)
     monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt", lambda *a, **k: ("", [], []))
 
     def install(script, *, goal_mode=False, expires=None, recovery=None):

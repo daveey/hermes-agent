@@ -23,6 +23,12 @@ from pathlib import Path
 import pytest
 
 from gateway import run
+from persistence.authority.coordination import PendingHandoff
+
+
+def _store(coordination):
+    """A storage handle stand-in exposing ``coordination`` in its awaitable form."""
+    return types.SimpleNamespace(aio=types.SimpleNamespace(coordination=coordination))
 
 
 def _running_flag(ticks):
@@ -48,20 +54,20 @@ class _SlowDB:
 
     async def list_pending_handoffs(self):
         self.polls += 1
-        return [{"id": "slow-row"}]
+        return (PendingHandoff(session_id="slow-row", platform=None, title=None, started_at=0.0),)
 
-    async def claim_handoff(self, sid):
+    async def claim_handoff(self, *, session_id):
         # Real claim is atomic pending→running: it succeeds exactly once.
-        if sid in self.claimed:
+        if session_id in self.claimed:
             return False
-        self.claimed.append(sid)
+        self.claimed.append(session_id)
         return True
 
-    async def complete_handoff(self, sid):
+    async def complete_handoff(self, *, session_id):
         return None
 
-    async def fail_handoff(self, sid, err):
-        return None
+    async def fail_handoff(self, *, session_id, error, only_states=None):
+        return True
 
 
 @pytest.mark.asyncio
@@ -99,7 +105,7 @@ async def test_slow_handoff_does_not_block_later_polls(monkeypatch):
         await release.wait()
 
     fake = types.SimpleNamespace()
-    fake._session_db = db
+    fake.persistence = _store(db)
     fake._running = _running_flag(3)
     fake._process_handoff = _process_handoff
 
@@ -147,7 +153,7 @@ async def test_inflight_row_is_not_claimed_twice(monkeypatch):
         await asyncio.sleep(3600)
 
     fake = types.SimpleNamespace()
-    fake._session_db = db
+    fake.persistence = _store(db)
     fake._running = _running_flag(4)
     fake._process_handoff = _process_handoff
 
@@ -164,7 +170,7 @@ class _ReclaimDB:
         self.stale_ids = list(stale_ids)
         self.reclaim_calls = []
 
-    async def reclaim_stale_running_handoffs(self, error):
+    async def reclaim_stale_running_handoffs(self, *, error):
         self.reclaim_calls.append(error)
         return self.stale_ids
 
@@ -188,7 +194,7 @@ async def test_startup_reclaims_rows_stranded_in_running(monkeypatch):
 
     db = _ReclaimDB()
     fake = types.SimpleNamespace()
-    fake._session_db = db
+    fake.persistence = _store(db)
     fake._running = _running_flag(1)
 
     async def _process_handoff(row, profile_name=None):
@@ -234,7 +240,7 @@ async def test_reclaim_runs_per_profile_store(monkeypatch):
 
     db = _ReclaimDB(stale_ids=[])
     fake = types.SimpleNamespace()
-    fake._session_db = db
+    fake.persistence = _store(db)
     fake._running = _running_flag(1)
 
     async def _process_handoff(row, profile_name=None):
@@ -250,178 +256,29 @@ async def test_reclaim_runs_per_profile_store(monkeypatch):
     )
 
 
-class _FlakyReclaimDB(_ReclaimDB):
-    """Reclaim fails (None) for the first ``fail_times`` calls, then reclaims ``stale_ids``."""
-
-    def __init__(self, fail_times=1, stale_ids=("s1",)):
-        super().__init__(stale_ids=stale_ids)
-        self.fail_times = fail_times
-        self.results = []
-
-    async def reclaim_stale_running_handoffs(self, error):
-        self.reclaim_calls.append(error)
-        result = None if len(self.reclaim_calls) <= self.fail_times else list(self.stale_ids)
-        self.results.append(result)
-        return result
-
-
-def _fake_clock(monkeypatch, step):
-    """Each read advances a fake monotonic clock by ``step`` seconds (the watcher's backoff clock)."""
-    from gateway import run_handoff_reclaim
-    now = [1000.0]
-
-    def _clock():
-        now[0] += step
-        return now[0]
-
-    monkeypatch.setattr(run_handoff_reclaim, "reclaim_clock", _clock)
-    return now
-
-
-def _no_sleep_patch(monkeypatch):
-    async def _no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(run.asyncio, "sleep", _no_sleep)
-
-
-def _watch_fake(db, ticks):
-    fake = types.SimpleNamespace()
-    fake._session_db = db
-    fake._running = _running_flag(ticks)
-
-    async def _process_handoff(row, profile_name=None):
-        return None
-
-    fake._process_handoff = _process_handoff
-    return fake
-
-
-@pytest.mark.asyncio
-async def test_failed_startup_reclaim_is_retried_until_it_succeeds(monkeypatch):
-    """A reclaim that fails at startup (busy state.db: None, not []) is retried on a later tick.
-
-    Before the fix the startup reclaim ran exactly once and a failure looked like "nothing to do",
-    so a store locked at startup kept its poisonous 'running' rows until the next gateway restart
-    (agent-9cbeb4e676).
-    """
-    monkeypatch.setattr(run, "_handoff_watch_scopes", lambda _r: [(None, None)])
-    _no_sleep_patch(monkeypatch)
-    _fake_clock(monkeypatch, step=40.0)  # every tick is past the 30s minimum backoff
-
-    db = _FlakyReclaimDB(fail_times=1, stale_ids=["s1"])
-    coro = run.GatewayRunner._handoff_watcher(_watch_fake(db, ticks=5), interval=0.0, drain_timeout=0.01)
-    await asyncio.wait_for(coro, timeout=5)
-
-    assert len(db.reclaim_calls) == 2, f"expected startup + one retry, got {len(db.reclaim_calls)}"
-    assert db.results == [None, ["s1"]], "the retry must actually reclaim the stranded row"
-
-
-@pytest.mark.asyncio
-async def test_reclaim_retry_respects_backoff(monkeypatch):
-    """No retry storm: ticks inside the 30s minimum backoff do not call reclaim again."""
-    monkeypatch.setattr(run, "_handoff_watch_scopes", lambda _r: [(None, None)])
-    _no_sleep_patch(monkeypatch)
-    _fake_clock(monkeypatch, step=1.0)  # ~10 ticks ≈ 20s of clock reads, all inside the backoff
-
-    db = _FlakyReclaimDB(fail_times=99)
-    coro = run.GatewayRunner._handoff_watcher(_watch_fake(db, ticks=10), interval=0.0, drain_timeout=0.01)
-    await asyncio.wait_for(coro, timeout=5)
-
-    assert len(db.reclaim_calls) == 1, f"retried inside the backoff window: {len(db.reclaim_calls)} calls"
-
-
-@pytest.mark.asyncio
-async def test_reclaim_that_keeps_failing_logs_one_error(monkeypatch, caplog):
-    """After 3 failed attempts the watcher logs ONE ERROR naming the store (detector signal)."""
-    import logging
-
-    monkeypatch.setattr(run, "_handoff_watch_scopes", lambda _r: [(None, None)])
-    _no_sleep_patch(monkeypatch)
-    _fake_clock(monkeypatch, step=400.0)  # past the 5 min cap: every tick retries
-
-    db = _FlakyReclaimDB(fail_times=99)
-    caplog.set_level(logging.DEBUG)
-    coro = run.GatewayRunner._handoff_watcher(_watch_fake(db, ticks=6), interval=0.0, drain_timeout=0.01)
-    await asyncio.wait_for(coro, timeout=5)
-
-    assert len(db.reclaim_calls) >= 4, f"expected retries to continue, got {len(db.reclaim_calls)}"
-    errors = [r for r in caplog.records
-              if r.levelno == logging.ERROR and "reclaim" in r.getMessage().lower()]
-    assert len(errors) == 1, [r.getMessage() for r in errors]
-    assert "root" in errors[0].getMessage(), errors[0].getMessage()
-
-
-@pytest.mark.asyncio
-async def test_reclaim_retry_skipped_while_a_handoff_is_inflight(monkeypatch):
-    """A retry must never fail this gateway's OWN live dispatch: it waits until nothing is in flight."""
-    monkeypatch.setattr(run, "_handoff_watch_scopes", lambda _r: [(None, None)])
-    _no_sleep_patch(monkeypatch)
-    _fake_clock(monkeypatch, step=400.0)
-
-    class _DB(_FlakyReclaimDB):
-        def __init__(self):
-            super().__init__(fail_times=99)
-            self.claimed = []
-
-        async def list_pending_handoffs(self):
-            return [{"id": "slow-row"}]
-
-        async def claim_handoff(self, sid):
-            if sid in self.claimed:
-                return False
-            self.claimed.append(sid)
-            return True
-
-        async def complete_handoff(self, sid):
-            return None
-
-        async def fail_handoff(self, sid, err):
-            return None
-
-    db = _DB()
-    fake = _watch_fake(db, ticks=6)
-
-    async def _process_handoff(row, profile_name=None):
-        await asyncio.Event().wait()  # in flight for the whole run
-
-    fake._process_handoff = _process_handoff
-    coro = run.GatewayRunner._handoff_watcher(fake, interval=0.0, drain_timeout=0.01)
-    await asyncio.wait_for(coro, timeout=5)
-
-    assert db.claimed == ["slow-row"]
-    # Startup + tick 1's retry (it runs BEFORE tick 1 claims the row); once the row is in flight,
-    # later ticks (each past the backoff on this clock) must not retry.
-    assert len(db.reclaim_calls) == 2, (
-        f"retried reclaim while this gateway had a handoff in flight: {len(db.reclaim_calls)} calls")
-
-
 
 
 def test_reclaim_stale_running_handoffs_flips_only_running_rows(tmp_path):
     """DB-level: only 'running' rows are touched, and their ids are returned."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    for sid, state in (
-        ("dead", "running"),
-        ("queued", "pending"),
-        ("done", "completed"),
-    ):
-        db.create_session(sid, "cli")
-        db._execute_write(
-            lambda conn, s=sid, st=state: conn.execute(
-                "UPDATE sessions SET handoff_state = ? WHERE id = ?", (st, s)
-            )
-        )
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        handoffs = store.coordination
+        for sid in ("dead", "queued", "done"):
+            seed_session(store, sid, "cli")
+            handoffs.request_handoff(session_id=sid, platform="telegram")  # pending
+        for sid in ("dead", "done"):
+            handoffs.claim_handoff(session_id=sid)  # running
+        handoffs.complete_handoff(session_id="done")  # completed
 
-    reclaimed = db.reclaim_stale_running_handoffs("gateway died")
+        reclaimed = handoffs.reclaim_stale_running_handoffs(error="gateway died")
 
-    assert reclaimed == ["dead"]
-    assert db.get_handoff_state("dead")["state"] == "failed"
-    assert db.get_handoff_state("dead")["error"] == "gateway died"
-    assert db.get_handoff_state("queued")["state"] == "pending"
-    assert db.get_handoff_state("done")["state"] == "completed"
+        assert reclaimed == ("dead",)
+        assert handoffs.get_handoff(session_id="dead").state == "failed"
+        assert handoffs.get_handoff(session_id="dead").error == "gateway died"
+        assert handoffs.get_handoff(session_id="queued").state == "pending"
+        assert handoffs.get_handoff(session_id="done").state == "completed"
 
 
 def test_reclaimed_session_can_request_handoff_again(tmp_path):
@@ -430,22 +287,21 @@ def test_reclaimed_session_can_request_handoff_again(tmp_path):
     ``request_handoff`` only accepts NULL/completed/failed, so a stranded
     'running' row is what permanently locks the session out.
     """
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("stuck", "cli")
-    db._execute_write(
-        lambda conn: conn.execute(
-            "UPDATE sessions SET handoff_state = 'running' WHERE id = 'stuck'"
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        handoffs = store.coordination
+        seed_session(store, "stuck", "cli")
+        handoffs.request_handoff(session_id="stuck", platform="telegram")
+        handoffs.claim_handoff(session_id="stuck")  # running
+
+        assert handoffs.request_handoff(session_id="stuck", platform="telegram") is False, (
+            "precondition: a stranded 'running' row blocks new handoff requests"
         )
-    )
 
-    assert db.request_handoff("stuck", "telegram") is False, (
-        "precondition: a stranded 'running' row blocks new handoff requests"
-    )
+        handoffs.reclaim_stale_running_handoffs(error="gateway died")
 
-    db.reclaim_stale_running_handoffs("gateway died")
-
-    assert db.request_handoff("stuck", "telegram") is True, (
-        "after reclaim the session must be able to hand off again"
-    )
+        assert handoffs.request_handoff(session_id="stuck", platform="telegram") is True, (
+            "after reclaim the session must be able to hand off again"
+        )

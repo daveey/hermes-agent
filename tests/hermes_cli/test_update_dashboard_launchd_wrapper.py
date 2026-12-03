@@ -290,7 +290,7 @@ def _run_launcher_child_update(monkeypatch, successor_after, *, fence_owner=None
          patch("hermes_cli.dashboard_procs._posix_descendants", return_value={}), \
          patch("hermes_cli.dashboard_procs._hermes_home_for_pid", return_value=None), \
          patch("hermes_cli.dashboard_procs._launcher_children", side_effect=_children, create=True), \
-         patch("hermes_cli.update_gateway_fence.ancestor_fence_owner", return_value=fence_owner), \
+         patch("hermes_cli.dashboard_procs._ancestor_fence_owner", return_value=fence_owner), \
          patch("os.kill", side_effect=_fake_kill), \
          patch("time.monotonic", side_effect=clock.monotonic), \
          patch("time.sleep", side_effect=clock.sleep):
@@ -432,7 +432,7 @@ def test_surviving_wrapper_shell_under_the_old_launcher_is_not_a_successor(monke
     waits = {tuple(_TAIL): [_BACKEND_PID]}
     common = (patch("subprocess.run", side_effect=_ps),
               patch.object(main_dashboard, "_dashboard_cmdline_for_pid", side_effect=argv.get),
-              patch("hermes_cli.update_gateway_fence.ancestor_fence_owner", return_value=None),
+              patch("hermes_cli.dashboard_procs._ancestor_fence_owner", return_value=None),
               patch("time.monotonic", side_effect=clock.monotonic),
               patch("time.sleep", side_effect=clock.sleep))
     with common[0], common[1], common[2], common[3], common[4]:

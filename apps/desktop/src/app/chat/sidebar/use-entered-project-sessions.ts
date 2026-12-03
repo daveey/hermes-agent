@@ -11,12 +11,10 @@ export function useEnteredProjectSessions(
   projectId: string | undefined,
   ready: boolean,
   treeRevision: readonly SidebarProjectTree[],
-  scope: string,
-  options?: { supersedable: false }
+  scope: string
 ) {
   const [project, setProject] = useState<SidebarProjectTree | null>(null)
   const [failed, setFailed] = useState(false)
-  const supersedable = options?.supersedable
   const [loading, setLoading] = useState(false)
   const [retryToken, setRetryToken] = useState(0)
 
@@ -42,11 +40,7 @@ export function useEnteredProjectSessions(
     }
 
     setLoading(true)
-    const request =
-      supersedable === false
-        ? fetchProjectSessions(projectId, { supersedable: false })
-        : fetchProjectSessions(projectId)
-    void request
+    void fetchProjectSessions(projectId)
       .then(next => {
         if (!cancelled) {
           // An unchanged answer keeps its reference, so the lanes don't rebuild.
@@ -67,14 +61,9 @@ export function useEnteredProjectSessions(
     return () => {
       cancelled = true
     }
-  }, [projectId, ready, enteredNode, scope, retryToken, supersedable])
+  }, [projectId, ready, enteredNode, scope, retryToken])
 
   // A background refetch keeps painting the rows it has; only a drill-in with
   // nothing loaded yet reports loading (the sidebar shows skeletons for it).
-  return {
-    project,
-    failed,
-    loading: loading && !project,
-    retry: () => setRetryToken(token => token + 1)
-  }
+  return { project, failed, loading: loading && !project, retry: () => setRetryToken(token => token + 1) }
 }

@@ -101,16 +101,12 @@ async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_
     owner = _RestartingOwner()
     monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
 
-    # The worker waits for the next owner without reading anything from the restarting one. An
-    # owner refusing it from the wait is alive and still runs the turn, so the worker outlasts
-    # OWNER_WAIT_S and gives up only past the wait's own cap, as an owner restart (exit 76, requeued
-    # uncounted) rather than a failure.
-    monkeypatch.setenv("HERMES_RESTART_AFTER_TURN_TIMEOUT", "1800")
-    with pytest.raises(kanban_worker_client.OwnerRestartLost, match="owner silent"):
+    # The worker waits for the next owner without reading anything from the restarting one, and an
+    # owner that never comes back still fails it at OWNER_WAIT_S (which ends the turn it held).
+    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
         await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
     assert owner.receipts_in_wait == 0
     assert owner.dials > 2
-    assert clock[0] >= 1800 + kanban_worker_client.OWNER_WAIT_S - 20
 
 
 class _Attached(Exception):
@@ -128,14 +124,16 @@ def _owner_rig(tmp_path, monkeypatch, *, old_owner=False):
     from gateway.runtime_bootstrap import TicketStore
     from hermes_cli import web_server as web
     from hermes_cli import web_server_chat
+    from persistence_assembly import profile_scope
 
     profile = str(tmp_path)
     tickets = TicketStore("owner", [profile])
     control = GatewayControlServer(tmp_path)
     control.ticket_store = tickets
     runner = SimpleNamespace(_draining=False, _running=True, session_runtime_descriptor={"state": "ready"},
-                             session_authority=SimpleNamespace(db=SimpleNamespace(db_path=tmp_path / "state.db"),
-                                                               profile_id=profile, runner=None),
+                             session_authority=SimpleNamespace(
+                                 persistence=SimpleNamespace(scope=profile_scope(home=tmp_path)),
+                                 profile_id=profile, runner=None),
                              session_ticket_store=tickets)
     endpoint = gateway_runtime.GatewayEndpoint(profile, "owner", 1, 1, "http://127.0.0.1:1", "none", frozenset())
     monkeypatch.setattr(gateway_runtime, "ensure_gateway_runtime",

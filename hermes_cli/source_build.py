@@ -16,9 +16,6 @@ def source_product_current(project_root: Path, product: str, out: Path) -> bool:
     if installed is None or installed.binary is None:
         return False  # Only PM's Node may run the receipt reader; never the user's PATH copy.
     node, env = str(installed.binary), env_for("node")
-    # [daveey] freshness.mjs runs its CLI only when argv[1] is its real path (isMain), so a
-    # checkout reached through a symlink (/var vs /private/var) would print nothing: read "stale".
-    project_root = Path(project_root).resolve()
     try:
         result = subprocess.run(
             [node, str(project_root / "scripts/build/freshness.mjs"),
@@ -210,7 +207,9 @@ def _headless_linux() -> bool:
 
 
 def desktop_build_opted_out(args=None) -> bool:
-    """True when Electron Desktop builds are disabled via CLI, env, config, or headless Linux hub defaults."""
+    """True when ``hermes update`` must not build the Electron Desktop app: ``--no-desktop-build``,
+    ``HERMES_UPDATE_NO_DESKTOP_BUILD``/``HERMES_NO_DESKTOP_BUILD`` (a falsy value forces builds back on), or
+    config ``desktop: false``, ``desktop.build: false`` or ``update.desktop: false`` (headless hubs/gateways)."""
     if bool(getattr(args, "no_desktop_build", False)):
         return True
     for env_key in ("HERMES_UPDATE_NO_DESKTOP_BUILD", "HERMES_NO_DESKTOP_BUILD"):
@@ -219,25 +218,18 @@ def desktop_build_opted_out(args=None) -> bool:
             return True
         if val in ("0", "false", "no", "off"):
             return False
-    explicit_desktop_cfg = None
     try:
         from hermes_cli.config import load_config
 
         cfg = load_config() or {}
-        if isinstance(cfg, dict):
-            desktop_cfg = cfg.get("desktop")
-            if desktop_cfg is False:
-                return True
-            if isinstance(desktop_cfg, dict) and "build" in desktop_cfg:
-                explicit_desktop_cfg = bool(desktop_cfg["build"])
-                if not explicit_desktop_cfg:
-                    return True
-            update_cfg = cfg.get("update")
-            if isinstance(update_cfg, dict) and update_cfg.get("desktop") is False:
-                return True
     except (ImportError, OSError, ValueError, KeyError, TypeError):
         return False
-    return False
+    if not isinstance(cfg, dict):
+        return False
+    desktop_cfg, update_cfg = cfg.get("desktop"), cfg.get("update")
+    return (desktop_cfg is False
+            or (isinstance(desktop_cfg, dict) and "build" in desktop_cfg and not desktop_cfg["build"])
+            or (isinstance(update_cfg, dict) and update_cfg.get("desktop") is False))
 
 
 def build_update_products(project_root: Path, *, desktop: bool, after_dependencies=None) -> None:
@@ -338,7 +330,7 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
     except Exception as exc:  # health: allow BLE001 -- post-commit boundary: printed as ⚠, never fails the committed update; every later update/tail re-runs it
         print(f"  ⚠ Memory provider migration skipped: {exc}")
     # Same for a gateway platform / toolset that left core (Home Assistant): every home that used
-    # it gets its catalog plugin (hermes_cli/left_core_migration.py).
+    # it gets its catalog plugin (hermes_cli/left_core_migration/).
     try:
         from hermes_cli.left_core_migration import migrate_all_homes as migrate_left_core
 
@@ -347,23 +339,6 @@ def build_update_products(project_root: Path, *, desktop: bool, after_dependenci
         print(f"  ⚠ Plugin migration skipped: {exc}")
     if failures:
         raise ProductBuildError(failures)
-
-
-# [daveey] Set by hermes-sync for updates it applies while a Desktop is open: leave the running app's
-# bundle in place (no build, no swap, no stop/relaunch). Unset = upstream behaviour.
-DEFER_DESKTOP_SWAP_ENV = "HERMES_UPDATE_DEFER_DESKTOP_SWAP"
-
-
-def _defer_desktop_swap(desktop_dir: Path) -> bool:
-    """True when the caller asked to defer the swap and a Desktop main process runs from this release tree."""
-    if os.environ.get(DEFER_DESKTOP_SWAP_ENV, "").strip().lower() not in ("1", "true", "yes"):
-        return False
-    from hermes_cli import main_desktop
-
-    try:
-        return bool(main_desktop._desktop_main_launches(desktop_dir))
-    except Exception:  # health: allow BLE001 -- unknown process table: swap as upstream does
-        return False
 
 
 def _rebuild_served_webapp(project_root: Path, publish_stage) -> None:
@@ -393,20 +368,13 @@ def _rebuild_served_webapp(project_root: Path, publish_stage) -> None:
 def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None:
     from hermes_cli.desktop_build_reuse import packaged_desktop_reusable
     from hermes_cli.main_desktop import (
-        DESKTOP_PREBUILT_APP_ENV, _packaged_desktop_current_for_head, _refresh_installed_desktop_apps,
-        build_prepared_desktop, install_prebuilt_desktop_app)
+        _packaged_desktop_current_for_head, _refresh_installed_desktop_apps, build_prepared_desktop)
 
     desktop_dir = project_root / "apps/desktop"
     if _packaged_desktop_current_for_head(desktop_dir, project_root):
         print("  ✓ Desktop app is up to date")
     elif built_from := packaged_desktop_reusable(desktop_dir, project_root, env):
         print(f"  ✓ Desktop app is up to date: no desktop build input changed since {built_from[:12]}")
-    elif _defer_desktop_swap(desktop_dir):
-        # [daveey] The swap would stop the running Desktop (UI relaunch) under the user. hermes-sync
-        # swaps the bundle on the next quit or while the user is away (t_01a1825a82e472f6).
-        print("  ⓘ Desktop app swap deferred: the desktop app is running (HERMES_UPDATE_DEFER_DESKTOP_SWAP); "
-              "the rebuilt app is installed after it quits")
-        return
     else:
         publish_stage("Building the desktop app")
         # The desktop build mutates checkout-scoped node_modules and
@@ -419,15 +387,10 @@ def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None
         build_lock = DesktopBuildLock(project_root)
         build_lock.acquire(wait=True)
         try:
-            # [daveey] A bundle prebuilt from this HEAD (hermes-sync's background stage) is swapped
-            # in instead of packing; any mismatch falls through to the normal build.
-            prebuilt = os.environ.get(DESKTOP_PREBUILT_APP_ENV, "").strip()
-            if not (prebuilt and install_prebuilt_desktop_app(
-                    desktop_dir, project_root, Path(prebuilt).expanduser())):
-                build_prepared_desktop(
-                    desktop_dir, source_mode=False,
-                    pnpm=shutil.which("pnpm", path=env["PATH"]), env=env, icons=project_root,
-                )
+            build_prepared_desktop(
+                desktop_dir, source_mode=False,
+                pnpm=shutil.which("pnpm", path=env["PATH"]), env=env, icons=project_root,
+            )
         finally:
             build_lock.release()
     # A current release/ can still sit beside a stale installed copy (an earlier

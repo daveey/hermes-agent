@@ -85,7 +85,7 @@ def _job_doc_header(job_name: str, job_id: str, now_iso: str, mode: str) -> str:
         f"# Cron Job: {job_name}\n\n"
         f"**Job ID:** {job_id}\n"
         f"**Run Time:** {now_iso}\n"
-        f"**Mode:** {mode}\n**Runner:** {_script.cron_runner_label()}\n"  # [daveey] which host ran it
+        f"**Mode:** {mode}\n"
     )
 
 
@@ -338,7 +338,7 @@ def _build_job_prompt(
             prerun_script if prerun_script is not None
             else _script._run_job_script(
                 script_path, workdir=_sched._resolve_job_workdir(job, str(job.get("id") or "")),
-                interpreter=job.get("interpreter"), job_id=str(job.get("id") or "") or None))
+                interpreter=job.get("interpreter")))
         if success and not script_output:
             return None  # no output → nothing to report, skip the AI call
         heading, intro = (
@@ -406,7 +406,7 @@ def _scan_assembled_cron_prompt(
     payload bypassed every gate. See #3968.
     """
     from tools.cronjob_tools import _scan_cron_prompt
-    from tools.cronjob_prompt_scan import _scan_cron_skill_assembled
+    from cron.prompt_scan import _scan_cron_skill_assembled
     if has_skills or has_injected_data:
         # The cleaned (sanitized) prompt is what actually runs.
         assembled, scan_error = _scan_cron_skill_assembled(assembled)

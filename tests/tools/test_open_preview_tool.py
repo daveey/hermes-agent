@@ -5,7 +5,6 @@ import json
 import pytest
 
 from tools import desktop_ui, open_preview_tool as op
-from tui_gateway import server_requests
 
 
 @pytest.fixture(autouse=True)
@@ -18,28 +17,27 @@ def _reset_emitter():
 
 
 
-def test_emitter_failure_is_reported(monkeypatch):
-    def _boom(*_a, **_kw):
+def test_emitter_failure_is_reported():
+    def _boom(*_a):
         raise RuntimeError("no window")
 
-    monkeypatch.setattr(server_requests, "send", _boom)
+    desktop_ui.set_emitter(_boom)
     assert "no window" in json.loads(op.open_preview_tool("https://x.example"))["error"]
 
 
-def _capture_emits(monkeypatch):
+def _capture_emits():
     emitted: list = []
 
-    def _send(event, _sid, payload, **kwargs):
+    def _emit(_sid, event, payload):
         emitted.append((event, payload))
-        return {"value": json.dumps({"success": True, **payload})}
 
-    monkeypatch.setattr(server_requests, "send", _send)
+    desktop_ui.set_emitter(_emit)
     return emitted
 
 
-def test_existing_directory_is_an_error_not_success(tmp_path, monkeypatch):
+def test_existing_directory_is_an_error_not_success(tmp_path):
     """#95853: a directory must not report success while opening nothing."""
-    emitted = _capture_emits(monkeypatch)
+    emitted = _capture_emits()
     folder = tmp_path / "Active"
     folder.mkdir()
 
@@ -51,8 +49,8 @@ def test_existing_directory_is_an_error_not_success(tmp_path, monkeypatch):
     assert emitted == []
 
 
-def test_existing_file_still_opens(tmp_path, monkeypatch):
-    emitted = _capture_emits(monkeypatch)
+def test_existing_file_still_opens(tmp_path):
+    emitted = _capture_emits()
     path = tmp_path / "notes.md"
     path.write_text("hi", encoding="utf-8")
 
@@ -63,16 +61,16 @@ def test_existing_file_still_opens(tmp_path, monkeypatch):
     assert emitted == [("preview.open", {"url": str(path), "label": ""})]
 
 
-def test_https_url_is_not_treated_as_a_directory(monkeypatch):
-    emitted = _capture_emits(monkeypatch)
+def test_https_url_is_not_treated_as_a_directory():
+    emitted = _capture_emits()
     result = json.loads(op.open_preview_tool("https://example.com/docs"))
 
     assert result["success"] is True
     assert emitted[0][0] == "preview.open"
 
 
-def test_file_uri_directory_is_an_error(tmp_path, monkeypatch):
-    emitted = _capture_emits(monkeypatch)
+def test_file_uri_directory_is_an_error(tmp_path):
+    emitted = _capture_emits()
     folder = tmp_path / "docs"
     folder.mkdir()
     uri = folder.resolve().as_uri()
@@ -84,9 +82,9 @@ def test_file_uri_directory_is_an_error(tmp_path, monkeypatch):
     assert emitted == []
 
 
-def test_missing_path_still_emits(tmp_path, monkeypatch):
+def test_missing_path_still_emits(tmp_path):
     """Reject only existing directories — a missing path is the renderer's call."""
-    emitted = _capture_emits(monkeypatch)
+    emitted = _capture_emits()
     missing = tmp_path / "no-such-folder"
 
     result = json.loads(op.open_preview_tool(str(missing)))

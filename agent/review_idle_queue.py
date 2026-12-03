@@ -69,21 +69,6 @@ class _PendingReview:
     # Other review-shaped work under the same idle rules (a plugin session fork): run this instead
     # of the agent's review spawn. ``kwargs["task_cfg"]`` still drives the age-out.
     dispatch: Optional[Callable[[], None]] = None
-    work: Any = None  # dispatch custody, reserved atomically with the pop (never held while merely queued)
-    drain: Any = None  # independent custody from enqueue through dispatch/cleanup
-
-    def close_drain(self) -> None:
-        if self.drain is not None:
-            self.drain.close()
-            self.drain = None
-
-    def finish(self) -> None:
-        try:
-            work, self.work = self.work, None
-            if work is not None:
-                work.release()
-        finally:
-            self.close_drain()
 
 
 class ReviewIdleQueue:
@@ -99,7 +84,6 @@ class ReviewIdleQueue:
         # Test seams — replaced by unit tests, never in production.
         self._now: Callable[[], float] = time.monotonic
         self._server_idle: Callable[[], bool] = _managed_server_idle
-        self._update_held: Callable[[], bool] = _update_admission_held
 
     def note_turn_started(self) -> None:
         with self._lock:
@@ -117,26 +101,12 @@ class ReviewIdleQueue:
                 dispatch: Optional[Callable[[], None]] = None) -> None:
         """Add (or replace — newest snapshot wins) a session's pending review, keeping the ORIGINAL
         enqueue time on coalesce so a busy session cannot push its age-out forever."""
-        from hermes_cli.worker_drain_fence import admit
-
-        lease = admit('background_review.queued')
-        item = _PendingReview(agent, session_key, kwargs, self._now(),
-                              contextvars.copy_context(), dispatch, drain=lease)
-        try:
-            with self._lock:
-                existing = self._pending.get(session_key)
-                if existing is not None:
-                    item.enqueued_at = existing.enqueued_at
-                self._pending[session_key] = item
-                if existing is not None:
-                    existing.close_drain()  # successor already owns independent custody
-            self._ensure_thread()
-        except BaseException:
-            with self._lock:
-                if self._pending.get(session_key) is item:
-                    del self._pending[session_key]
-                    item.close_drain()
-            raise
+        with self._lock:
+            existing = self._pending.get(session_key)
+            enqueued_at = existing.enqueued_at if existing is not None else self._now()
+            self._pending[session_key] = _PendingReview(
+                agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), dispatch)
+        self._ensure_thread()
         self._wake.set()
         logger.info("Background review deferred (session=%s, queued=%d)", session_key[-12:], len(self._pending))
 
@@ -151,7 +121,6 @@ class ReviewIdleQueue:
             item = self._pending.get(session_key)
             if item is not None and item.dispatch is dispatch:
                 del self._pending[session_key]
-                item.close_drain()
 
     def _ensure_thread(self) -> None:
         with self._lock:
@@ -176,13 +145,6 @@ class ReviewIdleQueue:
         with self._lock:
             if not self._pending:
                 return None
-        # [daveey] Under a core-update admission hold a spawned review is refused and lost
-        # (backend_retirement.begin_background_review): keep every item queued until the hold lifts.
-        if self._update_held():
-            return None
-        with self._lock:
-            if not self._pending:
-                return None
             now = self._now()
             aged = [p for p in self._pending.values()
                     if now - p.enqueued_at >= defer_max_age_s(p.kwargs.get("task_cfg"))]
@@ -194,15 +156,7 @@ class ReviewIdleQueue:
                 if not self._pending:
                     return None
                 candidate = min(self._pending.values(), key=lambda p: p.enqueued_at)
-            item = self._pending.get(candidate.session_key)
-            if item is not None:
-                # Reserve in the same critical section as the pop: a selected item is never untracked, while
-                # an empty/not-yet-idle poll (returned None above) reserves nothing.
-                from agent import local_work_agent
-                item.work = item.context.run(
-                    local_work_agent.reserve, "background_review", "agent.review_idle_queue._dispatch")
-                del self._pending[candidate.session_key]
-            return item
+            return self._pending.pop(candidate.session_key, None)
 
     def _run(self) -> None:
         while True:
@@ -220,22 +174,10 @@ class ReviewIdleQueue:
                     item.context.run(self._dispatch, item)
             except Exception:
                 logger.warning("Deferred review dispatch failed", exc_info=True)
-            finally:
-                if item is not None:
-                    item.finish()  # also covers failure to enter the saved context
             if item is None:
                 time.sleep(_POLL_INTERVAL_S)
 
     def _dispatch(self, item: _PendingReview) -> None:
-        from hermes_cli.worker_drain_fence import lease_scope
-
-        try:
-            with lease_scope(item.drain):
-                self._dispatch_held(item)
-        finally:
-            item.finish()
-
-    def _dispatch_held(self, item: _PendingReview) -> None:
         if item.dispatch is not None:
             item.dispatch()
             return
@@ -285,49 +227,6 @@ def _managed_server_idle() -> bool:
         )
     except Exception:
         return True
-
-
-def _update_admission_held() -> bool:
-    """A core-update drain holds admission on this installation root. Unreadable reads not held (fail open:
-    the spawn's own reservation still refuses under a real hold)."""
-    try:
-        from hermes_cli.admission_fence import SUPPORTED, is_held
-        from hermes_constants import get_default_hermes_root, get_hermes_home
-
-        return bool(SUPPORTED and is_held(get_default_hermes_root(home=get_hermes_home()) / "core-update"))
-    except (ImportError, OSError):
-        return False
-
-
-def requeue_update_paused_review(agent: Any, hold: Any, session_key: str, kwargs: dict[str, Any],
-                                 max_attempts: int) -> bool:
-    """[daveey] t_01a1d521213ff881: a review a core-update pause request stopped between provider calls
-    (``backend_retirement.review_stop_reason``) is queued to run again once the update's admission hold lifts,
-    whatever its runtime; out of attempts, or if the queue refuses it, it is dropped and logged (a review is
-    best-effort; the queue is in-memory, so ``review_update_carry`` also records it for the session's next turn
-    after a restart). Returns whether ``hold``
-    was such a stop (the caller then skips its other requeue rules). Never raises."""
-    from hermes_cli.backend_retirement import WIND_DOWN_UPDATE_PAUSE
-
-    if (getattr(hold, "wind_down_reason", None) != WIND_DOWN_UPDATE_PAUSE
-            or getattr(hold, "stopped_for_update", False) is not True):
-        return False  # not stopped for an update (a review whose last call finished is done, not requeued)
-    session = session_key[-12:]
-    try:
-        attempts = int(kwargs.get("_requeue_attempts", 0))
-        if attempts > max_attempts:
-            logger.info("Background review stopped for a Hermes update: dropped after %d requeues (session=%s)",
-                        max_attempts, session)
-            return True
-        from agent import review_update_carry
-        review_update_carry.record(agent, kwargs)  # first (a dispatch clears it); the update's restart loses QUEUE
-        QUEUE.enqueue(agent, session_key, dict(kwargs))
-        logger.info("Background review stopped for a Hermes update: requeued to run after the update "
-                    "(session=%s, attempt=%d)", session, attempts)
-    except Exception:  # health: allow BLE001 -- best-effort requeue on the review thread's exit; logged with traceback
-        logger.warning("Background review stopped for a Hermes update: dropped, requeue failed (session=%s)",
-                       session, exc_info=True)
-    return True
 
 
 # Module singleton — one queue per process, like the load-progress watcher.

@@ -37,8 +37,8 @@ def _ensure_directory(path: Path, *, create: bool, secure: bool, home: Path) -> 
             if not link.is_dir():
                 raise FileNotFoundError(f"Directory link is unavailable: {link}")
         if create:
-            # A live check in ensure_hermes_home can precede profile retirement.
-            # The guarded helper never recursively recreates a named home.
+            # The canonical boundary: a named home that a delete or rename moved after the
+            # caller's liveness check stays missing; default and custom homes are created as before.
             mkdir_under_hermes_home(path)
         elif not path.is_dir():
             raise FileNotFoundError(f"Required directory does not exist: {path}")

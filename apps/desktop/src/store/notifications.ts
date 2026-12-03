@@ -1,11 +1,9 @@
 import { atom } from 'nanostores'
 
 import { translateNow } from '@/i18n'
-import { errorDiagnostic, errorField } from '@/lib/error-diagnostic'
-import { isOutOfSyncRpcParams } from '@/lib/gateway-rpc'
+import { gatewayRefusalDetail, isOutOfSyncRpcParams } from '@/lib/gateway-rpc'
 import { servedByHermesCloud } from '@/lib/hermes-cloud-host'
 import { isTimeoutError } from '@/lib/with-timeout'
-import { clientUpgradeNote, hasClientUpgradeNote } from '@/store/client-upgrade-recovery'
 import { type ErrorToastCategory, recordFriction } from '@/store/desktop-metrics'
 import { requestBackendRestart, requestRoute } from '@/store/recovery-requests'
 
@@ -14,8 +12,6 @@ export type NotificationKind = 'error' | 'warning' | 'info' | 'success'
 export interface NotificationAction {
   label: string
   onClick: () => void
-  /** False for inspection/recovery actions that are not acknowledgement. */
-  dismiss?: boolean
 }
 
 export type NotificationPlacement = 'default' | 'bottom-right'
@@ -154,7 +150,7 @@ export const RECOVERY_ACTIONS = {
 }
 
 /** Structured storage failure codes the backend puts in RPC/HTTP error data
- *  (`hermes_state_errors.classify_persistence_error`). */
+ *  (`storage_errors.classify_persistence_error`). */
 const STORAGE_CODE_RE = /['"]code['"]\s*:\s*['"](storage_[a-z_]+|disk_full)['"]/i
 
 interface ErrorSummaryRule {
@@ -173,7 +169,7 @@ const ERROR_SUMMARIES: ErrorSummaryRule[] = [
     // generic length truncation so the user gets a clear "free space" toast
     // instead of a silent send or a raw errno dump.
     category: 'disk_full',
-    test: msg => isDiskFullErrorMessage(msg) || /['"]code['"]\s*:\s*['"]disk_full['"]/i.test(msg),
+    test: isDiskFullErrorMessage,
     summarize: () => translateNow('notifications.errors.diskFull'),
     action: () => RECOVERY_ACTIONS.openMaintenance()
   },
@@ -256,20 +252,18 @@ function summarizeErrorMessage(message: string, fallback: string) {
 }
 
 // The owner's refusal of an edit, restore or regenerate whose target is not a live user turn
-// (hermes_state_mutations._rewind): invalid_params on target_message_id. Its detail starts with
+// (_rewind in persistence/sqlite/authority/_mutation.py): invalid_params on target_message_id. Its detail starts with
 // `compacted:` only when compaction summarized the turn; a turn another window already undid, an
 // assistant row or an unknown id is stale for another reason. Every other invalid_params keeps the
 // generic toast.
 function staleRewindRefusal(error: unknown): 'compacted' | 'stale' | null {
-  const data = errorField(error, 'data')
+  const data = error && typeof error === 'object' ? (error as { data?: unknown }).data : undefined
 
   if (!data || typeof data !== 'object') {
     return null
   }
 
-  const detail = errorField(data, 'detail')
-  const field = errorField(data, 'field')
-  const reason = errorField(data, 'reason')
+  const { detail, field, reason } = data as { detail?: unknown; field?: unknown; reason?: unknown }
 
   if (reason !== 'invalid_params' || field !== 'target_message_id') {
     return null
@@ -282,9 +276,9 @@ function staleRewindRefusal(error: unknown): 'compacted' | 'stale' | null {
 // (gateway/session_policy_credentials.py): `data.reason` on an RPC error, or the bare code a deferred
 // pick's refusal event carries.
 function isLaunchCredentialsRefusal(error: unknown): boolean {
-  const data = errorField(error, 'data')
+  const data = error && typeof error === 'object' ? (error as { data?: { reason?: unknown } }).data : undefined
 
-  if (errorField(data, 'reason') === 'launch_credentials_unavailable') {
+  if (data && typeof data === 'object' && data.reason === 'launch_credentials_unavailable') {
     return true
   }
 
@@ -318,20 +312,21 @@ export function readableError(
     }
   }
 
-  const diagnostic = errorDiagnostic(error, fallback)
-  const raw = diagnostic.text
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : fallback
   const unwrapped = raw.match(/Error invoking remote method '[^']+': Error: (.+)$/)?.[1] ?? raw
   const cleaned = cleanErrorText(unwrapped)
   const rawDetail = cleaned.match(/"detail"\s*:\s*"([^"]+)"/)?.[1] ?? cleaned
-  const coded = diagnostic.codes ? summarizeErrorMessage(diagnostic.codes, fallback) : undefined
-  const classified = coded && coded.category !== 'unclassified' ? coded : summarizeErrorMessage(rawDetail, fallback)
+  const classified = summarizeErrorMessage(rawDetail, fallback)
   const plain = classified.category === 'unclassified' ? objectDetailMessage(rawDetail) : undefined
   const detail = plain ?? rawDetail
   const summary = plain ? summarizeErrorMessage(plain, fallback) : classified
 
+  // A refused RPC's message is only its reason code; the gateway names what blocked it in data.detail.
+  const shownDetail = detail === summary.message ? gatewayRefusalDetail(error) || undefined : detail
+
   return {
     message: summary.message,
-    detail: detail === summary.message ? undefined : detail,
+    detail: shownDetail,
     action: summary.action,
     category: summary.category
   }
@@ -389,7 +384,8 @@ function logErrorToDesktopLog(error: unknown, fallback: string): void {
   try {
     const label: string = new URLSearchParams(window.location.search).get('win') ?? 'main'
 
-    const raw: string = error instanceof Error ? (error.stack ?? error.message) : errorDiagnostic(error, fallback).text
+    const raw: string =
+      error instanceof Error ? (error.stack ?? error.message) : typeof error === 'string' ? error : fallback
 
     window.hermesDesktop?.logLine?.(`[renderer error:${label}] ${fallback}: ${raw}`)
   } catch {
@@ -405,10 +401,6 @@ export function notifyError(
   const readable = readableError(error, fallback)
   logErrorToDesktopLog(error, fallback)
 
-  if (/\bclient_upgrade_required\b/.test(errorDiagnostic(error, fallback).text)) {
-    return showNotification(clientUpgradeNote(), 'rpc_out_of_sync')
-  }
-
   const category: ErrorToastCategory =
     readable.category === 'unclassified' && isTimeoutError(error) ? 'timeout' : readable.category
 
@@ -418,7 +410,7 @@ export function notifyError(
       // A caller that can fire again for the same cause names its toast, so the repeat replaces it.
       id: options.id,
       kind: 'error',
-      title: readable.message === fallback ? undefined : fallback,
+      title: fallback,
       message: readable.message,
       detail: readable.detail
     },
@@ -427,14 +419,6 @@ export function notifyError(
 }
 
 export function dismissNotification(id: string) {
-  // A queued auto-dismiss may outlive the renderer environment (e.g. jsdom teardown).
-  // Do not run consumer callbacks against a browser that no longer exists.
-  if (typeof window === 'undefined') {
-    timers.delete(id)
-
-    return
-  }
-
   window.clearTimeout(timers.get(id))
   timers.delete(id)
   const dismissed = $notifications.get().find(item => item.id === id)
@@ -452,9 +436,4 @@ export function clearNotifications() {
     timers.delete(item.id)
     item.onDismiss?.()
   }
-}
-
-// Rehydrate a refused client's recovery affordance, not the refused mutation itself.
-if (hasClientUpgradeNote()) {
-  showNotification(clientUpgradeNote(), null)
 }

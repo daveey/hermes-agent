@@ -1,7 +1,7 @@
 import type { useSensors } from '@dnd-kit/core'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 
 import { type NewSessionSplitHandler, startNewSessionDrag } from '@/app/chat/new-session-drag'
 import { SidebarPanelLabel } from '@/app/shell/sidebar-label'
@@ -10,7 +10,7 @@ import { SidebarGroup, SidebarGroupContent } from '@/components/ui/sidebar'
 import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { flattenSessionsWithBranches, sessionActivityAt, sessionCreatedAt } from '@/lib/session-branch-tree'
+import { flattenSessionsWithBranches } from '@/lib/session-branch-tree'
 import {
   groupEntriesByRecency,
   groupEntriesByStatus,
@@ -22,30 +22,26 @@ import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import {
   $sidebarListGroupIds,
-  $sidebarOrdering,
   $sidebarShowAllSessions,
   $sidebarWorkspaceNodeOpen,
   listGroupNodeId,
   toggleWorkspaceNodeCollapsed
 } from '@/store/layout'
-import { offlineIdentity } from '@/store/offline-sessions'
 import type { AgentProfileRoute } from '@/store/profile'
 import { sessionPinId } from '@/store/session'
 import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
-import { publishSidebarSection, unpublishSidebarSection } from '@/store/sidebar-visible-order'
 
 import { SIDEBAR_FOCUS_VISIBLE, SidebarDateDivider, SidebarSectionMeta } from './chrome'
 import { GatewayProfileGroups } from './gateway-groups'
 import { mergeVisibleReorder, orderRowsWithinGroups, reorderableRowIds } from './order'
 import {
   EnteredProjectContent,
+  ProjectOverviewRow,
   type SidebarProjectTree,
   type SidebarSessionGroup,
   SidebarWorkspaceGroup,
   type SidebarWorkspaceTree
 } from './projects'
-import { overviewFilterPolicy as filter } from './projects/filtered-overview'
-import { PresentationOverviewList } from './projects/presentation-overview-list'
 import { WorkspaceAddButton } from './projects/workspace-header'
 import { ReorderableList, useSortableBindings } from './reorderable-list'
 import { SidebarSessionSkeletons } from './section-states'
@@ -55,7 +51,7 @@ import { VirtualSessionList } from './virtual-session-list'
 export const VIRTUALIZE_THRESHOLD = 25
 
 interface SidebarSectionHeaderProps {
-  label: string
+  label?: string
   open: boolean
   onToggle: () => void
   action?: React.ReactNode
@@ -76,6 +72,10 @@ function SidebarSectionHeader({
   icon,
   collapsible = true
 }: SidebarSectionHeaderProps) {
+  if (label === undefined) {
+    return null
+  }
+
   const labelBody = (
     <>
       {icon}
@@ -113,13 +113,15 @@ function SidebarSectionHeader({
 }
 
 interface SidebarSessionsSectionProps {
-  label: string
+  label?: string
   open: boolean
   onToggle: () => void
   sessions: SessionInfo[]
   activeSessionId: null | string
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
   onDeleteSession: (sessionId: string) => void
+  /** `session` is the clicked row: its `archived` flag is what the menu
+   *  showed, so it decides Archive vs Unarchive. */
   onArchiveSession: (sessionId: string, session?: SessionInfo) => void
   onBranchSession?: (sessionId: string, profile?: string) => void
   onTogglePin: (sessionId: string) => void
@@ -148,16 +150,12 @@ interface SidebarSessionsSectionProps {
   // The exclusion the previews were built with (pins, filter misses, removed
   // ids) plus how many of each project's `sessionCount` it hides — applied
   // again when a row hydrates its full lanes on "Show all".
-  projectOverviewHidden?: {
-    isHidden: (session: SessionInfo) => boolean
-    counts: Record<string, number>
-  }
+  projectOverviewHidden?: { isHidden: (session: SessionInfo) => boolean; counts: Record<string, number> }
   // True while the backend project tree is loading (overview skeleton).
   projectsLoading?: boolean
   onEnterProject?: (id: string) => void
   // The entered project's flattened content: main-checkout sessions render
   // directly (no redundant repo/branch header); only linked worktrees nest.
-  projectMemberBody?: (renderRows: (rows: SessionInfo[]) => React.ReactNode) => React.ReactNode
   projectContent?: SidebarProjectTree
   // Live git lanes (`git worktree list`) for repos in the entered project —
   // a VISUAL enhancer only (empty lanes), never session membership.
@@ -236,7 +234,6 @@ export function SidebarSessionsSection({
   projectsLoading = false,
   onEnterProject,
   projectContent,
-  projectMemberBody,
   projectRepoWorktrees,
   liveSessions,
   removedSessionIds,
@@ -271,10 +268,11 @@ export function SidebarSessionsSection({
   // Declared repos are content even before their first session: each repo header owns the action that starts
   // a session in that folder. Lanes likewise survive filtering and must still render.
   const hasProjectContent = Boolean(
-    projectMemberBody || (projectContent && (projectContent.sessionCount > 0 || projectContent.repos.length > 0))
+    projectContent && (projectContent.sessionCount > 0 || projectContent.repos.length > 0)
   )
 
-  const showEmptyState = filter.empty(forceEmptyState, hasGroupedSessions, projectOverview, hasProjectContent, sessions)
+  const showEmptyState =
+    forceEmptyState || (!hasGroupedSessions && !hasProjectOverview && !hasProjectContent && sessions.length === 0)
 
   // The flat recents/pinned list is the only place sessions reorder by hand;
   // grouped/tree views always sort by creation date and never drag.
@@ -283,16 +281,9 @@ export function SidebarSessionsSection({
   // Only Pinned arrives pre-ordered as a flat sequence. Recents keeps its
   // recency sort — the drag order is layered on per date group below, so the
   // buckets stay truthful and a reorder never costs the list its dividers.
-  // [daveey] The "created" sort key has to own the base order and the date
-  // buckets, not just re-slot rows inside buckets cut by last activity: with
-  // activity deciding the buckets, every reply in an old chat lifted it into
-  // the newest group and reshuffled the list it was supposed to hold still.
-  const ordering = useStore($sidebarOrdering)
-  const timeOf = ordering === 'created' ? sessionCreatedAt : sessionActivityAt
-
   const displayEntries = useMemo(
-    () => flattenSessionsWithBranches(sessions, { preserveOrder, timeOf }),
-    [sessions, preserveOrder, timeOf]
+    () => flattenSessionsWithBranches(sessions, { preserveOrder }),
+    [sessions, preserveOrder]
   )
 
   const renderRow = useCallback(
@@ -318,9 +309,9 @@ export function SidebarSessionsSection({
       // are distinct rows (#92454) — a bare-id key makes React misattribute
       // one twin's rendered state to the other.
       return draggable && !branchStem ? (
-        <SortableSidebarSessionRow key={offlineIdentity(session)} {...rowProps} />
+        <SortableSidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
       ) : (
-        <SidebarSessionRow key={offlineIdentity(session)} {...rowProps} />
+        <SidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
       )
     },
     [
@@ -339,7 +330,8 @@ export function SidebarSessionsSection({
 
   // Date dividers head a group the same way a repo header does, so they carry
   // the same hover-revealed "+". Only for dates: "new session in WORKING" is
-  // not a thing. The divider "+" is a drag source too: drag it onto a chat zone to create the session
+  // not a thing. The divider "+" is a drag source too (the same gesture as the
+  // nav's "New session" row): drag it onto a chat zone to create the session
   // exactly there; a sub-threshold release stays the ordinary click. The ONE
   // element here feeds both the plain and the virtualized list paths, so this
   // single wiring covers every date-divider "+" on screen.
@@ -401,10 +393,8 @@ export function SidebarSessionsSection({
   // Sessions inside repos/worktrees are date-ordered and static.
   const renderRows = useCallback(
     (items: SessionInfo[]) =>
-      flattenSessionsWithBranches(items, { timeOf }).map(({ branchStem, session }) =>
-        renderRow(session, false, branchStem)
-      ),
-    [renderRow, timeOf]
+      flattenSessionsWithBranches(items).map(({ branchStem, session }) => renderRow(session, false, branchStem)),
+    [renderRow]
   )
 
   // Limit complete groups, not sessions, so a burst and its branches stay
@@ -412,18 +402,17 @@ export function SidebarSessionsSection({
   const renderPreviewRows = useCallback(
     (items: SessionInfo[], projectId: string) => {
       const rows = groupEntriesByRecency(
-        flattenSessionsWithBranches(items, { timeOf }),
+        flattenSessionsWithBranches(items),
         undefined,
         undefined,
-        showAllSessions ? Infinity : 2,
-        timeOf
+        showAllSessions ? Infinity : 2
       ).map(row => (row.kind === 'divider' ? { ...row, key: `project:${projectId}:${row.key}` } : row))
 
       const ordered = manualOrderIds?.length ? orderRowsWithinGroups(rows, manualOrderIds) : rows
 
       return hideCollapsedGroupRows(ordered, isListGroupOpen).map(row => renderListRow(row, false))
     },
-    [isListGroupOpen, manualOrderIds, renderListRow, showAllSessions, timeOf]
+    [isListGroupOpen, manualOrderIds, renderListRow, showAllSessions]
   )
 
   // Same as `renderRows`, but with date dividers folded in — used for
@@ -431,16 +420,13 @@ export function SidebarSessionsSection({
   // chronologically, matching the flat recents list.
   const renderRowsDated = useCallback(
     (items: SessionInfo[]) => {
-      const entries = flattenSessionsWithBranches(items, { timeOf })
+      const entries = flattenSessionsWithBranches(items)
 
-      const rows =
-        grouping === 'date'
-          ? groupEntriesByRecency(entries, undefined, undefined, undefined, timeOf)
-          : toSessionRows(entries)
+      const rows = grouping === 'date' ? groupEntriesByRecency(entries) : toSessionRows(entries)
 
       return hideCollapsedGroupRows(rows, isListGroupOpen).map(row => renderListRow(row, false))
     },
-    [grouping, isListGroupOpen, renderListRow, timeOf]
+    [grouping, isListGroupOpen, renderListRow]
   )
 
   // Flat recents as list rows: grouped by recency when enabled, plain otherwise.
@@ -450,7 +436,7 @@ export function SidebarSessionsSection({
   const flatRows: SidebarListRow[] = useMemo(() => {
     const rows =
       grouping === 'date'
-        ? groupEntriesByRecency(displayEntries, undefined, undefined, undefined, timeOf)
+        ? groupEntriesByRecency(displayEntries)
         : grouping === 'status'
           ? groupEntriesByStatus(
               displayEntries,
@@ -460,7 +446,7 @@ export function SidebarSessionsSection({
           : toSessionRows(displayEntries)
 
     return manualOrderIds?.length ? orderRowsWithinGroups(rows, manualOrderIds) : rows
-  }, [grouping, displayEntries, dotStates, manualOrderIds, statusDividerLabels, timeOf])
+  }, [grouping, displayEntries, dotStates, manualOrderIds, statusDividerLabels])
 
   // Closed date/status buckets keep their divider and drop the sessions under
   // it. Same array when nothing is collapsed so the virtualizer's rows ref
@@ -473,11 +459,6 @@ export function SidebarSessionsSection({
   // wasn't looking at — the drag that landed a row in the wrong slot.
   const sortableRowIds = useMemo(() => reorderableRowIds(visibleRows), [visibleRows])
   const allSortableRowIds = useMemo(() => reorderableRowIds(flatRows), [flatRows])
-
-  // ⌘] / ⌘[ step through the sidebar in the order it's drawn: publish this
-  // section's visible rows (branches included) with an anchor for DOM order.
-  const [orderKey] = useState(() => Symbol('sidebar-section'))
-  const orderAnchorRef = useRef<HTMLSpanElement>(null)
 
   const persistSessionOrder = useCallback(
     (ids: string[]) => onReorderSessions?.(mergeVisibleReorder(allSortableRowIds, ids)),
@@ -505,51 +486,27 @@ export function SidebarSessionsSection({
     !groups?.length &&
     !projectOverview?.length &&
     !projectContent &&
-    !projectMemberBody &&
     sessions.length >= VIRTUALIZE_THRESHOLD
-
-  useEffect(() => {
-    publishSidebarSection(orderKey, {
-      anchor: orderAnchorRef.current,
-      ids: sectionOpen ? visibleRows.flatMap(row => (row.kind === 'session' ? [row.entry.session.id] : [])) : [],
-      turnIds: sectionOpen
-        ? visibleRows.flatMap(row =>
-            row.kind === 'session' && row.entry.session.message_count > 0 ? [row.entry.session.id] : []
-          )
-        : [],
-      rows: sectionOpen ? visibleRows.flatMap(row => (row.kind === 'session' ? [row.entry.session] : [])) : [],
-      virtualized: flatVirtualized
-    })
-  }, [flatVirtualized, orderKey, sectionOpen, visibleRows])
-
-  useEffect(() => () => unpublishSidebarSection(orderKey), [orderKey])
 
   // First paint into the grouped view (e.g. the app restoring the Projects tab)
   // has flat recents in `sessions` but no tree yet. Show skeletons rather than
   // flashing the flat session list until the overview/content/groups resolve. A
   // background refresh keeps the prior tree, so this only fires when empty.
   const showProjectsSkeleton =
-    projectsLoading &&
-    !hasProjectOverview &&
-    !hasProjectContent &&
-    !projectContent &&
-    !projectMemberBody &&
-    !groups?.length
+    projectsLoading && !hasProjectOverview && !hasProjectContent && !projectContent && !groups?.length
 
   let inner: React.ReactNode
 
   if (showProjectsSkeleton) {
     inner = <SidebarSessionSkeletons />
-  } else if (projectContent || projectMemberBody) {
+  } else if (projectContent) {
     // Entered a project: the back row is always present, then either the
     // (overlay-aware) content or a clean empty state — never a bare spinner or a
     // blank pane while lanes hydrate.
     inner = (
       <>
         {projectBackRow}
-        {projectMemberBody ? (
-          projectMemberBody(renderRowsDated)
-        ) : hasProjectContent && projectContent ? (
+        {hasProjectContent ? (
           <EnteredProjectContent
             liveSessions={liveSessions}
             onNewSession={onNewSessionInWorkspace}
@@ -567,21 +524,51 @@ export function SidebarSessionsSection({
   } else if (showEmptyState) {
     inner = emptyState
   } else if (projectOverview?.length) {
-    inner = (
-      <PresentationOverviewList
+    // The model is already ordered (Home leads; then the default sort groups
+    // explicit-before-auto, with a manual drag-order winning when present).
+    // Render in that order and make rows drag-to-reorder when a handler is
+    // wired — Home stays outside the sortable list, it's a fixture.
+    const home = projectOverview[0]?.isNoProject ? projectOverview[0] : undefined
+    const sortableProjects = home ? projectOverview.slice(1) : projectOverview
+    const projectsDraggable = sortableProjects.length > 1 && !!onReorderProjects
+    const Row = projectsDraggable ? SortableProjectOverviewRow : ProjectOverviewRow
+
+    const projectRow = (project: SidebarProjectTree, Component: typeof ProjectOverviewRow) => (
+      <Component
         activeProjectId={activeProjectId}
-        hidden={projectOverviewHidden}
+        hiddenSessionCount={projectOverviewHidden?.counts[project.id]}
+        isSessionHidden={projectOverviewHidden?.isHidden}
+        key={project.id}
         onEnter={onEnterProject}
         onNewSession={onNewSessionInWorkspace}
         onNewSessionSplit={onNewSessionSplit}
-        onReorder={onReorderProjects}
-        previews={projectOverviewPreviews}
-        projects={projectOverview}
-        renderPreviewRows={renderPreviewRows}
-        renderRows={renderRows}
-        sensors={dndSensors}
-        showAllSessions={showAllSessions}
+        // Keyed by project ID to match the producer: `overlayLivePreviews`
+        // writes `out[node.id]` (workspace-groups.ts). A path key made Home
+        // (path: null) and any id/path-divergent project fall back to stale
+        // preview rows instead of the live overlay.
+        previewSessions={projectOverviewPreviews?.[project.id]}
+        project={project}
+        renderRows={showAllSessions ? items => renderPreviewRows(items, project.id) : renderRows}
       />
+    )
+
+    const rows = sortableProjects.map(project => projectRow(project, Row))
+
+    inner = (
+      <>
+        {home && projectRow(home, ProjectOverviewRow)}
+        {projectsDraggable && onReorderProjects ? (
+          <ReorderableList
+            ids={sortableProjects.map(project => project.id)}
+            onReorder={onReorderProjects}
+            sensors={dndSensors}
+          >
+            {rows}
+          </ReorderableList>
+        ) : (
+          rows
+        )}
+      </>
     )
   } else if (groups?.length && groups.every(group => group.mode === 'profile' && group.profile)) {
     inner = (
@@ -649,7 +636,6 @@ export function SidebarSessionsSection({
 
   return (
     <SidebarGroup className={cn(rootClassName, DROP_TARGET_RING)} {...sessionDropTargetProps(pinned)}>
-      <span aria-hidden className="hidden" data-sidebar-order-anchor="" ref={orderAnchorRef} />
       <SidebarSectionHeader
         action={headerAction}
         collapsible={collapsible}
@@ -692,4 +678,8 @@ interface SortableSessionRowProps {
 
 function SortableSidebarSessionRow(props: SortableSessionRowProps) {
   return <SidebarSessionRow {...props} {...useSortableBindings(props.session.id)} />
+}
+
+function SortableProjectOverviewRow(props: React.ComponentProps<typeof ProjectOverviewRow>) {
+  return <ProjectOverviewRow {...props} {...useSortableBindings(props.project.id)} />
 }

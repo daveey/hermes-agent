@@ -11,15 +11,20 @@ export const ruBoot = {
       loadingSessions: 'Загрузка последних сеансов',
       retryingRemoteBackend: 'Переподключение к удалённому бэкенду Hermes…',
       startingDesktopConnection: 'Запуск подключения приложения',
-      startingHermesDesktop: 'Запуск Hermes Desktop…',
-      waitingForRemoteUpdate: 'Ожидание завершения обновления удалённого Hermes…'
+      startingHermesDesktop: 'Запуск Hermes Desktop…'
+    },
+    // Тексты запуска Webapp: вкладка браузера не называет десктопное приложение (lib/boot-copy).
+    webapp: {
+      ready: 'Hermes готов',
+      steps: {
+        startingConnection: 'Запуск подключения',
+        startingHermes: 'Запускаем Hermes…'
+      }
     },
     errors: {
       backgroundExited: 'Фоновый процесс Hermes завершён.',
       backgroundExitedDuringStartup: 'Фоновый процесс Hermes завершился при запуске.',
       backendStopped: 'Бэкенд остановлен',
-      backendUpdating: 'Обновление Hermes…',
-      backendUpdatingMessage: 'Hermes перезапускается, чтобы завершить обновление. Чаты переподключатся сами.',
       desktopBootFailed: 'Не удалось запустить приложение',
       gatewayConnectionLost: 'Соединение с шлюзом потеряно',
       gatewaySignInRequired: 'Требуется вход в шлюз',

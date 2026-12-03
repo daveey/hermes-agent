@@ -298,19 +298,17 @@ def _receipt_name(data: dict[str, Any]) -> str:
 
 def _write_rotated(data: dict[str, Any]) -> Path:
     """Use the same stdlib-only atomic writer as PM's installed facts."""
-    from hermes_constants import mkdir_under_hermes_home
-    from pm.filesystem import durable_write_bytes, lock_fd
+    from pm.filesystem import lock_fd
+    from pm.lock import _write
 
     d = _receipt_dir()
-    mkdir_under_hermes_home(d)
+    d.mkdir(parents=True, exist_ok=True)
     path = d / _receipt_name(data)
     # Concurrent completions share latest.json; serialize its replacement.
     with (d / ".pm-write.lock").open("a+b") as lock:
         lock_fd(lock.fileno(), wait=True)
-        payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        # Retirement can race any write, including the second (latest) publication.
-        durable_write_bytes(path, payload, create_parent=False)
-        durable_write_bytes(d / "latest.json", payload, create_parent=False)
+        _write(path, data)
+        _write(d / "latest.json", data)
         _rotate(d)
     return path
 

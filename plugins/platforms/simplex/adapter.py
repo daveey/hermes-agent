@@ -24,7 +24,6 @@ from typing import Any, Dict, List, Optional
 
 from urllib.parse import unquote
 
-from hermes_cli.ws_logging import ws_logger
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal, get_scoped_secret as _get_scoped_secret,
     platform_gate_env as _platform_gate_env, seed_extra_from_env as _seed_extra_from_env, send_error
@@ -163,7 +162,7 @@ class SimplexAdapter(BasePlatformAdapter):
             return False
         _warn_name_allowlist_entries()  # before the probe so a daemon-down cold boot still warns
         try:  # quick connectivity check — open and immediately close
-            async with _wsclient.connect(self.ws_url, open_timeout=10, logger=ws_logger()):
+            async with _wsclient.connect(self.ws_url, open_timeout=10):
                 pass
         except Exception as e:
             logger.error("SimpleX: cannot reach daemon at %s: %s", self.ws_url, e)
@@ -202,8 +201,7 @@ class SimplexAdapter(BasePlatformAdapter):
         while self._running:
             try:
                 logger.debug("SimpleX WS: connecting to %s", self.ws_url)
-                async with _wsclient.connect(self.ws_url, ping_interval=20, ping_timeout=20, close_timeout=10,
-                                             logger=ws_logger()) as ws:
+                async with _wsclient.connect(self.ws_url, ping_interval=20, ping_timeout=20, close_timeout=10) as ws:
                     self._ws = ws
                     backoff = WS_RETRY_DELAY_INITIAL
                     self._last_ws_activity = time.time()
@@ -665,7 +663,7 @@ async def _standalone_send(
     pconfig, chat_id: str, message: str, *,
     thread_id: Optional[str] = None, media_files: Optional[list[str]] = None, force_document: bool = False,
 ) -> dict[str, Any]:
-    """Ephemeral WebSocket send for ``tools/send_message_tool`` when the gateway runner is not in
+    """Ephemeral WebSocket send for ``gateway/outbound/send`` when the gateway runner is not in
     this process (``hermes cron``). ``thread_id``/``force_document`` are signature parity only;
     ``media_files`` is accepted but only the text body is delivered — SimpleX file transfers need
     the daemon's filesystem-backed flow, which an ephemeral connection cannot drive safely."""
@@ -681,7 +679,7 @@ async def _standalone_send(
         payload = {
             "corrId": f"{_CORR_PREFIX}snd-{int(time.time() * 1000)}",
             "cmd": _send_cmd(chat_id, [{"msgContent": {"type": "text", "text": message}}])}
-        async with _wsclient.connect(ws_url, open_timeout=10, close_timeout=5, logger=ws_logger()) as ws:
+        async with _wsclient.connect(ws_url, open_timeout=10, close_timeout=5) as ws:
             await ws.send(json.dumps(payload))
             await asyncio.sleep(0.5)  # let the daemon process the command before closing
         return {"success": True, "platform": "simplex", "chat_id": chat_id}

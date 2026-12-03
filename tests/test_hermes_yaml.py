@@ -1,7 +1,8 @@
 """Contracts for Hermes' shared YAML reader and writer."""
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
+import gc
 import io
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -108,57 +109,39 @@ def test_parallel_calls_do_not_share_parser_or_emitter_state():
     assert yaml.safe_load(yaml.safe_dump({"healthy": True})) == {"healthy": True}
 
 
-class TestParsedDocumentDiskCache:
-    """Large documents are cached on disk by content; semantics must not change."""
+@pytest.mark.parametrize("pure", [False, True])
+def test_the_loader_graph_does_not_outlive_the_parse(monkeypatch, pure):
+    """A gateway re-reads profile configs hundreds of times a minute (#159451). ruamel parks the loader on
+    ``yaml._scanner`` and makes it reference itself, so refcounting alone never frees it: the loader, the
+    document text and its libyaml buffers would survive until the next gen-2 cyclic collection. GC stays off
+    here, so a loader that is still alive after ``_load`` returns is exactly the leak."""
+    loaders = []
 
-    @staticmethod
-    def _big(extra: str = "") -> str:
-        return "# pad\n" * 4000 + "flag: yes\nname: x\n" + extra
+    class _Recording(yaml.YAML):
+        def load(self, stream):
+            try:
+                return super().load(stream)
+            finally:
+                loaders.append(weakref.ref(self._scanner))
 
-    def test_second_load_skips_the_parser_and_matches(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        doc = self._big()
-        first = yaml.safe_load(doc)
-        assert first == {"flag": True, "name": "x"}  # YAML 1.1 boolean
-        assert len(list(tmp_path.glob("*.bin"))) == 1
+    monkeypatch.setattr(yaml, "YAML", _Recording)
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(10):
+            loaders.clear()
+            assert yaml._load("key: value\n", pure=pure) == {"key": "value"}
+            assert len(loaders) == 1 and loaders[0]() is None, "the loader still pins the document text"
+    finally:
+        gc.enable()
 
-        def boom(*_a, **_k):
-            raise AssertionError("parser ran on a cache hit")
 
-        monkeypatch.setattr(yaml, "_load", boom)
-        second = yaml.safe_load(doc)
-        assert second == first and second is not first
-        second["name"] = "mutated"
-        assert yaml.safe_load(doc)["name"] == "x"
-
-    def test_changed_content_misses(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        assert yaml.safe_load(self._big())["name"] == "x"
-        assert yaml.safe_load(self._big("other: 1\n"))["other"] == 1
-
-    def test_duplicate_keys_still_rejected_and_not_cached(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        doc = self._big("name: y\n")
-        for _ in range(2):
-            with pytest.raises(Exception):
-                yaml.safe_load(doc)
-        assert not list(tmp_path.glob("*.bin"))
-
-    def test_non_marshalable_values_are_not_cached(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        out = yaml.safe_load(self._big("when: 2026-10-29\n"))
-        assert str(out["when"]) == "2026-10-29"
-        assert not list(tmp_path.glob("*.bin"))
-
-    def test_corrupt_entry_falls_back_to_parse(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        doc = self._big()
-        yaml.safe_load(doc)
-        for f in tmp_path.glob("*.bin"):
-            f.write_bytes(b"\x00garbage")
-        assert yaml.safe_load(doc)["name"] == "x"
-
-    def test_small_documents_bypass_the_cache(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(yaml, "_cache_dir", lambda: tmp_path)
-        assert yaml.safe_load("a: 1\n") == {"a": 1}
-        assert not list(tmp_path.glob("*.bin"))
+@pytest.mark.parametrize("pure", [False, True])
+def test_a_released_instance_can_load_again(pure):
+    """The release deletes the loader attributes rather than nulling them, so the lazy properties rebuild and a
+    caller that keeps its YAML instance keeps working."""
+    instance = yaml.YAML(typ="safe", pure=pure)
+    instance.version = (1, 1)
+    assert instance.load("one: 1\n") == {"one": 1}
+    yaml._release_loader(instance)
+    assert instance.load("two: 2\n") == {"two": 2}

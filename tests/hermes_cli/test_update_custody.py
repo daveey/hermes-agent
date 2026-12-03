@@ -10,7 +10,6 @@ Real git, real processes, no mocks:
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 import sys
 import textwrap
@@ -194,10 +193,10 @@ def _assert_fetch_dies_with_killed_owner(repo, tmp_path, prelude: str) -> None:
         owner.kill()
         owner.wait(timeout=10)
         for _ in range(100):
-            if _fetch_exited(fetch_pid):
+            if not Path(f"/proc/{fetch_pid}").exists() or "Z" in _state(fetch_pid):
                 break
             time.sleep(0.05)
-        assert _fetch_exited(fetch_pid), \
+        assert not Path(f"/proc/{fetch_pid}").exists() or "Z" in _state(fetch_pid), \
             "git fetch outlived its killed update owner"
     finally:
         if owner.poll() is None:
@@ -207,16 +206,10 @@ def _assert_fetch_dies_with_killed_owner(repo, tmp_path, prelude: str) -> None:
             subprocess.run(["kill", "-9", blocker_pid.read_text(encoding="utf-8-sig").strip()], capture_output=True, check=False)
 
 
-def _fetch_exited(pid: int) -> bool:
-    # Linux can expose X (dead) before the proc entry disappears, not only Z.
-    return _state(pid) in {"X", "Z"}
-
-
 def _state(pid: int) -> str:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8-sig")
-    except (FileNotFoundError, ProcessLookupError):
-        # Reaping before open gives ENOENT; after open, the stat read gives ESRCH.
+    except OSError:
         return "Z"
     return stat[stat.rfind(")") + 2:][:1]
 
@@ -403,7 +396,7 @@ def test_no_build_descendant_outlives_the_build_call(repo, tmp_path, monkeypatch
 
     late = tmp_path / "late"
     writer = f"import os, time; os.closerange(3, 4096); time.sleep(2); __import__('pathlib').Path({str(late)!r}).touch()"
-    node = _held_lock_recorder(tmp_path, "node", f"{shlex.quote(sys.executable)} -c \"{writer}\" >/dev/null 2>&1 &\nexit 1")
+    node = _held_lock_recorder(tmp_path, "node", f"{sys.executable} -c \"{writer}\" >/dev/null 2>&1 &\nexit 1")
     monkeypatch.setenv("HERMES_TEST_LOCK", os.path.realpath(ul.checkout_lock_path(repo)))
     monkeypatch.setenv("HERMES_TEST_OUT", str(tmp_path / "node.out"))
     lock = ul.UpdateLock(path=tmp_path / "marker", install_root=repo)

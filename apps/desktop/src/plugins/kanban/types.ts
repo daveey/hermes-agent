@@ -12,12 +12,7 @@ export interface KanbanTask {
   priority?: number
   tenant?: null | string
   created_at?: number
-  /** Profile that created the card (not necessarily a user-visible chat). */
-  created_by?: null | string
   latest_summary?: null | string
-  /** Canonical attention verdict from the gateway (`kanban_open_asks.needs_you`): a human is asked something now.
-   *  Absent on gateways that predate the field. */
-  needs_you?: boolean
   comment_count?: number
   link_counts?: { parents: number; children: number }
   /** N-of-M child completion, or null when the task has no children. */
@@ -39,37 +34,6 @@ export interface KanbanTask {
   /** Unblock-loop counter — how many times this task re-blocked for the same
    *  reason after a human unblock. 0/absent on legacy payloads. */
   block_recurrences?: number
-  /** Done-lane sort key (the backend orders history newest-completed-first). */
-  completed_at?: null | number
-  /** [daveey] Registry connection id of the gateway that owns this card —
-   *  stamped client-side by the merged board read (api.ts `mergeBoards`). */
-  gateway?: string
-  /** [daveey] Chat session that created the card (null from CLI/dashboard). */
-  session_id?: null | string
-  /** [daveey] Chat managing the card: its latest `tui` notify subscriber,
-   *  else `session_id`. Absent on older backends. */
-  managing_session_id?: null | string
-  /** [daveey] The owner didn't answer the live read: this card is its
-   *  hermes-hub replica copy (read-only snapshot as of `hub_synced_at`). */
-  from_hub?: boolean
-  /** [daveey] Epoch seconds the replica copy is known current for. */
-  hub_synced_at?: null | number
-  /** [daveey] A shadow-mode board's card that another gateway owns, merged in
-   *  read-only from this gateway's replica; `home_gateway` names the owner. */
-  remote?: boolean
-  read_only?: boolean
-  home_gateway?: null | string
-  /** [daveey] Per-card external watch (interface.md). Absent → today's scheduled grey/yellow. */
-  external?: null | {
-    adapter?: string
-    health: string
-    job: string
-    next_due_at?: null | number
-    observed_at?: null | number
-    reason?: string
-    service: string
-    url?: null | string
-  }
 }
 
 export interface KanbanColumn {
@@ -83,11 +47,6 @@ export interface KanbanBoard {
   assignees: string[]
   latest_event_id: number
   now: number
-  /** [daveey] Gateways that failed to answer the merged read (id → message). */
-  gateway_errors?: Record<string, string>
-  /** [daveey] Gateways whose cards came from the hermes-hub replica because
-   *  their live read failed (id → epoch seconds the copy is current for). */
-  hub_gateways?: Record<string, null | number>
 }
 
 /** A structured recovery action attached to a diagnostic. */
@@ -203,8 +162,6 @@ export interface BoardMeta {
   /** First-class Project the board is scoped to (id) + resolved name. */
   project_id?: null | string
   project_name?: null | string
-  /** [daveey] Registry ids of the gateways that have this board (merged list). */
-  gateways?: string[]
 }
 
 /** POST /boards/{slug}/export — the archive the backend wrote. */

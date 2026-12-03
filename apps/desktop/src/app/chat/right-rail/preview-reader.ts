@@ -19,7 +19,7 @@ import { hostHas } from '@/lib/host-capabilities'
 import { type PreviewTab, previewTabsFor } from '@/store/preview'
 import type { PreviewOwner } from '@/store/preview-ownership'
 
-import { backgroundPreviewTabFor, resolveActivePreviewTab } from './preview-active-tab'
+import { resolveActivePreviewTab } from './preview-active-tab'
 import { nudgeOverlay } from './preview-nudge'
 
 export interface PreviewReadOptions {
@@ -129,7 +129,7 @@ export async function readActivePreview(
   sessionId?: PreviewOwner
 ): Promise<null | PreviewReadResult> {
   const tabs = previewTabsFor(sessionId)
-  const tab = backgroundPreviewTabFor(sessionId) ?? resolveActivePreviewTab(tabs)
+  const tab = resolveActivePreviewTab(tabs)
 
   if (!tab) {
     return null

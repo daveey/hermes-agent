@@ -92,17 +92,18 @@ def owner_execution_runner():
     """
     from gateway.session_contract import SessionRef
     from gateway.session_cron import current_execution, execute
-    from hermes_state_registry import acquire, release
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
     def run(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
         from cron.scheduler import _get_hermes_home
 
-        db = acquire(_get_hermes_home() / "state.db")
+        store = open_persistence(profile_scope(home=_get_hermes_home()))
         identity = uuid4().hex
         ref = SessionRef("test-profile", "cron-" + identity)
-        db.create_session(ref.session_id, source="cron")
+        seed_session(store, ref.session_id, "cron")
         authority = SimpleNamespace(
-            db=db, sessions={ref.session_id: SimpleNamespace(
+            persistence=store, sessions={ref.session_id: SimpleNamespace(
                 source=SimpleNamespace(user_id="cron-owner"))}, pending_results={})
         request_id = execution_id or identity
         row = {"admission_id": identity, "request_id": request_id,
@@ -127,7 +128,7 @@ def owner_execution_runner():
         try:
             return asyncio.run(execute_job())
         finally:
-            release(db)
+            store.close()
 
     return run
 
@@ -138,21 +139,3 @@ def cron_owner(monkeypatch):
     run = owner_execution_runner()
     monkeypatch.setattr("cron.scheduler_authority.run_canonical_job", run)
     return run
-@pytest.fixture(autouse=True)
-def _drain_shared_metrics_worker(monkeypatch):
-    """Let the fire-and-forget shared-metrics worker finish before the test is torn down.
-
-    Cron runs hand ``hermes.cron.run`` recordings to a background thread
-    (``shared_metrics_gateway._submit``) that reads config and compiles regexes. Left running it
-    races the next phase: pytest's per-phase ``catch_warnings`` setup compiles filter regexes, and
-    ``re._compile`` evicting its cache while another thread inserts raises "dictionary changed
-    size during iteration" (a teardown ERROR, then "previous item was not torn down properly" on
-    the next test). Requesting ``monkeypatch`` makes this fixture tear down first, so the worker
-    drains while the test's patched home/env are still in place. The worker is FIFO, so the drain
-    marker returns once every earlier recording is done; the timeout only bounds a hung worker.
-    """
-    yield
-    from hermes_cli.observability import shared_metrics_gateway as smg
-
-    if smg._executor is not None:
-        smg.drain(timeout=120.0)

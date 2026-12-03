@@ -2,20 +2,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { atom } from 'nanostores'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { activeGateway } from '@/store/gateway'
-import { $offlineSessions, _resetOfflineSessionsForTests } from '@/store/offline-sessions'
 import { refreshProjectTree } from '@/store/projects'
-import { makeSessionInfo } from '@/test/session-info'
+import { $shellChoice } from '@/store/shell-variant'
 
-import { RenameSessionDialog, SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
-
-const { hubRequest } = vi.hoisted(() => ({ hubRequest: vi.fn(async () => ({ id: 'queued', state: 'local' })) }))
-vi.mock('@/store/hub-sync', () => ({ hubRequest }))
+import { SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
 
 afterEach(() => {
   cleanup()
-  _resetOfflineSessionsForTests()
-  hubRequest.mockClear()
+  $shellChoice.set(null)
 })
 
 // Exercises the real SessionActionsMenu end-to-end (no DropdownMenu mock) so
@@ -43,7 +37,6 @@ vi.mock('@/i18n', () => ({
         delete: 'Delete',
         done: 'Done',
         loading: 'Loading…',
-        retry: 'Retry',
         save: 'Save'
       },
       errors: { genericFailure: 'Something went wrong' },
@@ -77,7 +70,6 @@ vi.mock('@/i18n', () => ({
           sessionActions: 'Session actions',
           unarchive: 'Unarchive',
           unpin: 'Unpin',
-          suggestingName: 'Suggesting…',
           untitledPlaceholder: 'Untitled'
         }
       },
@@ -92,9 +84,7 @@ vi.mock('@/store/gateway', () => ({ activeGateway: vi.fn(() => null) }))
 vi.mock('@/store/notifications', () => ({ notify: vi.fn(), notifyError: vi.fn() }))
 vi.mock('@/store/projects', () => ({
   $projectTree: atom<unknown[]>([]),
-  applyRenamedSessionTitle: vi.fn(),
   moveSessionToProject: vi.fn(),
-  moveToProjectTargets: vi.fn(() => []),
   projectIdForCwd: vi.fn(() => null),
   projectRootCwd: vi.fn(() => ''),
   refreshProjectTree: vi.fn(() => Promise.resolve())
@@ -107,9 +97,8 @@ vi.mock('@/store/session', () => ({
   $selectedStoredSessionId: atom<null | string>(null),
   $sessions: atom<unknown[]>([]),
   $unreadFinishedSessionIds: atom<string[]>([]),
-  applySessionTitle: vi.fn(),
   markSessionRead: vi.fn(),
-  sessionMatchesStoredId: vi.fn((row: { id: string }, id: string) => row.id === id),
+  sessionMatchesStoredId: vi.fn(() => false),
   sessionPinId: vi.fn((s: { id: string }) => s.id),
   setSessions: vi.fn()
 }))
@@ -127,6 +116,7 @@ vi.mock('@/store/windows', () => ({
   canOpenSessionInTerminal: () => false,
   canOpenSessionWindow: () => false,
   isBrowserWindow: () => false,
+  isHudWindow: () => false,
   isSecondaryWindow: () => false,
   openSessionInNewWindow: vi.fn(),
   openSessionInTerminal: vi.fn()
@@ -184,6 +174,27 @@ describe('SessionActionsMenu', () => {
     expect(document.activeElement).not.toBe(trigger)
   })
 
+  it('names the rename field by its dialog in the redesign, and leaves classic as it was', async () => {
+    const openRename = async () => {
+      const trigger = screen.getByRole('button', { name: 'Session actions' })
+      fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+      fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+      fireEvent.click(trigger)
+      fireEvent.click(await screen.findByRole('menuitem', { name: /rename/i }))
+
+      return within(await screen.findByRole('dialog')).getByRole('textbox')
+    }
+
+    const { unmount } = renderMenu()
+    // Its placeholder ("Untitled chat") is not a name for a field holding the title.
+    expect((await openRename()).getAttribute('aria-label')).toBe('Rename session')
+    unmount()
+
+    $shellChoice.set(false)
+    renderMenu()
+    expect((await openRename()).hasAttribute('aria-label')).toBe(false)
+  })
+
   it('passes profile to renameSession when submitting from RenameSessionDialog', async () => {
     const { renameSession } = await import('@/hermes')
     vi.mocked(renameSession).mockResolvedValue({ ok: true, title: 'Prep Butler' })
@@ -214,59 +225,6 @@ describe('SessionActionsMenu', () => {
     await waitFor(() => {
       expect(renameSession).toHaveBeenCalledWith('s1', 'Prep Butler', 'personal')
     })
-  })
-
-  it('a stalled-owner rename keeps the dialog and offers a Retry of the same id, title and owner', async () => {
-    const { renameSession } = await import('@/hermes')
-    const { notifyError } = await import('@/store/notifications')
-    const stalled = new Error('503: owner_unavailable: control_timeout: the gateway that owns this profile did not answer in time; nothing was changed, retry')
-    vi.mocked(renameSession).mockReset()
-    vi.mocked(notifyError).mockClear()
-    vi.mocked(renameSession).mockRejectedValueOnce(stalled).mockResolvedValueOnce({ ok: true, title: 'Prep Butler' })
-
-    render(
-      <SessionActionsMenu profile="personal" sessionId="s1" title="My session">
-        <button aria-label="Session actions" type="button">
-          ⋮
-        </button>
-      </SessionActionsMenu>
-    )
-
-    const trigger = screen.getByRole('button', { name: 'Session actions' })
-    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
-    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
-    fireEvent.click(trigger)
-    fireEvent.click(await screen.findByRole('menuitem', { name: /rename/i }))
-    const dialog = await screen.findByRole('dialog')
-    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Prep Butler' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: /save/i }))
-
-    await waitFor(() => expect(notifyError).toHaveBeenCalledOnce())
-    const [error, , options] = vi.mocked(notifyError).mock.calls[0]
-    expect(error).toBe(stalled)
-    expect(options?.action?.label).toBe('Retry')
-    // Nothing was applied: the dialog is still open with the typed title.
-    expect(screen.getByRole('dialog')).toBeTruthy()
-
-    options!.action!.onClick()
-    await waitFor(() => expect(renameSession).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(renameSession).mock.calls).toEqual([['s1', 'Prep Butler', 'personal'], ['s1', 'Prep Butler', 'personal']])
-    expect(vi.mocked(notifyError).mock.calls.slice(1)).toEqual([])
-  })
-
-  it('a definitive rename refusal shows no Retry', async () => {
-    const { renameSession } = await import('@/hermes')
-    const { notifyError } = await import('@/store/notifications')
-    vi.mocked(renameSession).mockReset()
-    vi.mocked(notifyError).mockClear()
-    vi.mocked(renameSession).mockRejectedValueOnce(new Error('409: revision_conflict'))
-
-    render(<RenameSessionDialog currentTitle="Old" onOpenChange={() => {}} open profile="personal" sessionId="s1" />)
-    const dialog = await screen.findByRole('dialog')
-    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'New' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: /save/i }))
-    await waitFor(() => expect(notifyError).toHaveBeenCalledOnce())
-    expect(vi.mocked(notifyError).mock.calls[0][2]?.action).toBeUndefined()
   })
 
   it('confirms before deleting — cancel keeps the session, confirm deletes it', async () => {
@@ -355,6 +313,8 @@ describe('SessionActionsMenu', () => {
   })
 
   it('confirms with the Enter key and cancels with Escape', async () => {
+    // Classic opens a confirm on its action; the redesign opens a destructive one on Cancel (below).
+    $shellChoice.set(false)
     const onDelete = vi.fn()
     render(
       <SessionActionsMenu onDelete={onDelete} sessionId="s1" title="My session">
@@ -394,6 +354,30 @@ describe('SessionActionsMenu', () => {
 
     expect(await screen.findByText('Session deleted')).toBeTruthy()
     expect(onDelete).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the redesign delete confirm on Cancel, so Enter keeps the session', async () => {
+    const onDelete = vi.fn()
+    render(
+      <SessionActionsMenu onDelete={onDelete} sessionId="s1" title="My session">
+        <button aria-label="Session actions" type="button">
+          ⋮
+        </button>
+      </SessionActionsMenu>
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: /delete/i }))
+
+    const cancel = await screen.findByRole('button', { name: 'Cancel' })
+    // eslint-disable-next-line no-restricted-globals -- asserting real focus requires the live document
+    await waitFor(() => expect(document.activeElement).toBe(cancel))
+    fireEvent.keyDown(cancel, { key: 'Enter' })
+
+    expect(onDelete).not.toHaveBeenCalled()
   })
 
   it('routes the same confirm guard through the context menu', async () => {
@@ -449,7 +433,8 @@ describe('SessionActionsMenu', () => {
   // background warm timer (PROJECT_TREE_WARM_MS). Opening this submenu before
   // either fires must not silently show "No other projects" forever — it must
   // pull the authoritative tree itself.
-  it('refreshes the project tree when the "Move to project" submenu opens', async () => {
+  it('refreshes the project tree when the "Move to project" submenu opens in classic', async () => {
+    $shellChoice.set(false)
     renderMenu()
 
     const trigger = screen.getByRole('button', { name: 'Session actions' })
@@ -465,67 +450,45 @@ describe('SessionActionsMenu', () => {
     await waitFor(() => expect(refreshProjectTree).toHaveBeenCalledTimes(1))
   })
 
-  it('pre-fills an AI-suggested name when opened with suggest (⌘⇧N)', async () => {
-    const request = vi.fn(async () => ({ title: 'hermes shortcuts' }))
-    vi.mocked(activeGateway).mockReturnValue({ request } as never)
+  it('shows per-agent projects and New project… in redesign Move to project submenu', async () => {
+    $shellChoice.set(true)
+    renderMenu()
 
-    render(
-      <RenameSessionDialog currentTitle="Old title" onOpenChange={vi.fn()} open profile="work" sessionId="s1" suggest />
-    )
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
 
-    await waitFor(() => expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('hermes shortcuts'))
-    expect(request).toHaveBeenCalledWith('session.title.suggest', { profile: 'work', session_key: 's1' }, 45_000)
-    vi.mocked(activeGateway).mockReturnValue(null)
-  })
-
-  it('keeps what the user typed when the suggestion lands late', async () => {
-    let resolve: (v: { title: string }) => void = () => {}
-    const request = vi.fn(() => new Promise<{ title: string }>(r => (resolve = r)))
-    vi.mocked(activeGateway).mockReturnValue({ request } as never)
-
-    render(<RenameSessionDialog currentTitle="Old" onOpenChange={vi.fn()} open sessionId="s1" suggest />)
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'my name' } })
-    resolve({ title: 'hermes shortcuts' })
-
-    await waitFor(() => expect(request).toHaveBeenCalled())
-    await new Promise(r => setTimeout(r, 10))
-    expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('my name')
-    vi.mocked(activeGateway).mockReturnValue(null)
-  })
-
-  it('does not ask for a suggestion from the row menu rename', async () => {
-    const request = vi.fn()
-    vi.mocked(activeGateway).mockReturnValue({ request } as never)
-
-    render(<RenameSessionDialog currentTitle="Old" onOpenChange={vi.fn()} open sessionId="s1" />)
-
-    expect((screen.getByRole('textbox') as HTMLInputElement).value).toBe('Old')
-    expect(request).not.toHaveBeenCalled()
-    vi.mocked(activeGateway).mockReturnValue(null)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Move to project' }))
+    expect(await screen.findByRole('menuitem', { name: 'New project…' })).toBeTruthy()
   })
 })
 
-it('carries the selected full owner through the row menu rename dialog', async () => {
-  const selectedRow = makeSessionInfo({
-    id: 'same',
-    connection_id: 'cloud',
-    profile: 'work',
-    offline_cached: true,
-    offline_gateway: 'cloud'
-  })
-
-  $offlineSessions.set([{ ...selectedRow, connection_id: 'mini', offline_gateway: 'mini' }, selectedRow])
+it('exports a remote search result using the exact owner from its row', async () => {
+  const { exportSession } = await import('@/lib/session-export')
+  const owner = { connectionId: 'remote-b', profile: 'research' }
   render(
-    <SessionContextMenu profile="work" selectedRow={selectedRow} sessionId="same" title="Old">
-      <button>Owned row</button>
-    </SessionContextMenu>
+    <SessionActionsMenu ownerRoute={owner} profile="research" sessionId="remote-only" title="Remote">
+      <button>Actions</button>
+    </SessionActionsMenu>
   )
-  fireEvent.contextMenu(screen.getByRole('button', { name: 'Owned row' }))
-  fireEvent.click(await screen.findByRole('menuitem', { name: /rename/i }))
-  const dialog = await screen.findByRole('dialog')
-  fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'New' } })
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
-  await waitFor(() =>
-    expect(hubRequest).toHaveBeenCalledWith(expect.objectContaining({ gateway: 'cloud', key: 'work/same' }))
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Actions' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Export' }))
+  expect(exportSession).toHaveBeenCalledWith('remote-only', { profile: owner, title: 'Remote' })
+})
+
+// Both classic (one-connection list) and redesign (per-agent projects, Figma 1698:99887) offer
+// "Move to project" on every agent's row.
+it.each([false, true])('offers Move to project on another owner’s row (redesign=%s)', async redesign => {
+  $shellChoice.set(redesign)
+  render(
+    <SessionActionsMenu ownerRoute={{ connectionId: 'remote-b', profile: 'research' }} sessionId="remote" title="Remote">
+      <button>Actions</button>
+    </SessionActionsMenu>
   )
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Actions' }), { key: 'Enter' })
+
+  const move = await screen.findByRole('menuitem', { name: 'Move to project' })
+
+  expect(move.getAttribute('aria-disabled')).toBeNull()
 })

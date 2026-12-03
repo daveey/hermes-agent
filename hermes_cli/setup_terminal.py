@@ -128,13 +128,13 @@ def _setup_backend_local(config: dict) -> None:
 
 
 def find_docker() -> str | None:
-    # Deferred: tools.environments.docker is heavy and this module loads on every hermes_cli.setup import.
-    from tools.environments.docker import find_docker as _find_docker
+    # Deferred: terminal_backends.docker is heavy and this module loads on every hermes_cli.setup import.
+    from terminal_backends.docker import find_docker as _find_docker
     return _find_docker()
 
 
 def _setup_backend_docker(config: dict) -> None:
-    from tools.environments.docker import docker_runtime_name
+    from terminal_backends.docker import docker_runtime_name
     _setup.print_success("Terminal backend: Docker / Podman")
     docker_exe = find_docker()
     _report_binary(docker_exe, "Docker or Podman not found in PATH!",
@@ -162,13 +162,13 @@ def _setup_backend_modal(config: dict) -> None:
     _setup.print_success("Terminal backend: Modal")
     _setup.print_info("Serverless cloud sandboxes. Each session gets its own container.")
     from tools.managed_tool_gateway import is_managed_tool_gateway_ready
-    from tools.tool_backend_helpers import normalize_modal_mode
+    from tools.tool_backend_helpers import coerce_modal_mode
     from hermes_cli import nous_subscription
     managed_modal_available = bool(
         tool_backend_helpers.managed_nous_tools_enabled()
         and nous_subscription.get_nous_subscription_features(config).nous_auth_present
         and is_managed_tool_gateway_ready("modal"))
-    modal_mode = normalize_modal_mode(_setup.cfg_get(config, "terminal", "modal_mode"))
+    modal_mode = coerce_modal_mode(_setup.cfg_get(config, "terminal", "modal_mode"))
     use_managed_modal = False
     if managed_modal_available:
         # Default to the configured mode; when unset, to "direct" only if Modal creds exist.
@@ -205,19 +205,6 @@ def _setup_backend_daytona(config: dict) -> None:
         _prompt_secret_env("    Daytona API key", "DAYTONA_API_KEY",
                            confirm_msg="    Updated" if had_key else "    Configured")
     config["terminal"].setdefault("daytona_image", _SANDBOX_IMAGE)
-
-
-def _setup_backend_kubernetes(config: dict) -> None:
-    _setup.print_success("Terminal backend: Kubernetes")
-    _setup._info("One pod per session in a namespace you choose; /workspace can be an existing claim.",
-                 "Auth: in-cluster service account, else your kubeconfig (KUBECONFIG or ~/.kube/config).")
-    _ensure_sdk("kubernetes")
-    section = config["terminal"].setdefault("kubernetes", {})
-    for key, label in (("namespace", "  Namespace"), ("image", "  Container image"), ("kubeconfig", "  Kubeconfig path"),
-                       ("context", "  Kubeconfig context"), ("workspace_pvc", "  Existing workspace PVC (blank = none)")):
-        value = _setup.prompt(label, section.get(key) or "")
-        if value:
-            section[key] = value
 
 
 def _setup_backend_vercel(config: dict) -> None:
@@ -278,12 +265,10 @@ _BUILTIN_TERMINAL_BACKENDS = [
     ("docker", "Docker/Podman - isolated container with configurable resources"),
     ("modal", "Modal - serverless cloud sandbox"), ("ssh", "SSH - run on a remote machine"),
     ("daytona", "Daytona - persistent cloud development environment"),
-    ("vercel_sandbox", "Vercel Sandbox - cloud microVM with snapshot filesystem persistence"),
-    ("kubernetes", "Kubernetes - per-session pod on a cluster")]
+    ("vercel_sandbox", "Vercel Sandbox - cloud microVM with snapshot filesystem persistence")]
 _TERMINAL_BACKEND_SETUP = {
     "local": _setup_backend_local, "docker": _setup_backend_docker, "modal": _setup_backend_modal,
-    "daytona": _setup_backend_daytona, "vercel_sandbox": _setup_backend_vercel, "ssh": _setup_backend_ssh,
-    "kubernetes": _setup_backend_kubernetes}
+    "daytona": _setup_backend_daytona, "vercel_sandbox": _setup_backend_vercel, "ssh": _setup_backend_ssh}
 # Backend -> env var mirrored from config after setup (config.yaml is the source of truth, but
 # terminal_tool reads these from .env).
 _BACKEND_ENV_MIRROR = {"modal": ("TERMINAL_MODAL_MODE", "modal_mode", "auto"),

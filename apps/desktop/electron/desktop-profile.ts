@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { PROFILE_ID_ARG_RE } from '../../shared/src/profile-id'
+
 import { LOCAL_CONNECTION_ID } from './connection-registry'
 import { profileNameFromDeleteRequest } from './profile-delete-routing'
 import { profileRenameFromRequest, type ProfileRenameRequest } from './profile-rename-routing'
@@ -24,7 +26,7 @@ export interface MissingLocalProfileCheck {
   profileExists: (profile: string) => boolean
 }
 
-export const DESKTOP_PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export const DESKTOP_PROFILE_NAME_RE = PROFILE_ID_ARG_RE
 
 export function requireDesktopProfileRoute(value: unknown): DesktopProfileRoute {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -86,12 +88,11 @@ export function resolveDesktopWindowLaunch(
 export function resolveDesktopConnectionRequest(
   profile: unknown,
   source: WindowConnectionRoute | null,
-  primaryProfile: string,
-  inheritsPrimary = false
+  primaryProfile: string
 ): DesktopProfileRoute {
   const requested = typeof profile === 'string' ? profile.trim() : ''
 
-  if (source?.profile && !requested && !inheritsPrimary) {
+  if (source?.profile && !requested) {
     return resolveDesktopWindowRoute(undefined, source, { connectionId: null, profile: primaryProfile })
   }
 
@@ -102,10 +103,9 @@ export function resolveDesktopConnectionRequest(
  *  the caller named none and its window has no route of its own. */
 export function desktopConnectionRequestInheritsPrimary(
   profile: unknown,
-  source: WindowConnectionRoute | null,
-  inheritsPrimary = false
+  source: WindowConnectionRoute | null
 ): boolean {
-  return inheritsPrimary || (!(typeof profile === 'string' && profile.trim()) && !source?.profile)
+  return !(typeof profile === 'string' && profile.trim()) && !source?.profile
 }
 
 /** The preference IPC the renderer reaches. Main owns each connection's

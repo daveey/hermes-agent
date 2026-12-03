@@ -324,8 +324,10 @@ function slowPnpm(delay) {
   writeFileSync(join(dir, 'pnpm'), ['#!/bin/sh',
     // Backgrounded and trapped like the signalled shim below: a Ctrl-C landing between the marker
     // and a foreground sleep's exec is caught by sh's own handler in the forked child, so the
-    // sleep would run its full delay and the job would outlive the signal.
-    `if [ "$1" = install ]; then trap 'kill $! 2>/dev/null; exit 130' INT; echo "$$" >> '${started}'; sleep ${delay} & wait $!; trap - INT; fi`,
+    // sleep would run its full delay and the job would outlive the signal. The sleep starts BEFORE
+    // the marker: a signal sent on seeing the marker then always finds `$!` set for the trap to kill
+    // (a background sleep ignores SIGINT, so one forked after the signal would run its full delay).
+    `if [ "$1" = install ]; then trap 'kill $! 2>/dev/null; exit 130' INT; sleep ${delay} & echo "$$" >> '${started}'; wait $!; trap - INT; fi`,
     `exec '${pnpmCommand()}' "$@"`, ''].join('\n'))
   chmodSync(join(dir, 'pnpm'), 0o755)
   json(join(dir, 'package.json'), { name: 'pnpm', version: execFileSync(pnpmCommand(), ['--version']).toString().trim() })
@@ -345,16 +347,9 @@ function background(source, env, ...args) {
   let output = ''
   child.stdout.on('data', data => { output += data })
   child.stderr.on('data', data => { output += data })
-  // Exit can precede pipe drain; snapshot only once every stdio stream has closed.
-  const exit = new Promise(done => child.on('close', (code, signal) => done({ code, signal, output })))
-  // The job's stdin may already be closed (the job is gone) when a line is written.
-  child.stdin.on('error', () => {})
+  const exit = new Promise(done => child.on('exit', (code, signal) => done({ code, signal, output })))
   return {
     exit,
-    // A line on the job's stdin, which the run passes on to pnpm.
-    input: text => child.stdin.write(text),
-    // Force output to drain only after exit, as can happen under CI scheduling.
-    pauseOutput: () => { child.stdout.pause(); child.stderr.pause() },
     kill: () => process.kill(-child.pid, 'SIGKILL'),
     // As Ctrl-Z and `fg` do: the whole job.
     stop: () => process.kill(-child.pid, 'SIGSTOP'),
@@ -550,84 +545,23 @@ test.skipIf(process.platform === 'win32').each([['failed', 'rc=1'], ['succeeded'
 // Ctrl-Z stops the whole job, pnpm with it, and once resumed pnpm went on where it stopped: by
 // then the run that broke the stopped run's lock may have installed and certified its own trees.
 // The lock watcher is not in the job, so it kills the stopped pnpm as soon as the lock is broken.
-test.skipIf(process.platform === 'win32').each([[false, false], [true, false], [false, true]])('an owner stopped during its pnpm install cannot write into the next owner\'s trees (delayed relay: %s, failed enumeration: %s)', async (delayRelay, failEnumeration) => {
+test.skipIf(process.platform === 'win32')('an owner stopped during its pnpm install cannot write into the next owner\'s trees', async () => {
   const { source, env } = fixture()
   prepareNodeDependencies({ source, workspaces: ['web'], reuse: true, env, nativeToolchain: 'first' })
   const dir = dirname(source)
   mkdirSync(join(dir, 'owner'))
   // A's pnpm: stopped (with all of A) in the middle of its work, which goes on into the tree once resumed.
-  // It waits for a line on its stdin (the job's, which the run and relay pass on), in the shell itself:
-  // a polling loop forks `sleep`, and a stop that lands between that fork and the child's exec leaves
-  // the shell in its uninterruptible vfork wait (state D, never T) behind the stopped child, so the job
-  // is stopped but the shell never shows it. A read on a pipe just restarts after the stop.
   writeFileSync(join(dir, 'owner/pnpm'), ['#!/bin/sh', 'if [ "$1" = install ]; then',
-    `  echo $$ > '${dir}/owner.started'`,
-    '  read -r _ || :',
-    `  touch '${dir}/owner.passed'`,
-    `  echo third > node_modules/.written-by-the-stopped-pnpm; touch '${dir}/relay.release'; '${pnpmCommand()}' "$@"; exit $?`,
+    `  touch '${dir}/owner.started'; sleep 2`,
+    `  echo third > node_modules/.written-by-the-stopped-pnpm; '${pnpmCommand()}' "$@"; exit $?`,
     'fi', `exec '${pnpmCommand()}' "$@"`, ''].join('\n'))
   chmodSync(join(dir, 'owner/pnpm'), 0o755)
   json(join(dir, 'owner/package.json'), { name: 'pnpm', version: execFileSync(pnpmCommand(), ['--version']).toString().trim() })
-  // Hold the relay after the real installer spawn, before its JS resumes. The installer is
-  // already runnable here; registering its pid afterwards cannot protect a stopped relay.
-  const delayed = join(dir, 'delayed-relay.cjs')
-  writeFileSync(delayed, `
-    if (${failEnumeration} && process.argv[1]?.endsWith('/node-deps-watcher.mjs')) {
-      const fs = require('node:fs');
-      const cp = require('node:child_process');
-      const readdir = fs.readdirSync;
-      const exec = cp.execFileSync;
-      fs.readdirSync = function(path, ...args) {
-        if (path === '/proc') throw new Error('injected enumeration failure');
-        return readdir(path, ...args);
-      };
-      cp.execFileSync = function(file, ...args) {
-        if (file === 'ps') throw new Error('injected enumeration failure');
-        return exec(file, ...args);
-      };
-      process.stdin.on('data', () => fs.writeFileSync(${JSON.stringify(join(dir, 'watcher.registered'))}, ''));
-      require('node:module').syncBuiltinESMExports();
-    }
-    if (process.argv[1]?.endsWith('/node-deps-relay.mjs')) {
-      const cp = require('node:child_process');
-      const original = cp.spawn;
-      cp.spawn = function(file, args, options) {
-        const child = original(file, args, options);
-        if (args[0]?.endsWith('/node-deps-watcher.mjs')) {
-          require('node:fs').writeFileSync(${JSON.stringify(join(dir, 'watcher.pid'))}, String(child.pid));
-          require('node:fs').writeFileSync(${JSON.stringify(join(dir, 'relay.pid'))}, String(process.pid));
-        }
-        if (${delayRelay} && file === ${JSON.stringify(join(dir, 'owner/pnpm'))} && args[0] === 'install') {
-          require('node:fs').writeFileSync(${JSON.stringify(join(dir, 'relay.held'))}, String(process.pid));
-          while (!require('node:fs').existsSync(${JSON.stringify(join(dir, 'relay.release'))})) {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-          }
-        }
-        return child;
-      };
-      require('node:module').syncBuiltinESMExports();
-    }
-  `)
-  const owner = background(source, { ...env, PATH: `${join(dir, 'owner')}${delimiter}${env.PATH}`,
-    NODE_OPTIONS: `--require="${delayed}"` },
+  const owner = background(source, { ...env, PATH: `${join(dir, 'owner')}${delimiter}${env.PATH}` },
     '--workspace', 'web', '--reuse', '--native-toolchain', 'third')
-  const timing = { ...lockTiming }
-  try {
-  await until(() => existsSync(join(dir, 'owner.started')) && readFileSync(join(dir, 'owner.started'), 'utf8').trim())
-  if (delayRelay) await until(() => existsSync(join(dir, 'relay.held')))
-  if (failEnumeration) await until(() => existsSync(join(dir, 'watcher.registered')))
-  const pid = name => readFileSync(join(dir, name), 'utf8').trim()
-  const state = name => spawnSync('ps', ['-o', 'pgid=,stat=', '-p', pid(name)], { encoding: 'utf8' }).stdout.trim().split(/\s+/)
-  expect(state('owner.started')[0]).toBe(state('relay.pid')[0])
-  expect(state('watcher.pid')[0]).not.toBe(state('relay.pid')[0])
+  await until(() => existsSync(join(dir, 'owner.started')))
   owner.stop()
-  // The pnpm must still be held at its gate: one already past it did its work before the stop, and
-  // then nothing below could see a stopped pnpm write into the next owner's trees.
-  const passed = join(dir, 'owner.passed')
-  await until(() => existsSync(passed) || (state('owner.started')[1]?.startsWith('T') && state('relay.pid')[1]?.startsWith('T')))
-  expect(existsSync(passed)).toBe(false)
-  expect(state('watcher.pid')[1]).not.toMatch(/^T/)
-  expect(existsSync(join(source, 'node_modules/.written-by-the-stopped-pnpm'))).toBe(false)
+  const timing = { ...lockTiming }
   Object.assign(lockTiming, { stale: 1_500 })
   try {
     prepareNodeDependencies({ source, workspaces: ['web'], reuse: true, env, nativeToolchain: 'second' })
@@ -635,9 +569,6 @@ test.skipIf(process.platform === 'win32').each([[false, false], [true, false], [
     Object.assign(lockTiming, timing)
   }
   const built = readFileSync(join(webOnly(source), 'built'), 'utf8')
-  expect(existsSync(passed)).toBe(false)
-  owner.pauseOutput()
-  owner.input('\n')
   owner.resume()
   const { code, output } = await owner.exit
   // Long enough for the stopped pnpm to have finished, had it survived.
@@ -645,25 +576,11 @@ test.skipIf(process.platform === 'win32').each([[false, false], [true, false], [
   expect(code).not.toBe(0)
   expect(output).toMatch(/this run lost the checkout lock/)
   expect(existsSync(join(source, 'node_modules/.written-by-the-stopped-pnpm'))).toBe(false)
-  const dead = name => { const status = state(name)[1]; return !status || status.startsWith('Z') }
-  await until(() => dead('owner.started') && dead('relay.pid') && dead('watcher.pid'))
   // The tree is the one the receipt certifies.
   expect(readFileSync(join(webOnly(source), 'built'), 'utf8')).toBe(built)
   expect(readFileSync(join(source, 'node_modules/.hermes-node-deps.native-toolchain'), 'utf8')).toMatch(/"second"\n$/)
   expect(readdirSync(join(source, '.cache'))).toEqual([])
   prepareNodeDependencies({ source, workspaces: ['web'], reuse: true, env, nativeToolchain: 'second', install: false })
-  } finally {
-    Object.assign(lockTiming, timing)
-    // No failed assertion can strand the gated installer or a stopped job.
-    owner.input('\n')
-    writeFileSync(join(dir, 'relay.release'), '')
-    try { owner.kill() } catch (error) { expect(error.code).toBe('ESRCH') }
-    const watcherPid = join(dir, 'watcher.pid')
-    if (existsSync(watcherPid)) {
-      try { process.kill(Number(readFileSync(watcherPid, 'utf8')), 'SIGKILL') } catch (error) { expect(error.code).toBe('ESRCH') }
-    }
-    await owner.exit
-  }
 }, 60000)
 
 // The watcher leaves the job, pnpm does not: the terminal's Ctrl-C (SIGINT to the job's process
@@ -675,13 +592,10 @@ test.skipIf(process.platform === 'win32').each([['Ctrl-C reaches the job', 'grou
     addExtraOnly(source, env)
     const dir = mkdtempSync(join(tmpdir(), 'signalled pnpm-'))
     roots.push(dir)
-    // Publish readiness only after owning the sleeper, and reap it in the trap.
-    // Otherwise a slow runner/subreaper can retain an orphaned zombie in the job
-    // after the signal was received, making the process-group exit check time out.
     writeFileSync(join(dir, 'pnpm'), ['#!/bin/sh', 'if [ "$1" = install ]; then',
-      `  trap 'echo INT >> "${dir}/got"; kill "$sleeper"; wait "$sleeper"; exit 130' INT`,
-      `  trap 'echo TERM >> "${dir}/got"; kill "$sleeper"; wait "$sleeper"; exit 143' TERM`,
-      `  sleep 30 & sleeper=$!; touch '${dir}/started'; wait "$sleeper"; exit 1`,
+      `  trap 'echo INT >> "${dir}/got"; kill $!; exit 130' INT`, `  trap 'echo TERM >> "${dir}/got"; kill $!; exit 143' TERM`,
+      // Sleep first, marker second: the test signals on seeing the marker, and the trap needs `$!`.
+      `  sleep 30 & touch '${dir}/started'; wait $!; exit 1`,
       'fi', `exec '${pnpmCommand()}' "$@"`, ''].join('\n'))
     chmodSync(join(dir, 'pnpm'), 0o755)
     json(join(dir, 'package.json'), { name: 'pnpm', version: execFileSync(pnpmCommand(), ['--version']).toString().trim() })

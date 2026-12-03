@@ -65,14 +65,12 @@ test('workspace mounts Aurora and uses HTTP/SSE operator actions, not the local 
       for await (const chunk of req) {
         chunks.push(Buffer.from(chunk))
       }
-
       call.body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
       cursor++
 
       if (call.body.action === 'archive') {
         cards = []
       }
-
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, state: snapshot() }))
 
       return
@@ -87,7 +85,6 @@ test('workspace mounts Aurora and uses HTTP/SSE operator actions, not the local 
   if (!address || typeof address === 'string') {
     throw new Error('Aurora fixture did not bind')
   }
-
   writeProviderHome(
     sandbox.hermesHome,
     provider.url,
@@ -113,7 +110,6 @@ test('workspace mounts Aurora and uses HTTP/SSE operator actions, not the local 
     for (const stream of streams) {
       stream.write(frame())
     }
-
     await expect(board.getByText('Updated over SSE')).toBeVisible()
 
     for (const action of ['release', 'unblock', 'archive']) {
@@ -132,7 +128,6 @@ test('workspace mounts Aurora and uses HTTP/SSE operator actions, not the local 
     if (app) {
       console.error(appLogTail(app))
     }
-
     throw error
   } finally {
     await app?.close()
@@ -142,7 +137,6 @@ test('workspace mounts Aurora and uses HTTP/SSE operator actions, not the local 
     for (const stream of streams) {
       stream.end()
     }
-
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
   }

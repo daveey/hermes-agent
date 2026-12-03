@@ -9,7 +9,7 @@ import pytest
 
 
 def _names(selection, disabled=None):
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
 
     return {
         row["function"]["name"]
@@ -27,11 +27,9 @@ def test_saved_opt_in_roundtrip_reaches_schema_and_board(surface, tmp_path, monk
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
-    from hermes_constants import get_hermes_home
-    from tests.tools.test_kanban_create_overlap import register_chat
-    monkeypatch.setenv("HERMES_SESSION_ID", register_chat(get_hermes_home()))
     from hermes_cli.config import load_config, save_config
-    from hermes_cli.tools_config import _apply_toolset_change, _get_platform_tools
+    from hermes_cli.tools_config import _apply_toolset_change
+    from tools.toolsets import _get_platform_tools
     from tools.registry import registry
 
     save_config({"platform_toolsets": {"cli": ["file"], "telegram": ["file"]}})
@@ -107,7 +105,7 @@ def test_selection_is_scoped_and_preserves_worker_and_deny_boundaries(legacy, tm
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     from hermes_cli.config import load_config, save_config
-    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import _get_platform_tools
     from agent.delegation_context import delegated_child_context
 
     save_config({"toolsets": ["kanban"] if legacy else [], "platform_toolsets": {"telegram": ["kanban"]}})

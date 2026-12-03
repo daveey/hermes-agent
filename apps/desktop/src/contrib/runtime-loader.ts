@@ -39,8 +39,7 @@ import { INSTALL_ORIGIN, PACKAGE_MARKER } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import { isReadFileErrorResult } from '@/lib/desktop-fs'
-import { identifyBytes } from '@/sdk/loaded-assets'
-import { beginSdkCapture, capturedSdkDependencies, installPluginSdk, sdkImportMap, sessionTasksRuntimeCurrent } from '@/sdk/runtime'
+import { installPluginSdk, sdkImportMap } from '@/sdk/runtime'
 import { notifyError } from '@/store/notifications'
 import { forgetPluginPreviewAccess } from '@/store/plugin-preview-grants'
 
@@ -54,12 +53,6 @@ import {
   type PluginKind,
   publishPlugin
 } from './plugins-store'
-import { createSessionTasksIdentity } from './session-tasks-identity'
-const sessionTasksIdentity = createSessionTasksIdentity()
-
-export function readSessionTasksLoadedIdentity() { return sessionTasksIdentity.read() }
-
-export function readSessionTasksLoadedIdentityJson(): string { return sessionTasksIdentity.readJson() }
 
 interface LoadOptions {
   /** Root-level default-enable CAP: `false` ships the plugin opt-in (inventory
@@ -78,7 +71,6 @@ interface LoadOptions {
 
 /** Live runtime plugins: id -> disposers (unload/reload support). */
 const loaded = new Map<string, (() => void)[]>()
-const invalidators = new WeakMap<(() => void)[], () => void>()
 
 /** Module evaluation deadline. A top-level `await` that never settles (a dead
  *  host, a gateway that is not up) would otherwise hang `import()` forever —
@@ -89,11 +81,7 @@ const IMPORT_TIMEOUT_MS = 10_000
 // a dynamic `import('…')`. Deliberately loose — a sentence ending in `from`, a
 // quoted example, a commented-out import all match it — so a match is honoured
 // only when it sits in CODE (see `codeRanges`), never in a string or comment.
-const importSpecifierRe = () => {
-  const gap = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)`
-
-  return new RegExp(`(from${gap}*|import${gap}*\\(${gap}*|import${gap}+)(['"])([^'"]+)\\2`, 'g')
-}
+const importSpecifierRe = () => /(from\s*|import\s*\(\s*|import\s+)(['"])([^'"]+)\2/g
 
 /** Character ranges of *source* that are code — string, template-literal and
  *  comment text excluded (template `${…}` interpolations ARE code). The
@@ -381,15 +369,8 @@ function unsupportedImports(source: string): string[] {
   return [...unsupported]
 }
 
-// Reserve an ID while provenance IO is pending. Same-file reload supersedes its
-// predecessor; another file cannot steal the first claim across the await.
-const pendingIdentities = new Map<string, { file: string | undefined }>()
-
 export function unloadRuntimePlugin(id: string): void {
-  pendingIdentities.delete(id)
   const disposers = loaded.get(id)
-
-  if (disposers) {invalidators.get(disposers)?.()}
 
   // Released BEFORE the disposers run, and each disposer in its own
   // try/catch: a disposer with its own bug must not wedge the registry
@@ -409,82 +390,12 @@ export function unloadRuntimePlugin(id: string): void {
 }
 
 /** Evaluate + register one runtime plugin. Returns its id, or null on failure. */
-function invalidateRuntimeFile(file?: string): void {
-  if (!file) {return}
-
-  for (const [id, disposers] of loaded) {
-    if ($pluginRecords.get()[id]?.file === file) {invalidators.get(disposers)?.()}
-  }
-}
-
-async function runtimeIdentity(source: string, rewritten: string, pluginId: string) {
-  const ranges = codeRanges(source)
-
-  const specifiers = [...source.matchAll(importSpecifierRe())]
-    .filter(match => inCode(ranges, match.index ?? 0)).map(match => match[3])
-
-  const dynamic = [...source.matchAll(/\bimport\b/g)].some(match =>
-    inCode(ranges, match.index ?? 0) && /^\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)\s*)*\(/.test(source.slice((match.index ?? 0) + 6)))
-
-  const supported = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
-  const dependencies = pluginId === 'session-tasks' ? await capturedSdkDependencies(specifiers) : { dependencies: [], reason: null }
-
-  try {
-    const [originalIdentity, rewrittenIdentity] = await Promise.all([identifyBytes(source), identifyBytes(rewritten)])
-    const dependencyReason = dynamic || specifiers.some(specifier => !supported.has(specifier)) ? 'UNSUPPORTED_DEPENDENCIES' : dependencies.reason
-
-    return {dependencies, originalIdentity, rewrittenIdentity, dependencyReason}
-  } catch {
-    // Diagnostic evidence is optional for loading, never optional for MATCH.
-    // Retain lengths but no fabricated digest when WebCrypto is unavailable or
-    // refuses the operation (older/non-secure renderer contexts).
-    return { dependencies, originalIdentity: {sha256:'', byteLength:new TextEncoder().encode(source).byteLength},
-      rewrittenIdentity: {sha256:'', byteLength:new TextEncoder().encode(rewritten).byteLength},
-      dependencyReason:'DIAGNOSTIC_IDENTITY_UNAVAILABLE' }
-  }
-}
-
-function reserveRuntimeIdentity(pluginId: string, options: LoadOptions) {
-  const owner = $pluginRecords.get()[pluginId]
-  const pending = pendingIdentities.get(pluginId)
-
-  if ((owner && owner.file !== options.file) || (pending && pending.file !== options.file)) {
-    throw new Error(`duplicate id "${pluginId}", already loaded from ${owner?.file ?? pending?.file ?? owner?.kind}`)
-  }
-
-  const claim = { file: options.file }
-  pendingIdentities.set(pluginId, claim)
-
-  return claim
-}
-
-function runtimePlugin(mod: { default?: HermesPlugin }, origin: string): HermesPlugin {
-  const plugin = mod.default
-
-  if (!plugin?.id || typeof plugin.register !== 'function') {
-    throw new Error(`${origin} has no valid default HermesPlugin export`)
-  }
-
-  return plugin
-}
-
-export function loadRuntimePlugin(source: string, origin: string, options: LoadOptions = {}): Promise<null | string> {
-  return evaluateRuntimePlugin(source, origin, options).then(result => result.id)
-}
-
-/** Cancellation is not a failed file: disk callers must preserve the last
- * committed inventory/handle instead of dropping a newer or disabled owner. */
-async function evaluateRuntimePlugin(
+export async function loadRuntimePlugin(
   source: string,
   origin: string,
-  options: LoadOptions = {},
-  isCurrent: () => boolean = () => true
-): Promise<{ id: null | string; cancelled?: true }> {
+  options: LoadOptions = {}
+): Promise<null | string> {
   installPluginSdk()
-
-  // A new evaluation for the owned file invalidates the old evidence before
-  // its first await, even if reading/importing the replacement later fails.
-  invalidateRuntimeFile(options.file)
 
   try {
     const unsupported = unsupportedImports(source)
@@ -496,10 +407,7 @@ async function evaluateRuntimePlugin(
       )
     }
 
-    const rewritten = rewriteSpecifiers(source)
-    const url = URL.createObjectURL(new Blob([rewritten], { type: 'text/javascript' }))
-    const sdkWasCurrent = sessionTasksRuntimeCurrent()
-    const endCapture = beginSdkCapture()
+    const url = URL.createObjectURL(new Blob([rewriteSpecifiers(source)], { type: 'text/javascript' }))
 
     let mod: { default?: HermesPlugin }
     let deadline: ReturnType<typeof setTimeout> | undefined
@@ -518,13 +426,15 @@ async function evaluateRuntimePlugin(
         })
       ])
     } finally {
-      endCapture()
       clearTimeout(deadline)
       URL.revokeObjectURL(url)
     }
 
-    if (!isCurrent()) {return {id:null, cancelled:true}}
-    const plugin = runtimePlugin(mod, origin)
+    const plugin = mod.default
+
+    if (!plugin?.id || typeof plugin.register !== 'function') {
+      throw new Error(`${origin} has no valid default HermesPlugin export`)
+    }
 
     // A disk/runtime copy of a plugin that now ships BUNDLED (e.g. a
     // standalone install of hermes-bots predating its adoption in-tree) must
@@ -545,26 +455,20 @@ async function evaluateRuntimePlugin(
         status: 'disabled'
       })
 
-      return {id:null}
+      return null
     }
 
     // Two files claiming one id (a standalone install beside a unified-package
     // copy): the FIRST loaded owns the id. Silently letting the second win
     // disposed the first's registrations and made each file's hot-reload flip
     // ownership; instead the later file errors on its own folder row.
-    const claim = reserveRuntimeIdentity(plugin.id, options)
-    let identity: Awaited<ReturnType<typeof runtimeIdentity>>
+    const owner = $pluginRecords.get()[plugin.id]
 
-    try {
-      identity = await runtimeIdentity(source, rewritten, plugin.id)
-
-      if (pendingIdentities.get(plugin.id) !== claim || !isCurrent()) {return {id:null, cancelled:true}}
-    } finally {
-      if (pendingIdentities.get(plugin.id) === claim) {pendingIdentities.delete(plugin.id)}
+    if (owner && owner.file !== options.file) {
+      throw new Error(`duplicate id "${plugin.id}", already loaded from ${owner.file ?? owner.kind}`)
     }
 
     const capabilities = declaredCapabilities(plugin)
-    const { dependencies, originalIdentity, rewrittenIdentity, dependencyReason } = identity
 
     const record = {
       id: plugin.id,
@@ -599,21 +503,15 @@ async function evaluateRuntimePlugin(
       // Registered BEFORE register() runs so a throw mid-way is disposable.
       loaded.set(plugin.id, disposers)
 
-      const activation = sessionTasksIdentity.activate({ pluginId:plugin.id, origin, path:options.file, module:mod, sourceText:{original:source, rewritten},
-        original:originalIdentity, rewritten:rewrittenIdentity, dependencies:dependencies.dependencies, dependencyReason:sdkWasCurrent ? dependencyReason : 'SDK_CHANGED', sdkCurrent:sessionTasksRuntimeCurrent })
-
-      invalidators.set(disposers, () => activation.invalidate())
-
       let result: unknown
 
       try {
-        result = activation.run(() => trackGatewayEventDisposers(
+        result = trackGatewayEventDisposers(
           dispose => disposers.push(dispose),
-          () => plugin.register(createPluginContext(plugin.id, dispose => disposers.push(dispose), capabilities, activation.bind))
-        ))
+          () => plugin.register(createPluginContext(plugin.id, dispose => disposers.push(dispose), capabilities))
+        )
       } catch (error) {
         failRegistration(error)
-        activation.invalidate('REGISTRATION_REJECTED')
 
         return
       }
@@ -623,17 +521,11 @@ async function evaluateRuntimePlugin(
       // An `async register()` that rejects would otherwise be an unhandled
       // rejection beside a row that says "loaded".
       if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-        void Promise.resolve(result).then(() => {
-          activation.settle()
-        }).catch((error: unknown) => {
+        void Promise.resolve(result).catch((error: unknown) => {
           if (loaded.get(plugin.id) === disposers) {
             failRegistration(error)
           }
-
-          activation.invalidate('REGISTRATION_REJECTED')
         })
-      } else {
-        activation.settle()
       }
     }
 
@@ -647,9 +539,8 @@ async function evaluateRuntimePlugin(
       activate()
     }
 
-    return {id:plugin.id}
+    return plugin.id
   } catch (error) {
-    if (!isCurrent()) {return {id:null, cancelled:true}}
     console.error(`[plugins] runtime load failed (${origin})`, error)
     notifyError(error, `Plugin "${origin}" failed to load`)
     publishPlugin({
@@ -663,7 +554,7 @@ async function evaluateRuntimePlugin(
       error: error instanceof Error ? error.message : String(error)
     })
 
-    return {id:null}
+    return null
   }
 }
 
@@ -680,21 +571,13 @@ async function evaluateRuntimePlugin(
 //    main): saving the file hot-reloads the plugin in place;
 //  - each root is fs-watched too (watchDirectory IPC), so new folders load +
 //    removed ones unload on the change tick; older Electron shells without
-//    watchDirectory fall back to the slow visible-tab poll;
-//  - [daveey] fs events are a hint, not the truth: on every power resume and
-//    once a minute each known plugin.js is re-read and reloaded when its bytes
-//    differ from what was loaded (refreshChangedDiskPlugins). macOS FSEvents can
-//    drop events (libuv discards the "events were dropped" notice, so fs.watch
-//    never says so), and a `git pull` into a linked checkout right after a wake
-//    left a Desktop running a stale plugin until the file was touched again.
+//    watchDirectory fall back to the slow visible-tab poll.
 // Panes land via placement adoption and STAY where the user drags them —
 // the tree treats not-yet-loaded pane ids as hidden, so boot and reload are
 // collapse -> appear, never a placeholder flash.
 // ---------------------------------------------------------------------------
 
 const DISK_POLL_MS = 5_000
-/** [daveey] Level-triggered re-check of every known plugin.js (see header). */
-export const DISK_REFRESH_MS = 60_000
 
 interface DiskRoot {
   dir: string
@@ -807,9 +690,6 @@ interface DiskPlugin {
   packageOrigin?: PackageOrigin
   /** Loaded plugin id (null while broken — kept so a fixing save reloads). */
   id: null | string
-  /** [daveey] The plugin.js text last read for this entry (loaded or not): the
-   *  refresh pass reloads only when the file on disk differs from it. */
-  loadedSource?: string
   /** Origin label (folder name) — the toast/inventory name for load errors. */
   origin: string
   /** Linked dev package only: the SOURCE `desktop/plugin.js` this copy came from. */
@@ -872,32 +752,18 @@ async function readPluginSourceText(file: string): Promise<string> {
 /** Returns false when the entry file could not be read (vanished mid-read) so
  *  the caller can reconcile/unload the registration instead of retaining a
  *  live ghost for a missing entry. */
-const diskLoads = new WeakMap<DiskPlugin, object>()
-
 async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
-  const attempt = {}
-  diskLoads.set(entry, attempt)
-  const isCurrent = () => diskLoads.get(entry) === attempt && disk.get(entry.file) === entry
   const prevId = entry.id
-  const previous = prevId ? loaded.get(prevId) : undefined
-
-  if (previous) {invalidators.get(previous)?.()}
 
   try {
     const text = await readPluginSourceText(entry.file)
 
-    if (!isCurrent()) {return true}
-
-    const result = await evaluateRuntimePlugin(text, entry.origin, {
+    const id = await loadRuntimePlugin(text, entry.origin, {
       defaultEnabled: entry.defaultEnabled,
       file: entry.file,
       packageName: entry.packageName,
       packageOrigin: entry.packageOrigin
-    }, isCurrent)
-
-    if (result.cancelled) {return true}
-    const id = result.id
-    entry.loadedSource = text
+    })
 
     // loadRuntimePlugin only disposes the NEW id, so the previous incarnation
     // is unloaded here when the file no longer yields it: a hot-edit that
@@ -920,8 +786,6 @@ async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
 
     return true
   } catch (error) {
-    if (!isCurrent()) {return true}
-
     // An oversize source is a REAL failure the user must see (the silent
     // shape was the bug: a truncated file evaluated as a syntax error, or
     // worse, as half a plugin). It is a completed read of an existing file,
@@ -1234,74 +1098,6 @@ export async function uninstallDiskPlugin(
   return { ok: true }
 }
 
-let refreshing = false
-
-/** [daveey] Re-read every known plugin.js and reload the ones whose bytes no
- *  longer match what was loaded, re-arming their watch (a rename-over or a
- *  folder swap orphans the old one). Runs on power resume and every
- *  DISK_REFRESH_MS, so a change whose fs event never arrived (dropped FSEvents
- *  around sleep/wake, a dead watch) is picked up within a minute instead of at
- *  the next save or restart. Returns the reloaded entry files. */
-export async function refreshChangedDiskPlugins(reason = 'refresh'): Promise<string[]> {
-  const desktop = window.hermesDesktop
-
-  // Never race a scan (it owns `disk` while it runs); the next tick re-checks.
-  if (!desktop || scanInFlight || refreshing || disk.size === 0) {
-    return []
-  }
-
-  refreshing = true
-  const reloaded: string[] = []
-  let rescan = false
-
-  try {
-    // Linked dev packages: let Electron re-copy changed sources first (it
-    // reloads what it touched), so the copy compared below is current.
-    if ([...disk.values()].some(record => record.sourceFile)) {
-      await resyncLinkedDiskPlugins()
-    }
-
-    for (const [file, record] of [...disk.entries()]) {
-      if (disk.get(file) !== record) {
-        continue // Retired or replaced while this pass awaited.
-      }
-
-      let text: string
-
-      try {
-        text = await readPluginSourceText(file)
-      } catch (error) {
-        // Oversize: already reported on its row at load; re-reporting it every
-        // pass would toast once a minute. Anything else: gone or unreadable,
-        // so the scan reconciles/unloads it.
-        rescan ||= !(error instanceof PluginSourceOversizeError)
-
-        continue
-      }
-
-      if (text === record.loadedSource) {
-        continue
-      }
-
-      if (await loadDiskPlugin(record)) {
-        await watchDiskPluginFile(desktop, record)
-        reloaded.push(file)
-        desktop.logLine?.(`[plugins] ${record.origin}: plugin.js changed with no watch event; reloaded (${reason})`)
-      } else {
-        rescan = true
-      }
-    }
-  } finally {
-    refreshing = false
-  }
-
-  if (rescan) {
-    void scanDiskPlugins()
-  }
-
-  return reloaded
-}
-
 /** Manual rescan (the ⌘K "Reload desktop plugins" fallback) — re-reads
  *  known entries too, unlike the fs-watch/poll reconcile. */
 export const discoverRuntimePlugins = (): Promise<void> => scanDiskPlugins(true)
@@ -1386,14 +1182,6 @@ export function watchRuntimePlugins(): void {
   }
 
   void scanDiskPlugins().then(() => $diskPluginsScanPending.set(false))
-
-  // [daveey] Level-triggered backstop for missed fs events (see header): a
-  // wake is exactly when FSEvents drops, and a sync/pull often lands right
-  // after it; the interval covers everything else. Both live as long as the
-  // window, like the watches.
-  desktop.onPowerResume?.(() => void refreshChangedDiskPlugins('resume'))
-  window.setInterval(() => void refreshChangedDiskPlugins('interval'), DISK_REFRESH_MS)
-
   void startDirWatches().then(watched => {
     if (watched) {
       return

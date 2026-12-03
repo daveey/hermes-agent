@@ -11,18 +11,18 @@ from __future__ import annotations
 
 import logging
 import locale
-from agent.turn_recovery_image_limits import _image_error_max_dimension
+import math
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.credential_auth_recovery import nous_pool_refreshed_this_turn
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
 from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
-from agent.error_classifier import FailoverReason, classify_api_error
+from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
+from agent.error_surface import auth_kind
 from agent.message_sanitization import (
     _looks_like_corrupt_image_rejection, _looks_like_image_content_rejection, _messages_carry_images,
     _sanitize_messages_non_ascii,
@@ -32,14 +32,14 @@ from agent.message_sanitization import (
 from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_thinking_timeout
 from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
-    CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
+    _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
     provider_label_for, site_copy, stamp_failure,
 )
 from agent.route_verdicts import route_visit
 from agent.turn_retry_state import TurnRetryState
-from agent import update_pause_cancel
-from agent.turn_api_call import yield_to_update_pause
-from agent.turn_recovery_codex import _codex_soft_failure_error, _is_codex_token_expired, _recover_stale_codex_reasoning
+from agent.turn_recovery_codex import (
+    _codex_soft_failure_error, _is_codex_token_expired, _is_xai_bad_credentials_403, _recover_stale_codex_reasoning,
+)
 from hermes_constants import display_hermes_home
 from utils import base_url_host_matches
 
@@ -71,6 +71,39 @@ def _blines(agent: Any, *lines: str) -> None:
     """``_buffer_vprint`` each line (surfaces only if every retry+fallback exhausts)."""
     for line in lines:
         agent._buffer_vprint(line)
+
+
+def _image_error_max_dimension(error: Exception) -> Optional[int]:
+    """Extract a provider-reported image dimension ceiling, if present."""
+    parts = []
+    for value in (error, getattr(error, "message", None), getattr(error, "body", None)):
+        if value:
+            try:
+                parts.append(str(value))
+            except Exception:
+                pass
+    text = " ".join(parts).lower()
+    # OpenAI Codex Responses reports a tile-patch budget (ceil(w/32)×ceil(h/32))
+    # instead of a pixel ceiling. A square image is the worst case for the budget,
+    # so a per-side cap of isqrt(limit)*32 px keeps isqrt(limit)² ≤ limit — for the
+    # 30000-patch ceiling that is 5536 px. Without this the caller falls back to
+    # 8000 px and a 6000 px image that already exceeds the budget is skipped (#106337).
+    if "patches after processing" in text:
+        match = re.search(r"exceeding the limit of\s*(\d{2,7})", text)
+        if not match:
+            return None
+        max_dimension = math.isqrt(int(match.group(1))) * 32
+        return max_dimension if 512 <= max_dimension <= 8000 else None
+    if "image" not in text or "dimension" not in text or "max allowed size" not in text:
+        return None
+    match = re.search(r"max allowed size(?:\s+for [^:]+)?:\s*(\d{3,5})\s*pixels?", text)
+    if not match:
+        return None
+    try:
+        max_dimension = int(match.group(1))
+    except ValueError:
+        return None
+    return max_dimension if 512 <= max_dimension <= 8000 else None
 
 
 def _try_refresh_nous_paid_entitlement_credentials(agent) -> bool:
@@ -376,11 +409,11 @@ def _refresh_credentials_after_401(
     agent: Any, api_error: Exception, _retry: TurnRetryState, status_code: Optional[int]
 ) -> bool:
     """Per-provider one-shot credential refresh on 401 (codex/xai, vertex, nous, a profile's
-    ``refresh_runtime_credentials``, anthropic), printing user-facing diagnostics when the
+    ``refresh_runtime_credentials``, anthropic) and xAI's stale-token 403, printing diagnostics when the
     nous/anthropic refresh fails. Returns True when a refresh succeeded and the call should be retried."""
     from agent.conversation_loop import _credential_refresh_profile
 
-    if status_code != 401:
+    if status_code != 401 and not _is_xai_bad_credentials_403(agent.provider, status_code, api_error):
         return False
     if (
         agent.api_mode == "codex_responses"
@@ -390,7 +423,7 @@ def _refresh_credentials_after_401(
         _retry.codex_auth_retry_attempted = True
         if agent._try_refresh_codex_client_credentials(force=True):
             _label = "xAI OAuth" if agent.provider == "xai-oauth" else "Codex"
-            agent._buffer_vprint(f"🔐 {_label} auth refreshed after 401. Retrying request...")
+            agent._buffer_vprint(f"🔐 {_label} auth refreshed after {status_code}. Retrying request...")
             return True
     if agent.api_mode == "chat_completions" and agent.provider == "vertex" and not _retry.vertex_auth_retry_attempted:
         _retry.vertex_auth_retry_attempted = True
@@ -403,6 +436,9 @@ def _refresh_credentials_after_401(
         and not _retry.nous_auth_retry_attempted
     ):
         _retry.nous_auth_retry_attempted = True
+        from agent.credential_auth_recovery import nous_pool_refreshed_this_turn
+        # The pool already spent this episode's one forced refresh (and its backoff retries):
+        # a second force here would redeem the rotating grant again for a server-side 401.
         if not nous_pool_refreshed_this_turn(agent) and agent._try_refresh_nous_client_credentials(force=True):
             agent._buffer_vprint("🔐 Nous agent key refreshed after 401. Retrying request...")
             return True
@@ -608,9 +644,8 @@ def _usage_window_reset_context(agent) -> dict[str, float]:
     pool keeps its default bench."""
     try:
         from agent.credits_tracker import window_stop_resets_at_ms
-        from agent.plan_limits import current_model_is_top_tier
         state = getattr(agent, "_credits_state", None)
-        resets_ms = (window_stop_resets_at_ms(state, model_is_top_tier=current_model_is_top_tier(agent))
+        resets_ms = (window_stop_resets_at_ms(state)
                      if state is not None else None)
     except Exception:
         logger.debug("usage-window reset unavailable for the pool", exc_info=True)
@@ -663,11 +698,10 @@ def recover_after_classification(
             _vlines(agent, "🔐 Nous paid access verified — refreshed runtime credentials and retrying request...")
             return True, False
 
-    recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
-        status_code=status_code, has_retried_429=_retry.has_retried_429,
-        classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
-        billing_unverified=classified.billing_unverified,
-    )
+    from agent.turn_api_error import recover_with_pool_unless_declined
+    recovered_with_pool, _retry.has_retried_429 = recover_with_pool_unless_declined(
+        agent, classified, _retry.has_retried_429, status_code=status_code,
+        error_context=_pool_error_context(agent, classified, error_context))
     if recovered_with_pool:
         return True, recovered_with_pool
 
@@ -771,7 +805,8 @@ def recover_after_classification(
             _vlines(agent, "🔕 OAuth subscription doesn't support the 1M-context beta — disabled for this session and retrying...")
             return True, recovered_with_pool
 
-    if _refresh_credentials_after_401(agent, api_error, _retry, status_code):
+    # A 401 relaying a connect failure is classified timeout: the key was never judged (#154682).
+    if classified.reason is not FailoverReason.timeout and _refresh_credentials_after_401(agent, api_error, _retry, status_code):
         return True, recovered_with_pool
 
     if _recover_format_errors(agent, api_error, classified, _retry, messages, api_messages):
@@ -850,6 +885,7 @@ def _stamp_limit_reset(result: dict[str, Any], agent: Any, api_error: Exception,
 
 def _print_nonretryable_auth_guidance(
     agent: Any, classified: Any, *, status_code: Optional[int], provider: Any, base_url: Any, model: Any,
+    api_error: Any = None,
 ) -> None:
     """Actionable guidance for a terminal auth / billing error."""
     if (getattr(classified, "error_context", None) or {}).get("usage_window"):
@@ -863,7 +899,9 @@ def _print_nonretryable_auth_guidance(
         return
     if provider == "nous" and _print_nous_entitlement_guidance(agent, "Nous model access"):
         return
-    if provider in {"openai-codex", "xai-oauth", "nous"} and status_code == 401:
+    if provider in {"openai-codex", "xai-oauth", "nous"} and (
+        status_code == 401 or _is_xai_bad_credentials_403(provider, status_code, api_error)
+    ):
         if provider == "openai-codex":
             from agent.turn_failure_copy import oauth_relogin_command
 
@@ -876,7 +914,7 @@ def _print_nonretryable_auth_guidance(
         elif provider == "xai-oauth":
             _vlines(
                 agent,
-                "   💡 xAI OAuth token was rejected (HTTP 401). To fix:",
+                f"   💡 xAI OAuth token was rejected (HTTP {status_code}). To fix:",
                 "      re-authenticate with xAI Grok OAuth (SuperGrok / Premium+) from `hermes model`.",
             )
         else:  # nous
@@ -897,10 +935,13 @@ def _print_nonretryable_auth_guidance(
                     f"         Nous catalog model, or run `/model openrouter:{model}` to use OpenRouter.",
                 )
         return
+    from agent.turn_failure_copy import discontinued_login_remedy, oauth_relogin_command
     from hermes_cli.auth_plugin_providers import plugin_refresh_hook
+    if status_code == 401 and (remedy := discontinued_login_remedy(provider)):
+        _vlines(agent, f"   💡 {provider_label_for(provider)} rejected your saved sign-in (HTTP 401).", f"      {remedy}")
+        return
     if status_code == 401 and plugin_refresh_hook(str(provider or "")) is not None:
         # A plugin OAuth grant the pool could not refresh: the fix is a fresh sign-in, not a key.
-        from agent.turn_failure_copy import oauth_relogin_command
         _vlines(agent, f"   💡 {provider} sign-in was rejected (HTTP 401). Sign in again: `{oauth_relogin_command(provider)}`")
         return
     _vlines(
@@ -973,16 +1014,6 @@ def _welcome_outage_copy(agent: Any, base_url: Any, classified: Any) -> str:
     return ""
 
 
-# Terminal status label per non-retryable reason (default names the HTTP status).
-_NONRETRYABLE_LABELS = {
-    FailoverReason.content_policy_blocked: "The provider's safety filter refused this request",
-    FailoverReason.upstream_blocked: "A firewall/CDN in front of the provider blocked this request",
-    FailoverReason.ssl_cert_verification: "The provider's security certificate could not be verified",
-    # Only reached after the one-shot image shrink ran (recover_after_classification sets the flag first).
-    FailoverReason.image_too_large: "Request still exceeded the provider's size limit after shrinking images",
-}
-
-
 def _missing_vendor_prefix_suggestion(api_error: Exception, provider: Any, model: Any) -> Optional[str]:
     """Prefixed catalogue id when a bare 404 most likely means ``vendor/model`` lost its prefix."""
     if getattr(api_error, "status_code", None) != 404:
@@ -993,6 +1024,14 @@ def _missing_vendor_prefix_suggestion(api_error: Exception, provider: Any, model
         return suggest_prefixed_model_id(str(provider or ""), str(model or ""))
     except Exception:
         return None
+
+
+def _guardrail_matched_patterns(api_error: Any) -> str:
+    """Comma-joined ``metadata.patterns`` from an OpenRouter guardrail 403 body; '' when absent."""
+    # Bodies arrive both as raw JSON ("patterns": [...]) and as the SDK's Python repr
+    # of it ('patterns': [...]) — match either quote style.
+    match = re.search(r"['\"]patterns['\"]\s*:\s*\[([^\]]*)\]", str(api_error))
+    return match.group(1).strip() if match else ""
 
 
 def nonretryable_client_error_result(
@@ -1017,6 +1056,9 @@ def nonretryable_client_error_result(
     # collapsed here or they leak verbatim via the ``error`` field.
     from gateway.warning_notifications import TerminalFailureText  # the chat filter drops its copy
     _nonretryable_summary = agent._summarize_api_error(api_error)
+    if classified.reason == FailoverReason.guardrail_blocked and (_matched := _guardrail_matched_patterns(api_error)):
+        # The summary keeps only error.message; the pattern names are what the user allowlists.
+        _nonretryable_summary = f"{_nonretryable_summary} (matched patterns: {_matched})"
     _plabel = provider_label_for(provider)
     _label = _NONRETRYABLE_LABELS.get(classified.reason, f"{_plabel} rejected the request and retrying won't help")
     agent._emit_diagnostic_status(TerminalFailureText(f"❌ {_label}: {_nonretryable_summary}"))
@@ -1038,7 +1080,8 @@ def nonretryable_client_error_result(
         _vlines(agent, f"   💡 {_welcome_hint}")
     elif classified.is_auth or classified.reason == FailoverReason.billing:
         _print_nonretryable_auth_guidance(
-            agent, classified, status_code=status_code, provider=provider, base_url=base_url, model=model
+            agent, classified, status_code=status_code, provider=provider, base_url=base_url, model=model,
+            api_error=api_error,
         )
     elif classified.reason == FailoverReason.model_not_found:
         _vlines(agent, f"   💡 Model '{model}' isn't available on {_plabel}. Pick another with /model.")
@@ -1056,6 +1099,7 @@ def nonretryable_client_error_result(
             "      set `extra_headers: {User-Agent: HermesAgent/1.0}` on the custom_providers entry,",
             "      or check the proxy/WAF rules and your network.",
         )
+    _vlines(agent, *_REASON_EXTRA_LINES.get(classified.reason, ()))  # #148727: key accepted, pick another provider
     # Content-policy blocks: the provider refused this prompt, so recovery is a rephrase
     # or another model, not key/retry advice.
     if classified.reason == FailoverReason.content_policy_blocked:
@@ -1063,6 +1107,17 @@ def nonretryable_client_error_result(
             agent,
             f"   💡 {CONTENT_POLICY_NEXT_STEPS}",
             "      To route future blocks to another provider automatically: hermes fallback add",
+        )
+    # Prompt-injection guardrail (OpenRouter Guardrails #155460): an account-level content filter
+    # judged the payload before any model ran, so the fix is a dashboard setting — never
+    # key/retry/User-Agent advice.
+    if classified.reason == FailoverReason.guardrail_blocked:
+        _vlines(
+            agent,
+            f"   💡 {_plabel}'s prompt-injection guardrail rejected the request before it reached any",
+            "      model — the key is fine.",
+            "      On OpenRouter: Workspaces → Guardrails → set Prompt injection detection to Redact",
+            "      or Flag, or allowlist the phrase under Settings → Privacy. Retrying won't help.",
         )
     # TLS certificate failures are environment problems — name the knobs for each cause.
     if classified.reason == FailoverReason.ssl_cert_verification:
@@ -1077,10 +1132,7 @@ def nonretryable_client_error_result(
             "      • Self-signed local endpoint (llama.cpp, LM Studio, vLLM)? Use http://",
             "        for localhost, or add the server's cert to your trust store.",
         )
-    # No HTTP status = the request never reached the provider (a local bug while building or
-    # sending it): log the traceback, or the raising frame is lost (chat 20261110_184601_52504d).
-    logger.error("%sNon-retryable client error: %s", agent.log_prefix, api_error,
-                 exc_info=api_error if status_code is None else None)
+    logger.error("%sNon-retryable client error: %s", agent.log_prefix, api_error)
     if classified.reason == FailoverReason.content_policy_blocked:
         # Safety refusal that arrived as an exception (400 / APIError) rather than an HTTP-200
         # finish_reason. Treat it exactly like the HTTP-200 refusal handler: do NOT persist the
@@ -1089,16 +1141,13 @@ def nonretryable_client_error_result(
         # deterministic for the unchanged conversation, so a persisted refused turn re-trips the
         # filter on every later message and locks the chat (the "stuck session" report); the owner
         # erases the durable turn-start row after the lease releases. Mirrors #1630.
-        from agent.turn_context import (
-            current_turn_ran_actions, history_before_current_turn, refused_turn_boundary_row_id,
-        )
+        from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
         _clean = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
         return _content_policy_blocked_result(
             _clean, api_call_count,
             final_response="⚠️ " + content_policy_copy(label=_plabel, summary=_nonretryable_summary),
             error_detail=_nonretryable_summary,
             boundary_row_id=refused_turn_boundary_row_id(messages, current_turn_user_idx),
-            ran_actions=current_turn_ran_actions(messages, current_turn_user_idx),
         )
     # Skip persistence on likely context-overflow (400 + large session): persisting the
     # failed message grows the session and repeats the failure.
@@ -1124,7 +1173,7 @@ def nonretryable_client_error_result(
         # Every surface reads final_response; the CLI hint lines above never reach chat.
         _final_response = nonretryable_copy(
             classified, provider=provider, model=model, summary=_nonretryable_summary,
-            prefix_suggestion=_prefix_suggestion,
+            prefix_suggestion=_prefix_suggestion, agent=agent,
         )
     # Same verdict fields as the max-retries path: without them the UI descriptor
     # (agent/error_surface.py) reads a rejected OAuth token as a retryable
@@ -1135,15 +1184,10 @@ def nonretryable_client_error_result(
     result = _failed_turn_result(_final_response, messages, api_call_count, _nonretryable_summary)
     result.update({
         "failure_reason": classified.reason.value,
-        # Settlement can reject an initially retryable error (local validation or an
-        # exhausted request repair). Preserve that terminal verdict for auto-continue.
-        "failure_retryable": False,
+        "failure_retryable": bool(classified.retryable),
+        # The live credential's kind: an auth card offers a sign-in, not a key field (#158828).
+        "auth_kind": auth_kind(str(provider or ""), agent),
     })
-    if classified.reason == FailoverReason.auth:
-        from agent.credential_pool_pushed import auth_wall_is_transient
-        if auth_wall_is_transient(getattr(agent, "_credential_pool", None)):
-            # A sibling account is only quota-benched or was re-minted: the card waits, not parks.
-            result["auth_pool_transient"] = True
     if _keep_partial:
         result["partial"] = True
     _stamp_limit_reset(result, agent, api_error, classified)
@@ -1378,19 +1422,14 @@ def abort_turn_on_interrupt(
     # already-executed tool result. Strip only that request-local scaffold before
     # closing, so this exit owner can persist its specific interrupt reason.
     agent._drop_trailing_empty_response_scaffolding(messages)
-    # [daveey] Record WHY (user_stop / backend_exit / ...) before clear_interrupt drops the reason.
-    from agent.interrupt_control import record_api_interrupt
-    interrupt_info = record_api_interrupt(agent, 0.0, messages, phase="retry_wait")
-    vars(agent).pop("_last_api_interrupt", None)
-    close_interrupted_tool_sequence(
-        messages, interrupt_text, display_metadata={"interrupt": interrupt_info}, stopped=True)
+    close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
     agent._persist_session(messages, conversation_history)
     # The turn was stopped, not rebuilt: a pending steer was aimed at this turn's next
     # tool iteration, which will no longer happen — drop it (hard-cancel semantics).
     agent.clear_interrupt(hard_cancel=True)
     return {
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
-        "completed": False, "interrupted": True, "interrupt": interrupt_info,
+        "completed": False, "interrupted": True,
     }
 
 
@@ -1398,25 +1437,17 @@ def interruptible_backoff_sleep(
     agent: Any, wait_time: float, _retry: Optional[TurnRetryState], *,
     messages: list[dict[str, Any]], conversation_history: Any, api_call_count: int,
     abort_message: str, interrupt_text: str, activity_label: str,
-    deadline: Optional[float] = None, update_yield: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """``deadline`` (absolute epoch) replaces ``now + wait_time``; ``update_yield`` is the explicit opt-in (only the
-    API-error wait, after its deadline is durable) to yield to a core-update pause instead of treating its cancel as
-    a Stop. Sleep ``wait_time`` in 200 ms slices so interrupts are honoured promptly, touching
+    """Sleep ``wait_time`` in 200 ms slices so interrupts are honoured promptly, touching
     activity every ~30 s so the gateway's inactivity monitor knows we are alive.
 
     On interrupt with ``_retry`` given and a redirect pending: preserve the redirect, arm
     ``_retry.restart_with_redirected_messages`` and return ``None`` (caller rebuilds the
     turn). Otherwise return the ``interrupted`` result dict. ``None`` when the wait completed."""
-    sleep_end = deadline if deadline is not None else time.time() + wait_time
+    sleep_end = time.time() + wait_time
     _touch_counter = 0
     while time.time() < sleep_end:
         if agent._interrupt_requested:
-            # Preserve the update-owned cancel for begin_iteration's boundary pause;
-            # generic interrupt handling would clear it and append a terminal Stop row.
-            if update_yield and _retry is not None and update_pause_cancel.model_yield_requested(agent):
-                yield_to_update_pause(_retry)
-                return None
             if _retry is not None and agent.clear_interrupt(preserve_redirect=True):
                 _retry.restart_with_redirected_messages = True
                 return None
@@ -1455,12 +1486,6 @@ def reset_hint(api_error: Exception) -> str:
     return f"~{format_duration_compact(remaining)}" if remaining >= 1 else ""
 
 
-def _class_failover_available(agent: Any) -> bool:
-    """True when ``try_activate_fallback`` would try a same-class route (a class selector, not an exact pin)."""
-    routing = getattr(agent, "model_routing", None)
-    return isinstance(routing, dict) and bool(routing) and not routing.get("exact_pin")
-
-
 def compute_error_backoff(
     agent: Any, api_error: Exception, *, retry_count: int, max_retries: int, is_rate_limited: bool,
     is_zai_coding_overload: bool, base_url: Any, model: Any,
@@ -1492,14 +1517,6 @@ def compute_error_backoff(
         wait_time, _backoff_policy = adaptive_rate_limit_backoff(
             retry_count, base_url=str(base_url), model=model, error=api_error, default_wait=wait_time,
         )
-    if is_rate_limited:
-        # Every pooled account is cooling down and the earliest reset is known: wait for it (plus a
-        # margin) instead of a fixed backoff that can wake seconds before the reset (hub 11-20: a 600s
-        # wait missed an account's reset by 3s). A reset past the cap ends the turn in the caller.
-        from agent.model_routing_unavailable import POOL_RESET_BUDGET_S, POOL_RESET_MARGIN_S, pool_reset_wait
-        _pool_wait = pool_reset_wait(getattr(agent, "_credential_pool", None), model)
-        if _pool_wait is not None and 0 < _pool_wait[0] <= POOL_RESET_BUDGET_S:
-            wait_time, _backoff_policy = _pool_wait[0] + POOL_RESET_MARGIN_S, "pool_reset"
     _reset = reset_hint(api_error) if _adaptive else ""
     _free_busy = is_rate_limited and on_free_model(agent, base_url)
     _wait_reason = ("The free model is busy" if _free_busy
@@ -1685,9 +1702,6 @@ class ClassifiedErrorVerdict:
     is_zai_coding_overload: bool
 
 
-_OVERFLOW_REASONS = frozenset({
-    FailoverReason.long_context_tier, FailoverReason.payload_too_large, FailoverReason.context_overflow,
-})
 _RATE_LIMIT_REASONS = frozenset({
     FailoverReason.rate_limit, FailoverReason.billing, FailoverReason.upstream_rate_limit,
 })
@@ -1755,6 +1769,8 @@ def activate_codex_app_server_fallback(agent: Any, result: dict[str, Any]) -> bo
         return False
     agent._buffer_diagnostic_status(
         _eager_fallback_status(classified, classified.reason == FailoverReason.upstream_rate_limit, False))
+    from agent.fallback_notice import record_fallback_trigger
+    record_fallback_trigger(agent, classified.reason, str(error))
     if not agent._try_activate_fallback(reason=classified.reason):
         return False
     # The status above is dropped once the fallback answers: log the trigger (#152101).
@@ -1774,9 +1790,9 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
     _genuine = False
     try:
         from agent.nous_rate_guard import (
-            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, record_nous_rate_limit)
+            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, record_turn_rate_limit)
         _err_resp = getattr(api_error, "response", None)
-        _err_hdrs = getattr(_err_resp, "headers", None) if _err_resp else None
+        _err_hdrs = getattr(_err_resp, "headers", None)
         from hermes_cli.anon_auth import is_anonymous_agent
         anonymous = is_anonymous_agent(agent)
         _classified_ctx = getattr(classified, "error_context", None) or {}
@@ -1787,7 +1803,7 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
             or is_genuine_nous_rate_limit(headers=_err_hdrs, last_known_state=agent._rate_limit_state))
         if _genuine:
             _merged = {**(error_context if isinstance(error_context, dict) else {}), **_classified_ctx}
-            record_nous_rate_limit(headers=_err_hdrs, error_context=_merged, anonymous=anonymous)
+            record_turn_rate_limit(agent, _err_hdrs, _merged, classified, anonymous)
         else:
             logger.info(
                 "Nous 429 looks like upstream capacity "
@@ -1848,7 +1864,7 @@ def route_classified_error(
         is_output_cap_error(error_msg) or parse_available_output_tokens_from_error(error_msg) is not None
     )
     if (
-        classified.reason in _OVERFLOW_REASONS
+        classified.reason in CONTEXT_PRESSURE_REASONS
         and not getattr(agent, "compression_enabled", True)
         and not _is_output_cap_error
     ):
@@ -1924,14 +1940,12 @@ def route_classified_error(
     _is_zai_coding_overload = is_zai_coding_overload_error(base_url=str(base_url), model=model, error=api_error)
     if _is_zai_coding_overload:
         max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
+    _err_ctx = getattr(classified, "error_context", None) or {}
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
-    ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
-    # [daveey] Class routes have no legacy chain; fail over now, not after a backoff + doomed retry (~4 s).
-    _eager_target = agent._fallback_index < len(agent._fallback_chain) or (
-        is_rate_limited and _class_failover_available(agent))
-    if _should_fallback and _eager_target:
+    ) and not _err_ctx.get("usage_window") and not _err_ctx.get("hook_declines_fallback")  # never switch models on a plan limit or hook opt-out
+    if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.
         # Fixes #11314.

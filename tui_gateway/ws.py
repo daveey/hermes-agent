@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
+from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.transport import serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -101,7 +102,8 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # transcript, so running them through the serial control lane turns an inexpensive interrupt or
 # control read behind them into a client timeout.  Keep the exception deliberately narrow: mutating
 # RPCs still retain arrival order, and no more than two expensive reads consume a connection.
-_WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.transcript"})
+# ``session.account_usage`` waits on a provider's usage API (a plugin hook up to its deadline).
+_WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.transcript", "session.account_usage"})
 _WS_CONCURRENT_READ_LIMIT = 2
 # Reads admitted beyond the running ones; one more parks the reader (as the serial lane did).
 _WS_WAITING_READ_LIMIT = 8
@@ -142,12 +144,8 @@ class WSTransport:
     deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
 
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
-                 auth_identity: dict | None = None, client_kind: str | None = None) -> None:
+                 auth_identity: dict | None = None) -> None:
         self._ws = ws
-        #: ``/api/ws?client=<kind>`` as the client sent it (``"agent"`` for agent scripts, else None). Advisory, not an
-        #: auth fact: it only lets agent traffic opt OUT of the human-presence stamp (``human_input``) and defaults
-        #: its new chats to hidden. [daveey]
-        self.client_kind = client_kind
         self._loop = loop
         self._peer = peer
         #: Server-verified identity from the WS-upgrade credential, stamped by ``web_server_chat._ws_auth_reason``; None
@@ -155,12 +153,14 @@ class WSTransport:
         #: and for the ``user_id`` the agent is built with (``server._session_auth_user_id``).
         self.auth_identity = auth_identity
         self.desktop_local = False
+        #: The client label this peer announced (``client.capabilities`` ``client``, unknown kind removed);
+        #: None until it does. Self-declared, attribution only.
+        self.client_identity: dict | None = None
+        #: Which sessions this peer's user touched lately (gateway/session_presence.py); memory only.
+        self.client_presence = ClientPresence()
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
-        # Why this side gave up on the socket (first cause wins); None while open or after a plain close().
-        # handle_ws's read loop reads it to end a dropped peer as a disconnect, not a receive crash.
-        self._close_reason: str | None = None
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
         self._token_lock = threading.Lock()
@@ -207,7 +207,7 @@ class WSTransport:
                 return True
             fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
             if fut is None:
-                self._latch("send_failed")
+                self._closed = True
                 return False
         try:
             fut.result(timeout=_WS_WRITE_TIMEOUT_S)
@@ -219,7 +219,7 @@ class WSTransport:
             _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
             return not self._closed
         except Exception as exc:
-            self._latch("send_failed")
+            self._closed = True
             _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
             return False
 
@@ -245,16 +245,6 @@ class WSTransport:
     def ws(self) -> Any:
         """The WebSocket this transport writes to (what sign-out tracks a browser tab by)."""
         return self._ws
-
-    @property
-    def close_reason(self) -> str | None:
-        """``send_failed`` / ``send_deadline`` / ``fanout_overflow`` once this side gave up on the socket."""
-        return self._close_reason
-
-    def _latch(self, reason: str) -> None:
-        self._closed = True
-        if self._close_reason is None:
-            self._close_reason = reason
 
     async def write_async(self, obj: dict) -> bool:
         """Send from the owning loop; awaits until the frame is on the wire. Buffered tokens are flushed
@@ -301,7 +291,7 @@ class WSTransport:
                     # loop-stall wait in write(), this is a dead peer. Latch under the writer lock so queued
                     # batches bail, and close the socket so handle_ws's read loop ends and its teardown
                     # (session detach/reap, client reconnect) runs. See #106369.
-                    self._latch("send_deadline")
+                    self._closed = True
                     _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
                                  self._peer, _WS_SEND_DEADLINE_S)
                     self._loop.create_task(self._close_socket(1011, "send deadline"))
@@ -312,7 +302,7 @@ class WSTransport:
                     continue
                 except Exception as exc:
                     # Latch while holding the writer lock so queued batches observe the failure first.
-                    self._latch("send_failed")
+                    self._closed = True
                     _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
                     return
 
@@ -325,7 +315,7 @@ class WSTransport:
     def abort(self) -> None:
         """Close from any thread and drop the socket with 1011 so the client reconnects and replays
         (fanout overflow). One-shot: N mirrored sessions overflowing on this socket schedule one close."""
-        self._latch("fanout_overflow")
+        self._closed = True
         with self._token_lock:
             if self._abort_requested:
                 return
@@ -391,34 +381,11 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
-def _ws_client_kind(ws: Any) -> str | None:
-    """The upgrade request's ``client`` query marker (``?client=agent``), lower-cased; None when absent. [daveey]"""
-    from urllib.parse import parse_qs
-
-    scope = getattr(ws, "scope", None)
-    if isinstance(scope, dict):  # real ASGI websockets (a harness scope may lack query_string)
-        raw = scope.get("query_string") or b""
-        params = {k: v[0] for k, v in parse_qs(raw.decode("latin-1") if isinstance(raw, bytes) else str(raw)).items()}
-    else:
-        params = getattr(ws, "query_params", None) or {}
-    kind = str(params.get("client", "") or "").strip().lower()
-    return kind or None
-
-
 def _authority_connection(ws: Any, transport: WSTransport, auth_identity: dict | None, operator: bool):
     """The session-authority connection for this socket (route scope, else app state), or None
     when this backend has no authority and requests go to the legacy ``server.dispatch``."""
-    scope = getattr(ws, 'scope', None) or {}
-    # [daveey] starlette's ``WebSocket.app`` is ``scope["app"]`` (KeyError, not AttributeError, when a bare
-    # ASGI scope carries no app), so read it from the scope when there is one.
-    app = scope.get('app') if isinstance(scope, dict) else None
-    if app is None:
-        try:
-            app = getattr(ws, 'app', None)
-        except KeyError:
-            app = None
-    authority = scope.get('hermes.session_authority') or getattr(
-        getattr(app, 'state', None), 'session_authority', None)
+    authority = (getattr(ws, 'scope', None) or {}).get('hermes.session_authority') or getattr(
+        getattr(getattr(ws, 'app', None), 'state', None), 'session_authority', None)
     if authority is None:
         return None
     from gateway.session_controls import AuthorityConnection
@@ -456,7 +423,7 @@ def _start_backend_liveness() -> None:
     for start, what in (
         (server._start_backend_heartbeat_refresher, "backend heartbeat refresher start"),
         (server._schedule_startup_orphan_sweep, "startup orphan sweep scheduling"),
-        (server._start_kanban_unloaded_sweeper, "kanban unloaded-session sweeper start"),  # [daveey]
+        (server._start_cache_expiry_compactor, "cache-expiry compactor start"),
     ):
         try:
             start()
@@ -680,39 +647,6 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         finally:
             step.cancel()  # no-op once done
 
-    def _ended_by_our_side() -> bool:
-        """True (and the close recorded) when this side already gave up on the socket: a failed or
-        stalled send, or a fanout-overflow close. starlette then raises RuntimeError("... call accept
-        first") on the next read; that is the dropped peer we already saw, not a receive crash."""
-        nonlocal disconnect_reason, send_failures
-        if transport is None or not transport.closed:
-            return False
-        if dispatcher is not None and dispatcher.done():
-            return True  # its failed reply already recorded the reason and counted the send failure
-        cause = transport.close_reason or "closed"
-        if cause == "send_failed":
-            disconnect_reason = "send_failed"
-        else:
-            disconnect_reason = f"server_closed({cause})"
-        if cause in ("send_failed", "send_deadline"):
-            send_failures += 1
-        _log.warning("ws read loop ended: socket already closed by this side peer=%s cause=%s", peer, cause)
-        return True
-
-    async def _receive_text() -> str:
-        """``ws.receive_text``; raises _SendFailed (ending the read loop) instead of reading a socket this
-        side already gave up on, before the read or under a pending one."""
-        if _ended_by_our_side():
-            raise _SendFailed
-        try:
-            return await _unless_dispatch_failed(ws.receive_text())
-        except (_SendFailed, _WebSocketDisconnect):
-            raise
-        except Exception:
-            if _ended_by_our_side():
-                raise _SendFailed from None
-            raise
-
     try:
         await (ws.accept(subprotocol=subprotocol) if subprotocol else ws.accept())
         disconnect_reason = "connected"
@@ -720,8 +654,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         _note_dashboard_client_activity(force=True)
         _disable_nagle(ws)
         _log.info("ws accepted peer=%s", peer)
-        transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer, auth_identity=auth_identity,
-                                client_kind=_ws_client_kind(ws))
+        transport = WSTransport(ws, asyncio.get_running_loop(), peer=peer, auth_identity=auth_identity)
         authority_connection = _authority_connection(ws, transport, auth_identity, operator)
         # resolve_skin() is sync I/O + CPU; pooled so the read loop can drain the frontend's initial RPC burst.
         skin_payload = await asyncio.to_thread(server.resolve_skin)
@@ -757,7 +690,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         dispatcher = asyncio.create_task(_dispatch_loop())
         while True:
             try:
-                raw = await _receive_text()
+                raw = await _unless_dispatch_failed(ws.receive_text())
                 _note_dashboard_client_activity()
             except _SendFailed:
                 raise

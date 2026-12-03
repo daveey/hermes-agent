@@ -8,13 +8,12 @@ import socket
 import sqlite3
 import threading
 
-import pytest
-pytest.importorskip("aiohttp.test_utils", reason="aiohttp not installed (optional 'messaging' extra)")
 import aiohttp
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, websocket, rpc
 from tests.gateway.fixtures.api_usage_peer import UsageModelPeer
 from tests.waiting import async_wait_until
+from tests.fixtures.child_env import hermes_child_env
 
 
 def test_ordinary_daemon_api_ws_fifo_retry(tmp_path):
@@ -34,7 +33,7 @@ def test_ordinary_daemon_api_ws_fifo_retry(tmp_path):
            'gateway': {'platforms': {'api_server': {'enabled': True, 'port': api_port, 'host': '127.0.0.1'}}, 'multiplex_profiles': False},
            'auxiliary': {'title_generation': {'enabled': False}}, 'terminal': {'cwd': str(home)}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=base, API_SERVER_KEY='ordinary-daemon-owned-secret',
                API_SERVER_ENABLED='true', API_SERVER_PORT=str(api_port), PYTHONUNBUFFERED='1')
@@ -69,10 +68,7 @@ def test_ordinary_daemon_api_ws_fifo_retry(tmp_path):
                                                    for row in rows()), timeout=10, what='the follow-up queued')
                 peer.release.set()
                 completed = json.loads(await pending)
-                usage = dict(completed['usage'])
-                context_usage = usage.pop('context_usage', None)
-                assert usage == {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}, completed
-                assert context_usage is None or context_usage['version'] == 1, completed
+                assert completed['usage'] == {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}, completed
                 before = len(peer.requests)
                 streamed = await follow(True)
                 assert 'LOCAL_ACK' in streamed and 'data: [DONE]' in streamed, streamed

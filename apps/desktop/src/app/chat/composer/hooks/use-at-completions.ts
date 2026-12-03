@@ -1,5 +1,5 @@
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from '@assistant-ui/core'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback } from 'react'
 
 import { refChipLabel } from '@/components/assistant-ui/directive-text'
 import { useContributions } from '@/contrib/react/use-contributions'
@@ -80,9 +80,6 @@ interface AtItemMetadata extends Record<string, string> {
   rawText: string
   /** Just the value portion (after `@kind:`), or empty for simple refs. */
   insertId: string
-  /** '1' when the row came from a `multiWord` source: the popover may stay
-   *  open across a space while such rows match (`@baby bear`). */
-  multiWord: string
 }
 
 function textValue(value: unknown, fallback = ''): string {
@@ -137,36 +134,6 @@ export function useAtCompletions(options: {
 
   const contributed = useContributions(COMPOSER_AREAS.atCompletions)
 
-  // A source whose rows change behind its cache (a background fetch landed)
-  // signals through `subscribe`; bumping the adapter's epoch makes an open
-  // popover re-ask for the query it is showing instead of serving stale rows.
-  const [sourceEpoch, setSourceEpoch] = useState(0)
-
-  useEffect(() => {
-    const bump = () => setSourceEpoch(n => n + 1)
-    const unsubscribers: Array<() => void> = []
-
-    for (const contribution of contributed) {
-      const source = contribution.data as ComposerAtCompletionSource | undefined
-
-      if (typeof source?.subscribe !== 'function') {
-        continue
-      }
-
-      try {
-        const off = source.subscribe(bump)
-
-        if (typeof off === 'function') {
-          unsubscribers.push(off)
-        }
-      } catch {
-        /* a broken source must not take down @ completions */
-      }
-    }
-
-    return () => unsubscribers.forEach(off => off())
-  }, [contributed])
-
   // Contributed rows for the query, mapped into the gateway entry shape so
   // one classify/toItem path renders every row. Provider errors are isolated:
   // a throwing source drops ITS rows, never the popover.
@@ -214,8 +181,7 @@ export function useAtCompletions(options: {
               text: item.insert,
               display: item.display || item.insert,
               meta: item.meta || '',
-              icon: item.icon || '',
-              multiWord: source.multiWord === true
+              icon: item.icon || ''
             } as CompletionEntry)
           }
         } catch {
@@ -286,8 +252,7 @@ export function useAtCompletions(options: {
       display: classified.display,
       meta: classified.meta,
       rawText: entry.text,
-      insertId: classified.insertId,
-      multiWord: entry.multiWord ? '1' : ''
+      insertId: classified.insertId
     }
 
     return {
@@ -307,22 +272,7 @@ export function useAtCompletions(options: {
   // nothing when the answer is already in hand.
   const isCached = useCallback((query: string) => hasCachedPathCompletion(cacheKey(query)), [cacheKey])
 
-  // Contributed sources answer from memory (session/task mentions, bots), so
-  // their rows show on the keystroke instead of waiting out the debounce and
-  // the owner's `complete.path` round trip, which on a remote gateway is the
-  // whole perceived lag. Path rows join when that answer lands.
-  const instant = useCallback(
-    (query: string): CompletionEntry[] => {
-      const { entries, claimedHandles } = contributedEntries(query)
-
-      return mergeCompletionEntries(entries, [], claimedHandles)
-    },
-    // sourceEpoch: a source's rows changed behind its cache.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [contributedEntries, sourceEpoch]
-  )
-
-  return useLiveCompletionAdapter({ enabled, epoch: sourceEpoch, fetcher, instant, isCached, toItem })
+  return useLiveCompletionAdapter({ enabled, fetcher, isCached, toItem })
 }
 
 /** Re-export `classify` for use by the formatter (insertion side). */

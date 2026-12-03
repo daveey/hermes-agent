@@ -56,21 +56,21 @@ def _dedup_state():
     """(a skill_view repeat would get the stub, a read_file repeat would get the stub)."""
     with _read_tracker_lock:
         file_stubbed = FILE_KEY in _read_tracker.get(TASK, {}).get("dedup_generation_reads", ())
-    return ("demo-skill", "", "") in _skill_view_tracker.get(TASK, {}), file_stubbed
+    return ("demo-skill", "") in _skill_view_tracker.get(TASK, {}), file_stubbed
 
 
 def _run(agent, history, monkeypatch):
     tool_defs = [{"type": "function", "function": {"name": "skill_view", "description": "skill_view",
                                                    "parameters": {"type": "object", "properties": {}}}}]
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda *a, **kw: tool_defs)
-    monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *a, **kw: {})
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **kw: tool_defs)
+    monkeypatch.setattr("tools.schemas.check_toolset_requirements", lambda *a, **kw: {})
     agent.tool_delay = 0
     agent.save_trajectories = False
     with (
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
-        patch("model_tools.handle_function_call",
+        patch("tools.calls.handle_function_call",
               lambda name, args, task_id=None, **_kw: _skill_view_with_bump(args, task_id=task_id)),
     ):
         result = agent.run_conversation("go on", conversation_history=history, task_id=TASK)

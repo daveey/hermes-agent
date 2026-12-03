@@ -12,7 +12,7 @@ path retained as a compatibility fallback.
 import threading
 import types
 
-import tools.async_delegation as ad
+import agent.subagents.background as ad
 from tui_gateway import server
 
 
@@ -588,7 +588,6 @@ def test_busy_submit_claims_attached_image_for_queued_turn(monkeypatch):
         "text": "is this B?",
         "image_paths": ["/tmp/b.png"],
         "transport": None,
-        "input_origin": "human",
     }
 
 
@@ -615,7 +614,7 @@ def test_busy_image_prompts_keep_b_and_c_attachments_in_submission_order(monkeyp
 
         assert session["queued_prompt"]["image_paths"] == ["/tmp/b.png"]
         assert [_visible(e) for e in session["queued_prompts"]] == [
-            {"text": "C", "image_paths": ["/tmp/c.png"], "transport": None, "input_origin": "human"}
+            {"text": "C", "image_paths": ["/tmp/c.png"], "transport": None}
         ]
 
         session["running"] = False
@@ -630,13 +629,13 @@ def test_busy_image_prompts_keep_b_and_c_attachments_in_submission_order(monkeyp
             "drain-b",
             "sid",
             "B",
-            {"image_paths": ["/tmp/b.png"], "queued_prompt_generation": 0, "input_origin": "human"},
+            {"image_paths": ["/tmp/b.png"], "queued_prompt_generation": 0},
         ),
         (
             "drain-c",
             "sid",
             "C",
-            {"image_paths": ["/tmp/c.png"], "queued_prompt_generation": 0, "input_origin": "human"},
+            {"image_paths": ["/tmp/c.png"], "queued_prompt_generation": 0},
         ),
     ]
 

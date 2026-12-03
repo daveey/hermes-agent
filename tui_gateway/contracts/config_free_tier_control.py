@@ -1,7 +1,7 @@
 """Contracts: config, setup readiness, free tier, model inventory, connectors, diagnostics,
 image generation and structured session control.
 
-Handlers: ``tui_gateway/methods_config.py`` (``config.get``, ``setup.*``, ``diagnostics.*``),
+Handlers: ``tui_gateway/methods_config.py`` (``config.get``, ``setup.*``, ``diagnostics.share_nous``),
 ``methods_config_set.py`` (``config.set``), ``methods_free_tier.py``, ``methods_shared_metrics.py``,
 ``methods_complete.py``
 (``model.options``), ``methods_connectors.py``, ``methods_images.py``, ``methods_session_control.py``
@@ -42,9 +42,10 @@ class ConfigProviderRef(OpenModel):
 class ConfigGetResult(Result):
     """Union of every getter's payload: ``value`` for the simple words, ``config`` for ``full``,
     ``mtime`` / ``mcp_rev`` for the poller, ``model`` / ``provider`` / ``providers`` for ``provider``,
-    ``home`` / ``display`` for ``profile``, ``cwd`` / ``branch`` for ``project``, ``prompt``."""
+    ``home`` / ``display`` for ``profile``, ``cwd`` / ``branch`` for ``project``, ``prompt``.
+    ``value`` is a bool only for ``daybreak`` (the on/off switch Desktop reads as ``value === true``)."""
 
-    value: str | None = None
+    value: str | bool | None = None
     display: str | None = None
     tool_progress: str | None = None
     model: str | None = None
@@ -145,8 +146,6 @@ class SetupRuntimeCheckResult(Result):
     error_code: str | None = None
     free_tier_route: bool | None = None
     profile: str | None = None
-    failure_kind: Literal["exhausted", "auth_missing"] | None = None
-    reset_at: float | None = None
 
 
 method("setup.runtime_check", params=SetupRuntimeCheckParams, result=SetupRuntimeCheckResult,
@@ -174,41 +173,6 @@ class DiagnosticsShareNousResult(Result):
 
 method("diagnostics.share_nous", params=DiagnosticsShareNousParams, result=DiagnosticsShareNousResult,
        doc="Upload a force-redacted debug bundle to Nous-internal diagnostics storage.")
-
-
-# ── diagnostics.account_usage_cache ───────────────────────────────────────────────────────────
-
-
-class DiagnosticsAccountUsageCacheParams(Params):
-    profile: str | None = None
-    session_id: str | None = None
-
-
-class AccountUsageCacheSlot(Result):
-    """One ``agent/account_usage_cache.py`` slot (home-scoped; never a token)."""
-
-    provider: str
-    identity_id: str | None = None
-    base_url: str | None = None
-    inflight: bool
-    inflight_age_s: float | None = None
-    last_try_age_s: float | None = None
-    snapshot_age_s: float | None = None
-    stale: bool
-
-
-class DiagnosticsAccountUsageCacheResult(Result):
-    home: str
-    inflight_count: int
-    slots: list[AccountUsageCacheSlot]
-    refresh_after_s: float
-    inflight_expire_s: float
-    snapshot_stale_after_s: float
-
-
-method("diagnostics.account_usage_cache", params=DiagnosticsAccountUsageCacheParams,
-       result=DiagnosticsAccountUsageCacheResult,
-       doc="Read-only usage-cache state (inflight refresh claims, try/snapshot ages) for the scoped home.")
 
 
 # ── free tier ─────────────────────────────────────────────────────────────────────────────────
@@ -409,9 +373,8 @@ method("shared_metrics.desktop_feature_use", params=SharedMetricsDesktopFeatureU
 
 
 class SharedMetricsDesktopFrictionParams(ProfileParams):
-    """``kind`` notice_dismissed|error_toast|renderer_crash|backend_disconnect|slow_frame; ``detail`` a
-    closed code-defined word for that kind (notice id, error category, crash reason, drop reason, frame
-    duration bucket), never message text."""
+    """A Desktop friction kind and its code-defined detail (e.g. limit_card_shown / free_plan_limit).
+    Both are checked against the shared metrics vocabulary; never send message text."""
 
     kind: str
     detail: str
@@ -458,7 +421,7 @@ class SharedMetricsDesktopModeDay(Params):
 
 class SharedMetricsDesktopActionDay(Params):
     action: str
-    via: Literal["click", "menu", "palette", "shortcut"]
+    via: Literal["click", "menu", "palette", "shortcut", "state"]
     count: int
 
 
@@ -479,6 +442,27 @@ class SharedMetricsDesktopDailyResult(Result):
 method("shared_metrics.desktop_daily", params=SharedMetricsDesktopDailyParams,
        result=SharedMetricsDesktopDailyResult,
        doc="Record one finished Desktop day (mode use + button presses); recorded=false keeps it for a retry.")
+
+
+class SharedMetricsDesktopLongFrameCount(Params):
+    """Long animation frames counted in one duration bucket while the window was visible."""
+
+    bucket: Literal["50ms_to_100ms", "100ms_to_250ms", "250ms_to_1s", "1s_to_5s", "gte_5s"]
+    count: int
+
+
+class SharedMetricsDesktopLongFramesParams(ProfileParams):
+    """One finished UTC day's long-frame histogram and visible window time, aggregated on the client.
+    ``day`` (YYYY-MM-DD) only latches a resend and is never recorded."""
+
+    day: str
+    frames: list[SharedMetricsDesktopLongFrameCount] = Field(default_factory=list)
+    visible_ms: float = 0
+
+
+method("shared_metrics.desktop_long_frames", params=SharedMetricsDesktopLongFramesParams,
+       result=SharedMetricsDesktopDailyResult,
+       doc="Record one finished Desktop day's long-frame histogram (uncapped); recorded=false keeps it for a retry.")
 # ---- end v5 desktop ----
 
 
@@ -541,13 +525,6 @@ class ProviderUsageWindow(Result):
     scope: Literal["account", "model"] = "account"
 
 
-class ProviderUsageModelCooldown(Result):
-    """A live per-model rate-limit cooldown on one account (``until`` is ISO)."""
-
-    model: str
-    until: str
-
-
 class ProviderUsageAccount(Result):
     """One account of a provider's credential pool (``hermes_cli/inventory.py::_pool_usage_accounts``).
     ``id`` is a stable non-secret account identity (never a key or URL); ``label`` may be empty (UI
@@ -561,27 +538,13 @@ class ProviderUsageAccount(Result):
 
     ``resets_at``: for a limited account, the LATEST of its exhausted account-scoped windows (or a
     live cooldown when later); ``None`` when unknown (the frontend renders its own advisory, e.g.
-    the earliest limited sibling).
-
-    Sanitized cause fields (classified codes and timestamps only, never a provider message):
-    ``limit_kind`` (set only when ``limited``): ``quota`` — the account is out (exhausted
-    account-scoped window, billing, or a provider usage/quota reason such as Codex
-    ``usage_limit_reached``) and waits for the provider's reset; ``cooldown`` — a temporary pool
-    bench (rate limit, transient auth) that ends on its own. Both block selection. ``reason``:
-    ``quota_window`` / ``billing`` / ``usage_limit`` / ``rate_limit`` / ``auth`` / ``cooldown``
-    (``auth`` also marks an ``unavailable`` row). ``cooldown_until``: ISO expiry of a live
-    credential-wide cooldown. ``model_cooldowns``: live per-model rate-limit cooldowns that leave
-    the account usable for other models (entitlement benches excluded)."""
+    the earliest limited sibling)."""
 
     id: str
     label: str = ""
     windows: list[ProviderUsageWindow] = Field(default_factory=list)
     state: Literal["ready", "limited", "unknown", "unavailable"]
     resets_at: str | None = None
-    limit_kind: Literal["quota", "cooldown"] | None = None
-    reason: Literal["quota_window", "billing", "usage_limit", "rate_limit", "auth", "cooldown"] | None = None
-    cooldown_until: str | None = None
-    model_cooldowns: list[ProviderUsageModelCooldown] = Field(default_factory=list)
 
 
 class ProviderUsage(Result):
@@ -621,8 +584,13 @@ class ModelOptionProvider(OpenModel):
     free_tier_row: bool | None = None
     unavailable_models: list[str] | None = None
     plan_usage: PlanUsage | None = None
-    # Usage-window plans only: the gateway's per-plan word per model (free / low / medium / top_tier).
-    usage_levels: dict[str, str] | None = None
+    # Usage-window plans only: the gateway's cost multiplier per priced model (already rounded), the base
+    # model they are against (``1×``) with the gateway's name for it, and the models that draw nothing
+    # from the window (never dimmed).
+    usage_multipliers: dict[str, float] | None = None
+    usage_basis: str | None = None
+    usage_basis_name: str | None = None
+    usage_free_models: list[str] | None = None
     limit: ProviderLimit | None = None
     usage: ProviderUsage | None = None
 

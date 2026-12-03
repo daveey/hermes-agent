@@ -9,31 +9,16 @@ anchored on concrete command identifiers — so they cannot fire on prose. Defen
 
 from __future__ import annotations
 
-import itertools
 import logging
 import os
 import re
-import shlex  # unused here; tests reach shlex.shlex through lifecycle_guard.shlex
+import shlex
+import signal
 import stat
 import sys
+from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
-
-from cron.lifecycle_guard_aliases import _may_define_alias, _session_aliases_shadow_consumers
-from cron.lifecycle_guard_groups import CONTROL_CHARS as _CONTROL_CHARS
-from cron.lifecycle_guard_groups import (
-    heredoc_scripts, heredoc_views_overflow, iter_script_segment_contexts, join_continued_lines)
-from cron.lifecycle_guard_words import REDIRECTION as _REDIRECTION
-from cron.lifecycle_guard_words import redirection_parts, tokenize_redirections
-from cron.lifecycle_guard_fds import carry_exec_descriptors
-from cron.lifecycle_guard_lines import join_line_continuations
-# Lines a printer may print, walked as the sink's command (moved out for FILE_LINES).
-from cron.lifecycle_guard_printf import printed_argument_lines as _printed_argument_lines
-from cron.lifecycle_guard_printf import with_escapes_decoded as _with_escapes_decoded
-from cron.lifecycle_guard_substitutions import SubstitutionNestingLimit
-from cron.lifecycle_guard_tokens import _iter_command_token_lists, _shlex_tokens
-# How `uv [global options] run [options] <command>` reads its argv.
-from cron.lifecycle_guard_uv import _uv_run_command_indices
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +54,7 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     # sit alongside `unload`: Apple deprecated load/unload in favour of bootstrap/bootout, so `bootout` is
     # the modern spelling of an already-listed verb, `remove` is its legacy sibling, and `disable` is what
     # makes an unload durable across boots. Omitting them left the bypassable approval layer
-    # (tools/approval.py, skipped on force=True) as the only cover, while this hard block — documented as
+    # (approval/gate.py, skipped on force=True) as the only cover, while this hard block — documented as
     # "force=True cannot help here" — let them through (#80260).
     r"|(?:launchctl\s+(?:kickstart|unload|load|stop|restart|submit|bootstrap|bootout|remove|disable)\b[^\n]*\bhermes[.\-]?gateway)"
     # Branch C: systemctl ops on a hermes-gateway unit.
@@ -88,8 +73,10 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
 # `taskkill /F /IM python.exe`, `pkill -9 python3` or `killall python` carry no hermes/gateway token
 # yet terminate it (#113667). Token-aware rather than a line regex: option VALUES are never read as
 # targets (`pkill -u <user> chrome`), `-f` cmdline patterns are judged as patterns, and other image
-# names (`taskkill /F /IM chrome.exe`) stay available. Numeric-PID kills are out of scope:
-# the explicit PID / `proc_*` id IS the ownership-scoped route the rejection points to.
+# names (`taskkill /F /IM chrome.exe`) stay available. Numeric-PID kills of OTHER processes stay
+# allowed (the explicit PID / `proc_*` id IS the ownership-scoped route the rejection points to); a
+# literal PID equal to the gateway's own is refused only when the caller passes ``gateway_pid``
+# (same PID namespace by construction, see `_targets_gateway_pid`).
 _INTERPRETER_IMAGE_RE = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
 _HOST_INTERPRETER_NAME = Path(sys.executable).name.lower() if sys.executable else ""
 _KILLER_VALUE_OPTIONS = {
@@ -217,19 +204,11 @@ def _segment_names_host_interpreter(tokens: list[str], killers: frozenset[str]) 
 
 
 def contains_host_interpreter_kill(text: str) -> bool:
-    """Conservatively match when substitution nesting prevents a complete scan."""
-    try:
-        return _contains_host_interpreter_kill(text)
-    except (SubstitutionNestingLimit, RecursionError):
-        return True
-
-
-def _contains_host_interpreter_kill(text: str) -> bool:
     """Branch E entrypoint: a process killer aimed at the interpreter image hosting the gateway, or a
     name-derived PID feed into one (`pgrep python | xargs kill`, `kill $(pidof python3)`,
     `Get-Process python | Stop-Process`). Segment-tokenized, so quoted/spliced spellings and Python
     argv lists resolve the same way the shell resolves them."""
-    normalized = join_line_continuations(text)
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
     kill_verb_present = bool(_KILL_VERB_RE.search(normalized))
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
@@ -251,8 +230,8 @@ def _contains_host_interpreter_kill(text: str) -> bool:
 # split across continuation lines (e.g. `launchctl submit \` / `  -l ai.hermes.gateway-... \` / `  -- ...`,
 # the exact reported shape in #62891) would otherwise slip past. Collapse continuations to a single space
 # before matching, mirroring what the shell itself does, rather than loosening `[^\n]*` and risking false
-# positives across genuinely separate lines. `join_line_continuations` (cron/lifecycle_guard_lines.py)
-# does the collapse; a comment's trailing backslash continues nothing there, as in bash.
+# positives across genuinely separate lines.
+_SHELL_LINE_CONTINUATION = re.compile(r"\\\r?\n[ \t]*")
 
 # Python argv-list punctuation (`subprocess.run(["launchctl", "bootout", ...])`) separates exec'd
 # words with brackets/commas. Stripped only for the token-join re-scan, never from raw text.
@@ -295,11 +274,11 @@ _LAUNCHCTL_LIFECYCLE_VERBS_RE = re.compile(
 _HERMES_GATEWAY_LABEL_RE = re.compile(r"(?i)\bhermes[.\-]?gateway\b")
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
-# bash long options that consume the NEXT token (`bash --rcfile FILE script`).
-_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--rcfile", "--init-file"})
+_SHELL_OPTIONS_WITH_VALUES = frozenset({"-O", "+O", "-o", "+o"})
 _SHELL_COMMAND_FLAGS = {"-c", "--command"}
 _MAX_REFERENCED_SCRIPT_BYTES = 1024 * 1024
 _MAX_REFERENCED_SCRIPT_DEPTH = 8
+_CONTROL_CHARS = frozenset(";&|()")
 
 # Directory names directly under `Library` that mark a FileProvider-backed subtree: `Mobile
 # Documents` is iCloud Drive; `CloudStorage` hosts third-party providers (Dropbox, OneDrive, Google
@@ -320,8 +299,7 @@ _UNSAFE_DATA_ARG_MARKERS = ("`", "$(", "<(", ">(", "\\!")
 _DOT_COMMAND_ARGUMENT = re.compile(r"^\.[A-Za-z]")
 # A data sink piped into a shell/interpreter can feed matched lines to execution; never mask it.
 _PIPE_TO_INTERPRETER = re.compile(
-    r"\|\s*&?\s*(?:sudo\s+)?(?:(?:sh|bash|dash|ksh|zsh|xargs|eval|source)\b"
-    r"|(?:python[\d.]*|pypy[\d.]*|py|uv)(?![\w.-]))"
+    r"\|\s*&?\s*(?:sudo\s+)?(?:sh|bash|dash|ksh|zsh|xargs|eval|source)\b"
 )
 
 # Bytes sniffed before reading a referenced file in full (see _BINARY_MAGICS).
@@ -338,15 +316,12 @@ _ReadRemoteScriptFn = Callable[[str], Optional[str]]
 _TRANSPARENT_COMMAND_PREFIXES = frozenset({
     "sudo", "doas", "env", "nohup", "setsid", "nice", "ionice", "stdbuf",
     "timeout", "exec", "command", "builtin", "eatmydata",
-    # time(1) (`/usr/bin/time x`, `command time x`); the `time` keyword is peeled separately.
-    "time",
     # Privilege and namespace wrappers: options, then the command they run.
     "pkexec", "su", "runuser", "setpriv", "systemd-run", "nsenter", "unshare",
 })
 
 # Wrapper options that consume the NEXT token, so a value is never mistaken for the command.
 _TRANSPARENT_PREFIX_VALUE_OPTIONS = {
-    "exec": {"-a"},
     "sudo": {"-u", "-g", "-U", "-C", "-p", "-r", "-t", "-T", "--user", "--group", "--prompt"},
     "doas": {"-u", "-C"},
     "env": {"-u", "--unset", "-S", "--split-string", "-C", "--chdir"},
@@ -354,7 +329,6 @@ _TRANSPARENT_PREFIX_VALUE_OPTIONS = {
     "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
     "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
     "timeout": {"-s", "-k", "--signal", "--kill-after"},
-    "time": {"-f", "--format", "-o", "--output"},
     "pkexec": {"--user"},
     "su": {"-s", "--shell", "-g", "--group", "-G", "--supp-group"},
     "runuser": {"-u", "--user", "-s", "--shell", "-g", "--group", "-G", "--supp-group"},
@@ -378,10 +352,6 @@ _STRING_COMMAND_OPTIONS = {
 _TRANSPARENT_PREFIX_OPERANDS = {"timeout": 1}
 
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-# Python program runners whose file operand (or stdin) is scanned as Python source.
-_PYTHON_RUNNER_RE = re.compile(r"^(?:pythonw?|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$|^py(?:\.exe)?$")
-_PYTHON_SOURCE_SUFFIXES = (".py", ".pyw")
 
 # Bound the walk: a pathological token run must not spin here.
 _MAX_PREFIX_PEELS = 8
@@ -425,17 +395,8 @@ def _contains_launchctl_gateway_lifecycle(normalized_text: str) -> bool:
     )
 
 
-def contains_gateway_lifecycle_command(text: str, *, mask_heredocs: bool = True) -> bool:
-    """Return a conservative match if substitution nesting prevents a complete scan."""
-    try:
-        return _contains_gateway_lifecycle_command(text, mask_heredocs=mask_heredocs)
-    except (SubstitutionNestingLimit, RecursionError):
-        return True
-
-
-def _contains_gateway_lifecycle_command(text: str, *, mask_heredocs: bool = True) -> bool:
-    """Return True if *text* contains a gateway lifecycle command pattern. ``mask_heredocs=False``
-    scans inert-looking heredoc bodies too (a session alias may shadow their consumer).
+def contains_gateway_lifecycle_command(text: str) -> bool:
+    """Return True if *text* contains a gateway lifecycle command pattern.
 
     Passes, in order: raw-text regex (the only pass that fires on inputs shlex cannot tokenize, e.g.
     Python source); profile-flag form; the same regex on each shell-tokenized segment with quotes/
@@ -461,11 +422,13 @@ def _contains_gateway_lifecycle_command(text: str, *, mask_heredocs: bool = True
     # Heredoc bodies that are provably inert data (quoted delimiter, data-sink consumer like `cat > file
     # <<'EOF'`) are masked before scanning (#88336): a runbook line "a human can run: hermes gateway
     # restart" inside such a body is documentation, not a command this shell will execute.
-    from tools.shell_heredoc import strip_inert_heredoc_bodies
+    # ``mask_code_consumers=False`` keeps python/osascript bodies visible: their payload reaches a
+    # shell at runtime (``os.system``, ``do shell script``), so masking it here would let an inline
+    # lifecycle command hide in the blanked body (#127698).
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
-    if mask_heredocs:
-        text = strip_inert_heredoc_bodies(text)
-    normalized = join_line_continuations(text)
+    text = strip_inert_heredoc_bodies(text, mask_code_consumers=False)
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
     if _GATEWAY_LIFECYCLE_PATTERN.search(normalized):
         return True
     # Profile-flag form: blocked only when the named profile IS the one running the guard.
@@ -501,6 +464,27 @@ def _contains_gateway_lifecycle_command(text: str, *, mask_heredocs: bool = True
     return _contains_launchctl_gateway_lifecycle(normalized) or contains_host_interpreter_kill(normalized)
 
 
+def first_gateway_lifecycle_match(text: str) -> Optional[str]:
+    """The command-shaped span ``contains_gateway_lifecycle_command`` keys on, for rejection text.
+
+    Covers the raw and shell-tokenized regex passes; None when only the profile-flag, split-label
+    launchctl or interpreter-kill pass fired (callers then fall back to a generic message).
+    """
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", strip_inert_heredoc_bodies(text or ""))
+    match = _GATEWAY_LIFECYCLE_PATTERN.search(normalized)
+    if match:
+        return match.group(0)
+    for segment in _iter_command_segments(normalized):
+        joined = " ".join(segment)
+        for candidate in (joined, _ARGV_LIST_PUNCTUATION.sub(" ", joined)):
+            match = _GATEWAY_LIFECYCLE_PATTERN.search(candidate)
+            if match:
+                return match.group(0)
+    return None
+
+
 # Whole-walk work limits. The per-file cap and depth bound above limit one read, not the walk: a
 # command can reference arbitrarily many scripts, and the pure-Python shlex pass (quadratic on a
 # giant token) once held the GIL for minutes. These caps bound one whole walk and are charged
@@ -522,88 +506,43 @@ class _LifecycleScanBudget:
     cloud placeholder) so the caller can tell the model the real reason (#113944)."""
 
     __slots__ = (
-        "alias_names",
-        "aliases_defined",
         "bytes_remaining",
-        "integer_context",
         "lines_remaining",
-        "mask_heredocs",
-        "overrun",
         "paths_remaining",
         "refusal",
         "remote_reads_remaining",
-        "separator_lines",
-        "variable_candidates",
+        "scanned_bodies",
     )
 
-    def __init__(self, session_aliases: Optional[frozenset[str]] = frozenset(), *,
-                 separator_lines: int = 0) -> None:
+    def __init__(self) -> None:
         # Read the module constants at construction so tests/operators can lower them at runtime.
         self.bytes_remaining = _MAX_LIFECYCLE_SCAN_BYTES
         self.lines_remaining = _MAX_LIFECYCLE_SCAN_LINES
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
         self.refusal: Optional[str] = None
-        # Message-only: which limit the last refused ``charge_text`` hit, e.g. "has 17340 lines,
-        # over the 16384-line scan cap". Never consulted for a verdict.
-        self.overrun: Optional[str] = None
-        # Message-only: newlines a caller added when joining the root text (cron's empty-prompt
-        # join). Charged like any line, never reported as the text's own; spent on the first charge.
-        from cron.lifecycle_guard_variables import VariableCandidates
+        self.scanned_bodies: set[str] = set()
 
-        self.variable_candidates = VariableCandidates()
-        self.separator_lines = separator_lines
-        # Alias names that may expand in walked text: the ones the command's shell already holds
-        # (*session_aliases*, see `scan_gateway_lifecycle`), or ``None`` when any name may be an
-        # alias: unknown session names, or (sticky for the whole walk) any walked text (the
-        # command, an eval payload, a sourced script) that may define one. An alias can make
-        # `NAME ( … )` a keyword-led subshell; only a `(` whose opener holds one of these names
-        # (or any `(`, when ``None``) may be one (t_01a1d565699c975b: a lone `alias ll='ls -l'`
-        # once made `expanduser("~/.hermes/kanban.db")` an executed script).
-        self.alias_names: Optional[frozenset[str]] = (
-            session_aliases if isinstance(session_aliases, frozenset)
-            and all(isinstance(name, str) for name in session_aliases) else None)
-        # Sticky: some walked text may define or enable an alias (see `note_aliases`).
-        self.aliases_defined = False
-        self.integer_context = False  # Sticky possible integer attributes across recursive text.
-        # False when a session alias may shadow a heredoc consumer, wrapper or shell name
-        # (`alias python3=bash`): then no heredoc body is provably inert, so none is masked.
-        self.mask_heredocs = not _session_aliases_shadow_consumers(session_aliases)
-
-    def note_aliases(self, text: str) -> None:
-        """Record (sticky) that walked *text* may define or enable an alias."""
-        if not self.aliases_defined and _may_define_alias(text):
-            self.aliases_defined = True
-            self.alias_names = None
-
-    def charge_text(self, text: str) -> bool:
-        """Charge *text* before tokenization; False when it does not fit (``overrun`` says why)."""
+    def charge_text(self, text: str, *, written_body: bool = False) -> bool:
+        """Charge *text* before tokenization; False when it does not fit. A *written_body* is a
+        substring of text already charged, so only its first scan is free: one ``tee`` body
+        written to many paths is charged again for every further path."""
+        if written_body and text not in self.scanned_bodies:
+            self.scanned_bodies.add(text)
+            return True
         # UTF-8 is >= one byte per code point, so the char count is a free lower bound.
         if len(text) > self.bytes_remaining:
-            self.overrun = _overrun("is at least", len(text), "byte", self.bytes_remaining, _MAX_LIFECYCLE_SCAN_BYTES)
             return False
         encoded = len(text.encode("utf-8", errors="replace"))
         if encoded > self.bytes_remaining:
-            self.overrun = _overrun("is", encoded, "byte", self.bytes_remaining, _MAX_LIFECYCLE_SCAN_BYTES)
             return False
-        separators, self.separator_lines = self.separator_lines, 0
         lines = text.count("\n") + 1
         if lines > self.lines_remaining:
-            # Report the text's own lines (`wc -l` for a newline-terminated file), not the charged
-            # count, which adds one for the last line and one per join separator.
-            own = text.count("\n") - separators + (0 if text.endswith("\n") else 1)
-            self.overrun = _overrun(
-                "has", own, "line", self.lines_remaining, _MAX_LIFECYCLE_SCAN_LINES, charged=lines,
-            )
             return False
         # One huge token is the quadratic shlex case; bound the longest physical line (chars, a
         # lower bound on bytes — tight enough for a DoS bound without a per-line encode).
         longest = max((len(line) for line in text.split("\n")), default=0)
         if longest > _MAX_LIFECYCLE_SCAN_LINE_BYTES:
-            self.overrun = (
-                f"has a {longest}-character line, over the "
-                f"{_MAX_LIFECYCLE_SCAN_LINE_BYTES}-character per-line scan cap"
-            )
             return False
         self.bytes_remaining -= encoded
         self.lines_remaining -= lines
@@ -646,72 +585,14 @@ def lifecycle_scan_root_within_budget(text: str) -> bool:
         return False
 
 
-def lifecycle_scan_budget_summary() -> str:
-    """The walk caps in words, for the "must be scannable" sentence of every caller's refusal."""
-    return (
-        f"within the scan budget ({_format_size(_MAX_LIFECYCLE_SCAN_BYTES)}, "
-        f"{_MAX_LIFECYCLE_SCAN_LINES} lines, {_format_size(_MAX_LIFECYCLE_SCAN_LINE_BYTES)} per line)"
-    )
-
-
-def _format_size(size: int) -> str:
-    for unit, scale in (("MiB", 1024 * 1024), ("KiB", 1024)):
-        if size % scale == 0:
-            return f"{size // scale} {unit}"
-    return f"{size} bytes"
-
-
-def _overrun(
-    verb: str, amount: int, unit: str, remaining: int, cap: int, *, charged: Optional[int] = None,
-) -> str:
-    """``has 17340 lines, over the 16384-line scan cap``, or ``over the N lines left of`` that cap
-    when the text alone would fit but earlier text in the same walk already spent part of it.
-    *charged* is the budget's own count when it differs from *amount*; it is named only when
-    *amount* alone does not exceed what was left."""
-    charged = amount if charged is None else charged
-    counted = f" ({charged} counted)" if amount <= remaining else ""
-    # Name the whole cap only when nothing was spent yet or *amount* alone exceeds it; a charged
-    # count over the cap is not enough (a cap-line file after earlier text is over what is left).
-    if amount > cap or remaining >= cap:
-        return f"{verb} {amount} {unit}s{counted}, over the {cap}-{unit} scan cap"
-    return f"{verb} {amount} {unit}s{counted}, over the {remaining} {unit}s left of the {cap}-{unit} scan cap"
-
-
-def _budget_exhausted(
-    budget: _LifecycleScanBudget, what: str, depth: int, *, source: Optional[str] = None,
-) -> bool:
-    """Fail closed. A ``text`` overrun names the text's *source* (a quoted script path, default
-    "the command") and the cap ``charge_text`` recorded, or the agent cannot tell what to change."""
-    if what == "text":
-        if source:
-            budget.refusal = f"{source} {budget.overrun} (text at depth {depth})"
-        else:
-            budget.refusal = (
-                f"the scan budget was exhausted: the command {budget.overrun} (text at depth {depth})"
-            )
-    else:
-        budget.refusal = f"the scan budget was exhausted ({what} at depth {depth})"
+def _budget_exhausted(budget: _LifecycleScanBudget, what: str, depth: int) -> bool:
     logger.warning(
-        "lifecycle guard scan budget exhausted: %s; "
+        "lifecycle guard scan budget exhausted (%s at depth %d); "
         "failing closed — see _MAX_LIFECYCLE_SCAN_* in cron/lifecycle_guard.py",
-        budget.refusal,
+        what, depth,
     )
+    budget.refusal = f"the scan budget was exhausted ({what} at depth {depth})"
     return True
-
-
-def _depth_limit_reached(budget: _LifecycleScanBudget, depth: int, *, executed: bool) -> bool:
-    """Only executed text turns an incomplete scan into a refusal."""
-    if executed:
-        budget.refusal = f"the scan depth limit was reached (depth {depth})"
-    return executed
-
-
-def _walk_refusal(budget: _LifecycleScanBudget, command: str, depth: int, executed: bool) -> Optional[bool]:
-    """Verdict before a walk: depth cap, or ``$(…)`` heredoc terminator views past their cap."""
-    if executed and heredoc_views_overflow(command):
-        budget.refusal = "a `<<$(…)` heredoc delimiter has too many possible end lines; use a plain word"
-        return True
-    return _depth_limit_reached(budget, depth, executed=executed) if depth >= _MAX_REFERENCED_SCRIPT_DEPTH else None
 
 
 def _unreadable_reason(path: Path) -> str:
@@ -738,6 +619,39 @@ def _refuse_unreadable(budget: _LifecycleScanBudget, path: Path, reason: str) ->
 
 # --- shell tokenization -----------------------------------------------------------------------
 
+def _split_logical_lines(text: str) -> list[str]:
+    """Split on newlines outside quotes (a quoted newline is data, not a separator); honors
+    escapes."""
+    lines: list[str] = []
+    current: list[str] = []
+    in_single = in_double = escape = False
+    for ch in text:
+        if escape:
+            escape = False
+        elif ch == "\\":
+            escape = True
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "\n" and not in_single and not in_double:
+            lines.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    if current:
+        lines.append("".join(current))
+    return lines
+
+
+def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> list[str]:
+    """POSIX-tokenize one shell line, honoring quotes and `#` comments; raises ValueError."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation_chars)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    return list(lexer)
+
+
 def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterator[list[str]]:
     """Yield non-empty runs of *tokens* between control-operator tokens; with *keep_controls* each
     control token is also yielded as its own segment so the line can be rebuilt in order."""
@@ -756,58 +670,19 @@ def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterat
 
 
 def _iter_command_segments(command: str) -> Iterator[list[str]]:
-    """Yield shell-tokenized command segments per logical line (see ``_iter_command_token_lists``)."""
-    for tokens in _iter_command_token_lists(command):
+    """Yield shell-tokenized command segments per logical line; a line shlex rejects (unbalanced
+    quotes) falls back to per-physical-line tokenization."""
+    for line in _split_logical_lines(command.replace("\\\n", "")):
+        try:
+            tokens = _shlex_tokens(line)
+        except ValueError:
+            for physical_line in line.splitlines():
+                try:
+                    yield from _split_segments(_shlex_tokens(physical_line))
+                except ValueError:
+                    continue
+            continue
         yield from _split_segments(tokens)
-
-
-def _peel_reserved_words(segment: list[str]) -> int:
-    """Shared keyword walk for command lists, printers and arithmetic name consumers."""
-    from tools.shell_command_position import peel_reserved_words
-
-    return peel_reserved_words(segment)
-
-
-def _opens_call_arguments(segment: list[str]) -> bool:
-    """Whether ``(`` follows an interpreter call, not a shell command prefix.
-
-    Keywords are recognized in command position, including operands such as
-    ``time -p`` and ``coproc name``. Merely inspecting the adjacent word mistakes
-    these executable subshells for inert interpreter arguments. Conversely an
-    ordinary command's argument named ``time`` is not a shell keyword.
-    """
-    if _peel_reserved_words(segment) == len(segment):
-        return False
-    return not segment[-1].endswith(("$", "<", ">", "="))
-
-
-def _iter_segment_contexts(
-    command: str, alias_names: frozenset[str] = frozenset(),
-    *, carry_descriptors: bool = True,
-) -> Iterator[tuple[list[str], bool, list[str]]]:
-    """``(segment, call_argument, piped_files)``: whether the segment is the argument list of a
-    call (the segment right after a ``(`` that follows an ordinary word), and the files a ``cat``
-    pipes into its stdin (``cat f.sh | bash``), through groups, compound commands and process
-    substitution too (``{ cat f; } | bash``, ``cat f | if …; fi``, ``bash <(cat f)``), across
-    lines; each heredoc body is walked alone. A ``(`` whose opener holds any word in
-    *alias_names* is never a call: the alias may expand to a keyword (``alias t='time '``)."""
-    def opens_call(segment: list[str]) -> bool:
-        return _opens_call_arguments(segment) and alias_names.isdisjoint(segment)
-    for script in heredoc_scripts(command):
-        lines = join_continued_lines(_iter_command_token_lists(script))
-        if carry_descriptors:
-            lines = carry_exec_descriptors(lines, pattern=_REDIRECTION, control_chars=_CONTROL_CHARS)
-        yield from iter_script_segment_contexts(
-            lines,
-            cat_operands=_cat_operands, cat_relays_stdin=_cat_relays_stdin,
-            opens_call_arguments=opens_call, peel_reserved_words=_peel_reserved_words,
-            stdin_redirections=lambda words: _split_redirections(words)[1])
-
-
-def _iter_positioned_command_segments(command: str) -> Iterator[tuple[list[str], bool]]:
-    """``_iter_command_segments`` plus whether each segment is the argument list of a call."""
-    for segment, call_argument, _ in _iter_segment_contexts(command):
-        yield segment, call_argument
 
 
 def _executable_name(token: str) -> str:
@@ -817,19 +692,13 @@ def _executable_name(token: str) -> str:
     return Path(token).name or token
 
 
-def _peel_transparent_prefixes(segment: list[str], index: int, limit: int = _MAX_PREFIX_PEELS) -> int:
-    """Index of the command a chain of at most *limit* wrappers executes. Unchanged if not a
-    wrapper; may be ``len(segment)`` when a wrapper has no operand — callers must bounds-check."""
-    for _ in range(limit):
+def _peel_transparent_prefixes(segment: list[str], index: int) -> int:
+    """Index of the command a wrapper chain actually executes. Unchanged if not a wrapper; may be
+    ``len(segment)`` when a wrapper has no operand — callers must bounds-check."""
+    for _ in range(_MAX_PREFIX_PEELS):
         if index >= len(segment):
             return index
         name = _executable_name(segment[index])
-        if name == "uv":
-            uv_command = _peel_uv_run(segment, index)
-            if uv_command is None:
-                return index
-            index = uv_command
-            continue
         if name not in _TRANSPARENT_COMMAND_PREFIXES:
             return index
         value_options = _TRANSPARENT_PREFIX_VALUE_OPTIONS.get(name, frozenset())
@@ -867,104 +736,7 @@ def _executed_command_index(segment: list[str]) -> Optional[int]:
     return index if index < len(segment) else None
 
 
-def _peel_uv_run(segment: list[str], index: int) -> Optional[int]:
-    """Index of the command ``uv [opts] run [opts] <command>`` runs (may be ``len(segment)``);
-    ``None`` when *index* is not such a ``uv`` (``uv pip ...``, ``uv tool run``)."""
-    indices = _uv_run_command_indices(segment, index)
-    return indices[0] if indices else None
-
-
-def _uv_alternate_command_indices(segment: list[str]) -> list[int]:
-    """Commands a ``uv run`` in *segment* may run besides the one ``_peel_uv_run`` picks (an
-    unknown option read as taking a value), each peeled through further wrappers."""
-    alternates: list[int] = []
-    for position, token in enumerate(segment):
-        if _executable_name(token) != "uv":
-            continue
-        for candidate in _uv_run_command_indices(segment, position)[1:]:
-            peeled = _peel_transparent_prefixes(segment, candidate)
-            if peeled < len(segment) and peeled not in alternates:
-                alternates.append(peeled)
-    return alternates
-
-
-def _runs_under_uv(segment: list[str], index: int) -> bool:
-    """Whether a wrapper chain reached ``segment[index]`` through ``uv run``."""
-    return any(_executable_name(token) == "uv" and _peel_uv_run(segment, position) is not None
-               for position, token in enumerate(segment[:index]))
-
-
-def _split_redirections(arguments: list[str]) -> tuple[list[str], list[str]]:
-    """Strip redirections and follow opened inputs through ordered fd copies/moves to stdin."""
-    kept: list[str] = []
-    opened: dict[str, str] = {}
-    index = 0
-    while index < len(arguments):
-        match = redirection_parts(arguments[index], _REDIRECTION)
-        index += 1
-        if match is None:
-            kept.append(arguments[index - 1])
-            continue
-        fd, operator, target = match
-        if not target and index < len(arguments):
-            target = arguments[index]
-            index += 1
-        fd = fd or ("0" if operator.startswith("<") else "1")
-        source = target.removesuffix("-")
-        provenance = opened.get(source) if operator in ("<&", ">&") else None
-        opened.pop(fd, None)  # Every redirection replaces the destination's old binding.
-        if operator in ("<", "<>") and target:
-            opened[fd] = target
-        elif provenance is not None:
-            opened[fd] = provenance
-        if operator in ("<&", ">&") and target.endswith("-"):
-            opened.pop(source, None)  # A move copies first, then closes its source.
-    return kept, [opened["0"]] if "0" in opened else []
-
-
-def _cat_operands(segment: Optional[list[str]]) -> list[str]:
-    """Files a ``cat`` segment writes to its stdout (its stdout piped on to a program reader),
-    its own stdin included (``cat < f.py | python3``, ``cat - < f.py``, ``tee x < f.py``)."""
-    for view in _command_segment_views(segment) if segment else []:
-        index = _executed_command_index(view)
-        if index is not None and (name := _executable_name(view[index])) in ("cat", "tee"):
-            arguments, stdin = _split_redirections(view[index + 1 :])
-            return [a for a in arguments if name == "cat" and not a.startswith("-")] + stdin
-    return []
-
-
-def _cat_relays_stdin(segment: list[str]) -> bool:
-    """Whether a ``cat`` or ``tee`` segment writes the stdin it is fed (``… | cat | bash``,
-    ``{ cat; } < f``, ``… | tee log | bash``): no redirection, heredoc or here-string of its own
-    on fd 0 (``cat < x``, ``cat <<< x`` ignore the feed) and, for ``cat``, no file operand or a
-    ``-`` one (``cat x.txt`` ignores it; ``tee``'s operands are files it writes)."""
-    for view in _command_segment_views(segment):
-        index = _executed_command_index(view)
-        if index is not None and (name := _executable_name(view[index])) in ("cat", "tee"):
-            words, arguments = iter(view[index + 1 :]), []
-            for word in words:
-                match = redirection_parts(word, _REDIRECTION)
-                if match is None:
-                    arguments.append(word)
-                    continue
-                fd, operator, target = match
-                target = target or next(words, "")
-                if fd in ("", "0") and operator.startswith("<") and (operator, target) != ("<&", "0"):
-                    return False  # `cat < x`, `cat <<< x`, `cat <&3` read their own stdin
-            return name == "tee" or "-" in arguments \
-                or all(argument.startswith("-") for argument in arguments)
-    return False
-
-
 def contains_launchctl_submit_command(command: str) -> bool:
-    """Return a conservative match if substitution nesting prevents a complete scan."""
-    try:
-        return _contains_launchctl_submit_command(command)
-    except (SubstitutionNestingLimit, RecursionError):
-        return True
-
-
-def _contains_launchctl_submit_command(command: str) -> bool:
     """Detect an executed ``launchctl submit``/``bootstrap``, not quoted text.
 
     Label-independent by design: a NEW job's label is attacker-chosen, so a neutral name defeats any
@@ -972,186 +744,13 @@ def _contains_launchctl_submit_command(command: str) -> bool:
 
     See #62891.
     """
-    for segment in _iter_command_segment_views(command):
+    for segment in _iter_command_segments(command):
         index = _executed_command_index(segment)
         if index is not None and _executable_name(segment[index]) == "launchctl":
             arguments = segment[index + 1 :]
             if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
                 return True
     return False
-
-
-_MAX_EXECUTES_NAMED_DEPTH = 4
-
-# External time(1) options that consume the NEXT token (`env time -o log -f %e cmd`).
-_EXTERNAL_TIME_VALUE_OPTIONS = frozenset({"-f", "--format", "-o", "--output"})
-
-
-def _peel_external_time(segment: list[str], index: int) -> int:
-    """Index of the command an external ``time`` runs. After an assignment or a wrapper
-    (``x=1 time cmd``, ``env time cmd``) ``time`` is not the keyword but /usr/bin/time, which
-    the reserved-word walk cannot see; unchanged when *segment[index]* is not ``time``. May be
-    ``len(segment)`` — callers must bounds-check."""
-    for _ in range(_MAX_PREFIX_PEELS):
-        if index >= len(segment) or _executable_name(segment[index]) != "time":
-            return index
-        index += 1
-        while index < len(segment):
-            token = segment[index]
-            if token == "--":
-                index += 1
-                break
-            if token in _EXTERNAL_TIME_VALUE_OPTIONS:
-                index += 2
-                continue
-            if token.startswith("-"):
-                index += 1
-                continue
-            break
-        index = _peel_transparent_prefixes(segment, index)
-    return index
-
-
-def _command_segment_views(segment: list[str]) -> list[list[str]]:
-    """*segment* as written, then without its leading reserved words when it has any, then each
-    of those with its command-position redirections moved just after the executable (see
-    ``_hoist_command_redirections``). Callers read every view, so peeling only ever ADDS a
-    reference. Without the peeled view `time ./x.sh`, `if true; then ./x.sh; fi` and
-    `{ ./x.sh; }` read the keyword as the command and never open ``./x.sh``; without the hoisted
-    one `< f.sh bash` and `bash<f.sh` read the redirection as the command.
-    """
-    peeled = segment[_peel_reserved_words(segment):]
-    views = [segment, peeled] if peeled and len(peeled) != len(segment) else [segment]
-    for view in list(views):
-        hoisted = _hoist_command_redirections(view)
-        if hoisted != view and hoisted not in views:
-            views.append(hoisted)
-    return views
-
-
-def _hoist_command_redirections(segment: list[str]) -> list[str]:
-    """*segment* with each redirection that sits where the command word is read (before it, or
-    glued to it: `< f.py python3`, `sudo < f.sh bash`, `python3<f.py`) moved just after the
-    executable, before any later redirections. Keep their left-to-right binding order while
-    exposing the command. Only the command position is split: an argument such as
-    ``bash -c 'python3<f.py'`` may be quoted program text, and its payload is re-scanned whole."""
-    tokens = list(segment)
-    moved: list[str] = []
-    for _ in range(len(segment)):
-        index = _command_token_index(tokens)
-        if index is None:
-            break
-        index = _peel_transparent_prefixes(tokens, index)
-        if index >= len(tokens):
-            break
-        word = tokens[index]
-        width = _redirection_width(word)
-        if not width:
-            # `python3<f.py`: a word is the command up to its first `<`/`>`.
-            glued = min((p for p in (word.find("<"), word.find(">")) if p >= 0), default=-1)
-            if glued < 0:
-                return tokens[:index + 1] + moved + tokens[index + 1:]
-            tokens[index: index + 1] = [word[:glued], word[glued:]]
-            index += 1
-            width = _redirection_width(tokens[index])
-        moved.extend(tokens[index: index + width])
-        del tokens[index: index + width]
-    return tokens + moved
-
-
-def _redirection_width(word: str) -> int:
-    """Words a redirection starting at *word* spans: 1 with a glued target (``<f``), 2 when the
-    target is the next word (``< f``), 0 when *word* is not a redirection."""
-    match = redirection_parts(word, _REDIRECTION)
-    if match is None:
-        return 0
-    return 1 if match[2] else 2
-
-
-def _iter_command_segment_views(command: str) -> Iterator[list[str]]:
-    """Every ``_command_segment_views`` view of every segment of *command*."""
-    for segment in _iter_command_segments(command):
-        yield from _command_segment_views(segment)
-
-
-def _shell_options_end(arguments: list[str], shell: str) -> tuple[int, bool, bool]:
-    """``(operand_index, command_string, reads_stdin)`` for a POSIX *shell*'s *arguments*: the
-    index of the first operand past the options, whether a ``-c`` option is among them (that
-    operand is then the inline source, not a script), and whether a short-option cluster holds
-    ``s`` (commands come from stdin). ``c`` counts anywhere in a ``-`` cluster (``-ec``, ``-lc``,
-    ``-xc``, ``-ce``), and the options go on after it (``-c -e 'cmd'``) as the shell reads them.
-    Each ``o`` in a short-option cluster (``-o x``, ``-euo pipefail``) consumes the next
-    token, as does each ``O`` (``+O extglob``) except under zsh, whose ``-O`` is the valueless
-    CORRECT flag; ``--rcfile`` and ``--init-file`` consume one too; a lone ``-`` ends the options
-    like ``--``. Shells without a ``-O`` (dash) reject it, so reading its value there only skips
-    a command that never runs."""
-    value_letters = "o" if shell == "zsh" else "oO"
-    index = 0
-    reads_stdin = False
-    command_string = False
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument in ("--", "-"):
-            return index + 1, command_string, reads_stdin
-        if argument in _SHELL_COMMAND_FLAGS:
-            command_string = True
-            index += 1
-            continue
-        if argument in _SHELL_LONG_OPTIONS_WITH_VALUES:
-            index += 2
-            continue
-        if argument.startswith("--"):
-            index += 1
-            continue
-        if argument.startswith(("-", "+")):
-            if argument[0] == "-":
-                reads_stdin = reads_stdin or "s" in argument[1:]
-                command_string = command_string or "c" in argument[1:]
-            index += 1 + sum(letter in value_letters for letter in argument[1:])
-            continue
-        break
-    return index, command_string, reads_stdin
-
-
-def _shell_script_operand(arguments: list[str], shell: str) -> Optional[str]:
-    """The script a POSIX *shell* runs from *arguments*; ``None`` for ``-c`` (inline source) or no
-    operand. Options and their values are skipped as ``_shell_options_end`` describes."""
-    index, command_string, _ = _shell_options_end(arguments, shell)
-    return arguments[index] if not command_string and index < len(arguments) else None
-
-
-def executes_command_named(command: str, name: str, *, _depth: int = 0) -> bool:
-    """Whether *command* EXECUTES a program whose basename is *name*: as a segment's command word
-    (shell keywords such as ``if``/``then``/``time``/``!``, env assignments and wrappers such as
-    sudo/nohup/systemd-run peeled), as the script a shell or Python interpreter runs, or inside an
-    ``sh -c`` payload. A mere mention (``grep x name``) does not count. A command over the scan
-    budget answers False, so callers must not use this as a refusal gate (it serves hints)."""
-    if name not in command or not lifecycle_scan_root_within_budget(command):
-        return False
-    for raw_segment in _iter_command_segments(command):
-        segment = raw_segment[_peel_reserved_words(raw_segment):]
-        index = _executed_command_index(segment)
-        if index is None:
-            continue
-        index = _peel_external_time(segment, index)
-        if index >= len(segment):
-            continue
-        executable = _executable_name(segment[index])
-        if executable == name:
-            return True
-        arguments = segment[index + 1 :]
-        if executable in _SHELL_EXECUTABLES:
-            script = _shell_script_operand(arguments, executable)
-        elif _is_interpreter_image(executable):
-            script = next((t for t in arguments if not t.startswith("-")), None)
-        else:
-            continue
-        if script is not None and _executable_name(script) == name:
-            return True
-    if _depth >= _MAX_EXECUTES_NAMED_DEPTH:
-        return False
-    return any(executes_command_named(payload, name, _depth=_depth + 1)
-               for payload in _iter_shell_command_payloads(command))
 
 
 def _mask_data_sink_arguments(text: str) -> str:
@@ -1170,7 +769,7 @@ def _mask_data_sink_arguments(text: str) -> str:
             lines_out.append(line)
             continue
         try:
-            tokens = tokenize_redirections(line, _shlex_tokens, _REDIRECTION)
+            tokens = _shlex_tokens(line)
         except ValueError:
             lines_out.append(line)
             continue
@@ -1194,21 +793,253 @@ def _mask_data_sink_arguments(text: str) -> str:
     return "\n".join(lines_out) if changed else text
 
 
-def _lifecycle_command_scan_with_data_exemption(text: str, *, mask_heredocs: bool = True) -> bool:
+def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
     """Lifecycle scan exempting matches inside data arguments: cheap regex first (no-match pays
     nothing), then re-scan with data-sink arguments masked; only a surviving match blocks."""
-    # Keep exhaustion typed inside the walk so scan_gateway_lifecycle retains its reason.
-    if not _contains_gateway_lifecycle_command(text, mask_heredocs=mask_heredocs):
+    if not contains_gateway_lifecycle_command(text):
         return False
-    normalized = join_line_continuations(text)
-    return _contains_gateway_lifecycle_command(
-        _mask_data_sink_arguments(normalized), mask_heredocs=mask_heredocs)
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
+    return contains_gateway_lifecycle_command(_mask_data_sink_arguments(normalized))
 
 
-def _direct_lifecycle_scan(command: str, *, mask_heredocs: bool = True) -> bool:
+# Shell syntax words that may precede the executed command in a `;`/`&&`-split segment
+# (`if true; then kill N; fi`). Peeled only for the PID check; shlex has already dropped quotes, so a
+# quoted `'then' kill N` peels too — a harmless over-block of a command that sends nothing.
+_PID_SCAN_SYNTAX_PREFIXES = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"})
+# A redirection operator, longest first: a partial `<<` match on `<<<` would leave the here-string
+# word (`kill <<< -0 N`) to be read as an argument. Operator-only tokens also consume the next word.
+_REDIRECT_OPERATOR_RE = re.compile(r"\d*(?:<<<|<<-|<<|<>|>>|>\||<|>)")
+_KILL_LISTING_OPTIONS = frozenset({"-l", "-L", "--list", "--table"})
+_KILL_SIGNAL_VALUE_OPTIONS = frozenset({"-s", "-n", "--signal"})
+# Signals that leave the gateway running: 0 sends nothing, and SIGUSR2 is the documented
+# faulthandler stack dump (registered with chain=False in gateway/run_startup.py).
+_NONLETHAL_KILL_SIGNALS = frozenset({"0"} | ({"USR2", str(int(signal.SIGUSR2))} if hasattr(signal, "SIGUSR2") else set()))
+
+
+def _is_nonlethal_signal(spec: str) -> bool:
+    return spec.upper().removeprefix("SIG") in _NONLETHAL_KILL_SIGNALS
+
+
+def _is_nonlethal_signal_option(arg: str) -> bool:
+    """``-0`` / ``-s0`` / ``--signal=0``, ``-USR2`` / ``-SIGUSR2`` / ``-sUSR2`` / ``-12`` (Linux numbering)."""
+    return arg[:1] == "-" and (
+        _is_nonlethal_signal(arg.removeprefix("--signal=").lstrip("-"))
+        or (arg[:2] in ("-s", "-n") and _is_nonlethal_signal(arg[2:]))
+    )
+
+
+def _is_pid_operand(token: str, pid: int, *, group: bool = False) -> bool:
+    """*token* names *pid*: ``N``, ``+N``, or (when *group*) the process-group target ``-N`` — the
+    supervised gateway leads its own process group, so a group kill reaches it too."""
+    if token[:1] == "+" or (group and token[:1] == "-"):
+        token = token[1:]
+    # Text compare: int() raises past 4300 digits, which would abort the whole walk.
+    return token.isascii() and token.isdecimal() and token.lstrip("0") == str(pid)
+
+
+def _kill_targets_pid(args: list[str], pid: int) -> bool:
+    """Whether POSIX/procps ``kill`` with *args* signals literal *pid* (listings and signal-0 probes
+    send nothing). A ``-N`` is a signal number until a signal or ``--`` was given; after that it is
+    a process-group target."""
+    position = 0
+    signal_given = False
+    while position < len(args):
+        arg = args[position]
+        if arg == "--":
+            return any(_is_pid_operand(token, pid, group=True) for token in args[position + 1:])
+        # Only before a signal was given: after one, `-0` / `-12` are process-group targets.
+        if arg in _KILL_LISTING_OPTIONS or (not signal_given and _is_nonlethal_signal_option(arg)):
+            return False
+        if arg in _KILL_SIGNAL_VALUE_OPTIONS:
+            if _is_nonlethal_signal(args[position + 1] if position + 1 < len(args) else ""):
+                return False
+            signal_given = True
+            position += 2
+            continue
+        if _is_pid_operand(arg, pid, group=signal_given):
+            return True
+        if redirect := _REDIRECT_OPERATOR_RE.match(arg):  # `kill 2>/dev/null -0 N`: not an operand
+            position += 2 if redirect.end() == len(arg) else 1
+            continue
+        if not arg.startswith("-"):
+            # The first operand ends option parsing: every later word is a target, so in
+            # `kill 99 -N` the `-N` is a process group and `kill 99 -s 0 N` still signals N.
+            return any(_is_pid_operand(token, pid, group=True) for token in args[position + 1:])
+        signal_given = True
+        position += 1
+    return False
+
+
+_STOP_PROCESS_VALUE_PARAMS = frozenset({"-id", "-name", "-n", "-processname", "-inputobject"})
+_WHATIF_SWITCHES = frozenset({"-whatif", "-wi", "-whatif:$true", "-wi:$true"})
+# Stop-Process parameters that take no argument: a `-WhatIf` right after one of these (or after a
+# colon-bound `-X:v`) is a switch; after any other `-X` it may be X's value (`-ErrorVariable -WhatIf`).
+_STOP_PROCESS_SWITCHES = _WHATIF_SWITCHES | frozenset(
+    {"-force", "-passthru", "-confirm", "-cf", "-verbose", "-vb", "-debug", "-db"}
+)
+_WHATIF_PREVIEW_COMMANDS = frozenset({"stop-process", "spps", "kill"})
+# Fail-closed: any of these ANYWHERE in the raw command, quoted or not, turns the preview exemption
+# off. Line breaks other than space/tab (CR, LF, NEL, U+2028/U+2029, NBSP, ...), statement and pipeline
+# separators, call/background `&`, blocks, (sub)expressions, splats, backtick escapes, comments,
+# redirections, `--`/`--%`, Unicode dashes/quotes, and a nested powershell/pwsh (-c / -EncodedCommand).
+_WHATIF_PREVIEW_DISQUALIFIER_RE = re.compile(r"(?i)[^\S \t]|[;|&{}()@$#`,%\\<>\u2010-\u201f]|--|powershell|pwsh")
+# A colon-bound WhatIf (or a prefix of it): only `:$true` is a preview, `:$false` / `:0` run the stop.
+_WHATIF_BOUND_RE = re.compile(r"(?i)-(?:wh[a-z]*|wi):")
+
+
+def _preview_words(command: str) -> Optional[list[tuple[str, bool]]]:
+    """Space/tab-separated words of *command*, each with whether it contains a quote; None when a
+    quote is unbalanced."""
+    words: list[tuple[str, bool]] = []
+    current: list[str] = []
+    quote, quoted = "", False
+    for ch in command:
+        if quote or ch not in " \t":
+            if not quote and ch in "'\"":
+                quote, quoted = ch, True
+            elif ch == quote:
+                quote = ""
+            current.append(ch)
+        elif current:
+            words.append(("".join(current), quoted))
+            current, quoted = [], False
+    if quote:
+        return None
+    if current:
+        words.append(("".join(current), quoted))
+    return words
+
+
+def _is_stop_process_whatif_preview(command: str) -> bool:
+    """Whether the WHOLE raw *command* is one ``Stop-Process … -WhatIf`` statement, i.e. a preview that
+    signals nothing. Exempt only when: no disqualifier (``_WHATIF_PREVIEW_DISQUALIFIER_RE``) appears
+    anywhere; the first word is Stop-Process/spps/kill; every colon-bound WhatIf is ``:$true``; and
+    ``-WhatIf`` / ``-wi`` (optionally ``:$true``) is an unquoted word that does not follow a
+    parameter which takes a value. ``$`` is a disqualifier too, so ``-WhatIf:$true`` is the only word
+    that may carry one."""
+    words = _preview_words(command)
+    if not words or words[0][1] or words[0][0].lower() not in _WHATIF_PREVIEW_COMMANDS:
+        return False
+    # Words split on space/tab only, so every other separator stays inside a word and is seen here.
+    others = [word for word, _ in words if word.lower() not in _WHATIF_SWITCHES]
+    if any(_WHATIF_BOUND_RE.search(word) or _WHATIF_PREVIEW_DISQUALIFIER_RE.search(word) for word in others):
+        return False
+    for (previous, _), (word, quoted) in pairwise(words):
+        previous = previous.lower()
+        # `-X: v` binds the NEXT word to X even when it looks like a parameter (`-ErrorVariable: -WhatIf`).
+        after_value_param = previous[:1] == "-" and (
+            previous.endswith(":") or ":" not in previous and previous not in _STOP_PROCESS_SWITCHES
+        )
+        if not quoted and word.lower() in _WHATIF_SWITCHES and not after_value_param:
+            return True
+    return False
+
+
+def _windows_killer_targets_pid(name: str, args: list[str], pid: int, *, whatif_preview: bool = False) -> bool:
+    """``taskkill /PID n`` (local only: ``/S`` names another host) or ``Stop-Process -Id n`` —
+    also ``/PID:n`` / ``-Id:n``, comma lists split across spaces, and Stop-Process's positional Id.
+    *whatif_preview*: the whole command is a ``-WhatIf`` preview (``_is_stop_process_whatif_preview``)."""
+    # `-Id 1, 2` tokenizes as `1,` `2`: rejoin comma lists before reading values.
+    args = re.sub(r"\s*,\s*", ",", " ".join(args)).split()
+    lowered = [arg.lower() for arg in args]
+    # PowerShell's WhatIf switch previews Stop-Process without signaling the target. Decided on the
+    # raw command, not these shlex args: shlex drops quotes and `{`/`}`/CR boundaries, so a -WhatIf
+    # bound to a scriptblock, a later CR statement or a -ErrorVariable value would look like a switch.
+    if name == "stop-process" and whatif_preview:
+        return False
+    if name == "taskkill" and "/s" in lowered:
+        return False
+    flags = ("/pid", "-pid") if name == "taskkill" else ("-id",)
+    values: list[str] = []
+    position = 0
+    while position < len(args):
+        flag, colon, inline = lowered[position].partition(":")
+        if flag in flags:
+            values.append(inline if colon else (args[position + 1] if position + 1 < len(args) else ""))
+        elif name == "stop-process" and not lowered[position].startswith("-"):
+            # The positional operand binds to -Id. A bare token after an unlisted option
+            # (`-ErrorAction Stop -Id N`) may be that option's value, so keep scanning.
+            values.append(args[position])
+        if name == "stop-process" and flag in _STOP_PROCESS_VALUE_PARAMS and not colon:
+            position += 1
+        position += 1
+    return any(_is_pid_operand(part, pid) for value in values for part in value.split(","))
+
+
+# Wrappers whose payload is a command STRING run in the same PID namespace; their joined operands
+# are re-scanned for the literal-PID check.
+_PID_SCAN_STRING_RUNNERS = {"eval": None, "powershell": ("-c", "-command"), "pwsh": ("-c", "-command"),
+                            "cmd": ("/c", "/k")}
+
+
+def _string_runner_payload(name: str, args: list[str]) -> Optional[str]:
+    """Command text ``eval …`` / ``powershell -c …`` / ``cmd /c …`` hands to a parser, else None."""
+    flags = _PID_SCAN_STRING_RUNNERS[name]
+    if flags is None:
+        return " ".join(args)
+    lowered = [arg.lower() for arg in args]
+    return next((" ".join(args[i + 1:]) for i, flag in enumerate(lowered) if flag in flags), None)
+
+
+# Command-substitution bodies (backtick and `$(…)`, including inside double quotes) run as commands.
+# Matched on raw text, so a single-quoted literal over-blocks — harmless for a gateway-PID kill.
+_PID_SCAN_SUBSTITUTION_RE = re.compile(r"`([^`]*)`|\$\(([^()]*)\)")
+
+
+def _targets_gateway_pid(
+    command: str, gateway_pid: int, *, depth: int = 0, rescan: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """An executed ``kill`` / ``taskkill`` / ``Stop-Process`` whose LITERAL PID operand is the gateway's
+    own (#149944). Dynamic PIDs (``$(pgrep …)``, ``$PPID``) are not resolved. ``sh -c`` payloads and
+    referenced scripts reach this through the recursive walk; ``eval`` / ``powershell -c`` / ``cmd /c``
+    payloads go to *rescan* (the walk passes its own ``recurse``, so they open ``sh -c`` payloads and
+    scripts too). Command substitutions are matched on raw text, quotes included, so they are re-scanned
+    by this check alone: the full walk would fail closed on an inert ``'$(bash /dev/null)'``."""
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+
+    rescan = rescan or (lambda text: _targets_gateway_pid(text, gateway_pid, depth=depth + 1))
+    # Only the top-level command can be a preview: a nested payload / script / substitution never is.
+    whatif_preview = depth == 0 and _is_stop_process_whatif_preview(command)
+    command = strip_inert_heredoc_bodies(command)
+    if depth < _MAX_REFERENCED_SCRIPT_DEPTH:
+        for match in _PID_SCAN_SUBSTITUTION_RE.finditer(command):
+            body = match.group(1) if match.group(1) is not None else match.group(2)
+            if _targets_gateway_pid(body, gateway_pid, depth=depth + 1):
+                return True
+    for segment in _iter_command_segments(command):
+        offset = 0
+        while offset < len(segment):
+            token = segment[offset]
+            if token in _PID_SCAN_SYNTAX_PREFIXES:
+                offset += 2 if token == "time" and segment[offset + 1:offset + 2] == ["-p"] else 1
+            elif redirect := _REDIRECT_OPERATOR_RE.match(token):  # `>/dev/null kill N`
+                offset += 2 if redirect.end() == len(token) else 1  # `> f kill` vs `>f kill`
+            else:
+                break
+        segment = segment[offset:]
+        index = _executed_command_index(segment)
+        if index is None:
+            continue
+        name = _executable_name(segment[index]).lower().removesuffix(".exe")
+        name = "stop-process" if name == "spps" else name  # PowerShell's built-in Stop-Process alias
+        args = segment[index + 1:]
+        if name == "kill" and _kill_targets_pid(args, gateway_pid):
+            return True
+        if name in ("taskkill", "stop-process") and _windows_killer_targets_pid(
+            name, args, gateway_pid, whatif_preview=whatif_preview,
+        ):
+            return True
+        if name in _PID_SCAN_STRING_RUNNERS and depth < _MAX_REFERENCED_SCRIPT_DEPTH:
+            payload = _string_runner_payload(name, args)
+            if payload and rescan(payload):
+                return True
+    return False
+
+
+def _direct_lifecycle_scan(command: str) -> bool:
     """Pure-string direct scans: lifecycle regex (data-exempted) + submit."""
     return (
-        _lifecycle_command_scan_with_data_exemption(command, mask_heredocs=mask_heredocs)
+        _lifecycle_command_scan_with_data_exemption(command)
         or contains_launchctl_submit_command(command)
     )
 
@@ -1317,11 +1148,8 @@ def _iter_option_values(segment: list[str], start: int, option: str) -> Iterator
             yield token[len(prefix):]
 
 
-def _references_at(
-    segment: list[str], index: int, cwd: Optional[str], piped: Optional[list[str]] = None,
-) -> Iterator[Path]:
-    """Yield the scripts the token at *index* executes, if any; *piped* are files a pipe feeds to
-    its stdin, run by a shell given no script operand (or ``-s``)."""
+def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterator[Path]:
+    """Yield the scripts the token at *index* executes, if any."""
     if index >= len(segment):
         return
     executable = segment[index]
@@ -1333,23 +1161,24 @@ def _references_at(
         return
 
     if executable_name in _SHELL_EXECUTABLES:
-        arguments, stdin = _split_redirections(segment[index + 1 :])
-        operand_index, command_string, reads_stdin = _shell_options_end(
-            arguments, executable_name)
-        # An rc file a shell may source (`bash --rcfile x.sh -i`) is scanned like its script; past
-        # the options (`bash clean.sh --rcfile x`) it is only the script's argument.
-        for arg_index in range(min(operand_index, len(arguments)) - 1):
-            if arguments[arg_index] in _SHELL_LONG_OPTIONS_WITH_VALUES:
-                yield from _resolved_or_nothing(arguments[arg_index + 1], cwd)
-        if command_string:
-            return
-        if operand_index < len(arguments):
-            yield from _resolved_or_nothing(arguments[operand_index], cwd)
-        else:
-            reads_stdin = True
-        if reads_stdin:
-            for source in stdin or piped or []:
-                yield from _resolved_or_nothing(source, cwd)
+        arguments = segment[index + 1 :]
+        arg_index = 0
+        while arg_index < len(arguments):
+            argument = arguments[arg_index]
+            if argument == "--":
+                arg_index += 1
+                break
+            if argument in _SHELL_COMMAND_FLAGS:
+                break
+            if argument in _SHELL_OPTIONS_WITH_VALUES:
+                arg_index += 2
+                continue
+            if argument.startswith("-"):
+                arg_index += 1
+                continue
+            break
+        if arg_index < len(arguments) and arguments[arg_index] not in _SHELL_COMMAND_FLAGS:
+            yield from _resolved_or_nothing(arguments[arg_index], cwd)
         return
 
     # A bare "/" is pathlib's division operator in Python sources, not an executable; resolving it
@@ -1358,105 +1187,24 @@ def _references_at(
         yield from _resolved_or_nothing(executable, cwd)
 
 
-def _iter_referenced_shell_scripts(
-    command: str, *, cwd: Optional[str] = None, call_arguments: bool = False,
-    alias_names: frozenset[str] = frozenset(),
-) -> Iterator[Path]:
+def _iter_referenced_shell_scripts(command: str, *, cwd: Optional[str] = None) -> Iterator[Path]:
     """Yield scripts executed directly or through a POSIX shell. Each segment is read at the
-    original token AND at the peeled wrapper target, both with and without leading reserved words
-    (`time`, `!`, `then`, `{`, …) — additive on purpose: peeling must never REMOVE
-    a reference (a local ``./timeout`` is a script, not the coreutils wrapper). With
-    *call_arguments* the same discovery runs over call-argument segments instead
-    (``expanduser("~/x")``): paths there are interpreter string literals, i.e. mentions.
-    A ``(`` led by one of *alias_names* opens no call (see ``_iter_segment_contexts``)."""
-    for segment, is_call_argument, piped in _iter_segment_contexts(command, alias_names):
-        if is_call_argument != call_arguments:
+    original token AND at the peeled wrapper target — additive on purpose: peeling must never REMOVE
+    a reference (a local ``./timeout`` is a script, not the coreutils wrapper)."""
+    for segment in _iter_command_segments(command):
+        index = _command_token_index(segment)
+        if index is None:
             continue
-        for view in _command_segment_views(segment):
-            index = _command_token_index(view)
-            if index is None:
-                continue
-            yield from _references_at(view, index, cwd, piped)
-            peeled = _peel_transparent_prefixes(view, index)
-            # `uv run x.py` runs Python: the interpreter scan reads it, never the shell walk (#77131).
-            for target in [peeled, *_uv_alternate_command_indices(view)]:
-                if target != index and not (
-                        target < len(view) and view[target].endswith(_PYTHON_SOURCE_SUFFIXES)
-                        and _runs_under_uv(view, target)):
-                    yield from _references_at(view, target, cwd, piped)
-
-
-# CPython short options that take a value (glued `-Wignore` or the next token), and the ones after
-# which no script FILE runs (`-c` inline code, `-m` module).
-_PYTHON_VALUE_SHORT_OPTIONS = frozenset("WX")
-_PYTHON_NO_SCRIPT_SHORT_OPTIONS = frozenset("cm")
-_PYTHON_VALUE_LONG_OPTIONS = frozenset({"--check-hash-based-pycs"})
-
-
-def _python_script_operand(arguments: list[str]) -> Optional[str]:
-    """The script file a CPython argv tail runs: ``-`` when the program is read from stdin (a
-    ``-`` operand or none), ``None`` for ``-c``/``-m``. Short-option clusters are read like
-    CPython's getopt (`-uc code` is ``-u -c``)."""
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--":
-            index += 1
-            break
-        if argument == "-" or not argument.startswith("-"):
-            break
-        if argument.startswith("--"):
-            index += 2 if argument in _PYTHON_VALUE_LONG_OPTIONS else 1
-            continue
-        for position, flag in enumerate(argument[1:], start=1):
-            if flag in _PYTHON_NO_SCRIPT_SHORT_OPTIONS:
-                return None
-            if flag in _PYTHON_VALUE_SHORT_OPTIONS:
-                if position == len(argument) - 1:
-                    index += 1  # the value is the next token
-                break
-        index += 1
-    return arguments[index] if index < len(arguments) else "-"
-
-
-def _iter_python_interpreter_scripts(command: str, *, cwd: Optional[str] = None) -> Iterator[Path]:
-    """Yield files a segment runs as ``python3 [options] <file>`` (also ``py``/``pypy3``, behind
-    wrappers and reserved words: ``do /usr/bin/env python3 <file>``, ``uv run [python] <file>``),
-    or feeds a Python reading its program from stdin (``python3 < f``, ``cat f | python3``). An
-    interpreter is never itself a wrapper, so only the executed command is read."""
-    for raw_segment, _, piped in _iter_segment_contexts(command):
-        for segment in _command_segment_views(raw_segment):
-            primary = _executed_command_index(segment)
-            if primary is None:
-                continue
-            for index in [primary, *_uv_alternate_command_indices(segment)]:
-                under_uv = _runs_under_uv(segment, index)
-                if segment[index].endswith(_PYTHON_SOURCE_SUFFIXES) and under_uv:
-                    yield from _resolved_or_nothing(segment[index], cwd)
-                    continue
-                # `uv run -` runs the Python program on its stdin.
-                stdin_program = segment[index] == "-" and under_uv
-                if not stdin_program and not _PYTHON_RUNNER_RE.match(
-                        _executable_name(segment[index]).lower()):
-                    continue
-                arguments, stdin = _split_redirections(segment[index + 1 :])
-                operand = "-" if stdin_program else _python_script_operand(arguments)
-                for source in (stdin or piped) if operand == "-" else [operand] if operand else []:
-                    yield from _resolved_or_nothing(source, cwd)
-
-
-def _python_source_is_unsafe(text: str, budget: _LifecycleScanBudget) -> bool:
-    """Scan an interpreter-run Python file the way ``check_gateway_lifecycle`` scans a ``.py`` cron
-    script: the lifecycle regex with data-sink masking, never the shell reference walk (a
-    false-positive generator on Python sources, #77131). The masker tokenizes, so charge first;
-    text over the budget is not scanned and not refused (see ``_walk_candidates``)."""
-    return budget.charge_text(text) and _lifecycle_command_scan_with_data_exemption(text)
+        yield from _references_at(segment, index, cwd)
+        peeled = _peel_transparent_prefixes(segment, index)
+        if peeled != index:
+            yield from _references_at(segment, peeled, cwd)
 
 
 def _iter_shell_command_payloads(command: str) -> Iterator[str]:
     """Yield code passed through ``sh|bash|... -c`` (and ``su -c`` / ``env -S``) for recursive
-    scanning; reserved words before the shell (`time bash -c …`) are peeled."""
-    for segment in _iter_command_segment_views(command):
+    scanning."""
+    for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
             continue
@@ -1464,23 +1212,66 @@ def _iter_shell_command_payloads(command: str) -> Iterator[str]:
         for option in _STRING_COMMAND_OPTIONS.get(_executable_name(segment[index]), ()):
             yield from _iter_option_values(segment, index, option)
         index = _executed_command_index(segment)
-        if index is None:
-            continue
-        shell = _executable_name(segment[index])
-        if shell not in _SHELL_EXECUTABLES:
+        if index is None or _executable_name(segment[index]) not in _SHELL_EXECUTABLES:
             continue
         arguments = segment[index + 1 :]
-        payload_index, command_string, _ = _shell_options_end(arguments, shell)
-        if command_string:
-            if payload_index < len(arguments):
-                yield arguments[payload_index]
-            continue
-        # Kept from the plain `-c` read, fail closed: a `-c` word past the script operand
-        # (`bash run.sh -c 'x'`) still has its next word scanned.
         for arg_index, argument in enumerate(arguments[:-1]):
             if argument in _SHELL_COMMAND_FLAGS:
                 yield arguments[arg_index + 1]
                 break
+
+
+def _heredoc_write_targets(unit: str) -> Iterator[str]:
+    """Paths a ``cat``/``tee`` heredoc command line writes its body to (``cat > P <<'EOF'``,
+    ``cat <<'EOF' | tee -a P``). Redirect operators tokenize apart from words, so attached
+    spellings (``cat >P<<'EOF'``, ``cat <<'EOF'>P``) yield P too."""
+    try:
+        tokens = _shlex_tokens(unit, ";&|()<>")
+    except ValueError:
+        return
+    for segment in _split_segments(tokens):
+        index = _executed_command_index(segment)
+        if index is None or _executable_name(segment[index]) not in {"cat", "tee"}:
+            continue
+        operator = None
+        for token in segment[index + 1:]:
+            if operator is not None:
+                if operator in {">", ">>", ">|", "&>", "&>>"}:
+                    yield token
+                operator = None
+            elif set(token) <= set("<>|&"):
+                operator = token
+            elif _executable_name(segment[index]) == "tee" and not token.startswith("-"):
+                yield token
+
+
+def _collect_heredoc_written_scripts(
+    command: str, cwd: Optional[str], written: Optional[dict[Path, list[str]]],
+) -> dict[Path, list[str]]:
+    """Add every body a heredoc in *command* writes to a path to *written*. The file does not exist
+    yet when the guard runs, so a later ``bash P`` / ``systemd-run P`` can only be scanned through
+    the body text (#148561). EVERY body is kept, not the last: the script may run between two
+    writes (``>`` then run then overwrite) or hold several appended bodies (``>>``)."""
+    from approval.detection.shell_heredoc import iter_heredoc_bodies
+
+    written = {} if written is None else written
+    for unit, body in iter_heredoc_bodies(command):
+        for target in _heredoc_write_targets(unit):
+            for path in _resolved_or_nothing(target, cwd):
+                bodies = written.setdefault(_resolve_lenient(path), [])
+                if body not in bodies:
+                    bodies.append(body)
+    return written
+
+
+def _walk_candidates(command: str, walk_command: str, cwd: Optional[str], executed: bool) -> list[tuple[Path, bool]]:
+    """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
+    bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
+    that is only written stays documentation (#88336)."""
+    candidates = [(path, executed) for path in _iter_referenced_shell_scripts(walk_command, cwd=cwd)]
+    if walk_command != command:
+        candidates += [(path, False) for path in _iter_referenced_shell_scripts(command, cwd=cwd)]
+    return candidates
 
 
 # --- referenced-script reading ----------------------------------------------------------------
@@ -1621,125 +1412,79 @@ def _read_script_for_scanning(script_path: str) -> tuple[str, Optional[str]]:
 
 # --- recursive walk ---------------------------------------------------------------------------
 
-def _walk_candidates(
-    command: str, walk_command: str, *, cwd: Optional[str], executed: bool,
-    budget: _LifecycleScanBudget,
-) -> Iterator[tuple[Path, bool, bool]]:
-    """``(path, executed, python_source)`` for every path *command* references, executed
-    candidates first.
-
-    Paths named only inside a masked body are still READ: an interpreter body that hands
-    `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
-    oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
-    trip them. Executed candidates come first so a mention never starves a real script's budget. A
-    path in interpreter call syntax (`expanduser("~/x")`, `connect('/d/x.db')`) is a string
-    literal the shell never runs: a mention too, read and scanned but never a fail-closed verdict,
-    unless an alias may turn its `NAME (` into a subshell (`alias T=' '; T ( bash big.sh )`). A
-    `(` led by a known session alias name is never a call (the executed view). Otherwise it is
-    decided lazily, when the entry is reached: the executed candidates before it (a sourced
-    script may define an alias, making every name a possible alias) have been walked by then.
-
-    A file run as ``python3 <file>`` (masked or not) comes last, as ``python_source``: regex-scanned
-    only, never walked as shell, and never failed closed. A file the scan cannot read (oversized, a
-    stream such as ``/dev/stdin``, a device) ran before this scan existed, so only a lifecycle
-    command actually found in it blocks.
-    """
-    names = budget.alias_names or frozenset()
-    entries = [
-        (path, executed, False)
-        for path in _iter_referenced_shell_scripts(walk_command, cwd=cwd, alias_names=names)
-    ]
-    entries += [
-        (path, executed, True)
-        for path in _iter_referenced_shell_scripts(
-            walk_command, cwd=cwd, call_arguments=True, alias_names=names)
-    ]
-    if walk_command != command:
-        entries += [
-            (path, False, False)
-            for call_arguments in (False, True)
-            for path in _iter_referenced_shell_scripts(
-                command, cwd=cwd, call_arguments=call_arguments, alias_names=names)
-        ]
-    for path, candidate_executed, call_argument in entries:
-        yield path, candidate_executed and (budget.alias_names is None or not call_argument), False
-    # Python candidates are never executed (fail-closed) entries, so the unmasked text, a superset
-    # of the masked view, finds them all.
-    for path in _iter_python_interpreter_scripts(command, cwd=cwd):
-        yield path, False, True
+def _scan_written_bodies(
+    bodies: list[str], recurse: Callable[..., bool], cwd: Optional[str], executed: bool,
+) -> bool:
+    """Scan the heredoc bodies written to one run path. Each body is one possible file version (an
+    overwrite replaces the last); their concatenation is the file ``>>`` appends build. Joined
+    overwrites can form a masked ``cat <<'DOC'`` around a command the file really runs, so the join
+    is never scanned alone. A body is a substring of charged text (charge_text frees its first
+    scan only); the join is new text, so it is charged like any other. A script built from large
+    ``>>`` appends therefore costs about twice its size: one near half the walk budget fails
+    closed on the budget refusal."""
+    bodies = list(dict.fromkeys(filter(None, bodies)))
+    if any(recurse(body, cwd, executed, charge=False) for body in bodies):
+        return True
+    return len(bodies) > 1 and recurse("".join(bodies), cwd, executed)
 
 
 def _contains_unsafe_gateway_action(
-    command: str, *, cwd: Optional[str], depth: int, visited: set[object], budget: _LifecycleScanBudget,
+    command: str, *, cwd: Optional[str], depth: int, visited: set[Path], budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
-    source: Optional[str] = None, covered_quote_scope: Optional[tuple] = None,
-    variable_source: bool = True, preserve_cwd: bool = False,
-    visit_identity: Optional[tuple[Path, Optional[str]]] = None,
+    written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
+    gateway_pid: Optional[int] = None,
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
     depth, size, device, live SQLite, cloud) is "nothing to scan" there, never a block (#113944).
-    *source* names where *command* came from (a quoted script path), for budget refusals only."""
+
+    *written* maps paths to the heredoc bodies written to them anywhere in the walk so far. It is
+    shared by every depth so a nested ``sh -c 'bash P'`` / ``systemd-run bash -c P`` payload still
+    resolves P to the body its parent wrote. ``charge=False`` is only for such a body: it is a
+    substring of text already charged, so its first scan is free and any repeat is charged."""
     # Charge BEFORE _direct_lifecycle_scan: every scan in it tokenizes with shlex.
-    if not budget.charge_text(command):
-        return _budget_exhausted(budget, "text", depth, source=source) if executed else False
-    if _direct_lifecycle_scan(command, mask_heredocs=budget.mask_heredocs):
+    if not budget.charge_text(command, written_body=not charge):
+        return _budget_exhausted(budget, "text", depth) if executed else False
+    # Before the PID check: a kill payload it rescans (`sh -c 'bash P'`) resolves P to its written body.
+    written = _collect_heredoc_written_scripts(command, cwd, written)
+
+    def recurse(text: str, cwd: Optional[str], executed: bool, charge: bool = True) -> bool:
+        return _contains_unsafe_gateway_action(
+            text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
+            read_remote_script=read_remote_script, executed=executed, written=written,
+            charge=charge, gateway_pid=gateway_pid,
+        )
+
+    if _direct_lifecycle_scan(command) or (
+        executed and gateway_pid is not None
+        and _targets_gateway_pid(command, gateway_pid, depth=depth, rescan=lambda text: recurse(text, cwd, True))
+    ):
         return True
-    budget.note_aliases(command)
-    from cron.lifecycle_guard_nested_shells import mark_effective_visit
+    if depth >= _MAX_REFERENCED_SCRIPT_DEPTH:
+        return executed
 
-    mark_effective_visit(command, visited, budget, visit_identity, executed=executed)
-    if (refused := _walk_refusal(budget, command, depth, executed)) is not None:
-        return refused
+    # The walks below keep the lenient masked view — NOT the stricter one `_direct_lifecycle_scan`
+    # now uses (#127698): the mask boundary is what separates "executed" from "mentioned" path
+    # candidates below. A path or `sh -c` payload inside a provably-inert heredoc body is never
+    # shell-executed, and an oversized data file mentioned there otherwise fails closed as a
+    # "script" (#110422). Code-bearing bodies do not need walk visibility: an inline payload in
+    # them is already caught by the direct scan, and a path they merely mention must stay a
+    # mention (#113944).
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
-    def recurse(
-        text: str, cwd: Optional[str], executed: bool, source: Optional[str], python_source: bool = False,
-        nested: bool = False, covered_quotes: Optional[tuple] = None, variable_source: bool = True,
-        preserve_source_cwd: bool = preserve_cwd,
-        visit_identity: Optional[tuple[Path, Optional[str]]] = None,
-    ) -> bool:
-        if python_source:
-            return _python_source_is_unsafe(text, budget)
-        with shell_scope(budget, nested):
-            return _contains_unsafe_gateway_action(
-                text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
-                read_remote_script=read_remote_script, executed=executed, source=source,
-                covered_quote_scope=covered_quotes, variable_source=variable_source,
-                preserve_cwd=preserve_source_cwd, visit_identity=visit_identity,
-            )
+    walk_command = strip_inert_heredoc_bodies(command)
 
-    # The walks below must see the same masked view `_direct_lifecycle_scan` sees (#110422): a
-    # path or `sh -c` payload inside a provably-inert heredoc body is never shell-executed, and an
-    # oversized data file mentioned there otherwise fails closed as a "script".
-    from tools.shell_heredoc import strip_inert_heredoc_bodies
+    for payload in _iter_shell_command_payloads(walk_command):
+        if recurse(payload, cwd, executed):
+            return True
 
-    walk_command = (strip_inert_heredoc_bodies(command, nested=True) if budget.mask_heredocs
-                    else command)
-
-    # A nested startup-file shell's input is walked first, with unknown alias names (nit 1).
-    from cron.lifecycle_guard_nested_shells import (
-        collect_nested_shell_inputs, refuse_unresolved_stdin, shell_scope, unvisited_scopes)
-
-    from cron.lifecycle_guard_output import iter_printed_shell_payloads, quote_scope
-
-    session_payloads = list(itertools.chain(_iter_shell_command_payloads(walk_command),
-        (text for text, _raw in iter_printed_shell_payloads(
-            walk_command, include_quoted=covered_quote_scope != quote_scope(cwd, executed, budget)))))
-    nested_texts, nested_scripts, unresolved = collect_nested_shell_inputs(
-        command, walk_command, cwd=cwd, budget=budget, session_payloads=session_payloads)
-    from cron.lifecycle_guard_startup import scan_shell_inputs, script_working_directory
-
-    if refuse_unresolved_stdin(budget, unresolved, executed=executed) or scan_shell_inputs(
-            walk_command, nested_texts, cwd=cwd, executed=executed, budget=budget,
-            covered_scope=covered_quote_scope, recurse=recurse, source=source, variable_source=variable_source):
-        return True
-
-    # A nested shell's script may be a path the ordinary candidates never name: a stdin file
-    # redirected into `su -l bob`, `doas -s`, `sudo -i` or `ssh host` (review 5903452583 B1). It
-    # comes from the executed view, so it is executed, and is walked first in both scopes.
-    nested_only = ((path, executed, False) for path in sorted(nested_scripts))
-    for script_path, candidate_executed, python_source in itertools.chain(nested_only, _walk_candidates(
-            command, walk_command, cwd=cwd, executed=executed, budget=budget)):
+    # Paths named only inside a masked body are still READ: an interpreter body that hands
+    # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
+    # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
+    # trip them. Executed candidates come first so a mention never starves a real script's budget.
+    for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+        if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
+            return True
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
         if _on_cloud_path(script_path):
             if candidate_executed:
@@ -1750,16 +1495,13 @@ def _contains_unsafe_gateway_action(
                 )
             continue
         resolved = _resolve_lenient(script_path)
-        scopes = unvisited_scopes(visited, budget, resolved, python_source=python_source,
-                                  nested=resolved in nested_scripts, executed=candidate_executed,
-                                  working_directory=str(cwd or Path.cwd()) if preserve_cwd else None)
-        if not scopes:
+        if resolved in visited:
             continue
         if not budget.charge_path():
             if candidate_executed:
                 return _budget_exhausted(budget, "paths", depth)
-            continue  # an alias may make a later call-argument entry executed
-        visited.update(itertools.chain.from_iterable((key, key[:2]) for _nested, key in scopes))
+            break  # remaining candidates are all mentions
+        visited.add(resolved)
         # Never read more than the walk can still afford to tokenize; a file larger than the
         # remainder fails closed exactly like an oversized one.
         script_text, unsafe = _read_referenced_script(script_path, max_bytes=budget.bytes_remaining)
@@ -1773,7 +1515,7 @@ def _contains_unsafe_gateway_action(
             if not budget.charge_remote_read():
                 if candidate_executed:
                     return _budget_exhausted(budget, "remote reads", depth)
-                continue
+                break
             script_text, unsafe = _sanitize_remote_script_text(
                 read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
             )
@@ -1787,12 +1529,8 @@ def _contains_unsafe_gateway_action(
                 continue
         if not script_text:
             continue
-        # Startup sources retain the invoking shell's cwd; legacy script walks use the script directory.
-        if any(recurse(
-            script_text, script_working_directory(resolved, cwd, preserve_cwd), candidate_executed,
-            f"`{script_path}`", python_source, nested=nested,
-            visit_identity=(resolved, str(cwd or Path.cwd()) if preserve_cwd else None),
-        ) for nested, _key in scopes):
+        # Relative references inside a script resolve against that script's directory, not the cwd.
+        if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
             return True
     return False
 
@@ -1800,23 +1538,12 @@ def _contains_unsafe_gateway_action(
 def scan_gateway_lifecycle(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
-    source: Optional[str] = None,
-    separator_lines: int = 0,
-    session_aliases: Optional[frozenset[str]] = frozenset(),
+    gateway_pid: Optional[int] = None,
 ) -> tuple[bool, Optional[str]]:
     """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
     size, device, live SQLite, cloud) so callers can tell the model; ``None`` when the verdict is a
-    real lifecycle command or the command is allowed. *source* names the root text in a budget
-    refusal (default "the command"); *separator_lines* counts newlines the caller added to join it,
-    left out of a refusal's reported line count (the budget still charges them).
-
-    *session_aliases* are the alias names the shell running *command* already holds before its
-    first line, outside the walked text: the terminal backend sources a login snapshot holding
-    ``alias -p`` and ``shopt -s expand_aliases`` (``tools/environments/base_session_env.py``).
-    ``None`` means it may hold aliases with unknown names. A session alias name in the words before
-    a ``(`` makes ``NAME ( … )`` possibly a keyword-led subshell (``alias t='time '``); unknown names
-    make every such ``(`` one. A session alias that may rename a heredoc
-    consumer, wrapper or shell (``alias python3=bash``) leaves every heredoc body visible.
+    real lifecycle command or the command is allowed. *gateway_pid* additionally refuses executed
+    literal-PID kills of that process; pass it only when the command runs in this PID namespace.
 
     Total by construction: never raises. Direct scans are pure string ops; the referenced-script
     walk (filesystem, remote backends, shlex on decoded bytes) is best-effort defense-in-depth — an
@@ -1827,17 +1554,13 @@ def scan_gateway_lifecycle(
     every terminal command until the gateway restarts (#77780, #78256), which is strictly worse than either
     verdict.
     """
-    budget = _LifecycleScanBudget(session_aliases, separator_lines=separator_lines)
+    budget = _LifecycleScanBudget()
     try:
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited=set(), budget=budget,
-            read_remote_script=read_remote_script, source=source,
+            read_remote_script=read_remote_script, gateway_pid=gateway_pid,
         )
         return unsafe, budget.refusal if unsafe else None
-    except (SubstitutionNestingLimit, RecursionError):
-        # Frame walkers can exhaust Python's stack before the substitution budget.
-        # Retrying the direct scanner would hit the same parser limit again.
-        return True, 'the substitution nesting limit was reached'
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -1845,10 +1568,12 @@ def scan_gateway_lifecycle(
             exc_info=True,
         )
         try:
-            return _direct_lifecycle_scan(command, mask_heredocs=budget.mask_heredocs), None
+            return _direct_lifecycle_scan(command) or (
+                gateway_pid is not None and _targets_gateway_pid(command, gateway_pid)
+            ), None
         except Exception:
             # If even the data-argument masker fails, fall to raw regex + submit scan: stay total.
-            return (contains_gateway_lifecycle_command(command, mask_heredocs=budget.mask_heredocs)
+            return (contains_gateway_lifecycle_command(command)
                     or contains_launchctl_submit_command(command)), None
 
 
@@ -1869,11 +1594,7 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
     combined = prompt or ""
     python_script = False
     refusal: Optional[str] = None
-    source: Optional[str] = None
-    # An empty prompt still gets the join newline below: charged, but not a line of the script.
-    separator_lines = 0
     if script:
-        source = f"the job prompt plus `{script}`" if prompt else f"`{script}`"
         resolved_script = _resolve_script_path(script)
         # Attribute the refusal correctly: not a lifecycle command, but a cloud path never opened.
         if resolved_script is not None and _on_cloud_path(resolved_script):
@@ -1893,7 +1614,6 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
         python_script = resolved_script is not None and resolved_script.suffix == ".py"
         script_text, refusal = _read_script_for_scanning(script)
         if script_text:
-            separator_lines = 0 if combined else 1
             combined = f"{combined}\n{script_text}"
 
     if refusal:
@@ -1905,23 +1625,21 @@ def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None)
         # The data-exemption masker tokenizes with shlex, so it is charged against the walk budget.
         # The direct command regex below still scans the full text, so a literal `hermes gateway restart`
         # embedded in a .py script is still blocked. See #77131, #78398.
-        budget = _LifecycleScanBudget(separator_lines=separator_lines)
+        budget = _LifecycleScanBudget()
         if not budget.charge_text(combined):
-            unsafe = _budget_exhausted(budget, "text", 0, source=source)
+            unsafe = _budget_exhausted(budget, "text", 0)
             refusal = budget.refusal
         else:
             unsafe = _lifecycle_command_scan_with_data_exemption(combined)
     else:
         unsafe, refusal = scan_gateway_lifecycle(
-            combined, cwd=_resolve_script_directory(script) if script else None, source=source,
-            separator_lines=separator_lines,
+            combined, cwd=_resolve_script_directory(script) if script else None
         )
     if unsafe and refusal:
         raise GatewayLifecycleBlocked(
             f"Blocked: the lifecycle guard could not scan this cron job or referenced script: {refusal}. "
             "Nothing in the job is known to contain a gateway lifecycle command, but a script "
-            f"the job executes must be scannable (a regular text file {lifecycle_scan_budget_summary()}) "
-            "before it can run."
+            "the job executes must be scannable (a regular text file under 1 MiB) before it can run."
         )
     if unsafe:
         raise GatewayLifecycleBlocked(

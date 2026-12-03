@@ -63,7 +63,7 @@ def _aux_key(provider="custom:myep"):
 def _child_pool_keys(base_url, requested="custom:myep"):
     from types import SimpleNamespace
 
-    from tools.delegate_tool_config import _resolve_child_credential_pool
+    from agent.subagents.config import _resolve_child_credential_pool
     parent = SimpleNamespace(provider="openrouter", requested_provider="openrouter", base_url="", _credential_pool=None)
     pool = _resolve_child_credential_pool("custom", parent, base_url, requested)
     return {e.access_token for e in pool.entries()} if pool is not None else set()
@@ -247,7 +247,7 @@ def test_bare_slug_fallback_switch_and_cron_pools_drop_the_old_origin_row(client
     assert _load_credential_pool({"provider": "myep", "base_url": NEW, "requested_provider": "myep"}, "job") is None
     assert pool_for_aux_provider("myep", "myep", load_pool) is None
     # A delegated child on ``delegation.provider: myep`` (provider id kept as the bare slug).
-    from tools.delegate_tool_config import _resolve_child_credential_pool
+    from agent.subagents.config import _resolve_child_credential_pool
     parent = SimpleNamespace(provider="openrouter", requested_provider="openrouter", base_url="", _credential_pool=None)
     child = _resolve_child_credential_pool("myep", parent, NEW, "myep")
     assert child is None or POOLED not in {e.access_token for e in child.entries()}
@@ -288,56 +288,6 @@ def test_aux_task_base_url_override_never_receives_the_entry_origin_key(_isolate
     assert POOLED in {e.access_token for e in pool_for_aux_provider(provider, "myep", load_pool, OLD).entries()}
 
 
-NEW_A, NEW_B = "sk-new...aaaa", "sk-new...bbbb"
-
-
-@pytest.mark.parametrize("provider", ["custom:myep", "myep"])
-def test_aux_429_on_a_base_url_override_rotates_the_row_bound_to_that_address(_isolate_hermes_home, monkeypatch,
-                                                                               provider):
-    """Credential recovery is bound to where the failed request went, through the real ladder: a 429
-    from the task's NEW override benches the NEW row that sent it and rotates to its NEW sibling,
-    never reading the entry's OLD-origin view (which holds neither key)."""
-    from types import SimpleNamespace
-
-    from openai.resources.chat.completions import Completions
-
-    from agent import auxiliary_client as ac
-    from agent.credential_pool import AUTH_TYPE_API_KEY, SOURCE_MANUAL, PooledCredential, load_pool
-    _entry()
-    _add_row()
-    for priority, (row_id, key) in enumerate((("newa01", NEW_A), ("newb01", NEW_B)), start=1):
-        load_pool("myep").add_entry(PooledCredential(
-            provider="myep", id=row_id, label=row_id, auth_type=AUTH_TYPE_API_KEY, priority=priority,
-            source=SOURCE_MANUAL, access_token=key, base_url=NEW))
-    _set(auxiliary={"compression": {"provider": provider, "model": "m", "base_url": NEW}})
-    monkeypatch.setattr("agent.auxiliary_rate_limit_backoff.rate_limit_wait", lambda *_a, **_k: 0.0)
-    for name in ("_try_configured_fallback_chain", "_try_main_fallback_chain", "_try_payment_fallback"):
-        monkeypatch.setattr(ac, name, lambda *_a, **_k: (None, None, ""))
-    sent = []
-
-    class _RateLimited(Exception):
-        status_code = 429
-
-    def _create(self, **kwargs):
-        sent.append((str(self._client.base_url).rstrip("/"), self._client.api_key))
-        if self._client.api_key == NEW_B:
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content="ok", tool_calls=None), finish_reason="stop")], usage=None, model="m")
-        raise _RateLimited("Error code: 429 - rate limit exceeded, retry shortly")
-
-    monkeypatch.setattr(Completions, "create", _create)
-    ac._client_cache.clear()
-
-    resp = ac.call_llm(task="compression", messages=[{"role": "user", "content": "hi"}])
-
-    assert resp.choices[0].message.content == "ok"
-    assert sent == [(NEW, NEW_A), (NEW, NEW_A), (NEW, NEW_B)]
-    rows = {r["id"]: r for r in _stored_rows("myep")}
-    assert rows["newa01"].get("last_status") == "exhausted"
-    assert rows["newb01"].get("last_status") != "exhausted"
-    assert rows["row001"].get("last_status") != "exhausted"
-
-
 def test_resolving_a_same_named_entry_never_moves_the_builtin_pool_to_the_entry_host(_isolate_hermes_home, monkeypatch):
     """A built-in's manual row with no recorded address belongs to the built-in's own address: a
     ``providers.deepseek`` proxy entry neither stamps it with the proxy URL nor sends it there."""
@@ -369,8 +319,8 @@ def test_delegated_child_on_a_builtin_named_entry_leases_no_builtin_key(_isolate
     from types import SimpleNamespace
 
     from hermes_constants import get_hermes_home
-    from tools.delegate_tool_child_run import _lease_child_credential
-    from tools.delegate_tool_config import _resolve_child_credential_pool, _resolve_delegation_credentials
+    from agent.subagents.child_run import _lease_child_credential
+    from agent.subagents.config import _resolve_child_credential_pool, _resolve_delegation_credentials
     proxy = "https://proxy.example/v1"
     monkeypatch.setenv("DEEPSEEK_API_KEY", BUILTIN)
     monkeypatch.setenv("ENTRY_KEY_VAR", "sk-entry-0123456789")

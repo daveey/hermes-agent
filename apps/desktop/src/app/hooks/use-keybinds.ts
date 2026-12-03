@@ -3,11 +3,12 @@ import { useLocation, useNavigate } from 'react-router'
 
 import { closeActiveTab } from '@/app/chat/close-tab'
 import { hudTargetSessionId } from '@/app/hud/handoff'
+import { toggleDeveloperToolPanel } from '@/app/redesign/developer-tool-panel'
 import { setTerminalTakeover } from '@/app/right-sidebar/store'
 import { toggleTerminalPane } from '@/app/right-sidebar/terminal/reveal-focus'
 import { closeActiveTerminal, createTerminal, cycleTerminal } from '@/app/right-sidebar/terminal/terminals'
 import { appViewForPath, isOverlayView } from '@/app/routes'
-import { defaultNewSessionTarget, prepareDefaultNewSession } from '@/app/session/new-session-route'
+import { goBack, historyForward } from '@/app/shell/history-position'
 import {
   activateTreeTabSlot,
   cycleTreeTabInFocusedZone,
@@ -17,10 +18,12 @@ import {
 import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
 import { onReleaseTypingFocus } from '@/components/ui/keyboard-first'
 import { translateNow } from '@/i18n/runtime'
+import { ESCAPE_PRIORITY, isTopEscapeLayer } from '@/lib/escape-layers'
 import { findBarClaimsCombo } from '@/lib/find-in-page'
 import {
   contributedKeybindHandler,
   keybindAction,
+  keybindActionAvailable,
   PROFILE_SLOT_COUNT,
   SESSION_SLOT_COUNT,
   TAB_SLOT_COUNT
@@ -32,13 +35,7 @@ import { markKeybindHandled } from '@/lib/keybinds/handled-keys'
 import { registerBuiltinActionRunner } from '@/lib/keybinds/plugin-actions'
 import { stepReasoningEffort, writeSessionReasoningEffort } from '@/lib/reasoning-step'
 import { openWorktreeDialog } from '@/store/coding-status'
-import {
-  $commandPaletteOpen,
-  openCommandPalettePage,
-  openMoveToProjectPalette,
-  toggleCommandPalette
-} from '@/store/command-palette'
-import { selectThisDeviceForNewChat, thisDeviceLabel } from '@/store/connections'
+import { $commandPaletteOpen, openCommandPalettePage, toggleCommandPalette } from '@/store/command-palette'
 import { recordAction, recordDislike } from '@/store/desktop-metrics'
 import {
   $findInPage,
@@ -58,7 +55,9 @@ import {
   toggleRightSide,
   toggleSidebarOpen
 } from '@/store/layout'
+import { requestNewAgent } from '@/store/new-agent-request'
 import { notifyError } from '@/store/notifications'
+import { togglePortalStatusBarOpen } from '@/store/portal-status-bar'
 import { toggleBrowserTab } from '@/store/preview'
 import {
   $newChatProfile,
@@ -76,22 +75,11 @@ import {
   $currentReasoningEffort,
   $defaultReasoningEffort,
   $selectedStoredSessionId,
-  $sessions,
   markComposerSelectionManual,
-  sessionMatchesStoredId,
   setCurrentReasoningEffort,
   setModelPickerOpen
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { openSessionRename } from '@/store/session-rename'
-import { nextSidebarSessionId } from '@/store/sidebar-visible-order'
-
-// The session on screen: a focused tile/tab, else the main session
-// ($focusedStoredSessionId falls back to $selectedStoredSessionId). Preferring
-// the main session made ⌘] / ⌘[ step from the chat behind an open tab.
-const currentSessionForStep = () => $focusedStoredSessionId.get()
-import { reloadAppAndBackend } from '@/store/reload-all'
-import { toggleSessionBlocked } from '@/store/session-blocked'
 import { reopenLastClosedTile } from '@/store/session-states'
 import {
   $switcherOpen,
@@ -105,6 +93,8 @@ import {
   switcherActive,
   switcherJustClosed
 } from '@/store/session-switcher'
+import { $portalShell } from '@/store/shell-variant'
+import { requestSimplifiedNewSession } from '@/store/simplified-new-session'
 import { toggleStatusbarVisible } from '@/store/statusbar-prefs'
 import { requestThreadPageScroll } from '@/store/thread-scroll'
 import { openNewWindow } from '@/store/windows'
@@ -113,7 +103,6 @@ import { useTheme } from '@/themes/context'
 import {
   requestComposerDictation,
   requestComposerFocus,
-  requestComposerSubmit,
   requestModelMenuToggle,
   requestVoiceToggle
 } from '../chat/composer/focus'
@@ -133,6 +122,16 @@ import {
   sessionRoute,
   SETTINGS_ROUTE
 } from '../routes'
+
+function keybindYieldsToActiveLayer(event: KeyboardEvent, combo: string): boolean {
+  if ($findInPage.get().active && findBarClaimsCombo(combo)) {
+    return true
+  }
+
+  // An in-flight drag owns Escape (HADESK-169): yield so dnd-kit / drag-session cancels the drag
+  // without also aborting a running turn (`composer.cancel`).
+  return event.key === 'Escape' && !isTopEscapeLayer(ESCAPE_PRIORITY.drag - 1)
+}
 
 export interface KeybindRuntimeDeps {
   /** Gateway RPC requester for session-scoped model controls (reasoning). */
@@ -157,6 +156,15 @@ const SWITCHER_MODIFIER_KEYS = new Set(['Alt', 'Control', 'Meta', 'Shift'])
 
 function hasWordEraseModifier(event: KeyboardEvent): boolean {
   return IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey
+}
+
+/** The actions bound to `combo` that this window offers, or undefined when none. An action it does
+ *  not offer (e.g. the statusbar toggle in the redesign) never claims its chord, so the key reaches
+ *  the next action or the page untouched instead of being swallowed as a silent no-op. */
+function offeredActionsFor(combo: string): string[] | undefined {
+  const offered = $comboIndex.get().get(combo)?.filter(keybindActionAvailable)
+
+  return offered?.length ? offered : undefined
 }
 
 // Mount once near the top of the app. Owns the single global keydown listener
@@ -194,15 +202,6 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     profileSwitchHandlers[`profile.switch.${slot}`] = () => {
       switchProfileToSlot(slot)
     }
-  }
-
-  // A current-gateway keyboard new chat should
-  // target the current live profile, not a stale per-profile quick-create
-  // selection from a prior action.
-  const startNewSessionHere = () => {
-    setWorkspaceScope('sessions')
-    $newChatProfile.set(null)
-    deps.startFreshSession()
   }
 
   const goToSession = (sessionId: null | string) => {
@@ -343,28 +342,23 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'nav.artifacts': () => navigateToWorkspacePage(navigate, ARTIFACTS_ROUTE),
     'nav.cron': () => navigate(CRON_ROUTE),
     'nav.agents': () => navigate(AGENTS_ROUTE),
+    'nav.back': () => goBack(navigate),
+    'nav.forward': historyForward,
 
-    // Fork ⌘N: new chat on the saved new-session gateway (right-click a gateway
-    // in the device switcher → "Use for new sessions"). Opening a session
-    // elsewhere never moves it. With no saved
-    // target: This device — re-homes onto the local gateway when another one is
-    // selected (the switch re-homes the fresh draft).
     'session.new': () => {
-      if (defaultNewSessionTarget()) {
-        setWorkspaceScope('sessions')
-        prepareDefaultNewSession()
-        deps.startFreshSession()
-
-        return
-      }
-
-      startNewSessionHere()
-      void selectThisDeviceForNewChat().catch((error: unknown) =>
-        notifyError(error, translateNow('profiles.switchConnectionFailed', thisDeviceLabel()))
-      )
+      // The redesigned sidebar's New-chat row claims this command and starts the chat in the agent of
+      // the chat being viewed. Its claim answers whether it opened one, so a row that is unmounted, a
+      // picker-only mount, or a row still loading its roster falls through to the plain fresh draft
+      // below — the chord is never swallowed by a sidebar that cannot service it.
+      if (requestSimplifiedNewSession()) { return }
+      // Match the sidebar New Session button. A plain keyboard new chat should
+      // target the current live profile, not a stale per-profile quick-create
+      // selection from a prior action.
+      setWorkspaceScope('sessions')
+      $newChatProfile.set(null)
+      deps.startFreshSession()
+      window.dispatchEvent(new CustomEvent('hermes:new-session-shortcut'))
     },
-    // Fork ⌘⇧N: new chat on the currently selected gateway.
-    'session.newSameGateway': () => startNewSessionHere(),
     'session.newTab': () => deps.openNewSessionTab(),
     'session.newWindow': () => void openNewWindow(),
     'session.next': () => cycleTab(1),
@@ -374,48 +368,6 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'session.focusSearch': requestSessionSearchFocus,
     'session.togglePin': deps.toggleSelectedPin,
     'session.archive': deps.archiveSelectedSession,
-    // Fork ⌘B: toggle the selected (else focused) session's blocked flag.
-    'session.toggleBlocked': () => {
-      const sessionId = currentSessionForStep()
-
-      if (!sessionId) {
-        return false
-      }
-
-      toggleSessionBlocked(sessionId)
-    },
-    // ⌘] / ⌘[ (needs-you first) and ⌘⇧] / ⌘⇧[ (any) — sidebar order, wrapping.
-    'session.nextNeedsYou': () => goToSession(nextSidebarSessionId(currentSessionForStep(), 1, false)),
-    'session.prevNeedsYou': () => goToSession(nextSidebarSessionId(currentSessionForStep(), -1, false)),
-    'session.nextSession': () => goToSession(nextSidebarSessionId(currentSessionForStep(), 1, true)),
-    'session.prevSession': () => goToSession(nextSidebarSessionId(currentSessionForStep(), -1, true)),
-    // ⌘⇧E: rename the selected (else focused) session, AI name pre-filled.
-    'session.rename': () => {
-      const sessionId = $selectedStoredSessionId.get() || $focusedStoredSessionId.get()
-
-      if (!sessionId) {
-        return false
-      }
-
-      const profile = $sessions.get().find(s => sessionMatchesStoredId(s, sessionId))?.profile || undefined
-      openSessionRename({ profile, sessionId })
-    },
-    // Fork ⌘R: send "resume" to the active chat as if typed (queues behind a
-    // live turn like any submit).
-    'session.resume': () => requestComposerSubmit('resume', { target: 'active' }),
-    // Fork ⇧⌘R: restart the backend, then reload the window.
-    'app.reloadAll': () => void reloadAppAndBackend(),
-    // ⌘⇧P: typeahead over projects for the selected (else focused) session.
-    'session.moveToProject': () => {
-      const sessionId = $selectedStoredSessionId.get() || $focusedStoredSessionId.get()
-
-      if (!sessionId) {
-        return false
-      }
-
-      const profile = $sessions.get().find(s => sessionMatchesStoredId(s, sessionId))?.profile || undefined
-      openMoveToProjectPalette({ profile, sessionId })
-    },
     'conversation.scrollPageUp': () => requestThreadPageScroll(-1, $focusedStoredSessionId.get()),
     'conversation.scrollPageDown': () => requestThreadPageScroll(1, $focusedStoredSessionId.get()),
     // openWorktreeDialog resolves the target. There is no test for a repo
@@ -433,9 +385,11 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     // ⌘J toggles the physical right side — whatever column lives there in the
     // live tree (the Browser preview column, the files column). Falls back to
     // the terminal when nothing lives on the right (terminal-on-bottom).
-    'view.toggleRightSidebar': () => (layoutHasRightSide() ? toggleRightSide() : toggleTerminalPane()),
+    // The redesign's right side is its one tool panel (as the band's button, titlebar-controls.tsx).
+    'view.toggleRightSidebar': () =>
+      toggleDeveloperToolPanel() || (layoutHasRightSide() ? toggleRightSide() : toggleTerminalPane()),
     'view.toggleReview': toggleReview,
-    'view.toggleStatusbar': toggleStatusbarVisible,
+    'view.toggleStatusbar': () => ($portalShell.get() ? togglePortalStatusBarOpen() : toggleStatusbarVisible()),
     'view.toggleProfileRail': toggleProfileRailVisible,
     'view.toggleSimpleMode': toggleSimpleMode,
     'view.toggleTabStrip': () => void toggleTargetZoneTabStrip(),
@@ -486,7 +440,8 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'profile.next': () => cycleProfile(1),
     'profile.prev': () => cycleProfile(-1),
     'profile.toggleAll': toggleShowAllProfiles,
-    'profile.create': requestProfileCreate
+    'profile.create': requestProfileCreate,
+    'agents.new': requestNewAgent
   }
 
   // Plugins run built-in actions by id (`ctx.runAction`) through this same
@@ -626,7 +581,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       // Escape = composer.cancel, which would abort a live turn). Both
       // listeners are on `window`, so stopPropagation in the bar can't
       // suppress this one — the dispatcher has to yield explicitly.
-      if ($findInPage.get().active && findBarClaimsCombo(combo)) {
+      if (keybindYieldsToActiveLayer(event, combo)) {
         return
       }
 
@@ -634,7 +589,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
         return
       }
 
-      const actionIds = $comboIndex.get().get(combo)
+      const actionIds = offeredActionsFor(combo)
 
       // Unbound printable → type-to-focus. Bound chords (shift+n, …) win above.
       if (!actionIds) {

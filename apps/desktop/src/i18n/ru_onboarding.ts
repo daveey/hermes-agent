@@ -1,14 +1,6 @@
 import type { TranslationOverrides } from './define-locale'
 
 export const ruOnboarding: TranslationOverrides['onboarding'] = {
-  exhaustedProvider: 'Провайдер',
-  exhaustedTitle: (provider: string) => `Лимит ${provider} исчерпан`,
-  exhaustedBody:
-    'Ваши аккаунты подключены, но сейчас ни один не может обработать этот запрос. Выберите другую модель для этого чата или добавьте аккаунт.',
-  exhaustedReset: (time: string) => `Ожидаемый сброс: ${time}`,
-  exhaustedResetUnknown: 'Провайдер не сообщил время сброса лимита.',
-  exhaustedChooseModel: 'Выбрать модель для этого чата',
-  exhaustedAddAccount: 'Добавить аккаунт',
   headerTitle: 'Настроим для вас Hermes Agent',
   headerDesc: 'Подключите провайдера модели, чтобы начать общение. Большинство вариантов — в один клик.',
   preparingInstall: 'Hermes завершает установку. Обычно это занимает меньше минуты при первом запуске.',
@@ -72,6 +64,8 @@ export const ruOnboarding: TranslationOverrides['onboarding'] = {
   waitingAuthorize: 'Ждём вашей авторизации...',
   externalPending: provider =>
     `${provider} входит через собственный CLI. Выполните эту команду в терминале, затем вернитесь и выберите «Я вошёл»:`,
+  qwenOAuthDiscontinued:
+    'Вход Qwen через OAuth больше не поддерживается. Выполните эту команду в терминале, выберите провайдера Qwen с API-ключом, затем вернитесь и выберите «Я вошёл»:',
   signedIn: 'Я вошёл',
   deviceCodeOpened: provider => `Мы открыли ${provider} в вашем браузере. Введите там этот код:`,
   reopenVerification: 'Открыть страницу подтверждения снова',
@@ -83,6 +77,5 @@ export const ruOnboarding: TranslationOverrides['onboarding'] = {
   price: (input, output) => `${input} вход / ${output} выход за Mtok`,
   change: 'Изменить',
   startChatting: 'Начать',
-  defaultChangeNote: model => `«Начать» сделает ${model} моделью по умолчанию для новых чатов.`,
   docs: provider => `Документация ${provider}`
 }

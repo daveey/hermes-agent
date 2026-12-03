@@ -14,9 +14,6 @@ import types
 
 from tui_gateway import server
 from tui_gateway.hosted_room_driver import ROOM_SESSION_SOURCE
-import pytest
-
-pytestmark = pytest.mark.usefixtures("no_background_link_refresh")
 
 
 class _InlineThread:

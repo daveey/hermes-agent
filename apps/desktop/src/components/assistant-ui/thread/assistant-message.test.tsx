@@ -13,13 +13,11 @@ import { en } from '@/i18n/en'
 import type { ErrorCardCopy } from '@/i18n/types'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { $displayTimestamps } from '@/store/display-timestamps'
-import { $notifications } from '@/store/notifications'
-import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
+import { $activeSessionId } from '@/store/session'
 import { type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
 
 import { stubThreadEnvironment } from '../test-utils'
 
-import { AUTO_TAKE_OVER_FRESH_MS, resetAutoTakeOverForTests } from './assistant-message'
 import { formatTimelineRange, formatTimelineTimestamp } from './timestamp'
 
 import { Thread } from '.'
@@ -382,156 +380,6 @@ describe('ownership refusal recovery (#106217)', () => {
   })
 })
 
-describe('Take over here (SESSION_NOT_OWNED)', () => {
-  afterEach(() => {
-    $activeSessionId.set(null)
-    $selectedStoredSessionId.set(null)
-    $notifications.set([])
-  })
-
-  function installDelegate(result: { acknowledged: boolean } | Error) {
-    const takeOverSession = vi.fn(async (runtimeId: string) => {
-      void runtimeId
-
-      if (result instanceof Error) {
-        throw result
-      }
-
-      return { acknowledged: result.acknowledged, previous_owner: null, status: 'taken_over' as const }
-    })
-
-    const resumeTile = vi.fn(async (storedSessionId: string) => storedSessionId)
-    setSessionTileDelegate({ resumeTile, takeOverSession } as unknown as SessionTileDelegate)
-
-    return { resumeTile, takeOverSession }
-  }
-
-  it('sits before Start new session and takes the chat over, refreshes, then re-runs the prompt', async () => {
-    $activeSessionId.set('runtime-1')
-    $selectedStoredSessionId.set('stored-1')
-    const { resumeTile, takeOverSession } = installDelegate({ acknowledged: true })
-    const onReload = vi.fn(async () => {})
-    render(<Harness assistant={ownershipRefusalMessage()} onReload={onReload} />)
-
-    const takeOver = await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-    const startNew = screen.getByRole('button', { name: 'Start new session' })
-    expect(takeOver.compareDocumentPosition(startNew) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-
-    await act(async () => {
-      fireEvent.click(takeOver)
-    })
-
-    await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1))
-    expect(takeOverSession).toHaveBeenCalledWith('runtime-1')
-    expect(resumeTile).toHaveBeenCalledWith('stored-1', { refreshTranscript: true })
-    expect(takeOverSession.mock.invocationCallOrder[0]).toBeLessThan(resumeTile.mock.invocationCallOrder[0])
-    expect($notifications.get().filter(n => n.kind === 'warning')).toEqual([])
-  })
-
-  it('warns when the other window did not confirm, and still re-runs the prompt', async () => {
-    $activeSessionId.set('runtime-1')
-    installDelegate({ acknowledged: false })
-    const onReload = vi.fn(async () => {})
-    render(<Harness assistant={ownershipRefusalMessage()} onReload={onReload} />)
-
-    const takeOver = await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-
-    await act(async () => {
-      fireEvent.click(takeOver)
-    })
-
-    await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1))
-    expect($notifications.get().map(n => [n.kind, n.message])).toContainEqual([
-      'warning',
-      en.assistant.thread.errorTakeOverUnconfirmed
-    ])
-  })
-
-  it('shows the gateway error and does not re-run the prompt when the takeover is refused', async () => {
-    $activeSessionId.set('runtime-1')
-    installDelegate(new Error('registry unreadable'))
-    const onReload = vi.fn(async () => {})
-    render(<Harness assistant={ownershipRefusalMessage()} onReload={onReload} />)
-
-    const takeOver = await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-
-    await act(async () => {
-      fireEvent.click(takeOver)
-    })
-
-    await waitFor(() => expect($notifications.get().some(n => n.kind === 'error')).toBe(true))
-    expect(onReload).not.toHaveBeenCalled()
-  })
-
-  // [daveey] A refusal the backend flagged auto_take_over (the other window only runs a turn Hermes
-  // started itself) takes over and re-sends without a click, once, and only while the card is fresh.
-  function flaggedRefusal(refusedAt: number): ThreadMessage {
-    const message = ownershipRefusalMessage()
-
-    return {
-      ...message,
-      metadata: {
-        ...message.metadata,
-        custom: {
-          errorSurface: {
-            layer: 'gateway',
-            code: 'SESSION_NOT_OWNED',
-            retryable: false,
-            autoTakeOver: true,
-            refusedAt
-          }
-        }
-      }
-    } as unknown as ThreadMessage
-  }
-
-  it('takes a flagged chat over and re-sends on its own, exactly once', async () => {
-    resetAutoTakeOverForTests()
-    $activeSessionId.set('runtime-1')
-    $selectedStoredSessionId.set('stored-auto-1')
-    const { resumeTile, takeOverSession } = installDelegate({ acknowledged: true })
-    const onReload = vi.fn(async () => {})
-    const { rerender } = render(<Harness assistant={flaggedRefusal(Date.now())} onReload={onReload} />)
-
-    await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1))
-    expect(takeOverSession).toHaveBeenCalledWith('runtime-1')
-    expect(resumeTile).toHaveBeenCalledWith('stored-auto-1', { refreshTranscript: true })
-
-    // The re-sent prompt refused again (the holder grabbed it back): a new fresh card waits for the click.
-    rerender(<Harness assistant={flaggedRefusal(Date.now())} onReload={onReload} />)
-    await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-    expect(takeOverSession).toHaveBeenCalledTimes(1)
-    expect(onReload).toHaveBeenCalledTimes(1)
-  })
-
-  it('leaves a stale flagged card (a reopened chat) to the button', async () => {
-    resetAutoTakeOverForTests()
-    $activeSessionId.set('runtime-1')
-    $selectedStoredSessionId.set('stored-auto-2')
-    const { takeOverSession } = installDelegate({ acknowledged: true })
-    render(<Harness assistant={flaggedRefusal(Date.now() - AUTO_TAKE_OVER_FRESH_MS - 1)} />)
-
-    await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-    expect(takeOverSession).not.toHaveBeenCalled()
-  })
-
-  it('never takes over an unflagged card on its own', async () => {
-    resetAutoTakeOverForTests()
-    $activeSessionId.set('runtime-1')
-    const { takeOverSession } = installDelegate({ acknowledged: true })
-    render(<Harness assistant={ownershipRefusalMessage()} />)
-
-    await screen.findByRole('button', { name: en.assistant.thread.errorTakeOver })
-    expect(takeOverSession).not.toHaveBeenCalled()
-  })
-
-  it('is not offered for other failures', async () => {
-    render(<Harness assistant={oauthExpiredMessage()} />)
-    await screen.findByText(/HTTP 401/)
-    expect(screen.queryByRole('button', { name: en.assistant.thread.errorTakeOver })).toBeNull()
-  })
-})
-
 describe('code-keyed error card copy and actions', () => {
   it('hides Retry and offers Edit message for a safety refusal', async () => {
     render(
@@ -569,35 +417,6 @@ describe('code-keyed error card copy and actions', () => {
     // The raw HTTP body is not the lead sentence.
     expect(screen.getByText(copy(codes.model_not_found.title))).toBeTruthy()
     expect(screen.getByText(/HTTP 400/).closest('[data-slot="aui_error-details"]')).not.toBeNull()
-  })
-
-  it('shows a pinned route wall with its reset and Choose a model, not "internal problem"', async () => {
-    // agent/error_surface.py stamps the held reply as `message` on a route_refused descriptor.
-    const held =
-      '⚠️ openai-codex/gpt-6-astra subscription quota is out until Tue 11-17 21:59 PT. ' +
-      'This chat is pinned to it; use /model to switch, or resend after the reset.'
-
-    render(
-      <Harness
-        assistant={failedMessage(
-          { code: 'route_refused', layer: 'gateway', message: held, retryable: false },
-          'Subscription quota unavailable for openai-codex/gpt-6-astra; resets at 1794981540.0'
-        )}
-      />
-    )
-
-    expect(await screen.findByText(held)).toBeTruthy()
-    expect(screen.getByText(copy(codes.route_refused.title))).toBeTruthy()
-    expect(screen.queryByText(en.assistant.thread.errorLayerBodies.gateway)).toBeNull()
-    expect(screen.getByRole('button', { name: 'Choose a model' })).toBeTruthy()
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-  })
-
-  it('keeps the generic gateway card for a genuine runtime failure', async () => {
-    render(<Harness assistant={failedMessage({ code: 'host_error', layer: 'gateway', retryable: false })} />)
-
-    expect(await screen.findByText(en.assistant.thread.errorLayerBodies.gateway)).toBeTruthy()
-    expect(screen.queryByRole('button', { name: 'Choose a model' })).toBeNull()
   })
 
   it('offers Compress conversation and Start new session for a context overflow', async () => {

@@ -7,7 +7,6 @@ override), and the shared dispatch-note formatter.
 """
 
 import json
-import queue
 import time
 from unittest.mock import MagicMock
 
@@ -20,8 +19,8 @@ from agent.review_engine import (
     snapshot_recent_messages,
     start_review,
 )
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 @pytest.fixture(autouse=True)
 def _clean_state():
@@ -29,7 +28,7 @@ def _clean_state():
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
     yield
-    deadline = time.monotonic() + 30.0
+    deadline = time.monotonic() + 2.0
     while ad.active_count() and time.monotonic() < deadline:
         time.sleep(0.02)
     ad._reset_for_tests()
@@ -151,7 +150,7 @@ def _fake_parent():
 def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
     """The per-call credentials_cfg dict must reach the credential resolver
     instead of the global delegation config section."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
 
@@ -164,7 +163,7 @@ def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", fake_resolve)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", fake_resolve)
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(
         dt, "_run_single_child",
@@ -191,7 +190,7 @@ def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_start_review_dispatches_background_and_completes(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     captured = {}
 
@@ -217,7 +216,7 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
 
     monkeypatch.setattr(dt, "_build_child_agent", fake_build)
     monkeypatch.setattr(dt, "_run_single_child", fake_run_single_child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(re_mod, "_load_review_credentials_cfg", lambda: None)
 
     msgs = [
@@ -234,13 +233,14 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
     assert re_mod._REVIEW_GOAL in built["context"]
 
     # The completion re-enters via the shared queue like any subagent.
-    # Event-driven wait: returns the moment the worker thread pushes the event. The generous
-    # ceiling only matters on CPU-throttled runners, where the worker (state.db writes + pool
-    # thread start) can take far longer than a fixed few-second deadline.
-    try:
-        evt = process_registry.completion_queue.get(timeout=120.0)
-    except queue.Empty:
-        evt = None
+    deadline = time.monotonic() + 5.0
+    evt = None
+    while time.monotonic() < deadline:
+        try:
+            evt = process_registry.completion_queue.get(timeout=0.2)
+            break
+        except Exception:
+            continue
     assert evt is not None and evt["type"] == "async_delegation"
     assert evt["results"][0]["summary"] == "REVIEW: looks good"
 
@@ -318,7 +318,7 @@ def test_briefing_includes_loaded_skills_instruction():
     assert "skill_view" in context
 
 def test_start_review_threads_loaded_skills_into_context(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
@@ -333,7 +333,7 @@ def test_start_review_threads_loaded_skills_into_context(monkeypatch):
         return fake_child
 
     monkeypatch.setattr(dt, "_build_child_agent", fake_build)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(
         dt, "_run_single_child",
         lambda *a, **k: {
@@ -359,12 +359,12 @@ def test_start_review_threads_loaded_skills_into_context(monkeypatch):
 
 # ---------------------------------------------------------------------------
 # Workspace context files — ALL subagents (reviewer included) get AGENTS.md
-# et al. in their child system prompt (tools/delegate_tool.py)
+# et al. in their child system prompt (agent/subagents/spawn.py)
 # ---------------------------------------------------------------------------
 
 def test_child_system_prompt_embeds_workspace_context(tmp_path):
     """Real file I/O through the same loader the main system prompt uses."""
-    from tools.delegate_tool import _build_child_system_prompt
+    from agent.subagents.spawn import _build_child_system_prompt
 
     workspace = tmp_path / "proj"
     workspace.mkdir()

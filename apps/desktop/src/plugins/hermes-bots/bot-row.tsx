@@ -102,19 +102,6 @@ interface BotRowProps {
   showHandle?: boolean
 }
 
-function BotCanonicalStatusDot({ bot, connectionId }: { bot: RosterRow, connectionId: string }) {
-  const id = botCanonicalSessionId(bot)
-
-  const session = id ? {
-    id,
-    connection_id: bot.connectionId || connectionId,
-    profile: bot.targetProfile || bot.name,
-    outcome: bot.canonical_session?.outcome
-  } : null
-
-  return <SessionStatusDot session={session} storedSessionId={id} />
-}
-
 export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandle }: BotRowProps) {
   const { t } = useI18n()
   const b = useBots()
@@ -279,10 +266,10 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            {/* The canonical chat is hidden from session listings; its roster
-                summary carries the same stored envelope and exact owner. */}
+            {/* The session row's own lead cell, so a bot's name sits on the
+                same left edge as every session name above it in the rail. */}
             <SidebarRowLead>
-              <BotCanonicalStatusDot bot={bot} connectionId={activeConnectionId} />
+              <SessionStatusDot storedSessionId={canonicalSessionId} />
             </SidebarRowLead>
             {pinned ? (
               <Tip label={b.roster.pinned}>

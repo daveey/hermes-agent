@@ -6,7 +6,6 @@ TTLs (agent/auxiliary_health.py) key on.
 
 from __future__ import annotations
 
-import sys
 from typing import Any, NamedTuple, Optional
 
 from agent.auxiliary_call_outcome import is_cancellation
@@ -33,13 +32,6 @@ _LABELS = {
 _PROVIDER_REFUSALS = TRANSIENT_REASONS | {_R.auth, _R.auth_permanent, _R.billing, _R.rate_limit, _R.upstream_rate_limit}
 
 
-def _is_url(value: Any) -> bool:
-    """A ``str`` or ``httpx.URL`` (an SDK client's ``base_url``). httpx stays optional here: a client can only
-    hold an ``httpx.URL`` once httpx is loaded, so this never imports it."""
-    httpx = sys.modules.get("httpx")
-    return isinstance(value, str) or (httpx is not None and isinstance(value, httpx.URL))
-
-
 class Failure(NamedTuple):
     """A failed request, its verdict, whether a parameter rung's detector names the rejected field, and the
     client that sent it (whose pool and key a credential verdict is about)."""
@@ -61,7 +53,7 @@ def classify_attempt(error: Exception, provider: Optional[str], client: Any = No
                                error_context={"interrupted": True})
     return classify_api_error(
         error, provider="" if slug == "auto" else slug, model=model if isinstance(model, str) else "",
-        base_url=str(url) if _is_url(url) and str(url) else str(base_url or ""),
+        base_url=str(url) if isinstance(url, (str, httpx.URL)) and str(url) else str(base_url or ""),
         api_key=key if isinstance(key, str) else None)
 
 
@@ -78,8 +70,9 @@ def same_key_retry(verdict: ClassifiedError) -> bool:
 
 
 def resend_cannot_help(verdict: ClassifiedError) -> bool:
-    """A cancelled task or a policy refusal: no stripped field or stream flag changes the answer."""
-    return verdict.reason in POLICY_REFUSAL_REASONS or bool(verdict.error_context.get("interrupted"))
+    """A policy/configuration refusal or cancellation that stripped fields and stream flags cannot repair."""
+    return (verdict.reason in POLICY_REFUSAL_REASONS or verdict.reason is _R.reasoning_configuration
+            or bool(verdict.error_context.get("interrupted")))
 
 
 def benches_provider(verdict: ClassifiedError) -> bool:

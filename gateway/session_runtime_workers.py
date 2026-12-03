@@ -1,7 +1,11 @@
 """Physical worker liveness and cooperative Stop across every served authority."""
 import asyncio
+from contextlib import suppress
+import logging
 
 from gateway.session_authorities import all_authorities
+
+logger = logging.getLogger(__name__)
 
 
 def executing_sessions(authority):
@@ -23,76 +27,46 @@ def uncounted_runtime_work(runner):
             + sum(len(mutation_tasks(authority)) + len(side_agents(authority)) for authority in authorities))
 
 
-def parked_work_units(runner):
-    """One entry per session parked on a durable update checkpoint, across served authorities.
-
-    Parked work is unfinished but NOT executing: it is never in ``active_work`` or any count that
-    blocks a drain. It reads the same ``update_parked`` map the update pause's claim gate writes.
-    """
-    return [{'kind': 'update_parked', 'session': sid, 'admission_id': receipt.get('admission_id'),
-             'profile': getattr(authority, 'profile_id', None)}
-            for authority in all_authorities(runner)
-            for sid, receipt in sorted(dict(getattr(authority, 'update_parked', {})).items())]
-
-
-def kanban_managed_count(runner):
-    """Confirmed Kanban workers only; unknown/pre-bootstrap claims and mutations stay awaitable.
-
-    The owner stamps the frozen launch policy at registration, avoiding profile-sensitive
-    adapter lookups during a whole-runtime restart. A managed Desktop turn is NOT a card.
-    """
-    return sum(getattr(worker, 'kanban_card', False) is True and not worker.closed.is_set()
-               for authority in all_authorities(runner)
-               for worker in getattr(authority, '_managed_workers', {}).values())
-
-
-def cron_turn_count(runner, *, mapped_only=False):
-    """Executing authority turns of scheduled-job sessions (frozen policy source ``cron``).
-
-    An agent cron fire runs its turn on the owner (``session_cron.operation('submit')``), so the
-    work total counts it once as the scheduler's cron run and once more as this authority turn
-    (``_running_agents``, a managed worker or an unmapped executing session). A ``cron_cut``
-    update cuts that turn with its run; callers that tolerate cut cron runs add this count, or an
-    hourly agent cron refuses every checkpoint for its whole run [daveey]. A session counts once and
-    only when a bucket of the total counts it (never more than the total holds for it); a policy
-    that cannot be read is not a cron turn, so the turn stays awaited (fail closed).
-    """
-    from gateway.session_policy import policy_for_source
-    running = getattr(runner, '_running_agents', {})
-    count = 0
-    for authority in all_authorities(runner):
-        workers = getattr(authority, '_managed_workers', {})
-        sids = {sid for sid, live, _generation in executing_sessions(authority)
-                if live.route in running or sid not in workers}
-        sids.update(sid for sid, worker in list(workers.items()) if not worker.closed.is_set())
-        sessions = getattr(authority, 'sessions', {})
-        for sid in sids:
-            live = sessions.get(sid)
-            try:
-                policy = policy_for_source(runner, getattr(live, 'source', None))
-            except Exception:  # health: allow BLE001 -- unreadable policy: not provably a cron turn, stays awaited
-                continue
-            count += (getattr(policy, 'source', None) == 'cron'
-                      and (not mapped_only or getattr(live, 'route', None) in running))
-    return count
-
-
-def cron_chat_count(runner):
-    """The cut-cron turns also counted in the named chat bucket (not all cron turns)."""
-    return cron_turn_count(runner, mapped_only=True)
-
-
 def managed_worker_units(authority):
     """One ``active_work`` entry per live managed worker of *authority*: its session and its own process."""
     return [{'kind': 'managed', 'session': sid, 'pid': (worker.worker or (worker.process.pid,))[0]}
             for sid, worker in list(getattr(authority, '_managed_workers', {}).items()) if not worker.closed.is_set()]
 
 
-def uncounted_runtime_work_units(runner, pid):
-    """One ``active_work`` entry per unit ``uncounted_runtime_work`` counts. Managed workers are named
-    (``managed_worker_units``); the rest of that work carries only the gateway's *pid*."""
-    units = [unit for authority in all_authorities(runner) for unit in managed_worker_units(authority)]
-    return units + [{'kind': 'managed', 'pid': pid}] * max(0, uncounted_runtime_work(runner) - len(units))
+def wedged_managed_turn_count(runner, timeout):
+    """Live managed workers that sent no frame for ``timeout`` seconds and hold no open approval or
+    clarify prompt (a human may answer it any time): the restart wait must not hold for them."""
+    import time
+    now = time.monotonic()
+    return sum(1 for authority in all_authorities(runner)
+               for sid, worker in list(getattr(authority, '_managed_workers', {}).items())
+               if not worker.closed.is_set() and now - getattr(worker, 'last_frame_at', now) >= timeout
+               and not _open_prompts(authority, sid))
+
+
+def _open_prompts(authority, sid):
+    live = getattr(authority, 'sessions', {}).get(sid)
+    return bool(getattr(getattr(live, 'controls', None), 'remote_responders', None))
+
+
+def uncounted_runtime_work_units(runner):
+    """One ``active_work`` entry per unit ``uncounted_runtime_work`` counts, each naming the real
+    unit: a managed worker's session and process, an executing session's id and route, a tracked
+    mutation task, a side agent (/bg, /btw) thread."""
+    import os
+    running = getattr(runner, '_running_agents', {})
+    units = []
+    for authority in all_authorities(runner):
+        units.extend(managed_worker_units(authority))
+        workers = getattr(authority, '_managed_workers', {})
+        units.extend({'kind': 'session', 'session': sid, 'route': live.route, 'pid': os.getpid()}
+                     for sid, live, _ in executing_sessions(authority)
+                     if live.route not in running and sid not in workers)
+        units.extend({'kind': 'mutation', 'task': task.get_name(), 'pid': os.getpid()}
+                     for task in mutation_tasks(authority))
+        units.extend({'kind': 'side_agent', 'thread': thread.name, 'pid': os.getpid()}
+                     for thread, _ in side_agents(authority))
+    return units
 
 
 def side_agents(authority):
@@ -104,15 +78,31 @@ def side_agents(authority):
             if not _abandoned(holder)]
 
 
+def interrupt_for_stop(authority, agent, message, tool_reason=None):
+    """Hard-interrupt one agent for a profile/runtime stop. Its raise must not abort the stop of every
+    other turn: it is logged once per agent until the stop join ends (the join re-polls until its
+    deadline). Returns False when it raised."""
+    from agent.interrupt_compat import request_hard_interrupt
+    try:
+        return request_hard_interrupt(agent, message, tool_reason=tool_reason)
+    except Exception:
+        failed = getattr(authority, '_stop_interrupt_failures', None)
+        if failed is None:
+            failed = authority._stop_interrupt_failures = {}
+        if id(agent) not in failed:
+            failed[id(agent)] = agent  # held until the join ends, so no other agent takes this id meanwhile
+            logger.warning('Stop interrupt of %s raised; the stop continues', type(agent).__name__, exc_info=True)
+        return False
+
+
 def interrupt_side_agents(runner, reason):
     """Hard-interrupt every counted side agent's holder across served authorities (the stop
     drain waits for them, so its timed-out interrupt must reach them). Returns how many."""
-    from agent.interrupt_compat import request_hard_interrupt
     count = 0
     for authority in all_authorities(runner):
         for _, holder in side_agents(authority):
             if holder and holder[0] is not None:
-                count += bool(request_hard_interrupt(holder[0], reason))
+                count += bool(interrupt_for_stop(authority, holder[0], reason))
     return count
 
 
@@ -192,31 +182,11 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
 
 def start_turn_worker(runner, worker, agent_holder, run_sync):
     authority = track_turn_worker(runner, worker, agent_holder)
-    worker.executor_task = asyncio.ensure_future(_submit_turn_thread(runner, run_sync))
+    worker.executor_task = asyncio.ensure_future(runner._run_in_executor_with_context(run_sync))
     if authority is not None:
         # Normal settlement releases the retained agent promptly. A cancelled asyncio waiter is
         # not physical completion; leave that entry until worker_done proves the thread exited.
         worker.executor_task.add_done_callback(lambda _: list(physical_workers(authority)))
-
-
-def _submit_turn_thread(runner, run_sync):
-    """Awaitable for the turn thread, reserving BEFORE submit (synchronously, not when the task first
-    runs). The reservation is released by the thread's own exit: cancelling or abandoning the waiter
-    (inactivity timeout) leaves it counted. No registry installed: the plain executor path."""
-    from hermes_cli.local_work_threads import current_home, installed_registry, submit_tracked
-    registry = installed_registry()
-    if registry is not None:
-        import contextvars
-        ctx = contextvars.copy_context()
-        try:
-            executor = runner._get_executor()
-        except RuntimeError:
-            executor = None  # shutting down: let the plain path raise inside the task
-        if executor is not None:
-            future = submit_tracked(executor, ctx.run, run_sync, registry=registry, home=current_home(),
-                                    source="gateway:turn_worker", kind="gateway_worker")
-            return asyncio.wrap_future(future)
-    return runner._run_in_executor_with_context(run_sync)
 
 
 def track_turn_worker(runner, worker, agent_holder):
@@ -240,25 +210,51 @@ def physical_workers(authority):
             yield worker, holder
 
 
+def track_owner_thread(authority, thread):
+    """*thread* (not yet started) does this profile's store work outside any turn: retirement waits
+    for it (``join_authority_work``) before the store and the reservation are released."""
+    threads = getattr(authority, '_owner_threads', None)
+    if threads is None:
+        threads = authority._owner_threads = []
+    threads[:] = [*owner_threads(authority), thread]
+
+
+def untrack_owner_thread(authority, thread):
+    """Drop *thread* from the owner threads (one that never started)."""
+    threads = getattr(authority, '_owner_threads', [])
+    if thread in threads:
+        threads.remove(thread)
+
+
+def owner_threads(authority):
+    """The tracked owner threads that have not finished (one not yet started counts as running)."""
+    return [thread for thread in getattr(authority, '_owner_threads', ())
+            if thread.is_alive() or thread.ident is None]
+
+
 def stop_authority_work(authority):
     from gateway.run_runtime import stop_authority_turns
-    from agent.interrupt_compat import request_hard_interrupt
     stop_authority_turns(authority, in_process=True)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
-            request_hard_interrupt(holder[0], 'Profile runtime is stopping')
-    from gateway.session_cron import latch_stop
-    for cancel in list(getattr(authority, '_cron_cancellations', {}).values()):
-        latch_stop(authority, cancel)  # records a drain/restart stop on the latch (cron-7c04faf754)
+            interrupt_for_stop(authority, holder[0], 'Profile runtime is stopping')
+    for cancel in getattr(authority, '_cron_cancellations', {}).values():
+        cancel.set()
 
 
 async def join_authority_work(authority, timeout):
     deadline = asyncio.get_running_loop().time() + timeout
-    while True:
-        stop_authority_work(authority)
-        if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
-                and not mutation_tasks(authority) and not side_agents(authority)):
-            return
-        if asyncio.get_running_loop().time() >= deadline:
-            raise TimeoutError('Profile workers did not stop; ownership retained')
-        await asyncio.sleep(.05)
+    try:
+        while True:
+            stop_authority_work(authority)
+            if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
+                    and not mutation_tasks(authority) and not side_agents(authority)
+                    and not owner_threads(authority)):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError('Profile workers did not stop; ownership retained')
+            await asyncio.sleep(.05)
+    finally:
+        # A retained (timed-out) authority must not keep the agents interrupt_for_stop logged alive.
+        with suppress(AttributeError):
+            del authority._stop_interrupt_failures

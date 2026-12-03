@@ -2,7 +2,6 @@
 import base64
 
 import pytest
-pytest.importorskip("acp", reason="optional 'acp' extra not installed")
 from acp.schema import ImageContentBlock, TextContentBlock
 
 from acp_adapter.gateway_server import GatewayACPAgent
@@ -86,7 +85,7 @@ def image_host():
 
 
 def _allow_loopback(monkeypatch, allowed):
-    from tools import url_safety
+    from utils import url_safety
     monkeypatch.setenv('HERMES_ALLOW_PRIVATE_URLS', 'true' if allowed else 'false')
     url_safety._reset_allow_private_cache()
 

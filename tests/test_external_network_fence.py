@@ -5,12 +5,8 @@ the production Portal: seconds per test, red when the Portal was slow, and a new
 guest on every CI run. Every other live host had the same shape: building an agent fetched
 OpenRouter / models.dev / model-catalog metadata, and verdicts followed whatever came back.
 """
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
-import http.server
 import socket
-import threading
-import urllib.request
 
 import pytest
 
@@ -61,54 +57,3 @@ def _lookup_outside_any_test():
 
 def test_lookups_outside_a_test_are_fenced_too(_lookup_outside_any_test):
     assert "test fence" in _lookup_outside_any_test
-
-
-@pytest.mark.parametrize("host", ["openrouter.ai", "api.openai.com", "api.anthropic.com"])
-def test_refusal_names_the_host_and_the_ways_out(host):
-    with pytest.raises(socket.gaierror, match="test fence") as error:
-        socket.getaddrinfo(host, 443)
-    message = str(error.value)
-    assert host in message
-    assert "fixture" in message
-    assert "mark the test live" in message
-
-
-def test_loopback_http_server_is_reachable():
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"loopback works")
-
-        def log_message(self, format, *args):
-            pass
-
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f"http://localhost:{server.server_port}/", timeout=5) as response:
-                assert response.status == 200
-                assert response.read() == b"loopback works"
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
-        assert not thread.is_alive()
-
-
-def test_explicit_test_resolver_can_supply_a_fake_hostname(monkeypatch):
-    expected = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-
-    def resolver(host, port):
-        assert (host, port) == ("service.example.test", 443)
-        return expected
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolver)
-    assert socket.getaddrinfo("service.example.test", 443) == expected
-
-
-def test_public_dns_serves_names_offline_and_keeps_the_fence_after(public_dns):
-    public_dns["internal.example"] = "10.0.0.5"
-    assert socket.getaddrinfo("openrouter.ai", 443)[0][4][0] == "93.184.216.34"
-    assert socket.getaddrinfo("internal.example", 443)[0][4][0] == "10.0.0.5"

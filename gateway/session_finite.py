@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 _finite_turn = ContextVar('finite_turn', default=None)
 _unattended_turn = ContextVar('unattended_turn', default=False)
@@ -41,36 +41,18 @@ def finite_turn_scope(finite, unattended=False):
         _finite_turn.reset(token)
 
 
-@contextmanager
-def finite_review_scope(agent):
-    """[daveey] A finite turn (``-z`` / ``chat -q`` / ``-Q``, incl. ``--resume`` of a ``cli`` session) never
-    forks the post-turn skill/memory review, as the classic single-query process did
-    (``skip_background_review=single_query_mode``). Per turn on the shared cached agent: the session's
-    source, policy and cache key are untouched, and the agent's own value is restored when the run
-    returns, so the next interactive turn on the same agent keeps its review."""
-    if finite_turn_required() is not True or agent is None:
-        yield
-        return
-    previous = getattr(agent, 'skip_background_review', False)
-    agent.skip_background_review = True
-    try:
-        yield
-    finally:
-        agent.skip_background_review = previous
-
-
 def admit_finite(params, *, submitter=None):
     """Validate a submission's finite flags. *submitter* ``(connection, ref)`` marks a wire client: it may
     ask for an unattended (auto-approving) turn only as the local CLI principal on its own CLI session."""
     if 'unattended' in params and (type(params['unattended']) is not bool
                                    or (params['unattended'] and params.get('finite') is not True)):
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     if params.get('unattended') and submitter is not None and not _may_run_unattended(*submitter):
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     if 'finite' not in params:
         return {}
     if type(params['finite']) is not bool:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     return {'finite': params['finite'], **({'unattended': True} if params.get('unattended') else {})}
 
 
@@ -91,11 +73,9 @@ async def execute_finite_admission(authority, ref, row):
     from gateway.session_display import display_turn_scope, submission_turn_scope
     from gateway.session_surface import surface_turn_scope
     from gateway.session_cli_turn import cli_turn_scope
-    from hermes_cli.web_turn_stages import turn_scope
     with finite_turn_scope(row['payload'].get('finite', False), row['payload'].get('unattended') is True), \
             surface_turn_scope(row['payload'].get('surface_v1')), \
             display_turn_scope(row['admission_id'], row['payload'].get('display_v1')), \
             submission_turn_scope(row['admission_id'], row.get('request_id')), \
-            cli_turn_scope(row['admission_id'], row['payload'].get('cli_turn_v1')), \
-            turn_scope(row['payload'].get('latency_trace'), ref.session_id, ref.profile_id):
+            cli_turn_scope(row['admission_id'], row['payload'].get('cli_turn_v1')):
         return await execute_admission(authority, ref, row)

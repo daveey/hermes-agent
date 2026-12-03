@@ -8,12 +8,13 @@ import pytest
 
 @pytest.fixture()
 def roster(monkeypatch, tmp_path):
-    from hermes_state import SessionDB
-    from tools import delegate_tool_registry as reg
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    from agent.subagents import registry as reg
     from tui_gateway import server
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("parent-a", source="tui")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "parent-a", "tui")
     monkeypatch.setattr(server, "_get_db", lambda: db)
     monkeypatch.setattr(reg, "_active_subagents", {})
     monkeypatch.setattr(reg, "_active_subagents_lock", threading.RLock())
@@ -26,11 +27,6 @@ def roster(monkeypatch, tmp_path):
     db.close()
 
 
-def _counts(rows):
-    """Legacy count fields only: the roster also carries optional ``execution_observations``."""
-    return {sid: {k: v for k, v in row.items() if k != "execution_observations"} for sid, row in rows.items()}
-
-
 def test_roster_reports_live_children_without_an_attached_session(roster):
     """A conversation nobody has open (no live session record, no transport) still reports its running
     top-level children, so its sidebar row can light up after a reload."""
@@ -39,7 +35,7 @@ def test_roster_reports_live_children_without_an_attached_session(roster):
     active["c2"] = {"subagent_id": "c2", "depth": 0, "owner_agent_session_id": "parent-a", "status": "running"}
     active["g1"] = {"subagent_id": "g1", "depth": 1, "owner_agent_session_id": "child-x", "status": "running"}
 
-    assert _counts(call()) == {"parent-a": {"session_id": "parent-a", "subagents": 2, "background": 0}}
+    assert call() == {"parent-a": {"session_id": "parent-a", "subagents": 2, "background": 0}}
 
 
 def test_roster_omits_conversations_stored_in_another_profile(roster):
@@ -55,14 +51,15 @@ def test_roster_resolves_a_background_process_route_key_to_its_stored_conversati
     """On the gateway path a ``terminal(background=true)`` process carries the conversation's ROUTE
     (``agent:main:local:dm:...``) as its ``session_key``, not the stored id; the roster still reports it
     under the stored conversation that route belongs to, so a background-only row lights after a reload."""
-    from tools.process_registry import ProcessSession, process_registry
+    from tests.fixtures.storage_seed import seed_session
+    from terminal_backends.process_registry import ProcessSession, process_registry
     from tui_gateway import server
 
     _, call = roster
     route = "agent:main:local:dm:desktop-chat-1"
-    server._get_db().create_session("local-abc123", source="local", session_key=route)
+    seed_session(server._get_db(), "local-abc123", "local", session_key=route)
     proc = ProcessSession(id="proc_route", command="sleep 90", session_key=route)
     monkeypatch.setattr(process_registry, "list_sessions", lambda **_: [{"session_id": proc.id}])
     monkeypatch.setattr(process_registry, "get", lambda pid: proc if pid == proc.id else None)
 
-    assert _counts(call()) == {"local-abc123": {"session_id": "local-abc123", "subagents": 0, "background": 1}}
+    assert call() == {"local-abc123": {"session_id": "local-abc123", "subagents": 0, "background": 1}}

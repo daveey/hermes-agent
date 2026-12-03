@@ -66,9 +66,6 @@ class ActivityTrackingMixin:
                 getattr(self, "_turn_liveness_activity_generation", 0) + 1
             )
             self._last_activity_ts = time.time()
-            # Awake-time stamp: time.monotonic() stops while the host sleeps (macOS), so readers that must not
-            # count a closed lid as idleness (the WS-orphan reaper) measure against this, not the wall clock.
-            self._last_activity_mono = time.monotonic()
             self._last_activity_desc = bound_activity_description(desc)
             self._last_activity_provenance = resolved_provenance
             # Real progress invalidates a reserved abort claim; an in-flight watchdog interrupt must abandon
@@ -77,15 +74,12 @@ class ActivityTrackingMixin:
         if os.environ.get("HERMES_KANBAN_TASK"):
             # Never let the bridge break the loop; this guard covers import-time failures.
             with suppress(Exception):
-                from tools.kanban_heartbeat_background import heartbeat_in_background
-                heartbeat_in_background()
-            # Thread admission/resource failures must not suppress operator steering.
-            with suppress(Exception):
-                from tools.kanban_tools import inject_new_comments_from_env, inject_soft_deadline_from_env
+                from tools.kanban_tools import (
+                    heartbeat_current_worker_from_env, inject_new_comments_from_env
+                )
+                heartbeat_current_worker_from_env()
                 # Fold new operator notes into the running turn (OUT-OF-BAND steer).
                 inject_new_comments_from_env(self)
-                # Near max_runtime: tell the worker to checkpoint via kanban_continue.
-                inject_soft_deadline_from_env(self)
         if force_persist or is_terminal_compression_provenance(resolved_provenance):
             # A terminal compression stamp must land durably NOW. The heartbeat wrote "context compression
             # in progress" moments ago, so deferring this write to the next 60s window leaves the durable
@@ -95,7 +89,7 @@ class ActivityTrackingMixin:
         self._persist_session_activity_if_due()
 
     def _persist_session_activity_if_due(self) -> None:
-        """Best-effort durable activity heartbeat for SessionDB consumers.
+        """Best-effort durable activity heartbeat for session store consumers.
 
         Cadence pinned by ``SESSION_ACTIVITY_HEARTBEAT_MIN_INTERVAL_SECONDS`` (config-independent). Fail-open:
         a failed write never raises into the agent loop.
@@ -104,7 +98,9 @@ class ActivityTrackingMixin:
         session_db = getattr(self, "_session_db", None)
         if not session_id or session_db is None:
             return
-        touch = getattr(session_db, "touch_session_activity", None)
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(self)
+        touch = store.sessions.touch_activity if store is not None else getattr(session_db, "touch_session_activity", None)
         if not callable(touch):
             return
         from agent.session_activity import (
@@ -137,7 +133,7 @@ class ActivityTrackingMixin:
         """Drop mid-turn activity labels once the turn is no longer running.
 
         Keeps ``_last_activity_ts`` so idle/watchdog clocks stay continuous across turns; clears description +
-        provenance so idle agents / SessionDB listings stop advertising the last mid-turn stamp.
+        provenance so idle agents / session store listings stop advertising the last mid-turn stamp.
 
         See #15654, #72039.
         """
@@ -147,7 +143,10 @@ class ActivityTrackingMixin:
         session_db = getattr(self, "_session_db", None)
         if not session_id or session_db is None:
             return
-        clear = getattr(session_db, "clear_session_activity_labels", None)
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(self)
+        clear = (store.sessions.clear_activity_labels if store is not None
+                 else getattr(session_db, "clear_session_activity_labels", None))
         if not callable(clear):
             return
         from agent.runtime_session_store import call_off_event_loop

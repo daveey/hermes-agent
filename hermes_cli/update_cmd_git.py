@@ -12,7 +12,6 @@ from contextlib import nullcontext, suppress
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone, UTC
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -331,53 +330,9 @@ def _mark_skip_upstream_prompt():
         (get_hermes_home() / SKIP_UPSTREAM_PROMPT_FILE).touch()
 
 
-def _sync_fork_with_upstream(git_cmd: list[str], cwd: Path, head: str = "HEAD") -> bool:
-    """Hand an upstream sync to the fork's CI gate; True only when it is on the fork's main.
-
-    ``scripts/ci/upstream_sync.py`` (the checkout's own copy) stages ``head`` on
-    ``sync/upstream-<sha>`` and lands it on main only once the full suite went green on the fork's
-    runners at exactly that commit. Main is never pushed here directly: an untested sync that reached
-    main this way first ran upstream's new tests on runners that lacked upstream's image (10-29 tmux).
-    """
-    from hermes_cli.update_custody import run as custody_run
-    gate = Path(cwd) / "scripts" / "ci" / "upstream_sync.py"
-    if not gate.is_file():
-        print("  ✗ Upstream sync refused: this checkout has no scripts/ci/upstream_sync.py gate")
-        return False
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
-    if os.path.isabs(git_cmd[0]):  # the gate runs plain `git`: the updater's resolved one first
-        env["PATH"] = os.pathsep.join((os.path.dirname(git_cmd[0]), env.get("PATH", "")))
-    try:
-        proc = custody_run([sys.executable, str(gate), "--repo", str(cwd), "--head", head], cwd=cwd, env=env,
-                           stdin=subprocess.DEVNULL, timeout=900, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", creationflags=windows_hide_flags())
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"  ✗ Upstream sync gate failed to run: {exc}")
-        return False
-    for line in _gate_report(proc.stdout or proc.stderr or ""):
-        print(f"    {line}")
-    return proc.returncode == 0
-
-
-_GATE_VERDICTS = ("REFUSED", "NOT YET", "LANDED")
-_GATE_REPORT_LINES = 40
-
-
-def _gate_report(output: str) -> list[str]:
-    """The gate's tail: its last 4 lines, widened back to the last verdict line when the evidence lines a REFUSED
-    prints under it (upstream_sync_diagnostics) would push that verdict out of view; capped."""
-    lines = output.strip().splitlines()
-    verdicts = [i for i, line in enumerate(lines) if line.startswith(_GATE_VERDICTS)]
-    start = len(lines) - 4
-    if verdicts and verdicts[-1] < start:
-        start = verdicts[-1]
-    tail = lines[max(start, 0):]
-    if len(tail) > _GATE_REPORT_LINES:  # drop the per-test id listings first: the evidence/owner lines matter more
-        kept = [line for line in tail if not line.startswith(("      - ", "      … "))]
-        tail = kept + [f"… {len(tail) - len(kept)} test id line(s) omitted"] if len(kept) < len(tail) else tail
-    shown = tail[:_GATE_REPORT_LINES]
-    hidden = len(tail) - len(shown)
-    return shown + ([f"… {hidden} more line(s)"] if hidden > 0 else [])
+def _sync_fork_with_upstream(git_cmd: list[str], cwd: Path) -> bool:
+    """Push updated main to origin (sync fork); True on success."""
+    return _git_ok(git_cmd, ["push", "origin", "main", "--force-with-lease"], cwd, network=True)
 
 
 def _offer_upstream_remote(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> bool:
@@ -412,157 +367,12 @@ def _offer_upstream_remote(git_cmd: list[str], cwd: Path, *, assume_yes: bool, i
     return True
 
 
-def _fork_merges_upstream() -> bool:
-    """``updates.fork_merge_upstream`` (default off): merge upstream into a fork that has its own commits."""
-    with suppress(Exception):
-        from hermes_cli.config import load_config
-        return bool((load_config().get("updates") or {}).get("fork_merge_upstream", False))
-    return False
-
-
-def _synthesize_upstream_merge(git_cmd: list[str], cwd: Path, upstream: str, head: Optional[str] = None) -> Optional[str]:
-    """Merge commit of ``upstream`` into *head* (HEAD by default) built without touching the work tree; None on conflict/error."""
-    head = head or _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd)
-    if not head:
-        print("  ✗ Could not resolve HEAD. Skipping upstream merge.")
-        return None
-    tree_proc = subprocess.run([*git_cmd, "merge-tree", "--write-tree", "--no-messages", head, upstream],
-                               cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-    tree = (tree_proc.stdout or "").split("\n", 1)[0].strip()
-    if tree_proc.returncode != 0 or not tree:
-        conflicts = subprocess.run([*git_cmd, "merge-tree", "--write-tree", "--name-only", "--no-messages", head, upstream],
-                                   cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False).stdout.splitlines()[1:]
-        print("  ✗ Upstream does not merge cleanly into your fork — nothing changed.\n"
-              "    Conflicting paths: " + (", ".join(p for p in conflicts if p.strip())[:400] or "?") + "\n"
-              "    Resolve by hand: merge upstream/main on a branch, fix, commit, then land it with\n"
-              "    python3 scripts/ci/upstream_sync.py --head <merge sha>  (never a direct push to main)")
-        if tree_proc.returncode == 1 and any(p.strip() for p in conflicts):
-            from hermes_cli.update_upstream_conflict import report
-            task_id = report(cwd, upstream, [p for p in conflicts if p.strip()])
-            # Fixed text: the signal detector keys on the NOT FILED line.
-            print(f"    Repair owner: {task_id}" if task_id else "    Repair owner: NOT FILED")
-        return None
-    msg = f"Merge upstream/main ({upstream[:10]}) into fork"
-    commit = _git_stdout(git_cmd, ["commit-tree", tree, "-p", head, "-p", upstream, "-m", msg], cwd)
-    if not commit:
-        print("  ✗ Could not create the upstream merge commit. Skipping upstream merge.")
-    return commit or None
-
-
 class UpstreamTargetBroken(Exception):
     """The fork sync's upstream target fails the startup syntax check: refused before its move."""
 
     def __init__(self, sha: str, path: str, error: str) -> None:
         super().__init__(f"upstream/main ({sha[:10]}) has a syntax error in {path}")
         self.sha, self.path, self.error = sha, path, error
-
-
-@dataclass
-class _UpstreamPlan:
-    """What the upstream sync found before any tree write. ``action``: ``done`` (``verdict`` is the
-    sync's result), ``ff`` (fast-forward the live tree to ``upstream``), ``merge`` (the fork merge is
-    still to build) or ``merged`` (built on ``merge_head`` and handed to the CI gate; ``verdict``)."""
-
-    action: str
-    verdict: bool = False
-    upstream: str = ""
-    upstream_ahead: int = 0
-    root: str = ""
-    merge_head: str = ""
-
-
-#: The plan ``_prepare_upstream_sync`` made before the gateways were paused; the sync takes it once.
-_PREPARED: Optional[_UpstreamPlan] = None
-
-
-def _plan_upstream_sync(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> _UpstreamPlan:
-    """The sync's half that writes no file of the live tree: offer ``upstream``, fetch upstream/main, compare."""
-    from hermes_cli.update_cmd import _count_commits_between, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
-    from hermes_cli.update_cmd_check import tracking_refspec
-    from hermes_cli.update_custody import run_git
-    if not _has_upstream_remote(git_cmd, cwd) and (
-        _should_skip_upstream_prompt() or not _offer_upstream_remote(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
-    ):
-        return _UpstreamPlan("done")
-    print("\n→ Fetching upstream...")
-    try:
-        run_git(git_cmd, ["fetch", "upstream", tracking_refspec("upstream", "main"), "--quiet"], cwd=cwd, capture_output=True, check=True, **_no_prompt_git_kwargs())
-    except subprocess.CalledProcessError:
-        print("  ✗ Failed to fetch upstream. Skipping upstream sync.")
-        return _UpstreamPlan("done")
-    # One commit for the whole sync (m2): the short `upstream/main` also names a local branch of
-    # that name, so the count and the merge could each see a different commit.
-    upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
-    origin_ahead = _count_commits_between(git_cmd, cwd, upstream, "refs/remotes/origin/main") if upstream else -1
-    upstream_ahead = _count_commits_between(git_cmd, cwd, "refs/remotes/origin/main", upstream) if upstream else -1
-    if not upstream or origin_ahead < 0 or upstream_ahead < 0:
-        print("  ✗ Could not compare branches. Skipping upstream sync.")
-        return _UpstreamPlan("done")
-    if origin_ahead > 0:
-        if upstream_ahead == 0:
-            print(f"  ✓ Fork is up to date with upstream ({origin_ahead} fork commit(s) on top)")
-            return _UpstreamPlan("done", True)
-        if not _fork_merges_upstream():
-            print(
-                f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
-                "  Skipping upstream sync to preserve your changes.\n"
-                "  If you want to merge upstream changes, run:\n    git pull upstream main\n"
-                "  (or set updates.fork_merge_upstream: true to merge on every update)"
-            )
-            return _UpstreamPlan("done", True)
-        return _UpstreamPlan("merge", upstream=upstream, upstream_ahead=upstream_ahead)
-    if upstream_ahead == 0:
-        print("  ✓ Fork is up to date with upstream")
-        return _UpstreamPlan("done", True)
-    return _UpstreamPlan("ff", upstream=upstream, upstream_ahead=upstream_ahead)
-
-
-def _merge_upstream_into_fork(git_cmd: list[str], cwd: Path, plan: _UpstreamPlan, head: Optional[str] = None) -> bool:
-    """updates.fork_merge_upstream: carry the fork's commits forward by merging upstream into *head* (HEAD).
-
-    The merge is built off-tree (merge-tree + commit-tree) and handed to the fork's CI gate; the
-    live checkout does not move to it. It arrives through the normal origin pull once the full
-    suite passed on the fork's runners and the gate landed it on main."""
-    merged = _synthesize_upstream_merge(git_cmd, cwd, plan.upstream, head)
-    if merged is None:
-        return False
-    print(f"\n→ Fork is {plan.upstream_ahead} commit(s) behind upstream\n"
-          f"→ Handing the upstream merge ({merged[:10]}) to the fork's CI gate...")
-    if _sync_fork_with_upstream(git_cmd, cwd, merged):
-        print("  ✓ An upstream sync that passed the fork's full suite is on main; the next update pulls it")
-    else:
-        print("  ℹ Upstream sync not on main yet (staged, in CI, or refused above); main is unchanged")
-    return True
-
-
-def _prepare_upstream_sync(git_cmd: list[str], cwd: Path, *, enabled: bool, assume_yes: bool = False,
-                           input_fn=None) -> None:
-    """Run the sync's network and off-tree work BEFORE the gateways are paused (worker-6: a 111 s pause).
-
-    The upstream fetch, the comparison and, on the fork-merge path, the off-tree merge, its conflict
-    report and the CI gate write no file of the live checkout, so no gateway needs to be stopped for
-    them. The merge is built on origin/main, where the origin pull leaves a HEAD that is behind or at
-    it; ``_sync_with_upstream_if_needed`` reuses the result only when HEAD is there. The upstream
-    fast-forward, a real tree move, stays in the paused window under ``checkout_move``.
-    """
-    global _PREPARED
-    _PREPARED = None
-    if not enabled:
-        return
-    plan = _plan_upstream_sync(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
-    origin = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}"], cwd)
-    if plan.action == "merge" and origin and _git_ok(git_cmd, ["merge-base", "--is-ancestor", "HEAD", origin], cwd):
-        plan.action, plan.merge_head = "merged", origin
-        plan.verdict = _merge_upstream_into_fork(git_cmd, cwd, plan, origin)
-    plan.root = str(Path(cwd).resolve())
-    _PREPARED = plan
-
-
-def _take_prepared_upstream_sync(cwd: Path) -> Optional[_UpstreamPlan]:
-    """The plan ``_prepare_upstream_sync`` made for *cwd* in this attempt, handed out once; else None."""
-    global _PREPARED
-    plan, _PREPARED = _PREPARED, None
-    return plan if plan is not None and plan.root == str(Path(cwd).resolve()) else None
 
 
 def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
@@ -575,23 +385,42 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
     upstream commit fails the startup syntax check: nothing moved, the caller rolls the update back.
 
     ``checkout_move(target)`` is the caller's context for the one tree write (the merge): the
-    paused gateways' tree gate is bound to *target* before git writes a file. The plan
-    ``_prepare_upstream_sync`` made before the pause replaces the fetch and comparison here.
+    paused gateways' tree gate is bound to *target* before git writes a file.
 
     See #97052.
     """
-    from hermes_cli.update_cmd import _no_prompt_git_kwargs
+    from hermes_cli.update_cmd import _count_commits_between, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
+    from hermes_cli.update_cmd_check import tracking_refspec
     from hermes_cli.update_custody import run_git
-    plan = _take_prepared_upstream_sync(cwd) or _plan_upstream_sync(git_cmd, cwd, assume_yes=assume_yes,
-                                                                     input_fn=input_fn)
-    if plan.action == "merged" and plan.merge_head != _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd):
-        plan.action = "merge"  # HEAD is not the commit the prepared merge was built on: build it on HEAD
-    if plan.action == "merge":
-        return _merge_upstream_into_fork(git_cmd, cwd, plan)
-    if plan.action != "ff":
-        return plan.verdict
-    target = plan.upstream  # what the live tree fast-forwards to
-    print(f"\n→ Fork is {plan.upstream_ahead} commit(s) behind upstream\n→ Pulling from upstream...")
+    if not _has_upstream_remote(git_cmd, cwd) and (
+        _should_skip_upstream_prompt() or not _offer_upstream_remote(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
+    ):
+        return False
+    print("\n→ Fetching upstream...")
+    try:
+        run_git(git_cmd, ["fetch", "upstream", tracking_refspec("upstream", "main"), "--quiet"], cwd=cwd, capture_output=True, check=True, **_no_prompt_git_kwargs())
+    except subprocess.CalledProcessError:
+        print("  ✗ Failed to fetch upstream. Skipping upstream sync.")
+        return False
+    # One commit for the whole sync (m2): the short `upstream/main` also names a local branch of
+    # that name, so the count and the merge could each see a different commit.
+    upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
+    origin_ahead = _count_commits_between(git_cmd, cwd, upstream, "refs/remotes/origin/main") if upstream else -1
+    upstream_ahead = _count_commits_between(git_cmd, cwd, "refs/remotes/origin/main", upstream) if upstream else -1
+    if origin_ahead < 0 or upstream_ahead < 0:
+        print("  ✗ Could not compare branches. Skipping upstream sync.")
+        return False
+    if origin_ahead > 0:
+        print(
+            f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
+            "  Skipping upstream sync to preserve your changes.\n"
+            "  If you want to merge upstream changes, run:\n    git pull upstream main"
+        )
+        return True
+    if upstream_ahead == 0:
+        print("  ✓ Fork is up to date with upstream")
+        return True
+    print(f"\n→ Fork is {upstream_ahead} commit(s) behind upstream\n→ Pulling from upstream...")
     # A tree move like the pull itself: the marker and the owed tail are armed before git writes,
     # and the just-fetched ref is merged (a second `git pull` fetch could move past the marker's target).
     from hermes_cli import update_cmd_commit as _commit
@@ -601,6 +430,7 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
         # The marker's ``pre`` is what a killed move is restored to: never arm ``pre=``.
         print("  ✗ Could not resolve HEAD. Skipping upstream sync.")
         return False
+    target = upstream  # the counted commit is the marker's target and the merge's (m2)
     # Judged BEFORE the move, like the origin target's preflight: the marker goes on git's exit 0,
     # so a broken target must never land on the strength of the caller's later guard (review G1).
     from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES
@@ -614,8 +444,8 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
         # very commit counted above.
         if refused:
             raise subprocess.CalledProcessError(1, "merge", stderr=refused)  # no marker, no move
-        with (checkout_move or _no_move)(target):
-            run_git(git_cmd, ["merge", "--ff-only", target], cwd=cwd, check=True, **_no_prompt_git_kwargs())
+        with (checkout_move or _no_move)(upstream):
+            run_git(git_cmd, ["merge", "--ff-only", upstream], cwd=cwd, check=True, **_no_prompt_git_kwargs())
     except (OSError, subprocess.SubprocessError) as exc:  # CustodyRefused is an OSError; a timeout too
         if refused or _commit.settle_failed_tree_move(cwd):
             # Back at ``pre``; that is still new code when the origin pull moved first, and disarm
@@ -629,11 +459,11 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
             print(f"    ({detail})")
         return False
     interrupted_pull_marker(cwd).unlink(missing_ok=True)  # git exited 0: whole at what it landed on
-    if (landed := _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "HEAD"], cwd)) != target:
+    if (landed := _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "HEAD"], cwd)) != upstream:
         # Not the commit the debt was armed for (O3's check, here): owed for the HEAD it is on, or
         # handed back at the run's start commit; the caller's HEAD check refuses the update.
         _commit.disarm_commit_obligations()
-        print(f"  ✗ HEAD is on {(landed or '?')[:10]} after the upstream merge, not {target[:10]}.")
+        print(f"  ✗ HEAD is on {(landed or '?')[:10]} after the upstream merge, not {upstream[:10]}.")
         return False
     print("  ✓ Updated from upstream")
     # The fork push waits for a validated update: ``_push_synced_fork`` after the syntax guard.
@@ -650,19 +480,17 @@ def _push_synced_fork(git_cmd: list[str], cwd: Path) -> None:
     # Full ref names: a local branch called upstream/main or origin/main must not answer (m2).
     upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
     origin = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}"], cwd)
-    if not head or not upstream or head == origin:
-        return
-    if head != upstream and not (_fork_merges_upstream() and _git_ok(git_cmd, ["merge-base", "--is-ancestor", upstream, head], cwd)):
+    if not head or head != upstream or head == origin:
         return
     if origin and not _git_ok(git_cmd, ["merge-base", "--is-ancestor", origin, head], cwd):
         return
-    print("→ Syncing fork through its CI gate...")
+    print("→ Syncing fork...")
     if _sync_fork_with_upstream(git_cmd, cwd):
-        print("  ✓ Fork synced with upstream (full suite green on the fork's runners)")
+        print("  ✓ Fork synced with upstream")
     else:
         print(
-            "  ℹ Your local repo has upstream's commits; the fork's main gets them once the gate lands\n"
-            "    them (full suite on the fork's runners). The next update checks again."
+            "  ℹ Got updates from upstream but couldn't push to fork (no write access?)\n"
+            "    Your local repo is updated, but your fork on GitHub may be behind."
         )
 
 
@@ -779,24 +607,36 @@ def _git_is_trampoline(git_cmd: list) -> bool:
     report False so a probe failure can't block an update.
 
     Git for Windows ships two ~46KB shims (``bin\\git.exe``, ``cmd\\git.exe``) that re-exec the real
-    ``mingw64\\libexec\\git-core\\git.exe``. See #87876.
+    ``<prefix>\\libexec\\git-core\\git.exe`` (``ucrt64`` from 2.56 on x64, ``mingw64`` before). See #87876.
     """
     return _probe_fork_bomb(git_cmd) is True
 
 
 def _portable_git_candidates() -> list:
-    """PortableGit candidates: shared root first (where the managed tree actually lives, not the
-    profile-scoped HERMES_HOME), then profile home as a fallback for custom layouts.
+    """PortableGit candidates: legacy ``<root>/git`` trees (shared root first, then profile home), then
+    the pm store entries ``<store>/git-<version>-<target>/`` newest first, each under every MSYS2 prefix.
 
-    The Hermes-managed PortableGit tree lives under the SHARED root (``<root>/git/...``), not the
-    profile-scoped HERMES_HOME (``<root>/profiles/<name>``), so a profile-scoped ``hermes update`` must look
-    there (monerostar review, #87876).
+    Pre-pm trees lived under the SHARED root (``<root>/git/...``), not the profile-scoped HERMES_HOME
+    (``<root>/profiles/<name>``), so a profile-scoped ``hermes update`` must look there (monerostar
+    review, #87876). install.ps1 (``Get-PinnedGit``) and pm stage the managed tree in the store.
     """
     from hermes_constants import get_default_hermes_root, get_hermes_home
-    candidates = []
+    trees = []
     with suppress(Exception):
-        candidates += [root / "git" / "mingw64" / "libexec" / "git-core" / "git.exe" for root in (get_default_hermes_root(), Path(get_hermes_home()))]
-    return candidates
+        trees += [root / "git" for root in (get_default_hermes_root(), Path(get_hermes_home()))]
+    with suppress(Exception):  # install.ps1 and pm stage it at <store>/git-<version>-<target>/
+        import re
+        from pm.paths import store_root
+        trees += sorted(
+            store_root().glob("git-*-win32-*"),
+            key=lambda entry: [int(n) for n in re.findall(r"\d+", entry.name)],  # 2.56.10 before 2.56.9
+            reverse=True,
+        )
+    return [
+        tree / prefix / "libexec" / "git-core" / "git.exe"
+        for tree in trees
+        for prefix in ("ucrt64", "clangarm64", "mingw64")
+    ]
 
 
 def _locate_real_git() -> Optional[Path]:
@@ -811,7 +651,7 @@ def _locate_real_git() -> Optional[Path]:
     candidates = [
         Path(base) / "Git" / arch / "libexec" / "git-core" / "git.exe"
         for base in (r"C:\Program Files", r"C:\Program Files (x86)")
-        for arch in ("clangarm64", "mingw64", "mingw32")
+        for arch in ("clangarm64", "ucrt64", "mingw64", "mingw32")
     ] + _portable_git_candidates()
     return next((c for c in candidates if c.exists() and _probe_fork_bomb([str(c)]) is False), None)
 

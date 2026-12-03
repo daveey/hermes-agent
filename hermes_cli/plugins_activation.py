@@ -16,6 +16,7 @@ import logging
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.error import HTTPError
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,18 @@ def find_activation(summaries: Optional[list[dict[str, Any]]], name: str) -> Opt
     return None
 
 
+def _plugin_load_failed(manager: Any, name: str) -> bool:
+    """``name`` (matched as :func:`find_activation` does) was discovered and its load raised. A
+    deferred bundled platform or a plugin that is disabled or not enabled also has no activation
+    summary, and its placeholder's ``.error`` names that reason, but nothing failed there, so only
+    ``load_failed`` counts. Read under the discovery lock of the pass it judges."""
+    for key, loaded in list(manager._plugins.items()):
+        manifest_name = getattr(getattr(loaded, "manifest", None), "name", None)
+        if name in (manifest_name, key, key.rsplit("/", 1)[-1]) and getattr(loaded, "load_failed", False):
+            return True
+    return False
+
+
 def activate_plugin_now(name: str, *, in_process: bool = True) -> dict[str, Any]:
     """After an install/enable/update: load the plugin in THIS process (so ``on_plugin_loaded``
     subscribers here — the TUI/Desktop server — see it), connect its MCP servers and hand them plus
@@ -139,16 +152,15 @@ def activate_plugin_now(name: str, *, in_process: bool = True) -> dict[str, Any]
     running), or when this process or the gateway cannot import the plugin's Python dependencies
     (``activation.missing_dependencies``; ``activation.missing_in`` names which: ``gateway`` and/or
     ``backend``, the Desktop / dashboard process): a running process never switches to the dependency
-    generation an enable just installed, so only restarting that process loads them."""
+    generation an enable just installed, so only restarting that process loads them. ``backend_error``,
+    when present, reports a separate dashboard / Desktop activation failure even if the gateway
+    reloaded successfully."""
     from hermes_constants import get_hermes_home
     activation: Optional[dict[str, Any]] = load_and_go_live(name) if in_process else None
-    backend: Optional[dict[str, Any]] = None  # out of process: what the Desktop backend did
+    backend = None
     if not in_process:
-        answer = notify_serve_backend(name, Path(get_hermes_home()))
-        if answer is not None:
-            activation = answer.get("activation")
-            backend = ({"error": answer["backend_error"]} if answer.get("backend_error")
-                       else {"activation": activation})
+        backend = notify_serve_backend(name, Path(get_hermes_home()))
+        activation = (backend or {}).get("activation")
     answer = reload_running_gateway()
     reloaded = bool(answer and answer.get("reloaded"))
     gateway_activation = find_activation((answer or {}).get("activations"), name) if reloaded else None
@@ -166,8 +178,8 @@ def activate_plugin_now(name: str, *, in_process: bool = True) -> dict[str, Any]
         activation = {**(activation or gateway_activation), "activated_now": now, "load_error": gateway_error}
     result = {"gateway_reloaded": reloaded, "activation": activation,
               "restart_required": not reloaded or bool(missing)}
-    if backend is not None:
-        result["backend"] = backend
+    if backend and backend.get("error"):
+        result["backend_error"] = backend["error"]
     return result
 
 
@@ -217,10 +229,18 @@ def load_and_go_live(name: str) -> Optional[dict[str, Any]]:
     # together (one card, two rows) each go live; the second one's pass must not run while the first
     # reads or connects, or the first plugin comes up with no tools. One go-live at a time.
     with _GO_LIVE_LOCK:
+        return _go_live(name)[0]
+
+
+def go_live_outcome(name: str) -> tuple[Optional[dict[str, Any]], bool]:
+    """:func:`load_and_go_live` plus whether the plugin's load failed in that same pass (discovery
+    raised, or the plugin was found with a load error). False when no summary is expected, such as a
+    deferred bundled platform."""
+    with _GO_LIVE_LOCK:
         return _go_live(name)
 
 
-def _go_live(name: str) -> Optional[dict[str, Any]]:
+def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
     from hermes_cli.plugins_activation_live import connect_plugin_mcp, live_notice, plugin_skills
     try:
         from hermes_cli.plugins import _join_background_discovery, get_plugin_manager
@@ -232,13 +252,14 @@ def _go_live(name: str) -> Optional[dict[str, Any]]:
             manager.discover_and_load(force=True)
             activation = find_activation(activation_summaries(manager), name)
             blocked = None if activation else find_activation(dependency_blocked_summaries(manager), name)
+            failed = activation is None and _plugin_load_failed(manager, name)
             portable = manager.get_portable_mcp_servers()
             skills = plugin_skills(activation["key"]) if activation else []
     except Exception:
         logger.debug("in-process plugin reload after change to %r failed", name, exc_info=True)
-        return None
+        return None, True
     if activation is None:
-        return blocked
+        return blocked, failed
     servers = connect_plugin_mcp(activation, portable)
     activation["live_now"] = {"mcp_servers": servers, "skills": skills}
     activation["deferred"] = {k: v for k, v in (activation.get("deferred") or {}).items() if k != "mcp_servers"}
@@ -251,130 +272,50 @@ def _go_live(name: str) -> Optional[dict[str, Any]]:
             server.refresh_plugin_sessions(Path(get_hermes_home()), activation["key"], note)
         except Exception:
             logger.warning("open chats were not refreshed after activating %r", name, exc_info=True)
-    return activation
-
-
-def serve_backend_records() -> list:
-    """Every live, token-consistent chat-hosting backend record on this host: the host owner
-    (``serve``) first, then the Desktop child (``desktop-serve``). Both can run at once (a supervised
-    dashboard plus Desktop), and Desktop chats live in the child, so an activation must reach each
-    (t_01a19a63867979de). A stale (dead pid) record is skipped by ``read_record``; one whose token no
-    longer matches is skipped here. Then every per-process entry (``gateway.host_backends``) not
-    already listed: a second Desktop-owned backend holds no role record (t_01a1ce929e118cf2).
-    Never raises for one bad record."""
-    from gateway import host_backends as hb
-    from gateway import host_rendezvous as hr
-    records, seen = [], set()
-    for role in (hr.ROLE_SERVE, hr.ROLE_DESKTOP_SERVE):
-        try:
-            record = hr.read_record(role)
-            usable = record is not None and record.port and hr.record_token_is_consistent(record)
-        except Exception:
-            logger.debug("serve backend record %s unreadable", role, exc_info=True)
-            continue
-        if usable and (record.pid, record.port) not in seen:
-            seen.add((record.pid, record.port))
-            records.append(record)
-    try:
-        entries = hb.read_entries()
-    except Exception:
-        logger.debug("serve backend entries unreadable", exc_info=True)
-        entries = []
-    for record in entries:
-        if record.port and (record.pid, record.port) not in seen and hb.token_is_consistent(record):
-            seen.add((record.pid, record.port))
-            records.append(record)
-    return records
+    return activation, False
 
 
 def _serve_backend_record():
-    """The first of :func:`serve_backend_records` (host owner, else the Desktop child), or None.
-    Kept for callers that need one backend; activation uses every record."""
-    records = serve_backend_records()
-    return records[0] if records else None
+    """The host-owner record, else the Desktop child's (a Desktop-only box has no host owner)."""
+    from gateway import host_rendezvous as hr
+    for role in (hr.ROLE_SERVE, hr.ROLE_DESKTOP_SERVE):
+        record = hr.read_record(role)
+        if record is not None and record.port and hr.record_token_is_consistent(record):
+            return record
+    return None
 
 
-def _backend_failure_reason(exc: BaseException) -> str:
-    """``<status> <reason>`` for an HTTP refusal, else the transport error; never a header value."""
-    import urllib.error
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"{exc.code} {exc.reason}".strip()
-    if isinstance(exc, urllib.error.URLError):
-        return f"unreachable: {exc.reason}"
-    return type(exc).__name__
-
-
-def backend_label(record) -> str:
-    """``<role>:<port>`` for log lines and hints."""
-    return f"{getattr(record, 'role', 'serve')}:{getattr(record, 'port', '?')}"
-
-
-def notify_serve_backend_record(record, name: str, home: Path) -> dict[str, Any]:
-    """POST ``/api/dashboard/agent-plugins/activate`` for ``name`` in ``home`` to ONE backend record.
-    The backend's answer, or ``{"backend_error": "<status> <reason>"}`` (logged at warning) when it
-    did not answer. Never raises."""
+def notify_serve_backend(name: str, home: Path) -> Optional[dict[str, Any]]:
+    """Ask the running dashboard / Desktop backend (``hermes serve``, found through its host record) to
+    run :func:`load_and_go_live` for ``name`` in ``home``. None when no backend is discovered;
+    ``{"ok": False, "error": ...}`` when the attempt fails. Never raises."""
     try:
         import json
         import urllib.request
-        from gateway import host_backends as hb
         from gateway import host_rendezvous as hr
         from hermes_cli.url_utils import format_url_host
-        token = hb.token_for(record)
+        record = _serve_backend_record()
+        if record is None:
+            return None
+        token = hr.read_token(record.role)
         request = urllib.request.Request(
             f"http://{format_url_host(hr.dial_host(record))}:{record.port}"
             "/api/dashboard/agent-plugins/activate",
             data=json.dumps({"name": name, "home": str(home)}).encode("utf-8"), method="POST",
             headers={"Content-Type": "application/json", "X-Hermes-Session-Token": token})
         with urllib.request.urlopen(request, timeout=60) as response:
-            answer = json.loads(response.read().decode("utf-8"))
-        if not isinstance(answer, dict):
-            raise ValueError("backend answer is not an object")
-        return answer
-    except (OSError, ValueError) as exc:  # HTTPError/URLError/timeouts are OSError; bad JSON ValueError
-        reason = _backend_failure_reason(exc)
-        logger.warning("the %s backend on port %s did not activate plugin %r: %s",
-                       getattr(record, "role", "serve"), getattr(record, "port", "?"), name, reason)
-        return {"backend_error": reason}
-    except Exception as exc:  # health: allow BLE001 -- documented never-raises CLI boundary; traceback logged
-        logger.warning("the %s backend activation of plugin %r failed",
-                       getattr(record, "role", "serve"), name, exc_info=True)
-        return {"backend_error": type(exc).__name__}
-
-
-def notify_serve_backends(name: str, home: Path, records: Optional[list] = None) -> list[dict[str, Any]]:
-    """Ask EVERY running dashboard / Desktop backend (:func:`serve_backend_records`, or ``records``)
-    to run :func:`load_and_go_live` for ``name`` in ``home``. One entry per backend:
-    ``{"role", "port", "pid", "create_time", "answer"}``; a backend that fails does not stop the
-    others. Never raises."""
-    if records is None:
-        try:
-            records = serve_backend_records()
-        except Exception:
-            logger.debug("serve backend record lookup failed", exc_info=True)
-            records = []
-    return [{"role": getattr(record, "role", "serve"), "port": getattr(record, "port", None),
-             "pid": getattr(record, "pid", None), "create_time": getattr(record, "create_time", None),
-             "answer": notify_serve_backend_record(record, name, home)} for record in records]
-
-
-def notify_serve_backend(name: str, home: Path) -> Optional[dict[str, Any]]:
-    """Activate ``name`` in every running backend (:func:`notify_serve_backends`) and fold the answers
-    into one: the first backend that answered (host owner first), with ``backends`` listing each
-    backend's answer. None when no backend record exists. When any backend did not answer,
-    ``backend_error`` says which (``<role>:<port> <reason>`` once there is more than one backend), so
-    a caller never reports a skipped Desktop backend as loaded. Never raises."""
-    backends = notify_serve_backends(name, home)
-    if not backends:
-        return None
-    answers = [entry["answer"] for entry in backends]
-    primary = next((a for a in answers if not a.get("backend_error")), answers[0])
-    failed = [e for e in backends if e["answer"].get("backend_error")]
-    result = {**primary, "backends": backends}
-    if failed:
-        result["backend_error"] = "; ".join(
-            (f"{e['role']}:{e['port']} " if len(backends) > 1 else "") + str(e["answer"]["backend_error"])
-            for e in failed)
-    return result
+            result = json.loads(response.read().decode("utf-8"))
+            if not isinstance(result, dict):
+                raise ValueError("Invalid backend activation response")
+            return result
+    except HTTPError as exc:
+        error = f"HTTP {exc.code}"
+        exc.close()
+    except Exception as exc:  # health: allow BLE001 -- best-effort boundary; tracebacks can expose credentials
+        error = type(exc).__name__
+    # Response bodies and exception messages can contain credentials or private URLs.
+    logger.warning("serve backend activation for %r failed: %s", name, error)
+    return {"ok": False, "error": error}
 
 
 def _gateway_present() -> bool:
@@ -414,32 +355,7 @@ def report_activation(console, name: str) -> None:
 
 def activation_hint(result: dict[str, Any]) -> str:
     """One honest sentence for CLI surfaces from an :func:`activate_plugin_now` result; empty when
-    there is nothing to say. When a Desktop / dashboard backend was asked (``result["backend"]``), a
-    first line says whether it loaded the plugin."""
-    body = _activation_body(result)
-    line = _backend_line(result.get("backend"))
-    return "\n".join(x for x in (line, body) if x)
-
-
-def _backend_line(backend: Optional[dict[str, Any]]) -> str:
-    if not backend:
-        return ""
-    if error := backend.get("error"):
-        return (f"The Desktop backend did not load it ({error}); open Desktop chats get it after that "
-                "backend restarts.")
-    act = backend.get("activation")
-    if act and act.get("missing_dependencies"):
-        return ""  # the dependency restart hint below names the backend
-    if not act:
-        return ("The Desktop backend did not load it (it answered without loading the plugin); open "
-                "Desktop chats get it after that backend restarts.")
-    now = act.get("activated_now") or {}
-    if now:
-        return "Desktop backend loaded it — active in open Desktop chats now: " + ", ".join(sorted(now)) + "."
-    return "Desktop backend loaded it."
-
-
-def _activation_body(result: dict[str, Any]) -> str:
+    there is nothing to say."""
     act = result.get("activation") or {}
     live = act.get("live_now") or {}
     connected = [s for s in live.get("mcp_servers") or () if s.get("connected")]
@@ -449,6 +365,10 @@ def _activation_body(result: dict[str, Any]) -> str:
         lines.append(f"Live in open chats now: {tools} MCP tools, {len(live.get('skills') or ())} skills.")
     lines.extend(f"MCP server {s['name']} not connected: {s.get('error') or 'unknown error'}"
                  for s in live.get("mcp_servers") or () if not s.get("connected"))
+    has_activation_details = bool(lines)
+    if result.get("backend_error"):
+        lines.insert(0, f"Dashboard / Desktop backend activation failed: {result['backend_error']}. "
+                     "Restart that backend to load the plugin.")
     if missing := act.get("missing_dependencies"):
         return "\n".join([*lines, dependency_restart_hint(missing, act.get("missing_in") or [])])
     if error := act.get("load_error"):
@@ -457,7 +377,7 @@ def _activation_body(result: dict[str, Any]) -> str:
     if not result.get("gateway_reloaded"):
         # Live in open chats, or no gateway runs or is installed for this profile (first-time setup):
         # a messaging gateway that starts later loads it at boot, so a restart applies to nothing.
-        if lines or not _gateway_present():
+        if has_activation_details or not _gateway_present():
             return "\n".join(lines)
         return "\n".join([*lines, "Restart the gateway for the plugin to take effect:\n  hermes gateway restart"])
     now, deferred = act.get("activated_now") or {}, act.get("deferred") or {}
@@ -470,5 +390,7 @@ def _activation_body(result: dict[str, Any]) -> str:
                                   "mcp_servers": "MCP servers (next session)"}
         parts.append("deferred: " + ", ".join(labels.get(k, k) for k in sorted(deferred)))
     if not parts:
+        if result.get("backend_error"):
+            return "\n".join([*lines, "Gateway reloaded plugins."])
         return "\n".join([*lines, "Gateway reloaded plugins; nothing of this plugin needs a session or restart."])
     return "\n".join([*lines, "Gateway reloaded plugins — " + "; ".join(parts) + "."])

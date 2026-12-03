@@ -26,9 +26,9 @@ import { useI18n } from '@/i18n'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
-import { newSessionInAgent, newSessionInProfile } from '@/store/profile'
+import { defaultAgentDisplayName, newSessionInAgent, newSessionInProfile } from '@/store/profile'
 import { $sessionProfilesUsage } from '@/store/session'
-import { $sidebarSessionRank } from '@/store/sidebar-sort'
+import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
 import { SidebarGroupRow, SidebarRowGrab, SidebarRowLink, SidebarRowStack } from './chrome'
 import { gatewayLabel, showsProfileTotals } from './gateway-group-model'
@@ -128,7 +128,7 @@ export function GatewayProfileGroups({
               <GatewayProfileGroups
                 groups={oneGroupPerProfile(gatewayProfiles.get(group.id)!).map(profile => ({
                   ...profile,
-                  label: profile.profile!
+                  label: defaultAgentDisplayName(profile.profile!)
                 }))}
                 nested
                 onNewSessionSplit={onNewSessionSplit}
@@ -195,7 +195,7 @@ function GatewayProfileGroup({
   const copy = s.gatewayGroups
   const aliases = useStore($gatewayGroupAliases)
   const collapsed = useStore($gatewayGroupCollapsed)
-  const rank = useStore($sidebarSessionRank)
+  const rankIds = useStore($sidebarSessionRankIds)
 
   const usage = useStoreSelector($sessionProfilesUsage, all =>
     showsProfileTotals(group.connectionId, embedded) ? all[group.profile!] : undefined
@@ -207,7 +207,7 @@ function GatewayProfileGroup({
   const sortable = useSortableBindings(group.id)
   const label = aliases[group.id] || group.label
   const open = !collapsed.includes(group.id)
-  const sessions = rankSessions(group.sessions, rank)
+  const sessions = rankSessions(group.sessions, rankIds)
   const hiddenCount = embedded ? 0 : Math.max(0, sessions.length - visibleCount)
   const route = group.connectionId ? { connectionId: group.connectionId, profile: group.profile! } : undefined
 
@@ -395,8 +395,18 @@ function GatewayProfileGroup({
 
 /** Plugin-contributed chrome at the top of one expanded gateway/profile group
  *  (`sidebar.profileGroup.header`): the Bots plugin mounts its Screen portal
- *  here so the profile's computer is one click away from its sessions. */
-function ProfileGroupHeaderSlot({ connectionId, profile }: { connectionId: null | string; profile: string }) {
+ *  here so the profile's computer is one click away from its sessions. The
+ *  redesign's agent cards mount the same slot under their heading, with their
+ *  own inset (`className`). */
+export function ProfileGroupHeaderSlot({
+  className = 'flex flex-col gap-1 px-2 pb-1',
+  connectionId,
+  profile
+}: {
+  className?: string
+  connectionId: null | string
+  profile: string
+}) {
   const items = useContributions(SIDEBAR_PROFILE_GROUP_HEADER_AREA)
 
   if (!items.length) {
@@ -404,7 +414,7 @@ function ProfileGroupHeaderSlot({ connectionId, profile }: { connectionId: null 
   }
 
   return (
-    <div className="flex flex-col gap-1 px-2 pb-1">
+    <div className={className} data-slot="profile-group-header">
       {items.map(item => {
         const data = item.data as Partial<ProfileGroupHeaderContribution> | undefined
 

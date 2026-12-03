@@ -7,18 +7,12 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
-from hermes_cli import kanban_lockguard as _kanban_lockguard
-from hermes_cli import kanban_local_status_wake as _local_status_wake
-from hermes_cli import kanban_run_end_lease as _run_end_lease
-from hermes_cli import kanban_schema_owner as _schema_owner
 import contextlib
-import json
-import logging
-import os
+import hashlib
 import random
 import re
 import secrets
-import sys
+import shutil
 import sqlite3
 import threading
 import time
@@ -26,7 +20,6 @@ from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
-from hermes_state_guard import ensure_kanban_test_isolation
 from pathlib import Path
 from typing import Any
 from typing import Optional
@@ -37,8 +30,10 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
+# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
+# backup restored at the same path is a different file (or schema) and must be migrated again.
+_INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
 _INIT_LOCK = threading.RLock()
-_COLD_PATH_LOCKS: dict[str, threading.RLock] = {}
 _SQLITE_HEADER = b"SQLite format 3\x00"
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
 
@@ -47,8 +42,7 @@ DEFAULT_BUSY_TIMEOUT_MS = 120_000
 # time (one user hit 124). Oldest-by-mtime beyond the cap are pruned after each
 # new backup.
 _CORRUPT_BACKUP_RETENTION = 10
-# The suffix ``_backup_corrupt_db`` mints (``.corrupt.<sha256[:16]>.bak``); only those rotate.
-_CONTENT_ADDRESSED_BACKUP = re.compile(r"\.corrupt\.[0-9a-f]{16}\.bak")
+
 # Bounded init-lock acquire: a bare blocking flock let a wedged holder block the
 # dispatcher's next-tick connect forever. Poll non-blocking until the deadline,
 # then proceed without the lock (in-process _INIT_LOCK + idempotent init backstop).
@@ -64,31 +58,30 @@ def _resolve_busy_timeout_ms() -> int:
     return _kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1)
 
 
-def _sqlite_connect(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+def _register_legacy_udfs(conn: sqlite3.Connection) -> None:
+    """Register legacy usage-protocol UDFs so existing triggers in sqlite_master parse cleanly."""
+    conn.create_function("hermes_usage_protocol", 0, lambda: 2)
+    conn.create_function("hermes_usage_summary_authorized", 6, lambda *_row: 0)
+
+
+def _sqlite_connect(path: Path) -> sqlite3.Connection:
     """Open a Kanban SQLite connection via ``connect_tracked``: while registered,
     byte-level probes of the file are refused because an ``open()``/``close()``
-    would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``).
-    ``check_same_thread=False`` only for kept readers (``kanban_kept_reader``): generation
-    recovery must be able to close an idle one from another thread."""
-    from hermes_cli.kanban_dispatch_owner import connect_with_identity
+    would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``)."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
 
     busy_timeout_ms = _resolve_busy_timeout_ms()
-    conn = connect_with_identity(
+    conn = connect_tracked(
         path,
+        connect_fn=sqlite3.connect,
         isolation_level=None,
         timeout=busy_timeout_ms / 1000.0,
-        check_same_thread=check_same_thread,
     )
     try:
+        _register_legacy_udfs(conn)
         # Explicit PRAGMA (besides connect(timeout=)) so it is observable and
         # survives wrapper changes; PRAGMA assignments can't bind parameters.
         conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-        from hermes_cli.kanban_containment_connections import register
-        register(conn)
-        from hermes_cli.kanban_sync_writer_gate import register as register_writer
-        register_writer(conn)
-        from hermes_cli.kanban_usage_protocol import register as register_usage_protocol
-        register_usage_protocol(conn)
     except BaseException:
         # A half-open connection would leak its fd AND leave a stale entry in the
         # connect_tracked registry (cleared only on close), permanently blocking
@@ -174,7 +167,7 @@ def _cross_process_init_lock(path: Path):
 
 
 @contextlib.contextmanager
-def _dispatch_tick_lock(db_path: Path, *, create_parent: bool = True):
+def _dispatch_tick_lock(db_path: Path):
     """Non-blocking single-writer guard around one dispatcher tick; yields
     ``True`` if this process holds the board's ``.dispatch.lock``, else
     ``False`` (caller skips the tick).
@@ -184,7 +177,7 @@ def _dispatch_tick_lock(db_path: Path, *, create_parent: bool = True):
     multi-writer corruption; this is defense-in-depth behind
     ``_guard_supervised_gateway_conflict``. Non-blocking on purpose: the
     gateway's async watcher must never stall; the loser retries next interval.
-    An unavailable lock refuses the tick (yields ``False``).
+    Without ``fcntl``/``msvcrt`` it degrades to a no-op (yields ``True``).
 
     Motivation (issue #35240): a ``hermes gateway run --replace`` / ``gateway restart`` invoked from a shell
     on a systemd/launchd host can leave an orphan gateway whose dispatcher escapes the service cgroup,
@@ -197,27 +190,19 @@ def _dispatch_tick_lock(db_path: Path, *, create_parent: bool = True):
     handle = None
     acquired = False
     try:
-        if create_parent:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = lock_path.open("a+b")
         try:
             acquired = _try_lock_nb(handle)
         except (OSError, AttributeError):
             acquired = False
     except OSError:
-        # A failed lock is not permission to dispatch or change ownership.
-        acquired = False
+        # Can't even open the lock file (permissions, read-only FS): degrade to
+        # a no-op so a probe failure never blocks dispatch.
+        acquired = True
         handle = None
     try:
-        # Archive/delete may have moved this lock after open but before flock.
-        # An acquired obsolete inode does not serialize work on its replacement.
-        current = False
-        if acquired:
-            try:
-                current = os.path.samestat(os.fstat(handle.fileno()), lock_path.stat())
-            except OSError:
-                current = False
-        yield acquired and current
+        yield acquired
     finally:
         if handle is not None:
             try:
@@ -297,12 +282,12 @@ def _validate_sqlite_header(path: Path) -> None:
             return
     except OSError:
         return
-    # Byte-level probe through a cached, never-closed fd: an open()/close()
-    # here would cancel this process's POSIX locks on a live board even when
-    # the connection registry sees nothing (untracked read-only caches).
-    from hermes_cli.sqlite_safe_read import read_header_lock_safe
+    # Byte-level probe: must run BEFORE any connection to this path exists
+    # (read_header_bytes_preopen refuses once one is live, because the close()
+    # would cancel this process's POSIX locks).
+    from hermes_cli.sqlite_safe_read import read_header_bytes_preopen
 
-    head = read_header_lock_safe(path, length=64)
+    head = read_header_bytes_preopen(path, length=64)
     if head is None or head.startswith(_SQLITE_HEADER):
         return
     signature = ""
@@ -343,14 +328,10 @@ def _prune_corrupt_backups(parent: Path, base_name: str, keep: Optional[Path] = 
     existing backups. Best-effort: prune failures never mask the corruption
     error the caller is about to raise."""
     try:
-        # Only the guard's own content-addressed copies (``corrupt.<16 hex>.bak``) rotate: a burst of
-        # quarantines (14 in one minute on the hub, 2026-10-28) must not delete a manual forensic copy
-        # (``corrupt.manual-<ts>.bak``) or the first damaged original along with the newer duplicates.
         backups = [
             candidate
             for candidate in parent.glob(f"{base_name}.corrupt.*.bak")
             if candidate.is_file() and candidate != keep
-            and _CONTENT_ADDRESSED_BACKUP.fullmatch(candidate.name[len(base_name):])
         ]
     except OSError:
         return
@@ -383,30 +364,36 @@ def _backup_corrupt_db(path: Path) -> Optional[Path]:
     resolved = path.resolve()
     parent = resolved.parent
     base_name = resolved.name  # basename only
-    # Fingerprinting and copying read the live file AND its -wal/-shm. A plain
-    # open()/close() of any of them cancels every POSIX lock this process holds
-    # on the board (including connections the registry cannot see); a sibling's
-    # close then takes EXCLUSIVE and unlinks -wal/-shm, stranding this process
-    # on a deleted WAL generation. The main file is read by pread from a cached
-    # fd that is never closed while its inode is linked, so it is safe with
-    # connections open. The -wal/-shm are copied by a child process instead: no
-    # in-process fd on them can then outlive their generation (a pinned deleted
-    # sidecar reads as "stranded" to /proc watchdogs that restart the unit).
-    from hermes_cli.sqlite_safe_read import (
-        copy_file_lock_safe, copy_file_out_of_process, sha256_lock_safe,
-    )
+    # Fingerprinting reads the whole file — a close()-on-a-database-file hazard
+    # (cancels this process's POSIX advisory locks; see sqlite_safe_read), so it
+    # must only run once the board is out of service. Another SessionDB/kanban
+    # connection in this process would still be at risk — so REFUSE rather than
+    # warn-and-proceed: losing a forensic copy beats corrupting the live DB.
+    from hermes_cli.sqlite_safe_read import has_live_connection
 
-    fingerprint = sha256_lock_safe(resolved)
-    if fingerprint is None:
+    if has_live_connection(resolved):
+        _kb._log.error(
+            "refusing to quarantine %s: a connection to it is still open in "
+            "this process, and fingerprinting the file would cancel that "
+            "connection's POSIX locks. Close all connections first.",
+            resolved,
+        )
         return None
-    candidate = parent / f"{base_name}.corrupt.{fingerprint[:16]}.bak"
+    digest = hashlib.sha256()
+    try:
+        with resolved.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    candidate = parent / f"{base_name}.corrupt.{digest.hexdigest()[:16]}.bak"
     # Defensive: candidate must still be inside parent after construction.
     if candidate.parent != parent:
         return None
     if not candidate.exists():
-        if not copy_file_lock_safe(resolved, candidate):
-            with contextlib.suppress(OSError):
-                candidate.unlink(missing_ok=True)
+        try:
+            shutil.copy2(resolved, candidate)
+        except OSError:
             return None
         # A NEW backup landed — enforce the retention cap so mutating-corruption
         # loops can't accumulate quarantines forever.
@@ -419,7 +406,8 @@ def _backup_corrupt_db(path: Path) -> Optional[Path]:
             or sidecar_backup.parent != parent or sidecar_backup.exists()
         ):
             continue
-        copy_file_out_of_process(sidecar, sidecar_backup)
+        with contextlib.suppress(OSError):
+            shutil.copy2(sidecar, sidecar_backup)
     return candidate
 
 
@@ -444,164 +432,15 @@ def _run_integrity_check(conn: sqlite3.Connection) -> list[str]:
     return [str(row[0]) for row in rows if row is not None and row[0] is not None]
 
 
-# SQLite primary result codes that describe the environment, not the file:
-# BUSY, LOCKED, NOMEM, IOERR (every SQLITE_IOERR_* extended code), FULL,
-# CANTOPEN, PROTOCOL. They are retried and never quarantine a board.
-_TRANSIENT_SQLITE_PRIMARY_CODES = frozenset({5, 6, 7, 10, 13, 14, 15})
-_TRANSIENT_MESSAGE_MARKERS = (
-    "disk i/o error", "database is locked", "database is busy",
-    "unable to open database file", "database or disk is full",
-)
-_PROBE_TRANSIENT_RETRIES = 3
-_PROBE_TRANSIENT_BACKOFF_SECONDS = (0.05, 0.25)
-
-
-def _is_transient_sqlite_error(exc: BaseException) -> bool:
-    """True for SQLITE_IOERR*/BUSY/LOCKED/CANTOPEN/FULL/NOMEM/PROTOCOL failures,
-    whatever exception class the driver raised them as."""
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int):
-        return (code & 0xFF) in _TRANSIENT_SQLITE_PRIMARY_CODES
-    message = str(exc).lower()
-    return any(marker in message for marker in _TRANSIENT_MESSAGE_MARKERS)
-
-
-class KanbanDbUnreliableViewError(sqlite3.OperationalError):
-    """This process cannot get a trustworthy view of an existing kanban DB: it is
-    stranded on a deleted WAL/SHM generation, or its integrity probe disagrees
-    with an independent process. Transient and NOT corruption: the board is
-    never quarantined for it, and the next ``connect()`` re-evaluates."""
-
-
-def _stranded_sidecars(resolved: Path) -> list[str]:
-    """Sidecars (``-wal``/``-shm``) of ``resolved`` that THIS process still holds
-    open but that the path no longer names (unlinked or replaced by a sibling's
-    close). Connections here are attached to a dead generation: their reads mix
-    a stale WAL with a newer main file and their writes never reach the board.
-    Linux ``/proc`` only; empty elsewhere. Lock-safe reader fds are skipped."""
-    fd_dir = Path("/proc/self/fd")
-    try:
-        names = os.listdir(fd_dir)
-    except OSError:
-        return []
-    from hermes_cli.sqlite_safe_read import lock_safe_fds
-
-    skip = lock_safe_fds()
-    watched = {str(resolved) + "-wal", str(resolved) + "-shm"}
-    stranded: set[str] = set()
-    for name in names:
-        if not name.isdigit() or int(name) in skip:
-            continue
-        try:
-            target = os.readlink(fd_dir / name)
-        except OSError:
-            continue
-        deleted = target.endswith(" (deleted)")
-        base = target[: -len(" (deleted)")] if deleted else target
-        if base not in watched:
-            continue
-        if deleted:
-            stranded.add(base)
-            continue
-        try:
-            held = os.stat(fd_dir / name)
-            current = os.stat(base)
-        except OSError:
-            stranded.add(base)
-            continue
-        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
-            stranded.add(base)
-    return sorted(stranded)
-
-
-_INDEPENDENT_CHECK_SCRIPT = (
-    "import json, sqlite3, sys\n"
-    "try:\n"
-    "    c = sqlite3.connect(sys.argv[1], uri=True, timeout=30)\n"
-    "    rows = [str(r[0]) for r in c.execute('PRAGMA integrity_check').fetchall() if r and r[0] is not None]\n"
-    "    print(json.dumps({'status': 'messages', 'messages': rows}))\n"
-    "except sqlite3.DatabaseError as e:\n"
-    "    transient = type(e) is sqlite3.OperationalError\n"
-    "    print(json.dumps({'status': 'transient' if transient else 'corrupt', 'error': str(e)}))\n"
-)
-_INDEPENDENT_CHECK_TIMEOUT_SECONDS = 180.0
-
-
-def _independent_integrity(resolved: Path) -> tuple[str, list[str]]:
-    """Integrity verdict from a FRESH process (its own fds and locks, so an
-    in-process stranded generation cannot colour it), opened read-only.
-    ``(status, detail)``: ``("messages", rows)`` | ``("corrupt", [error])`` |
-    ``("unknown", [why])`` when the child could not give a verdict."""
-    import subprocess
-
-    try:
-        done = subprocess.run(
-            [sys.executable, "-I", "-c", _INDEPENDENT_CHECK_SCRIPT, resolved.as_uri() + "?mode=ro"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=_INDEPENDENT_CHECK_TIMEOUT_SECONDS, check=False,
-        )
-        verdict = json.loads(done.stdout.strip().splitlines()[-1])
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
-        return "unknown", [f"independent integrity check unavailable: {exc}"]
-    status = verdict.get("status")
-    if status == "messages":
-        return "messages", [str(m) for m in verdict.get("messages") or []]
-    if status == "corrupt":
-        return "corrupt", [str(verdict.get("error"))]
-    return "unknown", [str(verdict.get("error") or "independent check inconclusive")]
-
-
-def _confirm_corruption(resolved: Path, messages: Optional[list[str]], reason: str) -> tuple[Optional[list[str]], str]:
-    """Gate every quarantine/repair on a failure that is real, not an artefact
-    of THIS process's view. Raises :class:`KanbanDbUnreliableViewError` when the
-    process is stranded on a deleted WAL generation or an independent process
-    finds the file healthy/unreadable-for-transient-reasons; otherwise returns
-    the independently confirmed ``(messages, reason)``."""
-    stranded = _stranded_sidecars(resolved)
-    if stranded:
-        _kb._log.error(
-            "kanban DB %s: integrity probe failed (%s) but this process holds deleted WAL/SHM "
-            "generation(s) %s — its view is stale, the board is NOT corrupt and was not "
-            "quarantined. Restart this process so it reopens the live generation.",
-            resolved, reason, ", ".join(stranded),
-        )
-        raise KanbanDbUnreliableViewError(
-            f"kanban DB {resolved.name}: this process is attached to a deleted WAL/SHM generation "
-            f"({', '.join(Path(s).name for s in stranded)}); restart it (not corruption)"
-        )
-    status, detail = _independent_integrity(resolved)
-    if status == "messages" and not _integrity_messages_ok(detail):
-        return detail, f"integrity_check returned {detail[0] if detail else '<no row>'!r}"
-    if status == "corrupt":
-        return None, f"sqlite refused to open file: {detail[0]}"
-    _kb._log.warning(
-        "kanban DB %s: in-process probe failed (%s) but an independent process reports %s %s; "
-        "treating as a transient view problem, not quarantining.",
-        resolved, reason, status, detail[:1],
-    )
-    raise KanbanDbUnreliableViewError(
-        f"kanban DB {resolved.name}: integrity probe disagrees with an independent process; "
-        "transient, not quarantined"
-    )
-
-
 def _probe_integrity(path: Path) -> list[str]:
     """Open ``path`` read/write (so SQLite can recover/checkpoint a healthy WAL
     / hot-journal DB before we judge it) and return ``integrity_check``
-    messages. Transient errors (SQLITE_IOERR*/BUSY/LOCKED/...) are retried with
-    a short backoff and then propagate raw — never corruption."""
-    for attempt in range(_PROBE_TRANSIENT_RETRIES):
-        try:
-            probe = _sqlite_connect(path)
-            try:
-                return _run_integrity_check(probe)
-            finally:
-                probe.close()
-        except sqlite3.Error as exc:
-            if not _is_transient_sqlite_error(exc) or attempt == _PROBE_TRANSIENT_RETRIES - 1:
-                raise
-            time.sleep(_PROBE_TRANSIENT_BACKOFF_SECONDS[min(attempt, len(_PROBE_TRANSIENT_BACKOFF_SECONDS) - 1)])
-    raise AssertionError("unreachable")  # pragma: no cover
+    messages. ``OperationalError`` (locked/busy) propagates raw — not corruption."""
+    probe = _sqlite_connect(path)
+    try:
+        return _run_integrity_check(probe)
+    finally:
+        probe.close()
 
 
 def _repairable_index_names(messages: list[str]) -> Optional[list[str]]:
@@ -668,8 +507,6 @@ def _probe_for_corruption(resolved: Path) -> tuple[Optional[list[str]], Optional
     except sqlite3.OperationalError:
         raise
     except sqlite3.DatabaseError as exc:
-        if _is_transient_sqlite_error(exc):
-            raise
         return None, f"sqlite refused to open file: {exc}"
     if _integrity_messages_ok(messages):
         return messages, None
@@ -698,10 +535,6 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
     messages, reason = _probe_for_corruption(resolved)
     if reason is None:
         return
-    # The probe ran in THIS process, whose view can be stale (deleted WAL/SHM
-    # generation after a sibling's close). Only an independently confirmed failure
-    # may quarantine or REINDEX the board.
-    messages, reason = _confirm_corruption(resolved, messages, reason)
     # Quarantine FIRST — both the repair and fail-closed paths preserve the
     # pre-touch bytes before anything mutates the file.
     backup = _backup_corrupt_db(resolved)
@@ -760,8 +593,6 @@ def repair_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) ->
 
     with _cross_process_init_lock(resolved):
         messages, reason = _probe_for_corruption(resolved)
-        if reason is not None:
-            messages, reason = _confirm_corruption(resolved, messages, reason)
         if messages is None:
             # Same quarantine the connect-time guard takes when sqlite
             # refuses to open the file at all.
@@ -808,47 +639,57 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _open_configured(path: Path, under_lock, *, check_same_thread: bool = True) -> tuple[sqlite3.Connection, Any]:
+def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, int, int]]:
+    """Which file, at which schema, ``conn`` has open. ``None`` when unreadable."""
+    try:
+        st = path.stat()
+        (schema_version,) = conn.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.DatabaseError):
+        return None
+    return st.st_dev, st.st_ino, schema_version
+
+
+def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
+    """Whether ``conn`` sees the same file, at the same schema, this process initialized.
+    A swapped file (backup restore, external re-create) gets a new inode; one rewritten in
+    place or migrated by another process gets a new schema cookie."""
+    identity = _INITIALIZED_FILES.get(resolved)
+    return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
+
+
+def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
     WAL setup can take an exclusive lock while SQLite creates sidecars for a
     fresh DB, and concurrent gateway startup threads must not race before
     ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
-    from hermes_cli import kanban_sync_cpu as _sync_cpu
-    conn = _sqlite_connect(path, check_same_thread=check_same_thread)
+    conn = _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         with _INIT_LOCK:
             # WAL doesn't work on network filesystems; the helper falls back to
-            # DELETE with one ERROR log (see hermes_state_wal._WAL_INCOMPAT_MARKERS).
-            from hermes_state_wal import apply_wal_with_fallback
-            _sync_cpu.mark("acq.wal", apply_wal_with_fallback, conn, db_label=f"kanban.db ({path.name})")
-            # A fresh board only becomes WAL here: (re)apply the OFD lock guard now, so a stray
-            # in-process close can't strand this handle on a deleted generation. [daveey]
-            _sync_cpu.mark("acq.guard2", _kanban_lockguard.guard, conn)
+            # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
+            from sqlite_support import apply_wal_with_fallback
+            apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
             # FULL (not NORMAL): fsync before each checkpoint to narrow the
             # crash window that can leave a b-tree page header torn.
-            _sync_cpu.mark("acq.pragmas", _configure_pragmas, conn)
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA wal_autocheckpoint=100")
+            # Bound the WAL file: the periodic explicit checkpoint is PASSIVE
+            # (never truncates), so SQLite trims -wal to this limit on the
+            # writer's natural post-checkpoint reset.
+            conn.execute("PRAGMA journal_size_limit=8388608")
+            conn.execute("PRAGMA foreign_keys=ON")
+            # Zero freed pages so a later torn write can't expose stale cells.
+            conn.execute("PRAGMA secure_delete=ON")
+            # Surface corrupt cells as read errors instead of silent wrong data.
+            conn.execute("PRAGMA cell_size_check=ON")
             out = under_lock(conn)
     except Exception:
         conn.close()
         raise
     return conn, out
-
-
-def _configure_pragmas(conn):
-    conn.execute("PRAGMA synchronous=FULL")
-    conn.execute("PRAGMA wal_autocheckpoint=100")
-    # Bound the WAL file: the periodic explicit checkpoint is PASSIVE
-    # (never truncates), so SQLite trims -wal to this limit on the
-    # writer's natural post-checkpoint reset.
-    conn.execute("PRAGMA journal_size_limit=8388608")
-    conn.execute("PRAGMA foreign_keys=ON")
-    # Zero freed pages so a later torn write can't expose stale cells.
-    conn.execute("PRAGMA secure_delete=ON")
-    # Surface corrupt cells as read errors instead of silent wrong data.
-    conn.execute("PRAGMA cell_size_check=ON")
 
 
 def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
@@ -899,47 +740,7 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
 
 
-def _ensure_activity_revision(conn: sqlite3.Connection, resolved: str) -> None:
-    """Content revision for the session-list annotation's caches (``kanban_activity_revision``). Display-only: a
-    failure leaves the readers on their stat fallback and never fails the open. [daveey]"""
-    from hermes_cli import kanban_activity_revision as rev
-    try:
-        rev.ensure_revision(conn, rev.tables_for(resolved))
-    except sqlite3.Error as exc:
-        _kb._log.warning("kanban activity revision not installed on %s (%s); annotation caches stay stat-keyed",
-                         resolved, exc)
-    from hermes_cli import kanban_notify_revision as notify_rev
-    try:
-        notify_rev.ensure_revision(conn)
-    except sqlite3.Error as exc:
-        _kb._log.warning("kanban notify revision not installed on %s (%s); notification reads stay literal",
-                         resolved, exc)
-    from hermes_cli import kanban_annotation_revision as annotation_rev
-    try:
-        annotation_rev.ensure_revisions(conn)
-    except sqlite3.Error as exc:
-        _kb._log.warning("kanban annotation part revisions not installed on %s (%s); holder reads stay fresh",
-                         resolved, exc)
-
-
-def _db_file_identity(path: Path) -> Optional[tuple[int, int]]:
-    """Identity only: ordinary WAL commits do not invalidate a checked snapshot."""
-    try:
-        st = path.stat()
-        return (st.st_dev, st.st_ino) if st.st_size else None
-    except OSError:
-        return None
-
-
-def _healthy_preprobe_identity(path: Path) -> Optional[tuple[int, int]]:
-    """Bounded full verdict plus unchanged-snapshot reuse or fresh quick scan."""
-    from hermes_cli.kanban_integrity_cache import healthy_preprobe_identity
-
-    return healthy_preprobe_identity(path)
-
-
-def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
-            check_same_thread: bool = True) -> sqlite3.Connection:
+def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
     """Open (and initialize if needed) the kanban DB. WAL is (re)enabled on
     every connection so a re-created file stays robust; the first connection
     per path auto-runs :func:`init_db`, later ones skip via
@@ -947,23 +748,12 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
     :func:`kanban_db_path` (``HERMES_KANBAN_DB`` -> ``HERMES_KANBAN_BOARD`` ->
     ``<root>/kanban/current`` -> ``default``)."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
-    ensure_kanban_test_isolation(path)
     from agent.delegation_context import kanban_path_is_fenced
-    from hermes_cli.kanban_db_fence import is_operator_force_active
-    if not is_operator_force_active() and kanban_path_is_fenced(path):
+    if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
-        if not path.exists():
-            # Name the fence: a bare ``?mode=ro`` open of a missing file only says SQLite's
-            # "unable to open database file", which reads like a lockguard/filesystem bug.
-            from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
-            marker = os.environ.get(DELEGATED_CHILD_ENV_MARKER, "") or "<in-process delegate>"
-            raise PermissionError(
-                f"kanban board {path} is fenced for this delegated/worker process "
-                f"({DELEGATED_CHILD_ENV_MARKER}={marker}) and has no database; "
-                "descendants cannot create boards"
-            )
-        conn = _kanban_lockguard.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        _register_legacy_udfs(conn)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         if not _schema_is_present(conn):
@@ -971,7 +761,6 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
             raise PermissionError("Kanban descendants require an initialized board; ask its owner to initialize it")
         return conn
     _refuse_dead_board_resurrection(path, board)
-    _schema_owner.refuse_missing_board(path)  # a non-installed core never creates a home's board file [daveey]
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, skip the
@@ -980,97 +769,50 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None,
     # the gateway dispatcher's next-tick connect() forever, and steady-state has
     # nothing for it to protect (no schema/migration writes).
     resolved = str(path.resolve())
-    if resolved in _schema_owner.READ_ONLY:  # a non-installed core found this board's schema not its own
-        return _schema_owner.open_read_only(path, _schema_owner.READ_ONLY[resolved],
-                                            timeout_s=_resolve_busy_timeout_ms() / 1000.0, text_factory=_kb._lossy_text)
     if resolved in _INITIALIZED_PATHS:
-        conn, schema_present = _open_configured(path, _schema_is_present, check_same_thread=check_same_thread)
-        if schema_present:
+        conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
+        if same_file:
             return conn
-        # Cache says "initialized", file says otherwise: it was deleted or
-        # replaced under a live process and the open silently recreated an empty
-        # DB. Left alone, every query fails with "no such table: tasks" for the
-        # rest of the process's life. Drop the stale entry and re-init.
+        # Cache says "initialized", but the file is not the one this process initialized: it was
+        # deleted, replaced (a backup restore) or migrated externally. Left alone, queries fail with
+        # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
+        # for the rest of the process's life. Drop the stale entry and re-init.
         conn.close()
         with _INIT_LOCK:
             # Drop the stale cache entry and fall through to the full init path, which re-runs the header
             # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
         _kb._log.warning(
-            "kanban DB %s lost its schema after this process initialized it "
-            "(deleted or replaced externally); re-initializing.",
+            "kanban DB %s changed after this process initialized it "
+            "(deleted, replaced or migrated externally); re-initializing.",
             path,
         )
 
-    with _INIT_LOCK:
-        cold_lock = _COLD_PATH_LOCKS.setdefault(resolved, threading.RLock())
-    with cold_lock:
-        # One probe per cold path in this process; unrelated processes can scan
-        # concurrently. Do not hold _INIT_LOCK while waiting for another process.
-        if resolved in _INITIALIZED_PATHS:
-            return connect(path, check_same_thread=check_same_thread)
-        return _connect_cold(path, check_same_thread=check_same_thread)
-
-
-def _connect_cold(path: Path, *, check_same_thread: bool) -> sqlite3.Connection:
-    # Imports/attestation and full scans must not convoy unrelated fresh CLIs
-    # behind the exclusive schema turn. SQLite protects the probe's snapshot;
-    # all application repair/quarantine and schema changes remain below the lock.
-    # The guard lives in the repair sibling; the SessionDB facade also loads
-    # transcript/model clients, none of which participate in a board open.
-    from hermes_state_repair import preflight_db_writability
-    preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
-    _validate_sqlite_header(path)
-    checked_identity = _healthy_preprobe_identity(path)
     with _cross_process_init_lock(path):
+        # Read-only file/sidecar preflight first, so a stray read-only kanban.db
+        # fails actionably instead of "attempt to write a readonly database".
+        # See #12508.
+        from sqlite_support import preflight_db_writability
         preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
+        # Cheap byte-level header check before any sqlite connection, then the
+        # full integrity probe (cached per path via _INITIALIZED_PATHS).
         _validate_sqlite_header(path)
-        if checked_identity is None or checked_identity != _db_file_identity(path):
-            _guard_existing_db_is_healthy(path)
+        _guard_existing_db_is_healthy(path)
         resolved = str(path.resolve())
 
-        def _init_if_needed(conn: sqlite3.Connection) -> Optional[str]:
+        def _init_if_needed(conn: sqlite3.Connection) -> None:
             # Idempotent; runs under _INIT_LOCK so same-process dispatcher
             # threads can't race the ALTER TABLE pass with stale PRAGMA snapshots.
             if resolved not in _INITIALIZED_PATHS:
-                # Only the home's installed core changes its board's schema (kanban_schema_owner). [daveey]
-                refusal = _schema_owner.check(conn, path)
-                if refusal:
-                    return refusal
-                if refusal == "":  # at par: no schema pass, but keep the board's sync mode (ids, Board leases);
-                    # the display-only activity revision is skipped too (its readers fall back to stat keys)
-                    _kb._sync.register_without_install(conn, resolved)
-                    _INITIALIZED_PATHS.add(resolved)
-                    return None
-                apply_schema_steps(conn)
-                _kb._sync.install_or_remove(conn, resolved)
-                _ensure_activity_revision(conn, resolved)
+                conn.executescript(_kb.SCHEMA_SQL)
+                _migrate_add_optional_columns(conn)
+                identity = _file_identity(path, conn)
+                if identity is not None:
+                    _INITIALIZED_FILES[resolved] = identity
                 _INITIALIZED_PATHS.add(resolved)
-            return None
 
-        conn, refusal = _open_configured(path, _init_if_needed, check_same_thread=check_same_thread)
-    if refusal:
-        conn.close()
-        return _schema_owner.open_read_only(path, refusal, timeout_s=_resolve_busy_timeout_ms() / 1000.0,
-                                            text_factory=_kb._lossy_text)
+        conn, _ = _open_configured(path, _init_if_needed)
     return conn
-
-
-def apply_schema_steps(conn: sqlite3.Connection) -> None:
-    """Every table/column step of connect()'s schema pass. kanban_schema_owner replays this same function on an
-    in-memory DB to judge "at par", so a step added here is never missed there. [daveey]"""
-    conn.executescript(_kb.SCHEMA_SQL)
-    _migrate_add_optional_columns(conn)
-    from hermes_cli.kanban_wake_episode import ensure_schema
-    ensure_schema(conn)
-    from hermes_cli import kanban_source_receipt
-    kanban_source_receipt.ensure_schema(conn)  # before the capture triggers that read it
-    from hermes_cli import kanban_governor_revision
-    # A native source-generation primitive, not an optional display-cache table:
-    # replay it in the schema-owner reference too, so foreign cores cannot migrate it.
-    kanban_governor_revision.install(conn)
-    from hermes_cli.kanban_usage_protocol import ensure_schema as ensure_usage_protocol
-    ensure_usage_protocol(conn)
 
 
 @contextlib.contextmanager
@@ -1096,9 +838,7 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     migration pass — callers that know the on-disk schema may have drifted
     (tests writing legacy event kinds, external upgrades) use it to force it."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
-    ensure_kanban_test_isolation(path)
     _refuse_dead_board_resurrection(path, board)
-    _schema_owner.refuse_missing_board(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
     with _INIT_LOCK:
@@ -1162,29 +902,19 @@ _LATER_TASK_COLUMNS = (
     ("current_step_key", "current_step_key TEXT"),
     # JSON array of skill names the dispatcher force-loads via --skills.
     ("skills", "skills TEXT"),
-    ("requires", "requires TEXT"),
     # Per-task override for the consecutive-failure circuit breaker; NULL =
     # ``kanban.failure_limit`` config, then ``DEFAULT_FAILURE_LIMIT``.
     ("max_retries", "max_retries INTEGER"),
     ("model_override", "model_override TEXT"),
     ("provider_override", "provider_override TEXT"),
-    ("model_pin_mandatory", "model_pin_mandatory INTEGER"),  # 1 = a quota wall never moves the pin
     ("reasoning_effort", "reasoning_effort TEXT"),
     # Ralph-style goal loop toggle; 0 = classic single-shot worker.
     ("goal_mode", "goal_mode INTEGER NOT NULL DEFAULT 0"),
-    ("review_required", "review_required INTEGER NOT NULL DEFAULT 0"),
     ("goal_max_turns", "goal_max_turns INTEGER"),
     ("completion_contract", "completion_contract TEXT"),
-    ("placement_policy", "placement_policy TEXT"),
-    ("admission_class", "admission_class TEXT NOT NULL DEFAULT 'normal'"),
-    ("admission_frees", "admission_frees TEXT"),
-    # Local-only: a picked-up foreign card's origin, read from the replica at pickup (its chat links stay out).
-    ("admission_origin", "admission_origin TEXT"),
     ("session_id", "session_id TEXT"),
-    # Typed operational reason; neither NULL nor capability implies a human ask.
+    # Typed block reason (VALID_BLOCK_KINDS); NULL = generic human blocker.
     ("block_kind", "block_kind TEXT"),
-    ("human_request", "human_request TEXT"),
-    ("containment_episode", "containment_episode TEXT"),
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
@@ -1200,22 +930,9 @@ _NOTIFY_SUB_COLUMNS = (
     # (which prefers ``user_id_alt``). NULL is inert.
     ("user_id_alt", "user_id_alt TEXT"),
     ("delivery_metadata", "delivery_metadata TEXT"),
-    # In-flight notice claim (tui consumers): first unacknowledged cursor + holder process. NULL = none. [daveey]
-    ("inflight_from", "inflight_from INTEGER"),
-    ("inflight_pid", "inflight_pid INTEGER"),
-    ("inflight_start", "inflight_start INTEGER"),
-    # Epoch seconds of the earliest outstanding claim: a LIVE holder's claim older than NOTIFY_CLAIM_STALE_S no
-    # longer blocks other consumers (t_01a199de3003e911). NULL = none, or written before this column. [daveey]
-    ("inflight_at", "inflight_at INTEGER"),
-    # The card's last event when the row was inserted (its starting cursor; trg_notify_sub_created_event): a row
-    # never delivers an event written before it existed. NULL = inserted before this column. [daveey]
-    ("created_event_id", "created_event_id INTEGER"),
 )
 
 _TASK_RUN_COLUMNS = (
-    ("admission_pool", "admission_pool TEXT"),
-    ("admission_origin", "admission_origin TEXT"),
-    ("admission_class", "admission_class TEXT"),
     # Spawn-time start fingerprint of the run's worker_pid (PID-reuse guard for the
     # terminal-worker reaper; NULL = legacy row, never signalled).
     ("worker_started_at", "worker_started_at INTEGER"),
@@ -1234,11 +951,6 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     """Add columns introduced after v1 to legacy DBs (called via ``init_db``)."""
-    if _table_exists(conn, "task_wake_checks"):
-        _add_column_if_missing(conn, "task_wake_checks", "generation", "generation TEXT")
-        _add_column_if_missing(conn, "task_wake_checks", "purpose", "purpose TEXT NOT NULL DEFAULT 'wake'")
-        _add_column_if_missing(conn, "task_wake_checks", "first_failure_at", "first_failure_at INTEGER")
-        _add_column_if_missing(conn, "task_wake_checks", "confirm_fails", "confirm_fails INTEGER NOT NULL DEFAULT 0")
     cols = _column_names(conn, "tasks")
     for name, ddl in _BASE_TASK_COLUMNS + _EARLY_TASK_COLUMNS:
         if name not in cols:
@@ -1271,18 +983,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)")
-    # [daveey] G2: partial indexes over the rows the every-tick, process-liveness reclaim sweeps start from
-    # (``release_leftover_local_claims``, ``reap_terminal_workers``, ``rate_limit_storm``). Liveness can't be
-    # gated on a revision, so the empty case must be cheap: an index holding only the candidates (almost always
-    # none), instead of a scan of every task or run per tick. Each sweep's WHERE repeats the index's WHERE.
-    # The task_runs ones (``_RUN_PARTIAL_INDEXES``) are made with that table's columns below.
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_claim_lock ON tasks(status) WHERE claim_lock IS NOT NULL")
-
-    # [daveey] task_comments.origin_gateway: which gateway a comment came from (relay sender), so wake
-    # probes match the gateway, not a free-text author. Back-filled from ``hub:gw:<x>`` / ``<x>/t_...``.
-    from hermes_cli.kanban_comment_origin import ensure_origin_column
-    ensure_origin_column(conn)
-    _add_column_if_missing(conn, "task_events", "origin_gateway", "origin_gateway TEXT")
 
     # task_events.run_id back-fills as NULL for historical events (they predate
     # runs and can't be attributed).
@@ -1291,12 +991,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     # Same ordering rule as the ``tasks`` indexes above: index after column.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run ON task_events(run_id, id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_kind_task_id ON task_events(kind, task_id, id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_task_id ON task_events(task_id, id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_causal_id ON task_events(task_id, id) WHERE kind!='dispatch_skipped'")
-    conn.execute(_EVENT_PARK_HISTORY_INDEX.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1))
-    conn.execute(_EVENT_WAIT_END_INDEX.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1))
-    conn.execute(_EVENT_BLOCKER_ASSERT_INDEX.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1))
 
     if _table_exists(conn, "kanban_notify_subs"):
         notify_cols = _column_names(conn, "kanban_notify_subs")
@@ -1320,8 +1014,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         for name, ddl in _TASK_RUN_COLUMNS:
             if name not in run_cols:
                 _add_column_if_missing(conn, "task_runs", name, ddl)
-        _ensure_run_partial_indexes(conn)
-        _ensure_run_started_index(conn)
         _backfill_legacy_inflight_runs(conn)
 
     # One-shot event-kind rename: old names still worked but were awkward on
@@ -1333,57 +1025,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     ):
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
-    if (_table_exists(conn, "kanban_notify_subs") and "delivery_metadata" in _column_names(conn, "kanban_notify_subs")
-            and "created_at" in _column_names(conn, "tasks")):
-        # Unstamped legacy 'hub' subs get origin/shepherd provenance so inheritance can tell them apart. A legacy
-        # tasks table without created_at can't date its rows: leave them unstamped (inherit-time fallback). [daveey]
-        from hermes_cli.kanban_db_notify import stamp_legacy_hub_sub_provenance
-        try:
-            stamp_legacy_hub_sub_provenance(conn)
-        except PermissionError:
-            pass  # a read-only (delegated-child) opener: the next writer stamps; inheritance has a fallback
-
-    from hermes_cli.kanban_origin_intent_carry import ensure_task_index
-    ensure_task_index(conn)
     _rebuild_drifted_tables(conn)
-    ensure_run_bookkeeping_index(conn)
-    _ensure_notify_sub_triggers(conn)
-
-
-# [daveey] Covering index for the board GET's exact run-bookkeeping overlay
-# (``plugins/kanban/dashboard/board_run_history._signatures``): every refresh after a commit re-reads these
-# columns for every run of every displayed card, because P2 does not mark bookkeeping-only writes. Without
-# it each of those ~2k runs is a seek into a wide (summary/metadata) table row: 3.7 ms of SQL on the hub
-# board versus 1.3 ms from this index. Its columns are ``kanban_activity_revision.BOOKKEEPING_COLUMNS
-# ['task_runs']`` that exist in the file; ``sync_version`` appears once sync installs it, which re-runs this.
-RUN_BOOKKEEPING_INDEX = "idx_runs_task_bookkeeping"
-_RUN_BOOKKEEPING_ORDER = ("claim_lock", "claim_expires", "last_heartbeat_at", "worker_pid", "worker_started_at",
-                          "sync_version")
-
-
-def ensure_run_bookkeeping_index(conn: sqlite3.Connection) -> None:
-    """Create (or re-create for a new column set) :data:`RUN_BOOKKEEPING_INDEX`. No write when it is current."""
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(task_runs)")}
-    if not {"id", "task_id"} <= cols:
-        return
-    want = [c for c in _RUN_BOOKKEEPING_ORDER if c in cols]
-    ddl = f"CREATE INDEX {RUN_BOOKKEEPING_INDEX} ON task_runs(task_id, id{''.join(', ' + c for c in want)})"
-    found = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-                         (RUN_BOOKKEEPING_INDEX,)).fetchone()
-    if found is not None and found[0] == ddl:
-        return
-    if found is not None:
-        conn.execute(f"DROP INDEX {RUN_BOOKKEEPING_INDEX}")
-    conn.execute(ddl)
-
-
-def _ensure_notify_sub_triggers(conn: sqlite3.Connection) -> None:
-    """Stamp ``created_event_id`` on every new notify row (after any rebuild, which drops a table's triggers): the
-    sibling-leg rules read it to tell an event written before the row existed from one it delivered. [daveey]"""
-    if _table_exists(conn, "kanban_notify_subs"):
-        conn.execute("CREATE TRIGGER IF NOT EXISTS trg_notify_sub_created_event AFTER INSERT ON kanban_notify_subs "
-                     "WHEN NEW.created_event_id IS NULL BEGIN UPDATE kanban_notify_subs SET created_event_id = "
-                     "NEW.last_event_id WHERE rowid = NEW.rowid; END")
+    # Build after the legacy event-table rebuild so upgrades keep this index too.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
+                 "ON task_events(task_id, id) WHERE kind != 'heartbeat'")
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
@@ -1393,24 +1038,12 @@ def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
     write_txn serializes against concurrent dispatchers, and the per-row
     UPDATE uses ``current_run_id IS NULL`` as a CAS guard so a racing claim
     can't produce an orphaned row."""
-    # A replica can receive a running task before its run page. That is not
-    # legacy executor state: synthesizing a run here captures a phantom local
-    # current_run_uid which then masks every authoritative feed echo.
-    from pathlib import Path
-    from hermes_cli.kanban_db_sync import SHADOW_DIR
-    path = _main_db_file(conn)
-    if path and Path(path).parent.name == SHADOW_DIR:
-        return
-    # Primary files also receive paged canonical tasks. A versioned task is
-    # not evidence of pre-ledger local execution, even outside sync-shadow.
-    # Preserve unversioned legacy backfill and never rewrite existing custody.
-    unversioned = " AND sync_version IS NULL" if "sync_version" in _column_names(conn, "tasks") else ""
     with write_txn(conn):
         inflight = conn.execute(
             "SELECT id, assignee, claim_lock, claim_expires, worker_pid, "
             "       max_runtime_seconds, last_heartbeat_at, started_at "
             "FROM tasks "
-            "WHERE status = 'running' AND current_run_id IS NULL" + unversioned
+            "WHERE status = 'running' AND current_run_id IS NULL"
         ).fetchall()
         for row in inflight:
             started = row["started_at"] or int(time.time())
@@ -1460,68 +1093,6 @@ def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
 # down with it (including ``idx_events_run``, added by the additive pass above). To guard against this list
 # drifting from SCHEMA_SQL, ``test_rebuilt_schema_matches_fresh`` asserts a rebuilt legacy DB is
 # byte-identical to a fresh one.
-# [daveey] G2: partial indexes over task_runs for the every-tick reclaim sweeps (see ``idx_tasks_claim_lock``):
-# ``reap_terminal_workers`` (worker_pid) and the rate-limit storm. ``idx_runs_blocker_assert`` serves the
-# shared-blocker lanes' assertion scan (``blocker_states``), which reread every run's metadata on each pass the
-# board revision forces (~21 ms on the hub board); only ~100 runs carry a blocker id.
-_RUN_PARTIAL_INDEXES = (
-    "CREATE INDEX idx_runs_worker_pid ON task_runs(ended_at) WHERE worker_pid IS NOT NULL",
-    "CREATE INDEX idx_runs_rate_limited ON task_runs(ended_at) WHERE outcome = 'rate_limited'",
-    "CREATE INDEX idx_runs_blocker_assert ON task_runs(ended_at) WHERE metadata LIKE '%\"blocker_id\"%'",
-)
-# [daveey] The same for task_events: ``kanban_shared_blockers._unblocked_since_assertion`` asks, per ready card
-# behind a blocker per tick, for the board's assertions at or after the card's unblock second. Without this
-# index that read walked every blocked/scheduled event (~19k of ~886k on the hub board, ~18-60 ms per call);
-# ~1k of them carry a blocker id. Its WHERE is repeated verbatim by that query, which names it (INDEXED BY).
-_EVENT_BLOCKER_ASSERT_INDEX = (
-    "CREATE INDEX idx_events_blocker_assert ON task_events(created_at) WHERE kind IN "
-    "('blocked', 'scheduled', 'continued', 'block_loop_detected') AND payload LIKE '%\"blocker_id\"%'"
-)
-
-
-_RUN_STARTED_INDEX = (
-    "CREATE INDEX idx_runs_started_at ON task_runs(started_at) "
-    "WHERE (started_at+0 IS NULL OR started_at+0 IS NOT NULL)"
-)
-
-
-def _ensure_run_started_index(conn: sqlite3.Connection) -> None:
-    # The tautology admits every storage class, but only the starvation query
-    # spells it: other run readers must not acquire a new implicit scan order.
-    # Legacy TEXT-PK tables may lack this column until the rebuild below.
-    if "started_at" in _column_names(conn, "task_runs"):
-        existing = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_runs_started_at'"
-        ).fetchone()
-        if existing is not None and existing[0] == _RUN_STARTED_INDEX:
-            return
-        if existing is not None:
-            conn.execute("DROP INDEX idx_runs_started_at")
-        conn.execute(_RUN_STARTED_INDEX)
-
-
-def _ensure_run_partial_indexes(conn: sqlite3.Connection) -> None:
-    # A legacy TEXT-PK task_runs can lack base columns (``ended_at``) that the additive pass never adds; the
-    # rebuild (``_REBUILD_SPECS``) recreates the table with these indexes, so skip them here until then.
-    if not {"ended_at", "worker_pid", "outcome", "metadata"} <= _column_names(conn, "task_runs"):
-        return
-    for ddl in _RUN_PARTIAL_INDEXES:
-        conn.execute(ddl.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1))
-
-
-_EVENT_PARK_HISTORY_INDEX = (
-    "CREATE INDEX idx_events_park_history ON task_events(id) "
-    "WHERE kind IN ('scheduled','continued') AND typeof(kind)='text'"
-)
-
-
-_EVENT_WAIT_END_INDEX = (
-    "CREATE INDEX idx_events_wait_end ON task_events(task_id,id) WHERE kind IN "
-    "('condition_met','continuation_woken','promoted','promoted_manual','unblocked',"
-    "'claimed','completed','archived') AND typeof(kind)='text'"
-)
-
-
 _REBUILD_SPECS = {
     "task_events": (
         "CREATE TABLE task_events ("
@@ -1531,10 +1102,6 @@ _REBUILD_SPECS = {
         (
             "CREATE INDEX idx_events_task ON task_events(task_id, created_at)",
             "CREATE INDEX idx_events_run ON task_events(run_id, id)",
-            "CREATE INDEX idx_events_kind_task_id ON task_events(kind, task_id, id)",
-            _EVENT_PARK_HISTORY_INDEX,
-            _EVENT_WAIT_END_INDEX,
-            _EVENT_BLOCKER_ASSERT_INDEX,
         ),
     ),
     "task_comments": (
@@ -1556,8 +1123,6 @@ _REBUILD_SPECS = {
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
-            _RUN_STARTED_INDEX,
-            *_RUN_PARTIAL_INDEXES,
         ),
     ),
     "kanban_notify_subs": (
@@ -1569,8 +1134,6 @@ _REBUILD_SPECS = {
         " delivery_metadata TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
-        " inflight_from INTEGER, inflight_pid INTEGER, inflight_start INTEGER, inflight_at INTEGER,"
-        " created_event_id INTEGER,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),
@@ -1687,9 +1250,6 @@ def _is_busy_error(exc: BaseException) -> bool:
 
 
 def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
-    from hermes_cli.kanban_dispatch_storage import execute_boundary
-    if execute_boundary(conn, sql):
-        return
     for attempt in range(_BUSY_MAX_RETRIES + 1):
         try:
             conn.execute(sql)
@@ -1711,134 +1271,8 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
     return None
 
 
-class _TxnBoundary:
-    """Opt-in ``write_txn`` boundary: zero busy timeout while open, then restore
-    it and run the idempotent release callback exactly once, before any
-    post-commit hook. Inert when neither ``no_retry`` nor a callback is given."""
-
-    def __init__(self, conn, no_retry, done):
-        self.conn, self.no_retry, self.done = conn, no_retry, done
-        self.prior_timeout: Optional[int] = None
-        self.finished = False
-        self.closed = False
-        self.error: Optional[BaseException] = None
-
-    def arm(self) -> None:
-        if self.no_retry:
-            self.prior_timeout = int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0])
-            self.conn.execute("PRAGMA busy_timeout=0")
-
-    def execute(self, sql: str) -> None:
-        if self.no_retry:
-            self.conn.execute(sql)  # single attempt: no Python BEGIN/COMMIT retry
-        else:
-            _execute_boundary_with_retry(self.conn, sql)
-
-    def rollback(self) -> None:
-        """End SQLite ownership before releasing an opt-in external barrier."""
-        if not (self.no_retry or self.done is not None):
-            with contextlib.suppress(sqlite3.OperationalError):
-                self.conn.execute("ROLLBACK")
-            return
-        try:
-            self.conn.execute("ROLLBACK")
-        except BaseException:
-            logging.getLogger(__name__).exception("write_txn: rollback failed")
-            try:
-                live = bool(self.conn.in_transaction)
-            except BaseException:
-                logging.getLogger(__name__).exception(
-                    "write_txn: in_transaction unreadable after failed rollback; treating the writer as live"
-                )
-                live = True  # unknown is treated as a live writer
-            if not live:
-                # SQLite already ended the transaction itself (disk full, I/O error): "no
-                # transaction is active" leaves no writer, so the caller's connection stays open.
-                return
-            # A failed rollback can leave the writer live. Closing is the only
-            # safe fallback before boundary_done; never shadow the original error.
-            self.finished = True  # withhold callback if close itself fails
-            try:
-                self.conn.close()
-            except BaseException:
-                logging.getLogger(__name__).exception(
-                    "write_txn: rollback and close failed; withholding boundary_done"
-                )
-            else:
-                self.closed = True
-                self.prior_timeout = None  # closed connections cannot restore it
-                self.finished = False
-
-    def cleanup_failed(self) -> None:
-        """Preserve the propagating error, even if rollback or finish is interrupted."""
-        try:
-            self.rollback()
-        except BaseException:
-            if not (self.no_retry or self.done is not None):
-                raise  # keep default-path behavior
-            logging.getLogger(__name__).exception("write_txn: cleanup interrupted")
-        try:
-            self.finish()
-        except BaseException:
-            if not (self.no_retry or self.done is not None):
-                raise  # keep default-path behavior
-            logging.getLogger(__name__).exception("write_txn: cleanup finish interrupted")
-
-    def finish(self) -> None:
-        if self.finished:
-            return
-        if (self.no_retry or self.done is not None) and not self.closed:
-            try:
-                live = bool(self.conn.in_transaction)
-            except BaseException:
-                logging.getLogger(__name__).exception(
-                    "write_txn: in_transaction unreadable before boundary_done; treating the writer as live"
-                )
-                live = True
-            if live:
-                try:
-                    self.conn.execute("ROLLBACK")
-                except BaseException:
-                    logging.getLogger(__name__).exception("write_txn: final rollback failed")
-                try:
-                    self.conn.close()
-                except BaseException:
-                    logging.getLogger(__name__).exception(
-                        "write_txn: final close failed; withholding boundary_done"
-                    )
-                    self.finished = True
-                    return
-                self.closed = True
-                self.prior_timeout = None
-        self.finished = True
-        try:
-            if self.prior_timeout is not None:
-                self.conn.execute(f"PRAGMA busy_timeout={self.prior_timeout}")
-        except BaseException as exc:  # still run the release callback
-            logging.getLogger(__name__).exception(
-                "write_txn: restoring busy_timeout failed; still invoking boundary_done"
-            )
-            self.error = exc
-        if self.done is not None:
-            try:
-                self.done()
-            except BaseException as exc:
-                logging.getLogger(__name__).exception("write_txn: boundary_done failed")
-                self.error = self.error or exc
-
-    def raise_pending(self) -> None:
-        if self.error is not None:
-            raise self.error
-
-
 @contextlib.contextmanager
-def write_txn(
-    conn: sqlite3.Connection,
-    *,
-    allow_nested: bool = False,
-    no_retry: bool = False,
-    boundary_done=None,
-):
+def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     """IMMEDIATE write transaction; a claim CAS inside is atomic — at most one
     concurrent writer succeeds.
 
@@ -1847,47 +1281,7 @@ def write_txn(
     ``add_comment``) opt in — helpers with post-commit side effects
     (``complete_task`` & co.) must never run under an open outer transaction,
     since those side effects would fire while the outer txn can still roll back.
-
-    ``no_retry=True`` is a one-attempt mode: SQLite busy_timeout is 0 and BEGIN /
-    COMMIT are not retried; it rejects nesting. ``boundary_done`` is an
-    idempotent release callback invoked once after COMMIT / rollback / BEGIN
-    failure (after the busy timeout is restored) and BEFORE every annotation,
-    run-end-lease and wake hook. Callers should also release in their own
-    ``finally``. A callback or timeout-restore failure after COMMIT skips those
-    hooks (committed bytes remain) and is raised; queued leases are discarded
-    locally and fall back to server expiry. Cleanup errors, including rollback,
-    close and callback BaseException, deliberately never shadow a body/BEGIN/COMMIT
-    error. Opt-in mode confirms ownership ended before the callback; an interrupted
-    or unreadable boundary gets one final rollback attempt and close. If close
-    fails, the callback is withheld. The default path is unchanged.
-    In opt-in mode an interrupt in the cleanup finish or the safety net is logged
-    and never replaces the propagating error; a finish that never ran withholds the callback.
     """
-    if (no_retry or boundary_done is not None) and getattr(conn, "in_transaction", False):
-        raise RuntimeError(
-            "write_txn: no_retry/boundary_done cannot be used inside an "
-            "open transaction (no nested no_retry mode)"
-        )
-    boundary = _TxnBoundary(conn, no_retry, boundary_done)
-    try:
-        with _write_txn_body(conn, allow_nested, boundary) as c:
-            yield c
-    except BaseException:
-        # Safety net (BaseException / pre-BEGIN failure); idempotent. In opt-in mode an
-        # interrupt here is logged and never replaces the propagating error.
-        try:
-            boundary.finish()
-        except BaseException:
-            if not (no_retry or boundary_done is not None):
-                raise  # keep default-path behavior
-            logging.getLogger(__name__).exception("write_txn: safety-net finish interrupted")
-        raise
-    else:
-        boundary.finish()  # idempotent
-
-
-@contextlib.contextmanager
-def _write_txn_body(conn, allow_nested, boundary):
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
@@ -1910,63 +1304,26 @@ def _write_txn_body(conn, allow_nested, boundary):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    from hermes_cli import kanban_annotation_mutation as annotation_mutation
-    from hermes_cli import kanban_sync_status_origin as status_origin
-    from hermes_cli import kanban_home_schema as home_schema
-
-    # [daveey] Dispatch cancellation is a BaseException: a contended COMMIT must still roll back.
-    from hermes_cli.kanban_dispatch_storage import DispatchWriteContended as _DispatchWriteContended
-    boundary.arm()
-    boundary.execute("BEGIN IMMEDIATE")
-    opt_in = bool(boundary.no_retry or boundary.done is not None)
+    _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
-        with home_schema.first_install_scope(conn) as home_schema_first:
-            home_schema_before = home_schema.begin(conn)
-            annotation_scope = annotation_mutation.arm(conn)
-            _local_status_wake.arm(conn)  # [daveey] record this txn's status changes for the awaited-card wake
-            origin_armed = status_origin.arm(conn)
-            yield conn
+        yield conn
     except Exception:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
-        boundary.cleanup_failed()
-        _run_end_lease.flush(conn, committed=False)  # local discard only, no I/O
-        raise
-    except BaseException:
-        if opt_in:
-            boundary.cleanup_failed()
-            _run_end_lease.flush(conn, committed=False)
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("ROLLBACK")
         raise
     else:
         try:
-            status_origin.bind(conn, origin_armed)
-            home_schema_after = home_schema.finish(conn, home_schema_before, home_schema_first)
-            boundary.execute("COMMIT")
-        except (Exception, _DispatchWriteContended):
+            _execute_boundary_with_retry(conn, "COMMIT")
+        except Exception:
             # COMMIT exhausted retries with the txn still open; roll back so the
             # connection isn't poisoned for the next BEGIN IMMEDIATE.
-            boundary.cleanup_failed()
-            _run_end_lease.flush(conn, committed=False)
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("ROLLBACK")
             raise
-        except BaseException:
-            if opt_in:
-                boundary.cleanup_failed()
-                _run_end_lease.flush(conn, committed=False)
-            raise
-        boundary.finish()
-        if boundary.error is not None:
-            # No network release after failed cleanup. Drop the id(conn)-keyed
-            # queue locally; the Board lease falls back to server expiry.
-            _run_end_lease.flush(conn, committed=False)
-            boundary.raise_pending()
-        home_schema.committed(conn, home_schema_after)
-        annotation_mutation.flush(conn, annotation_scope)
-        from hermes_cli.fact_source_signal import publish_commit
-        publish_commit(_main_db_file(conn))
-        _run_end_lease.flush(conn, committed=True)  # [daveey] Board lease of a run this txn ended
         # Post-commit torn-extend check — raise now rather than silently corrupt.
         _check_file_length_invariant(conn)
-        _local_status_wake.flush(conn)  # [daveey] a park awaiting a card this commit moved re-probes now
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

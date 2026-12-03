@@ -5,8 +5,7 @@ name: Lint (ruff + ty)
 # whether or not the others failed (`!cancelled()`), so one red check never hides another:
 #   1. Windows footguns and sibling static guards (blocking, `python`). They run first, on the
 #      setup-pm interpreter, before the pinned-tool install below re-points `python`.
-#   2. Blocking ``ruff check .`` (`python`) — enforces the explicit rules in
-#      ``[tool.ruff.lint.select]`` (currently PLW1514).
+#   2. Blocking ``ruff check .`` (`python`) — enforces the rules selected in ``ruff.toml``.
 #   3. Blocking code-health ratchet (``scripts/code_health``) for Python and TypeScript (PRs).
 #   4. Advisory ruff + ty diff vs the target branch (PRs, `python`). Writes a Markdown summary
 #      to the run page and never fails the job.
@@ -35,8 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: lint-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
-  # Fork: independent main push/dispatch callers must never cancel each other's child.
+  group: lint-${{ (github.ref_type == 'tag' || inputs.commit != '') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.commit == '' }}
 
 jobs:
@@ -48,32 +46,18 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit }}
-          fetch-depth: 2 # ratchet's HEAD^1; fetch only commits for the advisory diff below
-
-      - name: Fetch the merge base
-        id: merge-base
-        if: inputs.event_name == 'pull_request' && inputs.python
-        uses: ./.github/actions/fetch-merge-base
-        with:
-          base: ${{ github.base_ref }}
+          # Full history: the diff's merge base + base worktree, and the ratchet's HEAD^1 (the
+          # merge commit's first parent, the base branch tip).
+          fetch-depth: 0
 
       - uses: ./.github/actions/setup-pm
         id: setup
         with:
-          save-tools-cache: false
-          cache-python: false
-
-      - name: Save verified PM tools (best effort, bounded)
-        if: steps.setup.outputs.tools-cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.setup.outputs.tools-cache-path }}
-          key: ${{ steps.setup.outputs.tools-cache-key }}
+          cache-python: true
+          prune-python-cache: true
 
       # ── Windows footguns and sibling static guards (blocking, python lane) ─────────────────
 
@@ -85,19 +69,6 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: just check --only footguns
 
-      - name: Require portable Bash shebangs
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
-        run: just check --only shebangs
-
-      # /tmp is not portable (Termux has none, native Windows has none, macOS aliases it to
-      # /private/tmp, Linux mounts it as a small tmpfs). Production code resolves scratch space
-      # through the scratch-dir helper; skills, docs and prompts must not teach the model a
-      # literal /tmp either. `no-tmp: ok — <why>` marks a deliberate line; _BASELINE in the
-      # script is the burn-down list of pre-existing hits.
-      - name: Forbid literal /tmp paths outside the baseline
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
-        run: just check --only no-tmp
-
       # A child in its own session/group (start_new_session, os.setsid/setpgid) does not die with
       # a SIGKILLed Hermes. Long-lived children start through process_identity.spawn_owned; a line
       # that must stay detached says why with `detached-spawn: ok — <why>`.
@@ -105,18 +76,17 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: just check --only detached-spawns
 
-      # close() on any descriptor for a SQLite -shm/-wal cancels this process's locks on it (the
-      # WAL writer lock included): hermes-hub state.db corruption 2026-11-11. Raw reads go through
-      # hermes_cli.sqlite_safe_read; `sqlite-sidecar-open: ok — <why>` marks an offline call.
-      - name: Forbid plain file calls on SQLite -shm/-wal sidecars
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
-        run: just check --only sqlite-sidecars
-
       # The install root has one owner, hermes_cli._startup_fast.project_root_str(); sys.path
       # belongs to entry points. New __file__ climbs or import-time sys.path edits fail here.
       - name: Forbid new install-root math and import-time sys.path edits
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: just check --only install-root
+
+      # Callers reach storage through persistence/ and persistence_assembly.py; only those two
+      # import the SQLite backend (tests excepted).
+      - name: Forbid SQLite backend imports outside the storage layer
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        run: python scripts/ci/check_backend_imports.py
 
       # config.yaml is hand-edited and commented; a PyYAML dump of it destroys every comment
       # (#92554, regressed repeatedly). All writers go through the hermes_cli.config writer seam.
@@ -134,6 +104,18 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: just check --only profile-create-entry
 
+      # Inside a tools/ package discovery imports only <pkg>/tool.py, so a tool registered from any
+      # other module in the package is missing with no error.
+      - name: Forbid tool registrations that discovery never imports
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        run: just check --only tool-discovery
+
+      # A module turned into a folder ships only if pyproject's packages.find include matches the
+      # new package; otherwise the installed wheel cannot import it while a checkout still can.
+      - name: Forbid imports of packages the wheel would not ship
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        run: just check --only packaged-imports
+
       # The OS lanes import only files carrying the matching marker, so a test that fakes
       # macOS (is_macos -> True, sys.platform -> "darwin") without `platforms("macos")` is green on
       # Linux over a faked branch and never runs on macOS (#111866, tests/AGENTS.md § Don't fake the host OS).
@@ -141,11 +123,12 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: just check --only os-marker-fakes
 
-      # Every AGENTS.md from the git root down to the working directory loads as one
-      # project-context block (30,720 chars on a 128k window); chains are capped at 30k.
-      - name: Keep every AGENTS.md under its truncation cap
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
-        run: just check --only agents-md
+      # The desktop redesign keeps its design values in apps/desktop/src/app/redesign/tokens/:
+      # redesign CSS that restates one may only shrink per file, an undefined --portal-* token or
+      # stale DESIGN.md token tables fail. Frontend-only change, so not gated on inputs.python.
+      - name: Desktop redesign design tokens
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: just check --only desktop-design-tokens
 
       # Files at old module paths that shipped updaters still reach after a move are generated from
       # hermes_agent/compat/{moves,required_names}.py and must match the generator byte for byte.
@@ -161,53 +144,47 @@ jobs:
       # raw os.getenv of a platform credential, HOME-only RPC binding, bare-PID liveness). One
       # process serves many profiles; every pattern leaked the launch profile at least once. Printed
       # into the log for the reviewer; never fails the job (root AGENTS.md § Rules that apply everywhere).
-      #
-      # Both advisory steps get the PR head's and the base's history from fetch-merge-base.sh, not
-      # from their own `git fetch --deepen`: "Fetch the merge base" above has already made the
-      # checkout a partial clone, and on git 2.55.0 any later fetch from that promisor remote can
-      # die in index-pack ("BUG: builtin/pack-objects.c:5004: should_include_obj ..." / "fatal:
-      # index-pack failed", exit 128). The plain deepen fetches hit it in 11 of ~44 Python-lints
-      # jobs on 2026-11-13 (e.g. run 43455124649) and both checks silently never ran. The script
-      # retries once without promisor mode and restores the partial-clone config (see its header).
-      # When even that fails, the step prints one ::warning:: and skips its check, still green.
       - name: Profile-scope patterns on added lines (advisory)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python && github.event_name == 'pull_request' }}
         continue-on-error: true
         timeout-minutes: 3
         env:
-          BASE_REF: ${{ github.base_ref }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD: "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-head"
         run: |
-          if ! .github/actions/fetch-merge-base/fetch-merge-base.sh "$BASE_REF" "$PR_HEAD_SHA" >/dev/null; then
-            echo "::warning title=Profile-scope advisory skipped::could not fetch ${BASE_REF} and PR head ${PR_HEAD_SHA} history (see the fetch-merge-base lines above)"
-            exit 0
-          fi
-          python scripts/check_profile_scope_patterns.py --base "origin/${BASE_REF}" --head "$PR_HEAD_SHA"
+          git fetch --no-tags --deepen=200 origin "${{ github.base_ref }}" "$PR_HEAD"
+          for i in 1 2 3; do
+            git merge-base "origin/${{ github.base_ref }}" origin/pr-head >/dev/null 2>&1 && break
+            git fetch --no-tags --deepen=1000 origin "${{ github.base_ref }}" "$PR_HEAD"
+          done
+          python scripts/check_profile_scope_patterns.py --base "origin/${{ github.base_ref }}" --head origin/pr-head
 
       # Advisory: dropped public names / methods / test defs vs the PR base, printed into the log.
       # A refactor that silently removes a public symbol breaks plugins that import it; the Sep 2026
       # decomposition opened with 1,703 such drops that reviewers had to find by hand.
-      # Advisory: it never fails the job. The full commit history of both sides is fetched (see
-      # above), so a merge-base exists unless the histories are unrelated (the script refuses to
-      # report a clean diff without one, by design).
-      # Diff the PR head commit, not the checked-out refs/pull/N/merge commit: that synthetic commit
-      # is recomputed server-side whenever main moves (run 34285107265: "no merge-base").
+      # Advisory: it never fails the job. The checkout above is depth-1, so deepen both sides until
+      # a merge-base exists (the script refuses to report a clean diff without one, by design).
+      # Diff the PR head ref, not the checked-out refs/pull/N/merge commit: that synthetic commit
+      # is recomputed server-side whenever main moves, and once it is unreachable no amount of
+      # deepening ever reaches its parents (run 34285107265: 4 fetches, 4m15s, "no merge-base").
       - name: Public-surface diff vs base (advisory)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python && github.event_name == 'pull_request' }}
         continue-on-error: true
-        # Bound the advisory step so a slow fetch can't consume the blocking job's budget and
-        # cancel it. continue-on-error already keeps a step *failure* off the job; a step-level
+        # Bound the advisory step so a long deepen/fetch (e.g. a distant or missing
+        # merge-base) can't consume the blocking job's 5-minute budget and cancel it.
+        # continue-on-error already keeps a step *failure* off the job; a step-level
         # timeout keeps a step *overrun* off the job-level timeout the same way.
+        # Sizing: a --deepen=200 fetch took ~56s and a --deepen=1000 ~67s on the runner, and
+        # main gains ~170 commits/day, so a day-old branch legitimately needs both (~2 min).
         timeout-minutes: 3
         env:
-          BASE_REF: ${{ github.base_ref }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD: "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-head"
         run: |
-          if ! .github/actions/fetch-merge-base/fetch-merge-base.sh "$BASE_REF" "$PR_HEAD_SHA" >/dev/null; then
-            echo "::warning title=Public-surface advisory skipped::could not fetch ${BASE_REF} and PR head ${PR_HEAD_SHA} history (see the fetch-merge-base lines above)"
-            exit 0
-          fi
-          python scripts/ci/check_public_surface.py --base "origin/${BASE_REF}" --head "$PR_HEAD_SHA"
+          git fetch --no-tags --deepen=200 origin "${{ github.base_ref }}" "$PR_HEAD"
+          for i in 1 2 3; do
+            git merge-base "origin/${{ github.base_ref }}" origin/pr-head >/dev/null 2>&1 && break
+            git fetch --no-tags --deepen=1000 origin "${{ github.base_ref }}" "$PR_HEAD"
+          done
+          python scripts/ci/check_public_surface.py --base "origin/${{ github.base_ref }}" --head origin/pr-head
 
       # ── Pinned ruff (+ ty for the advisory diff) ──────────────────────────────────────────
 
@@ -221,11 +198,10 @@ jobs:
 
       # ── Blocking ruff (python lane) ────────────────────────────────────────────────────────
 
-      # Enforce the rules in pyproject.toml [tool.ruff.lint.select]. Currently
-      # PLW1514 (unspecified-encoding) — catches bare ``open()`` /
-      # ``read_text()`` / ``write_text()`` calls that default to locale
-      # encoding on Windows. No --exit-zero, no || true: the exit code fails the
-      # job, which fails the required-check gate.
+      # Enforce the rules selected in ruff.toml, the only ruff config (PLW1514 among them:
+      # bare ``open()`` / ``read_text()`` / ``write_text()`` calls that default to the locale
+      # encoding on Windows). No --exit-zero, no || true: the exit code fails the job, which
+      # fails the required-check gate.
       - name: ruff check  .
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.python }}
         run: |

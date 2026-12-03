@@ -17,7 +17,6 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-pytest.importorskip("aiohttp.test_utils", reason="aiohttp not installed (optional 'messaging' extra)")
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -183,13 +182,13 @@ class TestDeliverOnlySecurityInvariants:
 
         app = _create_app(adapter)
         async with TestClient(TestServer(app)) as cli:
-            # No signature header → reject
+            # No signature header → reject (404, same as an unknown route)
             resp = await cli.post(
                 "/webhooks/r",
                 json={},
                 headers={"X-GitHub-Delivery": "d-noauth-1"},
             )
-            assert resp.status == 401
+            assert resp.status == 404
 
         # Target never called
         mock_target.send.assert_not_awaited()

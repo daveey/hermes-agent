@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
-from tools.thread_context import propagate_context_to_thread
+from tools.context import propagate_context_to_thread
 
 _batch: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_batch", default=None)
 _slot: contextvars.ContextVar[Any] = contextvars.ContextVar("terminal_approval_slot", default=None)
@@ -51,7 +51,7 @@ class _TerminalSlot:
             # shell state later, after the previous result has been persisted.
             config = tt._get_env_config()
             if isinstance(ref.args.get("command"), str):
-                from tools.approval_context import set_current_observability_context, reset_current_observability_context
+                from approval.context import set_current_observability_context, reset_current_observability_context
                 tokens = set_current_observability_context(
                     tool_call_id=ref.call_id, session_id=self.batch.agent.session_id or "",
                     turn_id=getattr(self.batch.agent, "_current_turn_id", "") or "",
@@ -95,10 +95,10 @@ class _TerminalSlot:
 class _TerminalBatch:
     def __init__(self, agent, messages, task_id, parsed):
         from agent.tool_executor import _ConcurrentToolAuthorizationGate
-        from tools.daemon_pool import DaemonThreadPoolExecutor
+        from agent.daemon_pool import DaemonThreadPoolExecutor
         self.agent, self.messages, self.task_id = agent, messages, task_id
         self.cancelled = threading.Event()
-        self.pending_approvals = []  # guarded by tools.approval._lock
+        self.pending_approvals = []  # guarded by approval.gate._lock
         self.authorization_gate = _ConcurrentToolAuthorizationGate()
         self.executor = DaemonThreadPoolExecutor(max_workers=len(parsed))
         self.slots = [_TerminalSlot(self, pc, i) for i, pc in enumerate(parsed)]
@@ -108,16 +108,6 @@ class _TerminalBatch:
         # describes the world its command will run in, so it must not be
         # consumed — the guard re-runs live instead (#113158).
         self.failure_seen = False
-        # Set when the batch stopped itself (a prepared command or the preparation timed out).
-        # The sequential loop then reports every unstarted call with this notice and the turn
-        # goes on: the model gets the error, as it does outside a batch. Aborting the turn here
-        # ended it with no reply at all (self-heal plugin-9605e451d0).
-        self.stop_notice: str | None = None
-
-    def stop(self, notice: str):
-        """Close the batch so no later prepared command starts; later calls get ``notice``."""
-        self.stop_notice = notice
-        self.close()
 
     def start(self):
         from agent.tool_executor import _resolve_sequential_tool_timeout
@@ -137,7 +127,7 @@ class _TerminalBatch:
 
     def close(self):
         from agent.tool_executor import _interrupt_worker_tids
-        from tools import approval
+        from approval import gate as approval
         # Withdraw only this batch's requests, including a worker wedged in
         # notify_cb. Thread interrupts alone leave those requests actionable.
         with approval._lock:
@@ -199,28 +189,6 @@ def bind_prepared_dispatch(dispatch):
     return once
 
 
-COMMAND_TIMEOUT_NOTICE = "[Not run: {name} was not started because an earlier terminal command in this batch timed out]"
-PREPARATION_TIMEOUT_NOTICE = "[Not run: {name} was not started because terminal approval preparation for this batch timed out]"
-
-
-def batch_stop_notice():
-    """The current batch's stop notice once it stopped itself, else None."""
-    batch = _batch.get()
-    return None if batch is None else batch.stop_notice
-
-
-def report_batch_stop(agent, messages, remaining, task_id):
-    """None while the current batch runs. Once it stopped itself, append one not-run row per
-    ``remaining`` call and return True (False when a flush failed: the caller stops the batch)."""
-    notice = batch_stop_notice()
-    if notice is None:
-        return None
-    from agent.tool_executor import _append_skipped_tool_results
-    agent._vprint(f"{agent.log_prefix}⏱ Terminal batch stopped: skipping {len(remaining)} call(s)", force=True)
-    return _append_skipped_tool_results(agent, messages, remaining, task_id, content=notice,
-                                        flush_stage="skipped tool result")
-
-
 def take_prepared_call(call_id):
     batch = _batch.get()
     if batch is None:
@@ -263,7 +231,7 @@ def consume_prepared_guard(command, env_type, has_host_access):
     if slot.batch.failure_seen and slot.decision is not None:
         slot.decision = None
         return None
-    from tools.approval_context import _approval_tool_call_id
+    from approval.context import _approval_tool_call_id
     if (_approval_tool_call_id.get() != slot.parsed.ref(slot.batch.task_id).call_id
             or slot.guard_key != (command, env_type, has_host_access)):
         return None
@@ -272,7 +240,7 @@ def consume_prepared_guard(command, env_type, has_host_access):
     # approvals.mode off, the allowlist, a clean command) is policy, and the policy in force NOW
     # governs: switching YOLO or "Approvals: off" off mid-batch must stop the later commands.
     if decision is not None and decision.get("approved") and not decision.get("user_approved"):
-        from tools.approval_context import _get_approval_mode
+        from approval.context import _get_approval_mode
         if not (decision.get("smart_approved") and _get_approval_mode() == "smart"):
             return None
     return decision
@@ -324,7 +292,7 @@ def terminal_approval_runs(agent, calls):
 @contextmanager
 def terminal_approval_batch(agent, calls, messages, task_id):
     from gateway.session_context import get_session_env
-    from tools import approval
+    from approval import gate as approval
     from agent.tool_executor import _parse_tool_call
     if (len(calls) < 2 or get_session_env("HERMES_SESSION_SOURCE") != "desktop"
             or approval._gateway_notify_cb(approval.get_current_session_key()) is None):
@@ -345,14 +313,13 @@ def terminal_approval_batch(agent, calls, messages, task_id):
             try:
                 batch.start()
             except (_CancelledPreparation, TimeoutError) as exc:
+                batch.close()
                 # A cancellation means a stop is already published (or our own
                 # close() ran): re-interrupting would overwrite the user's queued
-                # message/redirect. A timeout stops only the batch, never the turn:
-                # every call is reported as not run and the model answers.
+                # message/redirect. A timeout is a system stop: tool_reason only, no
+                # message (callers re-queue _interrupt_message as the user's next turn).
                 if isinstance(exc, TimeoutError):
-                    batch.stop(PREPARATION_TIMEOUT_NOTICE)
-                else:
-                    batch.close()
+                    agent.interrupt(tool_reason="terminal batch preparation timeout")
                 # The sequential path must still persist a result for every
                 # assistant tool call, even if preparation never finished.
         yield

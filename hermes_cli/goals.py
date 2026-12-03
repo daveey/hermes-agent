@@ -61,9 +61,6 @@ CONTINUATION_PROMPT_TEMPLATE = (
     "[Continuing toward your standing goal]\n"
     "Goal: {goal}\n\n"
     "Continue working toward this goal. Take the next concrete step. "
-    # [daveey] status-only turns count as no progress
-    "A turn that only restates status is not progress. Take the next "
-    "concrete action, or say exactly what blocks it. "
     "If you believe the goal is complete, state so explicitly and stop. "
     "If you are blocked and need input from the user, say so clearly and stop."
 )
@@ -76,9 +73,6 @@ CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "Completion contract:\n"
     "{contract_block}\n\n"
     "Continue working toward the outcome above. Take the next concrete step. "
-    # [daveey] status-only turns count as no progress
-    "A turn that only restates status is not progress. Take the next "
-    "concrete action, or say exactly what blocks it. "
     "Stay within the stated boundaries and do not violate the constraints. "
     "Before claiming the goal is done, satisfy the Verification criterion and "
     "show the concrete evidence (command output, file contents, test result). "
@@ -86,18 +80,14 @@ CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "user input, say so clearly and stop."
 )
 
-# With /subgoal criteria: surfaced verbatim to the agent and to the judge.
+# With /goal add criteria: surfaced verbatim to the agent and to the judge.
 CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     "[Continuing toward your standing goal]\n"
     "Goal: {goal}\n\n"
     "Additional criteria the user added mid-loop:\n"
     "{subgoals_block}\n\n"
     "Continue working toward the goal AND all additional criteria. Take "
-    "the next concrete step. "
-    # [daveey] status-only turns count as no progress
-    "A turn that only restates status is not progress. Take the next "
-    "concrete action, or say exactly what blocks it. "
-    "If you believe the goal and every "
+    "the next concrete step. If you believe the goal and every "
     "additional criterion are complete, state so explicitly and stop. "
     "If you are blocked and need input from the user, say so clearly "
     "and stop."
@@ -201,7 +191,7 @@ JUDGE_USER_PROMPT_TEMPLATE = (
     "Is the goal satisfied — done, blocked, continue, or wait?"
 )
 
-# With /subgoal criteria: the judge must see ALL of them met, not just the original goal.
+# With /goal add criteria: the judge must see ALL of them met, not just the original goal.
 JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     "Goal:\n{goal}\n\n"
     "Additional criteria the user added mid-loop (all must also be "
@@ -388,7 +378,7 @@ def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
     relative gate run anywhere else would check a different project and could pass a failing goal,
     and no agent turn can fix it, so the caller pauses instead of retrying.
     No declared workspace keeps the classic resolution (TERMINAL_CWD, else the launch directory)."""
-    from agent.runtime_cwd import resolve_agent_cwd_strict, scoped_session_cwd
+    from agent.runtime_cwd import resolve_agent_cwd, scoped_session_cwd
 
     declared = scoped_session_cwd()
     if declared:
@@ -397,10 +387,10 @@ def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
             return str(path), None
         return None, (f"the session workspace {declared} is not a directory on this host, "
                       "and running gates anywhere else would check a different project")
-    resolved = resolve_agent_cwd_strict()
-    if resolved is None:
-        return None, None  # deleted launch directory: subprocess reports it per gate, never $HOME
-    return str(resolved), None
+    try:
+        return str(resolve_agent_cwd()), None
+    except OSError:
+        return None, None  # deleted launch directory: subprocess reports it per gate
 
 
 def run_gate(gate: GoalGate, *, cwd: Optional[str] = None) -> tuple[bool, int, str]:
@@ -442,7 +432,7 @@ class GoalState:
     # Tracked separately from parse failures: a broken API key returns 401 every call and must
     # auto-pause instead of burning the budget on an unreachable judge.
     consecutive_transport_failures: int = 0   # judge API/transport errors in a row
-    # User-added criteria (/subgoal). Both the judge and continuation prompts include them.
+    # User-added criteria (/goal add). Both the judge and continuation prompts include them.
     subgoals: list[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
     # agent into busy-work. pid → until exit; session → until that process_registry session's OWN
@@ -506,7 +496,7 @@ class GoalState:
         self.waiting_since = 0.0
 
 
-# ── Persistence (SessionDB state_meta) ────────────────────────────────
+# ── Persistence (state_meta) ──────────────────────────────────────────
 
 def _meta_key(session_id: str) -> str:
     return f"goal:{session_id}"
@@ -517,7 +507,7 @@ _DB_BOOTSTRAP_LOCK = threading.Lock()
 _DB_BOOTSTRAP_INFLIGHT: dict[str, threading.Event] = {}
 
 # How long a loop-thread caller waits for an ALREADY-RUNNING bootstrap before degrading to None.
-# Normal SessionDB init is ~10-100ms so a mid-bootstrap call usually picks the cached instance up;
+# A normal store open is ~10-100ms so a mid-bootstrap call usually picks the cached handle up;
 # a contended init (locked state.db mid-migration) exceeds it and degrades. Far under the
 # watchdog's probe window.
 _DB_BOOTSTRAP_LOOP_WAIT_S = 0.25
@@ -530,11 +520,11 @@ _DB_BOOTSTRAP_INIT_WAIT_S = 1.5
 
 
 def _bootstrap_session_db(home: str, done: threading.Event) -> None:
-    """Construct SessionDB off-loop and populate the cache (worker thread)."""
+    """Open the store handle off-loop and populate the cache (worker thread)."""
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: background SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: background store open raised (%s)", exc)
         db = None
     with _DB_BOOTSTRAP_LOCK:
         if db is not None and home not in _DB_CACHE:
@@ -547,9 +537,9 @@ def _bootstrap_session_db(home: str, done: threading.Event) -> None:
 
 
 def _get_session_db() -> Optional[Any]:
-    """Cached SessionDB per HERMES_HOME (profile switches pick the right DB); None on any failure.
+    """Cached store handle per HERMES_HOME (profile switches pick the right store); None on any failure.
 
-    Never constructs SessionDB on an event-loop thread: a cache miss there kicks a one-shot background
+    Never opens the store on an event-loop thread: a cache miss there kicks a one-shot background
     bootstrap and waits a bounded grace window (the kick call waits ``_DB_BOOTSTRAP_INIT_WAIT_S`` so a
     healthy cold init completes and the first write isn't dropped).
     """
@@ -558,18 +548,12 @@ def _get_session_db() -> Optional[Any]:
 
         home = str(get_hermes_home())
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB bootstrap failed (%s)", exc)
+        logger.debug("GoalManager: store bootstrap failed (%s)", exc)
         return None
 
+    # ``hermes profile delete`` force-closes every store under the profile home before rmtree; a
+    # cached handle opens the store again on its next touch, so a same-name recreate writes a live store.
     cached = _DB_CACHE.get(home)
-    if cached is not None and _registry_tore_down(cached):
-        # ``hermes profile delete`` force-closes every handle under the profile home
-        # (``hermes_state_registry.close_all_under``) before rmtree; a same-name recreate in this
-        # process must acquire a fresh handle, not keep writing into the torn-down one.
-        with _DB_BOOTSTRAP_LOCK:
-            if _DB_CACHE.get(home) is cached:
-                del _DB_CACHE[home]
-        cached = None
     if cached is not None:
         return cached
 
@@ -598,7 +582,7 @@ def _get_session_db() -> Optional[Any]:
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: store open raised (%s)", exc)
         return None
     with _DB_BOOTSTRAP_LOCK:
         existing = _DB_CACHE.get(home)
@@ -611,26 +595,18 @@ def _get_session_db() -> Optional[Any]:
 
 
 def _acquire_session_db(home: str):
-    """The registry's shared handle for ``home/state.db``. A bare ``SessionDB()`` here was a SECOND
-    writer per profile beside the gateway's registry handle — its own token-writer thread and
-    close-time checkpoint (the #90837 corruption shape), doubled under multiplexing."""
-    from hermes_state_registry import acquire
-    return acquire(Path(home) / "state.db")
+    """A handle on ``home``'s process-shared store, the one writer per profile every handle shares (a
+    second writer beside the gateway's carries its own close-time checkpoint, the #90837 corruption
+    shape). The store opens here, on the calling thread, so an unopenable store raises here."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=Path(home)), eager=True)
 
 
 def _release_session_db(db) -> None:
-    from hermes_state_registry import release_or_close
     try:
-        release_or_close(db)
+        db.close()
     except Exception:
         pass
-
-
-def _registry_tore_down(db) -> bool:
-    """True once the registry force-closed *db* (``close_all`` / ``close_all_under`` clear the
-    shared-owned flag at teardown); every handle cached here was acquired through the registry, so a
-    cleared flag means the connection is gone and the cache entry is stale."""
-    return getattr(db, "_shared_registry_owned", True) is False
 
 
 def _warn_dropped_write(manager: str, kind: str, session_id: str) -> None:
@@ -651,7 +627,7 @@ def load_goal(session_id: str) -> Optional[GoalState]:
     if db is None:
         return None
     try:
-        raw = db.get_meta(_meta_key(session_id))
+        raw = db.state_meta.get(_meta_key(session_id))
     except Exception as exc:
         logger.debug("GoalManager: get_meta failed: %s", exc)
         return None
@@ -665,7 +641,7 @@ def load_goal(session_id: str) -> Optional[GoalState]:
 
 
 def save_goal(session_id: str, state: GoalState) -> None:
-    """Persist a goal to SessionDB. No-op if DB unavailable."""
+    """Persist a goal to the session store. No-op if the store is unavailable."""
     if not session_id:
         return
     db = _get_session_db()
@@ -673,7 +649,7 @@ def save_goal(session_id: str, state: GoalState) -> None:
         _warn_dropped_write("GoalManager", "goal", session_id)
         return
     try:
-        db.set_meta(_meta_key(session_id), state.to_json())
+        db.state_meta.set(_meta_key(session_id), state.to_json())
     except Exception as exc:
         logger.debug("GoalManager: set_meta failed: %s", exc)
 
@@ -750,7 +726,7 @@ def _session_waiting(session_id: str) -> bool:
     if not session_id:
         return False
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         return bool(process_registry.is_session_waiting(session_id))
     except Exception:
@@ -901,25 +877,6 @@ def _call_goal_judge_llm(call_llm, system_prompt: str, user_prompt: str, timeout
         return ""
 
 
-def handoff_judge_goal(title: str, body: Optional[str], handoff: str) -> str:
-    """Goal text for a kanban terminal-handoff gate (``kanban_complete`` / ``kanban_request_review``).
-
-    The gate runs *inside* the handoff call, before it returns. A card body that ends with
-    "Finish with kanban_request_review" lists that call as an acceptance item the judge can never
-    see confirmed, so every review handoff was rejected as "the final kanban_request_review has
-    not been performed". Tell the judge the call being graded is that step.
-    """
-    goal = f"{title}\n\n{body or ''}".strip()
-    if not goal:
-        return goal
-    return (
-        f"{goal}\n\n[Grading note: this verdict gates the worker's `{handoff}` call, which is being "
-        f"made right now and only takes effect if you answer done. Any instruction to finish with, "
-        f"hand off via, or request review through `{handoff}` (or a kanban review/complete "
-        f"handoff) is satisfied by this call; do not withhold done for it. Judge only the rest.]"
-    )
-
-
 def judge_goal(
     goal: str,
     last_response: str,
@@ -993,7 +950,7 @@ def count_active_delegations(session_id: Optional[str]) -> int:
     if not session_id:
         return 0
     try:
-        from tools.async_delegation import _LIVE_STATES, _session_records
+        from agent.subagents.background import _LIVE_STATES, _session_records
         return len(_session_records(_LIVE_STATES, "", "", str(session_id)))
     except Exception:
         return 0
@@ -1034,16 +991,18 @@ def last_user_message_content(history: Any) -> Any:
 
 
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
-    """Newest user message of ``session_id`` from the SessionDB (gateway/TUI surfaces have no live
+    """Newest user message of ``session_id`` from the session store (gateway/TUI surfaces have no live
     history object at slash-command time); ``""`` on any error."""
     if not session_id:
         return ""
     try:
+        from persistence.conversation.messages import TranscriptRead
+
         db = _get_session_db()
         if db is None:
             return ""
-        rows = db.get_messages(str(session_id), limit=20, latest=True)
-        return last_user_message_content(rows)
+        rows = db.messages.read_transcript(str(session_id), TranscriptRead(limit=20, latest=True))
+        return last_user_message_content([row.as_wire_row() for row in rows])
     except Exception:
         return ""
 
@@ -1058,7 +1017,7 @@ def gather_background_processes(task_id: Optional[str] = None, *, owner_task_id:
     grandchild's ``proc_*`` session (one run: 7 of 7 root verdicts were WAIT on child-owned processes;
     parked 3 h 22 min at the end while nothing of its own was running)."""
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         sessions = process_registry.list_sessions(task_id=task_id) or []
     except Exception as exc:
@@ -1249,7 +1208,7 @@ class GoalManager:
         self._state.last_reason = reason
         self._save()
 
-    # --- /subgoal user controls ---------------------------------------
+    # --- /goal add|remove|subgoals user controls ---------------------------------------
 
     def add_subgoal(self, text: str) -> str:
         """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``."""
@@ -1286,10 +1245,10 @@ class GoalManager:
         return self._clear_items("subgoals")
 
     def render_subgoals(self) -> str:
-        """Public helper for the /subgoal slash command."""
+        """Public helper for the /goal add|remove|subgoals forms."""
         if self._state is None:
             return "(no active goal)"
-        return self._state.render_subgoals_block() or "(no subgoals — use /subgoal <text> to add criteria)"
+        return self._state.render_subgoals_block() or "(no subgoals — use /goal add <criterion> to add criteria)"
 
     # --- /goal gate quality gates ---------------------------------------
 
@@ -1625,11 +1584,7 @@ class GoalManager:
 KANBAN_GOAL_CONTINUATION_TEMPLATE = (
     "[Continuing toward this kanban task — judge says it is not done yet]\n"
     "Reason: {reason}\n\n"
-    "Take the next concrete step toward completing the task. "
-    # [daveey] status-only turns count as no progress
-    "A turn that only restates status is not progress. Take the next "
-    "concrete action, or say exactly what blocks it. "
-    "When the work "
+    "Take the next concrete step toward completing the task. When the work "
     "is genuinely finished, call kanban_complete with a summary. If it is a "
     "code change that needs same-card review before counting as done, call "
     "kanban_request_review with a summary instead. If you are blocked and "
@@ -1670,7 +1625,6 @@ def run_kanban_goal_loop(
     max_turns: int = DEFAULT_MAX_TURNS,
     first_response: str = "",
     log=None,
-    unachievable_fn=None,
 ) -> dict[str, Any]:
     """Drive a kanban worker through a Ralph-style goal loop.
 
@@ -1689,16 +1643,12 @@ def run_kanban_goal_loop(
 
     def _block(message: str) -> None:
         try:
-            from hermes_cli.kanban_workspace_publication import involuntary_park
-            involuntary_park(task_id, block_fn, message)
+            block_fn(message)
         except Exception as exc:
             _log(f"kanban goal loop: block_fn failed ({exc})")
 
-    def _result(outcome: str, reason: str, *, failed: bool = False) -> dict[str, Any]:
-        # [daveey] ``failed`` marks the stops a caller must exit non-zero for (the loop itself broke:
-        # status read, judge transport, a follow-up turn raised or failed). Every other stop, the
-        # dispatcher-owned statuses included, is clean: the worker exits 0.
-        return {"outcome": outcome, "turns_used": turns_used, "reason": reason, "failed": failed}
+    def _result(outcome: str, reason: str) -> dict[str, Any]:
+        return {"outcome": outcome, "turns_used": turns_used, "reason": reason}
 
     max_turns = int(max_turns or DEFAULT_MAX_TURNS)
     if max_turns < 1:
@@ -1713,7 +1663,7 @@ def run_kanban_goal_loop(
             status = task_status_fn()
         except Exception as exc:
             _log(f"kanban goal loop: status check failed ({exc}); stopping")
-            return _result("stopped", "status check failed", failed=True)
+            return _result("stopped", "status check failed")
 
         terminal = _KANBAN_TERMINAL_STATUSES.get(status)
         if terminal is not None:
@@ -1721,9 +1671,7 @@ def run_kanban_goal_loop(
             _log("kanban goal loop: " + log_fmt.format(task_id=task_id, turns=turns_used))
             return _result(outcome, reason)
         if status not in ("running", "ready"):
-            # A dispatcher-owned state (scheduled / superseded / continued / triage / archived /
-            # reclaimed): the worker parked or lost the run and the dispatcher owns it now. A clean
-            # stop, never a failure: the worker exits 0 and the run keeps the outcome already booked.
+            # Reclaimed / archived / unexpected — let the dispatcher own it.
             _log(f"kanban goal loop: task {task_id} status={status!r}; stopping")
             return _result("stopped", f"status={status}")
 
@@ -1736,7 +1684,7 @@ def run_kanban_goal_loop(
                 reset_affinity_scope(affinity_token)
         if _transport_failed:
             _log(f"kanban goal loop: judge transport failed on turn {turns_used}; stopping")
-            return _result("stopped", "judge transport failure", failed=True)
+            return _result("stopped", "judge transport failure")
         if verdict == "wait":
             verdict = "continue"
         _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")
@@ -1746,16 +1694,7 @@ def run_kanban_goal_loop(
             # re-poking an impossible goal, and never let it land in done.
             # The judge ruled the goal cannot be satisfied at all — this is NOT done (#100954).
             _log(f"kanban goal loop: task {task_id} judged unachievable; blocking")
-            if unachievable_fn is not None:
-                try:
-                    if _parse_failed or not unachievable_fn(reason):
-                        return _result("stopped", "unachievable park refused", failed=True)
-                except Exception as exc:
-                    logger.exception("kanban goal loop: unachievable park failed")
-                    _log(f"kanban goal loop: unachievable park failed ({exc})")
-                    return _result("stopped", "unachievable park failed", failed=True)
-            else:
-                _block(f"Goal-mode judge ruled the goal unachievable: {reason}")
+            _block(f"Goal-mode judge ruled the goal unachievable: {reason}")
             return _result("blocked_unachievable", f"judge verdict blocked: {reason}")
 
         if verdict == "done":
@@ -1795,29 +1734,11 @@ def run_kanban_goal_loop(
                 failure_reason = None
         except Exception as exc:
             _log(f"kanban goal loop: run_turn failed ({exc}); stopping")
-            return _result("stopped", f"run_turn error: {type(exc).__name__}", failed=True)
+            return _result("stopped", f"run_turn error: {type(exc).__name__}")
         if failed:
             _log(f"kanban goal loop: worker failed on turn {turns_used} (reason={failure_reason}); stopping")
-            return _result("stopped", f"worker failed: {failure_reason}", failed=True)
+            return _result("stopped", f"worker failed: {failure_reason}")
         turns_used += 1
-
-
-def kanban_goal_loop_turn_result(result, loop):
-    """[daveey] The turn result a goal-mode worker's exit code is read from, after its goal loop.
-
-    A loop that broke (``failed``: a follow-up turn raised, the judge or the status read failed) must
-    not exit 0 on the last good turn's result, which books the run a clean-exit protocol violation;
-    a follow-up turn that failed on its own keeps its result, so its provider reason still maps to
-    the rate-limit / terminal-provider exits. Every other stop (a worker that parked itself as
-    scheduled, a superseded/triage/archived card, a terminal board call) keeps the settled result:
-    exit 0."""
-    if not (isinstance(loop, dict) and loop.get("failed")):
-        return result
-    if isinstance(result, dict) and (result.get("failed") or result.get("partial") or result.get("completed") is False):
-        return result
-    base = result if isinstance(result, dict) else {}
-    return {**base, "failed": True, "failure_reason": "goal_loop",
-            "error": f"kanban goal loop stopped: {loop.get('reason')}"}
 
 
 __all__ = [
@@ -1838,7 +1759,6 @@ __all__ = [
     "clear_goal",
     "draft_contract",
     "judge_goal",
-    "kanban_goal_loop_turn_result",
     "load_goal",
     "migrate_goal_to_session",
     "parse_contract",

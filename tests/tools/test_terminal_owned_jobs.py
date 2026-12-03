@@ -23,25 +23,22 @@ _OWNER = r'''
 import json, os, sys, threading, time
 from pathlib import Path
 root, role = Path(sys.argv[1]), sys.argv[2]
-from tools.process_registry import process_registry
-from tools.environments.local import LocalEnvironment
+from terminal_backends.process_registry import process_registry
+from terminal_backends.local import LocalEnvironment
 if role.startswith("recovering"):
     process_registry.recover_from_checkpoint()
 ids = {}
 for name, kwargs in (("job", {}), ("pty_job", {"use_pty": True}), ("persisted_job", {"persist_on_release": True})):
     marker = root / f"{role}.{name}"
-    # A job that ignores SIGHUP (nohup'd servers): a PTY hangup alone does not stop it. The pid goes
-    # in through a rename: a bare `> marker` creates the file before echo writes, and a poll landing
-    # in that gap read '' and crashed this owner before it wrote its receipt.
-    s = process_registry.spawn_local(f"trap '' HUP; sleep 120 & echo $! > {marker}.tmp; mv {marker}.tmp {marker}; wait",
-                                     cwd=str(root), **kwargs)
+    # A job that ignores SIGHUP (nohup'd servers): a PTY hangup alone does not stop it.
+    s = process_registry.spawn_local(f"trap '' HUP; sleep 120 & echo $! > {marker}; wait", cwd=str(root), **kwargs)
     wait_until = time.time() + 30
     while not marker.exists() and time.time() < wait_until:
         time.sleep(0.05)
     ids[name] = [s.pid, int(marker.read_text().strip())]
 env = LocalEnvironment(cwd=str(root), timeout=600)
 fg = root / f"{role}.fg"
-threading.Thread(target=env.execute, args=(f"sleep 120 & echo $! > {fg}.tmp; mv {fg}.tmp {fg}; wait",), daemon=True).start()
+threading.Thread(target=env.execute, args=(f"sleep 120 & echo $! > {fg}; wait",), daemon=True).start()
 wait_until = time.time() + 30
 while not fg.exists() and time.time() < wait_until:
     time.sleep(0.05)
@@ -65,14 +62,8 @@ def _alive(identity):
         return False
 
 
-def _read(path, owner, log):
-    """The owner's receipt; fails at once, with the owner's output, if the owner died before writing it."""
-    wait_until(lambda: path.exists() or owner.poll() is not None, timeout=60,
-               what=f"owner receipt {path.name}")
-    if not path.exists():
-        log.flush()
-        output = Path(log.name).read_text(encoding="utf-8", errors="replace")[-4000:]
-        raise AssertionError(f"owner exited {owner.returncode} without writing {path.name}:\n{output}")
+def _read(path):
+    wait_until(path.exists, timeout=60, what=f"owner receipt {path.name}")
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
@@ -107,7 +98,7 @@ def test_owner_sigkill_takes_its_jobs_and_commands_not_a_live_owners(tmp_path):
     owners, log = _run_owners(tmp_path, ("control", "victim"))
     ids = {}
     try:
-        ids = {role: _read(tmp_path / f"{role}.json", owner, log) for role, owner in owners.items()}
+        ids = {role: _read(tmp_path / f"{role}.json") for role in owners}
         owners["victim"].kill()  # SIGKILL: no atexit, no finally, nothing of ours runs
         owners["victim"].wait(timeout=10)
 
@@ -127,7 +118,7 @@ def test_a_checkpoint_recovering_hosts_jobs_outlive_its_crash(tmp_path):
     owners, log = _run_owners(tmp_path, ("recovering",))
     ids = {}
     try:
-        ids = {"recovering": _read(tmp_path / "recovering.json", owners["recovering"], log)}
+        ids = {"recovering": _read(tmp_path / "recovering.json")}
         owners["recovering"].kill()
         owners["recovering"].wait(timeout=10)
         # The foreground command is not a job: it dies even here.
@@ -141,8 +132,8 @@ def test_a_checkpoint_recovering_hosts_jobs_outlive_its_crash(tmp_path):
 
 
 def _record_calls(monkeypatch):
-    from tools import process_registry_ownership as registry_mod
-    from tools.environments import local as local_mod
+    from terminal_backends import process_registry_ownership as registry_mod
+    from terminal_backends import local as local_mod
 
     calls = []
     for mod in (registry_mod, local_mod):
@@ -155,8 +146,8 @@ def _record_calls(monkeypatch):
 
 
 def test_a_finished_job_and_a_returned_command_release_their_group(monkeypatch, tmp_path):
-    from tools.environments.local import LocalEnvironment
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.local import LocalEnvironment
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     registry = ProcessRegistry()
@@ -175,9 +166,9 @@ def test_a_finished_job_and_a_returned_command_release_their_group(monkeypatch, 
 def test_a_command_yielded_to_background_keeps_its_group_until_the_job_ends(monkeypatch, tmp_path):
     import threading
 
-    from tools.environments.local import LocalEnvironment
-    from tools.interrupt import request_yield
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.local import LocalEnvironment
+    from tools.context import request_yield
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
@@ -185,7 +176,7 @@ def test_a_command_yielded_to_background_keeps_its_group_until_the_job_ends(monk
     gate, started = tmp_path / "gate", tmp_path / "started"
     adopted = []
 
-    def handler(proc, output_so_far):
+    def handler(proc, output_so_far, held_back):
         adopted.append(registry.adopt_local(proc, command="wait for gate", cwd=str(tmp_path)))
         return {"output": output_so_far, "returncode": None}
 
@@ -213,7 +204,7 @@ def test_a_failed_handoff_leaves_the_foreground_owner_its_group(monkeypatch, tmp
     it (a gateway had already released it; elsewhere the dead session kept it)."""
     import types
 
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     registry = ProcessRegistry()
@@ -234,7 +225,7 @@ def test_a_failed_handoff_leaves_the_foreground_owner_its_group(monkeypatch, tmp
 
 
 def test_unowned_jobs_are_never_handed_to_the_supervisor(monkeypatch, tmp_path):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     registry = ProcessRegistry()
@@ -249,7 +240,7 @@ def test_a_managed_workers_jobs_are_never_handed_to_the_supervisor(monkeypatch, 
     """A managed worker is a per-turn interpreter: the next turn's worker adopts its jobs from the
     checkpoint and reads their output log, so the jobs must outlive the worker that started them."""
     from agent import runtime_session_store
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     monkeypatch.setattr(runtime_session_store, "_worker_process", True)

@@ -323,21 +323,6 @@ def _model_skew_err(rid) -> dict | None:
 def _(rid, params: dict) -> dict:
     skew = _model_skew_err(rid)
     if skew is not None:
-        from hermes_cli.always_on_rollover import (
-            handoff_control_read, model_options_control_path, this_backend_port)
-
-        profile, refuse = _model_options_handoff_scope(params)
-        if refuse:
-            return skew
-        path = model_options_control_path(
-            explicit_only=bool(params.get("explicit_only")),
-            include_unconfigured=bool(params.get("include_unconfigured")),
-            refresh=bool(params.get("refresh")), profile=profile)
-        handed = handoff_control_read(this_backend_port() or 0, path)
-        if handed is not None:
-            overlaid = _overlay_live_model_options(handed, _session_agent(params))
-            if overlaid is not None:
-                return _ok(rid, overlaid)
         return skew
     from hermes_cli.inventory import build_model_options_payload
     # A spawned agent owns the live provider/model/base_url; empty attributes must
@@ -387,10 +372,8 @@ def _(rid, params: dict) -> dict:
     reconcile_record()
     # Shared inventory builder (lock-step with model.options / dashboard); picker_hints carries `authenticated`.
     from hermes_cli.inventory import build_models_payload
-    from hermes_cli.model_options_managed import drop_refused_managed_pins
-    # Uncapped and policy-narrowed, as model.options: the refreshed row replaces the full one in the picker (#129260).
+    # Uncapped, as model.options: the refreshed row replaces the full one in the picker (#129260).
     payload = build_models_payload(_model_picker_context(_session_agent(params)), picker_hints=True)
-    drop_refused_managed_pins(payload["providers"])
     provider_data = next((p for p in payload["providers"] if p["slug"] == slug), None)
     if provider_data is None:  # key saved but provider didn't appear — still success
         provider_data = {"slug": slug, "name": pconfig.name, "is_current": False, "models": [], "total_models": 0}

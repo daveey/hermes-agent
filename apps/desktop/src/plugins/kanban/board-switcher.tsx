@@ -19,7 +19,6 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  GatewayDeviceIcon,
   host,
   Input,
   isSubmitEnter,
@@ -341,11 +340,8 @@ export function BoardSwitcher() {
   }
 
   const currentSlug = slug || boards.current
-  const listed = boards.boards.find(meta => meta.slug === currentSlug)
-  // [daveey] The list spans every gateway; rename / settings / export / delete
-  // act on the ACTIVE gateway's copy, so offer them only when it has one.
-  const current = listed && (!listed.gateways || listed.gateways.includes(scope)) ? listed : undefined
-  const label = listed?.name || listed?.slug || k.board
+  const current = boards.boards.find(meta => meta.slug === currentSlug)
+  const label = current?.name || current?.slug || k.board
   const isPinned = !!current && pinned.includes(current.slug)
 
   return (
@@ -362,8 +358,8 @@ export function BoardSwitcher() {
               <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="project" size="0.8125rem" />
               <span className="shrink-0 text-[0.6875rem] font-medium text-(--ui-text-tertiary)">{k.board}</span>
               <span className="min-w-0 flex-1 truncate text-[0.75rem] font-medium leading-none">{label}</span>
-              {typeof listed?.total === 'number' && (
-                <span className="text-[0.6875rem] tabular-nums text-(--ui-text-quaternary)">{listed.total}</span>
+              {typeof current?.total === 'number' && (
+                <span className="text-[0.6875rem] tabular-nums text-(--ui-text-quaternary)">{current.total}</span>
               )}
               <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="chevron-down" size="0.8125rem" />
             </Button>
@@ -379,10 +375,6 @@ export function BoardSwitcher() {
               {typeof meta.total === 'number' && (
                 <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">{meta.total}</span>
               )}
-              {/* [daveey] Which gateways carry this board (merged list only). */}
-              {meta.gateways?.map(id => (
-                <GatewayDeviceIcon gatewayId={id} key={id} />
-              ))}
               {meta.slug === currentSlug && <Codicon className="ml-auto" name="check" size="0.8rem" />}
             </DropdownMenuItem>
           ))}

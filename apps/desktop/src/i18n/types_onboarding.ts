@@ -1,11 +1,4 @@
 export interface OnboardingTranslations {
-  exhaustedProvider: string
-  exhaustedTitle: (provider: string) => string
-  exhaustedBody: string
-  exhaustedReset: (time: string) => string
-  exhaustedResetUnknown: string
-  exhaustedChooseModel: string
-  exhaustedAddAccount: string
   headerTitle: string
   headerDesc: string
   preparingInstall: string
@@ -55,6 +48,7 @@ export interface OnboardingTranslations {
   reopenAuthPage: string
   waitingAuthorize: string
   externalPending: (provider: string) => string
+  qwenOAuthDiscontinued: string
   signedIn: string
   deviceCodeOpened: (provider: string) => string
   reopenVerification: string
@@ -66,6 +60,5 @@ export interface OnboardingTranslations {
   price: (input: string, output: string) => string
   change: string
   startChatting: string
-  defaultChangeNote: (model: string) => string
   docs: (provider: string) => string
 }

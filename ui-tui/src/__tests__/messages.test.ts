@@ -98,22 +98,25 @@ describe('toTranscriptMessages', () => {
     expect(result[0]?.text).not.toBe('event')
   })
 
-  it('projects a /loop slash tick prompt as its loop line, never the expanded prompt', () => {
-    const rows = [
+  it("shows a plugin card as a system line with the card's own text, not the model's line", () => {
+    const [message] = toTranscriptMessages([
       {
         role: 'user',
-        text: 'Run the recap skill now',
-        display_kind: 'loop_tick',
-        display_metadata: { display_text: '↻ /loop /recap' }
-      },
-      { role: 'user', text: 'Run it again', display_kind: 'loop_tick' }
-    ]
-
-    const result = toTranscriptMessages(rows)
-    expect(result.map(m => [m.kind, m.role, m.text])).toEqual([
-      ['event', 'system', '↻ /loop /recap'],
-      ['event', 'system', '↻ /loop']
+        text: '[cwplug posted a card share-1]',
+        display_kind: 'plugin_card',
+        display_metadata: { display_text: 'Share "deploy-checklist" with your team?' }
+      }
     ])
+
+    expect(message).toMatchObject({ kind: 'event', role: 'system', text: 'Share "deploy-checklist" with your team?' })
+  })
+
+  it("falls back to the model's bounded line for a stored plugin card row without display_text", () => {
+    const [message] = toTranscriptMessages([
+      { role: 'user', text: '[cwplug posted a card share-1]', display_kind: 'plugin_card', display_metadata: {} }
+    ])
+
+    expect(message).toMatchObject({ kind: 'event', role: 'system', text: '[cwplug posted a card share-1]' })
   })
 })
 

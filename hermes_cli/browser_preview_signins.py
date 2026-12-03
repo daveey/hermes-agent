@@ -23,9 +23,8 @@ def _read_cookies(cdp_url: str) -> list[dict[str, Any]]:
     from websockets.sync.client import connect
 
     from agent.proxy_bypass import loopback_connect_kwargs
-    from hermes_cli.ws_logging import ws_logger
     with connect(cdp_url, open_timeout=_CDP_TIMEOUT_S, close_timeout=2, max_size=None,
-                 logger=ws_logger(), **loopback_connect_kwargs(cdp_url)) as ws:
+                 **loopback_connect_kwargs(cdp_url)) as ws:
         ws.send(json.dumps({"id": 1, "method": "Storage.getCookies", "params": {}}))
         while True:  # browser-level events may arrive before the reply
             msg = json.loads(ws.recv(timeout=_CDP_TIMEOUT_S))
@@ -48,7 +47,7 @@ def export_signins() -> dict[str, Any]:
     """``{"status": "disabled"}`` when consent is off (the caller clears what it imported), ``{"status":
     "error", "error": msg}`` when the real-profile browser can't serve, else ``{"status": "ok", "cookies":
     [...], "skipped": n}``."""
-    from tools.browser_session_real_profile import real_profile_cdp, terminate_real_profile_browser
+    from browser.session_real_profile import real_profile_cdp, terminate_real_profile_browser
     cdp_url, err = real_profile_cdp()
     if cdp_url is None:
         return {"status": "error", "error": err} if err else {"status": "disabled"}

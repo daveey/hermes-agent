@@ -8,14 +8,11 @@ import type { AppHandoffStatus, OAuthProvider } from '@/types/hermes'
 
 import {
   $desktopOnboarding,
-  closeManualOnboarding,
   completeDesktopOnboarding,
   confirmOnboardingModel,
   DEFAULT_ONBOARDING_REASON,
   type DesktopOnboardingState,
   type OnboardingContext,
-  recheckExhaustedOverlay,
-  recheckExternalSignin,
   refreshOnboarding,
   requestDesktopOnboarding,
   resetBootRaceWindowForTests,
@@ -95,178 +92,7 @@ function fallbackTimeoutGateway(): OnboardingContext['requestGateway'] {
   }
 }
 
-function walledOverlay(reset_at: null | number): DesktopOnboardingState {
-  return baseState({
-    configured: true,
-    requested: true,
-    exhausted: { failure_kind: 'exhausted', provider: 'anthropic', reset_at }
-  })
-}
-
 describe('refreshOnboarding', () => {
-  it('routes exhausted credentials to recovery without deleting the configured cache or loading the first-run picker', async () => {
-    $desktopOnboarding.set(baseState({ configured: null }))
-    window.localStorage.setItem('hermes-desktop-onboarded-v1', '1')
-    const api = vi.fn(async () => ({ providers: [] }))
-    installApiMock(api)
-    await refreshOnboarding({
-      scope: { connectionId: 'remote', profile: 'beta' },
-      requestGateway: async method =>
-        (method === 'setup.status'
-          ? { provider_configured: false }
-          : { ok: false, failure_kind: 'exhausted', provider: 'anthropic', reset_at: 1800000000 }) as never
-    })
-    expect($desktopOnboarding.get()).toMatchObject({
-      configured: true,
-      manual: false,
-      exhausted: { failure_kind: 'exhausted', provider: 'anthropic', reset_at: 1800000000 },
-      targetScope: { connectionId: 'remote', profile: 'beta' }
-    })
-    expect(window.localStorage.getItem('hermes-desktop-onboarded-v1')).toBe('1')
-    expect(api).not.toHaveBeenCalled()
-  })
-
-  it('holds a requested exhausted overlay on an ordinary refresh, before and after its reset', async () => {
-    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
-
-    for (const reset_at of [Date.now() / 1000 + 3600, Date.now() / 1000 - 1, null]) {
-      $desktopOnboarding.set(walledOverlay(reset_at))
-      expect(await refreshOnboarding({ requestGateway })).toBe(false)
-      expect(requestGateway).not.toHaveBeenCalled()
-      expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: true, exhausted: { reset_at } })
-    }
-  })
-
-  it('lets a requested exhausted overlay give way when its re-check finds the route resolving again', async () => {
-    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
-    const onCompleted = vi.fn()
-
-    $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
-    expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(false)
-    expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: false })
-    expect($desktopOnboarding.get().exhausted).toBeUndefined()
-    expect(onCompleted).toHaveBeenCalledOnce()
-
-    // Nothing to re-check once the overlay is gone.
-    requestGateway.mockClear()
-    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
-    expect(requestGateway).not.toHaveBeenCalled()
-  })
-
-  it('never downgrades a configured install from an exhausted-overlay re-check that is unanswered or not ready', async () => {
-    const authLost: OnboardingContext['requestGateway'] = async method =>
-      (method === 'setup.status'
-        ? { provider_configured: true }
-        : { ok: false, failure_kind: 'auth_missing', error: 'No usable credentials found.' }) as never
-
-    for (const requestGateway of [fallbackTimeoutGateway(), authLost]) {
-      const overlay = walledOverlay(Date.now() / 1000 - 1)
-      $desktopOnboarding.set(overlay)
-      window.localStorage.setItem('hermes-desktop-onboarded-v1', '1')
-
-      // Still up: the caller asks again later.
-      expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
-      expect($desktopOnboarding.get()).toEqual(overlay)
-      expect(window.localStorage.getItem('hermes-desktop-onboarded-v1')).toBe('1')
-    }
-  })
-
-  it('keeps a still-walled exhausted overlay up and adopts the newly reported reset', async () => {
-    const reset_at = Math.floor(Date.now() / 1000) - 1
-    let next = reset_at
-
-    const requestGateway: OnboardingContext['requestGateway'] = async method =>
-      (method === 'setup.status'
-        ? { provider_configured: true }
-        : { ok: false, failure_kind: 'exhausted', provider: 'anthropic', reset_at: next }) as never
-
-    $desktopOnboarding.set(walledOverlay(reset_at))
-    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
-    expect($desktopOnboarding.get()).toMatchObject({ configured: true, requested: true, exhausted: { reset_at } })
-
-    next = reset_at + 7200
-    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(true)
-    expect($desktopOnboarding.get()).toMatchObject({ requested: true, exhausted: { reset_at: next } })
-  })
-
-  it('does not let a late ready from an exhausted-overlay re-check dismiss a flow the user opened meanwhile', async () => {
-    const { startManualOnboarding } = await import('./onboarding')
-    installApiMock(async () => ({ providers: [] }))
-
-    const requestGateway: OnboardingContext['requestGateway'] = async method => {
-      if (method === 'setup.runtime_check') {
-        startManualOnboarding(null)
-      }
-
-      return { ok: true, provider_configured: true } as never
-    }
-
-    $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
-    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
-    expect($desktopOnboarding.get()).toMatchObject({ manual: true, requested: true })
-  })
-
-  it('keeps the exhausted overlay up when only setup.status answers its re-check', async () => {
-    // The route check has not answered (the backend's "readiness check still in progress");
-    // configured credentials alone were just as true while the wall stood.
-    const requestGateway: OnboardingContext['requestGateway'] = async method => {
-      if (method === 'setup.status') {
-        return { provider_configured: true } as never
-      }
-
-      throw new Error('readiness check still in progress')
-    }
-
-    const onCompleted = vi.fn()
-    const overlay = walledOverlay(Date.now() / 1000 - 1)
-    $desktopOnboarding.set(overlay)
-
-    expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(true)
-    expect($desktopOnboarding.get()).toEqual(overlay)
-    expect(onCompleted).not.toHaveBeenCalled()
-  })
-
-  it('asks nothing for an exhausted wall whose overlay is not showing', async () => {
-    const requestGateway = vi.fn(async () => ({ ok: true, provider_configured: true }) as never)
-    const dismissed = { ...walledOverlay(Date.now() / 1000 - 1), requested: false }
-    $desktopOnboarding.set(dismissed)
-
-    expect(await recheckExhaustedOverlay({ requestGateway })).toBe(false)
-    expect(requestGateway).not.toHaveBeenCalled()
-    expect($desktopOnboarding.get()).toEqual(dismissed)
-  })
-
-  it('discards a late ready when the exhausted overlay was dismissed or replaced by a newer wall during the round', async () => {
-    const newer = { failure_kind: 'exhausted' as const, provider: 'anthropic', reset_at: Date.now() / 1000 + 7200 }
-
-    const during: Array<() => DesktopOnboardingState> = [
-      // Dismissed: the same wall object, no longer requested.
-      () => ({ ...$desktopOnboarding.get(), requested: false }),
-      // A newer wall took the overlay over.
-      () => ({ ...$desktopOnboarding.get(), exhausted: newer })
-    ]
-
-    for (const change of during) {
-      const onCompleted = vi.fn()
-      let expected: DesktopOnboardingState | undefined
-
-      const requestGateway: OnboardingContext['requestGateway'] = async method => {
-        if (method === 'setup.runtime_check') {
-          expected = change()
-          $desktopOnboarding.set(expected)
-        }
-
-        return { ok: true, provider_configured: true } as never
-      }
-
-      $desktopOnboarding.set(walledOverlay(Date.now() / 1000 - 1))
-      expect(await recheckExhaustedOverlay({ requestGateway, onCompleted })).toBe(false)
-      expect(expected).toBeDefined()
-      expect($desktopOnboarding.get()).toEqual(expected)
-      expect(onCompleted).not.toHaveBeenCalled()
-    }
-  })
-
   it('keeps onboarding work in its initiating lifetime and profile', async () => {
     const { startManualOnboarding, startProviderOAuth, saveOnboardingApiKey, closeManualOnboarding } =
       await import('./onboarding')
@@ -913,6 +739,62 @@ describe('OAuth onboarding', () => {
     expect(state.flow.status === 'error' ? state.flow.message : '').toContain('Confirm this expensive model.')
     expect(requestGatewayMock).not.toHaveBeenCalledWith('setup.runtime_check', expect.anything())
   })
+
+  it('a saved_model card confirms, and names, the provider its command saved, never its own (#161244)', async () => {
+    const { recheckExternalSignin } = await import('./onboarding')
+    const assigned: unknown[] = []
+    const checked: unknown[] = []
+
+    installApiMock(async ({ body, path }: { body?: unknown; path: string }) => {
+      if (path.startsWith('/api/model/options')) {
+        // `hermes model` already saved a named endpoint; its catalog row spells the slug differently.
+        return {
+          model: 'qwen3-coder-plus',
+          provider: 'custom:qwen-proxy',
+          providers: [
+            { models: ['coder-model'], name: 'Qwen OAuth (Portal)', slug: 'qwen-oauth' },
+            { is_current: true, models: ['qwen3-coder-plus'], name: 'Qwen Proxy', slug: 'qwen-proxy' }
+          ]
+        }
+      }
+
+      if (path === '/api/model/set') {
+        assigned.push(body)
+      }
+
+      return path.startsWith('/api/model/recommended-default') ? { model: 'coder-model' } : { ok: true }
+    })
+
+    const requestGateway: OnboardingContext['requestGateway'] = async (method, params) => {
+      if (method === 'setup.runtime_check') {
+        checked.push(params)
+      }
+
+      // SAFETY: onboarding reads only `provider_configured` from setup.status and `ok` from the rest.
+      return (method === 'setup.status' ? { provider_configured: true } : { ok: true }) as never
+    }
+
+    const qwen: OAuthProvider = {
+      ...makeOAuthProvider('qwen-oauth', 'Qwen (legacy Qwen CLI login, discontinued)'),
+      cli_command: 'hermes model',
+      completion: 'saved_model',
+      flow: 'external'
+    }
+
+    $desktopOnboarding.set(baseState({ flow: { copied: false, provider: qwen, status: 'external_pending' } }))
+
+    await recheckExternalSignin(onboardingContext(requestGateway))
+
+    expect(assigned).toEqual([])
+    expect(JSON.stringify(checked)).not.toContain('qwen-oauth')
+    expect($desktopOnboarding.get().flow).toMatchObject({
+      currentModel: 'qwen3-coder-plus',
+      // The title names the provider `hermes model` saved, not the discontinued login's card.
+      label: 'Qwen Proxy',
+      providerSlug: 'custom:qwen-proxy',
+      status: 'confirming_model'
+    })
+  })
 })
 
 describe('manual onboarding (Settings / Add provider on an already-configured install)', () => {
@@ -1008,12 +890,12 @@ describe('manual onboarding (Settings / Add provider on an already-configured in
     // untouched precisely because this call never fires.
   })
 
-  it('persists the confirmed model only when the user clicks Begin', async () => {
+  it('persists the confirmed model only when the user clicks Begin, in the profile it was started for', async () => {
     const model = 'nous/hermes-5'
-    const calls: { body?: unknown; path: string }[] = []
+    const calls: { body?: unknown; path: string; profile?: string }[] = []
 
-    installApiMock(async ({ body, path }: { body?: unknown; path: string }) => {
-      calls.push({ body, path })
+    installApiMock(async ({ body, path, profile }: { body?: unknown; path: string; profile?: string }) => {
+      calls.push({ body, path, profile })
 
       if (path === '/api/model/set') {
         return { ok: true, provider: 'nous', model, gateway_tools: [] }
@@ -1032,7 +914,8 @@ describe('manual onboarding (Settings / Add provider on an already-configured in
           currentModel: model,
           label: 'Nous Portal',
           saving: false
-        }
+        },
+        targetScope: { connectionId: null, profile: 'work' }
       })
     )
 
@@ -1041,7 +924,53 @@ describe('manual onboarding (Settings / Add provider on an already-configured in
 
     const assign = calls.find(c => c.path === '/api/model/set')
     expect(assign?.body).toMatchObject({ scope: 'main', provider: 'nous', model })
+    // Under multiplex an unscoped write lands in the window's default profile, not `work`'s.
+    expect(assign?.profile).toBe('work')
     expect(onCompleted).toHaveBeenCalledTimes(1)
+  })
+
+  it('Begin on a saved_model card writes nothing: `hermes model` already saved the pair (#161244)', async () => {
+    const { recheckExternalSignin } = await import('./onboarding')
+    const assigned: unknown[] = []
+
+    installApiMock(async ({ body, path }: { body?: unknown; path: string }) => {
+      if (path.startsWith('/api/model/options')) {
+        return {
+          model: 'qwen3.7-plus',
+          provider: 'alibaba',
+          providers: [{ is_current: true, models: ['qwen3.7-plus'], name: 'Qwen Cloud', slug: 'alibaba' }]
+        }
+      }
+
+      if (path === '/api/model/set') {
+        assigned.push(body)
+      }
+
+      return { ok: true }
+    })
+
+    const qwen: OAuthProvider = {
+      ...makeOAuthProvider('qwen-oauth', 'Qwen (legacy Qwen CLI login, discontinued)'),
+      cli_command: 'hermes -p work model',
+      completion: 'saved_model',
+      flow: 'external'
+    }
+
+    const ctx: OnboardingContext = {
+      profile: 'work',
+      // SAFETY: onboarding reads only `provider_configured` from setup.status and `ok` from the rest.
+      requestGateway: async method => (method === 'setup.status' ? { provider_configured: true } : { ok: true }) as never
+    }
+
+    $desktopOnboarding.set(
+      baseState({ manual: true, configured: true, flow: { copied: false, provider: qwen, status: 'external_pending' } })
+    )
+
+    await recheckExternalSignin(ctx)
+    expect($desktopOnboarding.get().flow).toMatchObject({ providerSlug: 'alibaba', status: 'confirming_model' })
+    await confirmOnboardingModel(ctx)
+
+    expect(assigned).toEqual([])
   })
 })
 
@@ -1112,11 +1041,6 @@ describe('saveOnboardingLocalEndpoint', () => {
         return { ok: true, reachable: true, message: '', models: [] }
       }
 
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
-      }
-
       if (path === '/api/model/set') {
         return {
           ok: true,
@@ -1164,11 +1088,6 @@ describe('saveOnboardingLocalEndpoint', () => {
         return { ok: true, reachable: true, message: '', models: ['llama-3.1-8b'] }
       }
 
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
-      }
-
       if (path === '/api/model/set') {
         return { ok: true, provider: 'custom', model: 'llama-3.1-8b', base_url: 'http://127.0.0.1:8000/v1' }
       }
@@ -1197,11 +1116,6 @@ describe('saveOnboardingLocalEndpoint', () => {
 
       if (path === '/api/providers/validate') {
         return { ok: true, reachable: true, message: '', models: ['llama-3.1-8b', 'qwen2.5-7b'] }
-      }
-
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
       }
 
       if (path === '/api/model/set') {
@@ -1241,11 +1155,6 @@ describe('saveOnboardingLocalEndpoint', () => {
 
       if (path === '/api/providers/validate') {
         return { ok: true, reachable: true, message: '', models: ['gpt-oss-120b'] }
-      }
-
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
       }
 
       if (path === '/api/model/set') {
@@ -1299,11 +1208,6 @@ describe('saveOnboardingLocalEndpoint', () => {
         }
       }
 
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
-      }
-
       if (path === '/api/model/set') {
         return { ok: true, provider: 'custom', model: 'llama-3.1-8b', base_url: 'http://127.0.0.1:1234/v1' }
       }
@@ -1334,11 +1238,6 @@ describe('saveOnboardingLocalEndpoint', () => {
     installApiMock(async ({ path }: { path: string }) => {
       if (path === '/api/providers/validate') {
         return { ok: true, reachable: true, message: '', models: ['llama-3.1-8b'] }
-      }
-
-      // These setup tests represent a positively empty first-run config.
-      if (path.startsWith('/api/model/options')) {
-        return { model: '', provider: '', providers: [] }
       }
 
       if (path === '/api/model/set') {
@@ -1511,169 +1410,5 @@ describe('setOnboardingModel', () => {
       expect(flow.label).toBe('OpenAI OAuth (ChatGPT)')
       expect(flow.saving).toBe(false)
     }
-  })
-})
-
-describe('credential-failure overlay on a configured install never overwrites the default', () => {
-  const model = 'claude-sonnet-5'
-  let calls: { body?: unknown; path: string }[] = []
-
-  function installBackend(mainModel: { model: string; provider: string }) {
-    calls = []
-
-    installApiMock(async ({ body, path }: { body?: unknown; path: string }) => {
-      calls.push({ body, path })
-
-      if (path.startsWith('/api/model/options')) {
-        return {
-          ...mainModel,
-          providers: [{ name: 'Anthropic', slug: 'anthropic', models: [model] }]
-        }
-      }
-
-      if (path.startsWith('/api/model/recommended-default?')) {
-        return { provider: 'anthropic', model, free_tier: false }
-      }
-
-      if (path === '/api/model/set') {
-        return { ok: true, provider: 'anthropic', model, gateway_tools: [] }
-      }
-
-      throw new Error(`unexpected api path: ${path}`)
-    })
-  }
-
-  const gateway: OnboardingContext['requestGateway'] = async (method, params) => {
-    if (method === 'reload.env') {
-      return {} as never
-    }
-
-    if (method === 'setup.runtime_check') {
-      // The runtime gate validates the just-connected provider directly.
-      expect(params).toEqual({ provider: 'anthropic' })
-
-      return { ok: true } as never
-    }
-
-    if (method === 'setup.status') {
-      return { provider_configured: true } as never
-    }
-
-    throw new Error(`unexpected gateway method: ${method}`)
-  }
-
-  const setCalls = () => calls.filter(c => c.path === '/api/model/set')
-
-  async function signInExternally(configured: boolean) {
-    $desktopOnboarding.set(
-      baseState({
-        configured,
-        // requestDesktopOnboarding(): credential failure, manual: false.
-        requested: true,
-        reason: 'ChatGPT usage limit reached',
-        flow: {
-          status: 'external_pending',
-          copied: false,
-          provider: { ...makeOAuthProvider('anthropic', 'Anthropic'), flow: 'external' }
-        }
-      })
-    )
-
-    await recheckExternalSignin(onboardingContext(gateway))
-  }
-
-  beforeEach(() => {
-    window.localStorage.clear()
-    $desktopOnboarding.set(baseState())
-  })
-
-  afterEach(() => {
-    window.localStorage.clear()
-    $desktopOnboarding.set(baseState())
-    resetBootRaceWindowForTests()
-    vi.restoreAllMocks()
-  })
-
-  it('writes nothing before the confirm card, and Begin writes exactly once', async () => {
-    installBackend({ model: 'gpt-6-astra', provider: 'openai-codex' })
-    await signInExternally(true)
-
-    const flow = $desktopOnboarding.get().flow
-    expect(flow.status).toBe('confirming_model')
-    expect(setCalls()).toHaveLength(0)
-
-    if (flow.status === 'confirming_model') {
-      expect(flow.deferPersist).toBe(true)
-      expect(flow.currentModel).toBe(model)
-    }
-
-    const onCompleted = vi.fn()
-    await confirmOnboardingModel({ requestGateway: gateway, onCompleted })
-
-    expect(setCalls()).toHaveLength(1)
-    expect(setCalls()[0]?.body).toMatchObject({ scope: 'main', provider: 'anthropic', model })
-    expect(onCompleted).toHaveBeenCalledTimes(1)
-  })
-
-  it('treats a configured main model as configured even when the cached flag is unknown', async () => {
-    installBackend({ model: 'gpt-6-astra', provider: 'openai-codex' })
-    await signInExternally(false)
-
-    expect($desktopOnboarding.get().flow.status).toBe('confirming_model')
-    expect(setCalls()).toHaveLength(0)
-  })
-
-  it('dismissing the confirm card leaves the default untouched', async () => {
-    installBackend({ model: 'gpt-6-astra', provider: 'openai-codex' })
-    await signInExternally(true)
-
-    closeManualOnboarding()
-
-    expect($desktopOnboarding.get().flow.status).toBe('idle')
-    expect(setCalls()).toHaveLength(0)
-  })
-
-  it('picking another model on the card only writes on Begin', async () => {
-    installBackend({ model: 'gpt-6-astra', provider: 'openai-codex' })
-    await signInExternally(true)
-
-    await setOnboardingModel('claude-opus-5', 'anthropic', 'Anthropic')
-    expect(setCalls()).toHaveLength(0)
-
-    await confirmOnboardingModel({ requestGateway: gateway })
-    expect(setCalls()).toHaveLength(1)
-    expect(setCalls()[0]?.body).toMatchObject({ provider: 'anthropic', model: 'claude-opus-5' })
-  })
-
-  it('a true first run (nothing configured) still pre-persists before the card', async () => {
-    installBackend({ model: '', provider: '' })
-    await signInExternally(false)
-
-    expect($desktopOnboarding.get().flow.status).toBe('confirming_model')
-    expect(setCalls()).toHaveLength(1)
-    expect(setCalls()[0]?.body).toMatchObject({ scope: 'main', provider: 'anthropic', model })
-
-    const flow = $desktopOnboarding.get().flow
-    expect(flow.status === 'confirming_model' && flow.deferPersist).toBeFalsy()
-  })
-
-  it('defers a local/custom endpoint on a configured install until Begin', async () => {
-    installBackend({ model: 'gpt-6-astra', provider: 'openai-codex' })
-
-    const probeApi = window.hermesDesktop.api
-    installApiMock(async (req: { path: string }) => {
-      if (req.path.startsWith('/api/providers/validate')) {
-        return { ok: true, reachable: true, models: ['local-m'], resolved_base_url: 'http://localhost:1234/v1' }
-      }
-
-      return probeApi(req as never)
-    })
-
-    $desktopOnboarding.set(baseState({ configured: true, requested: true }))
-    const result = await saveOnboardingLocalEndpoint('http://localhost:1234', 'k', onboardingContext(gateway))
-
-    expect(result.ok).toBe(true)
-    expect($desktopOnboarding.get().flow.status).toBe('confirming_model')
-    expect(setCalls()).toHaveLength(0)
   })
 })

@@ -50,9 +50,6 @@ HERMES_OVERLAYS: dict[str, HermesOverlay] = {
                                    base_url_override="https://api.minimax.io/anthropic"),
     "minimax-cn": HermesOverlay(transport="anthropic_messages", base_url_env_var="MINIMAX_CN_BASE_URL"),
     "deepseek": HermesOverlay(base_url_env_var="DEEPSEEK_BASE_URL"),
-    # models.dev lists commandcode with CMD_API_KEY; Hermes' plugin profile reads COMMANDCODE_API_KEY.
-    "commandcode": HermesOverlay(extra_env_vars=("COMMANDCODE_API_KEY",), base_url_override="https://api.commandcode.ai/provider/v1",
-                                 base_url_env_var="COMMANDCODE_BASE_URL"),
     "alibaba": HermesOverlay(base_url_env_var="DASHSCOPE_BASE_URL"),
     "alibaba-coding-plan": HermesOverlay(base_url_env_var="ALIBABA_CODING_PLAN_BASE_URL"),
     "vercel": HermesOverlay(is_aggregator=True),
@@ -140,6 +137,9 @@ _ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "custom": ("ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp"),
 }
 ALIASES: dict[str, str] = {alias: canon for canon, aliases in _ALIAS_GROUPS.items() for alias in aliases}
+# Legacy typed names that alias a provider other than the one whose host they name: ``openai``
+# still selects OpenRouter when typed, but a URL inferred as ``openai`` is api.openai.com.
+_HOST_IDENTITY_ALIAS_EXCEPTIONS = frozenset({"openai"})
 
 
 # -- Display labels for providers not in the models.dev catalog ---------------
@@ -221,6 +221,15 @@ def normalize_provider(name: str, overlay_profiles: Optional[list] = None) -> st
         return ALIASES[key]
     prof = None if _is_static_canonical(key) else _overlay_profile(key, overlay_profiles)
     return _profile_overlay_key(prof) if prof is not None else key
+
+
+def normalize_host_provider(name: str) -> str:
+    """Canonical id for a provider *inferred from an endpoint host* (``_infer_provider_from_url``).
+
+    Like :func:`normalize_provider`, except a legacy alias naming another provider's host keeps
+    its own identity, so api.openai.com never reads as OpenRouter's endpoint."""
+    key = name.strip().lower()
+    return key if key in _HOST_IDENTITY_ALIAS_EXCEPTIONS else normalize_provider(key)
 
 
 def _get_overlay(canonical: str) -> tuple[Optional[HermesOverlay], str]:
@@ -351,15 +360,11 @@ def get_label(provider_id: str) -> str:
 
 
 def is_aggregator(provider: str) -> bool:
-    """Return True when the provider is a multi-model aggregator.
-
-    Never touches the network: the flag comes from ``HERMES_OVERLAYS`` (models.dev carries no
-    aggregator field), so a cold models.dev cache must not turn this predicate into a blocking
-    foreground fetch on read paths such as the picker payload (``_strip_aggregator_overlaps``)."""
+    """Return True when the provider is a multi-model aggregator."""
     provider_norm = normalize_provider(provider or "")
     if provider_norm.startswith("custom:"):
         return True
-    pdef = get_provider(provider_norm, allow_network=False)
+    pdef = get_provider(provider_norm)
     return pdef.is_aggregator if pdef else False
 
 

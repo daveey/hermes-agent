@@ -12,8 +12,10 @@ import time
 
 import pytest
 
-from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, settled_receipt, websocket
+from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
+from tests.process_scan import children_matching
 from tests.waiting import async_wait_until
+from tests.fixtures.child_env import hermes_child_env
 
 
 class Model(BaseHTTPRequestHandler):
@@ -81,58 +83,6 @@ for line in sys.stdin:
 '''
 
 
-def _background_exited(pid):
-    import psutil
-
-    # Existence checks cannot reserve a process: it may be reaped during status().
-    try:
-        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess:
-        return True
-
-
-def _child_commands(owner):
-    import psutil
-
-    snapshot = []
-    for child in owner.children():
-        try:
-            snapshot.append((child, child.cmdline()))
-        except psutil.NoSuchProcess:
-            # Enumeration does not pin children: unrelated helpers may exit or be
-            # reaped before argv is read. ZombieProcess is a NoSuchProcess too.
-            continue
-    return snapshot
-
-
-@pytest.mark.parametrize('failure', ['ZombieProcess', 'NoSuchProcess'])
-def test_child_commands_tolerates_retired_sibling(failure):
-    import psutil
-    from unittest.mock import Mock
-
-    retired = Mock()
-    retired.cmdline.side_effect = getattr(psutil, failure)(123)
-    worker = Mock()
-    worker.cmdline.return_value = ['python', '-m', 'agent.managed_worker']
-    owner = Mock()
-    owner.children.return_value = [retired, worker]
-
-    assert _child_commands(owner) == [(worker, worker.cmdline.return_value)]
-    worker.cmdline.assert_called_once_with()
-
-
-def test_child_commands_does_not_hide_permission_errors():
-    import psutil
-    from unittest.mock import Mock
-
-    child = Mock()
-    child.cmdline.side_effect = psutil.AccessDenied(123)
-    owner = Mock()
-    owner.children.return_value = [child]
-    with pytest.raises(psutil.AccessDenied):
-        _child_commands(owner)
-
-
 def _model_saw_tool(request, name):
     """Direct definition or the tool_search deferred catalog (bridge description lists names)."""
     return any(name in json.dumps(t) for t in request.get('tools') or [])
@@ -177,7 +127,7 @@ def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path
         config['mcp_servers'] = {'owned': {'command': sys.executable, 'args': [str(home / 'peer.py')]}}
         config['platform_toolsets']['cli'] = ['terminal', 'owned']
     (home / 'config.yaml').write_text(json.dumps(config))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     audit = tmp_path / 'sqlite-opens.jsonl'
     site = tmp_path / 'audit-site'
     site.mkdir()
@@ -237,9 +187,8 @@ def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path
             assert await asyncio.to_thread(peer.blocked.wait, 240), (home / 'restart.log').read_text()
             workers = query('SELECT execution_id,status FROM worker_executions WHERE session_id=?', (sid,))
             assert len(workers) == 1, workers
-            child_commands = _child_commands(psutil.Process(owner.pid))
-            children = [p for p, argv in child_commands if argv[-2:] == ['-m', 'agent.managed_worker']]
-            assert len(children) == 1, [(p.pid, argv) for p, argv in child_commands]
+            children = children_matching(owner.pid, lambda p: p.cmdline()[-2:] == ['-m', 'agent.managed_worker'])
+            assert len(children) == 1, [p.pid for p in psutil.Process(owner.pid).children()]
             pid = children[0].pid
             opened = [json.loads(line) for line in audit.read_text().splitlines()]
             # Positive control: the witness hook is live in the owner, so worker silence is real.
@@ -272,7 +221,7 @@ def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path
             assert 'MANAGED_TOOL_DONE' in json.dumps(history), restored
             # The committed receipt keeps the worker's spend (what `-z --usage-file` reads).
             [(admission,)] = query('SELECT admission_id FROM session_admissions WHERE request_id=?', ('managed-input',))
-            receipt = (await settled_receipt(ws, sid, admission))['result']
+            receipt = (await rpc(ws, 'prompt.receipt', session_id=sid, admission_id=admission, include_result=True))['result']
             assert receipt['usage']['total_tokens'] == 15 * len(peer.requests), receipt
             assert receipt['result']['model'] == 'managed-model' and receipt['result']['api_calls'] == len(peer.requests), receipt
             replay = await rpc(ws, 'session.events.since', session_id=sid,
@@ -301,7 +250,8 @@ def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path
             # The next admission's worker adopts it from the profile checkpoint (process_manage).
             assert started['pid'] in [e['pid'] for e in json.loads((home / 'processes.json').read_text())]
             gate.touch()
-            await async_wait_until(lambda: _background_exited(background.pid),
+            await async_wait_until(lambda: not psutil.pid_exists(background.pid)
+                                   or psutil.Process(background.pid).status() == psutil.STATUS_ZOMBIE,
                                    timeout=10, interval=.05, what='background process exited')
         else:
             assert any(role == 'tool' and 'MANAGED_TOOL_EFFECT' in content for role, content in rows), rows

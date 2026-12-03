@@ -1,12 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const readText = vi.hoisted(() => vi.fn())
-
-vi.mock('@/lib/desktop-fs', async importOriginal => ({
-  ...(await importOriginal<object>()),
-  readDesktopFileText: readText
-}))
-
 import {
   collectThemeBridge,
   directiveFrameHeight,
@@ -14,11 +7,8 @@ import {
   frameSizeFromMessage,
   INTENT_THROTTLE_MS,
   intentAckMessage,
-  intentRejectNotice,
   intentScript,
   MAX_INTENT_LENGTH,
-  nextFrameHeight,
-  readInlineDoc,
   themePrelude,
   withInlineChrome
 } from './inline-preview-directive'
@@ -34,56 +24,7 @@ describe('directiveFrameHeight', () => {
   it('clamps an explicit height to the sane band', () => {
     expect(directiveFrameHeight('50')).toBe(120)
     expect(directiveFrameHeight('480')).toBe(480)
-    expect(directiveFrameHeight('99999')).toBe(16000)
-  })
-})
-
-describe('readInlineDoc', () => {
-  afterEach(() => readText.mockReset())
-
-  it('asks for the WHOLE file and returns it', async () => {
-    const big = '<html><body>' + 'x'.repeat(700 * 1024) + '<h2>Section C</h2></body></html>'
-    readText.mockResolvedValue({ byteSize: big.length, path: '/b.html', text: big, truncated: false })
-
-    await expect(readInlineDoc('/b.html')).resolves.toBe(big)
-    expect(readText).toHaveBeenCalledWith('/b.html', { full: true })
-  })
-
-  it('never frames a truncated document (older shell ignored `full`)', async () => {
-    readText.mockResolvedValue({ byteSize: 700 * 1024, path: '/b.html', text: '<img src="data:image/png;base64,iVBOR', truncated: true })
-
-    await expect(readInlineDoc('/b.html')).resolves.toBeNull()
-  })
-
-  it('falls back on read errors and binary files', async () => {
-    readText.mockResolvedValue({ error: 'too-large', message: 'File too large' })
-    await expect(readInlineDoc('/b.html')).resolves.toBeNull()
-    readText.mockResolvedValue({ binary: true, byteSize: 4, path: '/b.html', text: 'abcd' })
-    await expect(readInlineDoc('/b.html')).resolves.toBeNull()
-  })
-})
-
-describe('nextFrameHeight', () => {
-  it('follows real content growth and shrink', () => {
-    expect(nextFrameHeight(280, 4800, 0)).toEqual({ height: 4800, grow: 4520 })
-    expect(nextFrameHeight(4800, 5200, 4520)).toEqual({ height: 5200, grow: 400 })
-    expect(nextFrameHeight(5200, 900, 400)).toEqual({ height: 900, grow: 0 })
-  })
-
-  it('ignores rounding churn', () => {
-    expect(nextFrameHeight(500, 503, 0)).toEqual({ height: 500, grow: 0 })
-  })
-
-  it('stops a viewport-coupled page (100vh + margin) from growing forever', () => {
-    let height = 280
-    let grow = 0
-
-    // The page always answers "frame + 16 px".
-    for (let i = 0; i < 50; i++) {
-      ;({ height, grow } = nextFrameHeight(height, height + 16, grow))
-    }
-
-    expect(height).toBe(296)
+    expect(directiveFrameHeight('99999')).toBe(1200)
   })
 })
 
@@ -182,9 +123,7 @@ describe('frameSizeFromMessage', () => {
   it('accepts our message with our token, height clamped', () => {
     expect(frameSizeFromMessage(msg(), 'tok')).toEqual({ height: 500 })
     expect(frameSizeFromMessage(msg({ height: 12 }), 'tok')?.height).toBe(120)
-    // A tall board keeps its full height (the old 1200 px cap hid everything below section one).
-    expect(frameSizeFromMessage(msg({ height: 5000 }), 'tok')?.height).toBe(5000)
-    expect(frameSizeFromMessage(msg({ height: 99999 }), 'tok')?.height).toBe(16000)
+    expect(frameSizeFromMessage(msg({ height: 5000 }), 'tok')?.height).toBe(1200)
     expect(frameSizeFromMessage(msg({ height: 500.7 }), 'tok')?.height).toBe(501)
   })
 
@@ -329,27 +268,5 @@ describe('intentScript', () => {
     await expect(send('   ')).resolves.toEqual({ error: 'invalid', ok: false })
     expect(posted).toHaveLength(0)
     expect(win.hermes?.maxLength).toBe(MAX_INTENT_LENGTH)
-  })
-})
-
-// desktop-13785ebc41: a rating page sent every rating in one over-length
-// intent and ignored the refusal, so the user saw nothing while all of it was
-// lost. A refusal must reach the user, not only the page.
-describe('intentRejectNotice', () => {
-  it('names an over-length refusal for the user', () => {
-    const notice = intentRejectNotice({ error: 'too_long', maxLength: MAX_INTENT_LENGTH, ok: false })
-
-    expect(notice).toContain('not sent')
-    expect(notice).toContain(String(MAX_INTENT_LENGTH))
-  })
-
-  it('names invalid and undelivered refusals', () => {
-    expect(intentRejectNotice({ error: 'invalid', ok: false })).toContain('not sent')
-    expect(intentRejectNotice({ error: 'undelivered', ok: false })).toContain('not sent')
-  })
-
-  it('stays quiet for accepted and throttled intents (a good widget retries those)', () => {
-    expect(intentRejectNotice({ ok: true })).toBeNull()
-    expect(intentRejectNotice({ error: 'throttled', ok: false, retryAfterMs: 400 })).toBeNull()
   })
 })

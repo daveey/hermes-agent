@@ -5,19 +5,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 import psutil
 import pytest
 
 from hermes_cli.windows_ssh_runtime import process_state
-
-
-def _cmdline(pid):
-    try:
-        return psutil.Process(pid).cmdline()
-    except psutil.Error:
-        return []
+from tests.waiting import wait_until
 
 
 @pytest.mark.platforms("posix")
@@ -33,13 +26,9 @@ def test_isolated_bootstrap_is_owned_without_accepting_foreign_source(tmp_path):
     env = {"PATH": os.defpath, "HOME": str(tmp_path)}
     child = subprocess.Popen([sys.executable, "-I", "-c", source, "serve", "--isolated", "--ssh-owner-nonce", nonce], env=env)
     try:
-        # Between fork and exec the child's cmdline is empty/unreadable; wait
-        # (event-style poll, generous deadline) until the exec'd argv is visible.
-        deadline = time.monotonic() + 60
-        while nonce not in " ".join(_cmdline(child.pid)):
-            assert time.monotonic() < deadline, "child argv never became visible"
-            assert child.poll() is None, "child exited early"
-            time.sleep(0.02)
+        # Popen can return inside the exec window, where /proc/<pid>/cmdline still reads empty and
+        # process_state rightly answers "argv-unavailable"; probe once the new image is in place.
+        wait_until(lambda: "--ssh-owner-nonce" in psutil.Process(child.pid).cmdline(), what="the child's exec")
         created = int(psutil.Process(child.pid).create_time() * 1_000_000_000)
         launcher = str(tmp_path / "hermes.exe")
         state = process_state(child.pid, created, launcher, nonce)

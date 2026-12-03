@@ -5,7 +5,6 @@ import { splitLeadingAttachmentRefs } from '@/components/assistant-ui/reference-
 import { extractImageRefs } from '@/lib/embedded-images'
 import { parseErrorSurface } from '@/lib/error-surface'
 import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
-import { isSessionBusyRefusal } from '@/lib/session-busy-refusal'
 import { isTodoToolName } from '@/lib/todos'
 import type { MessageReaction, SessionMessage } from '@/types/hermes'
 
@@ -18,6 +17,7 @@ import {
   renderMediaTags,
   textPart
 } from './parts'
+import { parsePluginCard } from './plugin-card'
 import {
   applyStoredToolResult,
   applyStoredToolResultToParts,
@@ -184,15 +184,11 @@ const NOTICE_DISPLAY_KINDS = [
   'personality_switch',
   // Hermes closing a failed turn, not the model speaking.
   'failed_turn',
-  // [daveey] A client's Stop ended the turn ("Stopped by redde").
-  'turn_stopped',
-  // [daveey] A kanban result persisted into a chat no backend had loaded.
-  'kanban_notice',
-  // [daveey] A slash-command /loop tick's expanded prompt (hermes_cli/loops.py loop_tick_display).
-  'loop_tick',
   // A safety-refused turn retained for display: the user's own message, shown
   // greyed with a notice. Rendered through the system path, never a user bubble.
-  'content_refused'
+  'content_refused',
+  // A plugin's card (`ctx.post_card`): a note no one typed, rendered by the plugin.
+  'plugin_card'
 ] as const
 
 // agent/turn_failure_copy.py::CONTENT_REFUSED_DISPLAY_KIND. The retained turn
@@ -230,20 +226,9 @@ function isPainted(message: SessionMessage): boolean {
 // kept on its boundary row so a reopened session shows it after the live frame is gone.
 function failedTurnError(
   metadata: SessionMessage['display_metadata']
-): null | Pick<ChatMessage, 'error' | 'errorSurface' | 'refusedSend'> {
+): null | Pick<ChatMessage, 'error' | 'errorSurface'> {
   const parsed = parseDisplayMetadata(metadata)
-  const parsedSurface = parseErrorSurface(parsed?.error_surface)
-
-  // A busy-chat refusal never processed the user's message: the composer offers it back
-  // (store/refused-sends.ts). A row naming only its `failure_reason` still gets its card.
-  const refused = isSessionBusyRefusal({
-    error: parsed?.error,
-    failureReason: parsed?.failure_reason,
-    surfaceCode: parsedSurface?.code
-  })
-
-  const errorSurface =
-    parsedSurface ?? (refused ? { layer: 'gateway' as const, code: 'session_busy', retryable: true } : null)
+  const errorSurface = parseErrorSurface(parsed?.error_surface)
 
   if (!errorSurface) {
     return null
@@ -251,7 +236,32 @@ function failedTurnError(
 
   const error = typeof parsed?.error === 'string' && parsed.error.trim() ? parsed.error : errorSurface.code
 
-  return { error, errorSurface, ...(refused ? { refusedSend: true } : {}) }
+  return { error, errorSurface }
+}
+
+function appendFailedTurnCard(result: ChatMessage[], message: SessionMessage, index: number, rowId?: number): boolean {
+  const failure = message.display_kind === 'failed_turn' ? failedTurnError(message.display_metadata) : null
+
+  if (!failure) {
+    return false
+  }
+
+  // The free-limit card already explains why this prompt stopped and offers the
+  // resend. It represents the durable boundary itself, not an extra zero-row
+  // card followed by a contradictory generic "send it again" notice.
+  const replacesNotice = failure.errorSurface?.code === 'free_plan_limit'
+  result.push({
+    id: `${message.timestamp || Date.now()}-${index}-failed-turn-error`,
+    role: 'assistant',
+    parts: [],
+    pending: false,
+    serverRowSpan: replacesNotice ? 1 : 0,
+    ...(replacesNotice && rowId !== undefined ? { rowId } : {}),
+    ...failure,
+    ...(message.timestamp ? { timestamp: message.timestamp } : {})
+  })
+
+  return replacesNotice
 }
 
 // agent/turn_failure_copy.py::CONTENT_REFUSED_NOTICE, stored under
@@ -296,8 +306,24 @@ function timelineDisplayText(metadata: SessionMessage['display_metadata']): stri
   return typeof text === 'string' && text.trim() ? text : undefined
 }
 
+function promptSubmission(message: SessionMessage): Pick<ChatMessage, 'submissionId'> {
+  const id = message.role === 'user' ? parseDisplayMetadata(message.display_metadata)?.submission_id : undefined
+
+  return typeof id === 'string' && id ? { submissionId: id } : {}
+}
+
 function messageInterrupted(metadata: SessionMessage['display_metadata']): boolean {
   return parseDisplayMetadata(metadata)?.interrupted === true
+}
+
+function pluginCardField(message: SessionMessage): Pick<ChatMessage, 'pluginCard'> {
+  if (message.display_kind !== 'plugin_card') {
+    return {}
+  }
+
+  const pluginCard = parsePluginCard(parseDisplayMetadata(message.display_metadata)?.plugin_card)
+
+  return pluginCard ? { pluginCard } : {}
 }
 
 /** An assistant row read into the tool bubble before it. A reply stopped after a
@@ -314,13 +340,6 @@ function foldIntoToolBubble(
   if (messageInterrupted(message.display_metadata)) {
     bubble.interrupted = true
   }
-}
-
-// [daveey] A blocked-card notice the backend marked outdated once the card left `blocked` (session-outcome contract).
-function staleNoticeFields(message: SessionMessage): { staleNotice?: true } {
-  return message.display_kind === 'kanban_notice' && parseDisplayMetadata(message.display_metadata)?.stale === true
-    ? { staleNotice: true }
-    : {}
 }
 
 function messageReactions(metadata: SessionMessage['display_metadata']): MessageReaction[] {
@@ -382,18 +401,6 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
     return 'personality changed'
   }
 
-  if (message.display_kind === 'turn_stopped') {
-    return timelineDisplayText(message.display_metadata) ?? 'turn stopped'
-  }
-
-  if (message.display_kind === 'kanban_notice') {
-    return timelineDisplayText(message.display_metadata) ?? content
-  }
-
-  if (message.display_kind === 'loop_tick') {
-    return timelineDisplayText(message.display_metadata) ?? '↻ /loop'
-  }
-
   if (message.display_kind === 'async_delegation_complete') {
     const count = timelineTaskCount(message.display_metadata)
 
@@ -407,6 +414,11 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
 
   if (message.display_kind === 'process_complete') {
     return timelineDisplayText(message.display_metadata) ?? 'background process finished'
+  }
+
+  if (message.display_kind === 'plugin_card') {
+    // The row's content is the model's factual line; people read the card's own text.
+    return timelineDisplayText(message.display_metadata) ?? content
   }
 
   return content
@@ -473,6 +485,52 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     return timestamps.length ? Math.min(...timestamps) : undefined
   }
 
+  // A stopped mark says the reply ended there. When the same reply goes on with no visible
+  // row between (a host plugin paused the turn to apply a grant and continued it with a hidden
+  // prompt), it was not stopped for the reader: the mark comes off. A visible user or system
+  // row (the user writing next, the "resumed interrupted turn" notice) keeps it.
+  let stoppedBubble: ChatMessage | null = null
+
+  /** `bubble` takes output that continues the reply, so a stopped bubble before it did not end there. */
+  const wentOn = (bubble: ChatMessage) => {
+    if (stoppedBubble) {
+      delete stoppedBubble.interrupted
+    }
+
+    stoppedBubble = bubble.interrupted ? bubble : null
+  }
+
+  /** A row drawn on its own: assistant output goes on with the reply, anything else stands between. */
+  const drawnRow = (bubble: ChatMessage) => {
+    if (bubble.role === 'assistant') {
+      wentOn(bubble)
+    } else {
+      stoppedBubble = null
+    }
+  }
+
+  /** A row that draws nothing stands between only when the reader would have seen it. */
+  const emptyRow = (message: SessionMessage) => {
+    if (message.display_kind !== 'hidden') {
+      stoppedBubble = null
+    }
+  }
+
+  /** The row goes on with the tool bubble; a stopped reply folded in brings its own mark. */
+  const foldContinuing = (
+    bubble: ChatMessage,
+    message: SessionMessage,
+    parts: ChatMessagePart[],
+    durableComplete: boolean | undefined
+  ) => {
+    wentOn(bubble)
+    foldIntoToolBubble(bubble, message, parts, durableComplete)
+
+    if (bubble.interrupted) {
+      stoppedBubble = bubble
+    }
+  }
+
   const appendPartsToActiveAssistant = (parts: ChatMessagePart[], timestamp?: number): boolean => {
     if (activeAssistantIndex === null) {
       return false
@@ -486,6 +544,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       return false
     }
 
+    wentOn(active)
     active.parts = [...active.parts, ...parts]
     active.durableComplete = false
     active.timestamp = earliestTimestamp(active.timestamp, timestamp, ...parts.map(part => part.timestamp))
@@ -509,6 +568,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         timestamp: pendingToolTimestamp
       })
       activeAssistantIndex = result.length - 1
+      wentOn(result[activeAssistantIndex])
     }
 
     clearPendingTools()
@@ -527,6 +587,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     if (bubble?.role === 'assistant') {
       bubble.interrupted = true
+      stoppedBubble = bubble
     }
   }
 
@@ -657,6 +718,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       } else {
         flushPendingTools(index)
         activeAssistantIndex = null
+        emptyRow(message)
       }
 
       return
@@ -696,7 +758,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       const activeHasToolCall = Boolean(activeAssistant?.parts.some(part => part.type === 'tool-call'))
 
       if (activeAssistant && (currentHasToolCall || activeHasToolCall)) {
-        foldIntoToolBubble(activeAssistant, message, parts, durableComplete)
+        foldContinuing(activeAssistant, message, parts, durableComplete)
         activeAssistant.timestamp = earliestTimestamp(
           activeAssistant.timestamp,
           message.timestamp,
@@ -710,19 +772,11 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       flushPendingTools(index)
     }
 
-    const failure = message.display_kind === 'failed_turn' ? failedTurnError(message.display_metadata) : null
+    if (appendFailedTurnCard(result, message, index, rowId)) {
+      activeAssistantIndex = null
+      emptyRow(message)
 
-    if (failure) {
-      // Stands for no backend row of its own; the boundary row below counts itself.
-      result.push({
-        id: `${message.timestamp || Date.now()}-${index}-failed-turn-error`,
-        role: 'assistant',
-        parts: [],
-        pending: false,
-        serverRowSpan: 0,
-        ...failure,
-        ...(message.timestamp ? { timestamp: message.timestamp } : {})
-      })
+      return
     }
 
     const reactions = messageReactions(message.display_metadata)
@@ -741,9 +795,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         ? { asyncResult: asyncResultBody(displayContentForMessage(message.role, message.content || content)) }
         : {}),
       ...(message.display_kind === 'process_complete' ? { asyncResultKind: 'process' as const } : {}),
-      ...staleNoticeFields(message),
+      ...pluginCardField(message),
       timestamp: earliestTimestamp(message.timestamp, ...parts.map(part => part.timestamp)),
       ...(rowId !== undefined ? { rowId } : {}),
+      ...promptSubmission(message),
       ...(pendingAbsorbedRows > 0 ? { serverRowSpan: pendingAbsorbedRows + 1 } : {}),
       ...(reactions.length ? { reactions } : {}),
       ...(message.role === 'assistant' && messageInterrupted(message.display_metadata) ? { interrupted: true } : {}),
@@ -752,6 +807,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     })
 
     activeAssistantIndex = message.role === 'assistant' ? result.length - 1 : null
+    drawnRow(result[result.length - 1])
   })
   flushPendingTools(messages.length)
 

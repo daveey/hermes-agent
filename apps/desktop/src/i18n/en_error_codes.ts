@@ -101,14 +101,6 @@ export const enErrorCodes: ThreadCopy['errorCodes'] = {
     title: "Hermes couldn't finish this step",
     body: 'Something went wrong handling the reply. Retry; if it happens again, send diagnostics from the details.'
   },
-  session_turn_lease_lost: {
-    title: 'Hermes stopped this reply',
-    body: 'Another Hermes process took over this chat while the reply was running, so Hermes stopped it to protect the transcript. Work done before the stop is kept. Retry to run it again.'
-  },
-  core_update_forced_stop: {
-    title: 'Stopped for a forced Hermes update',
-    body: 'A forced update stopped this reply, and it does not continue on its own. Work done before the stop is kept. Send your message again to continue.'
-  },
   SESSION_OWNER_BUSY: {
     title: 'Hermes is busy in this chat',
     body: 'Another turn is running here and your message could not join its queue. Nothing was sent. Retry once that turn ends.'
@@ -135,10 +127,6 @@ export const enErrorCodes: ThreadCopy['errorCodes'] = {
     bodyNoRetry:
       'The local model server is turned off. Start it from the Hermes desktop app or `hermes model` in a terminal, or switch to another model.'
   },
-  route_refused: {
-    title: "This chat's model is unavailable",
-    body: "The model this chat is pinned to can't take requests right now, so your message was not sent. Choose another model, or resend once it is back."
-  },
   SESSION_OWNER_UNCONFIRMED: {
     title: 'Your message may already be queued',
     body: 'The gateway did not confirm your message in time. If it was queued, it runs once the earlier turn finishes or is resolved. Check the chat before sending it again.'
@@ -149,8 +137,8 @@ export const enErrorCodes: ThreadCopy['errorCodes'] = {
       `Hermes couldn't connect to ${provider} for this chat. Retry; if it keeps failing, check the provider in Settings.`
   },
   SESSION_NOT_OWNED: {
-    title: 'This chat is open somewhere else',
-    body: 'This chat is open in another Hermes window or terminal. Take it over here, or start a new chat.'
+    title: 'Chat open somewhere else',
+    body: 'This chat is open in another Hermes window or terminal. Start a new chat here, or close it there first.'
   },
   disk_full: {
     title: 'Your disk is full',
@@ -188,6 +176,6 @@ export const enErrorCodes: ThreadCopy['errorCodes'] = {
   },
   usage_window: {
     title: 'Included usage used up',
-    body: "Your plan's included usage is used up until it resets. Add credits in /topup to keep going."
+    body: "Your plan's included usage is used up until it resets. Add credits in /billing topup to keep going."
   }
 }

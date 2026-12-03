@@ -25,9 +25,6 @@ beforeEach(() => {
 })
 
 vi.mock('@/hermes', () => ({
-  // Fork: onboarding scope capture reads the request connection/profile.
-  getApiRequestConnection: () => null,
-  getApiRequestProfile: () => null,
   getLatestSessionMessages: vi.fn(async () => ({ messages: [], session_id: 'session' })),
   getProfiles: vi.fn(async () => ({ profiles: [] })),
   getSession: vi.fn(),
@@ -98,11 +95,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       submission_id: expect.any(String),
       session_id: RECOVERED_SESSION_ID,
-      text: 'message after wake',
-      latency_trace: {
-        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-      }
+      text: 'message after wake'
     })
   })
 
@@ -156,11 +149,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       submission_id: expect.any(String),
       session_id: RECOVERED_SESSION_ID,
-      text: 'remote follow-up after reap',
-      latency_trace: {
-        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-      }
+      text: 'remote follow-up after reap'
     })
   })
 
@@ -579,11 +568,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(calls[2]?.params).toEqual({
       session_id: RECOVERED_SESSION_ID,
       submission_id: expect.any(String),
-      text: 'message during starved loop',
-      latency_trace: {
-        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-        root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-      }
+      text: 'message during starved loop'
     })
   })
 
@@ -707,11 +692,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
       {
         submission_id: expect.any(String),
         session_id: RECOVERED_SESSION_ID,
-        text: 'follow-up while the profile route is rebinding',
-        latency_trace: {
-          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-        }
+        text: 'follow-up while the profile route is rebinding'
       },
       1_800_000
     )
@@ -753,11 +734,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
       {
         submission_id: expect.any(String),
         session_id: RECOVERED_SESSION_ID,
-        text: 'stay in the routed profile session',
-        latency_trace: {
-          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-        }
+        text: 'stay in the routed profile session'
       },
       1_800_000
     )
@@ -790,15 +767,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(resumeStoredSession).not.toHaveBeenCalled()
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
-      {
-        submission_id: expect.any(String),
-        session_id: RECOVERED_SESSION_ID,
-        text: 'normal follow-up',
-        latency_trace: {
-          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-        }
-      },
+      { submission_id: expect.any(String), session_id: RECOVERED_SESSION_ID, text: 'normal follow-up' },
       1_800_000
     )
   })
@@ -855,15 +824,7 @@ describe('usePromptActions sleep/wake session recovery', () => {
     expect(await handle!.submitText('retry after recovery')).toBe(true)
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
-      {
-        submission_id: expect.any(String),
-        session_id: RECOVERED_SESSION_ID,
-        text: 'retry after recovery',
-        latency_trace: {
-          trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
-          root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/)
-        }
-      },
+      { submission_id: expect.any(String), session_id: RECOVERED_SESSION_ID, text: 'retry after recovery' },
       1_800_000
     )
   })

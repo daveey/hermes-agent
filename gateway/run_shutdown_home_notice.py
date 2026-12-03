@@ -119,11 +119,7 @@ class GatewayHomeShutdownNoticeMixin:
             if not home or not home.chat_id:
                 continue
             adapter = (self.adapters if profile is None else profile_adapters.get(profile) or {}).get(platform)
-            if adapter is None:
-                continue
-            # [daveey] re-read the served profile's own config.yaml: an opt-out written since boot silences this.
-            config_home = self._profile_config_home(profile)
-            if not self._notice_allowed(platform, "home channel", platform_cfg, profile_home=config_home):
+            if adapter is None or not self._notice_allowed(platform, "home channel", platform_cfg):
                 continue
             dedup_key = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
             if dedup_key in notified:

@@ -1,26 +1,18 @@
-import { publishOfflineSessions } from '@hermes/plugin-sdk'
-import { act, cleanup, render, renderHook } from '@testing-library/react'
+import { act, render, renderHook, waitFor } from '@testing-library/react'
 import { Suspense } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { DesktopConnectionsRegistry } from '@/global'
-import { getApiRequestConnection, type SessionInfo, setApiRequestConnection, type SidebarSessionsResponse } from '@/hermes'
-import hubSyncPlugin from '@/plugins/hub-sync/plugin'
-import { $connectionsRegistry } from '@/store/connection-registry-state'
+import type { SessionInfo, SidebarSessionsResponse } from '@/hermes'
+import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
 import { $cronJobs, setCronJobs } from '@/store/cron'
-import { setPrimaryGatewayConnectionId } from '@/store/gateway'
 import {
+  $gatewaySwitching,
   beginGatewaySwitch,
   endGatewaySwitch,
+  isCurrentGatewaySwitch,
   recoverActiveSourceAfterFailedGatewaySwitch,
   registerGatewaySwitchLifecycle
 } from '@/store/gateway-switch'
-import {
-  $offlineSessions,
-  _resetOfflineSessionsForTests,
-  mergeOfflineFallback,
-  offlineSessionsFromReplica
-} from '@/store/offline-sessions'
 import {
   $cronSessions,
   $messagingPlatformTotals,
@@ -43,10 +35,10 @@ import {
   setSessionsLoadError,
   setSessionsLoading
 } from '@/store/session'
-import { $blockedSessionIds, $mutedMigrationDone } from '@/store/session-blocked'
 
 import { deferred } from '../../../test/deferred'
 
+import { useBackgroundQueueDrain } from './use-background-queue-drain'
 import { useSessionListActions } from './use-session-list-actions'
 
 // Sidebar refresh hygiene: a content-identical refresh (turn complete,
@@ -87,10 +79,8 @@ const sidebar = (
 })
 
 const listSidebarSessions = vi.fn()
-const setSessionMutedRemote = vi.fn()
 const listAllProfileSessions = vi.fn()
 const getCronJobs = vi.fn()
-const getSession = vi.fn()
 const gatewayScope = vi.hoisted(() => ({ epoch: 0 }))
 
 interface Deferred<T> {
@@ -103,10 +93,8 @@ interface Deferred<T> {
 vi.mock('@/hermes', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getCronJobs: (...args: unknown[]) => getCronJobs(...args),
-  getSession: (...args: unknown[]) => getSession(...args),
   listAllProfileSessions: (...args: unknown[]) => listAllProfileSessions(...args),
-  listSidebarSessions: (...args: unknown[]) => listSidebarSessions(...args),
-  setSessionMutedRemote: (...args: unknown[]) => setSessionMutedRemote(...args)
+  listSidebarSessions: (...args: unknown[]) => listSidebarSessions(...args)
 }))
 
 vi.mock('@/store/gateway', async importOriginal => ({
@@ -134,9 +122,6 @@ vi.mock('@/store/session-states', async importActual => ({
 }))
 
 beforeEach(() => {
-  setSessionMutedRemote.mockReset()
-  setSessionMutedRemote.mockResolvedValue({ ok: true, muted: true })
-  getSession.mockReset()
   gatewayScope.epoch = 0
   settled.ids = []
   getCronJobs.mockReset()
@@ -201,271 +186,6 @@ describe('workspace-only sidebar refresh', () => {
       })
     }
   )
-})
-
-describe("this Mac's own chats while the window is on another gateway", () => {
-  afterEach(() => {
-    setApiRequestConnection(null)
-    _resetOfflineSessionsForTests()
-  })
-
-  // [daveey] Window on the hub: its list has none of this Mac's chats, so the sidebar painted them from the boot
-  // snapshot's stamp-less copies and a chat owning a live cron job lost its periodic stripe until relaunch.
-  it("lists the primary's recents too, so its stamped rows replace the boot copies", async () => {
-    setApiRequestConnection('hermes-hub')
-    listSidebarSessions.mockImplementation((req: { connectionId?: string }) =>
-      Promise.resolve(
-        req.connectionId === 'local'
-          ? sidebar({ sessions: [row('cron-chat', { cron_active: true, pinned: true })] })
-          : sidebar({ sessions: [row('h1', { connection_id: 'hermes-hub' })] })
-      )
-    )
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-
-    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
-    expect(listSidebarSessions.mock.calls[1][0]).toMatchObject({ connectionId: 'local' })
-    expect($sessions.get().find(s => s.id === 'cron-chat')).toMatchObject({ connection_id: 'local', cron_active: true })
-
-    const bootCopy = offlineSessionsFromReplica(
-      [{ activity: 5_000, gateway: 'macbook', id: 'cron-chat', key: 'default/cron-chat', local: true,
-        message_count: 4, profile: 'default', source: 'desktop', stale: false, synced_at: 9_000, title: 'Cron chat',
-        version: 1 }],
-      gateway => (gateway === 'macbook' ? 'local' : undefined),
-      9_000,
-      { includeLocal: true }
-    )
-
-    const painted = mergeOfflineFallback($sessions.get(), bootCopy).filter(s => s.id === 'cron-chat')
-
-    expect(painted).toHaveLength(1)
-    expect(painted[0]).toMatchObject({ cron_active: true })
-    expect(painted[0].offline_synced_at).toBeUndefined()
-  })
-
-  // [daveey] Switching the window to the hub re-homes its primary SOCKET there, so primaryGatewayConnectionId()
-  // named the hub, the window and "primary" matched and no local row was listed. Pinned local rows then survived
-  // only through the keep set as frozen copies (a stale `turn_live` from an ended turn kept a parked chat from
-  // painting its grey waiting stripe; audit 2026-10-30, 20261026_170127_f07c32). This Mac is the registry primary.
-  it("lists the registry primary's recents when the window's primary socket moved to the hub", async () => {
-    setApiRequestConnection('hermes-hub')
-    setPrimaryGatewayConnectionId('hermes-hub', 'remote')
-    $connectionsRegistry.set({
-      connections: [
-        { id: 'local', kind: 'local', label: 'This device' },
-        { id: 'hermes-hub', kind: 'ssh', label: 'Hub' }
-      ],
-      primary: 'local',
-      version: 1
-    } as DesktopConnectionsRegistry)
-    listSidebarSessions.mockImplementation((req: { connectionId?: string }) =>
-      Promise.resolve(
-        req.connectionId === 'local'
-          ? sidebar({ sessions: [row('parked-chat', { pinned: true })] })
-          : sidebar({ sessions: [row('h1', { connection_id: 'hermes-hub' })] })
-      )
-    )
-    $sessions.set([row('parked-chat', { connection_id: 'local', pinned: true, turn_live: true })])
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-
-    try {
-      await act(async () => {
-        await result.current.refreshSessions()
-      })
-
-      expect(listSidebarSessions).toHaveBeenCalledTimes(2)
-      // This device is observational here: an absent local backend is no reason to spawn one.
-      expect(listSidebarSessions.mock.calls[1][0]).toMatchObject({ connectionId: 'local', passive: true })
-      const parked = $sessions.get().find(s => s.id === 'parked-chat')
-      expect(parked).toMatchObject({ connection_id: 'local' })
-      expect(parked?.turn_live).toBeUndefined()
-    } finally {
-      setPrimaryGatewayConnectionId(null)
-      $connectionsRegistry.set(null)
-    }
-  })
-
-  it('asks once when the registry primary is the window connection', async () => {
-    setApiRequestConnection('hermes-hub')
-    setPrimaryGatewayConnectionId('hermes-hub', 'remote')
-    $connectionsRegistry.set({
-      connections: [{ id: 'hermes-hub', kind: 'ssh', label: 'Hub' }],
-      primary: 'hermes-hub',
-      version: 1
-    } as DesktopConnectionsRegistry)
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('h1', { connection_id: 'hermes-hub' })] }))
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-
-    try {
-      await act(async () => {
-        await result.current.refreshSessions()
-      })
-
-      expect(listSidebarSessions).toHaveBeenCalledTimes(1)
-    } finally {
-      setPrimaryGatewayConnectionId(null)
-      $connectionsRegistry.set(null)
-    }
-  })
-
-  it('keeps the hub page when the primary list fails', async () => {
-    setApiRequestConnection('hermes-hub')
-    listSidebarSessions.mockImplementation((req: { connectionId?: string }) =>
-      req.connectionId === 'local'
-        ? Promise.reject(new Error('ECONNREFUSED'))
-        : Promise.resolve(sidebar({ sessions: [row('h1', { connection_id: 'hermes-hub' })] }))
-    )
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-
-    expect($sessions.get().map(s => s.id)).toEqual(['h1'])
-  })
-
-  it('asks only once while the window is on the primary', async () => {
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a')] }))
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-
-    expect(listSidebarSessions).toHaveBeenCalledTimes(1)
-    expect(listSidebarSessions.mock.calls[0][0].connectionId).toBeUndefined()
-  })
-})
-
-it('refreshes a retained remote row outside the recency page on its own owner', async () => {
-  setSessions([row('old', { connection_id: 'remote', kanban_active: 2 })])
-  settled.ids = ['old']
-  listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('new')] }))
-  getSession.mockResolvedValue(row('old', { kanban_active: 16, kanban_observed_at: 123 }))
-  const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-  await act(async () => { await result.current.refreshSessions() })
-  expect(getSession).toHaveBeenCalledWith('old', { connectionId: 'remote', profile: 'default' })
-  expect($sessions.get().find(s => s.id === 'old')).toMatchObject({ kanban_active: 16, connection_id: 'remote' })
-})
-
-it('reads a legacy primary\'s retained row unpinned, never pinned to the "This device" entry', async () => {
-  // No connection_id and no registry-backed primary: the window's gateway is a
-  // legacy/env remote. Pinning 'local' would make Electron spawn a local backend.
-  setSessions([row('old', { kanban_active: 2 })])
-  settled.ids = ['old']
-  listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('new')] }))
-  getSession.mockResolvedValue(row('old', { kanban_active: 16, kanban_observed_at: 123 }))
-  const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-  await act(async () => { await result.current.refreshSessions() })
-  expect(getSession).toHaveBeenCalledWith('old', { connectionId: null, profile: 'default' })
-})
-
-describe('publishing retained task evidence without count changes', () => {
-  it.each(['legacy', 'error'])('publishes unknown after a %s read and clears it on recovery', async failure => {
-    const previous = row('old', { connection_id: 'remote', kanban_active: 16, kanban_observed_at: 123 })
-    setSessions([previous])
-    settled.ids = ['old']
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [] }))
-
-    if (failure === 'legacy') {
-      getSession.mockResolvedValue(row('old'))
-    } else {
-      getSession.mockRejectedValue(new Error('offline'))
-    }
-
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-    await act(async () => { await result.current.refreshSessions() })
-    expect($sessions.get()[0]).toMatchObject({ kanban_active: 16, kanban_observed_at: 123, kanban_unknown: true })
-
-    getSession.mockResolvedValue(row('old', { kanban_active: 16, kanban_observed_at: 456 }))
-    await act(async () => { await result.current.refreshSessions() })
-    expect($sessions.get()[0]).toMatchObject({ kanban_active: 16, kanban_observed_at: 456 })
-    expect($sessions.get()[0]?.kanban_unknown).toBeUndefined()
-
-    const snapshot = $sessions.get()
-    await act(async () => { await result.current.refreshSessions() })
-    expect($sessions.get()).toBe(snapshot)
-  })
-
-  it.each([
-    { kanban_observed_at: 456 },
-    { kanban_remote_stale: 1 },
-    { kanban_unknown: undefined }
-  ])('publishes evidence-only change %j', async change => {
-    const previous = row('old', {
-      connection_id: 'remote', kanban_active: 16, kanban_observed_at: 123,
-      ...(Object.hasOwn(change, 'kanban_unknown') ? { kanban_unknown: true } : {})
-    })
-
-    setSessions([previous])
-    settled.ids = ['old']
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [] }))
-    // Valid detail evidence must not itself be unknown.
-    getSession.mockResolvedValue({ ...previous, kanban_unknown: undefined, ...change })
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-    await act(async () => { await result.current.refreshSessions() })
-    expect($sessions.get()[0]).toMatchObject({ kanban_active: 16, ...change })
-    expect($sessions.get()[0]?.kanban_unknown).toBeUndefined()
-  })
-
-  it('publishes remote-stale-only list changes to every slice', async () => {
-    const previous = row('old', { kanban_active: 16, kanban_observed_at: 123 })
-    setSessions([previous])
-    setCronSessions([{ ...previous, source: 'cron' }])
-    setMessagingSessions([{ ...previous, source: 'telegram' }])
-    const incoming = { ...previous, kanban_remote_stale: 1 }
-    listSidebarSessions.mockResolvedValue(sidebar(
-      { sessions: [incoming] }, [{ ...incoming, source: 'cron' }], [{ ...incoming, source: 'telegram' }]
-    ))
-    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-    await act(async () => { await result.current.refreshSessions() })
-
-    for (const store of [$sessions, $cronSessions, $messagingSessions]) {
-      expect(store.get()[0]?.kanban_remote_stale).toBe(1)
-    }
-  })
-})
-
-it.each(['rename', 'remove', 'switch'])('guards retained task refresh against a concurrent %s', async change => {
-  setSessions([row('old', { connection_id: 'remote' })])
-  settled.ids = ['old']
-  listSidebarSessions.mockResolvedValue(sidebar({ sessions: [] }))
-  const pending = deferred<SessionInfo>()
-  getSession.mockReturnValue(pending.promise)
-  const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
-  let refreshing: Promise<void>
-  await act(async () => {
-    refreshing = result.current.refreshSessions()
-    await Promise.resolve()
-  })
-
-  if (change === 'remove') { setSessions([]) }
-
-  if (change === 'rename') { setSessions([row('old', { connection_id: 'remote', title: 'New title' })]) }
-
-  if (change === 'switch') {
-    gatewayScope.epoch++
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('fresh-page')] }))
-    getSession.mockResolvedValue(row('old', { kanban_active: 7, kanban_observed_at: 125 }))
-  }
-
-  await act(async () => {
-    pending.resolve(row('old', { kanban_active: 16, kanban_observed_at: 123 }))
-    await refreshing
-  })
-
-  if (change === 'remove') { expect($sessions.get()).toEqual([]) }
-
-  if (change === 'rename') { expect($sessions.get()[0]).toMatchObject({ title: 'New title', kanban_active: 16 }) }
-
-  if (change === 'switch') {
-    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
-    expect($sessions.get().find(s => s.id === 'fresh-page')).toBeDefined()
-    expect($sessions.get().find(s => s.id === 'old')).toMatchObject({ kanban_active: 7 })
-  }
 })
 
 // #67600: a cold-start read that fails must not render as "No sessions yet".
@@ -873,6 +593,132 @@ describe('refreshSessions identity + loading hygiene', () => {
     off()
     expect(loadingStates).toEqual([false, true, false])
   })
+
+  it('releases discovery and drains a queued prompt after a populated-list refresh supersedes boot', async () => {
+    const pending = deferred<SidebarSessionsResponse>()
+    listSidebarSessions.mockReturnValueOnce(pending.promise)
+    const submitText = vi.fn(async () => true)
+    const runtimeMap = { current: new Map([['queued-session', 'queued-runtime']]) }
+
+    const { result, unmount } = renderHook(() => {
+      useBackgroundQueueDrain({
+        enabled: true,
+        runtimeIdByStoredSessionIdRef: runtimeMap,
+        selectedStoredSessionId: 'foreground-session',
+        submitText
+      })
+
+      return useSessionListActions({ profileScope: 'default' })
+    })
+
+    try {
+      let boot!: Promise<void>
+
+      act(() => {
+        boot = result.current.refreshSessions()
+        enqueueQueuedPrompt('queued-session', { attachments: [], text: 'continue' })
+        // Another publisher (e.g. new-session creation) fills the cache while
+        // boot is pending. The next refresh does not raise its own spinner.
+        setSessions([row('queued-session')])
+      })
+
+      expect($sessionsLoading.get()).toBe(true)
+      expect(submitText).not.toHaveBeenCalled()
+      listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('queued-session')] }))
+
+      await act(async () => {
+        await result.current.refreshSessions()
+        pending.resolve(sidebar({ sessions: [row('queued-session')] }))
+        await boot
+      })
+
+      expect($sessionsLoading.get()).toBe(false)
+      await waitFor(() => expect(getQueuedPrompts('queued-session')).toHaveLength(0))
+      expect(submitText).toHaveBeenCalledExactlyOnceWith('continue', {
+        attachments: [],
+        fromQueue: true,
+        sessionId: 'queued-runtime',
+        storedSessionId: 'queued-session',
+        submission_id: expect.any(String)
+      })
+    } finally {
+      unmount()
+      $queuedPromptsBySession.set({})
+    }
+  })
+
+  it.each([
+    ['populated', 'resolve'],
+    ['populated', 'reject'],
+    ['empty', 'resolve'],
+    ['empty', 'reject']
+  ] as const)('keeps a newer switch barrier when an old %s refresh settles via %s', async (cache, outcome) => {
+    const pending = deferred<SidebarSessionsResponse>()
+    listSidebarSessions.mockReturnValueOnce(pending.promise)
+    setSessions(cache === 'populated' ? [row('outgoing')] : [])
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+    const refresh = result.current.refreshSessions().catch(() => undefined)
+
+    expect($sessionsLoading.get()).toBe(cache === 'empty')
+    const token = beginGatewaySwitch()
+
+    try {
+      // Settle before the new dial advances the epoch or starts its refresh:
+      // neither request identity nor activation epoch identifies this wipe.
+      expect($gatewaySwitching.get()).toBe(true)
+      expect($sessionsLoading.get()).toBe(true)
+      expect($sessions.get()).toEqual([])
+
+      await act(async () => {
+        if (outcome === 'resolve') {
+          pending.resolve(sidebar({ sessions: [row('outgoing')] }))
+        } else {
+          pending.reject(new Error('outgoing gateway disconnected'))
+        }
+
+        await refresh
+      })
+
+      expect($gatewaySwitching.get()).toBe(true)
+      expect($sessionsLoading.get()).toBe(true)
+    } finally {
+      endGatewaySwitch(token)
+    }
+  })
+
+  it.each(['empty', 'populated'] as const)(
+    'lets the switch-own %s-list refresh release discovery before the switch ends',
+    async cache => {
+      const pending = deferred<SidebarSessionsResponse>()
+      listSidebarSessions.mockReturnValueOnce(pending.promise)
+      const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+      const token = beginGatewaySwitch()
+
+      try {
+        // Another publisher can fill the wiped list before the switch's read.
+        if (cache === 'populated') {
+          setSessions([row('incoming')])
+        }
+
+        gatewayScope.epoch += 1
+        const refresh = result.current.refreshSessions(() => isCurrentGatewaySwitch(token))
+        expect($sessionsLoading.get()).toBe(true)
+
+        await act(async () => {
+          pending.resolve(sidebar({ sessions: [row('incoming')] }))
+          await refresh
+        })
+
+        expect($sessions.get().map(session => session.id)).toEqual(['incoming'])
+        expect($gatewaySwitching.get()).toBe(true)
+        expect($sessionsLoading.get()).toBe(false)
+        endGatewaySwitch(token)
+        expect($sessionsLoading.get()).toBe(false)
+      } finally {
+        endGatewaySwitch(token)
+      }
+    }
+  )
 
   it('does not let a superseded owner publish or release a newer switch loading barrier', async () => {
     const pending = deferred<SidebarSessionsResponse>()
@@ -1440,361 +1286,104 @@ describe('messaging profile scope', () => {
   })
 })
 
-const replicaTransport = vi.hoisted(() => ({ reachable: true, delayMs: 250 }))
-
-vi.mock('@/store/hub-sync', async importOriginal => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  connectionForHubGateway: (gateway: string) => (gateway === 'mini' ? 'conn-mini' : undefined),
-  hubGatewayForConnection: (id: string) => (id === 'conn-mini' ? 'mini' : 'primary'),
-  hubReplicaConnectionId: () => 'primary',
-  hubGet: async (path: string) => {
-    // Exercise asynchronous transport completion rather than synchronous mocks.
-    await new Promise(resolve => setTimeout(resolve, replicaTransport.delayMs))
-
-    return path === '/status'
-      ? replicaTransport.reachable
-        ? { gateway: 'mini' }
-        : null
-      : {
-          sessions: [
-            {
-              gateway: 'mini',
-              id: 'retained',
-              key: 'work/retained',
-              local: false,
-              stale: false,
-              synced_at: 9000,
-              version: 7,
-              profile: 'work',
-              title: 'Replica title',
-              message_count: 3,
-              source: 'desktop',
-              automated: false,
-              running: true
-            }
-          ]
-        }
-  }
-}))
-
-// Keep the real poller and freshness/publication path, not the SDK barrel's
-// unrelated app graph. Load the plugin during collection, before any test can
-// time out and resume a cold import inside the following test's React act().
-vi.mock('@hermes/plugin-sdk', async () => {
-  const actual = await import('@/sdk/hub-sync')
-  const { $sessions: rows } = await import('@/store/session')
-
-  return {
-    ...actual,
-    publishOfflineSessions: vi.fn(actual.publishOfflineSessions),
-    host: {
-      sessions: { rows },
-      state: { gateways: { get: () => [{ id: 'primary' }, { id: 'conn-mini' }], listen: () => () => {} } }
-    }
-  }
-})
-
-describe('actual hub poller + list refresh freshness', () => {
-  const disposers: Array<() => void> = []
-
-  beforeEach(() => {
-    _resetOfflineSessionsForTests()
-    replicaTransport.reachable = true
-    vi.mocked(publishOfflineSessions).mockClear()
-    vi.useFakeTimers()
-  })
-
-  // Vitest runs hooks even when a test times out; a suspended test's finally
-  // does not run until its awaited work settles (possibly in the next case).
-  afterEach(() => {
-    disposers.splice(0).forEach(dispose => dispose())
-    cleanup()
-    vi.useRealTimers()
-    _resetOfflineSessionsForTests()
-  })
-
-  it.each(['status', 'status-and-list', 'list', 'throw', 'flags'])(
-    'retained rows become offline after %s failure, then recover once',
-    async failure => {
-      const owner = row('retained', { connection_id: 'conn-mini', profile: 'work', is_active: true })
-      listSidebarSessions.mockResolvedValue(sidebar({ sessions: [owner] }))
-      const { result } = renderHook(() => useSessionListActions({ profileScope: 'all' }))
-      const effective = () => mergeOfflineFallback($sessions.get(), $offlineSessions.get())
-
-      await act(async () => {
-        await result.current.refreshSessions()
-      })
-      hubSyncPlugin.register({ onDispose: (fn: () => void) => disposers.push(fn) } as never)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(replicaTransport.delayMs)
-        await vi.waitFor(() => expect(publishOfflineSessions).toHaveBeenCalledTimes(1))
-      })
-      expect(effective()).toHaveLength(1)
-      expect(effective()[0].offline_cached).not.toBe(true)
-
-      replicaTransport.reachable = !failure.startsWith('status')
-
-      if (failure === 'throw') {
-        listSidebarSessions.mockRejectedValue(new Error('connection lost'))
-      } else if (failure === 'flags') {
-        listSidebarSessions.mockResolvedValue({
-          ...sidebar({ sessions: [] }),
-          profiles_failed: { work: { failed: true, retry: true } },
-          errors: [{ profile: 'work', error: 'failed' }]
-        })
-      } else {
-        listSidebarSessions.mockResolvedValue({
-          ...sidebar({ sessions: [] }),
-          errors: [{ profile: 'work', error: 'unreachable' }]
-        })
-      }
-
-      await act(async () => {
-        if (failure !== 'status') {
-          await result.current.refreshSessions().catch(() => undefined)
-        }
-
-        // One full replica reload plus cursor/read transport completion, all
-        // on the fake clock. waitFor confirms, rather than driving the clock
-        // through real-time polling intervals on a loaded runner.
-        await vi.advanceTimersByTimeAsync(30_000 + 2 * replicaTransport.delayMs)
-        await vi.waitFor(() => expect(effective()[0]?.offline_cached).toBe(true))
-      })
-      expect($sessions.get().map(s => s.id)).toEqual(['retained'])
-      expect(effective()).toHaveLength(1)
-      expect(effective()[0]).toMatchObject({
-        connection_id: 'conn-mini',
-        profile: 'work',
-        offline_cached: true,
-        is_active: false
-      })
-
-      replicaTransport.reachable = true
-      listSidebarSessions.mockResolvedValue(sidebar({ sessions: [{ ...owner, title: 'Recovered' }] }))
-      await act(async () => {
-        await result.current.refreshSessions()
-      })
-      // Recovery must win even before the next replica poll.
-      expect(effective()).toHaveLength(1)
-      expect(effective()[0]).toMatchObject({ title: 'Recovered', is_active: true })
-      expect(effective()[0].offline_cached).not.toBe(true)
-    }
-  )
-})
-
-// [daveey] A failed list leaves its owners stale (rows paint as cached copies: no stripe, no kanban badge) and only a
-// successful list repairs that. After a Desktop restart whose first list failed, nothing re-listed for 16 min.
-describe('re-lists while a failed list leaves owners stale', () => {
-  it('retries with backoff until a list succeeds, then stops', async () => {
-    const { _resetOfflineSessionsForTests, sessionOwnerIsFresh } = await import('@/store/offline-sessions')
-    _resetOfflineSessionsForTests()
-    vi.useFakeTimers()
-    const owner = row('mine', { connection_id: 'local' })
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [owner] }))
-    const { result, unmount } = renderHook(() => useSessionListActions({ profileScope: 'all' }))
-
-    try {
-      await act(async () => {
-        await result.current.refreshSessions()
-      })
-      listSidebarSessions.mockRejectedValue(new Error('Timed out connecting to Hermes backend'))
-      await act(async () => {
-        await result.current.refreshSessions().catch(() => undefined)
-      })
-      expect(sessionOwnerIsFresh('local', 'default')).toBe(false)
-      const callsAfterFailure = listSidebarSessions.mock.calls.length
-
-      // First retry at 15 s fails again; the next waits 30 s.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15_000)
-      })
-      expect(listSidebarSessions.mock.calls.length).toBe(callsAfterFailure + 1)
-      expect(sessionOwnerIsFresh('local', 'default')).toBe(false)
-
-      listSidebarSessions.mockResolvedValue(sidebar({ sessions: [owner] }))
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(29_000)
-      })
-      expect(listSidebarSessions.mock.calls.length).toBe(callsAfterFailure + 1)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000)
-      })
-      expect(listSidebarSessions.mock.calls.length).toBe(callsAfterFailure + 2)
-      expect(sessionOwnerIsFresh('local', 'default')).toBe(true)
-
-      // Fresh again: no more retries.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(120_000)
-      })
-      expect(listSidebarSessions.mock.calls.length).toBe(callsAfterFailure + 2)
-    } finally {
-      unmount()
-      vi.useRealTimers()
-      _resetOfflineSessionsForTests()
-    }
-  })
-
-  it.each(['all', 'default'])('does not retry an off-window probe owner; follows scope changes (%s)', async profileScope => {
-    const { recordSessionGatewayUnavailable, sessionOwnerIsFresh } = await import('@/store/offline-sessions')
-    vi.useFakeTimers()
-    const owner = row('remote', { connection_id: 'conn-mini' })
-    listSidebarSessions.mockImplementation(() => Promise.resolve(sidebar({
-      sessions: getApiRequestConnection() === 'conn-mini' ? [owner] : [row('mine', { connection_id: 'local' })]
-    })))
-    const { result, unmount } = renderHook(() => useSessionListActions({ profileScope }))
-
-    try {
-      await act(async () => { await result.current.refreshSessions() })
-      act(() => recordSessionGatewayUnavailable('conn-mini'))
-      const calls = listSidebarSessions.mock.calls.length
-      await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000) })
-      expect(listSidebarSessions.mock.calls.length).toBe(calls)
-      expect(sessionOwnerIsFresh('conn-mini', 'default')).toBe(false)
-      act(() => setApiRequestConnection('conn-mini'))
-      // Switching away cancels the pending recovery; switching back re-arms it.
-      await act(async () => { await vi.advanceTimersByTimeAsync(14_999) })
-      expect(listSidebarSessions.mock.calls.length).toBe(calls)
-      act(() => setApiRequestConnection(null))
-      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
-      expect(listSidebarSessions.mock.calls.length).toBe(calls)
-      act(() => setApiRequestConnection('conn-mini'))
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
-      expect(sessionOwnerIsFresh('conn-mini', 'default')).toBe(true)
-
-      if (profileScope === 'default') {
-        expect(sessionOwnerIsFresh('conn-mini', 'work')).toBe(false)
-      }
-
-      const recoveredCalls = listSidebarSessions.mock.calls.length
-      expect(recoveredCalls).toBeGreaterThan(calls)
-      await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000) })
-      expect(listSidebarSessions.mock.calls.length).toBe(recoveredCalls)
-    } finally {
-      unmount()
-      setApiRequestConnection(null)
-      vi.useRealTimers()
-      _resetOfflineSessionsForTests()
-    }
-  })
-
-  it('re-lists after probe failure with bounded backoff, failing closed until the owner answers', async () => {
-    const { recordSessionGatewayUnavailable, sessionOwnerIsFresh, staleSessionOwners } = await import('@/store/offline-sessions')
-    _resetOfflineSessionsForTests()
-    vi.useFakeTimers()
-    setApiRequestConnection('conn-mini')
-    const owner = row('remote', { connection_id: 'conn-mini', outcome: { kind: 'done' } })
-    const local = row('mine', { connection_id: 'local' })
-    let failing = false
-    listSidebarSessions.mockImplementation(({ connectionId }: { connectionId?: string }) => {
-      if (connectionId === 'local') { return Promise.resolve(sidebar({ sessions: [local] })) }
-
-      return failing ? Promise.reject(new Error('unreachable')) : Promise.resolve(sidebar({ sessions: [owner] }))
-    })
-
-    const remoteCalls = () => listSidebarSessions.mock.calls.filter((args: unknown[]) =>
-      (args[0] as { connectionId?: string }).connectionId === undefined).length
-
-    const painted = () => mergeOfflineFallback([owner, local], []).find(s => s.id === 'remote')
-    const { result, unmount } = renderHook(() => useSessionListActions({ profileScope: 'all' }))
-
-    try {
-      await act(async () => { await result.current.refreshSessions() })
-      const calls = remoteCalls()
-      failing = true
-      act(() => recordSessionGatewayUnavailable('conn-mini'))
-      expect(staleSessionOwners()).toContain('conn-mini/*')
-      expect(sessionOwnerIsFresh('local', 'default')).toBe(true)
-      expect(painted()?.offline_cached).toBe(true)
-
-      // Repeated failures keep the row non-authoritative and cap retries at 60 seconds.
-      for (const delay of [15_000, 30_000, 60_000, 60_000]) {
-        const before = remoteCalls()
-        await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1) })
-        expect(remoteCalls()).toBe(before)
-        await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-        expect(remoteCalls()).toBe(before + 1)
-        expect(sessionOwnerIsFresh('conn-mini', 'default')).toBe(false)
-        expect(sessionOwnerIsFresh('local', 'default')).toBe(true)
-        expect(painted()?.offline_cached).toBe(true)
-      }
-
-      expect(remoteCalls()).toBe(calls + 4)
-      failing = false
-      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
-      expect(sessionOwnerIsFresh('conn-mini', 'default')).toBe(true)
-      expect(staleSessionOwners()).toEqual([])
-      expect(painted()?.offline_cached).not.toBe(true)
-      expect(painted()?.outcome?.kind).toBe('done')
-      await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
-      expect(remoteCalls()).toBe(calls + 5)
-    } finally {
-      unmount()
-      setApiRequestConnection(null)
-      vi.useRealTimers()
-      _resetOfflineSessionsForTests()
-    }
-  })
-})
-
-// [daveey] session-outcome: the sidebar refresh is what runs the one-time ⌘B migration, and a page that moves only
-// the stored outcome or the park must land (the identity gate used to swallow it).
-describe('refreshSessions and the stored outcome', () => {
-  beforeEach(() => {
-    $blockedSessionIds.set([])
-    $mutedMigrationDone.set([])
-  })
-
-  it('pushes the old local ⌘B parks to a backend that stamps muted, once', async () => {
-    $blockedSessionIds.set(['a'])
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a', { muted: false }), row('b', { muted: false })] }))
+// The flag is raised when the renderer starts ($sessionsLoading = atom(true)) and by a refresh that begins over an
+// empty list. Queued prompts wait for it to drop (use-composer-queue, use-background-queue-drain), and with rows in
+// the list no skeleton shows that it is still up.
+describe('refreshSessions lowers a loading flag it did not raise', () => {
+  it('lowers the start-up flag when a row was listed before the first refresh began', async () => {
+    setSessionsLoading(true) // as the renderer starts
+    setSessions([row('routed')]) // a window reloaded on a chat resumes it and lists its row
+    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('routed'), row('b')] }))
     const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
 
     await act(async () => {
       await result.current.refreshSessions()
     })
-    await vi.waitFor(() => expect(setSessionMutedRemote).toHaveBeenCalledTimes(1))
-    expect(setSessionMutedRemote).toHaveBeenCalledWith(expect.objectContaining({ id: 'a' }), true)
 
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-    expect(setSessionMutedRemote).toHaveBeenCalledTimes(1)
+    expect(
+      $sessions
+        .get()
+        .map(s => s.id)
+        .sort()
+    ).toEqual(['b', 'routed'])
+    expect($sessionsLoading.get()).toBe(false)
   })
 
-  it('never posts against a backend whose rows carry no muted', async () => {
-    $blockedSessionIds.set(['a'])
+  it('lowers the flag of a refresh that was superseded by one begun over a filled list', async () => {
+    setSessionsLoading(true) // as the renderer starts
+    const first = deferred<SidebarSessionsResponse>()
+    const second = deferred<SidebarSessionsResponse>()
+    listSidebarSessions.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+
+    const boot = result.current.refreshSessions() // list empty: raises the flag
+    setSessions([row('routed')]) // the routed chat's row lands while the first read is out
+    const later = result.current.refreshSessions() // reconnect or another window's broadcast: list not empty
+
+    await act(async () => {
+      first.resolve(sidebar({ sessions: [row('routed')] }))
+      await boot
+    })
+
+    expect($sessionsLoading.get()).toBe(true) // the newest read is still out
+
+    await act(async () => {
+      second.resolve(sidebar({ sessions: [row('routed'), row('b')] }))
+      await later
+    })
+
+    expect(
+      $sessions
+        .get()
+        .map(s => s.id)
+        .sort()
+    ).toEqual(['b', 'routed'])
+    expect($sessionsLoading.get()).toBe(false)
+  })
+
+  it('still leaves a populated, settled list alone', async () => {
+    setSessions([row('a')])
     listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a')] }))
     const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+    const states: boolean[] = []
+    const off = $sessionsLoading.subscribe(value => states.push(value))
 
     await act(async () => {
       await result.current.refreshSessions()
     })
 
-    expect(setSessionMutedRemote).not.toHaveBeenCalled()
+    off()
+    expect(states).toEqual([false])
   })
 
-  it('swaps the rows when only the outcome or muted changed', async () => {
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a', { muted: false, outcome: { kind: 'waiting' } })] }))
+  it('leaves a gateway switch its barrier when a refresh from before the switch settles', async () => {
+    setSessions([row('a')])
+    const stale = deferred<SidebarSessionsResponse>()
+    const switched = deferred<SidebarSessionsResponse>()
+    listSidebarSessions.mockReturnValueOnce(stale.promise).mockReturnValueOnce(switched.promise)
     const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
 
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-    const first = $sessions.get()
+    const before = result.current.refreshSessions() // over a populated, settled list: flag down
+    const token = beginGatewaySwitch() // wipes the lists and raises its barrier
 
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a', { muted: false, outcome: { kind: 'done' } })] }))
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-    expect($sessions.get()).not.toBe(first)
-    expect($sessions.get()[0].outcome?.kind).toBe('done')
+    try {
+      await act(async () => {
+        stale.resolve(sidebar({ sessions: [row('a')] }))
+        await before
+      })
 
-    const second = $sessions.get()
-    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a', { muted: true, outcome: { kind: 'done' } })] }))
-    await act(async () => {
-      await result.current.refreshSessions()
-    })
-    expect($sessions.get()).not.toBe(second)
-    expect($sessions.get()[0].muted).toBe(true)
+      expect($sessionsLoading.get()).toBe(true) // the switch has not loaded its list yet
+
+      const after = result.current.refreshSessions() // begins under the barrier
+
+      await act(async () => {
+        switched.resolve(sidebar({ sessions: [row('b')] }))
+        await after
+      })
+
+      expect($sessionsLoading.get()).toBe(false)
+    } finally {
+      endGatewaySwitch(token)
+    }
   })
 })

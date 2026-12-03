@@ -1,5 +1,4 @@
 from __future__ import annotations
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import subprocess
 from pathlib import Path
@@ -283,13 +282,6 @@ def test_lsp_client_spawn_hides_console_window(monkeypatch):
         stdout = None
         stderr = None
 
-    # No real child exists: model its birth identity without querying a host PID.
-    def fake_create_time(pid):
-        assert pid == _FakeProc.pid
-        return 123.0
-
-    monkeypatch.setattr("agent.deadline.process_create_time", fake_create_time)
-
     async def fake_exec(*cmd, **kwargs):
         captured.append((list(cmd), kwargs))
         return _FakeProc()
@@ -308,7 +300,6 @@ def test_lsp_client_spawn_hides_console_window(monkeypatch):
         command=["fake-langserver", "--stdio"],
     )
     asyncio.run(client._spawn())
-    assert client._proc_born == 123.0
 
     assert len(captured) == 1, captured
     cmd, kwargs = captured[0]
@@ -328,7 +319,7 @@ def test_lsp_client_spawn_hides_console_window(monkeypatch):
 # ── #67690 env probes, lazy installs, platform.win32_ver() (@m4r13y) ───────
 #
 # Windowless processes (pythonw gateway + kanban workers) flashed consoles
-# from three more spawn families: tools/env_probe._run's interpreter/pip
+# from three more spawn families: agent/environment_probe._run's interpreter/pip
 # probes and CPython
 # 3.11/3.12's platform.win32_ver() which shells out `cmd /c ver` with
 # shell=True and no CREATE_NO_WINDOW. All are hide-only (creationflags);
@@ -337,7 +328,7 @@ def test_lsp_client_spawn_hides_console_window(monkeypatch):
 
 
 def test_env_probe_run_hides_console_window(monkeypatch):
-    from tools import env_probe
+    from agent import environment_probe as env_probe
 
     captured = []
 

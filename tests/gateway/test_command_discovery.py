@@ -11,12 +11,12 @@ import sys
 import time
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from tests.gateway.test_normal_runtime_boot import control
+from tests.fixtures.child_env import hermes_child_env
 
 
 async def _rpc_result(ws, rid):
@@ -29,19 +29,6 @@ async def _rpc_result(ws, rid):
                 return reply['result']
 
 
-async def _wait_for_legacy_services(client, *, timeout=40):
-    from tests.waiting import async_wait_until
-
-    async def ready():
-        response = await client.get('/')
-        if response.status_code == 503 and response.json() == {'detail': 'Backend services warming'}:
-            return False
-        response.raise_for_status()
-        return True
-
-    await async_wait_until(ready, timeout=timeout, interval=.1, what='legacy standalone services')
-
-
 async def _legacy_ws_snapshot(root, home, env, requests):
     legacy_home = home.parent / 'legacy-state'
     legacy_home.mkdir(mode=0o700)
@@ -50,11 +37,7 @@ async def _legacy_ws_snapshot(root, home, env, requests):
         shutil.copytree(home / directory, legacy_home / directory)
     legacy_env = {**env, 'HERMES_HOME': str(legacy_home),
                   'HERMES_DASHBOARD_SESSION_TOKEN': 'disposable-discovery-token'}
-    log_path = home.parent / 'legacy-serve.log'
-    # The child writes through an O_APPEND handle and the poll reads by path. A shared 'w+'
-    # handle shares its file offset with the child, so a poll's seek(0) made the child's next
-    # line overwrite the READY sentinel and the wait never saw it.
-    with log_path.open('ab') as log:
+    with (home.parent / 'legacy-serve.log').open('w+') as log:
         process = subprocess.Popen([sys.executable, '-m', 'hermes_cli.main', 'serve',  # noqa: ASYNC220 -- Popen returns immediately; the test drives the child through its handle
                                     '--host', '127.0.0.1', '--port', '0', '--skip-build', '--isolated'],
                                    cwd=root, env=legacy_env, stdin=subprocess.DEVNULL,
@@ -64,25 +47,20 @@ async def _legacy_ws_snapshot(root, home, env, requests):
             port = None
             output = ''
             while process.poll() is None and time.monotonic() < deadline:
-                output = log_path.read_text(errors='replace')
+                log.seek(0)
+                output = log.read()
                 if match := re.search(r'HERMES_BACKEND_READY port=(\d+)', output):
                     port = int(match.group(1))
                     break
                 await asyncio.sleep(.1)
             assert port, output
-            # READY announces the listener; BootServicesMiddleware still closes RPC
-            # sockets with 1013 until standalone services finish warming.
-            async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}', timeout=5, trust_env=False) as client:
-                await _wait_for_legacy_services(client)
             results = []
             async with connect(f'ws://127.0.0.1:{port}/api/ws?token=disposable-discovery-token') as ws:
                 for rid, (method, params) in enumerate(requests):
                     await ws.send(json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}))
                     results.append(await _rpc_result(ws, rid))
             process.send_signal(signal.SIGINT)
-            # Wait for actual exit, not a 20 s wall-clock performance deadline: CI can
-            # deschedule the child during graceful shutdown. A hang is still bounded.
-            assert process.wait(timeout=120) == 0
+            assert process.wait(timeout=20) == 0
             return results, {'legacy_ws_pid': process.pid, 'legacy_ws_port': port,
                              'legacy_ws_exit': process.returncode}
         finally:
@@ -118,7 +96,7 @@ def test_ordinary_daemon_discovery_matches_legacy_extensions(tmp_path):
     (plugin / 'plugin.yaml').write_text('name: probe_plugin\nversion: 0.1.0\ndescription: Discovery fixture\n')
     (plugin / '__init__.py').write_text(
         "def register(ctx):\n    ctx.register_command('probe-plugin', lambda args: args, description='Disposable plugin discovery')\n")
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
     requests = [('commands.catalog', {}), *[('complete.slash', {'text': text})
@@ -163,8 +141,7 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
                 'skill_count': expected[0]['skill_count'], 'compared_requests': len(requests),
                 'unauthenticated_ws': 'rejected', 'foreign_profile': 'rejected'}
 
-    gateway_log = tmp_path / 'gateway.log'
-    with gateway_log.open('ab') as log:  # O_APPEND, read by path: see _legacy_ws_snapshot
+    with (tmp_path / 'gateway.log').open('w+') as log:
         process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -178,7 +155,8 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
                 except (OSError, ValueError):
                     pass
                 time.sleep(.1)
-            assert descriptor.get('state') == 'ready', (descriptor, gateway_log.read_text(errors='replace'))
+            log.seek(0)
+            assert descriptor.get('state') == 'ready', (descriptor, log.read())
             # Ordinary startup syncs bundled skills; compare both transports on that same snapshot.
             legacy = subprocess.run([sys.executable, '-c', legacy_code, json.dumps(requests)],
                                     cwd=root, env=env, stdin=subprocess.DEVNULL,
@@ -192,9 +170,7 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
                 row['text'].strip().lstrip('/') for row in expected[2]['items']}
             receipt = asyncio.run(probe(descriptor))
             process.send_signal(signal.SIGINT)
-            # Wait for actual exit, not a 20 s wall-clock performance deadline: CI can
-            # deschedule the child during graceful shutdown. A hang is still bounded.
-            assert process.wait(timeout=120) == 0
+            assert process.wait(timeout=20) == 0
             print(json.dumps({**receipt, 'pid': process.pid, 'daemon_exit': process.returncode,
                               'instance_id': descriptor['instance_id'], 'api_origin': descriptor['api_origin']}))
         finally:
@@ -205,69 +181,6 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-
-
-@pytest.mark.asyncio
-async def test_legacy_readiness_waits_for_services_not_listener():
-    from hermes_cli.web_boot_services import BootServicesMiddleware
-    from starlette.responses import Response
-
-    ready, warming_seen = asyncio.Event(), asyncio.Event()
-    app = SimpleNamespace(state=SimpleNamespace(boot_services_ready=ready))
-    paths = []
-
-    async def serve(scope, receive, send):
-        paths.append(scope['path'])
-        await Response(status_code=204)(scope, receive, send)
-
-    middleware = BootServicesMiddleware(serve)
-
-    async def observed(scope, receive, send):
-        scope['app'] = app
-        async def observe_send(message):
-            await send(message)
-            if message['type'] == 'http.response.start' and message['status'] == 503:
-                warming_seen.set()
-        await middleware(scope, receive, observe_send)
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observed), base_url='http://test') as client:
-        # Health is intentionally available before standalone RPC services.
-        assert (await client.get('/api/health')).status_code == 204
-        waiter = asyncio.create_task(_wait_for_legacy_services(client))
-        try:
-            await asyncio.wait_for(warming_seen.wait(), 5)
-            assert not waiter.done()
-            assert paths == ['/api/health']
-            ready.set()
-            await asyncio.wait_for(waiter, 5)
-            assert paths == ['/api/health', '/']
-        finally:
-            waiter.cancel()
-            await asyncio.gather(waiter, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('status,body', [(401, {}), (500, {}), (503, {'detail': 'unrelated'})])
-async def test_legacy_readiness_preserves_non_warmup_errors(status, body):
-    calls = []
-    def respond(request):
-        calls.append(request.url.path)
-        return httpx.Response(status, json=body)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url='http://test') as client:
-        with pytest.raises(httpx.HTTPStatusError):
-            await _wait_for_legacy_services(client)
-    assert calls == ['/']
-
-
-@pytest.mark.asyncio
-async def test_legacy_readiness_bounds_failed_warmup():
-    def respond(request):
-        return httpx.Response(503, json={'detail': 'Backend services warming'})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url='http://test') as client:
-        with pytest.raises(AssertionError, match='legacy standalone services'):
-            await _wait_for_legacy_services(client, timeout=0)
 
 
 @pytest.mark.asyncio

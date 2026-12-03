@@ -8,7 +8,6 @@ appends sub-paths (the skill_manage schema showed the agent
 ``~/AppData\\Local\\hermes/skills/``). The ``~/`` shorthand implies POSIX
 rendering; the whole string must be consistent.
 """
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 import os
 import sys
 import unittest
@@ -50,7 +49,7 @@ class TestDisplayHermesHomePosix(unittest.TestCase):
     def test_no_serving_schema_carries_tilde_backslash_chimera(self):
         """Fleet guard: no served tool schema string may combine '~/' with
         a backslash — the class of bug, not the one site."""
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         offenders = []
 

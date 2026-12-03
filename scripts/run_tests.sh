@@ -37,18 +37,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Explicit allocator opt-in for address-space-bounded tests. No default is
-# imposed. Validate before launching any Python/test child; a small decimal
-# bound avoids shell arithmetic overflow and libc-specific extreme values.
-ALLOCATOR_ENV=()
-if [ "${MALLOC_ARENA_MAX+x}" = x ]; then
-  if [[ ! "$MALLOC_ARENA_MAX" =~ ^[1-9][0-9]{0,3}$ ]] || (( MALLOC_ARENA_MAX > 1024 )); then
-    echo "error: MALLOC_ARENA_MAX must be a canonical decimal integer from 1 to 1024" >&2
-    exit 2
-  fi
-  ALLOCATOR_ENV+=("MALLOC_ARENA_MAX=$MALLOC_ARENA_MAX")
-fi
-
 # ── Locate python ───────────────────────────────────────────────────────────
 # The suite runs under the checkout's isolated test environment (pm.testenv),
 # and only there: unless the inherited environment is current for this
@@ -66,16 +54,180 @@ _has_pytest() { [ -n "$1" ] && [ -x "$1" ] && "$1" -c 'import pytest' 2>/dev/nul
 # shellcheck source=scripts/_activation.sh
 . "$SCRIPT_DIR/_activation.sh"
 
-# A faked HOME or a HERMES_HOME outside the account root provisions its test
-# environment from the account's tool store while that store holds this
-# checkout's pins (hermes_borrow_account_store in scripts/_activation.sh;
-# scripts/run-in-hermes-env borrows the same way). Only this runner's own
-# provisioning gets HERMES_RUNTIME_DIR: the pytest children below start from
-# `env -i` without it, so tests that exercise setup, install or update resolve
-# their own stores. Their PATH still holds the account store's tool dirs, so a
-# test writing through a PATH tool (`pip install`, `npm -g`) would write into
-# the account store.
-hermes_borrow_account_store "$REPO_ROOT" || :
+# A test run under a faked HOME (worktree lanes, probe homes) provisions its
+# test environment from the OS account's tool store instead of downloading
+# ~1 GB of tools into every temporary home, but only while that store already
+# records this checkout's pins (_store_has_pins). The check runs unlocked
+# before `pm install` takes the store's install lock, so it keeps runs that
+# START on different pins apart; it does not cover the window in between, where
+# the account's own `hermes update` (or a run on other pins) can re-point
+# facts.json and this run's `pm install` then re-stages its pins over them.
+# Only this runner's own provisioning gets HERMES_RUNTIME_DIR: the pytest
+# children below start from `env -i` without it, so tests that exercise setup,
+# install or update resolve their own stores. Their PATH still holds the
+# account store's tool dirs, so a test writing through a PATH tool
+# (`pip install`, `npm -g`) would write into the account store. An explicit
+# HERMES_RUNTIME_DIR, a custom HERMES_HOME, a home that already holds a store,
+# or an account without a usable store keep today's per-home layout, unless
+# what they name is the account's store (_avoid_account_stores).
+# Prints the OS account's home when HOME is faked (it is not that home).
+_account_home() {
+  local account
+  account="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+  [ -n "$account" ] || account="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: *//p')"
+  [ -n "$account" ] && [ -d "$account" ] && [ ! "$account" -ef "$HOME" ] || return 1
+  printf '%s\n' "$account"
+}
+# Prints the account home, then the pinned Python minor.
+_account_tool_store() {
+  local account py_minor
+  [ -z "${HERMES_RUNTIME_DIR:-}" ] || return 1
+  case "${HERMES_HOME:-}" in "" | "$HOME/.hermes" | "$HOME/.hermes/"*) ;; *) return 1 ;; esac
+  [ ! -f "$HOME/.hermes/tools/facts.json" ] || return 1
+  account="$(_account_home)" || return 1
+  [ -f "$account/.hermes/tools/facts.json" ] && [ -w "$account/.hermes/tools" ] || return 1
+  py_minor="$(_store_has_pins "$account/.hermes/tools")" || return 1
+  printf '%s\n%s\n' "$account" "$py_minor"
+}
+# The pin rule covers a faked-HOME run that names the account's store itself.
+# An explicit HERMES_RUNTIME_DIR (the recipe lanes used before this runner
+# shared by itself) or an inherited HERMES_HOME (an agent's shell exports one)
+# makes pm resolve that store with no check, and `pm install` then re-stages
+# this checkout's pins over the ones the account's own Hermes runs on: its
+# tools read as not installed and a running browser loses its directory.
+# Such a run provisions the faked home's own store instead, and is refused when
+# that store is a link into the account's, or when no interpreter can tell
+# which store pm would pick: setup fetches its own Python and would provision
+# whatever that turns out to be.
+# Prints the account's stores: its default home's, and the one
+# HERMES_DATA_DIR_SUFFIX selects (hermes_constants._platform_default_hermes_home).
+_account_stores() {
+  local account suffix
+  account="$(_account_home)" || return 0
+  for suffix in "" ${HERMES_DATA_DIR_SUFFIX:+"$HERMES_DATA_DIR_SUFFIX"}; do
+    if [ -f "$account/.hermes$suffix/tools/facts.json" ]; then
+      printf '%s\n' "$account/.hermes$suffix/tools"
+    fi
+  done
+}
+# Prints the store of the newline-separated STORES that PATH is, by identity.
+_which_store() {
+  local store
+  while IFS= read -r store; do
+    if [ "$1" -ef "$store" ]; then printf '%s\n' "$store"; return 0; fi
+  done <<<"$2"
+  return 1
+}
+# Prints PATH as pm's Path.resolve() reads it in the checkout, where setup reads
+# it (setup-hermes.sh cd's there first): every symlink followed, dangling ones
+# too, a `..` taken after the link it follows, a missing part kept as written.
+# `-ef` alone stats the literal path, so `<store>/missing/..` would not match
+# <store>. Status 1 past 40 links (the kernel's limit; Path.resolve() keeps
+# going there, but refusing is the stricter choice) or when readlink fails.
+_resolved_path() {
+  local resolved="" rest="$1" part target hops=0
+  case "$rest" in /*) ;; *) resolved="$(cd -P "$REPO_ROOT" && pwd)"; resolved="${resolved%/}" ;; esac
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    case "$part" in
+      "" | .) ;;
+      ..) resolved="${resolved%/*}" ;;
+      *) if [ -L "$resolved/$part" ]; then
+           hops=$((hops + 1))
+           [ "$hops" -le 40 ] || return 1
+           # $(...) strips every trailing newline, and BSD readlink adds none
+           # to a target already ending in one: read it bare, then strip x.
+           target="$(readlink -n "$resolved/$part" && printf x)" || return 1
+           target="${target%x}"
+           case "$target" in /*) resolved="" ;; esac
+           rest="$target${rest:+/$rest}"
+         else
+           resolved="$resolved/$part"
+         fi ;;
+    esac
+  done
+  printf '%s\n' "${resolved:-/}"
+}
+# Prints the store this run's `pm install` writes: HERMES_RUNTIME_DIR as pm
+# takes it, else pm's own resolver (stamps, HERMES_HOME, profiles), run by the
+# bootstrap interpreter found beside STORE; says why on stderr when it cannot.
+_pm_store() (
+  if [ -n "${HERMES_RUNTIME_DIR:-}" ]; then
+    _resolved_path "$HERMES_RUNTIME_DIR" && exit
+    echo "error: faked HOME: HERMES_RUNTIME_DIR cannot be resolved (more than 40 symlinks, or a link readlink cannot read)" >&2
+    exit 1
+  fi
+  # Asked and resolved from the checkout, as setup asks: a relative HERMES_HOME
+  # names a store there, not in the caller's directory.
+  cd "$REPO_ROOT" || exit 1
+  if ! python="$(HERMES_RUNTIME_DIR="$1" hermes_bootstrap_python "$REPO_ROOT")"; then
+    echo "error: faked HOME: no bootstrap Python to ask pm which tool store this run provisions" >&2
+    exit 1
+  fi
+  PYTHONHOME= "$python" -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from pm.environments import store_root
+try:
+    print(store_root(sys.argv[1]).resolve())
+except Exception as error:
+    sys.exit(f"error: faked HOME: pm cannot resolve the tool store this run provisions: {error}")' "$REPO_ROOT"
+)
+# Points HERMES_RUNTIME_DIR away from an account store that this run's
+# `pm install` would write other pins into; status 1 when it cannot.
+_avoid_account_stores() {
+  local stores target named fallback
+  stores="$(_account_stores)"
+  [ -n "$stores" ] || return 0
+  # Both print one newline after the path; the x keeps a path's own from $(...).
+  if ! target="$(_pm_store "${stores%%$'\n'*}" && printf x)"; then
+    echo "error: faked HOME: cannot check whether that is the account's tool store (${stores//$'\n'/, }); set HERMES_RUNTIME_DIR to a store of this home's own" >&2
+    return 1
+  fi
+  target="${target%$'\nx'}"
+  # setup-hermes.sh stages its bootstrap uv into $HOME/.hermes/tools before pm
+  # runs; when that is the account's store, point it at the one pm provisions.
+  if [ -z "${HERMES_RUNTIME_DIR:-}" ] && _which_store "$HOME/.hermes/tools" "$stores" >/dev/null; then
+    export HERMES_RUNTIME_DIR="$target"
+  fi
+  named="$(_which_store "$target" "$stores")" || return 0
+  ! _store_has_pins "$named" >/dev/null || return 0
+  # The suffix is appended literally (hermes_constants), `..` included.
+  if ! fallback="$(_resolved_path "$HOME/.hermes${HERMES_DATA_DIR_SUFFIX:-}/tools" && printf x)"; then
+    echo "error: faked HOME: $HOME/.hermes${HERMES_DATA_DIR_SUFFIX:-}/tools cannot be resolved (more than 40 symlinks, or a link readlink cannot read)" >&2
+    return 1
+  fi
+  fallback="${fallback%$'\nx'}"
+  if _which_store "$fallback" "$stores" >/dev/null; then
+    echo "error: faked HOME: $fallback is the account's tool store $named, which records other pins; set HERMES_RUNTIME_DIR to a store of this home's own" >&2
+    return 1
+  fi
+  export HERMES_RUNTIME_DIR="$fallback"
+  echo "▶ faked HOME: the account's tool store records other pins; provisioning $HERMES_RUNTIME_DIR instead"
+}
+# Read-only check that the store already records this checkout's pins
+# (scripts/tool_store_pins.py says why and what counts); prints the Python minor.
+_store_has_pins() {
+  local python
+  python="$(HERMES_RUNTIME_DIR="$1" hermes_bootstrap_python "$REPO_ROOT")" || return 1
+  PYTHONHOME= "$python" -I -B "$REPO_ROOT/scripts/tool_store_pins.py" "$REPO_ROOT" "$1" 2>/dev/null
+}
+# Picks the tool store the setup below provisions; status 1 refuses the run.
+# Only a run that reaches setup asks: one that never provisions has no store
+# to keep off the account's.
+_choose_tool_store() {
+  local shared account
+  shared="$(_account_tool_store)" || { _avoid_account_stores; return; }
+  account="${shared%%$'\n'*}"
+  export HERMES_RUNTIME_DIR="$account/.hermes/tools"
+  # setup-hermes.sh's uv-managed bootstrap interpreter is the same kind of
+  # cache, but only reused: a missing pinned minor would download into it.
+  if [ -z "${UV_PYTHON_INSTALL_DIR:-}" ] && [ -w "$account/.local/share/uv/python" ] \
+      && compgen -G "$account/.local/share/uv/python/cpython-${shared#*$'\n'}[.-]*" >/dev/null; then
+    export UV_PYTHON_INSTALL_DIR="$account/.local/share/uv/python"
+  fi
+  echo "▶ faked HOME: using the account's tool store $HERMES_RUNTIME_DIR"
+}
 if [ -z "${__HERMES_ACTIVATED:-}" ] && _has_pytest "${HERMES_PYTHON:-}"; then
   PYTHON="$HERMES_PYTHON"
   echo "▶ not activated — using HERMES_PYTHON: $PYTHON"
@@ -85,6 +237,7 @@ else
       echo "error: run-in-hermes-env did not produce a current environment for $REPO_ROOT" >&2
       exit 1
     fi
+    _choose_tool_store || exit 1
     echo "▶ environment missing or stale for $REPO_ROOT — re-running under run-in-hermes-env" >&2
     export __HERMES_TESTS_REEXEC=1
     exec "$SCRIPT_DIR/run-in-hermes-env" "$BASH" "${BASH_SOURCE[0]}" "$@"
@@ -117,12 +270,15 @@ fi
 # shared module analysis cache, which CI warms before the tests (tests-os.yml).
 # Without it a test's powershell.exe child falls back to a cold per-user cache
 # and re-analyses every installed module (~22s per launch on arm64 runners).
+# Git for Windows' bash may expose these names uppercased (COMSPEC, PROGRAMFILES),
+# so both spellings are listed; without ComSpec PowerShell's cmd.exe launches fail.
+# windows-deps.ps1 (PM's ARM64 build tools) also resolves vcpkg under SYSTEMDRIVE.
 # These are location variables, not
 # credentials, so forwarding them keeps the isolation intent intact. Each is
 # only forwarded when actually set, so POSIX runs are byte-for-byte unchanged.
 WIN_ENV=()
-for _win_var in USERPROFILE HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA SYSTEMROOT TEMP TMP \
-    ComSpec PATHEXT PROGRAMFILES ProgramFiles PROGRAMDATA ProgramData PSModuleAnalysisCachePath; do
+for _win_var in USERPROFILE HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA SYSTEMROOT SYSTEMDRIVE TEMP TMP \
+    ComSpec COMSPEC PATHEXT PROGRAMFILES ProgramFiles PROGRAMDATA ProgramData PSModuleAnalysisCachePath; do
   if [ -n "${!_win_var:-}" ]; then
     WIN_ENV+=("$_win_var=${!_win_var}")
   fi
@@ -144,33 +300,30 @@ for _tool_var in INCLUDE LIB LIBPATH VSINSTALLDIR VCINSTALLDIR VCToolsInstallDir
 done
 # setuptools locates the compiler through vswhere under "%ProgramFiles(x86)%\Microsoft Visual
 # Studio\Installer"; without that variable a primed INCLUDE/LIB still reads as "Visual C++ 14.0
-# or greater is required". The parenthesised name cannot be read with ${!var}.
-_pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
+# or greater is required". The parenthesised name cannot be read with ${!var}, and Git for
+# Windows' bash may expose it uppercased (PROGRAMFILES(X86)), so match the name case-insensitively
+# like Windows does. Without it windows-deps.ps1 cannot find vswhere and tries to install Visual
+# Studio instead.
+_pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x86)") { print ENVIRON[name]; exit } }')"
 [ -z "$_pf86" ] || WIN_ENV+=("ProgramFiles(x86)=$_pf86")
 
 # ── Test-runner knobs (computed before we drop env) ────────────────────────
 # The runner's own documented environment knobs must survive the hermetic
 # `env -i` below, or they are silent no-ops for anyone invoking this script:
 #
-#   * HERMES_TEST_HOST_SLOTS / SLOT_DIR / SLOT_HELD (host-wide cap, scripts/run_tests_host_slots.py) and
-#   * HERMES_TEST_WORKERS / PATHS / FILE_TIMEOUT / FILE_RETRIES / SLICE /
-#     FLAKY_REPORT / SLOW_CASE_S are read by run_tests_parallel.py at argparse-default
-#     time — inside the stripped environment.
+#   * HERMES_TEST_WORKERS / PATHS / FILE_TIMEOUT / FILE_RETRIES / SLICE are
+#     read by run_tests_parallel.py at argparse-default time — inside the
+#     stripped environment.
 #   * HERMES_TEST_IMAGE is read by tests/docker/conftest.py to skip its
 #     session-scoped `docker build`. CI's docker.yml sets it to the image
 #     the build step just loaded; stripping it made every per-file pytest
 #     subprocess rebuild the 5GB image from a cold builder cache instead
 #     (~4 min per worker per run, and the rebuilt image lacked the
 #     HERMES_GIT_SHA build-arg the workflow bakes in).
-#   * HERMES_TEST_REQUIRE_EXTRAS (tests/_fixtures/required_extras.py) makes a listed optional
-#     extra's importorskip fail collection instead of skipping (set by the lanes that install it).
 #   * HERMES_E2E_REQUIRE_TUI turns a missing Ink TUI build into a failure in
 #     tests/e2e/core/terminal instead of a skip (set by the e2e CI job).
 #   * CI / GITHUB_ACTIONS tell suites they run on a disposable runner (e.g.
 #     tests/e2e/core/upgrade runs the real updater unsandboxed only there).
-#     GITHUB_STEP_SUMMARY lets a test name a skipped proof in the job summary
-#     (tests/cron/heredoc_shape_corpus.note_ci_skip): the runner keeps skip
-#     counts but drops skip reasons and warnings.
 #   * HERMES_E2E_WINDOWS_INSTALL opts tests/e2e/core/windows_update into running
 #     the real install.ps1 (it writes HKCU PATH); HERMES_E2E_MACHINE_ROOT,
 #     HERMES_E2E_PROFILES_ROOT and HERMES_E2E_ARTIFACTS place its fake machines,
@@ -184,25 +337,10 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 #     leg red), HERMES_E2E_GIT_OBJECTS names an extra object store for its
 #     smart-HTTP origin, HERMES_E2E_KEEP_ROOT keeps its sandbox roots.
 #   * HERMES_TEST_SSH_HOST / _USER / _PORT / _KEY and HERMES_TEST_DOCKER_IMAGE
-#     arm the real-backend tests (tests/tools/test_ssh_environment.py,
+#     arm the real-backend tests (tests/terminal_backends/test_ssh_environment.py,
 #     tests/tools/test_docker_backend_real.py); remote-backends.yml points them at
 #     a throwaway sshd container and a small public image. The key is a
 #     per-run throwaway, never a credential.
-#   * HERMES_TEST_REFLINK_DIR points the copy-on-write clone tests
-#     (tests/hermes_cli/test_backup_preflight_progress.py) at a btrfs/xfs mount; on
-#     ext4 they otherwise skip. A directory, never a credential.
-#   * HERMES_TEST_BOARD_SOURCE is an unchanged local hermes-hub checkout used by
-#     the opt-in real Worker/Board bridge tests. It is a directory, not credentials.
-#   * HERMES_TEST_NATIVE_PRODUCER_SOURCE is a user-steps source directory for the
-#     opt-in real ActionStore/Mirror accounting composition, never credentials.
-#   * HERMES_TEST_USER_STEPS_API points tests/hermes_cli/test_web_links_stale.py at a
-#     user-steps plugin_api.py other than ~/code/hermes-mods (a candidate worktree, or
-#     hermes-mods CI running that core regression against its own plugin).
-#   * HERMES_COMPOSED_BOARD_URL / REQUIRED arm the loopback-only owner-release
-#     transport proof and make an unavailable fixture fail instead of silently skip.
-#     HERMES_COMPOSED_BOARD_SOURCE is the hermes-hub checkout whose worker the
-#     restart-capable human-unblock fixtures launch on loopback (a path).
-#     Never forward its admin key (the disposable fixture uses a public test key).
 #
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
@@ -215,16 +353,12 @@ _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 TEST_ENV=()
 for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_PATHS \
   HERMES_TEST_FILE_TIMEOUT HERMES_TEST_FILE_RETRIES HERMES_TEST_SLICE HERMES_TEST_FORKSERVER \
-  HERMES_TEST_SLOW_CASE_S HERMES_TEST_FLAKY_REPORT HERMES_TEST_REQUIRE_EXTRAS \
-  HERMES_TEST_HOST_SLOTS HERMES_TEST_SLOT_DIR HERMES_TEST_SLOT_HELD HERMES_TEST_USER_STEPS_API HERMES_TEST_REFLINK_DIR HERMES_TEST_BOARD_SOURCE \
-  HERMES_TEST_NATIVE_PRODUCER_SOURCE \
-  SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS GITHUB_STEP_SUMMARY \
+  SSL_CERT_FILE SSL_CERT_DIR HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
   HERMES_TEST_SSH_HOST HERMES_TEST_SSH_USER HERMES_TEST_SSH_PORT \
-  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE HERMES_TEST_DOCKER_MOUNT_ROOT \
-  HERMES_COMPOSED_BOARD_URL HERMES_COMPOSED_REQUIRED HERMES_COMPOSED_BOARD_SOURCE; do
+  HERMES_TEST_SSH_KEY HERMES_TEST_DOCKER_IMAGE; do
   if [ -n "${!_test_var:-}" ]; then
     TEST_ENV+=("$_test_var=${!_test_var}")
   fi
@@ -234,7 +368,7 @@ done
 # env -i: start with empty environment, opt-in only what we need.
 # No credential var can leak — you'd have to explicitly add it here.
 # Never forward HERMES_RUNTIME_DIR or UV_PYTHON_INSTALL_DIR: under a faked HOME
-# they point at the account's shared stores (see hermes_borrow_account_store).
+# they point at the account's shared stores (see _account_tool_store).
 echo "▶ running per-file parallel test suite via run_tests_parallel.py"
 echo "  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)"
 
@@ -245,10 +379,8 @@ cd "$REPO_ROOT"
 # Pre-building the bytecode cache once here (instead of each subprocess
 # compiling on first import) avoids redundant work across ~2000 processes.
 # Uses git to list tracked .py files (skips venv, node_modules, etc).
-# Keep this optional warmup serial: -j 0 spawns a host-sized process pool
-# even for a single-file -j 1 run, bypassing the test runner's CPU budget.
 echo "▶ pre-compiling bytecode cache"
-"$PYTHON" -m compileall -q -j 1 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
+"$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
 
 echo "▶ launching test runner"
 exec env -i \
@@ -256,7 +388,6 @@ exec env -i \
   HOME="$HOME" \
   ${WIN_ENV[@]+"${WIN_ENV[@]}"} \
   ${TEST_ENV[@]+"${TEST_ENV[@]}"} \
-  ${ALLOCATOR_ENV[@]+"${ALLOCATOR_ENV[@]}"} \
   TZ=UTC \
   LANG=C.UTF-8 \
   LC_ALL=C.UTF-8 \
@@ -265,8 +396,6 @@ exec env -i \
   ${HERMES_RUN_SLOW_PET_TESTS:+HERMES_RUN_SLOW_PET_TESTS="$HERMES_RUN_SLOW_PET_TESTS"} \
   ${HERMES_E2E_BROWSER:+HERMES_E2E_BROWSER="$HERMES_E2E_BROWSER"} \
   ${HERMES_RUN_E2E:+HERMES_RUN_E2E="$HERMES_RUN_E2E"} \
-  ${B2_M1_LOCAL_BOARD_URL:+B2_M1_LOCAL_BOARD_URL="$B2_M1_LOCAL_BOARD_URL"} \
-  ${B2_M2_LOCAL_BOARD_URL:+B2_M2_LOCAL_BOARD_URL="$B2_M2_LOCAL_BOARD_URL"} \
   ${EXTRA_PYTHONPATH:+PYTHONPATH="$EXTRA_PYTHONPATH"} \
   ${EXTRA_PYTEST_PLUGINS:+PYTEST_PLUGINS="$EXTRA_PYTEST_PLUGINS"} \
   "$PYTHON" "$SCRIPT_DIR/run_tests_parallel.py" "$@"

@@ -112,6 +112,9 @@ class Row:
     # The declared transport is mandated by the provider's OWN host (e.g. a Responses-native
     # endpoint); at a foreign base URL the product speaks plain chat completions instead.
     host_mandated: bool = False
+    # Bundled plugin directory under ``plugins/model-providers/`` that registered this profile
+    # (multi-profile plugins such as ``google/`` register multiple profiles from one dir).
+    plugin_dir: str | None = None
 
     @property
     def dialect(self) -> str | None:
@@ -156,15 +159,43 @@ class Row:
 _CATALOG: list[Row] | None = None
 
 _DISCOVER = """
-import json, providers
+import inspect, json, providers
+from pathlib import Path
+from hermes_agent.compat.paths import current_path
 from hermes_cli.providers import host_mandated_api_mode
+
+root = (Path.cwd() / current_path("plugins") / "model-providers").resolve()
+plugin_dir_of = {}
+orig_register = providers.register_provider
+
+def _observe_register(profile):
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
+            filename = frame.f_globals.get("__file__")
+            if filename:
+                try:
+                    rel = Path(filename).resolve().relative_to(root)
+                except ValueError:
+                    rel = None
+                if rel is not None and rel.parts:
+                    plugin_dir_of[profile.name] = rel.parts[0]
+                    break
+            frame = frame.f_back
+    finally:
+        del frame
+    return orig_register(profile)
+
+providers.register_provider = _observe_register
 out = []
 for p in providers.list_providers():
     key = next((e for e in p.env_vars if not e.endswith("_BASE_URL")), None)
     out.append(dict(name=p.name, api_mode=p.api_mode, auth_type=p.auth_type, key_env=key,
                     base_url=p.base_url, aliases=list(p.aliases),
                     supports_model_listing=bool(p.supports_model_listing),
-                    host_mandated=host_mandated_api_mode(p.base_url) is not None))
+                    host_mandated=host_mandated_api_mode(p.base_url) is not None,
+                    plugin_dir=plugin_dir_of.get(p.name)))
 print("CATALOG=" + json.dumps(out))
 """
 
@@ -217,40 +248,7 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     select_test_dependencies(home / ".hermes", REPO_ROOT)
-    # The fake model has public metadata too. Seed it so a cold cache cannot make an
-    # unrelated OpenRouter catalog refresh look like foreign inference routing.
-    cache = home / ".hermes" / "cache"
-    cache.mkdir(exist_ok=True)
-    (cache / "openrouter_model_metadata.json").write_text(json.dumps({
-        "catalog-model-a": {"context_length": 128000, "max_completion_tokens": 4096,
-                            "name": "catalog-model-a", "pricing": {}},
-    }), encoding="utf-8")
     return home
-
-
-def stop_auto_started_gateway(hermes_home: Path, timeout: float = 30.0) -> None:
-    """Stop this row's daemon before its fake/proxy closes or another row starts.
-
-    Oneshot clients leave a shared runtime alive for 600 s. Retaining dozens of sandbox
-    gateways leaks processes and lets background requests outlive their proxy's ownership.
-    Only signal the live process the canonical identity check proves belongs to this home.
-    """
-    import psutil
-    from gateway.status import live_gateway_pid_for_home
-
-    pid = live_gateway_pid_for_home(hermes_home)
-    if pid is None:
-        return
-    try:
-        gateway = psutil.Process(pid)  # binds the create time: terminate() refuses a reused PID
-        gateway.terminate()
-        try:
-            gateway.wait(timeout=timeout)
-        except psutil.TimeoutExpired:
-            gateway.kill()
-            gateway.wait(timeout=timeout)
-    except psutil.NoSuchProcess:
-        return
 
 
 def run_hermes(home: Path, cwd: Path, env_extra: dict[str, str], *args: str,
@@ -266,8 +264,6 @@ def run_hermes(home: Path, cwd: Path, env_extra: dict[str, str], *args: str,
             proc.kill()
             proc.wait()
             rc, why = -9, f"\nTIMEOUT after {timeout}s"
-        finally:
-            stop_auto_started_gateway(home / ".hermes")
         out.seek(0)
         err.seek(0)
         return subprocess.CompletedProcess(proc.args, rc, out.read(), err.read() + why)

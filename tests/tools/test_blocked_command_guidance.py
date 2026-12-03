@@ -1,10 +1,10 @@
 """Tests for blocked-command recovery guidance (parser-limit + backgrounding)."""
 
 
-from tools.approval import _hardline_block_result
-from tools.approval_detection import _PARSER_LIMIT_DESCRIPTION
+from approval.gate import _hardline_block_result
+from approval.detection.patterns import _PARSER_LIMIT_DESCRIPTION
 from tools.terminal_tool import _foreground_background_guidance
-from tools import approval_floors
+from approval import floors as approval_floors
 
 
 class TestParserLimitRecovery:
@@ -24,13 +24,15 @@ class TestParserLimitRecovery:
         body = saved.read_text()
         assert cmd in body
         assert body.startswith("#!/usr/bin/env bash")
-        assert f"bash {saved}" in r["message"]
+        # `bash <saved>` would run a script the guard never read: the hint must not offer it.
+        assert f"bash {saved}" not in r["message"] and f"bash {saved}" not in body
+        assert "Do not run the payload from a file" in r["message"]
 
-    def test_save_failure_falls_back_to_manual_recipe(self, monkeypatch):
+    def test_save_failure_still_gives_the_recovery_steps(self, monkeypatch):
         monkeypatch.setattr(approval_floors, "_save_blocked_payload", lambda c: None)
         r = _hardline_block_result(_PARSER_LIMIT_DESCRIPTION, "python3 -c 'x'")
-        assert "write_file" in r["message"]
-        assert "bash /path/script.sh" in r["message"]
+        assert "RECOVERY" in r["message"] and "smaller commands" in r["message"]
+        assert "bash /path/script.sh" not in r["message"] and "write_file" not in r["message"]
 
 
 
@@ -72,27 +74,3 @@ class TestBackgroundGuidanceRecipes:
 
     def test_quoted_ampersand_not_flagged(self):
         assert _foreground_background_guidance('git commit -m "a & b"') is None
-
-
-class TestRefusalSaysNothingRan:
-    """A refusal that doesn't say "nothing ran" invites re-sending only the refused tail, dropping
-    setup (a heredoc that writes the script). The tail then runs whatever stale file another session
-    left in the shared scratch dir under the same name."""
-
-    NOTHING_RAN = "Nothing in this command ran"
-
-    def test_heredoc_then_inline_ampersand_says_nothing_ran(self):
-        cmd = "cat > $TMPDIR/suite.sh <<'EOF'\npytest -q\nEOF\nbash $TMPDIR/suite.sh & sleep 280"
-        msg = _foreground_background_guidance(cmd)
-        assert msg is not None
-        assert msg.startswith("Foreground command uses '&' backgrounding.")  # forensics _FG_AMP prefix
-        assert self.NOTHING_RAN in msg
-        assert "heredocs" in msg
-
-    def test_nohup_refusal_says_nothing_ran(self):
-        msg = _foreground_background_guidance("mkdir -p out && nohup ./worker.sh > /dev/null 2>&1")
-        assert msg is not None and self.NOTHING_RAN in msg
-
-    def test_server_refusal_says_nothing_ran(self):
-        msg = _foreground_background_guidance("cd app && uvicorn main:app --port 8000")
-        assert msg is not None and self.NOTHING_RAN in msg

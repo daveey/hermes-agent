@@ -28,25 +28,13 @@ from hermes_cli import kanban_db_connect as kbc
 
 
 @pytest.fixture
-def kanban_home(tmp_path, monkeypatch, all_assignees_spawnable):
+def kanban_home(tmp_path, monkeypatch):
     """Isolated HERMES_HOME with an empty kanban DB."""
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
-    from tests.hermes_cli.test_kanban_managed_pin_policy import _managed_yaml
-    from hermes_cli.kanban_model_assignment import _assignee_config
-    (home / "config.yaml").write_text(_managed_yaml())
-    for name in ("alice", "reviewer"):
-        assert _assignee_config(name) is None
-        profile = home / "profiles" / name
-        profile.mkdir(parents=True)
-        (profile / "config.yaml").write_text(_managed_yaml())
-        assert _assignee_config(name)["model_routing"]["enabled"] is True
-    from tests.hermes_cli.kanban_review_fixture import completed_source
-    with kbc.connect() as conn:
-        completed_source(conn)
     return home
 
 
@@ -205,15 +193,14 @@ def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
 
 
 def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str) -> str:
-    from tests.hermes_cli.kanban_review_fixture import create_review
-    return create_review(conn, title, assignee)
+    tid = kb.create_task(conn, title=title, assignee=assignee)
+    _set_task_status(conn, tid, "review")
+    return tid
 
 
-@pytest.mark.parametrize("review_priority,ready_priority,review_spawns", [(900, 100, True), (0, 500, False)])
-def test_review_and_ready_share_one_ranked_budget(
-    kanban_home, all_assignees_spawnable, monkeypatch, review_priority, ready_priority, review_spawns,
+def test_review_lane_gets_reserved_slot_under_ready_backlog(
+    kanban_home, all_assignees_spawnable, monkeypatch,
 ):
-    """No reserved review slot: ready and review rows compete by the same admission score."""
     import hermes_cli.config as cfgmod
     monkeypatch.setattr(
         cfgmod, "load_config",
@@ -222,19 +209,17 @@ def test_review_and_ready_share_one_ranked_budget(
 
     spawns: list = []
     with kbc.connect() as conn:
-        ready_ids = [kb.create_task(conn, title=t, assignee="alice", priority=ready_priority)
-                     for t in ("ready-1", "ready-2", "ready-3")]
+        for title in ("ready-1", "ready-2", "ready-3"):
+            kb.create_task(conn, title=title, assignee="alice")
         review_id = _park_in_review(conn, "review-me", "reviewer")
-        conn.execute("UPDATE tasks SET priority=? WHERE id=?", (review_priority, review_id))
-        conn.commit()
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
         )
 
     spawned_ids = [s[0] for s in res.spawned]
+    # Budget 2: one ready + the reserved review slot — never 2×ready.
     assert len(spawned_ids) == 2
-    assert (review_id in spawned_ids) is review_spawns
-    assert sum(t in ready_ids for t in spawned_ids) == (1 if review_spawns else 2)
+    assert review_id in spawned_ids
 
 
 def _guard_review_row(conn: sqlite3.Connection, review_id: str) -> dict:
@@ -282,10 +267,10 @@ def test_unspawnable_review_does_not_reserve_the_only_ready_slot(
     assert [task_id for task_id, *_ in res.spawned] == [ready_id]
 
 
-def test_urgent_review_wins_the_only_shared_slot(
+def test_unguarded_review_reserves_the_only_ready_slot(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
-    """A dispatchable urgent review wins by score, not an unconditional reservation."""
+    """A dispatchable review card still receives the single shared slot."""
     import hermes_cli.config as cfgmod
 
     monkeypatch.setattr(
@@ -297,8 +282,6 @@ def test_urgent_review_wins_the_only_shared_slot(
     with kbc.connect() as conn:
         kb.create_task(conn, title="ready-now", assignee="alice")
         review_id = _park_in_review(conn, "review-now", "reviewer")
-        with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET priority=900 WHERE id=?", (review_id,))
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=1,
         )
@@ -377,129 +360,3 @@ def test_review_budget_still_bounded_by_shared_cap(
 
     # Budget 2 total across both lanes, reservation notwithstanding.
     assert len(res.spawned) == 2
-
-
-# ---------------------------------------------------------------------------
-# 4. A ready queue held only by a full cap is idle, not "stuck" [daveey]
-# ---------------------------------------------------------------------------
-
-
-def test_full_max_in_progress_is_recorded_and_named(kanban_home, all_assignees_spawnable):
-    """Ready cards waiting behind max_in_progress running workers: the tick says why (at_capacity)."""
-    with kbc.connect() as conn:
-        for title in ("busy-1", "busy-2"):
-            assert kb.claim_task(conn, kb.create_task(conn, title=title, assignee="alice")) is not None
-        kb.create_task(conn, title="waits", assignee="alice")
-        spawns: list = []
-        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2)
-    assert not spawns
-    assert res.at_capacity == "max_in_progress=2/2"
-    assert "at_capacity(max_in_progress=2/2)" in kbd.describe_suppression([res])
-    assert kbd.all_at_capacity([res])
-
-
-def test_full_max_spawn_is_recorded(kanban_home, all_assignees_spawnable):
-    with kbc.connect() as conn:
-        assert kb.claim_task(conn, kb.create_task(conn, title="busy", assignee="alice")) is not None
-        kb.create_task(conn, title="waits", assignee="alice")
-        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory([]), max_spawn=1)
-    assert res.at_capacity == "max_spawn=1/1"
-
-
-def test_under_cap_tick_is_not_at_capacity(kanban_home, all_assignees_spawnable):
-    with kbc.connect() as conn:
-        kb.create_task(conn, title="runs", assignee="alice")
-        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory([]), max_in_progress=2)
-    assert res.at_capacity is None
-    assert not kbd.all_at_capacity([res])
-
-
-def test_all_at_capacity_needs_every_ticked_board_capped():
-    capped, free = kb.DispatchResult(), kb.DispatchResult()
-    capped.at_capacity = "max_in_progress=6/6"
-    locked = kb.DispatchResult()
-    locked.skipped_locked = True
-    assert kbd.all_at_capacity([capped, None, locked])
-    assert not kbd.all_at_capacity([capped, free])
-    assert not kbd.all_at_capacity([])
-    assert not kbd.all_at_capacity([locked]), "no board actually ticked"
-
-
-def test_all_at_capacity_ignores_boards_owned_by_another_dispatcher():
-    capped = kb.DispatchResult(at_capacity="max_in_progress=16/16")
-    owned = kb.DispatchResult(skipped_owned=True)
-    assert kbd.all_at_capacity([capped, owned])
-    assert not kbd.all_at_capacity([owned]), "no board actually ticked"
-    assert not kbd.all_at_capacity([capped, owned, kb.DispatchResult()])
-
-
-def _daemon_stderr(monkeypatch, capsys, res, ticks=8):
-    import argparse
-    from hermes_cli import kanban_ops
-
-    monkeypatch.setattr(kbd, "has_spawnable_ready", lambda conn: True)
-
-    def fake_run_daemon(*, on_tick, **_kw):
-        for _ in range(ticks):
-            on_tick(res)
-
-    monkeypatch.setattr(kbd, "run_daemon", fake_run_daemon)
-    assert kanban_ops._cmd_daemon(argparse.Namespace(force=True, interval=1, max=None, pidfile=None)) == 0
-    return capsys.readouterr().err
-
-
-def test_cli_daemon_does_not_warn_stuck_when_cap_is_full(kanban_home, monkeypatch, capsys):
-    res = kb.DispatchResult()
-    res.at_capacity = "max_in_progress=6/6"
-    assert "dispatcher stuck" not in _daemon_stderr(monkeypatch, capsys, res)
-
-
-def test_cli_daemon_still_warns_stuck_when_nothing_holds_spawns(kanban_home, monkeypatch, capsys):
-    assert "dispatcher stuck" in _daemon_stderr(monkeypatch, capsys, kb.DispatchResult())
-
-
-# ---------------------------------------------------------------------------
-# 5. ``hermes kanban dispatch`` names a full cap instead of a bare "Spawned: 0" [daveey]
-# ---------------------------------------------------------------------------
-
-
-def _cli_dispatch_with_full_host_cap(monkeypatch, capsys, *, as_json):
-    """Run ``_cmd_dispatch`` against a real board whose host cap (max_in_progress=2) is full."""
-    import argparse
-    from hermes_cli import kanban_ops
-
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config", lambda: {"kanban": {"max_in_progress": 2}},
-    )
-    with kbc.connect() as conn:
-        for title in ("busy-1", "busy-2"):
-            assert kb.claim_task(conn, kb.create_task(conn, title=title, assignee="alice")) is not None
-        kb.create_task(conn, title="waits", assignee="alice")
-    args = argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=as_json)
-    assert kanban_ops._cmd_dispatch(args) == 0
-    return capsys.readouterr().out
-
-
-def test_cli_dispatch_text_names_full_host_cap(kanban_home, all_assignees_spawnable, monkeypatch, capsys):
-    out = _cli_dispatch_with_full_host_cap(monkeypatch, capsys, as_json=False)
-    assert "Spawned:      0" in out
-    assert "At capacity:  max_in_progress=2/2" in out
-
-
-def test_cli_dispatch_json_names_full_host_cap(kanban_home, all_assignees_spawnable, monkeypatch, capsys):
-    import json
-
-    payload = json.loads(_cli_dispatch_with_full_host_cap(monkeypatch, capsys, as_json=True))
-    assert payload["spawned"] == []
-    assert payload["at_capacity"] == "max_in_progress=2/2"
-
-
-def test_cli_dispatch_text_omits_capacity_line_under_cap(kanban_home, all_assignees_spawnable, monkeypatch, capsys):
-    import argparse
-    from hermes_cli import kanban_ops
-
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {"max_in_progress": 2}})
-    with kbc.connect() as conn:
-        kb.create_task(conn, title="runs", assignee="alice")
-    assert kanban_ops._cmd_dispatch(argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=False)) == 0
-    assert "At capacity" not in capsys.readouterr().out

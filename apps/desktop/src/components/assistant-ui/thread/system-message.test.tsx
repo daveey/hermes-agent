@@ -18,13 +18,13 @@ $displayTimestamps.set(true)
 const timestamp = new Date('2026-05-01T00:00:00.000Z')
 stubThreadEnvironment()
 
-function Harness({ text, asyncResult, staleNotice }: { text: string; asyncResult?: string; staleNotice?: boolean }) {
+function Harness({ text, asyncResult }: { text: string; asyncResult?: string }) {
   const message = {
     id: 'system-1',
     role: 'system',
     content: [{ type: 'text', text }],
     createdAt: timestamp,
-    metadata: { custom: { timelineTimestamp: timestamp.getTime() / 1000, asyncResult, staleNotice } }
+    metadata: { custom: { timelineTimestamp: timestamp.getTime() / 1000, asyncResult } }
   } as unknown as ThreadMessage
 
   const runtime = useExternalStoreRuntime<ThreadMessage>({
@@ -132,74 +132,5 @@ describe('slash output face', () => {
     const { container } = render(<Harness text={`slash:/usage\n${output}`} />)
 
     expect(body(container)?.className).toContain('font-mono')
-  })
-
-  it('centers a single-line status inline after the command', () => {
-    const { container } = render(<Harness text={'slash:/model\n  model → x  '} />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.className).toContain('text-center')
-    expect(row?.querySelector('.font-mono')?.textContent).toBe('/model')
-    expect(row?.textContent).toContain('·model → x')
-  })
-})
-
-describe('prefixed system notes', () => {
-  it('renders a review note as memory chrome with trimmed label and detail', () => {
-    const { container } = render(<Harness text="review: Memory updated :  saved 2 facts " />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.querySelector('.tool-memory-legendary-title')?.textContent).toBe('Memory updated')
-    expect(row?.querySelector('.tool-memory-legendary-meta')?.textContent).toBe('saved 2 facts')
-  })
-
-  it('omits the review detail span when there is no detail', () => {
-    const { container } = render(<Harness text="review:Skill saved" />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.querySelector('.tool-memory-legendary-title')?.textContent).toBe('Skill saved')
-    expect(row?.querySelector('.tool-memory-legendary-meta')).toBeNull()
-  })
-
-  it('renders a steer note with its trimmed text', () => {
-    const { container } = render(<Harness text="steer:  rerun tests  " />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.textContent).toContain('steered·rerun tests')
-  })
-
-  it('left-aligns a multiline plain note', () => {
-    const { container } = render(<Harness text={'line one\nline two'} />)
-
-    expect(container.querySelector('[data-role="system"]')?.className).toContain('text-left')
-  })
-
-  it('renders nothing for an empty system message', () => {
-    const { container } = render(<Harness text="" />)
-
-    expect(container.querySelector('[data-role="system"]')).toBeNull()
-  })
-})
-
-// [daveey] session-outcome: a blocked-card notice whose card has since left `blocked` stays in the transcript,
-// dimmed and labelled, so it no longer reads as a live ask.
-describe('stale kanban notice', () => {
-  it('renders dimmed and labelled "outdated: card moved on"', () => {
-    const { container } = render(<Harness staleNotice text="⏸ Kanban t_1 blocked — needs your OK" />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.hasAttribute('data-stale-notice')).toBe(true)
-    expect(row?.className).toContain('opacity-60')
-    expect(row?.querySelector('[data-slot="stale-notice-label"]')?.textContent).toBe('outdated: card moved on')
-    expect(row?.textContent).toContain('⏸ Kanban t_1 blocked — needs your OK')
-  })
-
-  it('a live notice renders as before, without the label', () => {
-    const { container } = render(<Harness text="⏸ Kanban t_1 blocked — needs your OK" />)
-    const row = container.querySelector('[data-role="system"]')
-
-    expect(row?.hasAttribute('data-stale-notice')).toBe(false)
-    expect(row?.querySelector('[data-slot="stale-notice-label"]')).toBeNull()
-    expect(row?.className).not.toContain('opacity-60')
   })
 })

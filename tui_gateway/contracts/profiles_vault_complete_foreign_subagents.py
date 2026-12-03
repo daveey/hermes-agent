@@ -148,7 +148,6 @@ class ProfileCanonicalSession(Result):
     last_active: float | int = 0
     message_count: int = 0
     live_message_count: int | None = None
-    outcome: dict[str, JsonValue] | None = None
 
 
 class ProfileRow(Result):
@@ -368,11 +367,12 @@ method("profiles.get_asset", params=ProfilesGetAssetParams, result=ProfilesGetAs
 # ── onboarding (methods_onboarding) ───────────────────────────────────────────────────────────
 
 
-class OnboardingStateParams(Params):
+class OnboardingStateParams(ProfileParams):
     """``assume_fresh``: the unpackaged desktop's ``--fresh-install`` launch; the backend treats this
     machine as one that never used Hermes. Packaged builds never send it."""
 
     assume_fresh: bool = False
+    sessionless: bool = False
 
 
 class OnboardingRunStateResult(Result):
@@ -386,18 +386,23 @@ class OnboardingRunStateResult(Result):
     eligible: bool
     session_id: str | None = None
     run_id: str | None = None
+    step: Literal["preferences", "model"] = "preferences"
+    started: bool = False
 
 
 method("onboarding.state", params=OnboardingStateParams, result=OnboardingRunStateResult,
        doc="Whether desktop first-run onboarding is due, and the chat in progress; reads the root profile's config.")
 
 
-class OnboardingSetRunParams(Params):
+class OnboardingSetRunParams(ProfileParams):
     """``mark_profile_offered`` also latches ``onboarding.seen.profile_build_offered`` in the root config,
     so the first chat after onboarding gets the plain intro instead of the profile offer."""
 
     run: bool
     mark_profile_offered: bool = False
+    sessionless: bool = False
+    step: Literal["preferences", "model"] | None = None
+    restart: bool = False
 
 
 method("onboarding.set_run", params=OnboardingSetRunParams, result=OnboardingRunStateResult,
@@ -686,12 +691,10 @@ class SubagentSnapshot(Result):
     accepting_steer: bool | None = None
     #: The child's own stored session (``session.transcript`` reads it by ``subagent_id``); None until it has one.
     child_session_id: str | None = None
-    #: Optional v1 execution observations (``hermes_cli.execution_observations``), absent from older gateways.
-    execution_observations: list[dict[str, JsonValue]] | None = None
 
 
 class FailedDelegation(Result):
-    """``async_delegation.failed_delegations_for_session`` row: one failed task of an async delegation."""
+    """``agent.subagents.background.failed_delegations_for_session`` row: one failed task of an async delegation."""
 
     delegation_id: str
     task_index: int = 0
@@ -717,8 +720,6 @@ class SubagentRosterEntry(Result):
     session_id: str
     subagents: int = 0
     background: int = 0
-    #: Optional v1 observations for the counted children/processes; counts stay legacy metadata, not proof.
-    execution_observations: list[dict[str, JsonValue]] | None = None
 
 
 class SubagentRosterResult(Result):

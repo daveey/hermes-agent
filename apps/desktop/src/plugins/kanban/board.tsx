@@ -11,11 +11,9 @@
 
 import {
   Button,
-  cancelUiLatency,
   cn,
   Codicon,
   compactNumber,
-  completeUiLatency,
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
@@ -33,7 +31,6 @@ import {
   DropdownMenuTrigger,
   ErrorState,
   formatModifierToken,
-  GatewayDeviceIcon,
   host,
   Input,
   isSubmitEnter,
@@ -45,7 +42,6 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  startUiLatency,
   Switch,
   Textarea,
   Tip,
@@ -69,13 +65,10 @@ import {
 import {
   $boardSlug,
   $collapsedLanes,
-  $gatewayFilter,
   $introDismissed,
   $lanesByProfile,
   boardKey,
   boardKeyPrefix,
-  boardPoll,
-  boardPollMs,
   boardsKey,
   bulkTasks,
   createTask,
@@ -83,20 +76,15 @@ import {
   estimateNew,
   fetchBoard,
   fetchBoards,
-  fetchGatewayProfiles,
   fetchProfiles,
-  multiGateway,
   patchTask,
   profilesKey,
   taskKey,
   useKanbanScope
 } from './api'
-import { isFileDrag, uploadFiles, useFileDrop } from './attach-drop'
 import { BoardSwitcher } from './board-switcher'
-import { BoardTaskDrawer } from './board-task-drawer'
-import { ExternalRunBadge } from './external-run-ui'
+import { TaskDrawer } from './drawer'
 import { EMPTY_OVERRIDE, ModelOverrideField, overrideCreateFields, type TaskModelOverride } from './model-override'
-import { $openTaskRequest, type OpenTaskRequest, snapshotOpenTask } from './open-task'
 import { OrchestrationPanel } from './orchestration'
 import { columnMeta, type KanbanBoard, type KanbanTask, type TaskEstimate } from './types'
 import {
@@ -162,30 +150,6 @@ function Meta({ children, icon }: { children: ReactNode; icon: string }) {
   )
 }
 
-/** [daveey] A shadow board's card owned by another gateway: a read-only synced copy. */
-function RemoteMarker({ home }: { home?: null | string }) {
-  const k = useKanban()
-
-  return (
-    <Tip label={k.remoteCardTip(home || '?')}>
-      <span className="shrink-0 cursor-help text-(--ui-text-quaternary) italic" data-slot="kanban-card-remote">
-        {k.remoteCard(home || '?')}
-      </span>
-    </Tip>
-  )
-}
-
-/** [daveey] The owner didn't answer: this card is the hermes-hub replica's copy. */
-function HubCopyMarker({ syncedAt }: { syncedAt?: null | number }) {
-  const k = useKanban()
-
-  return (
-    <Tip label={k.fromHubTip(ago(syncedAt) ?? '?')}>
-      <span className="shrink-0 cursor-help text-(--ui-text-quaternary) italic">{k.fromHub}</span>
-    </Tip>
-  )
-}
-
 function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
   const k = useKanban()
   const created = ago(task.created_at)
@@ -242,7 +206,6 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
           <span className="shrink-0 cursor-help font-medium text-amber-500">{k.noHeartbeat}</span>
         </Tip>
       )}
-      <ExternalRunBadge task={task} />
       {task.status === 'blocked' && task.block_kind && (
         // #124391: say WHY the card is blocked — the kind arrives on every
         // card payload; without it every blocked card reads identically.
@@ -280,10 +243,6 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
           <span className="text-(--ui-text-quaternary)">{created}</span>
         ) : null}
         <span className="min-w-0 truncate font-mono text-(--ui-text-quaternary)">{shortId(task.id)}</span>
-        {/* [daveey] Which gateway owns the card — the sidebar session row's glyph. */}
-        {task.gateway && <GatewayDeviceIcon gatewayId={task.gateway} />}
-        {task.remote && <RemoteMarker home={task.home_gateway} />}
-        {task.from_hub && <HubCopyMarker syncedAt={task.hub_synced_at} />}
       </div>
     </div>
   )
@@ -309,28 +268,11 @@ function Card({
   tenants: readonly string[]
 }) {
   const k = useKanban()
-  const qc = useQueryClient()
-  const scope = useKanbanScope()
   const [dragging, setDragging] = useState(false)
   const meta = columnMeta(task.status)
   const summary = task.latest_summary || task.body
   const fallback = useDefaultAssignee()
   const arc = arcState(task, fallback)
-
-  // OS files dropped on the card attach to this task (lane moves carry no
-  // `Files`, so the two drags never collide — see ./attach-drop).
-  const attach = useMutation({
-    mutationFn: (files: File[]) => uploadFiles(task.id, files),
-    onError: err => host.notify({ kind: 'error', message: errText(err) }),
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ['kanban', 'task', scope] })
-      void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
-    },
-    onSuccess: n => host.notify({ kind: 'success', message: k.attachedFiles(n, task.title || task.id) })
-  })
-
-  const drop = useFileDrop(files => attach.mutate(files), !attach.isPending && !task.read_only)
-  const fileOver = drop.over || attach.isPending
 
   return (
     <ContextMenu>
@@ -342,23 +284,12 @@ function Card({
             // selected = the theme's focus color (same as a focused input).
             'transition-colors hover:bg-primary/[0.06] active:cursor-grabbing',
             selected && 'border-(--dt-composer-ring) bg-[color-mix(in_srgb,var(--dt-composer-ring)_7%,transparent)]',
-            dragging && 'opacity-40',
-            fileOver && 'border-(--dt-composer-ring) bg-[color-mix(in_srgb,var(--dt-composer-ring)_7%,transparent)]'
+            dragging && 'opacity-40'
           )}
-          data-file-over={drop.over || undefined}
-          data-slot="kanban-card"
-          draggable={!task.read_only}
-          onClick={event =>
-            !task.read_only && (event.metaKey || event.ctrlKey) ? onToggleSelect(task.id) : onOpen(task.id)
-          }
+          draggable
+          onClick={event => (event.metaKey || event.ctrlKey ? onToggleSelect(task.id) : onOpen(task.id))}
           onDragEnd={() => setDragging(false)}
           onDragStart={event => {
-            if (task.read_only) {
-              event.preventDefault()
-
-              return
-            }
-
             event.dataTransfer.setData('text/plain', task.id)
             event.dataTransfer.effectAllowed = 'move'
             // Snapshot the drag image before dimming the source, so the ghost
@@ -367,16 +298,7 @@ function Card({
             setDragging(true)
           }}
           style={{ '--kanban-tone': meta.tone, borderLeftColor: meta.tone } as CSSProperties}
-          {...drop.handlers}
         >
-          {fileOver && (
-            <span className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-md border border-dashed border-(--dt-composer-ring) bg-[color-mix(in_srgb,var(--ui-bg-elevated)_82%,transparent)] text-[0.75rem] font-medium text-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <Codicon name={attach.isPending ? 'sync' : 'cloud-upload'} size="0.85rem" spinning={attach.isPending} />
-                {k.dropToAttach}
-              </span>
-            </span>
-          )}
           {/* Machine-activity arc: animates ONLY while an agent is actually on
               the card (claimed + working; amber when the heartbeat is gone).
               Queued attachment is the footer's named-agent chip — a moving
@@ -400,7 +322,7 @@ function Card({
           <Codicon name="link-external" size="0.85rem" />
           {k.open}
         </ContextMenuItem>
-        <ContextMenuItem disabled={task.read_only} onSelect={() => onToggleSelect(task.id)}>
+        <ContextMenuItem onSelect={() => onToggleSelect(task.id)}>
           <Codicon name={selected ? 'close' : 'check-all'} size="0.85rem" />
           {selected ? k.deselect : k.select(formatModifierToken('mod'))}
         </ContextMenuItem>
@@ -408,13 +330,13 @@ function Card({
         {columns
           .filter(name => name !== task.status && !isLockedTarget(name))
           .map(name => (
-            <ContextMenuItem disabled={task.read_only} key={name} onSelect={() => onMove(task.id, name)}>
+            <ContextMenuItem key={name} onSelect={() => onMove(task.id, name)}>
               <span className="size-2 rounded-full" style={{ backgroundColor: columnMeta(name).tone }} />
               {k.moveTo(columnLabel(k, name))}
             </ContextMenuItem>
           ))}
         <ContextMenuSeparator />
-        <ContextMenuItem disabled={task.read_only} onSelect={() => onDelete(task.id)} variant="destructive">
+        <ContextMenuItem onSelect={() => onDelete(task.id)} variant="destructive">
           <Codicon name="trash" size="0.85rem" />
           {k.delete}
         </ContextMenuItem>
@@ -479,12 +401,6 @@ function Column({
   const dragHandlers = {
     onDragLeave: () => setOver(false),
     onDragOver: (event: ReactDragEvent<HTMLElement>) => {
-      // OS files only land on a card (which stops propagation); the lane
-      // itself is no file target, so it neither lights up nor accepts them.
-      if (isFileDrag(event.dataTransfer)) {
-        return
-      }
-
       // Locked lanes don't preventDefault → the OS shows the no-drop cursor
       // and the drop event never fires. The lane is honest about itself.
       if (locked) {
@@ -498,10 +414,6 @@ function Column({
       setOver(true)
     },
     onDrop: (event: ReactDragEvent<HTMLElement>) => {
-      if (isFileDrag(event.dataTransfer)) {
-        return
-      }
-
       event.preventDefault()
       setOver(false)
       const id = event.dataTransfer.getData('text/plain')
@@ -641,36 +553,22 @@ function Field({ children, label }: { children: ReactNode; label: string }) {
 }
 
 function NewTaskDialog({
-  gateway,
   onClose,
   parents,
   target
 }: {
-  /** [daveey] Gateway the task is created on (registry id). */
-  gateway: string
   onClose: () => void
-  parents: Array<{ gateway?: string; id: string; title: string }>
+  parents: Array<{ id: string; title: string }>
   target: null | string
 }) {
   const k = useKanban()
   const qc = useQueryClient()
   const scope = useKanbanScope()
-  // [daveey] Another gateway has its own profiles and orchestration defaults.
-  const remote = gateway !== scope
-  const gatewayLabel = useValue(host.state.gateways).find(entry => entry.id === gateway)?.label ?? gateway
-
-  const { data: roster } = useQuery({
-    queryKey: remote ? [...profilesKey(scope), gateway] : profilesKey(scope),
-    queryFn: () => (remote ? fetchGatewayProfiles(gateway) : fetchProfiles()),
-    staleTime: 60_000
-  })
-
+  const { data: roster } = useQuery({ queryKey: profilesKey(scope), queryFn: fetchProfiles, staleTime: 60_000 })
   // Title-only creates must RUN: "auto" resolves to the orchestration default
   // (ultimately the active profile), applied at create time. Never silently
   // unassigned — parking a card is the explicit choice, not the default.
-  const localDefault = useOrchestration()?.resolved_default_assignee || 'default'
-  const resolvedDefault = remote ? 'default' : localDefault
-  const parentChoices = parents.filter(entry => !entry.gateway || entry.gateway === gateway)
+  const resolvedDefault = useOrchestration()?.resolved_default_assignee || 'default'
 
   // Board-level workspace default: a task inherits the current board's
   // configured project dir (scratch when unset, worktree in a git repo, else
@@ -743,8 +641,6 @@ function NewTaskDialog({
 
     setBusy(true)
     setError(null)
-    // [daveey] ui.card_create: submit is the clock; it ends when the card exists (below), never on failure.
-    const latencyToken = startUiLatency('ui.card_create', { board: $boardSlug.get(), gateway })
 
     try {
       const skillList = skills
@@ -754,32 +650,23 @@ function NewTaskDialog({
 
       // create() derives status (triage flag → 'triage', else 'ready'); move to
       // the requested column when they differ, so a per-column add lands right.
-      const { task, warning } = await createTask(
-        {
-          assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
-          body: bodyText.trim() || undefined,
-          goal_mode: goalMode,
-          parents: parent ? [parent] : undefined,
-          priority: Number(priority) || 0,
-          skills: skillList.length ? skillList : undefined,
-          title: trimmed,
-          triage: isTriage,
-          workspace_kind: workspaceKind,
-          ...overrideCreateFields(modelOverride),
-          // Empty → backend inherits the board's default project dir.
-          workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
-        },
-        gateway
-      )
+      const { task, warning } = await createTask({
+        assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
+        body: bodyText.trim() || undefined,
+        goal_mode: goalMode,
+        parents: parent ? [parent] : undefined,
+        priority: Number(priority) || 0,
+        skills: skillList.length ? skillList : undefined,
+        title: trimmed,
+        triage: isTriage,
+        workspace_kind: workspaceKind,
+        ...overrideCreateFields(modelOverride),
+        // Empty → backend inherits the board's default project dir.
+        workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
+      })
 
       if (task && task.status !== target) {
         await patchTask(task.id, { status: target })
-      }
-
-      if (task?.id) {
-        completeUiLatency('ui.card_create', { card_id: task.id }, latencyToken)
-      } else {
-        cancelUiLatency('ui.card_create', latencyToken)
       }
 
       // Dispatcher-presence warning ("this ready task will sit idle") — not an
@@ -791,7 +678,6 @@ function NewTaskDialog({
       await qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
       onClose()
     } catch (err) {
-      cancelUiLatency('ui.card_create', latencyToken)
       setError(errText(err))
       setBusy(false)
     }
@@ -810,17 +696,6 @@ function NewTaskDialog({
       <DialogContent className="w-[min(42rem,94vw)] max-w-none overflow-visible">
         <DialogHeader>
           <DialogTitle>{target ? k.newTaskIn(columnLabel(k, target)) : k.newTask}</DialogTitle>
-          {multiGateway() && (
-            // [daveey] Where the card will live (and run): the gateway filter's
-            // pick, else the active gateway.
-            <span
-              className="inline-flex items-center gap-1 text-[0.6875rem] text-(--ui-text-tertiary)"
-              data-slot="kanban-create-gateway"
-            >
-              <GatewayDeviceIcon gatewayId={gateway} />
-              {k.createOn(gatewayLabel)}
-            </span>
-          )}
         </DialogHeader>
         <div className="flex max-h-[min(72vh,44rem)] flex-col gap-3 overflow-y-auto pr-0.5">
           <Input
@@ -904,7 +779,7 @@ function NewTaskDialog({
             <span className="text-[0.625rem] text-(--ui-text-quaternary)">{k.modelHint}</span>
           </Field>
 
-          {parentChoices.length > 0 && (
+          {parents.length > 0 && (
             <Field label={k.parent}>
               <Select onValueChange={v => setParent(v === NO_PARENT ? '' : v)} value={parent || NO_PARENT}>
                 <SelectTrigger>
@@ -912,7 +787,7 @@ function NewTaskDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={NO_PARENT}>{k.noParent}</SelectItem>
-                  {parentChoices.map(option => (
+                  {parents.map(option => (
                     <SelectItem key={option.id} value={option.id}>
                       {option.title || option.id}
                     </SelectItem>
@@ -1028,9 +903,7 @@ function FilterMenu({
   tenant: string
 }) {
   const k = useKanban()
-  const gatewayFilter = useValue($gatewayFilter)
-  const gateways = useValue(host.state.gateways)
-  const active = Boolean(assignee || tenant || archived || gatewayFilter)
+  const active = Boolean(assignee || tenant || archived)
   const lanesByProfile = useValue($lanesByProfile)
 
   const check = (on: boolean) => (on ? <Codicon className="ml-auto" name="check" size="0.8rem" /> : null)
@@ -1048,26 +921,6 @@ function FilterMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">
-        {gateways.length > 1 && (
-          // [daveey] One board spans every gateway; narrow it to one machine.
-          <>
-            <DropdownMenuItem onSelect={() => $gatewayFilter.set('')}>
-              {k.allGateways}
-              {check(!gatewayFilter)}
-            </DropdownMenuItem>
-            {gateways.map(gateway => (
-              <DropdownMenuItem key={gateway.id} onSelect={() => $gatewayFilter.set(gateway.id)}>
-                <GatewayDeviceIcon gatewayId={gateway.id} />
-                {gateway.label}
-                {board.gateway_errors?.[gateway.id] && (
-                  <Codicon className="text-amber-500" name="warning" size="0.75rem" />
-                )}
-                {check(gatewayFilter === gateway.id)}
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuSeparator />
-          </>
-        )}
         <DropdownMenuItem onSelect={() => onAssignee('')}>
           {k.allProfiles}
           {check(!assignee)}
@@ -1255,21 +1108,13 @@ export function KanbanBoardPage() {
 
   // Live updates ride the events socket (bindApi); this interval is only the
   // slow heartbeat for socketless paths (OAuth remotes, dropped connections).
-  // [daveey] Other gateways have no socket here — poll them faster.
-  const gateways = useValue(host.state.gateways)
-  const spansGateways = gateways.length > 1
-
   const { data: board, error } = useQuery({
-    ...boardPoll(scope, slug, archived, boardPollMs(spansGateways)),
-    queryFn: () => fetchBoard(archived)
+    queryFn: () => fetchBoard(archived),
+    queryKey: boardKey(scope, slug, archived),
+    refetchInterval: 60_000
   })
 
-  // A filter naming a gateway that left the registry shows everything.
-  const pickedGateway = useValue($gatewayFilter)
-  const gatewayFilter = gateways.some(gateway => gateway.id === pickedGateway) ? pickedGateway : ''
-  const createGateway = gatewayFilter || scope
-
-  const [openTask, setOpenTask] = useState<null | OpenTaskRequest>(null)
+  const [openId, setOpenId] = useState<null | string>(null)
   const [addStatus, setAddStatus] = useState<null | string>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [search, setSearch] = useState('')
@@ -1291,23 +1136,6 @@ export function KanbanBoardPage() {
     setAddStatus(requestedLane)
     $newTaskLane.set(null)
   }, [requestedLane])
-
-  // An open-task request from outside the page (the completion toast's Open
-  // action): switch to the event's board, open the drawer, clear the request.
-  const requestedTask = useValue($openTaskRequest)
-
-  useEffect(() => {
-    if (requestedTask === null) {
-      return
-    }
-
-    if (requestedTask.board && requestedTask.board !== $boardSlug.get()) {
-      $boardSlug.set(requestedTask.board)
-    }
-
-    setOpenTask(snapshotOpenTask(requestedTask))
-    $openTaskRequest.set(null)
-  }, [requestedTask])
 
   const toggleSelect = (id: string) => {
     setSelected(prev => {
@@ -1356,10 +1184,7 @@ export function KanbanBoardPage() {
   const columnNames = board?.columns.map(col => col.name) ?? []
 
   const parentOptions = useMemo(
-    () =>
-      board?.columns
-        .flatMap(col => col.tasks)
-        .map(task => ({ gateway: task.gateway, id: task.id, title: task.title })) ?? [],
+    () => board?.columns.flatMap(col => col.tasks).map(task => ({ id: task.id, title: task.title })) ?? [],
     [board]
   )
 
@@ -1374,11 +1199,10 @@ export function KanbanBoardPage() {
     const keep = (task: KanbanTask) =>
       (!q || `${task.title} ${task.body ?? ''} ${task.id}`.toLowerCase().includes(q)) &&
       (!tenant || task.tenant === tenant) &&
-      (!assignee || task.assignee === assignee) &&
-      (!gatewayFilter || (task.gateway ?? scope) === gatewayFilter)
+      (!assignee || task.assignee === assignee)
 
     return { ...board, columns: board.columns.map(col => ({ ...col, tasks: col.tasks.filter(keep) })) }
-  }, [board, search, tenant, assignee, gatewayFilter, scope])
+  }, [board, search, tenant, assignee])
 
   const total = filtered?.columns.reduce((sum, col) => sum + col.tasks.length, 0) ?? 0
 
@@ -1541,22 +1365,6 @@ export function KanbanBoardPage() {
           />
         )}
         <SearchField aria-label={k.filterCards} onChange={setSearch} placeholder={k.filterCards} value={search} />
-        {board?.gateway_errors && (
-          // [daveey] A gateway that didn't answer: its cards are missing, say so.
-          <Tip
-            label={Object.entries(board.gateway_errors)
-              .map(([id, message]) => k.gatewayUnreachable(gateways.find(g => g.id === id)?.label ?? id, message))
-              .join('\n')}
-          >
-            <span
-              className="inline-flex cursor-help items-center gap-1 text-[0.6875rem] text-amber-500"
-              data-slot="kanban-gateway-errors"
-            >
-              <Codicon name="warning" size="0.75rem" />
-              {Object.keys(board.gateway_errors).length}
-            </span>
-          </Tip>
-        )}
         <div className="ml-auto flex items-center gap-1">
           <Tip label={k.orchestrationSettings}>
             <Button
@@ -1618,11 +1426,7 @@ export function KanbanBoardPage() {
                 onDelete={id => deleteMut.mutate(id)}
                 onDropTask={onMove}
                 onMove={onMove}
-                onOpen={id => {
-                  // [daveey] ui.card_read: the click is the clock; the drawer ends it after its detail paints.
-                  startUiLatency('ui.card_read', { board: slug, card_id: id })
-                  setOpenTask({ taskId: id, board: slug })
-                }}
+                onOpen={setOpenId}
                 onToggle={() => toggleLane(col.name, auto)}
                 onToggleSelect={toggleSelect}
                 selected={selected}
@@ -1642,13 +1446,8 @@ export function KanbanBoardPage() {
         />
       )}
 
-      <NewTaskDialog
-        gateway={createGateway}
-        onClose={() => setAddStatus(null)}
-        parents={parentOptions}
-        target={addStatus}
-      />
-      <BoardTaskDrawer board={slug} columns={columnNames} onChange={setOpenTask} task={openTask} />
+      <NewTaskDialog onClose={() => setAddStatus(null)} parents={parentOptions} target={addStatus} />
+      <TaskDrawer columns={columnNames} id={openId} onClose={() => setOpenId(null)} onOpen={setOpenId} />
     </div>
   )
 }

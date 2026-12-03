@@ -20,26 +20,16 @@ def github(tmp_path, monkeypatch):
             state["requests"].append(self.path)
             sha = state["head"]
             if self.path == "/graphql":
-                rule = None if state.get("no_required") else {"requiredStatusChecks": [
-                    {"context": "required", "app": {"databaseId": 1}}]}
                 value = {"data": {"repository": {"pullRequest": {
-                    "headRefOid": sha, "baseRefName": "main", "state": state.get("pr_state", "MERGED"),
-                    "mergedAt": "2026-11-02T13:10:04Z",
-                    "baseRef": {"branchProtectionRule": rule}},
-                    "defaultBranchRef": {"name": "main", "branchProtectionRule": rule}}}}
+                    "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
+                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
+                        {"context": "required", "app": {"databaseId": 1}}]}}}}}}
             elif "/rules/branches/" in self.path:
                 value = [[]]
-            elif "/check-suites" in self.path:
-                # One suite holding every served run: OPEN proves its latest view against it.
-                suite_sha = self.path.split("/commits/", 1)[1].split("/", 1)[0]
-                count = 100 + (0 if state.get("missing") else 1)
-                value = [{"total_count": 1, "check_suites": [{
-                    "id": 7, "app": {"id": 1}, "head_sha": suite_sha, "latest_check_runs_count": count}]}]
             elif "/check-runs" in self.path:
                 run = {"id": 42, "name": "required", "head_sha": sha,
-                       "started_at": "2026-11-02T12:51:52Z",
                        "app": {"id": 1}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
-                       "html_url": "https://github.com/acme/repo/actions/runs/42", "check_suite": {"id": 7}}
+                       "html_url": "https://github.com/acme/repo/actions/runs/42"}
                 if state.get("stale"):
                     run["head_sha"] = "b" * 40
                 runs = [] if state.get("missing") else [run]
@@ -53,16 +43,10 @@ def github(tmp_path, monkeypatch):
             elif "/statuses" in self.path:
                 value = [[]]
             elif "/pulls/" in self.path:
-                value = {"head": {"sha": sha}, "base": {"ref": "main"},
-                         "state": "open" if state.get("pr_state", "MERGED") == "OPEN" else "closed",
-                         "merged": state.get("pr_state", "MERGED") == "MERGED"}
+                value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
             else:
                 self.send_error(404)
                 return
-            if state.get("no_ci") and "/check-runs" in self.path:
-                value = [{"total_count": 0, "check_runs": []}]
-            if state.get("no_ci") and "/check-suites" in self.path:
-                value = [{"total_count": 0, "check_suites": []}]
             self.send_response(200)
             self.end_headers()
             self.wfile.write(json.dumps(value).encode())
@@ -82,8 +66,6 @@ def github(tmp_path, monkeypatch):
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    from tests.hermes_cli.test_kanban_selfwork_entry import register_chat
-    monkeypatch.setenv('HERMES_SESSION_ID', register_chat(tmp_path / 'home', '20261123_120000_pr'))
     kb.init_db()
     try:
         yield state
@@ -149,44 +131,6 @@ def test_acceptance_receipts_and_terminal_write_share_run_ownership(github):
             github.pop("race")
 
 
-@pytest.mark.platforms("linux")
-@pytest.mark.parametrize("claimed", [False, True])
-def test_origin_release_requires_completion_bound_pr_receipt(github, claimed):
-    from hermes_cli.kanban_origin_ledger import observe_owner_task
-
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
-        run = kb.claim_task(conn, tid).current_run_id if claimed else None
-        assert kb.complete_task(conn, tid, summary="verified", expected_run_id=run,
-                                metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
-
-        def verified():
-            conn.execute("SAVEPOINT observation")
-            try:
-                return observe_owner_task(conn, {"id": tid, "status": "done"}, now=123)["origin_observation"]["verified"]
-            finally:
-                conn.execute("RELEASE observation")
-
-        assert verified()
-        event = conn.execute("SELECT id,payload FROM task_events WHERE task_id=? AND kind='completed'", (tid,)).fetchone()
-        payload = json.loads(event["payload"])
-        receipt_id = payload["pr_acceptance_event_id"]
-        receipt = conn.execute("SELECT payload FROM task_events WHERE id=?", (receipt_id,)).fetchone()
-        assert json.loads(receipt[0])["head_sha"] == "a" * 40
-        conn.execute("UPDATE task_events SET run_id=NULL WHERE id=?", (receipt_id,))
-        assert not verified()  # even synthesized completion runs must own their receipt
-        completion_run = conn.execute("SELECT run_id FROM task_events WHERE id=?", (event["id"],)).fetchone()[0]
-        conn.execute("UPDATE task_events SET run_id=? WHERE id=?", (completion_run, receipt_id))
-        assert verified()
-        conn.execute("UPDATE tasks SET completion_contract='https://github.com/acme/repo/pull/8' WHERE id=?", (tid,))
-        assert not verified()
-        conn.execute("UPDATE tasks SET completion_contract='https://github.com/acme/repo/pull/7' WHERE id=?", (tid,))
-        assert verified()
-        payload.pop("pr_acceptance_event_id")
-        conn.execute("UPDATE task_events SET payload=? WHERE id=?", (json.dumps(payload), event["id"]))
-        assert not verified()  # legacy completions cannot borrow a nearby receipt
-
-
 # --- #122689: acceptance must read the repo as the ASSIGNEE profile's gh login ---
 
 @pytest.mark.platforms("posix")
@@ -196,7 +140,6 @@ def test_acceptance_runs_gh_as_the_assignee_profile(tmp_path, monkeypatch):
     `auth` naming the repository — not a retryable `infra` failure."""
     from pathlib import Path
 
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)  # resolver must not probe the real ~/.local/bin/gh
     launch_home = tmp_path / "home"
     launch_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
@@ -240,9 +183,6 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
     """An assignee profile with no GH_TOKEN/GH_CONFIG_DIR of its own must not inherit the
     launch user's ~/.config/gh (HOME/XDG_CONFIG_HOME stay the launch process's): gh is pinned
     to a profile-owned config dir, its 'not logged in' exit is classified `auth` naming the profile."""
-    from pathlib import Path
-
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)  # resolver must not probe the real ~/.local/bin/gh
     launch_home = tmp_path / "home"
     launch_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
@@ -279,6 +219,120 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
     assert "GH_TOKEN" not in captured and "GITHUB_TOKEN" not in captured
 
 
+@pytest.mark.platforms("posix")
+def test_gh_env_carries_only_gh_credentials_not_the_whole_profile_scope(tmp_path, monkeypatch):
+    """#134669: gh needs only its own login, so the child env must not overlay the assignee
+    profile's entire secret scope — provider keys and adapter secrets stay out — while the
+    #122689 identity guarantees still hold (the assignee's own GH_TOKEN wins over ambient)."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text(
+        "GH_TOKEN=b-token\nWEIXIN_ADAPTER_SECRET=wx-secret-xyz\nPROVIDER_API_KEY=sk-zzz-999\n",
+        encoding="utf-8")
+    # Ambient residue that must not decide the login.
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["GH_TOKEN"] == "b-token"  # assignee identity preserved over ambient
+    assert "WEIXIN_ADAPTER_SECRET" not in env  # non-gh profile secret stays out
+    assert "PROVIDER_API_KEY" not in env  # the assignee's provider key stays out too
+    # Ambient GH_CONFIG_DIR is dropped and no fail-closed pin fires (a GH_TOKEN exists),
+    # so gh's config dir is simply absent from the child env.
+    assert "GH_CONFIG_DIR" not in env
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("token_key", ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
+def test_enterprise_only_profile_still_gets_the_fail_closed_pin(tmp_path, monkeypatch, token_key):
+    """Every acceptance call targets github.com, where gh ignores the enterprise token vars and
+    GH_HOST. A profile holding only an enterprise login therefore has no github.com login: it
+    must get the pin, not fall through to the launcher's ~/.config/gh/hosts.yml (#134669)."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text(f"GH_HOST=ghe.corp\n{token_key}=ghe-token\n", encoding="utf-8")
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env.get("GH_TOKEN") != "launch-token"
+    assert token_key not in env and "GH_HOST" not in env
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_drops_ambient_enterprise_login_on_loginless_profile(tmp_path, monkeypatch):
+    """#134669 follow-up: the enterprise login keys are on no strip list, so an ambient
+    GHE token (the launcher's) surviving into a routed profile with no gh login of its
+    own would satisfy the fail-closed check and run gh as the launcher — the #122689
+    identity leak for GitHub Enterprise. The trio must be dropped, and the pin must fire."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("OPENAI_API_KEY=sk-aaa\n", encoding="utf-8")
+    # Ambient enterprise login the launcher happens to carry.
+    monkeypatch.setenv("GH_HOST", "ghe.corp")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "launch-ghe")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "launch-ghe-2")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert "GH_HOST" not in env and "GH_ENTERPRISE_TOKEN" not in env
+    assert "GITHUB_ENTERPRISE_TOKEN" not in env
+    # No login of its own survived, so the fail-closed pin fires instead of a fall-through.
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_keeps_the_assignee_profiles_own_proxy(tmp_path, monkeypatch):
+    """A routed child loses the launcher's .env, so a proxy in the assignee's own .env must still
+    reach gh or it cannot reach github.com; a proxy is not a login, so the pin still fires."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("HTTPS_PROXY=http://corp-proxy:3128\nNO_PROXY=localhost\n",
+                                        encoding="utf-8")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == "localhost"
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_empty_transport_var_in_assignee_env_clears_the_inherited_one(tmp_path, monkeypatch):
+    """``NO_PROXY=`` in the assignee's .env clears a shell-wide ``NO_PROXY=*`` (else gh would bypass
+    the assignee's proxy); an empty login key still is no login, so the pin fires."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("NO_PROXY", "*")
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("GH_TOKEN=\nHTTPS_PROXY=http://corp-proxy:3128\nNO_PROXY=\n",
+                                        encoding="utf-8")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == ""
+    assert "GH_TOKEN" not in env and env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
 def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, monkeypatch):
     """A card assigned to a profile that no longer exists must not run gh as the completing
     process's ambient login: classification `auth` naming the profile, gh never invoked."""
@@ -293,119 +347,3 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
-
-
-# --- contract waiver: an OWNER/REPO contract on a repo with NO required checks (agent-650ad5206a) ---
-# Such a contract could never pass acceptance and nothing could change it after creation, so workers
-# stalled and then rewrote completion_contract in kanban.db by hand. The supported way out is
-# metadata.contract_waiver, honoured only when a fresh read shows no required or reported CI.
-
-_PR7 = "https://github.com/acme/repo/pull/7"
-_WAIVER = {"reason": "repo has no CI; tests ran locally"}
-
-
-def _events(conn, tid, kind):
-    return [json.loads(r[0]) for r in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id", (tid, kind))]
-
-
-@pytest.mark.platforms("linux")
-def test_no_required_checks_names_the_waiver_and_waiver_completes(github):
-    from hermes_cli.kanban_origin_ledger import observe_owner_task
-
-    github.update(no_required=True, no_ci=True)
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
-        assert not kb.complete_task(conn, tid, result="done", metadata={"published_pr": _PR7})
-        receipt = _events(conn, tid, "pr_acceptance")[-1]
-        assert receipt["classification"] == "no_required_checks"
-        assert "contract_waiver" in receipt["detail"]
-        assert "contract_waiver" in kb.get_task(conn, tid).last_failure_error
-        assert not _events(conn, tid, "contract_waived")
-        # An empty reason is not a waiver.
-        assert not kb.complete_task(conn, tid, result="done",
-                                    metadata={"published_pr": _PR7, "contract_waiver": {"reason": " "}})
-        assert kb.complete_task(conn, tid, result="done",
-                                metadata={"published_pr": _PR7, "contract_waiver": _WAIVER})
-        assert kb.get_task(conn, tid).status == "done"
-        waived = _events(conn, tid, "contract_waived")
-        assert len(waived) == 1 and waived[0]["reason"] == _WAIVER["reason"]
-        assert waived[0]["receipt"]["classification"] == "no_required_checks"
-        assert waived[0]["receipt"]["pr_url"] == _PR7
-        conn.execute("SAVEPOINT observation")
-        try:
-            obs = observe_owner_task(conn, {"id": tid, "status": "done"}, now=123)["origin_observation"]
-        finally:
-            conn.execute("RELEASE observation")
-        assert obs["verified"]
-
-
-@pytest.mark.platforms("linux")
-def test_waiver_never_bypasses_configured_required_checks(github):
-    with connect() as conn:
-        for fault in ("failure", "missing", "pending"):
-            github.update(conclusion="failure" if fault == "failure" else
-                          "pending" if fault == "pending" else "success", head="a" * 40)
-            if fault == "missing":
-                github["missing"] = True
-            tid = kb.create_task(conn, title=fault, completion_contract="acme/repo")
-            assert not kb.complete_task(conn, tid, result="done",
-                                        metadata={"published_pr": _PR7, "contract_waiver": _WAIVER})
-            assert kb.get_task(conn, tid).status != "done"
-            assert not _events(conn, tid, "contract_waived")
-            github.pop("missing", None)
-
-
-@pytest.mark.platforms("linux")
-def test_waiver_via_kanban_complete_tool(github, monkeypatch):
-    from tools import kanban_tools as kt
-
-    github.update(no_required=True, no_ci=True)
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
-        run_id = kb.claim_task(conn, tid).current_run_id
-    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
-    refused = json.loads(kt._handle_complete({"summary": "shipped", "metadata": {"published_pr": _PR7}}))
-    assert refused.get("ok") is not True and "contract_waiver" in json.dumps(refused)
-    out = json.loads(kt._handle_complete({"summary": "shipped",
-                                          "metadata": {"published_pr": _PR7, "contract_waiver": _WAIVER}}))
-    assert out["ok"] is True
-    with connect() as conn:
-        assert kb.get_task(conn, tid).status == "done"
-        assert _events(conn, tid, "contract_waived")
-
-
-@pytest.mark.platforms("linux")
-def test_waiver_via_cli_complete(github):
-    from hermes_cli import kanban as kc
-
-    github.update(no_required=True, no_ci=True)
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
-    meta = json.dumps({"published_pr": _PR7})
-    refused = kc.run_slash(f"complete {tid} --summary shipped --metadata '{meta}'")
-    assert "contract_waiver" in refused, refused
-    meta = json.dumps({"published_pr": _PR7, "contract_waiver": _WAIVER})
-    kc.run_slash(f"complete {tid} --summary shipped --metadata '{meta}'")
-    with connect() as conn:
-        assert kb.get_task(conn, tid).status == "done"
-        assert _events(conn, tid, "contract_waived")
-
-
-@pytest.mark.platforms("linux")
-def test_create_warns_when_contract_repo_has_no_required_checks(github, monkeypatch):
-    from hermes_cli import kanban as kc
-    from tools import kanban_tools as kt
-
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    github.update(no_required=True, no_ci=True)
-    out = json.loads(kt._handle_create({"title": "pr work", "assignee": "default", "requires": [],
-                                        "completion_contract": "acme/repo"}))
-    assert out["ok"] is True and "contract_waiver" in out.get("contract_warning", "")
-    cli = kc.run_slash("create 'pr work 2' --completion-contract acme/repo")
-    assert "contract_waiver" in cli, cli
-    github["no_required"] = False
-    out = json.loads(kt._handle_create({"title": "pr work 3", "assignee": "default", "requires": [],
-                                        "completion_contract": "acme/repo"}))
-    assert out["ok"] is True and "contract_warning" not in out

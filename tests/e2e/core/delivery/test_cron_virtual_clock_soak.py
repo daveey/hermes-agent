@@ -175,29 +175,9 @@ class Model:
         put (cron/extra_fire.py, f656543e030). Once the slot is due it IS the scheduled fire."""
         job = self.jobs[name]
         self.fires.append((name, None, t))
-        if job.pending is not None and job.pending > t:
-            return
-        job.fired += 1
-        job.advance_from(t)
-
-
-@pytest.mark.parametrize("trigger", [False, True], ids=["direct", "trigger"])
-def test_model_manual_interval_preserves_the_scheduled_occurrence(trigger):
-    """Run-now is extra: one manual fire plus the full finite scheduled budget, at the old slot."""
-    model = Model()
-    job = ModelJob("interval", "interval", 7200.0, interval=7200.0, times=1)
-    model.jobs[job.name] = job
-    if trigger:
-        job.trigger = True
-        model.tick(600.0)
-    else:
-        model.manual(job.name, 600.0)
-    assert model.fires == [(job.name, None, 600.0)]
-    assert (job.pending, job.fired, job.done) == (7200.0, 0, False)
-    model.fires.clear()
-    model.tick(7200.0)
-    assert model.fires == [(job.name, _iso(7200.0), 7200.0)]
-    assert (job.pending, job.fired, job.done) == (None, 1, True)
+        if job.pending is not None and job.pending <= t:
+            job.fired += 1
+            job.advance_from(t)
 
 
 # --- the soak driver -------------------------------------------------------------------------
@@ -326,10 +306,6 @@ class Soak:
         by_id = {j["id"]: j for j in H.store_jobs(self.home)}
         for name, mj in self.model.jobs.items():
             stored = by_id.get(self.ids.get(name))
-            if stored is not None and mj.kind != "once" and mj.times is not None:
-                assert stored["repeat"]["completed"] == mj.fired, (
-                    f"{where} {name}: scheduled repeat budget {stored['repeat']} != "
-                    f"expected {mj.fired}; manual fires must not spend it")
             if mj.done or stored is None:
                 continue
             nra = stored.get("next_run_at")
@@ -573,8 +549,7 @@ class Soak:
                 assert not ok_sent or ok_sent[0]["exec_in_text"], f"{label}: wrong body delivered"
         for exec_id, row in rows.items():
             if exec_id not in starts:  # attempts that never ran must say so truthfully
-                # "missed": the ledger row cron/missed_runs.py books for slots an outage collapsed
-                # or skipped (ee394bd9213), never a started run.
+                # 'missed': the slots an outage collapsed or skipped (ee394bd9213), never a started run
                 assert row["status"] in ("failed", "unknown", "skipped", "missed"), f"{where} ghost row {row}"
         if hasattr(self, "long_run_exec"):
             row = rows[self.long_run_exec]

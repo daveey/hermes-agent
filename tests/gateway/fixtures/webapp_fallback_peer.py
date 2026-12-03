@@ -17,6 +17,10 @@ Run as ``python webapp_fallback_peer.py '<spec json>'`` with an isolated ``HERME
 - ``update_fails``: before the gateway starts, ``hermes update``'s Webapp step runs for this home and its
   build fails; once the gateway serves, ``hermes webapp``'s build succeeds;
 - ``probe_host``: a Host header to send (a public hostname), or null;
+- ``probe_bind_host``: also ask ``/api/status`` at the Webapp's own (non-loopback) ``webapp.host`` address;
+- ``report_listening``: addresses to report, once the gateway started, whether anything accepts a
+  connection on the Webapp's port there;
+- ``address_wait``: seconds to wait for a ``webapp.host`` no interface holds yet (default: the runtime's);
 - ``credential``: the stored browser credential this gateway finds: ``"folder-is-a-file"`` (a plain
   file where the ``webapp/`` folder goes), ``"token-is-a-folder"`` (a folder where
   ``webapp/session-token`` goes), ``"not-utf8"`` (the token saved as UTF-16), or null for a
@@ -30,7 +34,6 @@ import errno
 import json
 import os
 from pathlib import Path
-import random
 import socket
 import subprocess
 import sys
@@ -40,37 +43,10 @@ SEEDED_TOKEN = "seeded-browser-credential-from-an-earlier-0"  # 43 URL-safe char
 INDEX = "<!doctype html><html><body>WEBAPP_BUNDLE</body></html>"
 
 
-def _ephemeral_floor() -> int:
-    """The lowest port the OS hands out for ``bind(0)`` and outgoing connections (Linux reads its
-    configured range; macOS and Windows start at 49152)."""
-    try:
-        return int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
-    except (OSError, ValueError, IndexError):
-        return 49152
-
-
 def free_port() -> int:
-    """A free loopback port for the Webapp's fixed ``webapp.port``, chosen below the OS's ephemeral range.
-
-    The peer binds it seconds later, after its imports. A port from ``bind(0)`` sits in the ephemeral
-    range, where any other process (the parallel test workers' servers and clients) may get it in the
-    meantime, and the Webapp then reports ``could not listen ... (Address already in use)``. Ports
-    below that range are only ever taken by a program that asks for one by number."""
-    floor = min(_ephemeral_floor(), 32768)
-    if floor <= 20000:  # an unusual ephemeral range leaves no room below it: take one from the OS
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            return probe.getsockname()[1]
-    rng = random.SystemRandom()
-    for _ in range(200):
-        port = rng.randrange(20000, floor)
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    raise AssertionError(f"no free loopback port in 20000-{floor - 1}")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def run(tmp_path, spec) -> dict:
@@ -200,6 +176,14 @@ async def _native_session_list(runner, origin) -> bool:
         return "result" in await rpc(ws, "session.list")
 
 
+def _accepts(address, port) -> bool:
+    try:
+        socket.create_connection((address, port), timeout=5).close()
+    except OSError:
+        return False
+    return True
+
+
 def _mounted_state(home):
     web = sys.modules.get("hermes_cli.web_server")
     if web is None:
@@ -236,7 +220,7 @@ async def probe(spec):
     from gateway.control_socket import GatewayControlServer
     from gateway.run import GatewayRunner
     from gateway.run_api import stop_gateway_api
-    from gateway.run_runtime import start_gateway_runtime_api
+    from gateway.run_runtime_listener import WEBAPP_ADDRESS_WAIT_SECONDS, start_gateway_runtime_api
     from gateway.session_authority import initialize_session_authority
     import hermes_cli.webapp
 
@@ -302,14 +286,21 @@ async def probe(spec):
 
     report = {"start_error": None}
     try:
-        await start_gateway_runtime_api(runner)
+        await start_gateway_runtime_api(runner, address_wait=spec.get("address_wait", WEBAPP_ADDRESS_WAIT_SECONDS))
     except BaseException as exc:  # what would take the whole gateway down
         report["start_error"] = f"{type(exc).__name__}: {exc}"
         report["start_traceback"] = traceback.format_exc()
         return report
-    api = runner.session_api
+    api = getattr(runner, "session_api", None)
+    report.update(api_origin=None if api is None else api.api_origin,
+                  status=ask("webapp-status"), launch=ask("webapp-launch"))
+    report["listening"] = {address: _accepts(address, port) for address in spec.get("report_listening", ())}
+    if api is None:
+        report["native_session_list"] = False
+        if rival is not None:
+            rival.close()
+        return report
     origin = api.api_origin
-    report.update(api_origin=origin, status=ask("webapp-status"), launch=ask("webapp-launch"))
     try:
         async with httpx.AsyncClient(base_url=origin, timeout=20) as client:
             loopback = await client.get("/api/status")  # mounts the dashboard on the private listener
@@ -320,6 +311,14 @@ async def probe(spec):
                 foreign = await client.get("/api/status", headers={"Host": spec["probe_host"]})
                 report["probe_host_status_code"] = foreign.status_code
                 report["redirect_uri_for_probe_host"] = _redirect_uri(spec["probe_host"])
+            if spec.get("probe_bind_host"):
+                bound = spec["webapp"]["host"]
+                own = f"http://[{bound}]:{port}" if ":" in bound else f"http://{bound}:{port}"
+                async with httpx.AsyncClient(base_url=own, timeout=20) as direct:
+                    at_address = await direct.get("/api/status")
+                    report["bind_host_status_code"] = at_address.status_code
+                    report["bind_host_sessions_code"] = (await direct.get("/api/sessions")).status_code
+                report["loopback_sessions_code"] = (await client.get("/api/sessions")).status_code
             report["state"] = _mounted_state(home)
             report["native_session_list"] = await _native_session_list(runner, origin)
             if not spec.get("built", True):

@@ -3,23 +3,16 @@
 // lives in core but has no other public door.
 
 export const PANES_AREA = 'panes'
-/** Full-window strip between the native titlebar band and workspace tabs.
- *  Render contributions in order; an empty area takes no space. */
-export const TOP_STRIP_AREA = 'shell.topStrip'
-/** Persistent strip inside the workspace zone, below its titlebar/header and
- * above the active chat/page. Ordered guests returning null take no space. */
-export const MAIN_PANE_TOP_AREA = 'workspace.mainTop'
-/** [daveey] Right end of the tab strip of the zone that shows the Sessions
- *  pane, after its tabs (Sessions / Bots). Render contributions in order; the
- *  slot shrinks and scrolls sideways before it ever pushes the tabs away, and
- *  an empty area takes no space. Not mounted while that strip is hidden. */
-export const SESSIONS_TAB_STRIP_AREA = 'sessions.tabStrip'
 export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' } as const
 /** Titlebar slots are PERMANENT mount points: a component registered here
  *  stays mounted across chat ↔ page navigation, so `useEffect` setup/cleanup
  *  runs once per registration, not once per route. Page-owned controls that
  *  should exist only while a page is up go to `WORKSPACE_PAGE_HEADER_AREA`. */
 export const TITLEBAR_AREAS = { center: 'titleBar.center', left: 'titleBar.left', right: 'titleBar.right' } as const
+/** Which session a composer belongs to, read from inside a `composer.top` contribution: the
+ *  main composer and every tile's answer for their own session, so a banner can tell whose
+ *  chat it sits above. */
+export { type ComposerSessionInfo, useComposerSession } from '@/app/chat/composer/scope'
 /** Per-card labels on Kanban tiles: register a `KANBAN_CARD_AREAS.badges`
  *  data contribution whose `decorate({ id, status, tenant, assignee },
  *  { tenants })` returns `{ label, tone?, tooltip? }` (or a few, or `null`). Core paints

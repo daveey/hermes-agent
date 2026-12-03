@@ -1,23 +1,31 @@
-"""Aurora Kanban CLI and agent-tool dispatchers.
+"""Aurora Kanban CLI dispatcher and backward-compatible tool-dispatch facade.
 
 Topical sibling of ``hermes_cli.aurora_kanban`` — re-exported from ``aurora_kanban``
-for full backward compatibility.
+for full backward compatibility. Agent tool dispatch lives in
+:mod:`hermes_cli.kanban_aurora_tools` so there is one canonical tool dispatcher.
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-import hashlib
 import json
-import logging
 import os
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Mapping
-import urllib.parse
+
+from hermes_cli import control_plane
+from hermes_cli.kanban_aurora_tools import (
+    COMPLETION_MARK,
+    _continue_refusal,
+    _create_stamp,
+    _landed_wake_at,
+    _schedule_fields,
+    _stamp_created,
+    _stamp_landed,
+    _stamp_link,
+    completion_digest,
+)
 
 if TYPE_CHECKING:
     from hermes_cli.aurora_kanban import AuroraKanbanClient
-
-_log = logging.getLogger(__name__)
 
 
 def _ak():
@@ -124,6 +132,7 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
         src_env=os.environ,
         client=cli,
     )
+    hr = ak._parse_human_request_arg(getattr(args, "human_request", None))
     res = ak.create_card_from_fields(
         title=title,
         body=body,
@@ -142,9 +151,11 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None
         owning_session_id=owning_sid,
         depends_on=parents,
         idempotency_key=getattr(args, "idempotency_key", None),
+        human_request=hr,
         metadata=_create_stamp(status, parents) or None,
         client=cli,
     )
+    _stamp_created(cli, res, actor=str(getattr(args, "created_by", None) or "cli"))
     if as_json:
         # Top-level ``id`` like the SQLite path's ``create --json``: hermes-hub reads it as the receipt's task id.
         card_id = (res.get("card") or {}).get("id")
@@ -235,105 +246,17 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
     block_kind = str(getattr(args, "kind", None) or "human")
     if block_kind == "human" and ak._SCHEDULED_UNTIL_RE.search(reason):
         block_kind = "time"
-    res = ak.patch_card(
-        tid,
-        {"status": "blocked", "block_kind": block_kind, "blocking_question": reason},
-        actor="cli",
-        client=cli,
-    )
+    fields: dict[str, Any] = {"status": "blocked", "block_kind": block_kind, "blocking_question": reason}
+    hr = ak._parse_human_request_arg(getattr(args, "human_request", None))
+    if hr is not None:
+        fields["human_request"] = hr
+    res = ak.patch_card(tid, fields, actor="cli", client=cli)
     _stamp_landed(cli, tid, res, kind="blocked", actor="cli")
     if as_json:
         print(json.dumps(res, indent=2))
     else:
         print(f"Blocked {tid} (aurora)")
     return 0
-
-
-def _schedule_fields(reason: str, wake_check: str, wake_every: Any, until: str, *,
-                     awaiting: Any = None, awaiting_why: Any = None,
-                     check_every: Any = None, clock_only: bool = False) -> dict[str, Any]:
-    """PATCH fields for a park: the honored wake (the park's own clock or the fixed 24 h backstop, t_98fddbcad25344d6)
-    and its escalation deadline, written in the same request as the status change."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    ak = _ak()
-    now = int(datetime.now(UTC).timestamp())
-    meta = ak._build_schedule_metadata(
-        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
-        awaiting=awaiting, awaiting_why=awaiting_why, check_every=check_every, clock_only=clock_only,
-    )
-    meta.setdefault("awaiting", None)
-    meta["clock_only"] = bool(clock_only)
-    meta["scheduled_until"] = stamp.wake_backstop(str(meta.get("scheduled_until") or ""), now=now)
-    meta[stamp.KEY] = stamp.policy("scheduled", kind="scheduled", now=now,
-                                   wake_at=stamp.epoch(meta["scheduled_until"]))
-    return {"status": "scheduled", "metadata": meta}
-
-
-def _stamp_landed(cli: AuroraKanbanClient, tid: str, res: Any, *, kind: str, actor: str, parents: bool = False) -> None:
-    """Stamp the deadline for the status the write actually landed in (read from its reply, never assumed)."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    card = (res or {}).get("card") if isinstance(res, Mapping) else None
-    status = card.get("status") if isinstance(card, Mapping) else None
-    if isinstance(status, str) and isinstance(card, Mapping):
-        wake_at = _landed_wake_at(card) if status == "scheduled" else None
-        parked_at = int(datetime.now(UTC).timestamp()) if status == "scheduled" else stamp.epoch(card.get("blocked_at"))
-        if parked_at is not None:
-            stamp.stamp(cli, tid, status, kind=kind, actor=actor, now=parked_at,
-                        wake_at=wake_at, parents=parents, expected_version=card.get("version"),
-                        extra={"scheduled_until": stamp.iso(wake_at)} if wake_at else None)
-
-
-def _landed_wake_at(card: Mapping[str, Any]) -> int | None:
-    """The clock of a park the control plane chose itself: a block or blocked create whose question names
-    ``SCHEDULED_UNTIL=<iso>`` lands ``scheduled`` with that wake in ``metadata.scheduled_until``
-    (t_a964a1c87eb0422b). Read from the landed card, never re-parsed from the question."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    meta = card.get("metadata")
-    wake = stamp.epoch(meta.get("scheduled_until")) if isinstance(meta, Mapping) else None
-    return wake or stamp.epoch(card.get("scheduled_until"))
-
-
-def _stamp_created(cli: AuroraKanbanClient, res: Any, *, actor: str) -> None:
-    """A create the control plane landed as a timed ``scheduled`` park carries a stamp for the status it asked
-    for (blocked), which the census rightly ignores; stamp the landed park once, bound to its own wake."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    card = res.get("card") if isinstance(res, Mapping) else None
-    if not isinstance(card, Mapping) or card.get("status") != "scheduled" or not card.get("id"):
-        return
-    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    if stamp.read(card, meta) is not None:
-        return
-    _stamp_landed(cli, str(card["id"]), res, kind="created", actor=actor)
-
-
-def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
-    """Creation metadata carrying the deadline for the status the card lands in, in the create request itself.
-    The control plane lands a ready/todo card with open parents as ``blocked``/``dependency`` (blocked_at = now);
-    if every parent is already done it lands ``ready`` and the census ignores the mismatched stamp. A blocked create
-    the control plane turns into a timed ``scheduled`` park is restamped from its reply by ``_stamp_created``."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    landing = "blocked" if status == "blocked" or (parents and status in ("ready", "todo")) else status
-    rec = stamp.policy(landing, kind=actor_kind, now=int(datetime.now(UTC).timestamp()),
-                       parents=bool(parents) and status != "blocked")
-    return {stamp.KEY: rec} if rec else {}
-
-
-def _stamp_link(cli: AuroraKanbanClient, tid: str, res: Any, *, actor: str) -> None:
-    """A link that moved the dependent card into blocked/dependency stamps that new park once. A card the link did
-    not move (already blocked, running, scheduled) keeps its own park's deadline: nothing is renewed here."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-    card = (res or {}).get("card") if isinstance(res, Mapping) else None
-    if not isinstance(card, Mapping) or card.get("status") != "blocked" or card.get("block_kind") != "dependency":
-        return
-    now = int(datetime.now(UTC).timestamp())
-    blocked_at = stamp.epoch(card.get("blocked_at"))
-    if not blocked_at or blocked_at < now - stamp.BLOCK_SLACK_S:
-        return
-    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    if stamp.read(card, meta) is not None:
-        return
-    stamp.stamp(cli, tid, "blocked", kind="linked", actor=actor, now=blocked_at, parents=True,
-                expected_version=card.get("version"))
 
 
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
@@ -352,9 +275,14 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | No
         print(f"kanban schedule: {exc}", file=sys.stderr)
         return 2
     fields = _schedule_fields(
-        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
-        awaiting=awaiting, awaiting_why=getattr(args, "awaiting_why", None),
-        check_every=getattr(args, "check_every", None), clock_only=bool(getattr(args, "clock_only", False)),
+        reason=reason,
+        wake_check=wake_check,
+        wake_every=wake_every,
+        until=until,
+        awaiting=awaiting,
+        awaiting_why=getattr(args, "awaiting_why", None),
+        check_every=getattr(args, "check_every", None),
+        clock_only=bool(getattr(args, "clock_only", False)),
     )
     res = ak.patch_card(tid, fields, actor="cli", client=cli)
     if reason:
@@ -370,6 +298,7 @@ def _cli_wait_check(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | 
     ak = _ak()
     target_id = str(
         getattr(args, "target_id", None)
+        or getattr(args, "target", None)
         or getattr(args, "task_id", None)
         or getattr(args, "id", None)
         or ""
@@ -380,7 +309,7 @@ def _cli_wait_check(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | 
     card = detail.get("card") if isinstance(detail, dict) and isinstance(detail.get("card"), dict) else detail
     cur_status = str((card or {}).get("status") or "").strip().lower()
     raw_until = getattr(args, "until", None)
-    raw_from = getattr(args, "from_status", None) or getattr(args, "from", None)
+    raw_from = getattr(args, "from_status", None) or getattr(args, "from", None) or getattr(args, "since", None)
     if raw_until:
         wanted = {s.strip().lower() for s in str(raw_until).split(",") if s.strip()}
         ready = cur_status in wanted
@@ -431,15 +360,20 @@ def _cli_edit(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | None:
         ("title", "title"),
         ("body", "body"),
         ("priority", "priority"),
+        ("result", "result"),
         ("assignee", "assignee"),
         ("model", "model_override"),
         ("provider", "provider_override"),
         ("reasoning_effort", "reasoning_effort"),
         ("branch", "branch_name"),
+        ("completion_contract", "completion_contract"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
             fields[dst] = val
+    raw_requires = getattr(args, "requires", None)
+    if raw_requires is not None:
+        fields["required_capabilities"] = ak._parse_caps_arg(raw_requires)
     if not fields:
         return None
     res = ak.patch_card(tid, fields, actor="cli", client=cli)
@@ -496,6 +430,7 @@ def _cli_governors(_args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | 
 
 _CLI_HANDLERS: dict[str, Callable[[Any, AuroraKanbanClient, bool], int | None]] = {
     "list": _cli_list,
+    "ls": _cli_list,
     "show": _cli_show,
     "create": _cli_create,
     "comment": _cli_comment,
@@ -518,557 +453,25 @@ _CLI_HANDLERS: dict[str, Callable[[Any, AuroraKanbanClient, bool], int | None]] 
 
 
 def try_cli_dispatch(action: str, args: Any, *, client: AuroraKanbanClient | None = None) -> int | None:
-    """Handle ``hermes kanban`` CLI verbs directly against Aurora when ``HERMES_AURORA_KANBAN=1``.
+    """Handle ``hermes kanban`` CLI verbs directly against Aurora when Aurora is enabled.
 
-    Returns an integer shell exit code when handled, or ``None`` to fall through to SQLite CLI.
+    Returns an integer shell exit code when handled, or ``None`` to fall through to
+    ``kanban_aurora`` or local SQLite CLI.
     """
     ak = _ak()
-    if not ak.is_enabled():
+    if not (ak.is_enabled() or control_plane.configured_url()):
         return None
     handler = _CLI_HANDLERS.get(action)
     if handler is None:
         return None
-    cli = client or ak.AuroraKanbanClient()
+    base_url = ak._env_lookup(("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL")) or control_plane.configured_url() or None
+    api_token = ak.control_plane_token() or control_plane.configured_token()
+    cli = client or ak.AuroraKanbanClient(base_url=base_url, api_token=api_token)
     as_json = bool(getattr(args, "json", False))
     try:
         return handler(args, cli, as_json)
     except ak.AuroraKanbanError:
         return None
-
-
-# --- Tool dispatch handlers --------------------------------------------------
-
-
-def _tool_list(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    status = a.get("status")
-    lane = a.get("board") or a.get("tenant")
-    if lane == "default":
-        lane = None
-    limit = int(a.get("limit") or 50)
-    include_terminal = bool(a.get("include_terminal") or a.get("all") or status in ak.TERMINAL_STATUSES)
-    cards = cli.list_cards(
-        status=str(status) if status else None,
-        lane=str(lane) if lane else None,
-        owning_session_id=str(a["session_id"]) if a.get("session_id") else None,
-        include_terminal=include_terminal,
-        limit=max(1, min(limit, 500)),
-    )
-    return json.dumps({"ok": True, "source": "aurora", "tasks": [ak.translate_card(c) for c in cards]})
-
-
-def _tool_show(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
-    detail = ak.get_card_detail(tid, client=cli)
-    return json.dumps({"ok": True, **detail})
-
-
-def _tool_create(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    title = str(a.get("title") or "").strip()
-    if not title:
-        return json.dumps({"ok": False, "error": "title is required"})
-    caps = ak._parse_caps_arg(a.get("runs_on")) or ak._parse_caps_arg(a.get("requires"))
-    skills = ak._parse_caps_arg(a.get("skills"))
-    parents = list(a.get("parents") or a.get("depends_on") or ())
-    lane = str(a.get("board") or a.get("tenant") or "default").strip() or "default"
-    raw_st = a.get("status") or a.get("initial_status")
-    if a.get("triage"):
-        status = "triage"
-    elif raw_st in (None, "", "running"):
-        status = "ready"
-    else:
-        status = str(raw_st)
-    owning_sid = ak._resolve_create_owning_session(
-        a.get("session_id"),
-        default_tid=default_tid,
-        src_env=src_env,
-        client=cli,
-    )
-    create_hr = ak._parse_human_request_arg(a.get("human_request"))
-    create_meta = dict(a.get("metadata") or {}) if isinstance(a.get("metadata"), Mapping) else {}
-    if create_hr is not None:
-        create_meta["human_request"] = create_hr
-    create_meta.update(_create_stamp(status, parents))
-    create_choices = ak._extract_choices_from_hr(a.get("choices") or a.get("blocking_choices"), create_hr)
-    create_bk: str | None = None
-    create_bq: str | None = None
-    if status == "blocked":
-        create_bk = str(a.get("block_kind") or a.get("kind") or ("needs_input" if create_hr else "human")).strip()
-        hr_q = str(create_hr.get("action") or create_hr.get("question") or "").strip() if create_hr else ""
-        create_bq = str(a.get("blocking_question") or a.get("reason") or hr_q or title).strip()
-    res = ak.create_card_from_fields(
-        title=title,
-        body=str(a.get("body") or ""),
-        lane=lane,
-        status=status,
-        priority=int(a.get("priority") or 0),
-        created_by=str(a.get("created_by") or actor),
-        assignee=a.get("assignee"),
-        required_capabilities=caps,
-        skills=skills,
-        model_override=a.get("model_override") or a.get("model"),
-        provider_override=a.get("provider_override") or a.get("provider"),
-        reasoning_effort=a.get("reasoning_effort"),
-        workspace_kind=str(a.get("workspace_kind") or a.get("workspace") or "scratch"),
-        branch_name=a.get("branch_name") or a.get("branch"),
-        owning_session_id=owning_sid,
-        depends_on=parents,
-        idempotency_key=a.get("idempotency_key"),
-        block_kind=create_bk,
-        blocking_question=create_bq,
-        blocking_choices=create_choices or None,
-        human_request=create_hr,
-        metadata=create_meta or None,
-        client=cli,
-    )
-    _stamp_created(cli, res, actor=actor)
-    return json.dumps({"ok": True, "task_id": res["card"]["id"], **res})
-
-
-def _tool_comment(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    body = str(a.get("body") or a.get("message") or "").strip()
-    if not tid or not body:
-        return json.dumps({"ok": False, "error": "task_id and body are required"})
-    res = ak.post_card_comment(tid, body, author=actor, client=cli)
-    return json.dumps({"ok": True, "task_id": tid, **res})
-
-
-# Lease attestation of a card's metadata.completion. Must match hermes-core-wt-land's
-# AURORA_COMPLETION_MARK and aurora_completion_digest byte for byte.
-COMPLETION_MARK = "completion-sha256="
-
-
-def completion_digest(md: dict[str, Any]) -> str:
-    canon = json.dumps(md, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
-
-
-def _record_leased_completion_metadata(
-    tid: str,
-    run_id: str,
-    completion_md: dict[str, Any],
-    actor: str,
-    cli: AuroraKanbanClient,
-) -> str | None:
-    """Persist metadata.completion before lease completion; returns JSON error string on failure."""
-    ak = _ak()
-    try:
-        current = cli.get_card(tid).get("card") or {}
-        merged = dict(current.get("metadata") or {}) if isinstance(current.get("metadata"), dict) else {}
-        merged["completion"] = {"run_id": run_id, "metadata": dict(completion_md)}
-        ak.patch_card(tid, {"metadata": merged}, actor=actor, client=cli)
-        return None
-    except ak.AuroraKanbanError as exc:
-        return json.dumps({
-            "ok": False,
-            "source": "aurora",
-            "task_id": tid,
-            "error": f"completion metadata not recorded: {exc}",
-            "status": exc.status,
-        })
-
-
-def _tool_complete(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
-    summary = str(a.get("result") or a.get("summary") or "Completed").strip()
-    run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    completion_md = a.get("metadata")
-    if completion_md is not None and not isinstance(completion_md, dict):
-        return json.dumps({"ok": False, "source": "aurora", "error": "metadata must be an object"})
-    leased = bool(run_id and lease_tok and tid == default_tid)
-    unrecorded: str | None = None
-    if completion_md and not leased:
-        # Only a run completing its own lease records completion metadata (a review's verdict); an unleased
-        # caller must neither create one nor overwrite a run's real record.
-        unrecorded = "completion metadata not recorded: only the card's own leased run records it"
-    elif completion_md:
-        # Aurora's lease completion carries no metadata, so completion metadata lives in the card's
-        # metadata.completion = {"run_id": <this lease's run>, "metadata"} and is attested by the
-        # lease completion summary prefix completion-sha256=<sha256(canonical JSON)>.
-        err = _record_leased_completion_metadata(tid, run_id, completion_md, actor, cli)
-        if err is not None:
-            return err
-    if leased:
-        lease_summary = f"{COMPLETION_MARK}{completion_digest(completion_md)} {summary}" if completion_md else summary
-        # Fenced by the lease: any rejection (409 stale lease, 4xx, transport error) propagates as an
-        # error result (try_tool_dispatch). Never fall back to an unfenced PATCH: a worker that lost its
-        # lease must not complete its replacement's card.
-        resp = cli._request(
-            "POST",
-            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete",
-            body={"lease_token": lease_tok, "summary": lease_summary[:240], "result": summary, "next_status": "done"},
-        )
-        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
-    res = ak.patch_card(tid, {"status": "done", "result": summary}, actor=actor, client=cli)
-    if unrecorded:
-        res = {**res, "warning": unrecorded}
-    return json.dumps({"task_id": tid, **res})
-
-
-def _tool_block(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
-    hr = ak._parse_human_request_arg(a.get("human_request"))
-    hr_action = str(hr.get("action") or hr.get("question") or "").strip() if hr else ""
-    question = str(a.get("reason") or a.get("question") or hr_action or "Blocked").strip()
-    choices = ak._extract_choices_from_hr(a.get("choices"), hr)
-    block_kind = str(a.get("block_kind") or a.get("kind") or "human")
-    if block_kind == "human" and ak._SCHEDULED_UNTIL_RE.search(question):
-        block_kind = "time"
-    run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    if run_id and lease_tok and tid == default_tid:
-        # Lease rejections propagate (see _tool_complete): no unfenced PATCH fallback.
-        block_body: dict[str, Any] = {
-            "lease_token": lease_tok,
-            "block_kind": block_kind,
-            "question": question,
-            "choices": choices,
-        }
-        if hr is not None:
-            block_body["human_request"] = hr
-        resp = cli._request(
-            "POST",
-            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
-            body=block_body,
-        )
-        _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
-        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
-    patch_fields: dict[str, Any] = {
-        "status": "blocked",
-        "block_kind": block_kind,
-        "blocking_question": question,
-    }
-    if choices:
-        patch_fields["blocking_choices"] = choices
-    if hr is not None:
-        patch_fields["human_request"] = hr
-    res = ak.patch_card(tid, patch_fields, actor=actor, client=cli)
-    _stamp_landed(cli, tid, res, kind="blocked", actor=actor)
-    return json.dumps({"task_id": tid, **res})
-
-
-def _tool_schedule(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
-    reason = str(a.get("reason") or a.get("note") or "").strip()
-    wake_check = str(a.get("wake_check") or a.get("check_cmd") or a.get("check") or "").strip()
-    wake_every = a.get("wake_every") or a.get("every") or a.get("wake_every_seconds")
-    until = str(a.get("until") or a.get("scheduled_until") or "").strip()
-    awaiting = ak._normalize_awaiting(a.get("awaiting"), a.get("awaiting_why"))  # AuroraKanbanError -> error result
-    fields = _schedule_fields(
-        reason=reason, wake_check=wake_check, wake_every=wake_every, until=until,
-        awaiting=awaiting, awaiting_why=a.get("awaiting_why"),
-        check_every=a.get("check_every"), clock_only=a.get("clock_only") is True,
-    )
-    res = ak.patch_card(tid, fields, actor=actor, client=cli)
-    if reason:
-        try:
-            ak.post_card_comment(tid, f"Scheduled: {reason}", author=actor, client=cli)
-        except ak.AuroraKanbanError:
-            _log.debug("aurora_kanban: schedule comment failed for %s", tid, exc_info=True)
-    return json.dumps({"task_id": tid, **res})
-
-
-_CONTINUE_MAX_RESUME_S = 86400
-_CONTINUE_UNPROBED_MAX_S = 7200
-
-
-def _continue_args(a: Mapping[str, Any]) -> tuple[str, int, str, int | None, Any] | str:
-    """Validate ``kanban_continue`` args: (checkpoint, resume_after_s, wake_check, check_every, awaiting) or an error."""
-    checkpoint = str(a.get("checkpoint") or a.get("summary") or "").strip()
-    if not checkpoint:
-        return ("checkpoint is required — write what is done, current state, next steps and background jobs to "
-                "re-adopt so the next run can resume")
-    raw_after = a.get("resume_after_seconds", 0)
-    if raw_after is not None and (isinstance(raw_after, bool) or not isinstance(raw_after, (int, float))):
-        return "resume_after_seconds must be an integer number of seconds"
-    after = int(raw_after or 0)
-    if after < 0 or after > _CONTINUE_MAX_RESUME_S:
-        return f"resume_after_seconds must be between 0 and {_CONTINUE_MAX_RESUME_S}"
-    wake_check = str(a.get("wake_check") or "").strip()
-    if after > _CONTINUE_UNPROBED_MAX_S and not wake_check and not a.get("clock_only"):
-        return (f"resume_after_seconds over {_CONTINUE_UNPROBED_MAX_S} needs wake_check (or clock_only for a pure "
-                "time wait)")
-    if a.get("clock_only") is not None and not isinstance(a.get("clock_only"), bool):
-        return "clock_only must be true or false"
-    check_every: int | None = None
-    if a.get("check_every") is not None:
-        raw_every = a["check_every"]
-        if isinstance(raw_every, bool) or not isinstance(raw_every, int):
-            return "check_every must be an integer number of seconds"
-        check_every = max(120, min(raw_every, 21600))
-    return checkpoint, after, wake_check, check_every, a.get("awaiting")
-
-
-def _continue_refusal(tid: str, default_tid: str, run_id: str, cli: AuroraKanbanClient) -> str | None:
-    """The reason ``kanban_continue`` must change nothing, or None when this run holds ``tid``."""
-    if not tid:
-        return "task_id is required"
-    if default_tid and tid != default_tid:
-        return f"kanban_continue only ends this worker's own run ({default_tid}), not {tid}"
-    if not run_id:
-        # continue is a run-lifecycle verb: without a run to end it would just reopen the card (even a done one).
-        return ("kanban_continue ends a worker run; no HERMES_CONTROL_PLANE_RUN_ID is set, so there is no run to "
-                "checkpoint. Use kanban_schedule or kanban_move instead; nothing was changed")
-    # Fence: never re-queue or park a card that is not running under this run (done, reclaimed, moved by a human).
-    card = (cli.get_card(tid) or {}).get("card") or {}
-    current = str(card.get("current_run_id") or "").strip()
-    if card.get("status") != "running" or current != run_id:
-        return (f"run {run_id} no longer holds {tid} (status={card.get('status')!r}, "
-                f"current_run_id={current or None!r}); nothing was changed")
-    return None
-
-
-def _tool_continue(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    """Checkpoint and end this worker's run WITHOUT completing the card (t_f340702dd43c48b8).
-
-    Moving a leased card off ``running`` releases its Aurora run, so the worker daemon's exit-0 fallback
-    ``/complete next_status=done`` gets 409 ``run_not_running`` and can no longer mark the unfinished card done.
-    Immediate: the card goes back to ``ready``. ``resume_after_seconds``/``wake_check``: it is parked through
-    ``/v1/cards/{id}/schedule`` (scheduled_until, wake_check, wake_every_seconds), which also releases the run.
-    The lease's own ``/complete`` accepts only ``next_status=done``, so it cannot be used here.
-    """
-    ak = _ak()
-    parsed = _continue_args(a)
-    if isinstance(parsed, str):
-        return json.dumps({"ok": False, "source": "aurora", "error": parsed})
-    checkpoint, after, wake_check, check_every, awaiting = parsed
-    run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    refusal = _continue_refusal(tid, default_tid, run_id, cli)
-    if refusal is not None:
-        return json.dumps({"ok": False, "source": "aurora", "task_id": tid or None, "error": refusal})
-    now = datetime.now(UTC)
-    continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat(), "resume_after_seconds": after}
-    if isinstance(a.get("metadata"), Mapping):
-        continuation["metadata"] = dict(a["metadata"])
-    if awaiting is not None:
-        continuation["awaiting"] = awaiting
-    ak.post_card_comment(tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor, client=cli)
-    parked = bool(after or wake_check)
-    wake_at: str | None = None
-    if parked:
-        payload: dict[str, Any] = {
-            "actor": actor,
-            "schedule_reason": f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
-            "metadata": {
-                "continuation": continuation,
-                "awaiting": dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None,
-                "clock_only": False,
-            },
-        }
-        from hermes_cli import aurora_actionability_stamp as stamp
-        # A probe-only park still gets an honored clock: the fixed 24 h backstop (t_98fddbcad25344d6).
-        wake_at = (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ") if after else \
-            stamp.wake_backstop("", now=int(now.timestamp()))
-        payload["scheduled_until"] = wake_at
-        payload["metadata"].update({
-            "scheduled_until": wake_at,
-            stamp.KEY: stamp.policy("scheduled", kind="continued", now=int(now.timestamp()),
-                                    wake_at=stamp.epoch(wake_at)),
-        })
-        if wake_check:
-            sched_meta = ak._build_schedule_metadata(wake_check=wake_check)
-            payload["wake_check"] = wake_check
-            payload["wake_every_seconds"] = check_every or 900
-            if sched_meta.get("wake_on_card"):
-                payload["wake_on_card"] = sched_meta["wake_on_card"]
-        # Wake, deadline and continuation commit together before the run is released. No post-release write may
-        # overwrite a newer owner's park if this request's response is delayed.
-        res = cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=payload)
-    else:
-        res = cli.update_card(tid, {"status": "ready", "actor": actor, "metadata": {"continuation": continuation}})
-    status = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))
-    when = f" after {after}s" if after else " when its wake_check passes" if wake_check else " now"
-    note = (f"Checkpoint saved; a fresh run will resume this card{when}. "
-            "End your turn with a one-line reply; do not call more tools.")
-    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": status,
-                       "continuation": continuation, "wake_at": wake_at, "next": note})
-
-
-def _tool_move(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    new_st = str(a.get("status") or a.get("to") or "").strip()
-    if not tid or not new_st:
-        return json.dumps({"ok": False, "error": "task_id and status are required"})
-    res = ak.patch_card(tid, {"status": new_st}, actor=actor, client=cli)
-    return json.dumps({"task_id": tid, **res})
-
-
-def _tool_link(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    parent_id = str(a.get("parent_id") or a.get("parent") or tid).strip()
-    child_id = str(a.get("child_id") or a.get("child") or "").strip()
-    if not parent_id or not child_id:
-        return json.dumps({"ok": False, "error": "parent_id and child_id are required"})
-    res = ak.link_cards(parent_id, child_id, client=cli)
-    _stamp_link(cli, child_id, res, actor=actor)
-    return json.dumps(res)
-
-
-def _tool_unlink(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    ak = _ak()
-    parent_id = str(a.get("parent_id") or a.get("parent") or tid).strip()
-    child_id = str(a.get("child_id") or a.get("child") or "").strip()
-    if not parent_id or not child_id:
-        return json.dumps({"ok": False, "error": "parent_id and child_id are required"})
-    return json.dumps(ak.unlink_cards(parent_id, child_id, client=cli))
-
-
-def _make_tool_card_action(action: str) -> Callable[..., str]:
-    def _handler(
-        a: dict[str, Any],
-        *,
-        cli: AuroraKanbanClient,
-        tid: str,
-        default_tid: str,
-        actor: str,
-        src_env: Mapping[str, str],
-    ) -> str:
-        ak = _ak()
-        if not tid:
-            return json.dumps({"ok": False, "error": "task_id is required"})
-        note = a.get("reason") or a.get("note")
-        res = ak.perform_card_action(tid, action, actor=actor, note=str(note) if note else None, client=cli)
-        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **res})
-
-    return _handler
-
-
-def _tool_heartbeat(
-    a: dict[str, Any],
-    *,
-    cli: AuroraKanbanClient,
-    tid: str,
-    default_tid: str,
-    actor: str,
-    src_env: Mapping[str, str],
-) -> str:
-    run_id = str(src_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(src_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    if run_id and lease_tok:
-        resp = cli._request(
-            "POST",
-            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/heartbeat",
-            body={"lease_token": lease_tok, "lease_ttl_seconds": 90},
-        )
-        return json.dumps({"ok": True, "source": "aurora", **resp})
-    return json.dumps({"ok": True, "source": "aurora", "noop": True})
-
-
-_TOOL_HANDLERS: dict[str, Callable[..., str]] = {
-    "kanban_list": _tool_list,
-    "kanban_show": _tool_show,
-    "kanban_create": _tool_create,
-    "kanban_comment": _tool_comment,
-    "kanban_complete": _tool_complete,
-    "kanban_block": _tool_block,
-    "kanban_schedule": _tool_schedule,
-    "kanban_continue": _tool_continue,
-    "kanban_move": _tool_move,
-    "kanban_link": _tool_link,
-    "kanban_unlink": _tool_unlink,
-    "kanban_archive": _make_tool_card_action("archive"),
-    "kanban_unblock": _make_tool_card_action("unblock"),
-    "kanban_heartbeat": _tool_heartbeat,
-}
 
 
 def try_tool_dispatch(
@@ -1077,72 +480,19 @@ def try_tool_dispatch(
     *,
     client: AuroraKanbanClient | None = None,
     env: Mapping[str, str] | None = None,
+    actor: str | None = None,
     **extra_kw: Any,
 ) -> str | None:
-    """Route agent ``tools/kanban_tools.py`` calls directly to Aurora `:8780` when ``HERMES_AURORA_KANBAN=1``.
+    """Delegate agent ``kanban_*`` tool dispatch to :func:`hermes_cli.kanban_aurora_tools.try_tool_dispatch`."""
+    from hermes_cli import kanban_aurora_tools
 
-    Returns a JSON string response when handled (zero ``kanban.db`` opens), or ``None`` if disabled/unsupported.
-    """
-    ak = _ak()
     src_env = os.environ if env is None else env
-    if not ak.is_enabled(src_env):
-        return None
-    handler = _TOOL_HANDLERS.get(tool_name)
-    if handler is None:
-        return None
-
-    cli = client or ak.AuroraKanbanClient(env=src_env)
-    a = dict(args or {})
-    default_tid = str(src_env.get("HERMES_CONTROL_PLANE_CARD_ID") or src_env.get("HERMES_KANBAN_TASK") or "").strip()
-    tid = str(a.get("task_id") or a.get("id") or default_tid).strip()
-    actor = str(a.get("author") or src_env.get("HERMES_PROFILE") or "agent").strip() or "agent"
-
-    if tool_name == "kanban_create":
-        origin_intent = extra_kw.get("origin_intent")
-        selfwork_intent = extra_kw.get("selfwork_intent")
-        if origin_intent is not None:
-            # Legacy SQLite origin-create / origin-bound selfwork-create cannot complete the
-            # SQLite origin_creation_intents -> origin-bind handshake under Aurora primary.
-            # Return a terminal no-write refusal so hermes-mail stops replaying instead of
-            # spawning duplicate Aurora cards every poll cycle.
-            return json.dumps({
-                "ok": False,
-                "created": False,
-                "status": "rejected",
-                "code": "origin_aurora_primary_retired",
-                "handoff_complete": False,
-                "error": (
-                    "Legacy SQLite origin/selfwork courier is retired under Aurora primary; "
-                    "create cards directly via Aurora."
-                ),
-            })
-        if isinstance(selfwork_intent, Mapping):
-            req_id = str(selfwork_intent.get("request_id") or "").strip()
-            if req_id and not a.get("idempotency_key"):
-                a["idempotency_key"] = req_id
-            sender = str(selfwork_intent.get("sender") or "").strip()
-            if sender and not a.get("created_by"):
-                a["created_by"] = sender
-            try:
-                raw_out = handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, src_env=src_env)
-            except ak.AuroraKanbanError as exc:
-                return json.dumps({"ok": False, "source": "aurora", "error": str(exc), "status": exc.status})
-            try:
-                parsed = json.loads(raw_out)
-            except ValueError:
-                return raw_out
-            if isinstance(parsed, dict) and parsed.get("ok") and parsed.get("task_id"):
-                parsed["created"] = True
-                parsed["disposition"] = "create"
-                parsed["ownership_pending"] = False
-                parsed["code"] = "self_work_accepted"
-                parsed["handoff_complete"] = True
-                if req_id:
-                    parsed["request_id"] = req_id
-                return json.dumps(parsed)
-            return raw_out
-
-    try:
-        return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, src_env=src_env)
-    except ak.AuroraKanbanError as exc:
-        return json.dumps({"ok": False, "source": "aurora", "error": str(exc), "status": exc.status})
+    resolved_actor = actor or str((args or {}).get("author") or src_env.get("HERMES_PROFILE") or "agent").strip() or "agent"
+    return kanban_aurora_tools.try_tool_dispatch(
+        tool_name,
+        args,
+        actor=resolved_actor,
+        env=env,
+        client=client,
+        **extra_kw,
+    )

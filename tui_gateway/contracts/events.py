@@ -114,33 +114,12 @@ event("free_tier.challenge", FreeTierChallengePayload,
 
 
 class ErrorPayload(Payload):
-    """Every ``_emit("error", …)`` site sets ``message``; ``error_surface`` rides when the gateway
-    already knows the machine code (the takeover watcher's ``SESSION_NOT_OWNED``)."""
+    """Every ``_emit("error", …)`` site sets exactly ``message``."""
 
     message: str
-    code: str | None = None
-    error_surface: ErrorSurface | None = None
-    failure_kind: Literal["exhausted", "auth_missing"] | None = None
-    reset_at: float | None = None
-    provider: str | None = None
 
 
 event("error", ErrorPayload, doc="A session-level failure outside a turn (agent init, model switch, compression, resume).")
-
-
-class AdmittedMessagePayload(Payload):
-    """``methods_prompt_admission._dispatch``: committed input, before worker output."""
-
-    stored_session_id: str
-    profile: str
-    user_row_id: int
-    message_uid: str
-    text: str
-    timestamp: float
-
-
-event("message.admitted", AdmittedMessagePayload,
-      doc="Authoritative user row for an externally admitted turn; merge by identity, never submit or resume.")
 
 
 class NoticePayload(Payload):
@@ -196,7 +175,6 @@ class MessageDeltaPayload(StreamDeltaPayload):
     turn_id: str | None = None
     segment: int | None = None
     offset: int | None = None
-    latency_trace: dict[str, str] | None = None
 
 
 event("message.delta", MessageDeltaPayload, doc="One streamed chunk of the assistant reply (null text: segment boundary).")
@@ -260,7 +238,7 @@ class UsageLimit(Payload):
 class ErrorSurface(Payload):
     """``agent/error_surface.py::_surface`` — advisory {layer, code, retryable} (+ identity, + auth hint,
     + ``resets_at`` epoch seconds when the provider named when its limit lifts, + ``usage_limit`` on a
-    usage-window plan's limit)."""
+    usage-window plan's limit, or ``org_id`` and an external ``billing_url`` on ``free_plan_limit``)."""
 
     layer: str
     code: str
@@ -268,11 +246,10 @@ class ErrorSurface(Payload):
     provider: str | None = None
     model: str | None = None
     resets_at: float | None = None
+    billing_url: str | None = None
+    org_id: str | None = None
     usage_limit: UsageLimit | None = None
     model_config = Payload.model_config | {"extra": "allow"}
-
-
-ErrorPayload.model_rebuild()  # its error_surface field names ErrorSurface, declared after it
 
 
 class BillingBlock(Payload):
@@ -307,9 +284,8 @@ class PersistedTurn(Payload):
 
 class MessageCompletePayload(Payload):
     """``prompt_turn._complete_turn_payload`` / ``session_auto_continue._emit_terminal_turn_error`` /
-    ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text`` only) /
-    ``compute_host_bridge`` (``text`` + ``status``) / ``update_pause.announce_pause`` (adds
-    ``paused_for_update``)."""
+    ``agent_callbacks._mirror_subagent_to_child`` (child watch mirror: ``text``, plus ``status`` for a completed child) /
+    ``compute_host_bridge`` (``text`` + ``status``)."""
 
     text: str | JsonValue = ""
     usage: Usage | None = None
@@ -325,15 +301,11 @@ class MessageCompletePayload(Payload):
     rendered: str | None = None
     error: str | None = None
     recoverable: bool | None = None
-    failure_kind: Literal["exhausted", "auth_missing"] | None = None
-    reset_at: float | None = None
-    provider: str | None = None
     error_surface: ErrorSurface | None = None
     partial: bool | None = None
     persisted_turn: PersistedTurn | None = None
-    #: [daveey] The turn paused at a step boundary for a Hermes core update and continues automatically
-    #: (``update_pause.announce_pause``). Absent on every other ending, including an ordinary Stop.
-    paused_for_update: bool | None = None
+    #: An interrupted turn its interrupter will continue (``session.interrupt`` ``resume``): not stopped for good.
+    paused: bool | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")
@@ -383,6 +355,7 @@ class SessionUsagePayload(Payload):
     provider: str | None = None
     fallback_model: str | None = None
     plan_gauge: PlanGauge | None = None
+    prompt_cache_warm_until: float | None = None
 
 
 event("session.usage", SessionUsagePayload, doc="Mid-turn usage tick; message.complete carries the authoritative final usage.")
@@ -414,6 +387,23 @@ class ReviewSummaryPayload(Payload):
 
 
 event("review.summary", ReviewSummaryPayload, doc="Background review of the last turn finished.")
+
+
+class PluginCardDirectivePayload(Payload):
+    name: str
+    attrs: dict[str, str] = Field(default_factory=dict)
+
+
+class PluginCardPayload(Payload):
+    """``gateway.session_completion_notes`` after a plugin card's note row committed."""
+
+    plugin_id: str
+    card_id: str
+    text: str
+    directive: PluginCardDirectivePayload | None = None
+
+
+event("plugin.card", PluginCardPayload, doc="A plugin posted a card into the session (a note, no model turn).")
 
 
 class AgentPrintPayload(Payload):
@@ -490,7 +480,7 @@ event("tool.output_risk", ToolOutputRiskPayload, doc="Tool output was classified
 
 
 class ToolProgressPayload(Payload):
-    """``agent.tool_progress_relay.tool_progress_payload`` — an MCP server's
+    """``tools.context.tool_progress_payload`` — an MCP server's
     ``notifications/progress`` for a running call, throttled to one per 500 ms per call."""
 
     tool_id: str
@@ -533,7 +523,13 @@ class NotificationShowPayload(Payload):
 
 
 class NotificationClearPayload(Payload):
+    """``scope`` names what ended. ``session``: the emitting session no longer needs the notice (it left the
+    Nous route, or its free model suppresses the line). ``account``: the account recovered, for every session
+    of this backend/profile. A client showing one notice per key for many sessions withdraws only those claims
+    and dismisses once no owner remains. Absent (older gateways): the notice is withdrawn outright."""
+
     key: str
+    scope: Literal["session", "account"] | None = None
 
 
 event("notification.show", NotificationShowPayload, doc="Show / replace a keyed out-of-band notice (toast or status bar).")
@@ -659,7 +655,7 @@ event("preview.restart.progress", PreviewRestartProgressPayload, doc="Progress l
 
 
 class SubagentOutputTailEntry(Payload):
-    """``tools/delegate_tool_results.py::_extract_output_tail`` row."""
+    """``agent/subagents/results.py::_extract_output_tail`` row."""
 
     tool: str
     preview: str
@@ -753,7 +749,7 @@ class PreviewOpenPayload(Payload):
 
 
 class PreviewClosePayload(Payload):
-    """``tools/preview_tool.py`` / ``tools/close_preview_tool.py``; ``url`` '' closes every tab."""
+    """``tools/preview_tool.py``; ``url`` '' closes every tab."""
 
     url: str = ""
 
@@ -918,34 +914,6 @@ event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
 
 
-# ── sessions.moved (names the sessions whose message rows moved) ──────────────────────────────
-
-
-class SessionsMovedEntry(OpenPayload):
-    """One session ``change_watcher._moved_sessions`` saw new message rows for. ``activity`` is the hub
-    listing's ``COALESCE(last_activity_at, started_at)``; ``last_message_id`` its newest row id (the Desktop's
-    cached tail fetches the rows after its own last id); ``parent_session_id`` lets a client treat a compression
-    child of a session it caches as its continuation; ``profile`` the store's owner profile."""
-
-    id: str
-    profile: str
-    message_count: int | None = None
-    activity: float | None = None
-    last_message_id: int
-    parent_session_id: str | None = None
-
-
-class SessionsMovedPayload(OpenPayload):
-    """``change_watcher._sessions_moved_payload``: at most once per second, only when message rows were added,
-    newest mover first (at most ``SESSIONS_MOVED_MAX``). Absent on older backends: keep polling."""
-
-    sessions: list[SessionsMovedEntry]
-
-
-event("sessions.moved", SessionsMovedPayload,
-      doc="Message rows were added to these sessions; a transcript cache fetches the rows after its cached tail.")
-
-
 __all__ = [
     "BillingBlock", "BillingStepUpVerificationPayload", "BrowserProgressPayload", "ChangeSignalPayload", "ErrorPayload",
     "ErrorSurface", "FreeTierChallengePayload", "GatewayReadyPayload", "GroupsChangedPayload",
@@ -956,7 +924,6 @@ __all__ = [
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ReactionPayload", "ResumePhaseStatus",
     "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
     "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload", "SessionUsagePayload",
-    "SessionsMovedEntry", "SessionsMovedPayload",
     "SetupReadyPayload", "SideAgentCompletePayload", "SkinPayload", "StatusUpdatePayload",
     "StreamDeltaPayload", "SubagentEventPayload", "SubagentOutputTailEntry", "TerminalClosePayload",
     "TerminalOutputPayload", "TipShowPayload", "TodoUpdatedPayload", "ToolCompletePayload",

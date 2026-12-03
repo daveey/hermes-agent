@@ -9,7 +9,6 @@ whose callers fall back to the in-repo lists on ``None``.
 from __future__ import annotations
 
 import contextvars
-import copy
 import json
 import logging
 import threading
@@ -87,8 +86,8 @@ def clear_fetch_backoff() -> None:
 def _load_catalog_config() -> dict[str, Any]:
     """Load the ``model_catalog`` config block with defaults filled in."""
     try:
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly() or {}
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
     except Exception:
         cfg = {}
     raw = cfg.get("model_catalog")
@@ -114,7 +113,7 @@ def _load_catalog_config() -> dict[str, Any]:
         "enabled": bool(raw.get("enabled", True)),
         "url": str(raw.get("url") or DEFAULT_CATALOG_URL),
         "ttl_hours": ttl_minutes / 60.0,
-        "providers": copy.deepcopy(raw["providers"]) if isinstance(raw.get("providers"), dict) else {}}
+        "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {}}
 
 
 def _cache_path() -> Path:
@@ -123,16 +122,11 @@ def _cache_path() -> Path:
     return get_hermes_home() / "cache" / "model_catalog.json"
 
 
-def _open_manifest_request(req: urllib.request.Request, *, timeout: float):
-    """Manifest transport boundary, separate from parsing and fallback policy."""
-    return urllib.request.urlopen(req, timeout=timeout)
-
-
 def _fetch_manifest(url: str, timeout: float) -> dict[str, Any] | None:
     """HTTP GET the manifest URL and return a validated dict, or None on failure."""
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": hermes_user_agent()})
-        with _open_manifest_request(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         logger.info("model catalog fetch failed (%s): %s", url, exc)

@@ -7,9 +7,13 @@
  * unit-testable without Electron; main.ts wires the fs + `ssh -G` exec in.
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+
+import { execText } from './backend-claim'
+import { sshClientFailedError } from './backend-start-failure'
 
 function parseSshConfigHosts(text) {
   const hosts: string[] = []
@@ -172,4 +176,34 @@ function parseSshGOutput(text) {
   return out
 }
 
-export { collectSshConfigHosts, parseSshConfigHosts, parseSshConfigIncludes, parseSshGOutput }
+async function effectiveSshConfigFingerprint(
+  sshConfig: { host: string; user?: string; port?: number | string; keyPath?: string },
+  sshBinary: string
+): Promise<string> {
+  const args = ['-G']
+
+  if (sshConfig.port) {
+    args.push('-p', String(sshConfig.port))
+  }
+
+  if (sshConfig.keyPath) {
+    args.push('-i', sshConfig.keyPath)
+  }
+
+  args.push('--', sshConfig.user ? `${sshConfig.user}@${sshConfig.host}` : sshConfig.host)
+  let output: string
+
+  try {
+    output = await execText(sshBinary, args, { timeout: 10_000 })
+  } catch (error) {
+    // `ssh -G` only parses local config, so a failure here is the local client
+    // itself (missing, broken, or a bad ssh_config) and retrying cannot fix
+    // it. Tag it terminal so boot lands on the failure overlay instead of
+    // re-driving the same probe every ~2s (#103288).
+    throw sshClientFailedError(sshBinary, error)
+  }
+
+  return crypto.createHash('sha256').update(output).digest('hex')
+}
+
+export { collectSshConfigHosts, effectiveSshConfigFingerprint, parseSshConfigHosts, parseSshConfigIncludes, parseSshGOutput }

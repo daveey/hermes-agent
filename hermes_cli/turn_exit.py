@@ -33,9 +33,7 @@ def turn_exit_code(
         return 0
     if kanban_worker:
         reason = result.get("failure_reason")
-        # A 401 on one pooled account whose siblings come back on their own (``auth_pool_transient``,
-        # agent/credential_pool_pushed.py) is a wait, not a configuration error.
-        if reason in transient_reasons or (reason == "auth" and result.get("auth_pool_transient")):
+        if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
         if reason in terminal_reasons:
@@ -51,12 +49,9 @@ def credential_failure_flags(exc) -> dict:
     ``AuthError`` is transient, only an explicit re-authentication requirement is terminal. The
     cause chain is walked because agent construction wraps the resolver's error."""
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
-    from agent.model_routing_unavailable import SubscriptionAuthUnavailable, SubscriptionQuotaUnavailable
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
-        if isinstance(exc, (SubscriptionQuotaUnavailable, SubscriptionAuthUnavailable)):
-            return {"credentials_rate_limited": True, "credentials_terminal": False}
         if isinstance(exc, AuthError):
             return {"credentials_rate_limited": is_rate_limited_auth_error(exc),
                     "credentials_terminal": bool(exc.relogin_required)}

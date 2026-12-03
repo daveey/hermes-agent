@@ -27,6 +27,9 @@ def _git_repo_files(root: str):
 
     :func:`noninteractive_git_env` (GHSA-7x36-8jrh-v4pw): runs on a keystroke in the session cwd,
     and ``ls-files`` reads the index, which executes a repo-configured ``core.fsmonitor``."""
+    from hermes_platform.resolver.git import resolve_usable_git
+    if resolve_usable_git() is None:
+        return
     from hermes_cli._subprocess_compat import noninteractive_git_env, windows_hide_flags
     run_kw = dict(capture_output=True, timeout=2.0, check=False, stdin=subprocess.DEVNULL,
                   creationflags=windows_hide_flags(), env=noninteractive_git_env())
@@ -126,48 +129,6 @@ def _abs_completion_prefix_exists(path_part: str) -> bool:
         return any(e.lower().startswith(tail_lower) for e in os.listdir(parent))
     except OSError:
         return False
-
-
-def _model_options_handoff_scope(params: dict) -> tuple[str | None, bool]:
-    """Successor ``profile`` query and whether unknown session scope must fail closed.
-
-    Desktop owner-routed ``model.options`` sends ``session_id`` without ``profile``.
-    """
-    explicit = str(params.get("profile") or "").strip()
-    if explicit:
-        return explicit, False
-    sid = str(params.get("session_id") or "").strip()
-    if not sid:
-        return None, False
-    session = _sessions.get(sid)
-    if not isinstance(session, dict):
-        return None, True
-    home = session.get("profile_home")
-    if not home:
-        return None, False
-    from hermes_constants import profile_name_for_home
-    name = profile_name_for_home(home)
-    if not name:
-        return None, True
-    return (None if name == "default" else name), False
-
-
-def _overlay_live_model_options(payload: dict, agent) -> dict | None:
-    """Keep the live session model; None (fail closed) when the live provider differs from the
-    successor's: its rows (``is_current``, explicit-only current row, ``custom:<key>`` identity)
-    come from disk config and would contradict an overlaid provider."""
-    if not isinstance(payload, dict):
-        return None
-    if agent is None:
-        return payload
-    provider = str(getattr(agent, "provider", "") or "").strip()
-    model = str(getattr(agent, "model", "") or "").strip()
-    if provider and provider != str(payload.get("provider") or "").strip():
-        return None
-    out = dict(payload)
-    if model:
-        out["model"] = model
-    return out
 
 
 def _model_picker_context(agent):

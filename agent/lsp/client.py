@@ -165,7 +165,6 @@ class LSPClient:
         self._seed_first_push = seed_diagnostics_on_first_push
 
         self._proc: Optional[asyncio.subprocess.Process] = None
-        self._proc_born: Optional[float] = None
         self._stderr_task: Optional[asyncio.Task] = None
         # Ring buffer of the most recent server stderr lines, surfaced when spawn/initialize fails.
         self._stderr_tail: list[str] = []
@@ -251,8 +250,8 @@ class LSPClient:
             # CancelledError is a BaseException on supported Python versions, and cleanup
             # must outlive that cancellation or the spawned server escapes all tracking.
             await asyncio.shield(self._cleanup_process())
-            # Attach the details to the ORIGINAL exception rather than re-instantiating its
-            # type: LSPRequestError's ctor is (code, message, data), so ``type(e)(text)``
+            # Attach the details to the ORIGINAL exception rather than re-instantiating its type,
+            # because LSPRequestError's ctor is (code, message, data), so ``type(e)(text)``
             # would surface as a TypeError instead of the LSP error the caller logs.
             details = self.failure_details()
             if details and isinstance(e, Exception):
@@ -261,13 +260,13 @@ class LSPClient:
 
     async def _spawn(self) -> None:
         from agent.delegation_context import delegated_child_subprocess_env
-        from tools.environments.local import hermes_subprocess_env
+        from terminal_backends.local import hermes_subprocess_env
         cmd = self._command
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
         try:
             # start_new_session=True gives the server its own process group; otherwise it inherits
-            # the gateway's pgid and mcp_tool's orphan sweeper can killpg() the TUI parent with it.
+            # the gateway's pgid and tools.mcp's orphan sweeper can killpg() the TUI parent with it.
             # windows_hide_flags() suppresses the console window a .cmd shim would flash from a
             # console-less host (CREATE_NO_WINDOW; 0 on POSIX).
             # Language servers are third-party binaries a write_file can start: they get the
@@ -279,8 +278,6 @@ class LSPClient:
                 start_new_session=True,  # detached-spawn: ok — the group goes to own_process_groups below
                 creationflags=windows_hide_flags(),
             )
-            from agent.deadline import process_create_time
-            self._proc_born = process_create_time(self._proc.pid)
         except FileNotFoundError as e:
             raise LSPProtocolError(f"LSP server binary not found: {cmd[0]} ({e})") from e
         # The server itself exits on stdin EOF when we die, but a descendant that does not hold or
@@ -461,15 +458,10 @@ class LSPClient:
                 # after SIGTERM can let an ignoring descendant become reparented and escape.
                 # Windows maps this to a synchronous taskkill /T /F (up to 15s), so the
                 # kill runs off the event loop.
-                from agent.deadline import kill_process_tree, process_create_time
+                from agent.deadline import kill_process_tree
 
-                born = self._proc_born
-                if not await asyncio.to_thread(kill_process_tree, proc.pid, create_time=born):
-                    # proc.kill() is the same PID-keyed signal. Fall back only while
-                    # the incarnation we spawned is still at that PID (a refused kill),
-                    # not when the PID was reused or the process is already gone.
-                    if born is None or process_create_time(proc.pid) == born:
-                        proc.kill()
+                if not await asyncio.to_thread(kill_process_tree, proc.pid):
+                    proc.kill()
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE)
             except ProcessLookupError:

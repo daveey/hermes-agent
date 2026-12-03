@@ -21,17 +21,6 @@ import {
 import { useI18n } from '@/i18n'
 import { desktopGit } from '@/lib/desktop-git'
 import { cn } from '@/lib/utils'
-import { $connectionsRegistry } from '@/store/connection-registry-state'
-import {
-  $gatewayColorOverrides,
-  $gatewayColors,
-  $hiddenGatewayIds,
-  GATEWAY_COLOR_NONE,
-  GATEWAY_PALETTE,
-  resolveGatewayColorIds,
-  setGatewayColor,
-  toggleGatewayHidden
-} from '@/store/gateway-visibility'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
 import {
   $sidebarCardRows,
@@ -45,7 +34,6 @@ import {
   $sidebarRowMeta,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
-  $sidebarShowAutomated,
   $sidebarStatusFilter,
   $sidebarViewCustomized,
   $sidebarWorkspaceNodeOpen,
@@ -55,7 +43,6 @@ import {
   setSidebarOrdering,
   setSidebarShowAllSessions,
   setSidebarShowArchived,
-  setSidebarShowAutomated,
   setWorkspaceNodesOpen,
   SIDEBAR_GROUPING_ORDER,
   type SidebarGrouping,
@@ -63,6 +50,7 @@ import {
   type SidebarRowMeta,
   toggleSidebarPrFilter,
   toggleSidebarProfileFilter,
+  toggleSidebarProjectFilter,
   toggleSidebarRowMeta,
   toggleSidebarStatusFilter
 } from '@/store/layout'
@@ -80,9 +68,6 @@ import type { PullRequestBucket } from '@/store/pull-requests'
 import { $unreadFinishedSessionIds, markAllSessionsRead } from '@/store/session'
 import type { SessionStatusBucket } from '@/store/session-dot-state'
 import { $sessionsHaveCost } from '@/store/sidebar-archive'
-
-import { groupProjects, type ProjectPresentationGroup } from './projects/presentation-groups'
-import { presentationNavigation } from './projects/presentation-navigation'
 
 interface Option<T extends string = string> {
   /** A status dot's full className, from the row's own vocabulary. */
@@ -119,87 +104,6 @@ function OptionCheckbox({ checked, onCheck, option }: { checked: boolean; onChec
   )
 }
 
-function GatewaySwatch({ color }: { color: null | string }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="size-2.5 shrink-0 rounded-full border border-(--ui-text-quaternary)"
-      style={color ? { backgroundColor: color, borderColor: color } : undefined}
-    />
-  )
-}
-
-/** [daveey] Show/hide and color each registry gateway's sessions. */
-function GatewaysSubmenu({
-  colorLabel,
-  label,
-  noColorLabel
-}: {
-  colorLabel: (name: string) => string
-  label: string
-  noColorLabel: string
-}) {
-  const registry = useStore($connectionsRegistry)
-  const hidden = useStore($hiddenGatewayIds)
-  const colors = useStore($gatewayColors)
-  const overrides = useStore($gatewayColorOverrides)
-  const connections = registry?.connections ?? []
-
-  if (connections.length < 2) {
-    return null
-  }
-
-  const picks = resolveGatewayColorIds(registry, overrides)
-
-  return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger>{label}</DropdownMenuSubTrigger>
-      <DropdownMenuSubContent className="max-h-96 overflow-y-auto">
-        {connections.map(connection => (
-          <DropdownMenuCheckboxItem
-            checked={!hidden.includes(connection.id)}
-            data-gateway-toggle={connection.id}
-            key={connection.id}
-            onSelect={event => {
-              keepOpen(event)
-              toggleGatewayHidden(connection.id)
-            }}
-          >
-            <GatewaySwatch color={colors[connection.id] ?? null} />
-            {connection.label || connection.id}
-          </DropdownMenuCheckboxItem>
-        ))}
-        <DropdownMenuSeparator />
-        {connections.map(connection => (
-          <DropdownMenuSub key={connection.id}>
-            <DropdownMenuSubTrigger>
-              <GatewaySwatch color={colors[connection.id] ?? null} />
-              {colorLabel(connection.label || connection.id)}
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              <DropdownMenuRadioGroup
-                onValueChange={value => setGatewayColor(connection.id, value)}
-                value={picks[connection.id] ?? GATEWAY_COLOR_NONE}
-              >
-                <DropdownMenuRadioItem onSelect={keepOpen} value={GATEWAY_COLOR_NONE}>
-                  <GatewaySwatch color={null} />
-                  {noColorLabel}
-                </DropdownMenuRadioItem>
-                {GATEWAY_PALETTE.map(entry => (
-                  <DropdownMenuRadioItem key={entry.id} onSelect={keepOpen} value={entry.id}>
-                    <GatewaySwatch color={entry.color} />
-                    {entry.id}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-        ))}
-      </DropdownMenuSubContent>
-    </DropdownMenuSub>
-  )
-}
-
 function OptionRadio({ option }: { option: Option }) {
   return (
     <DropdownMenuRadioItem onSelect={keepOpen} value={option.id}>
@@ -209,13 +113,7 @@ function OptionRadio({ option }: { option: Option }) {
   )
 }
 
-export function SidebarFilterMenu({
-  className,
-  projectGroups
-}: {
-  className?: string
-  projectGroups?: ProjectPresentationGroup[]
-}) {
+export function SidebarFilterMenu({ className }: { className?: string }) {
   const { t } = useI18n()
   const f = t.sidebar.filter
 
@@ -238,7 +136,10 @@ export function SidebarFilterMenu({
   ]
 
   const ROW_META: Option<SidebarRowMeta>[] = [
+    { icon: 'clock', id: 'updated', label: f.updated },
     { icon: 'comment', id: 'preview', label: f.preview },
+    { icon: 'symbol-numeric', id: 'tokens', label: f.tokens },
+    { icon: 'credit-card', id: 'cost', label: f.cost },
     { icon: 'git-pull-request', id: 'pr', label: f.pr },
     { icon: 'account', id: 'profile', label: f.profile }
   ]
@@ -273,13 +174,11 @@ export function SidebarFilterMenu({
   const narrowsByProfile = showAllProfiles && profileNames.length > 1
   const prFilter = useStore($sidebarPrFilter)
   const showArchived = useStore($sidebarShowArchived)
-  const showAutomated = useStore($sidebarShowAutomated)
   const filtersActive = useStore($sidebarFiltersActive)
   const viewCustomized = useStore($sidebarViewCustomized)
   const nodeOpen = useStore($sidebarWorkspaceNodeOpen)
   const listGroupIds = useStore($sidebarListGroupIds)
   const projects = useStore($projectTree)
-  const groups = projectGroups ?? groupProjects(projects)
   const hasCost = useStore($sessionsHaveCost)
   const unreadIds = useStore($unreadFinishedSessionIds)
   // PR state comes from `gh` on whichever machine holds the checkout — Electron
@@ -320,6 +219,10 @@ export function SidebarFilterMenu({
   })
 
   const rowMetaOptions = ROW_META.filter(option => {
+    if (option.id === 'cost') {
+      return hasCost || rowMeta.includes('cost')
+    }
+
     // Preview is a card line; the one-line row has nowhere to put it.
     if (option.id === 'preview') {
       return cardRows
@@ -448,8 +351,6 @@ export function SidebarFilterMenu({
             </DropdownMenuSubContent>
           </DropdownMenuSub>
 
-          <GatewaysSubmenu colorLabel={f.gatewayColor} label={f.gateways} noColorLabel={f.noColor} />
-
           {/* `gh` only exists where the checkout does, so on a remote backend
               this submenu never appears rather than filtering everything out. */}
           {prAvailable && showsAdvancedChrome && (
@@ -494,20 +395,20 @@ export function SidebarFilterMenu({
             </DropdownMenuSubContent>
           </DropdownMenuSub>
 
-          {groups.length > 1 && (
+          {projects.length > 1 && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger>{f.project}</DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
-                {groups.map(group => (
+                {projects.map(project => (
                   <OptionCheckbox
-                    checked={group.memberIds.some(id => projectFilter.includes(id))}
-                    key={group.primary.id}
-                    onCheck={() => $sidebarProjectFilter.set(presentationNavigation.toggleFilter(projectFilter, group))}
+                    checked={projectFilter.includes(project.id)}
+                    key={project.id}
+                    onCheck={() => toggleSidebarProjectFilter(project.id)}
                     option={{
-                      icon: group.primary.isNoProject ? 'home' : 'root-folder',
-                      id: group.primary.id,
+                      icon: project.isNoProject ? 'home' : 'root-folder',
+                      id: project.id,
                       // Home is synthetic, so its label is ours to translate.
-                      label: group.primary.isNoProject ? t.sidebar.projects.home : group.primary.label
+                      label: project.isNoProject ? t.sidebar.projects.home : project.label
                     }}
                   />
                 ))}
@@ -532,14 +433,6 @@ export function SidebarFilterMenu({
             checked={showArchived}
             onCheck={() => setSidebarShowArchived(!showArchived)}
             option={{ id: 'archived', label: f.archived }}
-          />
-
-          {/* [daveey] Bot / smoke-test rows (`automated`, per the owning
-              profile's sessions.automated_sources) stay hidden unless on. */}
-          <OptionCheckbox
-            checked={showAutomated}
-            onCheck={() => setSidebarShowAutomated(!showAutomated)}
-            option={{ id: 'automated', label: f.automated }}
           />
 
           {/* One way back rather than two near-identical ones: this drops the

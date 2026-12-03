@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -15,8 +16,6 @@ import { join } from 'node:path'
 import type { SubmissionDestination } from '../app/submissionDestination.js'
 import type { QueueItem } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
-
-import { flushDirectorySync, flushFileSync } from './durableFlush.js'
 
 const directory = (home?: string) =>
   join(home ?? process.env.HERMES_HOME ?? join(homedir(), '.hermes'), 'tui-pending-inputs')
@@ -71,6 +70,20 @@ export function migratePendingInputs(previous: SubmissionDestination, successorS
   pendingInputRevision++
 }
 
+function syncDirectory(dir: string) {
+  if (process.platform === 'win32') {
+    return
+  }
+
+  const fd = openSync(dir, 'r')
+
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 // Separate files avoid read/modify/write loss between two native clients.
 export function savePendingInput(item: QueueItem): void {
   if (!item.submissionId || !item.destination?.sid) {
@@ -84,10 +97,9 @@ export function savePendingInput(item: QueueItem): void {
   const ownerDestination = pendingInputOwner(item.ownerDestination ?? item.destination)
   const { submissionId, display, text, preparedText, attachments, controlMethod, executionGeneration, inFlight, failed, createdAt, queued, legacyAttempted } = item
   const destination = inFlight || failed ? item.destination : ownerDestination
-  const fd = openSync(temporary, 'w', 0o600)
-
-  try {
-    writeFileSync(fd, JSON.stringify({
+  writeFileSync(
+    temporary,
+    JSON.stringify({
       submissionId,
       destination,
       ownerDestination,
@@ -101,14 +113,11 @@ export function savePendingInput(item: QueueItem): void {
       createdAt,
       queued,
       attempted: inFlight || failed
-    }))
-    flushFileSync(fd)
-  } finally {
-    closeSync(fd)
-  }
-
+    }),
+    { mode: 0o600, flush: true }
+  )
   renameSync(temporary, path)
-  flushDirectorySync(dir)
+  syncDirectory(dir)
 }
 
 export function removePendingInput(item: QueueItem): void {
@@ -123,7 +132,7 @@ export function removePendingInput(item: QueueItem): void {
   }
 
   rmSync(join(dir, `${item.submissionId}.json`), { force: true })
-  flushDirectorySync(dir)
+  syncDirectory(dir)
 }
 
 export function loadPendingInputs(destination: SubmissionDestination, durableResume = false): QueueItem[] {

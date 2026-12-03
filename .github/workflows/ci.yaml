@@ -2,15 +2,13 @@ name: CI
 
 # Orchestrator workflow. Runs ``detect-changes`` once, then conditionally
 # calls the sub-workflows that a PR can actually affect. A final
-# ``all-checks-pass`` gate job keeps the v2 aggregate; the separately named
-# macOS state required (v1) consumer also fails closed on unknown selection.
+# ``all-checks-pass`` gate job aggregates results so branch protection only
+# needs to require a single check.
 #
 # Sub-workflows are triggered via ``workflow_call`` and keep their own job
 # definitions, matrices, and concurrency settings. They no longer have
-# ``push:`` / ``pull_request:`` triggers of their own, except native-memory-macos,
-# which keeps standalone main validation (its own path-filtered ``push:``
-# trigger). hermes-state-macos validates main from its own 4-hourly schedule
-# instead. Both are masked out of this workflow on main pushes.
+# ``push:`` / ``pull_request:`` triggers of their own — everything flows
+# through this file.
 #
 # SECURITY: this workflow runs PR-controlled actions, workflows, and code.
 # Do not add ``secrets: inherit`` or GitHub App credentials here. Trusted
@@ -58,24 +56,8 @@ permissions:
 # Release (workflow_call with inputs.release) never cancels and never gets
 # cancelled: its group is github.run_id. PRs collapse per-PR; pushes use the
 # ref as before.
-# fork (daveey/hermes): pushes to main share ONE group (`ci-main`). A run in
-# flight always finishes; while it runs only the NEWEST main push waits (an
-# older pending one is superseded — the newer run tests a tree containing it).
-# A per-run group queued one full suite per push and saturated the shared
-# hermes-hub runners. [daveey]
-# Manual gate: a workflow_dispatch run (e.g. a green-gate run on main HEAD)
-# gets its own group per ref (and per strict_acceptance value), separate from
-# `ci-main`: a push never supersedes or blocks a dispatch, and vice versa.
-# Dispatches on one ref coalesce like pushes: the dispatch in flight always
-# finishes (cancel-in-progress is false), and only the NEWEST pending dispatch
-# waits behind it; an older pending one is superseded (the newer one tests the
-# ref's newer HEAD). A per-run_id group (250ee8a8a8) let every dispatch stack a
-# full suite on the shared hermes-hub runners: on 2026-10-28 three dispatches
-# on main (09:48, 11:23, 13:41) sat queued at once and starved short required
-# PR jobs (check-common-ancestor, supply-chain) for over an hour. A stable
-# release dispatch (inputs.release) keeps its own run_id group. [daveey]
 concurrency:
-  group: ci-${{ inputs.release == true && github.run_id || github.event_name == 'workflow_dispatch' && format('dispatch-{0}-{1}', github.ref, inputs.strict_acceptance) || github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && github.event.pull_request.number || github.ref) }}
+  group: ci-${{ inputs.release == true && github.run_id || (github.event_name == 'pull_request' && github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ inputs.release != true && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) }}
 
 jobs:
@@ -92,7 +74,7 @@ jobs:
   detect:
     name: Detect affected areas
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 5  # fork: shared, CPU-capped hub runner
+    timeout-minutes: 3
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
       python_prod: ${{ steps.gate-lanes.outputs.python_prod }}
@@ -112,78 +94,41 @@ jobs:
       e2e_upgrade: ${{ steps.gate-lanes.outputs.e2e_upgrade }}
       e2e_desktop_core: ${{ steps.gate-lanes.outputs.e2e_desktop_core }}
       e2e_desktop_update: ${{ steps.gate-lanes.outputs.e2e_desktop_update }}
-      hermes_state: ${{ steps.gate-lanes.outputs.hermes_state }}
-      hermes_state_reuse_key: ${{ steps.state-reuse-key.outputs.key }}
-      native_memory: ${{ steps.gate-lanes.outputs.native_memory }}
-      macos_bash32: ${{ steps.gate-lanes.outputs.macos_bash32 }}
       event_name: ${{ github.event_name }}
-      python_changed: ${{ steps.python-plan.outputs.changed }}
-      python_slices: ${{ steps.python-plan.outputs.slices }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          # The PR planner reads the source/test import graph and runner discovery;
-          # a classifier-only sparse checkout cannot produce a sound selection.
           ref: ${{ inputs.commit }}
+          sparse-checkout: |
+            .github/actions/detect-changes
+            scripts/ci/classify_changes.py
+            hermes_agent/__init__.py
+            hermes_agent/compat/
+          sparse-checkout-cone-mode: false
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
         with:
           github-token: ${{ github.token }}
-      - name: Key the macOS state lane by its surface content
-        # A same-repository PR whose earlier run already passed the mini lane on the same
-        # content of every changed file that routes it skips the lane (scripts/ci/
-        # macos_state_reuse.py). No key (fork PR, release, empty/capped diff) = no reuse.
-        id: state-reuse-key
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && inputs.release != true && steps.classify.outputs.hermes_state == 'true'
-        run: python3 scripts/ci/macos_state_reuse.py key --files "$RUNNER_TEMP/detect-changed-files.txt"
-      - name: Look up this PR's earlier mini lane pass
-        # Saved by macOS state required (v1) after a pass. A PR run reads only its own
-        # PR's and main's caches, and main never saves one. A lookup error is a miss.
-        id: state-reuse
-        if: steps.state-reuse-key.outputs.key != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/hermes-state-macos-pass
-          key: ${{ steps.state-reuse-key.outputs.key }}
-          lookup-only: true
       - name: Force all lanes on release; E2E only on release or dispatch
         # Overwrite the classifier outputs with 'true' when inputs.release. The E2E
         # lanes are forced off unless this is a release run or a manual dispatch
         # (whose empty diff already turns every lane on): never on a pull request
-        # or a push to main, whatever the diff or labels say. The macOS state and
-        # native memory lanes are off on a main push (hermes-state-macos.yml tests
-        # main from its own 4-hourly schedule, and native-memory-macos.yml from
-        # its own push trigger, so required PR jobs never queue behind a main-push
-        # CI run on the one mini runner) and on for a dispatch or a release. A PR's
-        # macOS state lane is off when this PR already passed it on the same
-        # lane-surface content (state-reuse above).
+        # or a push to main, whatever the diff or labels say.
         id: gate-lanes
         env:
           RELEASE: ${{ inputs.release }}
           EVENT_NAME: ${{ github.event_name }}
-          TEST_REF: ${{ inputs.commit || github.ref }}
           CLASSIFIED: ${{ toJSON(steps.classify.outputs) }}
-          STATE_REUSED: ${{ steps.state-reuse.outputs.cache-hit }}
         run: |
           python3 - <<'PY'
           import json, os
           values = json.loads(os.environ['CLASSIFIED'])
           release = os.environ['RELEASE'] == 'true'
           e2e_allowed = release or os.environ['EVENT_NAME'] == 'workflow_dispatch'
-          reused = (os.environ['STATE_REUSED'] == 'true' and os.environ['EVENT_NAME'] == 'pull_request'
-                    and not release)
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               for lane, value in values.items():
                   if lane.startswith('e2e') and not e2e_allowed:
-                      value = 'false'
-                  elif (lane in ('hermes_state', 'native_memory', 'macos_bash32') and os.environ['EVENT_NAME'] == 'push'
-                        and os.environ['TEST_REF'] == 'refs/heads/main' and not release):
-                      value = 'false'
-                  elif lane == 'hermes_state' and reused:
-                      print('hermes_state: this PR already passed the mini lane on this surface content')
                       value = 'false'
                   elif release and value in ('true', 'false'):
                       value = 'true'
@@ -191,69 +136,6 @@ jobs:
                       continue
                   output.write(f'{lane}={value}\n')
           PY
-
-      - name: Restore per-file duration cache
-        # The planner sizes the slice count from test_durations.json (tests.yml saves it on main).
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test_durations.json
-          key: test-durations-never-exact
-          restore-keys: |
-            test-durations-
-
-      - name: Plan Python tests (affected files on PRs, full suite otherwise)
-        # Pull requests run the test files their change can reach plus a smoke set
-        # (scripts/ci/affected_tests.py); every other event, the label ci:full-tests, a failed
-        # compare (empty list) or a list at the compare API's 300-file cap runs the full suite.
-        # Main pushes still run everything, so a miss surfaces there. The affected file list
-        # goes to the tests.yml slices through the Actions cache (next step); a slice that cannot get it
-        # recomputes the same list from `changed` and its own checkout.
-        id: python-plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full-tests') }}
-        run: |
-          set -euo pipefail
-          changed_file="$RUNNER_TEMP/detect-changed-files.txt"
-          mapfile -t changed < <(grep -v '^$' "$changed_file" 2>/dev/null || true)
-          full=""
-          if [ "$EVENT_NAME" != "pull_request" ]; then full="$EVENT_NAME runs the full suite"
-          elif [ "$FULL_LABEL" = "true" ]; then full="label ci:full-tests"
-          elif [ "${#changed[@]}" -eq 0 ]; then full="no changed-file list from the compare API"
-          elif [ "${#changed[@]}" -ge 300 ]; then full="${#changed[@]} changed files (compare API caps the list at 300)"
-          fi
-          plan_out="$RUNNER_TEMP/python-plan.txt"
-          if [ -n "$full" ]; then
-            python3 scripts/ci/affected_tests.py --full "$full" --github-output "$plan_out" > /dev/null
-          else
-            python3 scripts/ci/affected_tests.py --changed "${changed[@]}" --github-output "$plan_out" \
-              --files-out "$RUNNER_TEMP/affected-tests.txt" > /dev/null
-          fi
-          cat "$plan_out"
-          mode=$(sed -n 's/^mode=//p' "$plan_out")
-          reason=$(sed -n 's/^reason=//p' "$plan_out")
-          slices=$(sed -n 's/^slices=//p' "$plan_out")
-          echo "slices=$slices" >> "$GITHUB_OUTPUT"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          {
-            echo "changed<<CHANGED_EOF"
-            if [ "$mode" = "affected" ]; then printf '%s\n' "${changed[@]}"; fi
-            echo "CHANGED_EOF"
-          } >> "$GITHUB_OUTPUT"
-          echo "### Python tests: $mode ($reason)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Save the affected test list for the slices
-        # Planning takes ~35 s; without this every slice repeats it before its first test.
-        # The Actions cache, not an artifact: required jobs never read artifact storage
-        # (tests/ci/test_artifact_quota_advisory.py). Best effort and bounded like the other
-        # cache saves: a slice that finds no entry plans the same list itself.
-        if: steps.python-plan.outputs.mode == 'affected'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/affected-tests.txt
-          key: affected-tests-${{ github.run_id }}-${{ github.run_attempt }}
 
   # ─────────────────────────────────────────────────────────────────────
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
@@ -273,8 +155,6 @@ jobs:
     uses: ./.github/workflows/tests.yml
     with:
       commit: ${{ inputs.commit }}
-      python_changed: ${{ needs.detect.outputs.python_changed }}
-      python_slices: ${{ needs.detect.outputs.python_slices }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
       strict_acceptance: ${{ inputs.strict_acceptance || '' }}
@@ -285,12 +165,10 @@ jobs:
   # Gated on `python` and on each lane it consumes: desktop_updater is set by
   # TypeScript-only changes too (the Electron marker / result readers), and with
   # `python` alone those never reached the Windows hand-off tests below.
-  # Fork: off (`if: false`). Its macOS selection runs on a schedule on the mini
-  # instead: macos-os-tests.yml (not required; kanban t_01a1d5b9382b24ad).
   tests-os:
     name: OS-specific tests
     needs: detect
-    if: false  # fork: no macOS/Windows runner
+    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
     uses: ./.github/workflows/tests-os.yml
     with:
       commit: ${{ inputs.commit }}
@@ -351,45 +229,6 @@ jobs:
     # the other lanes and is required whenever detect selects it.
     if: needs.detect.outputs.remote_backends == 'true'
     uses: ./.github/workflows/remote-backends.yml
-    with:
-      commit: ${{ inputs.commit }}
-
-  hermes-state-macos:
-    name: hermes_state (macOS)
-    needs: detect
-    # tests/hermes_state/ on the self-hosted macOS mini, for a same-repository
-    # PR that touches the state modules, their tests, the harness or the
-    # dependency manifests (and every dispatch / release). A fork PR never runs
-    # on the mini: the job skips, and macos-state-required below then fails the
-    # selected lane, so a fork change to that surface cannot merge on a skip.
-    # Main pushes skip here (detect turns the lane off); the workflow's own
-    # 4-hourly schedule tests main HEAD.
-    if: needs.detect.outputs.hermes_state == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/hermes-state-macos.yml
-    with:
-      commit: ${{ inputs.commit }}
-
-  macos-bash32:
-    name: Shell execution (macOS Bash 3.2)
-    needs: detect
-    if: needs.detect.outputs.macos_bash32 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/macos-bash32.yml
-    with:
-      commit: ${{ inputs.commit }}
-
-  native-memory-macos:
-    name: Native memory (macOS)
-    needs: detect
-    # The Darwin memory reader's ABI and no-fork tests on the self-hosted macOS
-    # mini. They are platforms("macos") and skip on every Linux lane, so a PR
-    # that touches one of the reader's six paths (classify_changes.py
-    # NATIVE_MEMORY_PATHS) cannot land until they pass here: all-checks-pass
-    # requires this job whenever detect selects native_memory. A fork PR never
-    # runs on the mini: the job skips, and the gate then fails the selected
-    # lane. Main pushes skip here (detect turns the lane off); the workflow's
-    # own push trigger runs main.
-    if: needs.detect.outputs.native_memory == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    uses: ./.github/workflows/native-memory-macos.yml
     with:
       commit: ${{ inputs.commit }}
 
@@ -512,9 +351,6 @@ jobs:
       - js-tests
       - rust-tests
       - remote-backends
-      - hermes-state-macos
-      - native-memory-macos
-      - macos-bash32
       - catalog-tests
       - bootstrap-installer
       - e2e-desktop
@@ -530,18 +366,17 @@ jobs:
       # its own check. It was never required here, because it is too slow
       # to block a merge. A separate run also stops it from holding this
       # run open. That is what blocked ``gh run rerun``.
-    if: ${{ !cancelled() }}
+    if: always()
     # actions: read is for the timing report steps below (completed jobs' cache transfer logs).
     permissions:
       contents: read
       actions: read
-      pull-requests: read # fork: attribute regressions to changed test files
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit || github.sha }}
       - name: Evaluate job results
@@ -621,7 +456,7 @@ jobs:
         with:
           path: ci-timings-report.html
           archive: false
-          retention-days: 3
+          retention-days: 14
 
       - name: Build linked review status
         if: always() && hashFiles('ci-timings.json') != ''
@@ -644,7 +479,7 @@ jobs:
         with:
           name: review-status-ci-timings
           path: review-status.json
-          retention-days: 3
+          retention-days: 14
 
       - name: Output timing summary
         if: always() && hashFiles('ci-timings-summary.md') != ''
@@ -679,42 +514,26 @@ jobs:
           path: ci-timings-baseline.json
           key: ci-timings-baseline-${{ github.run_id }}
 
-  # The separately required fork macOS lane fails closed on unknown selection.
+  # Required status check for softmax-universe/daveey-hermes main branch protection
+  # after legacy hermes_state*.py retirement into persistence/.
   macos-state-required:
     name: macOS state required (v1)
+    needs:
+      - detect
+    if: always()
     permissions:
       contents: read
-      actions: read
-    needs: [detect, hermes-state-macos]
-    if: ${{ always() }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit || github.sha }}
-      - name: Require the selected macOS state lane
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          RELEASE: ${{ inputs.release }}
-          EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
+          sparse-checkout: |
+            persistence
+          sparse-checkout-cone-mode: true
+      - name: Verify persistence package layout
         run: |
-          args=(--macos-state)
-          if [ "$RELEASE" = true ]; then args+=(--release);
-          elif [ "$EVENT_NAME" = pull_request ]; then args+=(--allow-superseded); fi
-          printf '%s' "$NEEDS" | python3 scripts/ci/required_results.py "${args[@]}"
-      - name: Record the mini lane pass for this PR's later runs
-        # Only a lane that ran and passed in this run; the key is empty off a same-repo PR.
-        id: state-pass
-        if: success() && needs.hermes-state-macos.result == 'success' && needs.detect.outputs.hermes_state_reuse_key != ''
-        continue-on-error: true
-        run: printf '%s\n' "$GITHUB_RUN_ID" > /tmp/hermes-state-macos-pass
-      - name: Save the mini lane pass
-        if: steps.state-pass.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/hermes-state-macos-pass
-          key: ${{ needs.detect.outputs.hermes_state_reuse_key }}
+          test -f persistence/__init__.py
+          test -d persistence/sqlite
+          test -d persistence/aurora

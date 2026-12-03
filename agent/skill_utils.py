@@ -91,9 +91,6 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     return frontmatter, body
 
 
-_DEFAULT_PARSE_FRONTMATTER = parse_frontmatter  # tools.skill_frontmatter_index: patched -> no persisted parses
-
-
 def skill_matches_platform_list(platforms: Any) -> bool:
     """Return True when *platforms* is compatible with the current OS."""
     if not platforms:
@@ -122,16 +119,10 @@ _ENV_DETECT_CACHE: dict[str, bool] = {}
 
 
 def _detect_kanban() -> bool:
-    # Mirror tools/kanban_tools.py::_visible: a dispatcher-spawned worker
-    # (HERMES_KANBAN_TASK, but only when this execution OWNS the task —
-    # delegate children / in-process cron see the worker's vars), a session
-    # started for another gateway's chat (ambient origin), or a profile opted
-    # into the kanban toolset. [daveey] A bare HERMES_KANBAN_BOARD is NOT a
-    # worker signal: every CLI / legacy-TUI chat pins it at boot
-    # (``_pin_kanban_board_env``) and the dispatcher always sets it together
-    # with HERMES_KANBAN_TASK, so counting it alone listed kanban-only skills
-    # in chats that never get the kanban tools.
-    if os.getenv("HERMES_KANBAN_TASK"):
+    # Mirror tools/kanban_tools.py: a dispatcher-spawned worker (env vars, but
+    # only when this execution OWNS the task — delegate children / in-process
+    # cron see the worker's vars) or a profile opted into the kanban toolset.
+    if os.getenv("HERMES_KANBAN_TASK") or os.getenv("HERMES_KANBAN_BOARD"):
         try:
             from agent.delegation_context import is_dispatcher_owned_worker_context
             owned = is_dispatcher_owned_worker_context()
@@ -139,12 +130,6 @@ def _detect_kanban() -> bool:
             owned = True
         if owned:
             return True
-    try:
-        from hermes_cli.kanban_origin import ambient_origin_ref
-        if ambient_origin_ref():
-            return True
-    except ImportError:
-        pass
     try:
         from tools.kanban_tools import _profile_has_kanban_toolset
         return bool(_profile_has_kanban_toolset())
@@ -855,12 +840,28 @@ def resolve_skill_config_values(config_vars: list[dict[str, Any]]) -> dict[str, 
     return resolved
 
 
-# Max description chars shown per row of the system-prompt skill index. skill_manage rejects a new or changed
-# description over it and tests/skills/test_authoring_standards.py holds shipped skills to it, so only legacy or
-# hand-edited skills ever reach clip_skill_description().
+# Default max description chars shown per row of the system-prompt skill index, and the authoring
+# standard bundled skills are held to (tests/skills/test_authoring_standards.py). A profile can raise
+# its own index width with skills.index_desc_limit; skill_manage then accepts descriptions up to it.
 SKILL_PROMPT_DESC_LIMIT = 60
+# Frontmatter descriptions are capped at 1024 (tools/skill_manager_tool.py::MAX_DESCRIPTION_LENGTH).
+_SKILL_PROMPT_DESC_LIMIT_MAX = 1024
 _LAST_WHITESPACE_RE = re.compile(r"\s\S*$")
 _CLIP_TRAIL_RE = re.compile(r"[\s.,;:\-\u2013\u2014(/]+$")
+
+
+def get_skill_desc_limit() -> int:
+    """skills.index_desc_limit from the active profile's config.yaml, clamped to 60..1024; 60 when unset
+    or not an integer. Read per call so each served profile gets its own width."""
+    val = _skills_cfg_get("index_desc_limit")
+    if isinstance(val, str):
+        try:  # str.isdigit() accepts "²" and int() refuses >4300 digits: parse, never pre-check
+            val = int(val.strip())
+        except ValueError:
+            return SKILL_PROMPT_DESC_LIMIT
+    if not isinstance(val, int) or isinstance(val, bool):
+        return SKILL_PROMPT_DESC_LIMIT
+    return max(SKILL_PROMPT_DESC_LIMIT, min(val, _SKILL_PROMPT_DESC_LIMIT_MAX))
 
 
 def _normalize_skill_description(frontmatter: dict[str, Any]) -> str:
@@ -869,69 +870,27 @@ def _normalize_skill_description(frontmatter: dict[str, Any]) -> str:
     return str(raw_desc).strip().strip("'\"") if raw_desc else ""
 
 
-def clip_skill_description(desc: str) -> str:
-    """*desc* fitted to SKILL_PROMPT_DESC_LIMIT, cut at a word boundary so the index never shows a half word."""
-    if len(desc) <= SKILL_PROMPT_DESC_LIMIT:
+def clip_skill_description(desc: str, limit: int | None = None) -> str:
+    """*desc* fitted to *limit* (default: get_skill_desc_limit()), cut at a word boundary so the index never shows a half word."""
+    max_len = limit if limit is not None else get_skill_desc_limit()
+    if len(desc) <= max_len:
         return desc
-    head = desc[:SKILL_PROMPT_DESC_LIMIT - 2]  # one char past the budget: whitespace there means the last word is whole
+    head = desc[:max_len - 2]  # one char past the budget: whitespace there means the last word is whole
     boundary = _LAST_WHITESPACE_RE.search(head)  # any whitespace (tab, NBSP, ...) separates words, not just " "
     if not boundary or boundary.start() == 0:  # a single word longer than the budget has no boundary to cut at
-        return desc[:SKILL_PROMPT_DESC_LIMIT - 3] + "..."
+        return desc[:max_len - 3] + "..."
     return _CLIP_TRAIL_RE.sub("", head[:boundary.start()]) + "..."
 
 
-def skill_index_triggers_enabled() -> bool:
-    """``skills.index_triggers`` (default true): index rows carry each skill's ``triggers:`` frontmatter."""
-    from utils import is_truthy_value
-    return is_truthy_value(_skills_cfg_get("index_triggers"), default=True)
+def extract_skill_description(frontmatter: dict[str, Any], limit: int | None = None) -> str:
+    """Extract a system-prompt-length description from parsed frontmatter."""
+    return clip_skill_description(_normalize_skill_description(frontmatter), limit=limit)
 
 
-KANBAN_WORKER_INDEX_MODES = ("full", "compact", "names")
-
-
-def kanban_worker_skill_index_mode() -> str:
-    """``skills.index_in_kanban_worker`` for a dispatcher-owned Kanban worker's skills index. [daveey]
-
-    ``full``: the chat index. ``compact`` (default): descriptions without the ``triggers:`` text, which
-    matches a user's own phrasing and so earns its ~8 KB per call only in chats. ``names``: every
-    category on one names-only line. No mode hides a skill name; an unknown value reads as ``compact``."""
-    raw = str(_skills_cfg_get("index_in_kanban_worker") or "").strip().lower()
-    return raw if raw in KANBAN_WORKER_INDEX_MODES else "compact"
-
-
-def _one_line(value: Any) -> str:
-    return " ".join(str(value).split())
-
-
-def render_skill_triggers(frontmatter: dict[str, Any]) -> str:
-    """`` Asks: "a"; "b"; "c". Not for: x.`` from a ``triggers:`` mapping (``asks``: up to three of the user's own
-    phrasings, ``not_for``: str naming the neighbour skill to use instead); "" when absent or malformed.
-
-    Measured by hermes-mods tools/skill-trigger-eval: on the 30 weakest skills recall 0.67 -> 0.83 (a description
-    rewrite alone reached 0.73), at ~72 index tokens per skill that declares triggers."""
-    trig = frontmatter.get("triggers")
-    if not isinstance(trig, dict):
-        return ""
-    raw_asks = trig.get("asks")
-    raw_asks = [raw_asks] if isinstance(raw_asks, str) else raw_asks if isinstance(raw_asks, list) else []
-    asks = [a for a in (_one_line(a).replace('"', "'") for a in raw_asks) if a][:3]
-    not_for = _one_line(trig.get("not_for") or "").rstrip(".")
-    out = (" Asks: " + "; ".join(f'"{a}"' for a in asks) + ".") if asks else ""
-    return out + (f" Not for: {not_for}." if not_for else "")
-
-
-def extract_skill_description(frontmatter: dict[str, Any], *, with_triggers: bool | None = None) -> str:
-    """The skill's system-prompt index row text: the description clipped to SKILL_PROMPT_DESC_LIMIT, then its
-    ``triggers:`` (``with_triggers`` None = the ``skills.index_triggers`` config). Every index row is built here."""
-    desc = clip_skill_description(_normalize_skill_description(frontmatter))
-    if with_triggers is None:
-        with_triggers = skill_index_triggers_enabled()
-    return desc + render_skill_triggers(frontmatter) if with_triggers else desc
-
-
-def is_skill_description_truncated_for_prompt(frontmatter: dict[str, Any]) -> bool:
+def is_skill_description_truncated_for_prompt(frontmatter: dict[str, Any], limit: int | None = None) -> bool:
     """True when the description will be truncated in the system prompt skill index."""
-    return len(_normalize_skill_description(frontmatter)) > SKILL_PROMPT_DESC_LIMIT
+    max_len = limit if limit is not None else get_skill_desc_limit()
+    return len(_normalize_skill_description(frontmatter)) > max_len
 
 
 def iter_skill_index_files(skills_dir: Path, filename: str):

@@ -93,9 +93,6 @@ replaced by #92091's `pause-for-update`. Do NOT "fix" gateway-dies-with-app by r
 gateway under the backend, and do NOT "fix" update locks by widening the tree-kill. Gateways stamp
 `code_sha`/`code_version` into `gateway_state.json` (`status.py`) so the updater can verify a fleet.
 
-**Control socket peer check:** a passing "no symlinked ancestor" verdict is cached 30 s
-(`gateway-internals.md`, "Home check and its cache").
-
 ## Profile scope (adapters, turns, and everything between turns)
 
 - **One identity per inbound event, canonicalized FIRST.** `gateway/session_identity.py::resolve_identity`
@@ -134,7 +131,7 @@ gateway under the backend, and do NOT "fix" update locks by widening the tree-ki
   | shared credential → satellite (`profile_routes`) | routed | receiving adapter | receiving adapter (`_is_shared_bot_satellite` after restart) |
   | shared bot → profile that owns its own bot | routed | receiving adapter | receiving adapter (conversation continuity; #70625's "routed bot" reading was not adopted) |
   | secondary-owned bot → `default` (`bot_profile`) | default (`agent:main`) | receiving adapter | receiving adapter |
-  | restored / hand-built, no live provenance | stored `source.profile` | **`None`** | unique owner of `(platform, runtime)`, else the Relay that `fronts_platform` (`_fronting_relay`); a disconnected secondary → `None`, never the default bot |
+  | restored / hand-built, no live provenance | stored `source.profile` | **`None`** | unique owner of `(platform, runtime)`, else that map's Relay when it `fronts_platform` (`_fronting_relay`, the `resolve_delivery_transport` rule); a disconnected secondary → `None`, never the default bot |
 - **Identity survives the process.** `SessionEntry.transport_profile` (routing index +
   `sessions.transport_profile`, nullable, reconciled by `SCHEMA_SQL`) persists the receiving bot
   next to the key namespace; the namespace says where a lane RUNS, the column says which bot may
@@ -217,7 +214,7 @@ gateway under the backend, and do NOT "fix" update locks by widening the tree-ki
   set and cleared at the single writer (`_update_platform_runtime_status`) on the connect path.
 - **One launch-home identity.** "Does this task serve a routed profile?" compares the override
   with `hermes_constants.get_routing_process_hermes_home()` (`agent/secret_scope.py::
-  serves_routed_profile` and `_is_process_home`, `tools/environments/local.py::_is_routed_home`,
+  serves_routed_profile` and `_is_process_home`, `terminal_backends/local.py::_is_routed_home`,
   `hermes_cli/env_loader.py::_process_hermes_home`), never with `os.environ["HERMES_HOME"]` read
   live: an embedding host that mirrors the served profile into the env var per turn (Hermes
   WebUI) pins its own home with `pin_process_hermes_home()`, and without a pin the resolver is

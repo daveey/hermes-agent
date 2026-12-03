@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 // eslint-disable-next-line no-restricted-imports
 import { PALETTE_AREA } from '@/app/command-palette/contrib'
 // eslint-disable-next-line no-restricted-imports
-import { ROUTES_AREA, SIDEBAR_NAV_AREA, SIDEBAR_SECTIONS_AREA } from '@/app/routes'
+import { ROUTES_AREA, SIDEBAR_NAV_AREA } from '@/app/routes'
 // eslint-disable-next-line no-restricted-imports
 import { createPluginContext } from '@/contrib/plugin'
 // eslint-disable-next-line no-restricted-imports
@@ -56,7 +56,7 @@ function registerKanban() {
 const mine = (area: string) => registry.getArea(area).filter(c => c.source === 'plugin:kanban').map(c => c.id)
 
 describe('kanban plugin registration', () => {
-  it('contributes no status-bar count, while the page, blocked section, nav, palette and keybinds remain', () => {
+  it('contributes no status-bar count, while the page, nav, palette and keybinds remain', () => {
     const handed = registerKanban()
 
     for (const area of Object.values(STATUSBAR_AREAS)) {
@@ -67,10 +67,9 @@ describe('kanban plugin registration', () => {
     expect(handed.map(c => c.id)).not.toContain('count')
 
     expect(mine(ROUTES_AREA)).toEqual(['kanban:page'])
-    expect(mine(SIDEBAR_SECTIONS_AREA)).toEqual(['kanban:blocked'])
     expect(mine(SIDEBAR_NAV_AREA)).toEqual(['kanban:nav'])
     expect(mine(PALETTE_AREA).sort()).toEqual(['kanban:new-task', 'kanban:open'])
-    expect(mine(KEYBINDS_AREA).sort()).toEqual(['kanban:new-task', 'kanban:open'])
+    expect(mine(KEYBINDS_AREA)).toEqual(['kanban:new-task'])
   })
 
   it('still contributes no count after a locale change re-registers the labels', () => {

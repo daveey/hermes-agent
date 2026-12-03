@@ -16,15 +16,15 @@ import re
 import shutil
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple
 
 import hermes_yaml as yaml
 
-from hermes_constants import get_hermes_home
 from utils import atomic_write_text, is_truthy_value
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
+    get_skill_desc_limit,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
@@ -37,6 +37,7 @@ from tools.skill_manager_batch import (
 from tools.skill_manager_scan import (
     _background_origin, _introduced_findings, _replaying_background_write, _scan_baseline)
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
+from tools.skills_tool import _skills_dir
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +57,15 @@ def _scan_required() -> bool:
     return _guard_agent_created_enabled() or _background_origin()
 
 
-def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None) -> Optional[str]:
+def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None,
+                         files: Optional[list[Path]] = None) -> Optional[str]:
     """Post-write scan; error string if blocked, else None. An "ask" verdict
     (dangerous findings) is surfaced as an error so the agent can retry without them.
-    With a *baseline*, only findings absent from it count."""
+    With a *baseline* (taken over *files*), only findings absent from it count."""
     if not _scan_required():
         return None
     try:
-        result = scan_skill(skill_dir, source="agent-created")
+        result = scan_skill(skill_dir, source="agent-created", files=files)
         if baseline is not None:
             result = _introduced_findings(skill_dir, result, baseline)
         allowed, reason = should_allow_install(result)
@@ -75,23 +77,6 @@ def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None) ->
         logger.warning("Security scan failed for %s: %s", skill_dir, e, exc_info=True)
         return f"Security scan could not complete, so this skill was blocked: {e}"
     return None
-
-
-# All skills live in ~/.hermes/skills/ (single source of truth)
-HERMES_HOME = get_hermes_home()
-SKILLS_DIR = HERMES_HOME / "skills"
-_SKILLS_DIR_AT_IMPORT = SKILLS_DIR
-
-
-def _skills_dir() -> Path:
-    """Active profile's skills dir at call time (multi-profile runtimes rebind per session).
-    An explicitly patched module-level ``SKILLS_DIR`` (tests) wins over the live HERMES_HOME.
-
-    Long-lived multi-profile runtimes (Dashboard/TUI/Desktop backend, cron, kanban workers) import this
-    module once under the launch HERMES_HOME and later bind a different profile per session (#40677).
-    """
-    configured = Path(SKILLS_DIR)
-    return configured if configured != _SKILLS_DIR_AT_IMPORT else get_hermes_home() / "skills"
 
 
 def _skill_lock_path(name: str) -> Path:
@@ -183,89 +168,30 @@ def _validate_frontmatter(content: str) -> Optional[str]:
     return None
 
 
-# A skill-file write that grows the file past this share of the hard cap gets a ``size_warning``
-# on EVERY growing write. The linter's ``oversized-body`` finding fires only on the write that
-# first crosses its soft budget, so without this a skill grew silently from ~24k to the 100k cap
-# and every later patch failed outright (babybear-development, 2026-10).
-_SKILL_SIZE_WARN_FRACTION = 0.5
-_SKILL_SPLIT_RECIPE = (
-    "To make room, in ONE skill_manage batch: write_file references/<topic>.md with the text of one "
-    "large section, then patch that section in SKILL.md down to a one-line pointer to the file, then "
-    "your change. Ops apply in order, so the shrinking ops must come before the growing one. Or put "
-    "the new content in a references/ file and link it from SKILL.md.")
-
-
-def _section_sizes(content: str) -> list[tuple[str, int]]:
-    """``(heading, chars)`` per level-2 (``## ``) section, ignoring headings inside fenced code."""
-    sections: list[tuple[str, int]] = []
-    heading, size, in_fence = None, 0, False
-    for line in content.splitlines(keepends=True):
-        if line.lstrip().startswith(("```", "~~~")):
-            in_fence = not in_fence
-        if not in_fence and line.startswith("## "):
-            if heading is not None:
-                sections.append((heading, size))
-            heading, size = line.strip(), 0
-        size += len(line)
-    if heading is not None:
-        sections.append((heading, size))
-    return sections
-
-
-def _largest_sections_note(content: str, n: int = 3) -> str:
-    top = sorted(_section_sizes(content), key=lambda s: -s[1])[:n]
-    if not top:
-        return ""
-    return "Largest sections: " + ", ".join(f"'{h}' ({c:,} chars)" for h, c in top) + ". "
 def _description_budget_error(content: str, before: Optional[str] = None) -> Optional[str]:
     """A description written by this call (a create, or an edit/patch that changes it from the one in
-    ``before``) must fit SKILL_PROMPT_DESC_LIMIT, the width the skill index shows. An unchanged legacy
+    ``before``) must fit get_skill_desc_limit(), the width the skill index shows. An unchanged legacy
     over-limit description stays editable: a body patch must not be blocked by an old frontmatter."""
     desc = _description_of(content) or ""
-    if len(desc) <= SKILL_PROMPT_DESC_LIMIT or (before is not None and desc == _description_of(before)):
+    limit = get_skill_desc_limit()
+    if len(desc) <= limit or (before is not None and desc == _description_of(before)):
         return None
     return (
         f"Description is {len(desc)} chars; a skill description must fit the "
-        f"{SKILL_PROMPT_DESC_LIMIT}-char skill index (one sentence, trigger first, ends with a "
+        f"{limit}-char skill index (one sentence, trigger first, ends with a "
         f"period, without repeating the category name). The index clips anything longer. "
         f"Move detail into the skill body.")
 
 
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
     if len(content) > MAX_SKILL_CONTENT_CHARS:
-        over = len(content) - MAX_SKILL_CONTENT_CHARS
         return (
             f"{label} content is {len(content):,} characters (limit: {MAX_SKILL_CONTENT_CHARS:,}). "
-            f"This write is {over:,} chars over; free well more than that so the next "
-            f"write fits too. {_largest_sections_note(content)}{_split_recipe(label)}")
+            f"Consider splitting into a smaller SKILL.md with supporting files in references/ "
+            f"or templates/.")
     return None
 
 
-def _split_recipe(label: str) -> str:
-    if label == "SKILL.md":
-        return _SKILL_SPLIT_RECIPE
-    return (
-        "To make room, in ONE skill_manage batch: write_file a NEW supporting file with the text "
-        f"of one large section, then patch that section in {label} down to a pointer to the new "
-        "file, then your change. Ops apply in order, so the shrinking ops must come before the "
-        "growing one. Keep each file below the cap; split large sections further if needed. "
-        "For scripts or structured data, preserve valid syntax and update callers/references "
-        "instead of inserting a prose pointer.")
-
-
-def _attach_size_warning(result: dict[str, Any], before: str, after: str,
-                         label: str = "SKILL.md") -> dict[str, Any]:
-    """Advisory on a skill-file write that GREW the file and leaves it past the warn share of the
-    hard cap: the next writes will start failing, so name the sections to move out now."""
-    if len(after) <= len(before) or len(after) < _SKILL_SIZE_WARN_FRACTION * MAX_SKILL_CONTENT_CHARS:
-        return result
-    pct = len(after) * 100 // MAX_SKILL_CONTENT_CHARS
-    result["size_warning"] = (
-        f"The write succeeded, but {label} is now {len(after):,} chars, {pct}% of the "
-        f"{MAX_SKILL_CONTENT_CHARS:,}-char hard cap. A write that crosses the cap fails. Stop growing "
-        f"{label}: add new detail to another supporting file, and move a large section out soon. "
-        f"{_largest_sections_note(after)}{_split_recipe(label)}")
-    return result
 def _description_of(content: Optional[str]) -> Optional[str]:
     """Normalized frontmatter description of a SKILL.md text; None when absent or unparseable."""
     with suppress(Exception):
@@ -439,7 +365,7 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
 
 def _validate_file_path(file_path: str) -> Optional[str]:
     """Validate a write_file/remove_file path: under an allowed subdir, no escape."""
-    from tools.path_security import has_traversal_component
+    from utils.path_safety import has_traversal_component
     if not file_path:
         return "file_path is required."
     parts = Path(file_path).parts
@@ -460,7 +386,7 @@ def _validate_file_path(file_path: str) -> Optional[str]:
 def _resolve_supporting_file(skill_dir: Path, file_path: str):
     """Validate ``file_path`` and resolve it inside ``skill_dir``
     -> ``(target, None)`` | ``(None, error_dict)``."""
-    from tools.path_security import validate_within_dir
+    from utils.path_safety import validate_within_dir
     target = skill_dir / (file_path or "")
     err = _validate_file_path(file_path) or validate_within_dir(target, skill_dir)
     return (None, _err(err)) if err else (target, None)
@@ -489,28 +415,29 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         original = target.read_text(encoding="utf-8-sig")
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
-    baseline, scan_error = _scan_baseline(skill_dir)
+    scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(target.parent)
     atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
-    scan_error = _security_scan_skill(skill_dir, baseline)
+    scan_error = _security_scan_skill(skill_dir, baseline, scope)
     if not scan_error:
         return None
     if original is not None:
         atomic_write_text(target, original, preserve_mode=True)
-    else:
-        target.unlink(missing_ok=True)
+    else:  # a dangling symlink's write created its destination: remove that, keep the link
+        target.resolve().unlink(missing_ok=True)
     return _err(scan_error)
 
 
 def _add_description_prompt_preview(result: dict[str, Any], content: str) -> dict[str, Any]:
     fm, _ = _parse_frontmatter(content)
-    if is_skill_description_truncated_for_prompt(fm):
+    limit = get_skill_desc_limit()
+    if is_skill_description_truncated_for_prompt(fm, limit=limit):
         result["system_prompt_preview"] = (
-            f"System prompt will show: \"{extract_skill_description(fm, with_triggers=False)}\" — shorten the "
-            f"description to {SKILL_PROMPT_DESC_LIMIT} chars so the index shows all of it.")
+            f"System prompt will show: \"{extract_skill_description(fm, limit=limit)}\" — shorten the "
+            f"description to {limit} chars so the index shows all of it.")
     return result
 
 
@@ -579,7 +506,7 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
                 f"skill_manage(action='write_file', name='{name}', file_path='references/example.md', "
                 "file_content='...')"}
     _attach_lint_findings(_add_description_prompt_preview(result, content), skill_md)
-    return _attach_size_warning(result, "", content)
+    return result
 
 
 def _edit_skill(name: str, content: str) -> dict[str, Any]:
@@ -587,39 +514,13 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
     if err := _validate_frontmatter(content) or _validate_content_size(content):
         return _err(err)
     skill_dir, guard = _locate_for_write(name, "edit")
-    before = ""
-    if not guard:
-        with suppress(OSError):
-            before = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig")
     # SKILL.md always exists here (_find_skill requires it), so a blocked scan restores it.
     if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content):
         return guard
     result = {
         "success": True, "message": f"Skill '{name}' updated (full rewrite).",
         "path": str(skill_dir), "_change": {"description": _description_preview(content)}}
-    return _attach_size_warning(_add_description_prompt_preview(result, content), before, content)
-
-
-def _already_applied_patch(name: str, label: str, content: str, old_string: str,
-                           new_string: str) -> dict[str, Any] | None:
-    """Success-shaped no-op for a patch that would leave the file unchanged, else None.
-
-    Agents send old_string == new_string on purpose to probe that a skill is patchable after a
-    fix or split, and re-send edits that already landed. Both are not failures; an error here
-    aborts the whole batch and rolls back its other ops. Same contract as the file patch tool.
-    """
-    from tools.fuzzy_match import is_already_applied
-    if old_string == new_string and old_string.strip() and old_string in content:
-        note = (f"old_string and new_string are identical and old_string is present in {label}, so "
-                f"there is nothing to change; no write performed. To edit the text, send the changed "
-                f"text in new_string.")
-    elif is_already_applied(content, old_string, new_string):
-        note = (f"{label} already contains new_string and old_string is gone: the edit appears to be "
-                f"already applied. No write performed; do not re-send this patch.")
-    else:
-        return None
-    return {"success": True, "no_change": True,
-            "message": f"No change to {label} in skill '{name}'.", "note": note}
+    return _add_description_prompt_preview(result, content)
 
 
 def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | None = None,
@@ -653,28 +554,10 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
     new_content, match_count, _strategy, match_error = fuzzy_find_and_replace(
         content, old_string, new_string, replace_all, correction_notes=correction_notes)
     if match_error:
-        if noop := _already_applied_patch(name, target_label, content, old_string, new_string):
-            return noop
         with suppress(Exception):
             from tools.fuzzy_match import format_no_match_hint
             match_error += format_no_match_hint(match_error, match_count, old_string, content)
-        # A stale anchor is not permission to replace a similar, newer passage. Give
-        # an actionable read rather than only the opening 500 chars (usually frontmatter).
-        # Keep it structured so the batch wrapper cannot bury it in truncated prose.
-        read_args = {"name": name}
-        if file_path:
-            read_args["file_path"] = file_path
-        return _err(match_error) | {
-            "file_preview": _clip(content, 500, "..."),
-            "recovery": {
-                "tool": "skill_view", "arguments": read_args,
-                "instruction": (
-                    "Reload this exact file before retrying. old_string may be stale or "
-                    "ambiguous; copy a unique anchor from the fresh read and preserve newer "
-                    "content when constructing new_string. Do not resend the unchanged patch "
-                    "or replace the whole file from an older snapshot."),
-            },
-        }
+        return _err(match_error) | {"file_preview": _clip(content, 500, "...")}
     if err := _validate_content_size(new_content, label=target_label):
         return _err(err)
     if not file_path and (err := _validate_frontmatter(new_content)):
@@ -691,7 +574,6 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
     # (oversized-body, incident-log-shape) — a clean patch attaches nothing and stays quiet.
     if not file_path:
         _attach_lint_findings(result, target, before=content)
-    _attach_size_warning(result, content, new_content, target_label)
     return result
 
 
@@ -752,18 +634,13 @@ def _write_file(name: str, file_path: str, file_content: str) -> dict[str, Any]:
     if guard:
         return guard
     target, err = _resolve_supporting_file(skill_dir, file_path)
-    if err:
-        return err
-    target = cast(Path, target)  # successful resolution always returns a Path
-    before = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
-    if guard := _guarded_write(name, skill_dir, target, "write_file", file_path, file_content):
+    if guard := err or _guarded_write(name, skill_dir, target, "write_file", file_path, file_content):
         return guard
     result = {"success": True, "message": f"File '{file_path}' written to skill '{name}'.", "path": str(target)}
     # references/ is where per-session hoarding shows up; surface the sprawl finding on the write
     # that crosses the line so the review fork sees it in the same turn.
     if file_path.startswith("references/") and (skill_dir / "SKILL.md").exists():
         _attach_lint_findings(result, skill_dir / "SKILL.md")
-    _attach_size_warning(result, before, file_content, file_path)
     return result
 
 
@@ -800,7 +677,7 @@ def _run_write_gate(build_staging):
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
     write_approval cannot be imported."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
     except Exception:
         return None  # fail open
     decision = wa.evaluate_gate(wa.SKILLS)
@@ -965,7 +842,7 @@ def skill_manage(
 
 # --- OpenAI Function-Calling Schema -------------------------------------------
 
-def _skill_manage_description() -> str:
+def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
     return (
         "Create, update or delete skills: your procedural memory for recurring "
         "tasks. The operations apply atomically — any failure rolls "
@@ -974,14 +851,19 @@ def _skill_manage_description() -> str:
         "ops), patch (targeted old_string/new_string fix — preferred), "
         "write_file/remove_file (supporting files), delete (sole "
         "op only). Existing skills are modified wherever they live. "
-        f"Description: max {SKILL_PROMPT_DESC_LIMIT} chars, 'Use when <trigger>. <behavior>.' with the "
-        "trigger in the user's own words, never the category name (the index shows it); a skill easily "
-        "confused with another adds frontmatter triggers: {asks: [3 user phrasings], not_for: "
-        "'<task> (use <skill>)'}. Write lessons, not logs: "
+        f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
+        "the category name (the index shows it). Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
         "rule per lesson, references/ named by topic (extend before adding). "
         "skill_view() shows format conventions."
     )
+
+
+def _skill_manage_schema_overrides() -> dict | None:
+    """The description's char budget follows the active profile's skills.index_desc_limit. The default
+    width keeps the static schema bytes, so an unconfigured install's tools[] never changes."""
+    limit = get_skill_desc_limit()
+    return None if limit == SKILL_PROMPT_DESC_LIMIT else {"description": _skill_manage_description(limit)}
 
 
 _NAME = {"type": "string"}
@@ -1033,7 +915,7 @@ SKILL_MANAGE_SCHEMA = {
                     _op_schema("patch", {
                         "old_string": _OLD_STRING, "new_string": _NEW_STRING,
                         "replace_all": {"type": "boolean",
-                                        "description": "Replace all occurrences (default false)."},
+                                        "description": "Replace all occurrences.", "default": False},
                         "file_path": {"type": "string",
                                       "description": "Optional supporting file (write_file's shape); default SKILL.md."},
                     }, ("old_string", "new_string")),
@@ -1070,6 +952,7 @@ from tools.registry import registry, tool_error
 
 registry.register(
     name="skill_manage", toolset="skills", schema=SKILL_MANAGE_SCHEMA, emoji="📝",
+    dynamic_schema_overrides=_skill_manage_schema_overrides,
     handler=lambda args, **kw: _skill_manage_from(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")),
     # The flat single-op shape old transcripts replay, and the batch's top-level default name.

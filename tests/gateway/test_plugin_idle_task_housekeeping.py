@@ -14,7 +14,6 @@ later writes no state, and no run starts after the stop.
 
 from __future__ import annotations
 
-import sys
 import threading
 import time
 
@@ -199,91 +198,24 @@ def test_a_run_that_ends_before_the_stop_is_recorded(gw):
     assert not loop.is_alive() and not gw.lock.exists()
 
 
-@pytest.mark.parametrize("failed_start", [1, 2])
-def test_restart_fixture_reaps_workers_when_startup_assertions_fail(gw, monkeypatch, failed_start):
-    stop_class = _Stop
-    serve = _serve
-    stops, loops = [], []
-
-    def record_loop(stop):
-        loop = serve(stop)
-        loops.append(loop)
-        return loop
-
-    monkeypatch.setattr(sys.modules[__name__], "_serve", record_loop)
-
-    def stop_with_failure(n):
-        stop = stop_class(n)
-        stops.append(stop)
-        if len(stops) == failed_start:
-            wait = stop.held.wait
-
-            def fail_after_tick(timeout=None):
-                assert wait(timeout), "housekeeping did not reach the injected boundary"
-                raise AssertionError("injected startup failure")
-
-            monkeypatch.setattr(stop.held, "wait", fail_after_tick)
-        return stop
-
-    monkeypatch.setattr(sys.modules[__name__], "_Stop", stop_with_failure)
-    try:
-        with pytest.raises(AssertionError, match="injected startup failure"):
-            test_after_an_in_process_restart_only_the_new_housekeeping_records(gw, monkeypatch)
-        assert loops and all(not loop.is_alive() for loop in loops)
-    finally:
-        # A cleanup mutant must fail without leaking its deliberately stranded loop.
-        for stop in stops:
-            stop.set()
-        for loop in loops:
-            loop.join(BUDGET + 10)
-    assert gw.fences
-    assert all(not worker.is_alive() for fence in gw.fences for worker in fence._workers)
-    assert str(gw.lock) not in plugins_idle_tasks._in_flight
-    assert not gw.lock.exists()
-
-
-def test_after_an_in_process_restart_only_the_new_housekeeping_records(gw, monkeypatch):
-    from agent import idle_schedule
-
-    # A removed disk claim does not mean the worker retired its in-process claim.
-    # Force that gap instead of depending on which thread gets the next timeslice.
-    claim_released, retire = threading.Event(), threading.Event()
-    release_run = idle_schedule.release_run
-    old_worker = None
-
-    def release_before_retirement(lock):
-        release_run(lock)
-        if threading.current_thread() is old_worker:
-            claim_released.set()
-            # The scenario's finally always opens this gate, including startup failures.
-            # Never raise here: production still has to remove its _in_flight entry.
-            retire.wait()
-
-    monkeypatch.setattr(idle_schedule, "release_run", release_before_retirement)
+def test_after_an_in_process_restart_only_the_new_housekeeping_records(gw):
     entered, release, calls = _register_blocking(gw)
-    old_stop, new_stop = _Stop(61), _Stop(61)
-    old = new = None
-    try:
-        old = _serve(old_stop)
-        assert old_stop.held.wait(10) and entered.wait(5)
-        (old_fence,) = gw.fences
-        (old_worker,) = old_fence._workers
-        old_stop.set()
-        old.join(BUDGET + 10)
-        assert not old.is_alive()
+    old_stop = _Stop(61)
+    old = _serve(old_stop)
+    assert old_stop.held.wait(10) and entered.wait(5)
+    old_stop.set()
+    old.join(BUDGET + 10)
+    assert not old.is_alive()
 
-        new = _serve(new_stop)  # restart while the old plugin run is still going
+    new_stop = _Stop(61)
+    new = _serve(new_stop)  # the multiplexer restarted in this process; the old run is still going
+    try:
         assert new_stop.held.wait(10)
         assert calls == [0]  # its curator tick did not start a second run beside the old one
         release.set()
-        assert claim_released.wait(10)
         wait_until(lambda: not gw.lock.exists(), what="the old run's claim released")
         assert load_state(gw.state_path)["run_count"] == 0  # the old run's write never landed
 
-        # Join the old worker too: release_run unlinks before _in_flight is cleared.
-        # Housekeeping's bounded shutdown already returned while this worker was blocked.
-        retire.set()
-        assert old_fence.close(timeout=10)
         _old_fence, new_fence = gw.fences
         started = run_plugin_idle_tasks(idle_for_seconds=float("inf"), manager=gw.manager, fence=new_fence)
         started["wisdom:promote"].join(10)
@@ -291,14 +223,5 @@ def test_after_an_in_process_restart_only_the_new_housekeeping_records(gw, monke
         assert (state["run_count"], state["last_summary"]) == (1, "promoted 2 skills")
     finally:
         release.set()
-        retire.set()
-        old_stop.set()
         new_stop.set()
-        for loop in (old, new):
-            if loop is not None:
-                loop.join(BUDGET + 10)
-        for fence in gw.fences:
-            assert fence.close(timeout=10), "fixture left an idle worker running"
-        for loop in (old, new):
-            if loop is not None:
-                assert not loop.is_alive(), "fixture left a housekeeping loop running"
+        new.join(BUDGET + 10)

@@ -7,7 +7,6 @@ monkeypatch points authoritative.
 
 import json
 import logging
-import os
 import sys
 from typing import Any, List, Optional
 
@@ -60,15 +59,6 @@ _ASYNC_UNSUPPORTED_NOTE = (
     'background task, a cron job, a Kanban worker, a hosted agent, or a stateless HTTP endpoint). The process is running in the '
     "background; retrieve its result with process_manage(action='poll') or process_manage(action='wait')."
 )
-# Kanban workers: max_runtime timeouts were mostly sleep/poll loops on CI, releases and soaks.
-_KANBAN_WAIT_HANDOFF_NOTE = (
-    " Kanban worker: if this takes more than ~10 minutes, do not sit in a poll/wait loop — call "
-    "kanban_continue(checkpoint=<what is running: pid, log path, how to check it, next steps>, "
-    "resume_after_seconds=N) and end the run; the card re-queues itself after N seconds (over 2 h, also pass "
-    "awaiting naming what it waits on). A job that "
-    "must outlive this run needs persist_on_release=true (or nohup); the next run is a new process, "
-    "so check it by pid/log path, not by process id."
-)
 
 # proc_session attribute -> HERMES_SESSION_* env var carrying it.
 _ROUTING_FIELDS = (
@@ -103,7 +93,7 @@ def _stamp_gateway_routing(proc_session, get_session_env) -> None:
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False):
+           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False):
     common = dict(command=command, cwd=cwd, task_id=effective_task_id,
                   owner_task_id=task_id or effective_task_id, session_key=session_key,
                   persist_on_release=persist_on_release)
@@ -111,7 +101,7 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
         return process_registry.spawn_local(
             env_vars=env.env if hasattr(env, 'env') else None, use_pty=effective_pty,
             restore_login_path=True, **common)
-    return process_registry.spawn_via_env(env=env, **common)
+    return process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
 
 
 def _apply_async_support(proc_session, result_data, notify_on_complete, watch_patterns):
@@ -121,7 +111,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
     if not (notify_on_complete or watch_patterns):
         return notify_on_complete, watch_patterns
     from gateway.session_context import async_delivery_supported, get_session_env
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
 
     # A hosted agent's process is invisible outside its scope, and no notification consumer binds
     # that scope (the gateway watcher and every drain pass over it), so its notice could never land.
@@ -129,8 +119,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
         _stamp_gateway_routing(proc_session, get_session_env)
         return notify_on_complete, watch_patterns
     result_data["notify_on_complete"] = False
-    result_data["notify_unsupported"] = _ASYNC_UNSUPPORTED_NOTE + (
-        _KANBAN_WAIT_HANDOFF_NOTE if os.environ.get("HERMES_KANBAN_TASK") else "")
+    result_data["notify_unsupported"] = _ASYNC_UNSUPPORTED_NOTE
     logger.info("background proc %s: async delivery unsupported on this "
                 "session; notify_on_complete/watch_patterns disabled", proc_session.id)
     return False, None
@@ -180,7 +169,7 @@ def spawn_background_process(
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.terminal_tool import (
         _redact_terminal_error_text, _resolve_command_cwd, _resolve_notification_flag_conflict,
     )
@@ -195,11 +184,19 @@ def spawn_background_process(
             process_registry, env=env, env_type=env_type, command=command, cwd=effective_cwd,
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
+            allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
         if persist_on_release:
             result_data["persist_on_release"] = True
+        if effective_cwd:
+            from terminal_backends.local import _msys_to_windows_path
+            from tools.terminal_tool_result import _cwd_fallback_note
+            # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
+            used = getattr(proc_session, "cwd", None)
+            if used and used not in (effective_cwd, _msys_to_windows_path(effective_cwd)):
+                result_data["cwd_fallback"] = _cwd_fallback_note({"requested": effective_cwd, "used": used})
         if approval_note:
             result_data["approval"] = approval_note
         if pty_disabled_reason:
@@ -241,11 +238,6 @@ def spawn_background_process(
         if watch_patterns:
             proc_session.watch_patterns = list(watch_patterns)
             result_data["watch_patterns"] = proc_session.watch_patterns
-        # The spawn already checkpointed the session, before the flags above were set. Rewrite it
-        # now: a restart before the next unrelated write would re-adopt the job as non-notifying,
-        # prune its exit silently, and the chat would never wake. [daveey]
-        if notify_on_complete or watch_patterns or completion_output_chars or heartbeat_seconds:
-            process_registry._write_checkpoint()
         return json.dumps(result_data, ensure_ascii=False)
     except Exception as e:
         return json.dumps({
@@ -281,12 +273,12 @@ def yield_to_background_handler(
     if env_type != "local":
         return None
 
-    def _handler(proc, output_so_far: str) -> dict:
-        from tools.process_registry import process_registry
+    def _handler(proc, output_so_far: str, held_back: str) -> dict:
+        from terminal_backends.process_registry import process_registry
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            output_so_far=output_so_far)
+            output_so_far=output_so_far + held_back)
         _stamp_routing_if_gateway(process_registry, session, session_key)
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
         return {

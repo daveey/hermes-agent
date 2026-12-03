@@ -1,17 +1,11 @@
-import { useMemo } from 'react'
-
-import { canonicalGatewayOf, SessionOwnerSet } from '@/lib/session-owner-identity'
-import { projectTreeSessionRows } from '@/store/project-tree'
 import type { SessionInfo } from '@/types/hermes'
-
-import { filterSessionsByProfileScope } from './profile-scope'
-import type { SidebarProjectTree } from './projects/workspace-groups'
 
 /**
  * Index sessions by every id a pin might be stored under.
  *
- * The sidebar fetches recents, cron, messaging, and a structural project tree.
- * Any loaded row can be pinned, so all must be indexed or Pinned can't
+ * The sidebar fetches three independent slices — recents, cron, and messaging
+ * — and renders the latter two in self-managed sections. Any of them can be
+ * pinned, so all three must be indexed here or the Pinned section can't
  * resolve the pin to a row. A pinned session is also filtered out of its own
  * section, so failing to index it doesn't merely misplace the row: it removes
  * the session from the sidebar entirely.
@@ -23,34 +17,13 @@ import type { SidebarProjectTree } from './projects/workspace-groups'
 export function buildSessionByAnyId(
   visibleSessions: SessionInfo[],
   cronSessions: SessionInfo[],
-  messagingSessions: SessionInfo[],
-  projectTree: readonly SidebarProjectTree[] = [],
-  treeVisibility?: { profileScope: string; matches: (session: SessionInfo) => boolean }
+  messagingSessions: SessionInfo[]
 ): Map<string, SessionInfo> {
   const map = new Map<string, SessionInfo>()
 
-  const treeRows = projectTreeSessionRows(projectTree)
-
-  const visibleTreeRows = treeVisibility
-    ? filterSessionsByProfileScope(treeRows, treeVisibility.profileScope).filter(treeVisibility.matches)
-    : treeRows
-
-  const rows = [...visibleTreeRows, ...cronSessions, ...messagingSessions, ...visibleSessions]
-
-  for (const session of rows) {
+  for (const session of [...cronSessions, ...messagingSessions, ...visibleSessions]) {
     map.set(session.id, session)
 
-    // Reserved exact-owner lookup (`<canonical gateway>\0<id>`); no current pin writer emits it.
-    // Bare ids remain the persisted format and legacy fallback.
-    const owner = canonicalGatewayOf(session)
-
-    if (owner) {
-      map.set(`${owner}\0${session.id}`, session)
-    }
-  }
-
-  // Exact ids win over aliases; among aliases fresher slices outrank the tree.
-  for (const session of rows.toReversed()) {
     if (session._lineage_root_id && !map.has(session._lineage_root_id)) {
       map.set(session._lineage_root_id, session)
     }
@@ -90,21 +63,20 @@ export function resolvePinnedSessions(
   allSessions: readonly SessionInfo[],
   unconfirmedPinWrites: ReadonlySet<string>
 ): SessionInfo[] {
-  // Owner-aware: the same stored id served by two canonical gateways is two pinned rows.
-  const seen = new SessionOwnerSet()
+  const seen = new Set<string>()
   const out: SessionInfo[] = []
 
   for (const pinId of pinnedSessionIds) {
     const session = sessionByAnyId.get(pinId)
 
-    if (session && !seen.has('', session.id, session)) {
-      seen.add('', session.id, session)
+    if (session && !seen.has(session.id)) {
+      seen.add(session.id)
       out.push(session)
     }
   }
 
   for (const session of allSessions) {
-    if (session.pinned !== true || seen.has('', session.id, session)) {
+    if (session.pinned !== true || seen.has(session.id)) {
       continue
     }
 
@@ -117,47 +89,9 @@ export function resolvePinnedSessions(
       continue
     }
 
-    seen.add('', session.id, session)
+    seen.add(session.id)
     out.push(session)
   }
 
   return out
-}
-
-export { useOfflineFallback } from './use-offline-fallback'
-
-/** Hide only conversations actually reachable in Pinned, under either identity. */
-function pinnedIdentities(sessions: readonly SessionInfo[]): Set<string> {
-  const ids = new Set<string>()
-
-  for (const session of sessions) {
-    ids.add(session.id)
-
-    if (session._lineage_root_id) {
-      ids.add(session._lineage_root_id)
-    }
-  }
-
-  return ids
-}
-
-/** Tree fallback obeys the same scope and visibility policy as the recents slice. */
-function useSessionPinIndex(
-  sessions: SessionInfo[],
-  cron: SessionInfo[],
-  messaging: SessionInfo[],
-  tree: readonly SidebarProjectTree[],
-  profileScope: string,
-  matches: (session: SessionInfo) => boolean
-) {
-  return useMemo(
-    () => buildSessionByAnyId(sessions, cron, messaging, tree, { profileScope, matches }),
-    [sessions, cron, messaging, tree, profileScope, matches]
-  )
-}
-
-export const sessionPinIndex = {
-  build: buildSessionByAnyId,
-  identities: pinnedIdentities,
-  useIndex: useSessionPinIndex
 }

@@ -27,7 +27,7 @@ class _SafeWorkerPolicy:
 _policy: _SafeWorkerPolicy | None = None
 _bind_lock = Lock()
 _RUNTIME_IMPORTS = frozenset({
-    "run_agent", "model_tools", "hermes_cli.config", "hermes_cli.env_loader",
+    "run_agent", "tools.schemas", "hermes_cli.config", "hermes_cli.env_loader",
     "hermes_cli.plugins", "providers", "agent.agent_init",
 })
 
@@ -72,20 +72,6 @@ def _current_policy() -> _SafeWorkerPolicy | None:
 def safe_worker_enabled() -> bool:
     policy = _current_policy()
     return policy is not None and policy.safe_mode
-
-
-def _hydrate_worker_config(config: dict) -> None:
-    """Fill secret placeholders after authenticated adoption, never reshape policy."""
-    from dataclasses import replace
-    from gateway.session_policy import _extract_config_secrets
-    sanitized = json.loads(json.dumps(config, allow_nan=False))
-    _extract_config_secrets(sanitized, {})
-    global _policy
-    with _bind_lock:
-        policy = _current_policy()
-        if policy is None or sanitized != json.loads(policy.config_json):
-            raise RuntimeError('worker credential hydration changed policy')
-        _policy = replace(policy, config_json=json.dumps(config, allow_nan=False))
 
 
 def worker_config_snapshot() -> dict | None:

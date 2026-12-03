@@ -96,7 +96,8 @@ def _on(workflow: dict) -> dict:
     return workflow.get("on", workflow.get(True)) or {}
 
 
-def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch") -> dict[str, Any]:
+def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch",
+                    inputs: dict[str, Any] | None = None) -> dict[str, Any]:
     """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs.
 
     Replays a manual dispatch by default: E2E lanes reach their consumers only on a dispatch or a
@@ -111,7 +112,7 @@ def _detect_outputs(lanes: dict[str, bool], event_name: str = "workflow_dispatch
     classify = next(s for s in detect["steps"] if s.get("id") == "classify")
     assert classify["uses"] == "./.github/actions/detect-changes"
     steps = {"classify": {"outputs": action_out}}
-    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": {}}
+    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": inputs or {}}
     steps["gate-lanes"] = {"outputs": workflow_steps.outputs(gate, ctx)}
     return {k: gha.render(v, ctx) for k, v in detect["outputs"].items()}
 
@@ -123,11 +124,13 @@ def _inputs_for(called: str, given: dict[str, Any]) -> dict[str, Any]:
     return {name: given.get(name, spec.get("default")) for name, spec in declared.items()}
 
 
-def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None) -> dict:
-    """Which jobs of ``rel`` run on a pull request, recursing into called workflows.
+def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None,
+                  event_name: str = "pull_request") -> dict:
+    """Which jobs of ``rel`` run on ``event_name``, recursing into called workflows.
 
     Returns ``{job: {"inputs": ..., "jobs": <child result>}}`` for every job that runs.
-    ``detect`` (ci.yaml only) is the replayed ``detect`` job's outputs.
+    ``detect`` (ci.yaml only) is the replayed ``detect`` job's outputs. A called
+    workflow sees its caller's event, so every nested ``if`` is evaluated under it.
     """
     jobs = _yaml(rel)["jobs"]
     ran: dict[str, dict] = {}
@@ -150,7 +153,7 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             all_ran = all(n in ran for n in needs)
             ctx = {
                 "inputs": inputs,
-                "github": {"event_name": "pull_request", "ref_type": "branch"},
+                "github": {"event_name": event_name, "ref_type": "branch"},
                 "needs": {n: {"outputs": (ran.get(n) or {}).get("outputs", {}),
                               "result": "success" if n in ran else "skipped"} for n in needs},
                 "__status__": {"always": True, "success": all_ran, "failure": False, "cancelled": False},
@@ -162,16 +165,18 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             if not gha.condition(cond, ctx):
                 continue
             entry: dict[str, Any] = {"ctx": ctx, "body": body}
-            if name == "e2e-upgrade-plan":
-                plan = next(s for s in body["steps"] if s.get("id") == "plan")
+            # A planning job (e2e-upgrade-plan, the Windows install + update plan) feeds its
+            # ``shards`` output to a matrix: replay it so the matrix cells are the real ones.
+            plan = next((s for s in body.get("steps", []) if s.get("id") == "plan"), None)
+            if plan is not None and "shards" in (body.get("outputs") or {}):
                 entry["outputs"] = workflow_steps.outputs(plan, ctx, _REPO)
-                assert json.loads(entry["outputs"]["shards"]), "upgrade plan selected no shards"
+                assert json.loads(entry["outputs"]["shards"]), f"{rel}: {name} selected no shards"
             uses = body.get("uses")
             if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
                 called = uses[2:]
                 given = {k: gha.render(v, ctx) for k, v in (body.get("with") or {}).items()}
                 entry["inputs"] = _inputs_for(called, given)
-                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"])
+                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"], event_name=event_name)
             ran[name] = entry
         assert progressed, f"{rel}: unresolvable needs among {pending}"
     return ran
@@ -568,9 +573,6 @@ def test_replay_starts_the_python_and_tools_hosted_steps_call():
 @pytest.mark.platforms("posix")
 def test_replay_python3_is_the_replay_interpreter_when_its_dir_has_only_python(tmp_path):
     """A Windows venv dir holds only ``python``: python3 must not fall through to a host interpreter."""
-    # Same prerequisite as every replay here: skip (naming the too-old bash) where no bash 4+ exists,
-    # e.g. a stock Mac's /bin/bash 3.2. The bare child has no pytest, so it can only fail on it.
-    workflow_steps.replay_bash()
     interpreter = tmp_path / "Scripts" / "python"
     interpreter.parent.mkdir()
     interpreter.symlink_to(os.path.realpath(sys.executable))
@@ -819,7 +821,7 @@ def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
     """`gh workflow run ci.yaml -f strict_acceptance=upd-txn` (the batch's acceptance run)."""
     lanes = cc.classify([])  # a dispatch has no diff: every lane on
     run = _run_workflow(".github/workflows/ci.yaml", inputs={"release": False, "strict_acceptance": value},
-                        detect=_detect_outputs(lanes))
+                        detect=_detect_outputs(lanes), event_name="workflow_dispatch")
     for path, rel, job, step in _STRICT_STEPS:
         assert _strict_env(run, path, rel, job, step) == value, "/".join(path)
 
@@ -828,11 +830,25 @@ def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
 def test_pull_requests_and_main_pushes_never_run_e2e(event_name):
     """E2E suites run only on a release run or a manual dispatch, whatever the diff or labels select."""
     lanes = cc.classify([], run_e2e=True)  # every lane on, as a label or an update-path diff would
-    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name))
+    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name),
+                        event_name=event_name)
     for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
         assert not any(_consumers_reached(run, lane).values()), f"{event_name}: {lane} ran"
     assert "e2e-desktop-core" not in run
     assert "tests" in run and "tests-os" in run  # the unit lanes still run
+
+
+def test_a_canary_e2e_run_reaches_every_e2e_suite():
+    """canary-e2e.yml calls ci.yaml from a workflow_run event, so only its release input opens E2E."""
+    call = _yaml(".github/workflows/canary-e2e.yml")["jobs"]["ci"]
+    ctx = {"needs": {"resolve": {"outputs": {"commit": "0" * 40}}}}
+    inputs = _inputs_for(".github/workflows/ci.yaml", {k: gha.render(v, ctx) for k, v in call["with"].items()})
+    run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs,
+                        detect=_detect_outputs(cc.classify([]), "workflow_run", inputs), event_name="workflow_run")
+    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
+        reached = _consumers_reached(run, lane)
+        assert reached and all(reached.values()), f"{lane}: {reached}"
+    assert "e2e-desktop-core" in run
 
 
 def test_windows_install_update_dispatch_alone_sets_strict():
@@ -844,35 +860,16 @@ def test_windows_install_update_dispatch_alone_sets_strict():
     assert "workflow_dispatch" in _on(_yaml(".github/workflows/windows-install-update-e2e.yml"))
 
 
+def test_windows_install_update_runs_every_journey_file():
+    """One job per journey file: across the planned matrix, every test file of the suite runs."""
+    jobs = _run_workflow(".github/workflows/windows-install-update-e2e.yml", inputs={})
+    selected = _selected_test_files(jobs["install-update"], "Run Windows install + update E2E")
+    suite = _REPO / "tests/e2e/core/windows_update"
+    assert selected == {p.relative_to(_REPO).as_posix() for p in suite.rglob("test_*.py")}
+
+
 def test_run_tests_forwards_the_strict_switch():
     """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives."""
     text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
     allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
     assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()
-
-
-def test_e2e_upgrade_shards_cover_every_file_once_and_fit_one_slot():
-    """Each e2e-upgrade shard runs at most 4 files (one per CPU of a bwrap slot), and together the shards
-    select every upgrade test file exactly once. The 9-file git directory used to be one shard at 6
-    workers on a 4-CPU slot, and its fetch watchdog / 30 s gateway restart deadlines flaked under load
-    (release run 40821597683)."""
-    lanes = {k: False for k in cc.classify(["README.md"])}
-    lanes["e2e_upgrade"] = True
-    node = _reached(_ci_run(lanes), "tests", "e2e-upgrade")
-    assert node is not None
-    body, ctx = node["body"], node["ctx"]
-    step = next(s for s in body["steps"] if s.get("name", "").startswith("Run upgrade e2e tests"))
-    shards = gha.render(body["strategy"]["matrix"]["shard"], ctx)
-    seen: dict[str, str] = {}
-    for shard in shards:
-        cell = {**ctx, "matrix": {"shard": shard}, "runner": {"os": "Linux", "arch": "X64"}}
-        files = workflow_steps.selected_files(step, cell, _REPO)
-        assert 0 < len(files) <= 4, f"shard {shard} runs {len(files)} files: {sorted(files)}"
-        for f in files:
-            assert f not in seen, f"{f} runs in both {seen[f]} and {shard}"
-            seen[f] = shard
-    upgrade = _REPO / "tests" / "e2e" / "core" / "upgrade"
-    expected = {p.relative_to(_REPO).as_posix() for p in upgrade.rglob("test_*.py")
-                if not any(part.startswith(("_", ".")) for part in p.relative_to(upgrade).parts[:-1])}
-    assert set(seen) == expected, f"missing {sorted(expected - set(seen))}, extra {sorted(set(seen) - expected)}"
-    assert any(s.startswith("git-") for s in shards), shards  # the 9-file git suite is split

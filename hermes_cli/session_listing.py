@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import shlex
 from pathlib import Path
 from typing import Any
 
+from agent.i18n import t
 from utils import is_truthy_value
 
 _LIST_WORDS = {"list", "ls", "browse"}
 _SEARCH_WORDS = {"search", "find"}
 SUBAGENT_SOURCE = "subagent"
 
-# Interactive local user-chat sources that belong in top-level sidebar recents.
-# An explicit allowlist keeps synthetic probes, test harnesses, and ad-hoc
-# ``--source <label>`` runs (e.g. ``askeve-review-probe``, ``test``, ``scratch``,
-# ``tool``, ``peer-mail``, ``mr-preflight``) out of the human chat sidebar even
-# when a host/profile has not configured ``sessions.interactive_sources`` or
-# ``sessions.automated_sources``.
+# Interactive local user-chat sources that belong in top-level sidebar listings
+# (Projects tree and Recents). An explicit allowlist keeps automated probes, test
+# harnesses, and custom ``--source <label>`` runs (e.g. ``askeve-review-probe``,
+# ``test``, ``scratch``) out of the human chat sidebar even when they are not
+# archived or hidden.
 INTERACTIVE_SIDEBAR_SOURCES: tuple[str, ...] = (
     "cli",
     "tui",
@@ -72,6 +71,18 @@ _SYNTHETIC_SOURCE_PREFIXES: tuple[str, ...] = (
     "smoke-", "smoke_",
     "scratch-", "scratch_",
 )
+AUTOMATED_ALL_SOURCES = "*"
+
+
+class AutomatedSourcePolicy(list):
+    """``sessions.automated_sources`` (the list itself) plus ``interactive`` = ``sessions.interactive_sources``."""
+
+    def __init__(self, automated=(), interactive=()):
+        super().__init__(automated)
+        self.interactive: list[str] = list(interactive)
+
+    def __bool__(self) -> bool:
+        return bool(len(self) or self.interactive)
 
 
 def is_synthetic_sidebar_source(source: Any) -> bool:
@@ -103,40 +114,23 @@ def sidebar_recents_sources(
     return allowed
 
 
-def show_subagent_sessions(hermes_home: str | Path) -> bool:
-    """``sessions.show_subagents`` from *hermes_home*'s own config.yaml. One ``serve`` lists many
-    profiles' stores, so the store's home decides, never the process ``HERMES_HOME``. False when
-    the config cannot be read (the listing keeps its default shape)."""
-    from hermes_cli.config import load_config_readonly
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+def _read_sessions_cfg(hermes_home: str | Path, *, raw: bool = False) -> dict[str, Any]:
+    """Read the ``sessions`` section from *hermes_home*'s config under an explicit profile scope."""
+    from agent.runtime_scope import bind_profile_scope
+    from hermes_cli.config import load_config_readonly, read_raw_config_readonly
 
-    token = set_hermes_home_override(str(hermes_home))
+    reader = read_raw_config_readonly if raw else load_config_readonly
     try:
-        sessions_cfg = load_config_readonly().get("sessions") or {}
-    except Exception:
-        return False
-    finally:
-        reset_hermes_home_override(token)
-    return isinstance(sessions_cfg, dict) and is_truthy_value(sessions_cfg.get("show_subagents"))
+        with bind_profile_scope(hermes_home, hydrate_secrets=False):
+            cfg = reader().get("sessions") or {}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def sidebar_excluded_sources(hermes_home: str | Path) -> list[str]:
-    """``sessions.sidebar_exclude_sources`` from *hermes_home*'s own config.yaml: extra session
-    sources this profile keeps out of the desktop sidebar (machine traffic such as an
-    OpenAI-compatible ``api_server`` backend serving another app). Like ``show_subagents`` the
-    store's home decides, so a machine profile hides its own rows wherever it is listed. ``[]``
-    when unset or unreadable."""
-    from hermes_cli.config import load_config_readonly
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    token = set_hermes_home_override(str(hermes_home))
-    try:
-        sessions_cfg = load_config_readonly().get("sessions") or {}
-    except Exception:
-        return []
-    finally:
-        reset_hermes_home_override(token)
-    raw = sessions_cfg.get("sidebar_exclude_sources") if isinstance(sessions_cfg, dict) else None
+    """``sessions.sidebar_exclude_sources`` from *hermes_home*'s own config.yaml."""
+    raw = _read_sessions_cfg(hermes_home).get("sidebar_exclude_sources")
     if isinstance(raw, str):
         raw = raw.split(",")
     if not isinstance(raw, (list, tuple)):
@@ -144,27 +138,15 @@ def sidebar_excluded_sources(hermes_home: str | Path) -> list[str]:
     return [str(s).strip() for s in raw if str(s).strip()]
 
 
-AUTOMATED_ALL_SOURCES = "*"
-
-
 def _sessions_source_list(
     hermes_home: str | Path, key: str | tuple[str, ...],
 ) -> list[str] | tuple[list[str], ...]:
-    """Project one or several source lists from one readonly config revision; retain no config."""
-    from hermes_cli.config import load_config_readonly
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    token = set_hermes_home_override(str(hermes_home))
-    try:
-        sessions_cfg = load_config_readonly().get("sessions") or {}
-    except Exception:
-        sessions_cfg = {}
-    finally:
-        reset_hermes_home_override(token)
+    """Project one or several source lists from one readonly config revision."""
+    sessions_cfg = _read_sessions_cfg(hermes_home)
     result = []
     keys = (key,) if isinstance(key, str) else key
     for source_key in keys:
-        raw = sessions_cfg.get(source_key) if isinstance(sessions_cfg, dict) else None
+        raw = sessions_cfg.get(source_key)
         if isinstance(raw, str):
             raw = raw.split(",")
         result.append([str(s).strip().lower() for s in raw if str(s).strip()]
@@ -172,40 +154,14 @@ def _sessions_source_list(
     return result[0] if isinstance(key, str) else tuple(result)
 
 
-class AutomatedSourcePolicy(list):
-    """``sessions.automated_sources`` (the list itself, so existing list callers keep working) plus
-    ``interactive`` = ``sessions.interactive_sources`` [daveey]. A non-empty ``interactive`` turns
-    the classifier into an allowlist: any source outside it is automated, so a NEW bot / eval /
-    scratch source writing into a human profile is hidden by default instead of leaking."""
-
-    def __init__(self, automated=(), interactive=()):
-        super().__init__(automated)
-        self.interactive: list[str] = list(interactive)
-
-    def __bool__(self) -> bool:  # an allowlist-only policy is still a policy
-        return bool(len(self) or self.interactive)
-
-
 def _profile_sets_source_policy(hermes_home: str | Path) -> bool:
     """Whether *hermes_home*'s own config.yaml spells out ``sessions.automated_sources`` or
-    ``sessions.interactive_sources`` (even as ``[]``), as written, not merged with defaults."""
-    from hermes_cli.config import read_raw_config_readonly
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    token = set_hermes_home_override(str(hermes_home))
-    try:
-        sessions_cfg = read_raw_config_readonly().get("sessions") or {}
-    except Exception:
-        return False
-    finally:
-        reset_hermes_home_override(token)
-    return isinstance(sessions_cfg, dict) and (
-        "automated_sources" in sessions_cfg or "interactive_sources" in sessions_cfg)
+    ``sessions.interactive_sources`` explicitly."""
+    sessions_cfg = _read_sessions_cfg(hermes_home, raw=True)
+    return "automated_sources" in sessions_cfg or "interactive_sources" in sessions_cfg
 
 
 def _store_profile_and_root(hermes_home: str | Path) -> tuple[str, Path]:
-    """``(profile name, root home)`` for a store's home: ``<root>/profiles/<name>`` is named
-    profile ``<name>``, anything else is the ``default`` profile living in the root itself."""
     from hermes_constants import named_profile_home
 
     named = named_profile_home(hermes_home)
@@ -214,58 +170,15 @@ def _store_profile_and_root(hermes_home: str | Path) -> tuple[str, Path]:
     return "default", Path(hermes_home)
 
 
-_SIDEBAR_POLICY_KEYS = ("automated_sources", "interactive_sources", "sidebar_profiles")
-
-
-def strip_inherited_sidebar_policy(config_path: Path, profile_name: str, root_home: Path) -> list[str]:
-    """Drop the sidebar source lists a ``profile create --clone`` copied from its source [daveey].
-
-    Only when *root_home*'s ``sessions.sidebar_profiles`` is non-empty and *profile_name* is not on
-    it: otherwise the copied ``interactive_sources`` / ``automated_sources`` would count as the new
-    profile's own explicit choice and override the "unlisted profiles start automated" default.
-    Returns the dotted keys removed (``[]`` when nothing applies)."""
-    from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
-    try:
-        sidebar_profiles = _sessions_source_list(root_home, "sidebar_profiles")
-    except ConfigBackendUnavailable:
-        # This clone cleanup is best-effort; keep the copied policy rather than
-        # abort profile creation when the root's remote config cannot be read.
-        return []
-    if not sidebar_profiles or profile_name.lower() in sidebar_profiles or not config_exists(config_path):
-        return []
-    from hermes_cli.config import atomic_config_replace, read_user_config_raw
-    raw = read_user_config_raw(config_path)
-    sessions_cfg = raw.get("sessions")
-    if not isinstance(sessions_cfg, dict):
-        return []
-    removed = [k for k in _SIDEBAR_POLICY_KEYS if k in sessions_cfg]
-    if not removed:
-        return []
-    for key in removed:
-        sessions_cfg.pop(key)
-    if not sessions_cfg:
-        raw.pop("sessions")
-    atomic_config_replace(config_path, raw)
-    return [f"sessions.{k}" for k in removed]
-
-
 def automated_session_sources(hermes_home: str | Path) -> AutomatedSourcePolicy:
     """``sessions.automated_sources`` + ``sessions.interactive_sources`` from *hermes_home*'s own
-    config.yaml [daveey]: which session sources this profile marks ``automated`` (bot / smoke-test
-    traffic the desktop sidebar hides unless "Show automated & test sessions" is on).
-    ``automated_sources``: exact sources, ``"*"`` marks every session in the store.
-    ``interactive_sources``: when non-empty, every source NOT listed is automated too.
-    Like ``sidebar_exclude_sources`` the store's home decides, never the process ``HERMES_HOME``.
-    ``sessions.sidebar_profiles`` in the ROOT home's config (never a profile's): when non-empty, a
-    profile NOT listed behaves as ``automated_sources: ["*"]`` unless its own config.yaml sets
-    ``automated_sources`` or ``interactive_sources`` explicitly, so a new bot profile starts hidden.
-    Empty policy when unset or unreadable."""
+    config.yaml, falling back to ``["*"]`` when root ``sessions.sidebar_profiles`` omits this profile."""
     automated, interactive, sidebar_profiles = _sessions_source_list(
         hermes_home, ("automated_sources", "interactive_sources", "sidebar_profiles"))
     policy = AutomatedSourcePolicy(automated, interactive)
     try:
         profile, root = _store_profile_and_root(hermes_home)
-    except Exception:
+    except (OSError, ValueError, TypeError, ImportError):
         return policy
     if root != Path(hermes_home):
         sidebar_profiles = _sessions_source_list(root, "sidebar_profiles")
@@ -276,17 +189,12 @@ def automated_session_sources(hermes_home: str | Path) -> AutomatedSourcePolicy:
 
 
 def is_automated_source(source: Any, automated_sources: list[str] | None, *, created_source: Any = None) -> bool:
-    """Whether a row with *source* is automated under *automated_sources* (``"*"`` = all). When it
-    is an :class:`AutomatedSourcePolicy` with ``interactive`` sources, a non-empty source outside
-    that allowlist is automated too. A row with no source at all (legacy) is never flagged by the
-    allowlist alone: hiding unknown human chats is worse than showing one stray row."""
+    """Whether a row with *source* is automated under *automated_sources*."""
     if not automated_sources:
         return False
     src = str(source or "").strip().lower()
     if AUTOMATED_ALL_SOURCES in automated_sources or (src and src in automated_sources):
         return True
-    # Routing source is not creation provenance. Only the canonical local human surfaces
-    # may stand in for local; never let a bot/eval label borrow an unrelated creator.
     if src == "gui":
         src = "desktop"
     elif src == "local" and created_source in {"desktop", "cli", "tui", "acp"}:
@@ -303,49 +211,34 @@ def stamp_automated(
     rows: list[dict[str, Any]], hermes_home: str | Path | None = None, *,
     automated_sources: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Set ``automated: bool`` on every row from its store's ``sessions.automated_sources`` /
-    ``sessions.interactive_sources`` (read from *hermes_home* unless *automated_sources* is
-    given). Returns *rows*."""
+    """Set ``automated: bool`` on every row from its store's automated-source policy."""
     if automated_sources is None:
         automated_sources = automated_session_sources(hermes_home) if hermes_home is not None else []
     for row in rows:
-        row["automated"] = is_automated_source(row.get("source"), automated_sources, created_source=row.get("created_source"))
+        row["automated"] = is_automated_source(
+            row.get("source"), automated_sources, created_source=row.get("created_source"))
     return rows
 
 
 def automated_policy_key(policy: AutomatedSourcePolicy) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """*policy* as a hashable cache-key part: a cached list made with ``automated=exclude`` is only
-    valid for the policy it was made under, and config.yaml changes without touching state.db."""
     return tuple(policy), tuple(policy.interactive)
 
 
-def automated_listing_exclusion(
-    hermes_home: str | Path, db: Any, policy: AutomatedSourcePolicy | None = None,
-) -> tuple[bool, list[str], list[tuple[str, str]]]:
-    """``(skip_store, exclude_sources, exclude_source_pairs)`` for SQL list/count filtering.
-    Whole-source exclusions handle ordinary producer labels; mixed local routing rows use
-    exact (source, created_source) pairs so human surfaces do not admit bot/eval traffic.
-    Both filters apply before LIMIT/OFFSET and to pinned backfill. The classifier keeps
-    legacy rows with no source, and explicit ``*`` excludes the entire store.
-    """
-    if policy is None:
-        policy = automated_session_sources(hermes_home)
-    if not policy:
-        return False, [], []
-    if AUTOMATED_ALL_SOURCES in policy:
-        return True, [], []
-    # A routing class can hold both human and machine sessions. Exclude its individual
-    # provenance classes in SQL, before paging/counting; never exclude all local rows.
-    with db._read_ctx() as conn:
-        held = conn.execute("SELECT DISTINCT source, COALESCE(created_source, '') FROM sessions").fetchall()
-    sources, pairs = set(), []
-    for source, created in held:
-        if is_automated_source(source, policy, created_source=created):
-            if str(source or "").strip().lower() == "local":
-                pairs.append((source, created))
-            else:
-                sources.add(source)
-    return False, sorted(sources), pairs
+def show_subagent_sessions(hermes_home: str | Path) -> bool:
+    """``sessions.show_subagents`` from *hermes_home*'s own config.yaml. One ``serve`` lists many
+    profiles' stores, so the store's home decides, never the process ``HERMES_HOME``. False when
+    the config cannot be read (the listing keeps its default shape)."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(hermes_home))
+    try:
+        sessions_cfg = load_config_readonly().get("sessions") or {}
+    except Exception:
+        return False
+    finally:
+        reset_hermes_home_override(token)
+    return isinstance(sessions_cfg, dict) and is_truthy_value(sessions_cfg.get("show_subagents"))
 
 
 def subagent_listing_scope(
@@ -367,15 +260,14 @@ def subagent_listing_scope(
     return True, [s for s in excluded if s != SUBAGENT_SOURCE] or None
 
 
-def parse_session_listing_args(raw_args: str) -> tuple[bool, bool, str, str | None]:
-    """Parse `/sessions`-style args into ``(include_all_sources, include_unnamed, target, search_query)``.
+def parse_session_listing_parts(parts: list[str]) -> tuple[bool, bool, str, str | None]:
+    """Parse `/resume` words into ``(include_all_sources, include_unnamed, target, search_query)``.
 
     ``all`` widens source scope, ``full`` keeps unnamed sessions, ``search``/``find`` makes the rest
     a query (``None`` = not requested, ``""`` = requested with no terms). Flags are honored only
     before the first positional word so titles containing "all" aren't misparsed; anything else is
-    a target so `/sessions <id-or-title>` can delegate to `/resume`.
+    the target (a number from the listing, a session id or a title).
     """
-    parts = shlex.split(raw_args or "")
     flags = {"all": False, "full": False}
     target_parts: list[str] = []
     for i, part in enumerate(parts):
@@ -404,6 +296,8 @@ def query_session_listing(
     search_query: str | None = None,
     limit: int = 10,
     exclude_sources: list[str] | None = None,
+    persistence: Any = None,
+    order_by_last_active: bool = False,
 ) -> list[dict[str, Any]]:
     """Return session rows for interactive listing surfaces (shared CLI/gateway policy).
 
@@ -411,17 +305,31 @@ def query_session_listing(
     current session hidden unless requested (then marked ``is_current_session``); ``session_key``
     restricts gateway callers to one lane before the DB limit applies. With ``search_query`` rows
     are filtered by title/id in SQL, ordered by recent activity, and unnamed sessions stay visible
-    since an id match may be the only handle.
+    since an id match may be the only handle; ``order_by_last_active`` ranks a browse by lineage
+    activity too (the messaging picker, #114271). Rows are read through ``persistence`` (a storage
+    interface handle) when given, else through ``session_db``.
     """
     search = (search_query or "").strip()
-    rows = session_db.list_sessions_rich(
-        source=None if include_all_sources else source,
-        session_key=session_key,
-        exclude_sources=exclude_sources,
-        limit=max(limit * 4, limit),
-        search_query=search or None,
-        order_by_last_active=bool(search),
-    )
+    if persistence is not None:
+        from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+        scoped = None if include_all_sources else source
+        entries = persistence.sessions.list_sessions(SessionQuery(
+            sources=(scoped,) if scoped else None,
+            session_key=session_key,
+            exclude_sources=tuple(exclude_sources or ()),
+            search_text=search or None,
+            order=SessionOrder.LAST_ACTIVE if search or order_by_last_active else SessionOrder.STARTED_AT,
+        ), SessionWindow(limit=max(limit * 4, limit)))
+        rows = [entry.as_list_row() for entry in entries]
+    else:
+        rows = session_db.list_sessions_rich(
+            source=None if include_all_sources else source,
+            session_key=session_key,
+            exclude_sources=exclude_sources,
+            limit=max(limit * 4, limit),
+            search_query=search or None,
+            order_by_last_active=bool(search) or order_by_last_active,
+        )
     result: list[dict[str, Any]] = []
     for row in rows:
         is_current = bool(current_session_id and row.get("id") == current_session_id)
@@ -441,32 +349,36 @@ def format_gateway_session_listing(
     include_source: bool = False,
     title: str = "Sessions",
     notice: str | None = None,
+    resume_command: str | None = "/resume",
 ) -> str:
     """Render a compact Markdown-ish session list for gateway messengers.
 
-    ``notice`` adds an explanatory line above the footer — e.g. when a requested scope widening
+    Rows other than the current session are numbered in order and ``resume_command`` (``/resume``
+    with the listing's ``all``/``full`` words) plus a number picks that row; ``None`` (a search,
+    which numbers cannot re-run) offers titles and ids only. The current session is listed
+    unnumbered. ``notice`` adds an explanatory line above the footer — e.g. when a requested scope widening
     (``all``) was declined, so the caller isn't left guessing why sessions are missing.
     """
     if not rows:
-        return "\n".join([
-            "No sessions found.\n"
-            "Use `/title My Session` to name this chat, or `/sessions full` "
-            "to include unnamed sessions.",
-            *([notice] if notice else []),
-        ])
+        return "\n".join([t("gateway.sessions.listing_empty"), *([notice] if notice else [])])
     lines = [f"📋 **{title}**", ""]
-    for idx, row in enumerate(rows, start=1):
-        current_part = " (current)" if row.get("is_current_session") else ""
+    numbered = 0
+    for row in rows:
+        current = bool(row.get("is_current_session"))
+        numbered += not current
+        marker = "•" if current else f"{numbered}."
+        current_part = f" {t('gateway.sessions.listing_current')}" if current else ""
         preview = str(row.get("preview") or "")[:40]
         source = str(row.get("source") or "")
         source_part = f" `{source}`" if include_source and source else ""
         preview_part = f" — _{preview}_" if preview else ""
         lines.append(
-            f"{idx}. **{row.get('title') or '—'}**{current_part}{source_part}"
+            f"{marker} **{row.get('title') or '—'}**{current_part}{source_part}"
             f" — `{row.get('id') or ''}`{preview_part}"
         )
     return "\n".join([
         *lines, "", *([notice] if notice else []),
-        "Resume: `/resume <session id>` or `/resume <number>` from `/resume`.",
-        "More: `/sessions all`, `/sessions full`, `/sessions search <query>`.",
+        t("gateway.sessions.listing_footer_pick", command=resume_command) if resume_command
+        else t("gateway.sessions.listing_footer_ids"),
+        t("gateway.sessions.listing_footer_more"),
     ])

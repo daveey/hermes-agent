@@ -41,6 +41,26 @@ def _osascript_exec_argv(program_args: list[str]) -> list[str]:
     return argv
 
 
+class TestUserSystemdPrivateSocketPreflight:
+    def test_preflight_accepts_private_socket_without_dbus_bus(self, monkeypatch):
+        monkeypatch.setattr(gateway_cli, "_ensure_user_systemd_env", lambda: None)
+        monkeypatch.setattr(gateway_cli, "_user_dbus_socket_path", lambda: Path("/tmp/missing-bus"))
+        monkeypatch.setattr(gateway_cli, "_user_systemd_private_socket_path", lambda: Path("/tmp/private-socket"))
+        monkeypatch.setattr(Path, "exists", lambda self: str(self) == "/tmp/private-socket")
+
+        gateway_cli._preflight_user_systemd(auto_enable_linger=False)
+
+    def test_wait_for_user_dbus_socket_accepts_private_socket(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(gateway_cli, "_ensure_user_systemd_env", lambda: calls.append("env"))
+        monkeypatch.setattr(gateway_cli, "_user_dbus_socket_path", lambda: Path("/tmp/missing-bus"))
+        monkeypatch.setattr(gateway_cli, "_user_systemd_private_socket_path", lambda: Path("/tmp/private-socket"))
+        monkeypatch.setattr(Path, "exists", lambda self: str(self) == "/tmp/private-socket")
+
+        assert gateway_cli._wait_for_user_dbus_socket(timeout=0.1) is True
+        assert calls == ["env"]
+
+
 class TestSystemdServiceRefresh:
 
     def test_systemd_restart_timeout_prints_status_guidance(self, monkeypatch, capsys):
@@ -429,17 +449,18 @@ class TestWslInteropPaths:
 class TestGatewayStopCleanup:
     @pytest.mark.platforms("linux")
     def test_stop_only_kills_current_profile_by_default(self, tmp_path, monkeypatch):
-        """On Linux, stop without --all uses systemd, not global process killing."""
+        """Without --all, stop uses systemd (if available) and does NOT call
+        the global kill_gateway_processes().
+
+        Linux-gated: the routing under test is the systemd arm, and it is only
+        reached when the host really isn't macOS/Windows (the old
+        ``is_macos → False`` stub is gone).
+        """
         unit_path = tmp_path / "hermes-gateway.service"
         unit_path.write_text("unit\n", encoding="utf-8")
 
         monkeypatch.setattr(gateway_cli, "supports_systemd_services", lambda: True)
         monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: unit_path)
-
-        # This tests stop routing, not host process discovery. A real scan can
-        # resolve another running gateway's home outside the isolated HERMES_HOME.
-        # Model a current-profile gateway without probing or signalling a real PID.
-        monkeypatch.setattr(gateway_cli, "find_gateway_pids", lambda: [4242])
 
         service_calls = []
         kill_calls = []
@@ -868,7 +889,6 @@ class TestGatewayServiceDetection:
     def test_supports_systemd_services_returns_true_when_systemctl_present(self, monkeypatch):
         monkeypatch.setattr(gateway_cli, "is_linux", lambda: True)
         monkeypatch.setattr(gateway_cli, "is_wsl", lambda: False)
-        monkeypatch.setattr(gateway_cli, "is_container", lambda: False)  # CI runs in a container
         monkeypatch.setattr(gateway_cli.shutil, "which", lambda name: "/usr/bin/systemctl")
 
         assert gateway_cli.supports_systemd_services() is True
@@ -1758,72 +1778,6 @@ class TestProfileArg:
         # The wrapper's own ps line must never be taken for the gateway (stop/status would signal osascript).
         assert status.looks_like_gateway_command_line(" ".join(program_args)) is False
 
-    def test_launchd_signed_python_owns_job_when_installed(self, tmp_path, monkeypatch):
-        """[daveey] With Hermes Python.app installed, it (not osascript) is the job's first executable, so
-        macOS attributes children's Accessibility/Automation requests to the signed bundle."""
-        profile_dir = tmp_path / ".hermes"
-        profile_dir.mkdir(parents=True)
-        monkeypatch.setattr(Path, "home", lambda: tmp_path)
-        monkeypatch.setenv("HERMES_HOME", str(profile_dir))
-        monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: profile_dir)
-        monkeypatch.setattr(gateway_cli, "get_python_path", lambda: "/usr/bin/python3")
-        signed = tmp_path / "Applications" / "Hermes Python.app" / "Contents" / "MacOS" / "python3.14"
-        from hermes_cli import gateway_launchd
-        monkeypatch.setattr(gateway_launchd, "launchd_responsible_python", lambda: signed)
-
-        program_args = plistlib.loads(gateway_cli.generate_launchd_plist().encode("utf-8"))["ProgramArguments"]
-
-        assert program_args[:3] == [str(signed), "-I", "-c"]
-        assert len(program_args) == 5
-        assert status.SIGNED_LAUNCHD_WRAPPER_MARKER in program_args[3]
-        exec_, *argv = shlex.split(program_args[4])
-        assert exec_ == "exec"
-        assert argv[-4:] == [">>", str(profile_dir / "logs" / "gateway.log"),
-                             "2>>", str(profile_dir / "logs" / "gateway.error.log")]
-        assert argv[0] == "/usr/bin/python3"
-        assert argv[-5] == "--external-supervisor"
-        # The wrapper's own ps line must never be taken for the gateway (stop/status would signal it).
-        assert status.looks_like_gateway_command_line(" ".join(program_args)) is False
-
-    def test_launchd_signed_python_absent_keeps_osascript(self, tmp_path, monkeypatch):
-        """[daveey] No signed bundle (any non-fork install): the upstream osascript wrapper is unchanged."""
-        profile_dir = tmp_path / ".hermes"
-        profile_dir.mkdir(parents=True)
-        monkeypatch.setattr(Path, "home", lambda: tmp_path)
-        monkeypatch.setenv("HERMES_HOME", str(profile_dir))
-        monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: profile_dir)
-        monkeypatch.setattr(gateway_cli, "get_python_path", lambda: str(tmp_path / "python-3.14.7+x" / "bin" / "python3"))
-
-        program_args = plistlib.loads(gateway_cli.generate_launchd_plist().encode("utf-8"))["ProgramArguments"]
-
-        assert program_args[0] == "/usr/bin/osascript"
-
-    @pytest.mark.platforms("macos")
-    @pytest.mark.parametrize(("child", "expected"), [
-        ("import os, sys; print(os.getpgrp(), flush=True); sys.exit(23)", 23),
-        ("import os, signal; print(os.getpgrp(), flush=True); os.kill(os.getpid(), signal.SIGTERM)", 128 + 15),
-    ])
-    def test_launchd_signed_wrapper_preserves_process_group_and_exit_status(self, tmp_path, child, expected):
-        """[daveey] The signed-bundle wrapper keeps the osascript wrapper's group and KeepAlive exit semantics."""
-        stdout_log = tmp_path / "stdout.log"
-        stderr_log = tmp_path / "stderr.log"
-        command = [sys.executable, "-c", child]
-
-        wrapper = subprocess.Popen(
-            launchd_program_arguments(command, stdout_log, stderr_log, responsible=Path(sys.executable)),
-            start_new_session=True,
-        )
-        try:
-            returncode = wrapper.wait(timeout=10)
-        finally:
-            if wrapper.poll() is None:
-                os.killpg(wrapper.pid, signal.SIGKILL)
-                wrapper.wait()
-
-        assert returncode == expected
-        assert int(stdout_log.read_text()) == wrapper.pid
-        assert stderr_log.read_text() == ""
-
     @pytest.mark.platforms("macos")
     def test_launchd_osascript_wrapper_preserves_process_group_and_exit_status(self, tmp_path):
         """The non-polling JXA wait keeps lifecycle signals and KeepAlive failure semantics intact."""
@@ -1832,7 +1786,7 @@ class TestProfileArg:
         command = [
             sys.executable,
             "-c",
-            "import os, sys; print(os.getpgrp(), flush=True); sys.exit(23)",
+            "import os, sys; print(os.getpgrp()); sys.exit(23)",
         ]
 
         # A fresh session makes the wrapper its own group leader (as launchd does), so the child
@@ -2964,15 +2918,9 @@ class TestUnitAnchoredServiceIdentity:
         monkeypatch.setattr(gateway_cli, "_SYSTEM_UNIT_DIR", unit_dir)
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root_home)
-        # Service identity follows the passwd account, not a runner's scratch HOME.
-        monkeypatch.setattr(hermes_constants, "_account_home", lambda: root_home.parent)
-        monkeypatch.setattr(Path, "home", lambda: root_home.parent)
-        monkeypatch.delenv("SUDO_USER", raising=False)
         monkeypatch.delenv("HERMES_HOME", raising=False)
-        monkeypatch.setattr(gateway_cli, "_systemctl_show", lambda *a, **kw: pytest.fail("must read fixture unit"))
 
         pre_sync_name = gateway_cli.get_service_name()
-        assert pre_sync_name == gateway_cli._SERVICE_BASE
         gateway_cli._sync_hermes_home_from_systemd_unit(system=True)
 
         assert os.environ["HERMES_HOME"] == str(alice_home)  # the sync really ran

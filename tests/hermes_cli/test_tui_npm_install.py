@@ -328,12 +328,10 @@ def test_runtime_node_comes_from_pm_without_legacy_repair(tmp_path, monkeypatch)
     import pm
     from pm.package import Runner
 
-    # A stub executable, not a symlink to the developer's node: PM's real tool store lives in the
-    # real Hermes home, which the home-I/O guard rightly refuses once which() resolves the link.
+    node = shutil.which("node")
     managed = tmp_path / "bin/node"
     managed.parent.mkdir()
-    managed.write_text("#!/bin/sh\n")
-    managed.chmod(0o755)
+    managed.symlink_to(node)
     monkeypatch.delenv("HERMES_NODE", raising=False)
     acquired = []
 

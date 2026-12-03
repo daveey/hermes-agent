@@ -69,18 +69,7 @@ class ContextEngine(ABC):
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
     last_total_tokens: int = 0
-    _engine_threshold_tokens: int = 0
-
-    @property
-    def threshold_tokens(self) -> int:
-        cap = getattr(self, "_route_context_ceiling", None)
-        return min(self._engine_threshold_tokens, cap) if isinstance(cap, int) else self._engine_threshold_tokens
-
-    @threshold_tokens.setter
-    def threshold_tokens(self, value: int) -> None:
-        self._engine_threshold_tokens = value
-        self._route_context_ceiling = None
-
+    threshold_tokens: int = 0
     context_length: int = 0
     compression_count: int = 0
     # Compaction parameters (read by run_agent.py for preflight). protect_first_n counts
@@ -131,12 +120,16 @@ class ContextEngine(ABC):
         """
 
     def prune_tool_results_only(
-        self, messages: list[dict[str, Any]], current_tokens: int | None = None,
+        self, messages: list[dict[str, Any]], current_tokens: int | None = None, *, cold_cache: bool = False,
+        turn_start: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Deterministically trim old tool-result payloads without an LLM call.
 
         Runs on a low, cost-oriented trigger independent of ``should_compress`` so
         large-window engines reclaim re-sent tool output long before full compaction.
+        ``cold_cache`` says the provider prompt cache already expired, so a rewrite costs
+        no cache break; ``turn_start`` indexes the user row of the turn in progress, whose
+        results must stay whole. The host passes each only to engines whose signature accepts it.
         Returns ``(messages, n_pruned)``; the default no-op keeps older engines safe.
         """
         return messages, 0

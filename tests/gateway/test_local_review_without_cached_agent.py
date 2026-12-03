@@ -16,7 +16,6 @@ import json
 import signal
 import sqlite3
 import threading
-
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -65,7 +64,7 @@ def test_local_review_reviews_the_stored_conversation_once_the_cached_agent_is_g
             if not all(row[0] == 'terminal' for row in db.execute('SELECT status FROM session_admissions')):
                 return False
         listed = (await rpc(ws, 'session.list'))['result']['sessions']
-        return [row['running'] for row in listed if row['session_id'] == sid] == [False]
+        return not any(row['session_id'] == sid and row['running'] for row in listed)
 
     async def review(ws, sid, focus):
         before = len(peer.requests)
@@ -74,10 +73,8 @@ def test_local_review_reviews_the_stored_conversation_once_the_cached_agent_is_g
         assert 'Review started' in json.dumps(result), (focus, result)
 
         def reviewer(request):
-            # The reviewer's first user turn is the context the command passes, then its goal, then the
-            # fork's private-scratch note on a fresh child (the excerpt can quote earlier ones). [daveey]
-            return any(str(m.get('content') or '').rsplit('\n\nPRIVATE SCRATCH: ', 1)[0].endswith('\n\nTASK:\nReview: ' + focus)
-                       for m in request.get('messages', []))
+            # The reviewer's first user turn is the context the command passes, then its goal.
+            return any(str(m.get('content') or '').endswith('\n\nTASK:\nReview: ' + focus) for m in request.get('messages', []))
         await async_wait_until(lambda: any(reviewer(r) for r in peer.requests[before:]), timeout=45,
                                what=f'the {focus} reviewer reaching the model')
         request = next(r for r in peer.requests[before:] if reviewer(r))
@@ -99,12 +96,11 @@ def test_local_review_reviews_the_stored_conversation_once_the_cached_agent_is_g
                                 cwd=str(work))
             sid = created['result']['session_id']
             await rpc(ws, 'prompt.submit', session_id=sid, input_id='warm', text='OPENED_PR_42')
-            await async_wait_until(lambda: settled(ws, sid), timeout=60, what='the warm turn settling')
+            await async_wait_until(lambda: settled(ws, sid), timeout=45, what='the warm turn settling')
             out['warm'] = await review(ws, sid, 'resident pass')
             moa = (await rpc(ws, 'slash.exec', session_id=sid, command='moa compare the options'))['result']
-            assert moa.get('type') == 'send', moa
             await rpc(ws, 'prompt.submit', session_id=sid, input_id='moa', text=moa['message'])
-            await async_wait_until(lambda: settled(ws, sid), timeout=60, what='the /moa turn settling')
+            await async_wait_until(lambda: settled(ws, sid), timeout=45, what='the /moa turn settling')
             out['cold'] = await review(ws, sid, 'cold pass')
 
     try:

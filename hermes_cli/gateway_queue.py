@@ -45,6 +45,7 @@ def submit_queued(cli, store, text: str) -> str:
     """
     from hermes_cli.gateway_client import NOT_SENT, GatewayRPCError
     submission = uuid.uuid4().hex
+    _state(cli, store).mark_own(submission)
     for attempt in (1, 2):
         try:
             receipt = store.call("prompt.submit", session_id=cli.session_id, submission_id=submission,
@@ -101,15 +102,11 @@ def published_queue(cli, store) -> list[str]:
 
     The owner's published list is authoritative: an admission it no longer lists (cancelled, replaced or
     steered by another client, or started) is not shown as queued, even while ``queued_inputs`` still
-    owes its turn a paint. The typed turn this viewer is submitting or running (``GatewayAgent``'s
-    ``_own_submissions``, matched by the row's ``input_id``: its ``submission_id``) is not a queued
-    prompt, though the owner lists it ``queued`` from its admission until its claim."""
+    owes its turn a paint."""
     state = _state(cli, store)
     for gone in [admission for admission in state.queued_at if admission not in state.queued_inputs]:
         state.queued_at.pop(gone, None)
-    agent = getattr(cli, "agent", None)
-    own = {sub for sid, sub in set(getattr(agent, "_own_submissions", ())) if sid == cli.session_id}
-    rows = [row for row in state.pending or () if isinstance(row, dict) and row.get("input_id") not in own]
+    rows = [row for row in state.pending or () if isinstance(row, dict)]
     known = {row.get("admission_id") for row in rows}
     fresh = [text for admission, text in state.queued_inputs.items()
              if admission not in known and state.queued_at.get(admission, -1) >= state.pending_seq]
@@ -163,7 +160,7 @@ class OwnQueueHold:
     def begin(cls, cli, item):
         from cli import _SeededQueryMessage
         from hermes_cli.gateway_tools_notify import gateway_store
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
         if getattr(cli, "_agent_running", False) or isinstance(item, (_SeededQueryMessage, TimelineNotification)):
             return None  # a turn the owner already runs (or a seeded prompt) is never held
         store = gateway_store(cli) if getattr(cli, "session_id", None) else None
@@ -176,7 +173,7 @@ class OwnQueueHold:
     def take_gateway_turn(self, pending):
         """Pop a turn the owner is running now (an adopted admission, a notification header) from the
         head of ``_pending_input``: those run before the held item, typed items stay behind it."""
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
         with pending.mutex:
             if not pending.queue:
                 return None

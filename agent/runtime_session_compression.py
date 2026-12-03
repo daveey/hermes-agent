@@ -9,7 +9,7 @@ def _handoff_rows(messages):
     that SessionDB's insert simply never reads. The owner's boundary stays closed; sending those keys
     would fail the receipt and leave the journal stuck pending, refusing every later write.
     """
-    from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
     return [{k: v for k, v in m.items() if k in HANDOFF_MESSAGE_FIELDS} if isinstance(m, dict) else m
             for m in messages]
 
@@ -26,38 +26,12 @@ class RuntimeSessionCompressionMixin:
         return result['count']
 
     def get_session(self, session_id):
-        from agent.runtime_session_store import (
-            WorkerPersistenceError, exhausted_resend_code, is_retryable_owner_error,
-            _RETRYABLE_ATTEMPTS, _retryable_owner_errors,
-        )
-        with self.lock:
-            # A read may not overtake an unacknowledged write or hide its sticky failure.
-            if self.failure:
-                raise WorkerPersistenceError(self.failure)
-            if self.journal['pending']:
-                raise WorkerPersistenceError('pending_receipt')
-            if not getattr(self, '_legacy_session_context', False):
-                for attempt in range(_RETRYABLE_ATTEMPTS):
-                    try:
-                        return self.rpc('worker.sessionContext', **self.scope, target=session_id)['session']
-                    except WorkerPersistenceError as exc:
-                        # Only an explicit old-owner unknown-method reply permits downgrade.
-                        if exc.code != -32601:
-                            raise
-                        self._legacy_session_context = True
-                        break
-                    except _retryable_owner_errors() as exc:
-                        if not is_retryable_owner_error(exc):
-                            raise
-                        if attempt + 1 == _RETRYABLE_ATTEMPTS:
-                            # Preserve owner-fault booking without poisoning this read-only store.
-                            raise WorkerPersistenceError(exhausted_resend_code(exc)) from exc
-            # Old owners journal reads; reject foreign targets before enqueueing one.
-            if session_id != self.scope['session_id']:
-                ids = self._apply('compression.lineage', {'target': self.scope['session_id']})['readable_ids']
-                if session_id not in ids:
-                    raise WorkerPersistenceError('permission_denied')
-            return self._apply('compression.context', {'target': session_id})['session']
+        if session_id != self.scope['session_id']:
+            from agent.runtime_session_store import WorkerPersistenceError
+            ids = self._apply('compression.lineage', {'target': self.scope['session_id']})['readable_ids']
+            if session_id not in ids:
+                raise WorkerPersistenceError('permission_denied')
+        return self._apply('compression.context', {'target': session_id})['session']
 
     def get_compression_lineage(self, session_id):
         return self._apply('compression.lineage', {'target': session_id})['lineage']
@@ -105,7 +79,7 @@ class RuntimeSessionCompressionMixin:
         # The lease-less staleness fence (#124102): the owner re-verifies the caller's held rows
         # inside its commit transaction. The projection keeps the closed handoff fields plus the
         # persistence marker the CAS compare reads; anything else stays worker-local.
-        from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+        from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
         cas = None if held_for_cas is None else [
             {k: v for k, v in m.items()
              if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
@@ -116,6 +90,9 @@ class RuntimeSessionCompressionMixin:
             unresolved_held=unresolved, held_for_cas=cas))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(compacted_messages, result['annotations'])
+        # The worker's local context version (the prompt-cache clock's compaction witness): every
+        # in-place rewrite archives through here, a prune or micro-compaction included.
+        self.context_rewrites = getattr(self, 'context_rewrites', 0) + 1
         return result['value']
 
     def publish_compression_child(self, *, parent_session_id, child_session_id, source, messages,

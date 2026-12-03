@@ -29,7 +29,6 @@ import { onConnectionScopeChange } from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
-import { $projectTree, projectTreeSessionRows } from '@/store/project-tree'
 import {
   $connection,
   $cronSessions,
@@ -89,6 +88,14 @@ export const $unconfirmedPinWrites = atom<ReadonlySet<string>>(new Set())
 // slow ones), short enough that a genuine server-side change still wins.
 const WRITE_GUARD_MS = 10_000
 
+// A newer shared pin write supersedes older optimistic values in other pin surfaces.
+export const $sessionPinWriteIntent = atom<{
+  id: string
+  connectionId: string | null
+  profile: string
+  value: boolean
+} | null>(null)
+
 function publishUnconfirmed(): void {
   const published = $unconfirmedPinWrites.get()
 
@@ -141,10 +148,7 @@ function loadedSessionRows(): SessionInfo[] {
  * profile and the next page re-adopts the pin.
  */
 function loadedRowFor(pinId: string): SessionInfo | undefined {
-  const match = (row: SessionInfo) => sessionMatchesStoredId(row, pinId)
-  const loaded = loadedSessionRows().filter(match)
-  // Push-only fallback: tree flags are structural snapshots, never remote pin truth.
-  const rows = loaded.length ? loaded : projectTreeSessionRows($projectTree.get()).filter(ownedByPinScope).filter(match)
+  const rows = loadedSessionRows().filter(row => sessionMatchesStoredId(row, pinId))
   const gateway = normalizeProfileKey($activeGatewayProfile.get())
 
   return rows.find(row => normalizeProfileKey(row.profile) === gateway) ?? rows[0]
@@ -229,6 +233,12 @@ function applyRowPinned(pinId: string, pinned: boolean, profile?: null | string)
 
 /** PATCH the flag, guarding reads against pages that predate the write. */
 function writePin(id: string, pinned: boolean, profile?: null | string): Promise<void> {
+  $sessionPinWriteIntent.set({
+    id,
+    connectionId: $connection.get()?.connectionId?.trim() || ambientOwnerConnectionId() || null,
+    profile: normalizeProfileKey(profile || $activeGatewayProfile.get()),
+    value: pinned
+  })
   unconfirmed.set(id, { at: Date.now(), value: pinned })
   applyRowPinned(id, pinned, profile)
 
@@ -416,7 +426,6 @@ export function watchSessionPins(): void {
   $sessions.listen(reconcile)
   $cronSessions.listen(reconcile)
   $messagingSessions.listen(reconcile)
-  $projectTree.listen(reconcile)
 }
 
 /**

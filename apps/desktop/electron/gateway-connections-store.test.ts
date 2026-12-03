@@ -8,7 +8,6 @@ import { promisify } from 'node:util'
 import { afterEach, test } from 'vitest'
 
 import { mergeConnectionInput, normalizeConnectionInput, normalizeRegistry } from './connection-registry'
-import { EnvironmentRegistry } from './environment-registry'
 import {
   createGatewayConnectionsStore,
   GATEWAY_CONNECTION_TOKENS_FILE,
@@ -75,45 +74,6 @@ function storeFor(root: string, userData: string, v1: unknown = {}) {
 
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'))
 const writeJson = (file: string, doc: unknown) => fs.writeFileSync(file, JSON.stringify(doc))
-
-test('the environment overlay never writes its route or token to the shared gateway store', () => {
-  const { root, userData } = scratch()
-  const store = storeFor(root, userData)
-  const overlay = new EnvironmentRegistry({ url: 'https://process-only.test', token: 'process-only-secret' })
-  const registry = overlay.read(store.read())
-  const next = {
-    ...registry,
-    connections: registry.connections.map(entry => entry.kind === 'local' ? { ...entry, label: 'Renamed local' } : entry)
-  }
-  store.write(overlay.stored(next))
-  const persisted = readJson(path.join(root, GATEWAY_CONNECTIONS_FILE))
-  assert.equal(JSON.stringify(persisted).includes('process-only'), false)
-  assert.equal(persisted.primary, 'local')
-  assert.equal(persisted.lastUsed, 'local')
-  assert.equal(normalizeRegistry(persisted).connections.find(entry => entry.id === 'local')?.label, 'Renamed local')
-  store.invalidate()
-  const reread = overlay.read(store.read())
-  assert.equal(reread.connections.find(entry => entry.id === reread.primary)?.kind, 'remote')
-  assert.throws(() => overlay.assertEditable(reread.primary), /environment/)
-})
-
-test.each([false, true])('overlay preserves another writer without refreshing its write baseline (env=%s)', enabled => {
-  const { root, userData } = scratch()
-  const a = storeFor(root, userData)
-  const b = storeFor(root, userData)
-  const overlay = new EnvironmentRegistry(enabled ? { url: 'https://process-only.test', token: 'process-only-secret' } : {})
-  const initial = overlay.read(a.read())
-  const external = b.read()
-  b.write({ ...external, connections: [...external.connections,
-    { id: 'external', kind: 'remote', label: 'External', url: 'https://external.test', authMode: 'token' }] })
-  const next = { ...initial, connections: [...initial.connections,
-    { id: 'desktop', kind: 'remote' as const, label: 'Desktop', url: 'https://desktop.test', authMode: 'token' as const }] }
-
-  a.write(overlay.stored(next))
-  const persisted = readJson(path.join(root, GATEWAY_CONNECTIONS_FILE))
-  assert.deepEqual(normalizeRegistry(persisted).connections.map(entry => entry.id).sort(), ['desktop', 'external', 'local'])
-  assert.equal(JSON.stringify(persisted).includes('process-only'), false)
-})
 
 const tokenSet = (access: string) => ({
   accessToken: access,

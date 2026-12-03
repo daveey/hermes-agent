@@ -13,21 +13,62 @@ from __future__ import annotations
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
-from agent.context_usage import capture_context_request, mark_turn_context_incomplete
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
 from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
 
 logger = logging.getLogger("agent.conversation_loop")
 
 
-def _agent_session_source(agent: Any) -> str:
+def add_session_usage(agent: Any, usage: Any, *, prompt_tokens: int, completion_tokens: int,
+                      total_tokens: int) -> None:
+    """Fold one reply's tokens into the agent's running session totals (the caller holds
+    ``session_totals_lock``): a conversation response and a cache keep-alive alike."""
+    agent.session_prompt_tokens += prompt_tokens
+    agent.session_completion_tokens += completion_tokens
+    agent.session_total_tokens += total_tokens
+    agent.session_input_tokens += usage.input_tokens
+    agent.session_output_tokens += usage.output_tokens
+    agent.session_cache_read_tokens += usage.cache_read_tokens
+    agent.session_cache_write_tokens += usage.cache_write_tokens
+    agent.session_reasoning_tokens += usage.reasoning_tokens
+
+
+def agent_session_source(agent: Any) -> str:
     """The surface the agent's own row create would stamp (``_ensure_db_session``), so an
     accounting guard that wins the row-creation race never mints an anonymous session."""
     from agent.session_source import session_source_for
     return session_source_for(getattr(agent, "platform", None))
+
+
+def cache_clock_column(event: Any) -> dict[str, str]:
+    """``prompt_cache_clock`` kwarg for the token batch: only when this response moved the clock."""
+    if event is None:
+        return {}
+    from agent.prompt_cache_clock import event_to_json
+    return {"prompt_cache_clock": event_to_json(event)}
+
+
+def queue_usage(agent: Any, session_id: Any = None, source: Optional[str] = None, **counts: Any) -> None:
+    """Enqueue one API call's accounting (``queue_token_counts`` keywords) on the agent's store: through its
+    storage interface handle when it has one, else on its own store (a worker's ``RuntimeSessionStore``).
+    *session_id* / *source* default to the agent's current session and surface (a cache keep-alive passes
+    the ones it captured when it was scheduled)."""
+    from agent.agent_init_session import agent_interface
+    session_id = agent.session_id if session_id is None else session_id
+    source = agent_session_source(agent) if source is None else source
+    store = agent_interface(agent)
+    if store is None:
+        agent._session_db.queue_token_counts(session_id, source=source, **counts)
+        return
+    from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
+    tokens = TokenCounts(**{key: counts.pop(key, 0) for key in (
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")})
+    route = {key: counts.pop(key, None) for key in ("model", "billing_provider", "billing_base_url", "billing_mode")}
+    delta = UsageDelta(tokens=tokens, route=BillingRoute(**route) if route["model"] else None, source=source, **counts)
+    store.usage.queue_usage(session_id, delta)
 
 
 @dataclass
@@ -68,9 +109,6 @@ def _fold_moa_usage(agent, canonical_usage):
             _ref_usage, _moa_ref_cost = _moa_client.consume_reference_usage()
             if _ref_usage is not None:
                 canonical_usage = canonical_usage + _ref_usage
-                if _ref_usage.prompt_tokens or _ref_usage.output_tokens:
-                    # Advisor calls arrive as one summed figure: not individually measurable.
-                    mark_turn_context_incomplete(agent, "MoA advisor usage is aggregated")
         except Exception as _moa_acct_exc:  # pragma: no cover - defensive
             logger.debug("MoA reference usage accounting failed: %s", _moa_acct_exc)
     if _moa_client is not None and hasattr(_moa_client, "consume_and_save_trace"):
@@ -85,40 +123,30 @@ def _fold_moa_usage(agent, canonical_usage):
     return _moa_client, canonical_usage, _moa_ref_cost
 
 
-def _capture_context_request(agent, response, aggregator_usage, measurable: bool) -> None:
-    """Per-response context accounting (``agent/context_usage.py``), from the PRE-fold usage of the
-    response the main loop received, under the identity that served it (MoA: the aggregator slot).
-    ``aggregator_usage`` None = a response without usage (an unmeasured request); ``measurable``
-    False = its usage may aggregate provider-executed passes, so it gets no entry."""
-    if not measurable:
-        return
-    if aggregator_usage is None:
-        capture_context_request(agent, response)
-        return
-    context_prompt = aggregator_usage.prompt_tokens
-    initial = getattr(response.usage, "initial_prompt_tokens", None)
-    if isinstance(initial, int) and initial > 0:
-        # Multi-hop long decode: hop 1 is the context held; later hops are adapter-internal
-        # requests summed into the reported prompt, so they cannot be listed one by one.
-        if initial != context_prompt:
-            mark_turn_context_incomplete(agent, "multi-hop long decode aggregates internal requests")
-        context_prompt = initial
-    moa_slot = None
-    if str(getattr(agent, "provider", "") or "").strip().lower() == "moa":
-        moa_slot = getattr(getattr(agent, "client", None), "last_aggregator_slot", None)
-    capture_context_request(agent, response, context_prompt_tokens=context_prompt, moa_slot=moa_slot)
+def _with_declared_write_tier(usage: Any, event: Any) -> Any:
+    """A route that honours the tier it was sent but reports no split (OpenRouter Claude) bills its
+    writes at the requested tier: name it so pricing charges a 1h write at the 1h rate."""
+    if event is None:
+        return usage
+    from agent.prompt_cache_clock import declared_write_tier
+    return with_write_tier(usage, declared_write_tier(event))
+
+
+def with_write_tier(usage: Any, tier: str | None) -> Any:
+    """*usage* with its unsplit cache writes named as *tier* when that is ``1h`` (priced at the 1h rate)."""
+    if usage.cache_write_by_ttl or not usage.cache_write_tokens or tier != "1h":
+        return usage
+    from dataclasses import replace
+    return replace(usage, cache_write_by_ttl=(("1h", usage.cache_write_tokens),))
 
 
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
-    context_measurable: bool = True,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). No-usage responses only
-    consume a pending compaction verdict. Returns the loop-visible outcome. ``context_measurable=False``
-    (this response's usage may aggregate provider-executed passes) skips only its per-request context
-    entry; billing and compaction folding are unchanged."""
+    consume a pending compaction verdict. Returns the loop-visible outcome."""
     rearmed = False
     compressor = agent.context_compressor
     # Count every completed provider attempt, including providers that omit usage.
@@ -138,7 +166,6 @@ def record_response_usage(
             "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable",
             agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
         )
-        _capture_context_request(agent, response, None, context_measurable)
         return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
 
     canonical_usage = with_served_service_tier(
@@ -146,7 +173,6 @@ def record_response_usage(
     # Aggregator-only usage kept for pricing: advisor tokens are priced at each advisor's
     # OWN model rate and added as dollars below.
     aggregator_usage = canonical_usage
-    _capture_context_request(agent, response, aggregator_usage, context_measurable)
     _moa_client, canonical_usage, _moa_ref_cost = _fold_moa_usage(agent, canonical_usage)
     prompt_tokens = canonical_usage.prompt_tokens
     completion_tokens = canonical_usage.output_tokens
@@ -222,14 +248,11 @@ def record_response_usage(
         compressor._context_probed = False
         compressor._context_probe_persistable = False
 
-    agent.session_prompt_tokens += prompt_tokens
-    agent.session_completion_tokens += completion_tokens
-    agent.session_total_tokens += total_tokens
-    agent.session_input_tokens += canonical_usage.input_tokens
-    agent.session_output_tokens += canonical_usage.output_tokens
-    agent.session_cache_read_tokens += canonical_usage.cache_read_tokens
-    agent.session_cache_write_tokens += canonical_usage.cache_write_tokens
-    agent.session_reasoning_tokens += canonical_usage.reasoning_tokens
+    from agent.prompt_cache_lifecycle import session_totals_lock
+
+    with session_totals_lock(agent):  # a keep-alive reply landing now adds to these too
+        add_session_usage(agent, canonical_usage, prompt_tokens=prompt_tokens,
+                          completion_tokens=completion_tokens, total_tokens=total_tokens)
     # Rolling history for status-bar averages (last 10).
     with suppress(Exception):
         hist = getattr(agent, "_api_latency_history", None)
@@ -273,25 +296,30 @@ def record_response_usage(
         _agg_cost_model = _agg_slot["model"]
         _agg_cost_provider = _agg_slot.get("provider") or agent.provider
         _agg_cost_base_url = _agg_slot.get("base_url") or agent.base_url
+    from agent.prompt_cache_clock import record_cache_response, response_upstream
+    from agent.prompt_cache_lifecycle.warmer import fold_reply
+    # Under the warmer's lock: a keep-alive of this request renews its attempt before, or folds after.
+    _cache_event = fold_reply(agent, lambda: record_cache_response(
+        agent, aggregator_usage, model=agent.model, provider=agent.provider, base_url=agent.base_url,
+        api_mode=agent.api_mode, upstream=response_upstream(response)))
     cost_result = estimate_usage_cost(
-        _agg_cost_model, aggregator_usage, provider=_agg_cost_provider,
+        _agg_cost_model, _with_declared_write_tier(aggregator_usage, _cache_event), provider=_agg_cost_provider,
         base_url=_agg_cost_base_url, api_key=getattr(agent, "api_key", ""),
     )
     # Cost delta = aggregator + MoA advisor cost (already priced per-advisor at each
     # advisor's own model rate), so state.db's estimated_cost_usd matches the folded
     # token counts.
-    _cost_delta = None
-    if cost_result.amount_usd is not None:
-        _cost_delta = float(cost_result.amount_usd)
-        agent.session_estimated_cost_usd += _cost_delta
+    _cost_delta = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
     if _moa_ref_cost is not None:
         try:
             _moa_cost = float(_moa_ref_cost)
         except (TypeError, ValueError):  # pragma: no cover - defensive
             _moa_cost = None
         if _moa_cost is not None:
-            agent.session_estimated_cost_usd += _moa_cost
             _cost_delta = (_cost_delta or 0.0) + _moa_cost
+    if _cost_delta is not None:
+        with session_totals_lock(agent):
+            agent.session_estimated_cost_usd += _cost_delta
     agent.session_cost_status = cost_result.status
     agent.session_cost_source = cost_result.source
 
@@ -305,9 +333,8 @@ def record_response_usage(
             # _ensure_db_session() may fail, and UPDATE on a missing row affects 0 rows.
             if not agent._session_db_created:
                 agent._ensure_db_session()
-            agent._session_db.queue_token_counts(
-                agent.session_id,
-                source=_agent_session_source(agent),
+            queue_usage(
+                agent,
                 input_tokens=canonical_usage.input_tokens,
                 output_tokens=canonical_usage.output_tokens,
                 cache_read_tokens=canonical_usage.cache_read_tokens,
@@ -323,6 +350,7 @@ def record_response_usage(
                 model=agent.model,
                 api_call_count=1,
                 task=getattr(agent, "_turn_route_task", "") or "",
+                **cache_clock_column(_cache_event),
             )
         except Exception as e:  # silent loss here undercounts analytics
             logger.debug(

@@ -17,7 +17,7 @@ its owner's slots (or the total) full displaces the oldest such notice, same own
 
 A startup replay (``restored``) delegation is not parked: its row's owner process is dead, so the orphan sweep
 re-offers it until its owner is back. A live delegation's parked copy is its only in-memory one, so the park holds
-it in the ledger's held-copy registry (``async_delegation.mark_copy_held``) for as long as it owns it: the orphan
+it in the ledger's held-copy registry (``agent.subagents.background.mark_copy_held``) for as long as it owns it: the orphan
 sweep, which cannot see this list, then neither warns that the copy was lost nor queues a duplicate. The copy is
 marked in ``park`` (inside the routing step, before the poller's ``release`` of its dequeue hold) and unmarked
 exactly once when it leaves: after the claiming poller has routed it (``unhold``), or when the park lets go of it
@@ -63,26 +63,15 @@ def _release(events) -> None:
     is cleared and whose hold ends, so the orphan sweep re-offers the still-pending row; see the module docstring."""
     if not events:
         return
-    from tools.async_delegation import return_completion_offer
+    from agent.subagents.background import return_completion_offer
     for evt in events:
         is_delegation = evt.get("type") == "async_delegation"
         if is_delegation:
             return_completion_offer(evt)
         unhold([evt])
-        if is_delegation:
-            logger.warning("Dropping parked %s notification past its retention window (key=%r)",
-                           evt.get("type", "completion"), str(evt.get("session_key") or ""))
-        else:
-            log_drop(evt, "parked past its retention window")
-
-
-def log_drop(evt: dict, why: str) -> None:
-    """[daveey] One line for a process notification nobody will deliver. A completion (re-adopted or parked) is
-    INFO, naming the process and its owner session, so a chat that never woke for an exit leaves a trace in
-    agent.log; progress notices (``watch_*``, ``heartbeat``) stay DEBUG."""
-    (logger.debug if _is_progress(evt) else logger.info)(
-        "Dropped %s notification for process %s (session=%s): %s", evt.get("type", "completion"),
-        evt.get("session_id") or "?", str(evt.get("session_key") or "") or "?", why)
+        (logger.warning if is_delegation else logger.debug)(
+            "Dropping parked %s notification past its retention window (key=%r)",
+            evt.get("type", "completion"), str(evt.get("session_key") or ""))
 
 
 def _key(evt: dict) -> str:
@@ -109,7 +98,7 @@ def park(evt: dict) -> bool:
     then disposes of the event exactly as it did before the park existed."""
     if not _parkable(evt):
         return False
-    from tools.async_delegation import completion_copy_id, mark_copy_held
+    from agent.subagents.background import completion_copy_id, mark_copy_held
     now = time.monotonic()
     with _lock:
         expired = _expire_locked(now)
@@ -119,27 +108,16 @@ def park(evt: dict) -> bool:
             _parked.append((now + RETENTION_SECONDS, evt))
     _release(expired)
     for held in displaced:
-        log_drop(held, f"displaced from the park by a {evt.get('type', 'completion')}")
-    if admitted:
-        from tools.process_registry import process_registry
-        from tui_gateway.notification_wait import wake
-        wake(process_registry.completion_queue)
+        logger.debug("Dropping parked %s notification to make room for a %s (key=%r)",
+                     held.get("type"), evt.get("type", "completion"), _key(held))
     return admitted
-
-
-def has_parked() -> bool:
-    """No scan on the idle path; producers publish a queue wake after adding work."""
-    with _lock:
-        return bool(_parked)
 
 
 def claim(owns: Callable[[dict], bool]) -> list:
     """Parked events ``owns`` accepts, in arrival order. ``owns`` may read the lineage store, so it runs on a
     snapshot outside the lock; an event is handed out only if it is still parked, so exactly one poller takes it.
-    Each claimed event acquires an in-flight hold; the caller MUST call
-    ``process_registry_awaiting.release`` after routing. Each claimed delegation's
-    original park held-copy mark also passes to the caller, who MUST call ``unhold``
-    after routing (a re-park in between takes its own mark)."""
+    Each claimed delegation's held-copy mark passes to the caller, who MUST pass the result to ``unhold`` once
+    routing returns (a re-park in between takes its own mark)."""
     if not _parked:
         return []
     with _lock:
@@ -149,10 +127,8 @@ def claim(owns: Callable[[dict], bool]) -> list:
     mine = {id(evt) for evt in snapshot if owns(evt)}
     if not mine:
         return []
-    from tools.process_registry_awaiting import hold
     with _lock:
         claimed = [evt for _deadline, evt in _parked if id(evt) in mine]
-        hold(claimed)
         _parked[:] = [(deadline, evt) for deadline, evt in _parked if id(evt) not in mine]
     return claimed
 
@@ -160,7 +136,7 @@ def claim(owns: Callable[[dict], bool]) -> list:
 def unhold(events) -> None:
     """End the held-copy mark ``park`` took for each of ``events`` (a no-op for anything but a result copy)."""
     if events:
-        from tools.async_delegation import completion_copy_id, unmark_copy_held
+        from agent.subagents.background import completion_copy_id, unmark_copy_held
         for evt in events:
             unmark_copy_held(completion_copy_id(evt))
 

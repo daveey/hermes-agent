@@ -158,21 +158,6 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_SESSION_THREAD_ID",
     "HERMES_SESSION_SOURCE",
     "HERMES_SESSION_KEY",
-    # Also agent-session markers (``hermes_cli.kanban._AGENT_ENV_MARKERS``): a test run from an
-    # agent shell or execute_code kernel otherwise takes the CLI's agent-invoked path (e.g. the
-    # "not linked to any chat" warning on ``kanban create``) that CI never sees.
-    "HERMES_SESSION_ID",
-    "HERMES_RPC_SOCKET",
-    "HERMES_KERNEL_SENTINEL",
-    # A Kanban worker is a ``hermes -q`` one-shot, so its terminal exports HERMES_SINGLE_QUERY_SESSION=1.
-    # Inherited by pytest, ``is_single_query_session()`` turned on the one-shot paths (delegate_task's
-    # spawn budget: test_delegate_apiserver_background raised TypeError on hosts only). The other four are
-    # worker/UI lineage markers read through the same session/delegation helpers.
-    "HERMES_SINGLE_QUERY_SESSION",
-    "HERMES_UI_SESSION_ID",
-    "HERMES_KANBAN_WORKER_TASK",
-    "HERMES_DELEGATED_CHILD_OWNER",
-    "HERMES_SUPERVISED_CHILD",
     "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION",
     "_HERMES_GATEWAY",
@@ -210,21 +195,6 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_KANBAN_RUN_ID",
     "HERMES_KANBAN_CLAIM_LOCK",
     "HERMES_KANBAN_DISPATCH_IN_GATEWAY",
-    # Aurora Control Plane board/session selection: a pool worker's flags/URL/tokens would route
-    # legacy-board or SessionDB tests to the live control plane. Aurora tests set them explicitly. [daveey]
-    "HERMES_AURORA_KANBAN",
-    "HERMES_AURORA_PRIMARY",
-    "HERMES_AURORA_SESSIONS",
-    "HERMES_AURORA_STORES",
-    "HERMES_AURORA_STORES_FORCE",
-    "HERMES_AURORA_MODEL_ROUTING",
-    "HERMES_AURORA_STORE_NAMESPACE",
-    "HERMES_AURORA_CP_URL",
-    "HERMES_AURORA_CP_TOKEN",
-    "HERMES_AURORA_DATABASE_URL",
-    "HERMES_CP_API_TOKEN",
-    "HERMES_CONTROL_PLANE_URL",
-    "HERMES_CONTROL_PLANE_TOKEN",
     # Pytest is routinely launched from a delegated worker.  The worker
     # lineage marker must not make parent-state tests run as delegated
     # children; tests that exercise child behavior set it explicitly.
@@ -359,17 +329,4 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "WHATSAPP_REQUIRE_MENTION",
     "DINGTALK_REQUIRE_MENTION",
     "MATRIX_REQUIRE_MENTION",
-    # systemd unit markers. pytest started from a Kanban worker, a gateway
-    # terminal or a systemd-hosted runner inherits these, and production code
-    # branches on them: INVOCATION_ID flips restart_safe_gateway_child_argv()
-    # into scope/degraded mode (Kanban spawn tests raised "cannot create
-    # restart-safe systemd scope ... no current run id" only on hosts), and
-    # NOTIFY_SOCKET/WATCHDOG_* would make sd_notify() talk to the REAL unit.
-    # Tests that exercise systemd behavior set them explicitly.
-    "INVOCATION_ID",
-    "NOTIFY_SOCKET",
-    "WATCHDOG_USEC",
-    "WATCHDOG_PID",
-    "JOURNAL_STREAM",
-    "MANAGERPID",
 })

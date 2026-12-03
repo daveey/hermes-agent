@@ -542,57 +542,7 @@ def _settle_interrupted_update() -> None:
 
 _settle_interrupted_update()
 
-def _record_boot_revision() -> None:
-    """Read the checkout revision before the rest of the tree is imported. The boot-pin guard
-    (``gateway.code_skew``) installs much later, in ``start_gateway``/the serve lifespan; a
-    ``hermes update`` landing in between used to pass as the boot commit, so the finder saw no skew
-    and lazy imports mixed revisions (agent-529f2244ac). Runs after ``_settle_interrupted_update``:
-    that repair may move the tree back (and drops ``hermes_cli.*`` modules in its moved-aside path),
-    so a revision read before it would not be the one this process loads. Stdlib-only, never fatal."""
-    try:
-        from hermes_cli.git_fingerprint import record_process_boot_fingerprint
-
-        record_process_boot_fingerprint(_root)
-    except Exception:  # health: allow BLE001 -- a fingerprint read must never fail a launch; the guard falls back to recording late
-        return  # older tree (mid-update) or unreadable .git: the guard records late, as before
-
-
-_record_boot_revision()
-
-
-def _install_code_attestation() -> None:
-    """Install the executed-code attestation and the single local-work registry at the
-    reviewed boundary: right after the boot revision is read, before dependency activation
-    and CLI plugin discovery. Both modules are stdlib-only seed modules; ``install`` derives
-    the launch route itself from argv and the ``__main__`` frame chain (nothing is passed in
-    but the checkout root and boot SHA). A failure leaves no registry/attestation installed,
-    which readiness consumers refuse; it never fails a launch."""
-    try:
-        from hermes_cli import code_attestation, git_fingerprint, local_work
-
-        fingerprint = git_fingerprint.process_boot_fingerprint(_root)
-        boot_sha = fingerprint.rsplit(":", 1)[-1] if fingerprint else None
-        local_work.install()
-        code_attestation.install(_root, boot_sha)
-        if sys.argv[1:2] == ["serve"]:
-            # The sessions backend must answer within seconds of its unit start. Its module
-            # comparisons are settled after it serves, and before any ledger read.
-            code_attestation.defer_comparisons()
-        # Only supported owner/worker launch routes need the strict Git fence.
-        # Capture before dependencies or application code can load, retaining
-        # the original boot fingerprint; the installed ledger is never rebuilt.
-        if code_attestation.route_report()['route'] in (
-                'managed-stub', 'managed-stub-relaunch', 'console-main-first',
-                'managed-worker-stub'):
-            git_fingerprint.begin_capsule_boot_identity(_root)
-    except Exception:  # health: allow BLE001 -- observation must never fail a launch; a missing installation is refused downstream
-        return
-
-
-_install_code_attestation()
-
-# Keep compat after interrupted-update repair and audit installation: its modules
-# must be observed as executed code, not silently added to the trusted seed.
+# After the repair above: a merge killed while writing hermes_agent/ must not keep the repair from running.
 from hermes_agent.compat import install as _install_compat
 
 _install_compat()
@@ -610,17 +560,6 @@ def _pin_launcher_home() -> None:
 
 
 _pin_launcher_home()
-
-# Snapshot diagnostics need only stdlib, but must retain the recovery, boot-pin
-# and attestation boundaries above. Do not prepare or activate a dependency
-# environment just to read saved dispatcher evidence. All other argv and every
-# missing/stale/fenced snapshot continue through the original bootstrap below.
-if sys.argv[1:3] == ["kanban", "why"] and "--live" not in sys.argv[3:]:
-    from hermes_cli import _startup_fast
-
-    _startup_fast.normalize_hermes_home_env()
-    if _startup_fast.try_fast_readonly(sys.argv[1:]):
-        raise SystemExit(0)
 
 _legacy_post_swap = _legacy_post_swap_invocation(sys.argv[1:])
 if _legacy_post_swap is not None:
@@ -647,14 +586,8 @@ from hermes_cli._parser import command_argv
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
 if not _pm_repair:
-    from hermes_cli import launch_malloc
-    from hermes_cli.venv_sync import exec_launch, prepare_launch, relaunch_command
+    from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
-    # libmalloc already consumed our exec-time setting. Scrub before preparation
-    # can spawn children or fail into degraded startup; never ensure twice.
-    _malloc_consumed = launch_malloc.MARK in os.environ
-    if _malloc_consumed:
-        launch_malloc.ensure(sys.argv[1:])
     try:
         _launch_python = prepare_launch(_root, sys.argv[1:])
         if _launch_python is not None:
@@ -664,12 +597,11 @@ if not _pm_repair:
                 getattr(_main_spec, "name", None),
             )
             if os.name == "nt":
-                import subprocess
+                # Not a bare subprocess.call: the child must keep the launcher's job (see helper).
+                from hermes_cli.update_lock import call_relaunched
 
-                raise RelaunchExit(subprocess.call(_command))
-            exec_launch(_launch_python, _command, sys.argv[1:])
-        elif not _malloc_consumed:
-            launch_malloc.ensure(sys.argv[1:])
+                raise RelaunchExit(call_relaunched(_command))
+            os.execv(str(_launch_python), _command)
     except Exception as exc:
         if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
             print(f"hermes: {message}", file=sys.stderr)
@@ -691,11 +623,5 @@ if not _pm_repair:
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
             print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
             raise SystemExit(1) from None
-if {"serve", "dashboard"} & set(sys.argv[1:]):
-    # Select or refuse a proof backend's home before scratch export, config or recovery read it.
-    # After the repair above, so a torn tree is mended before this module is needed.
-    from hermes_cli.proof_home import prepare_backend_argv
-
-    prepare_backend_argv()
 install_happy_eyeballs_socket_connect()
 export_scratch_tmp_env()

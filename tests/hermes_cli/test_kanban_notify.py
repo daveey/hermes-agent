@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_FACTS_GATEWAY", "0")  # native scheduling is covered by real-entry loop tests
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -100,25 +99,6 @@ def test_notify_subscribe_cli_records_discord_multiplex_anchors(kanban_home):
     assert sub["delivery_metadata"] == {
         "chat_type": "thread", "existing": "keep", "parent_chat_id": "parent", "guild_id": "guild",
     }
-
-def test_notify_subscribe_cli_marks_tui_sub_as_shepherd_upgrading_a_touch(kanban_home):
-    """[daveey] An explicit tui notify-subscribe is a shepherd (keeps the chat's row busy), even when the
-    chat already had a touch-only auto-sub on the card."""
-    import argparse
-
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="watched", assignee="worker")
-        kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id="s1", delivery_metadata={"reason": "touch"})
-
-    parser = argparse.ArgumentParser()
-    kc.build_parser(parser.add_subparsers(dest="command"))
-    args = parser.parse_args(["kanban", "notify-subscribe", tid, "--platform", "tui", "--chat-id", "s1"])
-    assert kc.kanban_command(args) == 0
-
-    with kbc.connect() as conn:
-        subs = kbn.list_notify_subs(conn, tid)
-    assert len(subs) == 1 and subs[0]["delivery_metadata"] == {"reason": "shepherd"}
-
 
 def test_notify_sub_chat_type_persists_and_last_write_wins(kanban_home):
     """chat_type persists, defaults to 'dm', an explicit re-subscribe is
@@ -259,7 +239,7 @@ async def test_notifier_notify_plus_wake_sends_and_wakes(kanban_home):
          patch("gateway.wake.deliver_wake", new=wake_mock):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     # Both subs still get a passive send (notify AND notify+wake send).
@@ -318,7 +298,7 @@ async def test_notifier_plain_notify_never_wakes_even_with_session_id(kanban_hom
          patch("gateway.wake.deliver_wake", new=wake_mock):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     fake_adapter.send.assert_awaited_once()
@@ -368,7 +348,7 @@ async def test_notifier_notify_wake_does_not_wake_on_status_event(kanban_home):
          patch("gateway.wake.deliver_wake", new=wake_mock):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     fake_adapter.send.assert_awaited_once()
@@ -422,7 +402,7 @@ async def test_notifier_wake_forwards_persisted_chat_type_and_user_id(kanban_hom
          patch("gateway.wake.deliver_wake", new=wake_mock):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     wake_mock.assert_awaited_once()
@@ -476,7 +456,7 @@ async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
          patch("gateway.wake.deliver_wake", new=wake_mock):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     # wake-only never uses the passive transport...
@@ -485,12 +465,6 @@ async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
     # cursor advanced; otherwise it would re-wake on every poll).
     wake_mock.assert_awaited_once()
     assert tid in wake_mock.await_args.kwargs["text"]
-    # The wake carries its card, so a later wake for the same chat folds into it while it waits
-    # (gateway/kanban_wake_fold.py, t_01a1cec8510df47f).
-    card = wake_mock.await_args.kwargs["kanban_card"]
-    assert (card["task_id"], card["kinds"]) == (tid, ["blocked"])
-    assert card["text"].startswith(f"[kanban] Task {tid} ")
-    assert wake_mock.await_args.kwargs["text"].startswith(card["text"])
 
     # The subscription survives (blocked is non-terminal) but its cursor moved
     # past the blocked event.
@@ -550,7 +524,7 @@ async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     # The user is notified about the abnormal event...
@@ -625,7 +599,7 @@ async def test_notifier_wakes_origin_for_review_and_keeps_subscription(kanban_ho
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     assert any("Implementation and tests ready" in message for message in delivered)
@@ -855,7 +829,7 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     # Only the real file was uploaded.
@@ -932,7 +906,7 @@ async def test_notifier_uploads_review_handoff_artifacts(kanban_home, tmp_path, 
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
         await asyncio.wait_for(
             runner._kanban_notifier_watcher(interval=1),
-            timeout=120.0,
+            timeout=10.0,
         )
 
     assert documents_uploaded == [staged_path]
@@ -954,14 +928,7 @@ def test_migration_backfills_legacy_gateway_subs_to_notify_wake(kanban_home):
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="legacy sub upgrade")
         # Simulate a pre-delivery_mode database: drop the column entirely,
-        # then insert legacy-shaped rows (one gateway, one tui). A pre-column DB also predates the activity
-        # triggers, which name every read column and so block the DROP.
-        from hermes_cli.kanban_activity_revision import drop_triggers
-        drop_triggers(conn)
-        # The pre-column image predates the independent annotation revisions too.
-        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' "
-                                    "AND tbl_name='kanban_notify_subs' AND name LIKE 'kanban_annotation_%'").fetchall():
-            conn.execute(f'DROP TRIGGER "{name}"')
+        # then insert legacy-shaped rows (one gateway, one tui).
         conn.execute("ALTER TABLE kanban_notify_subs DROP COLUMN delivery_mode")
         conn.execute(
             "INSERT INTO kanban_notify_subs "

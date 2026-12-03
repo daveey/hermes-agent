@@ -224,9 +224,7 @@ def test_collection_never_waits_for_the_guard(db, tmp_path):
         holding, done = threading.Event(), threading.Event()
 
         def hold():
-            # Hold the registry lock itself: offline_file_access only reserves a path and
-            # releases the lock across its body, so it no longer stands in for a lock holder.
-            with sr._live_lock:
+            with offline_file_access(tmp_path / "other.db"):
                 holding.set()
                 done.wait(10)
 
@@ -349,8 +347,7 @@ def test_exit_with_a_leaked_connection_is_clean(tmp_path):
         del h
         held = threading.Event()
         def worker():
-            # The registry lock itself: offline_file_access releases it across its body.
-            with sr._live_lock:
+            with sr.offline_file_access(other):
                 held.set(); time.sleep(60)
         threading.Thread(target=worker, daemon=True).start()
         held.wait()

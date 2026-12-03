@@ -916,36 +916,6 @@ describe('active transcript refresh', () => {
     await waitFor(() => expect(refreshProjectTree).toHaveBeenCalled())
   })
 
-  it.each([true, false])('refreshes preview-only kanban rows without session events (events=%s)', async events => {
-    vi.useFakeTimers()
-    $changeEventsAvailable.set(events)
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
-    renderSync(vi.fn(async () => undefined))
-    vi.mocked(refreshProjectTree).mockClear()
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
-    expect(refreshProjectTree).toHaveBeenCalled()
-  })
-
-  it('keeps the preview backstop quiet while unfocused and catches up on focus', async () => {
-    vi.useFakeTimers()
-    $changeEventsAvailable.set(true)
-    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
-    const { unmount } = renderSync(vi.fn(async () => undefined))
-    vi.mocked(refreshProjectTree).mockClear()
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
-    expect(refreshProjectTree).not.toHaveBeenCalled()
-    focus.mockReturnValue(true)
-    act(() => { window.dispatchEvent(new Event('focus')) })
-    expect(refreshProjectTree).toHaveBeenCalledTimes(1)
-    unmount()
-    vi.mocked(refreshProjectTree).mockClear()
-    act(() => { window.dispatchEvent(new Event('focus')) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
-    expect(refreshProjectTree).not.toHaveBeenCalled()
-  })
-
   it('does not refresh projects on a bare sessions.changed tick', async () => {
     // The two stores are independent: a sessions.changed refresh pulls the tree
     // (grouping of the same rows) but must not also fire a projects.list read.
@@ -1285,13 +1255,13 @@ describe('typing-aware sessions.changed deferral', () => {
   // identity across the tick-driven re-renders — an unstable prop would
   // re-run the connect-reseed effect and re-subscribe the throttle each
   // render, polluting the counts under observation.
-  function renderTypingSync(refreshSessions: () => Promise<void>, refreshMessagingSessions: () => unknown = vi.fn()) {
+  function renderTypingSync(refreshSessions: () => Promise<void>) {
     const stable = {
       refreshActiveTranscript: async () => undefined,
       refreshCronJobs: vi.fn(),
       refreshCurrentModel: vi.fn(),
       refreshHermesConfig: vi.fn(),
-      refreshMessagingSessions,
+      refreshMessagingSessions: vi.fn(),
       requestGateway: vi.fn(async () => ({ sessions: [] })) as never,
       // Required by the hook's params. This harness never drives the
       // transcript path, so the updater just runs against a throwaway state —
@@ -1440,48 +1410,6 @@ describe('typing-aware sessions.changed deferral', () => {
 
     expect(refreshSessions).toHaveBeenCalledTimes(1)
   })
-
-  // [daveey] The batched sidebar page refreshSessions reads already carries the
-  // messaging slice, so a change tick must not read that slice a second time.
-  it('reads the session lists once per change tick: no separate messaging read beside the batched page', async () => {
-    vi.useFakeTimers()
-    $changeEventsAvailable.set(true)
-    const refreshSessions = vi.fn(async () => undefined)
-    const refreshMessagingSessions = vi.fn()
-
-    renderTypingSync(refreshSessions, refreshMessagingSessions)
-    await primeThrottle(refreshSessions)
-    refreshMessagingSessions.mockClear()
-
-    // Three throttle windows of continuous backend changes (one per second).
-    for (let second = 0; second < 30; second += 1) {
-      act(() => notifySessionsChanged())
-      await act(async () => {
-        vi.advanceTimersByTime(1_000)
-        await Promise.resolve()
-      })
-    }
-
-    expect(refreshSessions.mock.calls.length).toBeGreaterThanOrEqual(2)
-    expect(refreshSessions.mock.calls.length).toBeLessThanOrEqual(4)
-    expect(refreshMessagingSessions).not.toHaveBeenCalled()
-  })
-
-  it('keeps the legacy messaging poll against a backend without change events', async () => {
-    vi.useFakeTimers()
-    $changeEventsAvailable.set(false)
-    const refreshSessions = vi.fn(async () => undefined)
-    const refreshMessagingSessions = vi.fn()
-
-    renderTypingSync(refreshSessions, refreshMessagingSessions)
-
-    await act(async () => {
-      vi.advanceTimersByTime(31_000)
-      await Promise.resolve()
-    })
-
-    expect(refreshMessagingSessions).toHaveBeenCalledTimes(3)
-  })
 })
 
 describe('an empty persisted page over a populated runtime', () => {
@@ -1584,8 +1512,7 @@ describe('an empty persisted page over a populated runtime', () => {
     })
 
     await vi.advanceTimersByTimeAsync(250)
-    // Applied: the caller may trust what the transcript now shows.
-    expect(await hydrated).toBe(true)
+    await hydrated
 
     expect(fixture.updateSessionState).toHaveBeenCalledTimes(1)
     expect(
@@ -1593,27 +1520,5 @@ describe('an empty persisted page over a populated runtime', () => {
         .get(ACTIVE_RUNTIME_ID)
         ?.messages.flatMap(message => message.parts.map(part => ('text' in part ? part.text : '')))
     ).toContain('a newer answer')
-  })
-
-  it('post-turn hydrate: reports a read that never applied, so no one treats the turn as replyless', async () => {
-    vi.useFakeTimers()
-    const fixture = makeRefresh()
-
-    fixture.state.messages = populated()
-    publishSessionState(ACTIVE_RUNTIME_ID, fixture.state)
-    vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('store unreachable'))
-
-    const hydrated = hydrateStoredSessionTranscript({
-      attempts: 2,
-      storedSessionId: ACTIVE_STORED_ID,
-      runtimeSessionId: ACTIVE_RUNTIME_ID,
-      storedProfile: 'default',
-      updateSessionState: fixture.updateSessionState
-    })
-
-    await vi.advanceTimersByTimeAsync(250)
-
-    expect(await hydrated).toBe(false)
-    expect(fixture.updateSessionState).not.toHaveBeenCalled()
   })
 })

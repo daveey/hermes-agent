@@ -5,7 +5,6 @@ from typing import cast
 
 import pytest
 
-pytest.importorskip("acp", reason="optional 'acp' extra not installed")
 from acp_adapter import entry
 from acp_adapter.server import HermesACPAgent
 from acp_adapter.session import SessionState

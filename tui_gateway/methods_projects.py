@@ -3,12 +3,12 @@ Bodies are rebound onto server.py's globals at install (method_ctx.bind_module).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from hermes_cli.session_listing import (
+    INTERACTIVE_SIDEBAR_SOURCES as _PROJECT_TREE_SOURCES,
+    MESSAGING_SIDEBAR_SOURCES as _MESSAGING_SESSION_SOURCES,
+)
 
 from .method_ctx import HandlerRegistry, bind_module
-
-if TYPE_CHECKING:
-    from hermes_cli.session_listing import AutomatedSourcePolicy
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -144,92 +144,29 @@ def _non_workspace_dirs() -> set[str]:
     return {os.path.normcase(os.path.realpath(path)) for path in candidates if path}
 
 
-# ``realpath`` is one ``lstat`` per path component, and each releases the GIL. A tree build resolves
-# every session cwd several times; with overlapping builds that was 65% of a Desktop backend's GIL
-# handoffs (a third of its CPU, spent in the kernel). The key is the path string alone: a re-pointed
-# symlink anywhere in its chain, or a path that appears later, is seen after the TTL.
-_CANONICAL_TTL_S = 30.0
-_CANONICAL_MAX = 20000
-_canonical_memo: dict[str, tuple[float, str]] = {}
-
-
-def _resolve_workspace_path(path: str) -> str:
-    """The uncached resolution: for answers that are stored or that seed another cache."""
-    return os.path.normcase(os.path.realpath(path)) if path else ""
-
-
-def _canonical_workspace_path(path: str) -> str:
-    """Resolve local aliases before policy checks and project/repo/lane keying."""
-    if not path:
-        return ""
-    now = time.monotonic()
-    hit = _canonical_memo.get(path)
-    if hit is not None and now < hit[0]:
-        return hit[1]
-    real = os.path.normcase(os.path.realpath(path))
-    if len(_canonical_memo) >= _CANONICAL_MAX:
-        _canonical_memo.clear()
-    _canonical_memo[path] = (now + _CANONICAL_TTL_S, real)
-    return real
-
-
-# The policy's resolved roots, kept while every input they are derived from is unchanged. One tree
-# build asks about thousands of paths; resolving ~20 roots (and globbing the profiles dir) for each
-# was most of a build's realpath calls. The TTL bounds what the key cannot see: a root whose symlink
-# target is re-pointed in place.
-_NON_WORKSPACE_TTL_S = 30.0
-_non_workspace_memo: tuple | None = None  # (key, monotonic expiry, exact dirs, prefix roots)
-
-
-def _non_workspace_policy() -> tuple[frozenset, tuple]:
-    """``(exact dirs, internal/temp roots)``, both canonical."""
-    global _non_workspace_memo
-    import tempfile
-    from pathlib import Path
-    from hermes_constants import get_hermes_home, _get_platform_default_hermes_home
-    default_home = _get_platform_default_hermes_home()
-    profiles = Path(default_home) / "profiles"
-    try:
-        profiles_stamp = os.stat(profiles).st_mtime_ns  # moves when a profile is added, removed or relinked
-    except OSError:
-        profiles_stamp = None
-    key = (str(get_hermes_home()), str(default_home), os.path.expanduser("~"), tempfile.gettempdir(),
-           os.getenv("TMPDIR", ""), profiles_stamp)
-    memo = _non_workspace_memo
-    now = time.monotonic()
-    if memo is not None and memo[0] == key and now < memo[1]:
-        return memo[2], memo[3]
-    # Resolve sibling profile homes too: a profile can be symlinked outside the base home.
-    profile_homes = tuple(str(p) for p in profiles.glob("*"))
-    roots = (key[0], key[1], *profile_homes, key[3],
-             # no-tmp: ok — classify OS temp roots, not scratch-file creation.
-             "/tmp", "/private/tmp", "/var/folders", key[4])
-    dirs = frozenset(_non_workspace_dirs())
-    prefixes = tuple(sorted({_resolve_workspace_path(p) for p in roots if p}))  # one TTL, not two
-    _non_workspace_memo = (key, now + _NON_WORKSPACE_TTL_S, dirs, prefixes)
-    return dirs, prefixes
-
-
-def _is_non_workspace_path(path: str) -> bool:
-    """One auto-discovery policy; explicit user-created projects bypass this filter."""
-    real = _canonical_workspace_path(path)
-    if not real:
-        return True
-    dirs, roots = _non_workspace_policy()
-    if real in dirs:
-        return True
-    return any(real == root or real.startswith(root.rstrip(os.sep) + os.sep) for root in roots)
-
-
 def _is_repo_junk(root: str) -> bool:
-    """Git roots use the same never-a-workspace policy as non-git session cwds."""
-    return _is_non_workspace_path(root)
+    """A git root never auto-surfaced as a project: a non-workspace dir or anything under
+    HERMES_HOME. User-created projects pointing there are still honored."""
+    if not root:
+        return True
+    from hermes_constants import get_hermes_home
+    real = os.path.realpath(root)
+    hermes_home = os.path.realpath(str(get_hermes_home()))
+    return (
+        os.path.normcase(real) in _non_workspace_dirs()
+        or real == hermes_home
+        or real.startswith(hermes_home + os.sep))
 
 
 def _is_session_cwd_junk(cwd: str) -> bool:
-    """Internal and temporary cwds stay in Home. A workspace under HERMES_HOME
-    requires an explicit user-created project, including prose/data folders."""
-    return _is_non_workspace_path(cwd)
+    """A non-git cwd that stays in flat Recents. A DESCENDANT of HERMES_HOME may be an
+    intentional prose/data workspace, so only HERMES_HOME itself is excluded here."""
+    if not cwd:
+        return True
+    from hermes_constants import get_hermes_home
+    real = os.path.normcase(os.path.realpath(cwd))
+    hermes_home = os.path.normcase(os.path.realpath(str(get_hermes_home())))
+    return real in _non_workspace_dirs() or real == hermes_home
 
 
 def _repo_discovery_policy(raw: dict | None = None) -> dict:
@@ -332,51 +269,48 @@ def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
 
 
 def _discover_repos_payload(
-    db, *, conn=None, backfill: bool = True, include_cached: bool = True) -> list[dict]:
+    db, *, conn=None, backfill: bool = True, include_cached: bool = True, persistence=None) -> list[dict]:
     """Merge cached filesystem-scanned repos with session-derived roots, junk-filtered, with
     session totals. ``backfill`` persists resolved roots onto session rows — kept OFF the
     per-turn tree path and done only on explicit refresh."""
     repos: dict[str, dict] = {}
 
     def _agg(root: str) -> dict:
-        root = _canonical_workspace_path(root)
         return repos.setdefault(
             root, {"root": root, "label": "", "sessions": 0, "last_active": 0.0})
-    # ``db`` is None for a profile whose session store was never initialized (read-only foreign
-    # handles never bootstrap it): the scan cache in projects.db is still authoritative.
-    from tui_gateway import project_tree_scan
-    cwd_rows = project_tree_scan.session_cwds(db) if db is not None else []  # per store commit [daveey]
-    # Parallel-warm the per-cwd git probes so a cold first paint doesn't serialize them.
-    git_probe.warm_roots(str(r.get("cwd") or "") for r in cwd_rows)
-    cwd_to_root: dict[str, str] = {}
-    for row in cwd_rows:
-        cwd = str(row.get("cwd") or "")
-        if _is_non_workspace_path(cwd):
-            continue
-        root = _resolve_workspace_path(git_probe.common_repo_root(cwd))  # backfilled to the store below
-        if not root:
-            continue
-        cwd_to_root[cwd] = root
-        if _is_repo_junk(root):
-            continue
-        agg = _agg(root)
-        agg["sessions"] += int(row.get("sessions") or 0)
-        agg["last_active"] = max(agg["last_active"], float(row.get("last_active") or 0))
-    # A read-only handle (foreign-profile RPC) must not attempt the persistence write: it would
-    # raise and be swallowed here, silently dropping the backfill. That profile's own gateway
-    # backfills on its own refreshes.
-    if backfill and db is not None and not getattr(db, "read_only", False):
-        try:
-            db.backfill_repo_roots(cwd_to_root)
-        except Exception:
-            logger.debug("failed to backfill repo roots", exc_info=True)
+    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
+        # No handle for a profile whose session store was never initialized (read-only foreign
+        # handles never bootstrap it): the scan cache in projects.db is still authoritative.
+        cwd_rows = list(persistence.sessions.distinct_session_cwds()) if persistence is not None else []
+        # Parallel-warm the per-cwd git probes so a cold first paint doesn't serialize them.
+        git_probe.warm_roots(str(r.cwd or "") for r in cwd_rows)
+        cwd_to_root: dict[str, str] = {}
+        for row in cwd_rows:
+            cwd = str(row.cwd or "")
+            root = git_probe.common_repo_root(cwd)
+            if not root:
+                continue
+            cwd_to_root[cwd] = root
+            if _is_repo_junk(root):
+                continue
+            agg = _agg(root)
+            agg["sessions"] += int(row.sessions or 0)
+            agg["last_active"] = max(agg["last_active"], float(row.last_active or 0))
+        # A read-only handle (foreign-profile RPC) must not attempt the persistence write: it would
+        # raise and be swallowed here, silently dropping the backfill. That profile's own gateway
+        # backfills on its own refreshes.
+        if backfill and persistence is not None and not persistence.read_only:
+            try:
+                persistence.sessions.backfill_repo_roots(cwd_to_root)
+            except Exception:
+                logger.debug("failed to backfill repo roots", exc_info=True)
     if include_cached:
         # `last_seen` is scan time, not user activity — never fold it into `last_active`.
         try:
             from hermes_cli import projects_db as pdb
             with (contextlib.nullcontext(conn) if conn is not None else pdb.connect_closing()) as c:
                 for entry in pdb.list_discovered_repos(c):
-                    root = _canonical_workspace_path(str(entry.get("root") or ""))
+                    root = str(entry.get("root") or "")
                     if root and not _is_repo_junk(root):
                         agg = _agg(root)
                         if entry.get("label"):
@@ -389,136 +323,110 @@ def _discover_repos_payload(
     return out
 
 
-# Not user conversations; subagent/compression children are dropped by include_children=False.
-_PROJECT_TREE_EXCLUDED_SOURCES = ["cron", "kanban", "oneshot"]
+# Only interactive local user-chat sources belong in the Projects tree (Home + repo folders).
+# Messaging-platform rows have their own Messaging sidebar section, and an explicit allowlist
+# (rather than a denylist) keeps automated probes, test harnesses, and ad-hoc ``--source <label>``
+# runs (e.g. ``askeve-review-probe``, ``test``, ``scratch``, ``tool``, ``subagent``) from
+# flooding Home when unarchived.
 
 
-def _explicit_interactive_sources(automated: AutomatedSourcePolicy | None) -> set[str]:
-    return {
-        str(s).strip().lower()
-        for s in (getattr(automated, "interactive", ()) or ())
-        if str(s).strip()
-    }
-
-
-def _project_tree_excluded_sources(automated: AutomatedSourcePolicy | None = None) -> list[str]:
-    """The built-in exclusions plus synthetic probe/test/tool sources (unless explicitly
-    opted into ``sessions.interactive_sources``) and this store's ``sessions.sidebar_exclude_sources`` [daveey].
-    Read under the caller's home scope, so the all-profiles tree applies each profile's own list."""
-    from hermes_cli.session_listing import DEFAULT_SYNTHETIC_SIDEBAR_SOURCES, sidebar_excluded_sources
-    from hermes_constants import get_hermes_home
-    if automated is None:
-        automated = _project_tree_automated_sources()
-    explicit = _explicit_interactive_sources(automated)
-    base = [
-        *_PROJECT_TREE_EXCLUDED_SOURCES,
-        *(s for s in DEFAULT_SYNTHETIC_SIDEBAR_SOURCES
-          if s not in _PROJECT_TREE_EXCLUDED_SOURCES and s not in explicit),
-    ]
-    extra = sidebar_excluded_sources(get_hermes_home())
-    return base + [s for s in extra if s not in base]
-
-
-def _project_tree_automated_sources() -> AutomatedSourcePolicy:
-    """This store's ``sessions.automated_sources`` [daveey] (and ``interactive_sources``), read under the caller's home scope
-    like ``_project_tree_excluded_sources`` (the all-profiles tree applies each profile's own)."""
+def _project_tree_automated_sources():
+    """This store's ``sessions.automated_sources`` (and ``interactive_sources``), read under
+    the caller's home scope (the all-profiles tree applies each profile's own)."""
     from hermes_cli.session_listing import automated_session_sources
     from hermes_constants import get_hermes_home
+
     return automated_session_sources(get_hermes_home())
 
 
-def _project_tree_row(r: dict, automated_sources: list[str] | None = None) -> dict:
-    """Project a SessionDB row to the minimal shape the sidebar renders (grouping fields +
-    what ``SidebarSessionRow`` reads), minus the heavy columns. ``automated`` [daveey] marks
-    bot/test traffic per ``sessions.automated_sources`` / ``interactive_sources`` (the sidebar hides it by default)."""
-    from hermes_cli.session_listing import is_automated_source
-    row = {k: r.get(k) for k in (
-        "id", "_lineage_root_id", "_lineage_ids", "parent_session_id",
-        "_reset_from", "_branched_from", "title", "preview")}
-    row.update(
-        started_at=r.get("started_at") or 0, ended_at=r.get("ended_at"),
-        last_active=r.get("last_active") or r.get("started_at") or 0,
-        source=r.get("source"), archived=bool(r.get("archived")),
-        **{k: r.get(k) or 0 for k in (
-            "message_count", "tool_call_count", "input_tokens", "output_tokens")},
-        **{k: r.get(k) for k in ("actual_cost_usd", "estimated_cost_usd", "model")},
-        is_active=False, **{k: r.get(k) for k in ("cwd", "git_branch", "git_repo_root")},
-        automated=is_automated_source(r.get("source"), automated_sources or [], created_source=r.get("created_source")),
-        # [daveey] The stored outcome + mute, as list_sessions_rich stamped them on the list rows. Without them a
-        # tree row painted green from idleness while the list row painted amber (`unresolved`), and the sidebar
-        # stripe flapped done<->attention on every refresh depending on which source wrote last.
-        outcome=r.get("outcome"), muted=bool(r.get("muted")),
-        is_internal_child=bool(r.get("is_internal_child")))
-    return row
+def _explicit_interactive_sources(automated) -> frozenset[str]:
+    from hermes_cli.session_listing import AutomatedSourcePolicy
+
+    if isinstance(automated, AutomatedSourcePolicy):
+        return automated.interactive
+    return frozenset()
 
 
 def _annotate_tree_activity(sessions: list[dict]) -> list[dict]:
-    """[daveey] Stamp the same activity fields the session lists carry (``kanban_active`` /
-    ``kanban_blocked``, ``goal_active``, ``cron_active``, ``background_active``, ``turn_live``, ``review_wait``) on tree rows.
-    In project mode an older session's ONLY loaded row is this one (it's past the recents
-    page), so without them the sidebar painted it done (green) while its /goal, cards or
-    background jobs were still in flight. ``build_tree`` passes these dicts through by
-    reference, so previews and hydrated lanes both carry the stamps. Never raises."""
+    """Stamp Aurora kanban activity fields on tree rows when Aurora kanban is active."""
     try:
-        from hermes_cli.cron_session_activity import annotate_cron_activity
-        from hermes_cli.goal_session_activity import annotate_goal_activity
-        from hermes_cli.kanban_session_activity import annotate_kanban_activity
-        from hermes_cli.process_session_activity import annotate_background_activity
-        from hermes_cli.review_session_activity import annotate_review_wait
-        from hermes_cli.subagent_session_activity import annotate_subagent_activity
-        from hermes_cli.turn_session_activity import annotate_turn_activity
-        annotate_subagent_activity(sessions)
-        annotate_review_wait(annotate_turn_activity(annotate_background_activity(annotate_cron_activity(
-            annotate_goal_activity(annotate_kanban_activity(sessions, display=True))))))
-    except Exception:  # the tree must render without them
-        pass
+        from hermes_cli import aurora_kanban
+
+        if aurora_kanban.is_aurora_kanban_enabled():
+            aurora_kanban.annotate_kanban_activity_aurora(sessions)
+    except Exception:  # health: allow BLE001 -- the tree must render even if activity annotation fails
+        logger.debug("failed to annotate project tree activity", exc_info=True)
     return sessions
 
 
-def project_tree_rows_key(session_limit: int) -> tuple:
-    """[daveey] Everything besides ``state.db`` that ``project_tree_rows`` reads (this store's config), so a caller
-    can keep its answer keyed on the store's commits plus this. Read under the caller's home scope."""
-    from hermes_cli.session_listing import automated_policy_key
+def _project_tree_row(entry, automated_sources=None) -> dict:
+    """Project a session listing entry to the minimal shape the sidebar renders (grouping fields +
+    what ``SidebarSessionRow`` reads), minus the heavy columns."""
+    from hermes_cli.session_listing import is_automated_source
+    from persistence.conversation.sessions import SessionLineageKind
 
-    automated = _project_tree_automated_sources()
-    # automated_policy_key, not tuple(policy): the policy's ``.interactive`` (interactive_sources) is not a list item.
-    return ("project_tree_rows", session_limit, tuple(_project_tree_excluded_sources(automated)),
-            automated_policy_key(automated))
-
-
-def project_tree_rows(db, session_limit: int) -> list[dict]:
-    """[daveey] The tree's session rows before activity annotation: a pure projection of ``db`` and
-    ``project_tree_rows_key``. Fresh dicts the caller may stamp."""
-    from hermes_cli.session_listing import is_synthetic_sidebar_source
-
-    automated = _project_tree_automated_sources()
-    explicit = _explicit_interactive_sources(automated)
-    # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
-    rows = db.list_sessions_rich(
-        limit=session_limit, offset=0, order_by_last_active=True, min_message_count=1,
-        include_children=False, exclude_sources=_project_tree_excluded_sources(automated),
-        include_archived=False, compact_rows=True)
-    return [
-        _project_tree_row(r, automated)
-        for r in rows
-        if not is_synthetic_sidebar_source(r.get("source"))
-        or str(r.get("source") or "").strip().lower() in explicit
-    ]
+    s = entry.session
+    return {
+        "id": s.session_id, "_lineage_root_id": entry.lineage_root_id,
+        "_lineage_ids": list(entry.lineage_ids) or None,
+        "parent_session_id": s.parent_session_id, "_reset_from": s.reset_from, "_branched_from": s.branched_from,
+        "title": s.title, "preview": entry.preview,
+        "started_at": s.started_at or 0, "ended_at": s.ended_at, "last_active": entry.last_active or s.started_at or 0,
+        "source": s.source, "archived": bool(s.archived),
+        "message_count": s.message_count or 0, "tool_call_count": s.tool_call_count or 0,
+        "input_tokens": s.input_tokens or 0, "output_tokens": s.output_tokens or 0,
+        "actual_cost_usd": s.actual_cost_usd, "estimated_cost_usd": s.estimated_cost_usd, "model": s.model,
+        "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root,
+        "automated": is_automated_source(
+            s.source, automated_sources or [], created_source=s.created_source,
+        ),
+        "outcome": entry.outcome,
+        "muted": bool(entry.muted),
+        "is_internal_child": bool(s.source == "subagent" or s.lineage_kind is SessionLineageKind.DELEGATE),
+    }
 
 
 def _project_tree_inputs(
-    db, session_limit: int, *, include_discovered: bool, rows: list[dict] | None = None
+    persistence, session_limit: int, *, include_discovered: bool
 ) -> tuple[list[dict], list[dict], list[dict], str | None]:
     """Gather (sessions, projects, discovered_repos, active_id) for build_tree.
     ``include_discovered`` is the zero-session-repo overview tier; drill-in skips it (and
-    the distinct-cwd scan + git probes) on that per-turn path. ``rows`` [daveey]: this store's
-    ``project_tree_rows`` when the caller already holds them (then ``db`` is only read for discovery)."""
-    if rows is None:
-        # [daveey] Kept until the store commits, like the all-profiles HTTP tree (tui_gateway/project_tree_scan.py).
-        from tui_gateway import project_tree_scan
-        rows = project_tree_scan.read(db, project_tree_rows_key(session_limit),
-                                      lambda: project_tree_rows(db, session_limit))
-    sessions = _annotate_tree_activity(rows)
+    the distinct-cwd scan + git probes) on that per-turn path."""
+    # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
+    from hermes_cli.session_listing import (
+        is_synthetic_sidebar_source,
+        sidebar_excluded_sources,
+        sidebar_recents_sources,
+    )
+    from hermes_constants import get_hermes_home
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+
+    automated = _project_tree_automated_sources()
+    explicit = _explicit_interactive_sources(automated)
+    allowed_sources = tuple(
+        src for src in sidebar_recents_sources(automated, include_subagents=False)
+        if not is_synthetic_sidebar_source(src) or src in explicit
+    ) or _PROJECT_TREE_SOURCES
+    excluded_sources = tuple(sidebar_excluded_sources(get_hermes_home()))
+    rows = persistence.sessions.list_sessions(
+        SessionQuery(
+            order=SessionOrder.LAST_ACTIVE,
+            min_message_count=1,
+            include_children=False,
+            sources=allowed_sources,
+            exclude_sources=excluded_sources,
+            include_archived=False,
+        ),
+        SessionWindow(limit=session_limit, offset=0),
+        compact_rows=True,
+    )
+    sessions = [
+        _project_tree_row(r, automated)
+        for r in rows
+        if not is_synthetic_sidebar_source(r.session.source)
+        or str(r.session.source or "").strip().lower() in explicit
+    ]
+    sessions = _annotate_tree_activity(sessions)
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
     from hermes_cli import projects_db as pdb
@@ -534,7 +442,7 @@ def _project_tree_inputs(
         discovered = []
         if include_discovered:
             discovered = _discover_repos_payload(
-                db, conn=conn, backfill=False, include_cached=policy["enabled"])
+                None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
     return sessions, projects, discovered, active_id
 
 
@@ -550,51 +458,24 @@ def _dir_exists_cached(path: str) -> bool:
     return hit
 
 
-def _project_tree_from_inputs(
-    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool, builder,
-    rows: list[dict] | None = None,
+def _build_project_tree(
+    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool, persistence=None
 ) -> tuple[dict, str | None]:
-    """Gather normalized inputs once for canonical rendering or detached capture."""
+    """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
+    from tui_gateway import project_tree
     _DIR_EXISTS_CACHE.clear()
-    sessions, projects, discovered, active_id = _project_tree_inputs(
-        db, session_limit, include_discovered=include_discovered, rows=rows)
-    # Normalize copies, not persisted rows: aliases must share ownership and lane identities.
-    def paths(row: dict, *keys: str) -> dict:
-        return {**row, **{k: _canonical_workspace_path(str(row.get(k) or "")) for k in keys}}
-    sessions = [paths(s, "cwd", "git_repo_root") for s in sessions]
-    projects = [{**p, "folders": [paths(f, "path") for f in p.get("folders") or []]}
-                for p in projects]
-    discovered = [paths(r, "root") for r in discovered]
-
-    def resolve(path: str):
-        info = git_probe.resolve(path)
-        return paths(info, "repo_root", "worktree_root") if info else None
+    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
+        sessions, projects, discovered, active_id = _project_tree_inputs(
+            persistence, session_limit, include_discovered=include_discovered)
     # build_tree also resolves declared project folders and discovered roots — warm them too.
     git_probe.warm_roots(
         [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
         + [str(r.get("root") or "") for r in discovered])
-    tree = builder(
-        projects, sessions, discovered, resolve, preview_limit=preview_limit,
+    tree = project_tree.build_tree(
+        projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
         hydrate=hydrate, is_junk_root=_is_repo_junk, is_junk_cwd=_is_session_cwd_junk,
         exists=_dir_exists_cached)
     return tree, active_id
-
-
-def _build_project_tree(db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool,
-                        rows: list[dict] | None = None):
-    """Legacy builder; keep the direct caller contract and one canonical render. ``rows``: see
-    ``_project_tree_inputs``."""
-    from tui_gateway import project_tree
-    return _project_tree_from_inputs(db, preview_limit=preview_limit, hydrate=hydrate,
-        session_limit=session_limit, include_discovered=include_discovered, builder=project_tree.build_tree,
-        rows=rows)
-
-
-def _capture_project_tree(db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool):
-    """Owner-worker capture using exactly the legacy normalization/probe closure."""
-    from tui_gateway import project_tree_capture
-    return _project_tree_from_inputs(db, preview_limit=preview_limit, hydrate=hydrate,
-        session_limit=session_limit, include_discovered=include_discovered, builder=project_tree_capture.capture)
 
 
 def register(server) -> None:

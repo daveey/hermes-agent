@@ -3,8 +3,8 @@
 These tests target the transaction boundary (BEGIN IMMEDIATE / COMMIT) only.
 On unmodified main write_txn has no application-level retry, so the
 "transient BUSY is absorbed" and "persistent BUSY is bounded" cases fail until
-the fix lands. No disk DB is touched: a fake connection records and replays
-scripted boundary outcomes. Schema queries use an isolated in-memory SQLite DB.
+the fix lands. No real DB is touched: a fake connection records and replays
+scripted boundary outcomes.
 """
 
 import sqlite3
@@ -22,10 +22,9 @@ class _FakeConn:
     order. An outcome is either an Exception (raised) or None (success).
     """
 
-    def __init__(self, script, schema):
+    def __init__(self, script):
         self._script = {k: list(v) for k, v in script.items()}
         self.calls = []
-        self._schema = schema
 
     def execute(self, sql, *args):
         self.calls.append(sql)
@@ -35,10 +34,6 @@ class _FakeConn:
             outcome = outcomes.pop(0)
             if isinstance(outcome, Exception):
                 raise outcome
-        # Real empty SQLite answers schema reads; only boundary outcomes are fake.
-        # Returning None here breaks the DB-API cursor contract before retry proof.
-        if key in {"SELECT", "PRAGMA"}:
-            return self._schema.execute(sql, *args)
 
     def count(self, prefix):
         prefix = prefix.upper()
@@ -59,20 +54,11 @@ def _no_file_check(monkeypatch):
     monkeypatch.setattr(kbc, "_check_file_length_invariant", lambda conn: None)
 
 
-@pytest.fixture
-def schema():
-    conn = sqlite3.connect(':memory:')
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-def test_retry_sleep_respects_floor(monkeypatch, schema):
+def test_retry_sleep_respects_floor(monkeypatch):
     # The jitter has a floor so a retry can't busy-spin back into the collision.
     slept = []
     monkeypatch.setattr(kb.time, "sleep", lambda s: slept.append(s))
-    conn = _FakeConn({"BEGIN": [_busy(), _busy(), None]}, schema)
+    conn = _FakeConn({"BEGIN": [_busy(), _busy(), None]})
     with kb.write_txn(conn):
         pass
     assert slept
@@ -80,18 +66,18 @@ def test_retry_sleep_respects_floor(monkeypatch, schema):
     assert all(s <= kbc._BUSY_RETRY_MAX_S for s in slept)
 
 
-def test_transient_busy_at_begin_is_absorbed(schema):
-    conn = _FakeConn({"BEGIN": [_busy(), None]}, schema)
+def test_transient_busy_at_begin_is_absorbed():
+    conn = _FakeConn({"BEGIN": [_busy(), None]})
     with kb.write_txn(conn):
         pass
     assert conn.count("BEGIN") == 2
     assert conn.count("COMMIT") == 1
 
 
-def test_persistent_busy_at_commit_rolls_back(schema):
+def test_persistent_busy_at_commit_rolls_back():
     # Exhausted COMMIT leaves the txn open; write_txn must ROLLBACK before
     # re-raising so the connection isn't poisoned for the next transaction.
-    conn = _FakeConn({"COMMIT": [_busy()] * 50}, schema)
+    conn = _FakeConn({"COMMIT": [_busy()] * 50})
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         with kb.write_txn(conn):
             pass

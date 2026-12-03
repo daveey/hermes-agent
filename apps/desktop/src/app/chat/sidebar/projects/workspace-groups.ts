@@ -1,7 +1,6 @@
 import type { HermesGitBranch, HermesGitWorktree } from '@/global'
 import type { ProjectInfo, SessionInfo } from '@/hermes'
 import { normalize } from '@/lib/text'
-import type { SessionRank } from '@/store/sidebar-sort'
 
 import { rankSessions } from '../order'
 
@@ -80,16 +79,9 @@ export interface SidebarProjectTree {
   lastActive?: number
   // Up to N most-recent sessions for the overview preview (set by `projects.tree`).
   previewSessions?: SessionInfo[]
-  /** Display-only loaded filter matches: render all, never hydrate stale expanded rows. */
-  filteredOverview?: boolean
   // Every session id the backend assigned to this project — the authoritative
   // owner set the live overlay keys on (complete, unlike `previewSessions`).
   sessionIds?: string[]
-  /** Complete membership, including sessions outside the overview preview. */
-  sessionMembership?: { id: string; profile: string; connection_id?: string }[]
-  // [daveey] Another gateway's declared project (projects.db row there): it can be renamed / themed from
-  // here as a hub shared field, even while that gateway sleeps. `id` is its id on the owner.
-  remoteProject?: { connectionId: string; id: string }
 }
 
 /** Path split into segments, ignoring trailing slashes and mixed separators. */
@@ -446,9 +438,9 @@ export function liveSessionProjectId(
   explicitProjects: ProjectInfo[],
   owners: ReadonlyMap<string, string> = NO_OWNERS
 ): null | string {
-  const owner = ownerOf(owners, session)
+  const owner = owners.get(session.id)
 
-  if (owner) {
+  if (owner && owner !== NO_PROJECT_ID) {
     return owner
   }
 
@@ -499,170 +491,18 @@ export function liveSessionProjectId(
   return repoRoot
 }
 
-/**
- * What the full (unfiltered) tree already knows, for placing rows the backend
- * hasn't assigned yet: every node id, plus each folder a node's lanes would
- * file a live row under (repo roots and non-root lane paths). Build it once
- * per tree with {@link knownProjectsOf}.
- */
-export interface KnownProjects {
-  ids: ReadonlySet<string>
-  roots: readonly { path: string; projectId: string }[]
-}
-
-export function knownProjectsOf(tree: readonly SidebarProjectTree[]): KnownProjects {
-  const roots: { path: string; projectId: string }[] = []
-
-  for (const project of tree) {
-    if (project.isNoProject) {
-      continue
-    }
-
-    for (const repo of project.repos) {
-      const repoPath = normalizePath(repo.path)
-
-      if (repoPath) {
-        roots.push({ path: repoPath, projectId: project.id })
-      }
-
-      // A linked worktree lane can sit outside its repo root; the live lane
-      // overlay joins rows to it by its own path, so placement must too.
-      for (const group of repo.groups) {
-        const lanePath = normalizePath(group.path)
-
-        if (lanePath && pathKey(lanePath) !== pathKey(repoPath)) {
-          roots.push({ path: lanePath, projectId: project.id })
-        }
-      }
-    }
-  }
-
-  return { ids: new Set(tree.map(project => project.id)), roots }
-}
-
-/** The known project whose deepest folder holds this row's cwd, if any. */
-function knownClaimant(known: KnownProjects, session: SessionInfo): null | string {
-  const cwd = (session.cwd || '').trim()
-  let claimant: null | string = null
-  let bestLen = -1
-
-  if (!cwd) {
-    return null
-  }
-
-  for (const root of known.roots) {
-    const len = segments(root.path).length
-
-    if (len > bestLen && isPathUnder(root.path, cwd)) {
-      bestLen = len
-      claimant = root.projectId
-    }
-  }
-
-  return claimant
-}
-
-/** Visible placement: authoritative owner, inferred project, then provisional Home. */
+/** The lane a row files under: Home when the backend filed it there or it is
+ *  detached (cwd-less), else its live project. */
 export function sessionBucketId(
   session: SessionInfo,
   explicitProjects: ProjectInfo[],
-  owners: ReadonlyMap<string, string> = NO_OWNERS,
-  known?: KnownProjects
+  owners: ReadonlyMap<string, string> = NO_OWNERS
 ): null | string {
-  // The backend filed it in Home (the bare home dir, a deleted workspace): its
-  // cwd alone would make it a phantom project named after that folder (#139909).
   if (ownerOf(owners, session) === NO_PROJECT_ID) {
     return NO_PROJECT_ID
   }
 
-  const projectId = liveSessionProjectId(session, explicitProjects, owners)
-
-  // Only a guess (no owner, no named project) that names no known node needs
-  // more: such a row has no lane to render in yet.
-  if (
-    !projectId ||
-    !known ||
-    known.ids.has(projectId) ||
-    ownerOf(owners, session) ||
-    explicitProjects.some(project => !project.archived && project.id === projectId)
-  ) {
-    return projectId ?? (isDetachedSession(session) ? NO_PROJECT_ID : null)
-  }
-
-  // Inside a folder the tree already knows (a repo subfolder, an unprobed
-  // in-tree worktree, a sibling worktree lane): that project's lanes take the
-  // row, so every other surface files it there too.
-  const claimant = knownClaimant(known, session)
-
-  if (claimant) {
-    return claimant
-  }
-
-  // A cwd alone is not proof of a project (notably a CLI started in the
-  // user's home). Keep that row visible in Home until the tree resolves it;
-  // git evidence or a worktree path still waits for the backend's probe.
-  if (session.git_repo_root?.trim() || /(?:^|[/\\])\.worktrees(?:[/\\]|$)/.test(session.cwd ?? '')) {
-    return projectId
-  }
-
-  return NO_PROJECT_ID
-}
-
-/**
- * The tree with a Home node for rows only Home can show. The backend emits
- * Home only once a persisted row lands there, so a brand-new chat in an
- * unclaimed folder (or with no folder) has no node to render under until the
- * next snapshot. Synthesize one — from the same placement the previews,
- * filter and lanes use, before any filtering — so it shows at once. A tree
- * that already has Home, or has nothing yet (still loading, or no projects:
- * the flat list shows the rows), is returned as-is. Never authoritative: the
- * owner map is built from the backend tree, not from this.
- */
-export function withProvisionalHome(
-  tree: SidebarProjectTree[],
-  live: readonly SessionInfo[],
-  explicitProjects: ProjectInfo[],
-  {
-    owners = NO_OWNERS,
-    known = knownProjectsOf(tree),
-    removed = NO_REMOVED,
-    label = 'Home'
-  }: { owners?: ReadonlyMap<string, string>; known?: KnownProjects; removed?: ReadonlySet<string>; label?: string } = {}
-): SidebarProjectTree[] {
-  if (!tree.length || tree.some(project => project.isNoProject)) {
-    return tree
-  }
-
-  const rows = uniqueConversations(
-    live.filter(
-      session => !removed.has(session.id) && sessionBucketId(session, explicitProjects, owners, known) === NO_PROJECT_ID
-    )
-  ).sort((a, b) => sessionRecency(b) - sessionRecency(a))
-
-  if (!rows.length) {
-    return tree
-  }
-
-  const home: SidebarProjectTree = {
-    id: NO_PROJECT_ID,
-    isNoProject: true,
-    label,
-    lastActive: sessionRecency(rows[0]),
-    path: null,
-    previewSessions: rows,
-    repos: [
-      {
-        groups: [{ id: NO_PROJECT_ID, label, path: null, sessions: rows }],
-        id: NO_PROJECT_ID,
-        label,
-        path: null,
-        sessionCount: rows.length
-      }
-    ],
-    sessionCount: rows.length
-  }
-
-  return [home, ...tree]
+  return liveSessionProjectId(session, explicitProjects, owners) ?? (isDetachedSession(session) ? NO_PROJECT_ID : null)
 }
 
 /**
@@ -675,14 +515,13 @@ export function sessionMatchesProjectFilter(
   session: SessionInfo,
   filter: readonly string[],
   explicitProjects: ProjectInfo[],
-  owners: ReadonlyMap<string, string> = NO_OWNERS,
-  known?: KnownProjects
+  owners: ReadonlyMap<string, string> = NO_OWNERS
 ): boolean {
   if (!filter.length) {
     return true
   }
 
-  const id = sessionBucketId(session, explicitProjects, owners, known)
+  const id = sessionBucketId(session, explicitProjects, owners)
 
   return id !== null && filter.includes(id)
 }
@@ -985,20 +824,20 @@ export function overlayRepoLanes(
 }
 
 /**
- * Home's overlay uses the same visible placement as previews and filters.
- * Upsert its live sessions into the single lane — a brand-new project-less chat
- * shows the instant it's created, matching the flat Recents list, and a chat the
- * backend put in Home despite its cwd (the bare home dir, a deleted workspace)
- * shows even though the unhydrated tree carries only its id (#139909). A chat the
- * authoritative owner map gives to a named project stays out, even while its
- * live copy is briefly detached (else it lists in both places).
+ * Home's overlay: a plain upsert into its single lane of the live sessions
+ * that are detached or that the owner map already files in Home — a brand-new
+ * project-less chat shows the instant it's created, and a chat the backend put
+ * in Home despite its cwd (the bare home dir, a deleted workspace) shows even
+ * though the unhydrated tree carries only its id (#139909). A chat the owner
+ * map gives to a named project stays out, even while its live copy is briefly
+ * detached (else it lists in both places).
  */
 function overlayHomeLane(
   project: SidebarProjectTree,
   live: SessionInfo[],
   removed: ReadonlySet<string>,
   owners: ReadonlyMap<string, string>,
-  { explicitProjects = [], known, ownerKey }: LivePlacementContext
+  ownerKey?: SessionOwnerKey
 ): SidebarProjectTree {
   const ownedElsewhere = (session: SessionInfo): boolean => {
     const owner = ownerOf(owners, session)
@@ -1009,17 +848,17 @@ function overlayHomeLane(
   const belongs = (session: SessionInfo): boolean => !removed.has(session.id) && !ownedElsewhere(session)
   const lane = project.repos[0]?.groups[0]
 
-  const homeRows = live.filter(
-    session => sessionBucketId(session, explicitProjects, owners, known) === NO_PROJECT_ID && belongs(session)
-  )
+  const homed = (session: SessionInfo): boolean =>
+    isDetachedSession(session) || ownerOf(owners, session) === NO_PROJECT_ID
 
+  const arrivals = live.filter(session => homed(session) && belongs(session))
   const kept = (lane?.sessions ?? []).filter(belongs)
 
-  if (!homeRows.length && kept.length === (lane?.sessions.length ?? 0)) {
+  if (!arrivals.length && kept.length === (lane?.sessions.length ?? 0)) {
     return project
   }
 
-  const sessions = homeRows.reduce((rows, session) => upsertSession(rows, session, ownerKey), kept)
+  const sessions = arrivals.reduce((rows, session) => upsertSession(rows, session, ownerKey), kept)
   const nextLane = { id: NO_PROJECT_ID, label: project.label, path: null, sessions }
 
   return {
@@ -1088,31 +927,16 @@ export function excludeProjectSessions(
   }
 }
 
-interface LivePlacementContext {
-  explicitProjects?: ProjectInfo[]
-  known?: KnownProjects
-  /** Scopes conversation identity per owning gateway/profile, so equal ids from two owners never merge. */
-  ownerKey?: SessionOwnerKey
-}
-
 /** Project-level overlay: {@link overlayRepoLanes} across every repo subtree. */
 export function overlayLiveLanes(
   project: SidebarProjectTree,
   live: SessionInfo[],
   removed: ReadonlySet<string> = NO_REMOVED,
   authoritativeOwners: ReadonlyMap<string, string> = NO_OWNERS,
-  placement: LivePlacementContext = {}
+  ownerKey?: SessionOwnerKey
 ): SidebarProjectTree {
-  // The overview owner can refresh before an entered project's full lanes.
-  // Remove stale rows there too, not just from the incoming live candidates.
-  project = excludeProjectSessions(project, session => {
-    const owner = ownerOf(authoritativeOwners, session)
-
-    return Boolean(owner) && owner !== project.id
-  })
-
   if (project.isNoProject) {
-    return overlayHomeLane(project, live, removed, authoritativeOwners, placement)
+    return overlayHomeLane(project, live, removed, authoritativeOwners, ownerKey)
   }
 
   let changed = false
@@ -1163,13 +987,10 @@ export function reconcileEnteredProjectSessions(
 }
 
 interface PreviewOverlayOptions {
-  bucketId?: (session: SessionInfo) => null | string
-  owners?: ReadonlyMap<string, string>
-  known?: KnownProjects
   ownerKey?: SessionOwnerKey
   removed?: ReadonlySet<string>
-  /** The active sort key; recency when absent. */
-  rank?: null | SessionRank
+  /** The active sort key as an id order; recency when empty. */
+  rankIds?: string[]
 }
 
 /** Merge live sessions into per-project overview previews, keyed by project id. */
@@ -1178,23 +999,17 @@ export function overlayLivePreviews(
   live: SessionInfo[],
   explicitProjects: ProjectInfo[],
   limit: number,
-  {
-    bucketId,
-    ownerKey,
-    removed = NO_REMOVED,
-    rank,
-    owners = projectOwnerBySessionId(projects),
-    known = knownProjectsOf(projects)
-  }: PreviewOverlayOptions = {}
+  { ownerKey, removed = NO_REMOVED, rankIds }: PreviewOverlayOptions = {}
 ): Record<string, SessionInfo[]> {
   const byProject = new Map<string, SessionInfo[]>()
+  const authoritativeOwners = projectOwnerBySessionId(projects)
 
   for (const session of live) {
     if (removed.has(session.id)) {
       continue
     }
 
-    const projectId = bucketId ? bucketId(session) : sessionBucketId(session, explicitProjects, owners, known)
+    const projectId = ownerOf(authoritativeOwners, session) ?? sessionBucketId(session, explicitProjects)
 
     if (!projectId) {
       continue
@@ -1209,16 +1024,9 @@ export function overlayLivePreviews(
 
   for (const node of projects) {
     const liveRows = byProject.get(node.id) ?? []
+    const base = (node.previewSessions ?? []).filter(session => !removed.has(session.id))
 
-    const base = (node.previewSessions ?? []).filter(session => {
-      const owner = ownerOf(owners, session)
-
-      return !removed.has(session.id) && (!owner || owner === node.id)
-    })
-
-    // Emit [] when eviction empties a snapshot preview: undefined would make
-    // the overview fall back to those stale rows.
-    if (!liveRows.length && !node.previewSessions?.length) {
+    if (!liveRows.length && !base.length) {
       continue
     }
 
@@ -1228,7 +1036,7 @@ export function overlayLivePreviews(
       (a, b) => sessionRecency(b) - sessionRecency(a)
     )
 
-    out[node.id] = rankSessions(pool, rank).slice(0, limit)
+    out[node.id] = rankSessions(pool, rankIds).slice(0, limit)
   }
 
   return out

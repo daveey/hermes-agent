@@ -28,7 +28,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 SESSION = "20260918_033413_0665eb"      # the originating (Relay/web-UI) session id
 WORKER_SESSION = "20260918_034333_945a5a"  # the dispatcher-spawned worker's own session
@@ -113,11 +114,8 @@ def served(tmp_path, monkeypatch):
 
 
 def _own_session(home: Path, session_id: str, profile_name: str) -> None:
-    db = SessionDB(home / "state.db")
-    try:
-        db.create_session(session_id, source="webui", profile_name=profile_name)
-    finally:
-        db.close()
+    with open_persistence(profile_scope(home=home)) as store:
+        seed_session(store, session_id, "webui", profile_name=profile_name)
 
 
 def _make_runner(*, adapter=None, routes=None, builder_adapters=None):
@@ -152,7 +150,6 @@ def _unseen(task, chat_id=SESSION):
 
 
 async def _run_one_notifier_tick(monkeypatch, runner):
-    monkeypatch.setenv("HERMES_FACTS_GATEWAY", "0")  # explicitly retain legacy cadence coverage
     real_sleep = asyncio.sleep
 
     async def fake_sleep(delay):
@@ -173,7 +170,7 @@ def _api_sub(chat_id=SESSION, profile="builder"):
 def test_served_profile_wake_runs_in_process_only_for_the_session_it_owns(served, monkeypatch):
     """Owned session → in-process wake in the owner's scope; everything else fails closed; the
     default profile keeps its HTTP self-post."""
-    aiohttp = pytest.importorskip("aiohttp", reason="API server wake transport requires aiohttp")
+    import aiohttp
 
     _own_session(served.builder, SESSION, "builder")
     _FakeHttpSession.calls = []
@@ -230,20 +227,16 @@ def test_served_profile_wake_runs_in_process_only_for_the_session_it_owns(served
 def test_internal_session_turn_targets_the_live_session_under_the_owner_profile(served, monkeypatch):
     """Adapter-level: the in-process turn binds the proven profile, adopts the compression tip,
     and never runs against a session the owner's store does not hold."""
-    pytest.importorskip("aiohttp", reason="API server error responses require aiohttp")
     from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
 
     parent, tip = "20260918_010000_parent", "20260918_020000_tip"
-    db = SessionDB(served.builder / "state.db")
-    try:
-        db.create_session(parent, source="webui", profile_name="builder")
-        db.append_message(parent, "user", "old turn")
-        db.end_session(parent, "compression")
-        db.create_session(tip, source="webui", profile_name="builder", parent_session_id=parent)
-        db.append_message(tip, "user", "live turn")
-        assert db.resolve_resume_session_id(parent) == tip, "fixture must produce a live tip"
-    finally:
-        db.close()
+    with open_persistence(profile_scope(home=served.builder)) as store:
+        seed_session(store, parent, "webui", profile_name="builder")
+        seed_messages(store, parent, {"role": "user", "content": "old turn"})
+        store.sessions.end(parent, "compression")
+        seed_session(store, tip, "webui", profile_name="builder", parent_session_id=parent)
+        seed_messages(store, tip, {"role": "user", "content": "live turn"})
+        assert store.lineage.resolve_resume_target(parent) == tip, "fixture must produce a live tip"
 
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     # A model_routes alias for the virtual model must apply to the wake turn as it does to the

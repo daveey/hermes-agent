@@ -260,15 +260,8 @@ def runs_all_completed(runs: list[dict]) -> bool:
     return bool(runs) and all(str(r.get("status", "")) == "completed" for r in runs)
 
 
-def validate_snapshot_run(run: dict) -> None:
-    """Do not turn a cancelled or indeterminate run into a clean snapshot."""
-    if run.get("status") == "completed" and run.get("conclusion") not in {"success", "failure"}:
-        raise RuntimeError(f"Run {run.get('id')} has incomplete conclusion: {run.get('conclusion')}")
-
-
 def collect_run_jobs(
     token: str, repo: str, run_id: str, watch_workflows: list[str] | None = None,
-    *, strict: bool = False,
 ) -> tuple[list[dict], bool]:
     """Collect all jobs in the CI run + any watched sibling runs.
 
@@ -285,8 +278,6 @@ def collect_run_jobs(
     """
     owner, repo_name = repo.split("/")
     run_info = _api_request(f"{API_BASE}/repos/{owner}/{repo_name}/actions/runs/{run_id}", token)
-    if strict:
-        validate_snapshot_run(run_info)
     head_sha = run_info.get("head_sha", "")
 
     # CI run jobs (includes every reusable-workflow job).
@@ -316,8 +307,6 @@ def collect_run_jobs(
     )
     relevant_runs = [run_info]
     for watched in select_watched_runs(sibling_runs, watch_workflows, exclude_run_id=run_id):
-        if strict:
-            validate_snapshot_run(watched)
         relevant_runs.append(watched)
         watched_jobs = _api_get_paginated(
             f"{API_BASE}/repos/{owner}/{repo_name}/actions/runs/{watched['id']}/jobs",
@@ -396,22 +385,6 @@ def _list_artifacts(token: str, repo: str, run_id: str) -> list[dict]:
     )
 
 
-# Socket timeouts of one ``_download_artifact`` attempt: the archive API hop, then the blob. A failed attempt can spend
-# both, so a retry budget must count them as well as its sleeps (PR #1699 review: the "~90 s" counted sleeps only).
-ARCHIVE_API_TIMEOUT_S = 30
-BLOB_TIMEOUT_S = 60
-DOWNLOAD_ATTEMPT_MAX_S = ARCHIVE_API_TIMEOUT_S + BLOB_TIMEOUT_S
-
-# Why the last ``_download_artifact`` call returned None ("" after a success). The strict snapshot error names it:
-# the targeted refresh for PR1661 (run 43279407344, 2026-11-12) logged only "download failed", with no cause.
-last_download_error = ""
-
-
-def _download_failed(why: str) -> None:
-    global last_download_error
-    last_download_error = why
-
-
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Redirect handler that never follows — used to capture the Location."""
 
@@ -427,12 +400,10 @@ def _download_artifact(
     Returns the path to ``review-status.json`` inside the extracted dir,
     or ``None`` if the download or extraction failed.
     """
-    global last_download_error
-    last_download_error = ""
     _owner, _repo_name = repo.split("/")
     archive_download_url = artifact.get("archive_download_url", "")
     if not archive_download_url:
-        return _download_failed("no archive_download_url")
+        return None
 
     # The archive_download_url is an API URL that 302s to a signed blob
     # URL. Hop 1 authenticates to the API; hop 2 follows the redirect
@@ -440,46 +411,43 @@ def _download_artifact(
     # carries both a SAS token and an Authorization header (401).
     opener = urllib.request.build_opener(_NoRedirectHandler)
     location = ""
-    why = "no redirect from the archive API"
     try:
         opener.open(urllib.request.Request(archive_download_url, headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "ci-live-comment",
-        }), timeout=ARCHIVE_API_TIMEOUT_S)
+        }), timeout=30)
     except urllib.error.HTTPError as e:
         location = e.headers.get("Location", "") if e.code == 302 else ""
-        why = f"archive API HTTP {e.code}"
-    except Exception as e:  # health: allow BLE001 -- retry boundary: any failure is recorded and retried by the caller
+    except Exception:
         location = ""
-        why = f"archive API {type(e).__name__}: {e}"[:200]
     if not location:
-        return _download_failed(why)
+        return None
 
     zip_path = dest_dir / f"{artifact['name']}.zip"
     try:
         # No auth headers here; further redirects are safe to follow.
         with urllib.request.urlopen(
             urllib.request.Request(location, headers={"User-Agent": "ci-live-comment"}),
-            timeout=BLOB_TIMEOUT_S,
+            timeout=60,
         ) as resp:
             zip_path.write_bytes(resp.read())
-    except Exception as e:  # health: allow BLE001 -- retry boundary: any failure is recorded and retried by the caller
-        return _download_failed(f"blob download {type(e).__name__}: {e}"[:200])
+    except Exception:
+        return None
 
     extract_dir = dest_dir / artifact["name"]
     extract_dir.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(zip_path) as zf:
             if any(".." in name or name.startswith("/") for name in zf.namelist()):
-                return _download_failed("unsafe path in archive")
+                return None
             zf.extractall(extract_dir)
-    except Exception as e:  # health: allow BLE001 -- retry boundary: any failure is recorded and retried by the caller
-        return _download_failed(f"unzip {type(e).__name__}: {e}"[:200])
+    except Exception:
+        return None
 
     status_file = extract_dir / "review-status.json"
-    return status_file if status_file.exists() else _download_failed("no review-status.json in archive")
+    return status_file if status_file.exists() else None
 
 
 def _parse_status_file(status_file: Path) -> list[dict]:
@@ -496,9 +464,7 @@ def _parse_status_file(status_file: Path) -> list[dict]:
 
 
 def fetch_all_review_statuses(
-    token: str, repo: str, run_id: str, *, strict: bool = False,
-    retry_delays: tuple[float, ...] = (), sleep=time.sleep,
-    deadline: float | None = None, clock=time.monotonic,
+    token: str, repo: str, run_id: str,
 ) -> list[dict]:
     """Fetch and merge all review-status artifacts from the run.
 
@@ -509,31 +475,14 @@ def fetch_all_review_statuses(
     status-producing job.
 
     Returns the merged list of ``{source, results: [...]}`` objects.
-    In strict snapshot mode, collection errors refuse publication instead of
-    erasing prior review sections. Artifacts not uploaded yet remain absent.
-
-    ``retry_delays``: a failed download is retried after each delay in turn (seconds; one budget shared by the whole
-    call, not per artifact), so one transient archive/blob error does not lose the snapshot. Why: the targeted
-    refresh for PR1661 (2026-11-12 18:24Z) failed once on an artifact uploaded 26 s earlier, and its "running on"
-    comment stood for 45 min.
-
-    ``deadline`` (a ``clock()`` value): no download attempt starts, and no retry waits, unless it can finish by then
-    counting DOWNLOAD_ATTEMPT_MAX_S per attempt, so the caller's wall-clock budget holds even when every attempt runs
-    into its timeouts. Strict mode raises once the budget is spent; otherwise the artifact is skipped.
+    Artifacts that don't exist yet or fail to parse are silently skipped.
     """
-    delays = list(retry_delays)
-
-    def fits(wait: float = 0.0) -> bool:
-        return deadline is None or clock() + wait + DOWNLOAD_ATTEMPT_MAX_S <= deadline
-
     all_statuses: list[dict] = []
     temp_base = Path(tempfile.gettempdir()) / "review-status-artifacts"
 
     try:
         artifacts = _list_artifacts(token, repo, run_id)
     except Exception:
-        if strict:
-            raise
         return all_statuses
 
     rs_artifacts = [
@@ -550,38 +499,10 @@ def fetch_all_review_statuses(
     run_dl_dir.mkdir(parents=True, exist_ok=True)
 
     for artifact in rs_artifacts:
-        if not fits():
-            if strict:
-                raise RuntimeError(f"review-status artifact {artifact.get('name', '?')} not downloaded: "
-                                   "retry budget spent")
-            continue
-        attempts = 1
         status_file = _download_artifact(token, repo, artifact, run_dl_dir)
-        budget_spent = False
-        while status_file is None and delays:
-            wait = delays.pop(0)
-            if not fits(wait):
-                budget_spent = True
-                break
-            print(f"  review-status artifact {artifact.get('name', '?')}: download failed "
-                  f"({last_download_error or 'unknown'}); retry in {wait:g}s", file=sys.stderr)
-            sleep(wait)
-            attempts += 1
-            status_file = _download_artifact(token, repo, artifact, run_dl_dir)
         if status_file is None:
-            if strict:
-                raise RuntimeError(
-                    f"review-status artifact download failed ({artifact.get('name', '?')}: "
-                    f"{last_download_error or 'unknown'}; {attempts} attempt(s)"
-                    + ("; retry budget spent)" if budget_spent else ")"))
             continue
-        if strict:
-            content = status_file.read_text(encoding="utf-8-sig").strip().removeprefix("review_status=")
-            statuses = json.loads(content)
-            if not isinstance(statuses, list) or not all(isinstance(s, dict) for s in statuses):
-                raise ValueError("invalid review-status artifact")
-        else:
-            statuses = _parse_status_file(status_file)
+        statuses = _parse_status_file(status_file)
         all_statuses.extend(statuses)
 
     # A re-run can leave several non-expired artifacts with the same name,

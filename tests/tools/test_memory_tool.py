@@ -276,12 +276,6 @@ class TestMemoryStoreReplace:
         store.add("memory", "x" * 380)  # 65 + 3 + 380 = 448 of 500
         full = store.add("memory", "y" * 54)  # 448 + 3 + 54 = 505
         assert "by 5 chars" in full["error"] and "free at least 5 chars" in full["error"]
-        # ...and how much to free so the NEXT save fits too: 505 - 450 (90% of 500) = 55.
-        assert "Free ~55 chars instead to leave 10% headroom" in full["error"]
-        over = store.apply_batch("memory", [{"action": "patch", "old_text": "manual approval",
-                                             "content": "manual approval, " + "z" * 60}])  # +62 -> 510
-        assert "free at least 10 chars" in over["error"] and "Free ~60 chars instead" in over["error"]
-        assert store.memory_entries[0].endswith("manual approval.")  # all-or-nothing: unchanged
         miss = store.apply_batch("memory", [{"action": "patch", "old_text": "Deploys via GitHub Actions to Fly",
                                              "content": "Deploys: Fly.io + canary."}])
         assert miss["closest_entries"] == ["Deploys go through GitHub Actions to Fly.io with manual approval."]
@@ -467,22 +461,6 @@ class TestMemoryStoreSnapshot:
         assert "MEMORY" in snapshot
         assert "loaded at start" in snapshot
         assert "added later" not in snapshot
-
-    def test_header_calls_out_free_chars_when_nearly_full(self, store):
-        """Stores lived at 97-99% (2,170/2,200): the header showed only a percentage, so every
-        save tried a bare add first, overflowed, and retried. Under 10% headroom the header now
-        names the free count and the same-batch rule; with room to spare it stays terse."""
-        store.add("memory", "x" * 200)
-        store.load_from_disk()
-        roomy = store.format_for_system_prompt("memory")
-        assert "[40% — 200/500 chars]\n" in roomy and "free" not in roomy
-
-        store.add("memory", "y" * 260)  # 200 + 3 + 260 = 463 of 500
-        store.load_from_disk()
-        tight = store.format_for_system_prompt("memory")
-        header = tight.splitlines()[1]
-        assert header.startswith("MEMORY (your personal notes) [92% — 463/500 chars]")
-        assert "only 37 chars free" in header and "SAME batch" in header
 
 
 # =========================================================================
@@ -1007,7 +985,7 @@ class TestBackgroundReviewDeleteGate:
         # Fail-closed: the standing rule is still on disk.
         assert "never create records without permission" in store._entries_for("memory")
         # The proposal itself landed in the pending store for the user to approve or discard.
-        from tools.write_approval import MEMORY, get_pending
+        from approval.write_approval import MEMORY, get_pending
         record = get_pending(MEMORY, result["pending_id"])
         assert record["payload"]["action"] == "remove"
         assert record["origin"] == "background_review"
@@ -1072,46 +1050,3 @@ class TestBackgroundReviewDeleteGate:
             reset_current_write_origin(token)
         assert result["success"] is True
         assert "rewritten by refine" in store._entries_for("memory")
-
-
-class TestUnattendedReviewAtCap:
-    """A review fork at the cap was told to "add removes to the same batch", but unattended
-    reviews only stage removes/patches. Every review save overflowed, then staged a proposal no
-    one approved (MEMORY.md/USER.md unchanged for days, 50 pending). Both the over-budget error
-    and the review prompt must say what actually works unattended, from live disk usage."""
-
-    def _fill(self, store):
-        for i in range(8):
-            assert store.add("memory", f"standing fact number {i:02d} " + "x" * 30)["success"] is True
-
-    def test_over_budget_add_in_review_names_the_staging_rule(self, store):
-        self._fill(store)
-        token = set_current_write_origin("background_review")
-        try:
-            result = json.loads(memory_tool(action="add", content="y" * 120, store=store))
-            batch = json.loads(memory_tool(operations=[{"action": "add", "content": "z" * 120}], store=store))
-        finally:
-            reset_current_write_origin(token)
-        for r in (result, batch):
-            assert r["success"] is False
-            assert "staged for the user's approval" in r["error"]
-            assert "skip it" in r["error"]
-
-    def test_foreground_over_budget_keeps_plain_advice(self, store):
-        self._fill(store)
-        result = json.loads(memory_tool(action="add", content="y" * 120, store=store))
-        assert result["success"] is False
-        assert "staged for the user's approval" not in result["error"]
-
-    def test_review_budget_note_reads_live_disk_not_snapshot(self, store, tmp_path):
-        # Another session fills the store after this one loaded its snapshot.
-        other = MemoryStore(memory_char_limit=500, user_char_limit=300)
-        other.load_from_disk()
-        for i in range(8):
-            other.add("memory", f"other session fact {i:02d} " + "x" * 30)
-        used, limit = other.live_usage("memory")
-        note = store.review_budget_note()
-        assert f"{used:,}/{limit:,}" in note
-        assert f"at most {limit - used - 3:,} chars fits" in note
-        assert "staged for the user's approval" in note
-        assert "USER.md (target='user'): 0/300 chars" in note

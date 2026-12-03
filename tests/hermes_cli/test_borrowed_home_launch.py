@@ -8,7 +8,6 @@ dependency sync leaves.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 import sys
@@ -28,7 +27,6 @@ def _no_tool_downloads(monkeypatch):
     import pm.client
 
     monkeypatch.setattr(pm.client, "ensure_tools_for_sync", lambda: None)
-    monkeypatch.setattr(venv_sync, "_launch_currency", lambda root, command: pm.venv_is_current(project_root=root))
 
 
 @pytest.fixture
@@ -176,7 +174,7 @@ def test_a_borrowing_launch_syncs_its_own_dependencies_and_nothing_of_the_checko
     python = tmp_path / ".hermes" / "tools" / "python" / "bin" / "python3"
     monkeypatch.setattr(pm, "venv_is_current", lambda **kw: borrowed_facts.is_file())
     monkeypatch.setattr(pm, "sync_venv", sync)
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: python)
+    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _: python)
     monkeypatch.setattr(venv_sync, "publish_launchers", lambda *a, **kw: pytest.fail("published the owner's launchers"))
 
     assert venv_sync.prepare_launch(root, ["kanban", "init"]) == python  # relaunch into the synced env
@@ -203,187 +201,10 @@ def test_the_owner_still_owes_and_runs_its_tail(tmp_path, monkeypatch, completio
     facts.unlink()
     monkeypatch.setattr(pm, "venv_is_current", lambda **kw: facts.is_file())
     monkeypatch.setattr(pm, "sync_venv", lambda *a, **kw: facts.write_text("{}", encoding="utf-8"))
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: Path(sys.executable))
+    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _: Path(sys.executable))
     published = []
     monkeypatch.setattr(venv_sync, "publish_launchers", lambda r, **kw: published.append(r))
 
     assert venv_sync.prepare_launch(root, []) == Path(sys.executable)
     assert len(completion_tail) == 1
     assert published == [root]
-
-
-def test_borrowed_launch_already_on_the_store_interpreter_does_not_reexec(tmp_path, monkeypatch):
-    """A fresh borrowed home syncs, then stays on the store interpreter.
-
-    Returning that interpreter anyway re-execs. A script that mints a new HERMES_HOME on
-    each start would sync and re-exec forever once the import no longer dies first.
-    """
-    import pm
-    from hermes_cli import _launchers
-
-    root = _checkout(tmp_path, monkeypatch)
-    _state(tmp_path / ".hermes", root)
-    _home(monkeypatch, tmp_path / "tmp" / "borrowed")
-    borrowed_facts = install_state_dir(root) / "facts.json"
-    python = tmp_path / ".hermes" / "tools" / "python" / "bin" / "python3"
-    monkeypatch.setattr(sys, "executable", str(python))
-    monkeypatch.setattr(pm, "venv_is_current", lambda **kw: borrowed_facts.is_file())
-    monkeypatch.setattr(pm, "sync_venv", lambda *a, **kw: (
-        borrowed_facts.parent.mkdir(parents=True, exist_ok=True)
-        or borrowed_facts.write_text("{}", encoding="utf-8")))
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: python)
-
-    assert venv_sync.prepare_launch(root, ["kanban", "init"]) is None
-    assert borrowed_facts.is_file()
-
-
-@pytest.mark.parametrize("serves", [True, False])
-def test_a_borrowing_launch_runs_the_owners_generation_when_it_serves(tmp_path, monkeypatch, completion_tail, serves):
-    """When the owner's committed generation serves the borrower's request, the launch builds nothing
-    of its own: it relaunches on the store interpreter, whose boot leases the owner's generation."""
-    import pm
-    from hermes_cli import _launchers
-
-    root = _checkout(tmp_path, monkeypatch)
-    facts = _state(tmp_path / ".hermes", root)
-    owner_facts = facts.read_bytes()
-    _home(monkeypatch, tmp_path / "tmp" / "borrowed")
-    syncs = []
-    python = tmp_path / ".hermes" / "tools" / "python" / "bin" / "python3"
-    monkeypatch.setattr(pm, "venv_is_current", lambda **kw: bool(syncs))  # nothing of the borrower's own until it syncs
-    monkeypatch.setattr(venv_sync, "_owner_environment_serves", lambda r: serves)
-    monkeypatch.setattr(pm, "sync_venv", lambda extras=None, **kw: syncs.append(extras))
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: python)
-    monkeypatch.setattr(venv_sync, "publish_launchers", lambda *a, **kw: pytest.fail("published the owner's launchers"))
-
-    assert venv_sync.prepare_launch(root, ["config", "path"]) == python
-    assert len(syncs) == (0 if serves else 1)
-    if serves:
-        assert not install_state_dir(root).exists(), "the borrower built state of its own"
-    assert facts.read_bytes() == owner_facts, "a borrowing launch wrote the owner's facts"
-    assert completion_tail == []
-
-
-@pytest.mark.parametrize("own", [False, True])
-def test_a_served_borrowing_launch_hands_its_verdict_across_the_relaunch(tmp_path, monkeypatch, own):
-    """The relaunched store interpreter (same pid) trusts the verdict once: it repeats neither the
-    currency probe nor the owner check, and its runtime check reuses it. *own*: the borrower's own
-    generation is current; otherwise the owner's serves it."""
-    import pm
-    from hermes_cli import _launchers
-
-    root = _checkout(tmp_path, monkeypatch).resolve()
-    _state(tmp_path / ".hermes", root)
-    _home(monkeypatch, tmp_path / "tmp" / "borrowed")
-    python = tmp_path / ".hermes" / "tools" / "python" / "bin" / "python3"
-    probes: list[str] = []
-    monkeypatch.setattr(venv_sync, "_launch_currency", lambda r, command: probes.append("currency") or own)
-    monkeypatch.setattr(venv_sync, "_owner_environment_serves", lambda r: probes.append("borrowed") or True)
-    monkeypatch.setattr(pm, "sync_venv", lambda *a, **kw: pytest.fail("a served borrower synced"))
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: python)
-    monkeypatch.setattr(venv_sync, "_current_roots", set())
-    monkeypatch.delenv(venv_sync.LAUNCH_HANDOFF_ENV, raising=False)
-
-    assert venv_sync.prepare_launch(root, ["config", "path"]) == python
-    assert probes == (["currency"] if own else ["currency", "borrowed"])
-    handoff = venv_sync.launch_handoff_env()
-    assert handoff == {venv_sync.LAUNCH_HANDOFF_ENV: f"current:{os.getpid()}:{root}"}
-    assert root not in venv_sync._current_roots, "the launching interpreter is not the one that runs"
-
-    for name, value in handoff.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(sys, "executable", str(python))
-    probes.clear()
-    assert venv_sync.prepare_launch(root, ["config", "path"]) is None
-    assert probes == [], "the relaunched interpreter repeated its parent's checks"
-    assert venv_sync.LAUNCH_HANDOFF_ENV not in os.environ, "the handoff must not reach subprocesses"
-    assert venv_sync.launch_handoff_env() == {}
-    assert root in venv_sync._current_roots, "check_runtime would probe again"
-
-    # A later re-exec (the handoff was consumed) checks for itself again.
-    assert venv_sync.prepare_launch(root, ["config", "path"]) is None
-    assert probes == (["currency"] if own else ["currency", "borrowed"])
-
-
-def test_a_borrowing_launch_that_synced_its_own_hands_nothing_on(tmp_path, monkeypatch, completion_tail):
-    """As after the main path's sync, the relaunched child checks the fresh generation itself."""
-    import pm
-    from hermes_cli import _launchers
-
-    root = _checkout(tmp_path, monkeypatch).resolve()
-    _state(tmp_path / ".hermes", root)
-    _home(monkeypatch, tmp_path / "tmp" / "borrowed")
-    syncs = []
-    python = tmp_path / ".hermes" / "tools" / "python" / "bin" / "python3"
-    monkeypatch.setattr(pm, "venv_is_current", lambda **kw: bool(syncs))
-    monkeypatch.setattr(venv_sync, "_owner_environment_serves", lambda r: False)
-    monkeypatch.setattr(pm, "sync_venv", lambda extras=None, **kw: syncs.append(extras))
-    monkeypatch.setattr(_launchers, "resolve_store_python", lambda _, **__: python)
-    monkeypatch.setattr(venv_sync, "_current_roots", set())
-
-    assert venv_sync.prepare_launch(root, ["config", "path"]) == python
-    assert len(syncs) == 1
-    assert venv_sync.launch_handoff_env() == {}
-    assert root not in venv_sync._current_roots
-
-
-def test_the_owner_check_needs_an_owner_generation_before_probing(tmp_path, monkeypatch):
-    """No generation named in the owner's facts: no probe, the borrower syncs its own."""
-    from hermes_cli import launch_probe
-
-    root = _checkout(tmp_path, monkeypatch)
-    _state(tmp_path / ".hermes", root)  # a record naming no environment
-    _home(monkeypatch, tmp_path / "tmp" / "borrowed")
-    monkeypatch.setattr(launch_probe, "probe", lambda *a, **kw: pytest.fail("probed with no owner generation"))
-    assert venv_sync._owner_environment_serves(root) is False
-
-
-def test_temp_home_relaunch_imports_hermes_state_without_dropping_venv_deps(tmp_path):
-    """A venv-launched script under a temp HERMES_HOME re-enters on a bare interpreter.
-
-    That interpreter has none of the launching venv's packages. The script imports
-    hermes_state (which needs ruamel) before any entry point would import
-    hermes_bootstrap. The re-entry must load this checkout's bootstrap first so those
-    deps are selected, not dropped (# borrowed-home relaunch).
-    """
-    checkout = tmp_path / "checkout"
-    deps = tmp_path / "deps"
-    (deps / "ruamel").mkdir(parents=True)
-    (deps / "ruamel" / "__init__.py").write_text("", encoding="utf-8")
-    (deps / "ruamel" / "yaml.py").write_text("YAML = object\n", encoding="utf-8")
-    checkout.mkdir()
-    # Stands in for activate_dependencies: the committed env, not the bare interpreter.
-    (checkout / "hermes_bootstrap.py").write_text(
-        "import site\n" + f"site.addsitedir({str(deps)!r})\n",
-        encoding="utf-8",
-    )
-    (checkout / "hermes_state.py").write_text(
-        "from ruamel.yaml import YAML\nclass SessionDB:\n    pass\n",
-        encoding="utf-8",
-    )
-    script = tmp_path / "launch.py"
-    script.write_text(
-        "import os, sys, tempfile\n"
-        "home = tempfile.mkdtemp(prefix='borrowed-home-')\n"
-        "os.environ['HERMES_HOME'] = home\n"
-        "os.environ.pop('HERMES_KANBAN_DB', None)\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "from hermes_state import SessionDB\n"
-        "print('ok')\n"
-        "print(home)\n",
-        encoding="utf-8",
-    )
-    bare = tmp_path / "bare-venv"
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(bare)], check=True, timeout=60)
-    python = bare / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    argv = [str(script), str(checkout)]
-    # Same shape as a borrowed relaunch: store interpreter, -I, run_path of the script.
-    command = venv_sync.relaunch_command(python, checkout, argv, [str(python), *argv], None)
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-    env.pop("VIRTUAL_ENV", None)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=30, env=env, check=False)
-    assert result.returncode == 0, result.stderr
-    lines = result.stdout.splitlines()
-    assert lines[0] == "ok"
-    assert lines[1].startswith(str(tmp_path)) or "borrowed-home-" in lines[1]

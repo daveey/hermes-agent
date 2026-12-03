@@ -1,4 +1,3 @@
-import { randomUuid } from '@hermes/shared'
 import { vi } from 'vitest'
 
 /** The loader evaluates plugins via blob-URL `import()`, which vite's module runner can't resolve in tests:
@@ -8,7 +7,7 @@ export function routeBlobImportsToDataUrls(): () => void {
     .spyOn(URL, 'createObjectURL')
     .mockImplementation(
       blob =>
-        `data:text/javascript;base64,${Buffer.from((blob as unknown as { parts: string[] }).parts.join('')).toString('base64')}#${randomUuid()}`
+        `data:text/javascript;base64,${Buffer.from((blob as unknown as { parts: string[] }).parts.join('')).toString('base64')}`
     )
 
   const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)

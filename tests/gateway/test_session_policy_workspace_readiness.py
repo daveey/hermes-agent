@@ -1,11 +1,13 @@
 """A removed workspace keeps a local chat readable and movable; only a turn refuses (N87)."""
 import pytest
 
+pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
+
 
 @pytest.mark.asyncio
 async def test_removed_workspace_reads_and_moves_but_refuses_a_turn(tmp_path, monkeypatch):
     from gateway.session_policy import policy_for_source, policy_scope
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     from tests.gateway.test_session_policy_verbs import _mutation, _owner
 
     store, db, authority, owner, ref = _owner(tmp_path, monkeypatch, None)
@@ -17,7 +19,7 @@ async def test_removed_workspace_reads_and_moves_but_refuses_a_turn(tmp_path, mo
                                         'params': {'session_id': ref.session_id}})
         assert 'result' in resumed, resumed
         policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
-        with pytest.raises(RuntimeStoreError, match='workspace_unavailable'):
+        with pytest.raises(AuthorityRefusal, match='workspace_unavailable'):
             with policy_scope(policy, authority=authority):
                 pass
         moved = await owner.dispatch(_mutation(db, ref, 'mv', 'workspace', {'cwd': str(target)}))
@@ -76,7 +78,7 @@ def test_managed_turn_in_removed_workspace_settles_failed_and_never_parks_the_qu
     from http.server import ThreadingHTTPServer
     from pathlib import Path
 
-    from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, settled_receipt, websocket
+    from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
     from tests.waiting import async_wait_until
 
     root = Path(__file__).resolve().parents[2]
@@ -111,7 +113,8 @@ def test_managed_turn_in_removed_workspace_settles_failed_and_never_parks_the_qu
             await async_wait_until(lambda: (admission('gone') or ('',))[0] in ('terminal', 'unknown'),
                                    timeout=60, what='refused turn settled')
             assert admission('gone') == ('terminal', 'failed')
-            receipt = await settled_receipt(ws, sid, sent['result']['admission_id'])
+            receipt = await rpc(ws, 'prompt.receipt', session_id=sid, admission_id=sent['result']['admission_id'],
+                                include_result=True)
             result = receipt['result']['result']
             assert result['failure_reason'] == 'workspace_unavailable' and result['api_calls'] == 0, result
             assert str(folder) in result['final_response']

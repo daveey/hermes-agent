@@ -66,8 +66,8 @@ def _reset_auxiliary_provider_state():
 
 
 def _make_agent(monkeypatch, provider, api_mode="chat_completions", base_url="https://openrouter.ai/api/v1", model=None):
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: _tool_defs("web_search", "terminal"))
-    monkeypatch.setattr("model_tools.check_toolset_requirements", dict)
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda **kw: _tool_defs("web_search", "terminal"))
+    monkeypatch.setattr("tools.schemas.check_toolset_requirements", dict)
     monkeypatch.setattr("agent.process_bootstrap.OpenAI", _FakeOpenAI)
     kwargs = dict(
         api_key="test-key",
@@ -351,7 +351,7 @@ class TestBuildApiKwargsNousPortal:
             monkeypatch,
             "nous",
             base_url="https://inference-api.nousresearch.com/v1",
-            model="openai/gpt-5",
+            model="gpt-5",
         )
         messages = [{"role": "user", "content": "hi"}]
         kwargs = agent._build_api_kwargs(messages)
@@ -365,9 +365,7 @@ class TestBuildApiKwargsNousPortal:
     ])
     def test_connector_data_use_asks_for_a_no_training_route_and_never_reaches_the_wire(
             self, monkeypatch, data_use, provider):
-        # Fork: the model/provider guard refuses a bare vendor id on Nous before any request.
-        agent = _make_agent(monkeypatch, "nous", base_url="https://inference-api.nousresearch.com/v1",
-                            model="openai/gpt-5")
+        agent = _make_agent(monkeypatch, "nous", base_url="https://inference-api.nousresearch.com/v1", model="gpt-5")
         tool = {"role": "tool", "tool_call_id": "c1", "content": "inbox"}
         messages = [
             {"role": "user", "content": "read my mail"},
@@ -421,6 +419,7 @@ class TestBuildApiKwargsCustomEndpoint:
                         "id": "call_fw_123",
                         "call_id": "call_fw_123",
                         "response_item_id": "fc_fw_123",
+                        "_codex_output_index": 0,
                         "type": "function",
                         "function": {
                             "name": "terminal",
@@ -443,6 +442,7 @@ class TestBuildApiKwargsCustomEndpoint:
 
         assert "codex_reasoning_items" not in assistant_msg
         assert tool_call["id"] == "call_fw_123"
+        assert "_codex_output_index" not in tool_call
         assert tool_call["type"] == "function"
         assert tool_call["function"]["name"] == "terminal"
         assert "call_id" not in tool_call

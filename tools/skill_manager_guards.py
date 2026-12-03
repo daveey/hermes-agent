@@ -54,18 +54,10 @@ _background_review_read_paths: _ctxvars.ContextVar[Optional[_BackgroundReviewRea
     _ctxvars.ContextVar("background_review_read_paths", default=None))
 
 
-# Fork: upstream eedf3944e9e dropped the internal ``_source_path`` from skill_view results, so
-# _current_skill_view learns which file skill_view served from the read mark it records instead.
-_served_paths_capture: _ctxvars.ContextVar[Optional[list]] = _ctxvars.ContextVar(
-    "skill_view_served_paths_capture", default=None)
-
-
 def mark_background_review_skill_read(path: Path) -> None:
     """Record that the active background-review fork has read a skill file. The fork must not
     patch content it only inferred from the transcript: skill_view/read_file call this, and
     the write guards require the mark."""
-    if (capture := _served_paths_capture.get()) is not None:
-        capture.append(Path(path))
     if not _is_background_review():
         return
     if (marks := _background_review_read_paths.get()) is None:
@@ -81,112 +73,6 @@ def _background_review_has_read(path: Path) -> bool:
 def _reset_background_review_read_marks() -> None:
     """Start a fresh, isolated read set for the current review context."""
     _background_review_read_paths.set(_BackgroundReviewReadMarks())
-
-
-def _transcript_skill_views(messages: list) -> list[tuple[str, Optional[str], str, Optional[str]]]:
-    """``(name, file_path, content, source_path)`` for every full skill_view result in ``messages``.
-
-    Dedup stubs (``content_returned: False``), failures and non-JSON (pruned/summarised) results
-    are skipped; the tool name comes from the assistant tool_call the result answers."""
-    import json
-
-    call_names: dict[str, str] = {}
-    views: list[tuple[str, Optional[str], str, Optional[str]]] = []
-    for msg in messages or []:
-        if not isinstance(msg, dict):
-            continue
-        for tc in msg.get("tool_calls") or []:
-            if isinstance(tc, dict) and tc.get("id"):
-                call_names[tc["id"]] = str((tc.get("function") or {}).get("name") or "")
-        if msg.get("role") != "tool" or not isinstance(content := msg.get("content"), str):
-            continue
-        tool = msg.get("tool_name") or msg.get("name") or call_names.get(msg.get("tool_call_id") or "")
-        if tool != "skill_view":
-            continue
-        try:
-            payload = json.loads(content)
-        except (TypeError, ValueError):
-            continue
-        if (isinstance(payload, dict) and payload.get("success") is True and payload.get("name")
-                and isinstance(payload.get("content"), str) and not payload.get("is_binary")):
-            views.append((str(payload["name"]), payload.get("file"), payload["content"],
-                          payload.get("_source_path")))
-    return views
-
-
-def seed_background_review_reads_from_history(messages: list, session_id: Optional[str] = None,
-                                              stale: Optional[list] = None) -> int:
-    """Treat skill_view results the review fork replays verbatim as reads of the current file.
-
-    The fork resumes the parent's transcript, so a skill the parent loaded is already in the fork's
-    context. When that copy is byte-identical to what skill_view serves NOW, the fork holds the exact
-    current content, which is what the read-before-write guard demands; refusing its first patch only
-    forced a redundant re-view (a 90 KB SKILL.md reloaded per review). A stale, pruned or stubbed copy
-    does not match and stays unmarked, so the guard still fires for it. Call after
-    ``_reset_background_review_read_marks()`` in the context the fork's tool workers copy. Returns the
-    number of files marked. When ``stale`` is a list, ``(name, file_path)`` is appended for every
-    replayed copy that no longer matches the file (edited by another session since it was loaded), so
-    the fork can be told to re-view those before writing instead of being refused first."""
-    if (marks := _background_review_read_paths.get()) is None:
-        _background_review_read_paths.set(marks := _BackgroundReviewReadMarks())
-    seen: set[tuple[str, Optional[str]]] = set()
-    marked = 0
-    for name, file_path, content, source in reversed(_transcript_skill_views(messages)):
-        if (name, file_path) in seen:  # newest copy wins: an older one may predate a patch
-            continue
-        seen.add((name, file_path))
-        try:
-            current = _current_skill_view(name, file_path, session_id)
-        except Exception:
-            logger.debug("review read seeding failed for %s/%s", name, file_path, exc_info=True)
-            continue
-        if current is None:  # deleted/renamed since: nothing to re-view
-            continue
-        resolved = _resolved_str(current[0])
-        # Same name but a different file (a shadowing copy appeared since): not a read of the target.
-        if current[1] != content or (source and _resolved_str(Path(source)) != resolved):
-            if stale is not None:
-                stale.append((name, file_path))
-            continue
-        marks.add(resolved)
-        marked += 1
-    return marked
-
-
-def stale_skill_views_note(stale: list) -> str:
-    """Review-prompt line naming replayed skill copies that are out of date, or ''.
-
-    Without it the fork patches from the parent's old copy, read-before-write refuses (correctly),
-    and every such review burns a failed call before the re-view (coach: kanban-orchestrator)."""
-    if not stale:
-        return ""
-    labels = ", ".join(sorted({f"{n} ({fp or 'SKILL.md'})" for n, fp in stale}))
-    return (f"\n\nThese skills changed on disk after this conversation loaded them, so the copies above "
-            f"are stale: {labels}. Before any skill_manage write to them, call skill_view (with "
-            f"file_path for a supporting file) and base the edit on the content it returns.")
-
-
-def _current_skill_view(name: str, file_path: Optional[str], session_id: Optional[str]):
-    """``(source path, content)`` skill_view would serve now, or None. Runs in a throwaway context
-    so skill_view's own read-mark side effect cannot leak into the fork's marks."""
-    import contextvars
-    import json
-
-    served: list = []
-
-    def _view():
-        _background_review_read_paths.set(_BackgroundReviewReadMarks())
-        _served_paths_capture.set(served)
-        from tools.skills_tool import skill_view
-        return skill_view(name, file_path=file_path, task_id=session_id)
-
-    payload = json.loads(contextvars.copy_context().run(_view))
-    source = payload.get("_source_path") if isinstance(payload, dict) else None
-    source = Path(source) if source else (served[-1] if served else None)
-    if not (isinstance(payload, dict) and payload.get("success") is True and source is not None
-            and isinstance(payload.get("content"), str)):
-        return None
-    return source, payload["content"]
 
 
 def _resolved_roots(skill_path: Path):
@@ -324,38 +210,11 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict
     return None
 
 
-# Inline the refused file's current text up to this size: past it the refusal falls back to
-# "call skill_view" (SKILL.md content is capped well below this, so in practice always inline).
-_INLINE_REFUSAL_MAX_CHARS = 120_000
-
-
 def _background_review_read_before_write_guard(
     name: str, target: Path, action: str, file_label: str) -> Optional[dict[str, Any]]:
-    """Require review forks to load the exact target before mutating it.
-
-    The refusal itself serves the current file and counts as the read, so the fork's next call
-    can be the corrected write. Refuse -> skill_view -> retry was a three-step recovery and review
-    forks kept stopping after the re-view, so the learning was never saved (coach:
-    babybear-devices-home, seen only through a search_files snippet, patched, refused, re-viewed,
-    turn ended with nothing written). The write is still refused: the fork must rebuild the edit
-    against the full current text, not resend the blind one."""
+    """Require review forks to load the exact target before mutating it."""
     if not _is_background_review() or _background_review_has_read(target):
         return None
-    current: Optional[str] = None
-    with suppress(Exception):
-        text = target.read_text(encoding="utf-8-sig")
-        if len(text) <= _INLINE_REFUSAL_MAX_CHARS:
-            current = text
-    if current is not None:
-        mark_background_review_skill_read(target)
-        return _refusal(
-            f"Refusing background curator {action} for skill '{name}': the current {file_label} "
-            f"content had not been loaded in this review turn, so nothing was written. Its current "
-            f"text is in current_content and now counts as loaded. Do not stop here: rebuild the "
-            f"edit from current_content (anchor old_string on it, skip guidance it already has, "
-            f"keep newer content) and send the corrected skill_manage call now. In a batch, resend "
-            f"every operation; the earlier ones were rolled back.",
-            _read_before_write_required=True, current_file=file_label, current_content=current)
     return _refusal(
         f"Refusing background curator {action} for skill '{name}': the current {file_label} "
         f"content has not been loaded in this review turn. Call skill_view(name) for SKILL.md, or "
@@ -388,7 +247,7 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
         return _refusal(
             f"Refusing {action} for skill '{name}': its lock state could not be verified because the "
             f"skills/.usage.json sidecar is unreadable. Leave the skill alone and tell the user; they "
-            f"can repair the sidecar or run `hermes curator unlock {name}`.", _locked=True)
+            f"can repair the sidecar or move it aside.", _locked=True)
     if locked:
         from tools.skill_lock import skill_refusal
         return _refusal(f"Refusing {action}: {skill_refusal(locked)}", _locked=True)

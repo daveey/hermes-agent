@@ -39,7 +39,7 @@ def _drain(registry):
 
 @pytest.fixture()
 def registry():
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     saved = dict(process_registry._running), dict(process_registry._finished)
     process_registry._running.clear()
@@ -90,7 +90,7 @@ def detached(server, monkeypatch):
 
 def _spawn(registry, owner: str, **kw):
     """A background process as the TUI turn spawns it: owner_task_id is the turn's task id (the session key)."""
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
     proc = ProcessSession(id=f"proc_{len(registry._running)}", command="hermes -p reviewer chat",
                           session_key=owner, owner_task_id=owner, started_at=time.time(), **kw)
@@ -123,7 +123,7 @@ def test_orphan_reap_rearms_while_process_will_notify(server, registry, detached
 def test_exited_process_keeps_session_until_its_notice_is_routed(server, registry, detached):
     """Exit recorded → completion published → dequeued by a poller → routed: a reaper firing at any point of that
     hand-off must not close the session and lose the follow-up. Protection ends only when routing returns."""
-    from tools.process_registry_awaiting import release, take_ready
+    from agent.completion_notices.awaiting import release, take_ready
 
     sid, session, _ = detached
     proc = _spawn(registry, session["session_key"], notify_on_complete=True)
@@ -144,7 +144,7 @@ def test_exited_process_keeps_session_until_its_notice_is_routed(server, registr
 def test_unpublished_completion_survives_registry_pruning(server, registry, detached, monkeypatch):
     """Pruning can run (a concurrent spawn) after the exit is recorded but before the completion is queued; the
     entry must survive it, since it is the only record that a notice is still coming."""
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 
     sid, session, _ = detached
     proc = _spawn(registry, session["session_key"], notify_on_complete=True)
@@ -200,26 +200,18 @@ def test_stop_releases_session_even_with_a_running_watch(server, registry, detac
     """After Stop no notification turn can start until the user's next prompt, so a never-exiting watched server
     must not keep the stopped, disconnected session alive."""
     sid, session, _ = detached
-    proc = _spawn(registry, session["session_key"], watch_patterns=["ERROR"], persist_on_release=persist)
+    _spawn(registry, session["session_key"], watch_patterns=["ERROR"], persist_on_release=persist)
     assert not server._session_is_reapable(sid, session)
 
     session["_turn_cancel_requested"] = True
 
-    assert not server._session_owns_pending_process_notification(session)
-    # Fork: the fork also keeps the owner of ANY still-running background job (closing the session kills it,
-    # b2251b13754 _session_owns_running_process), so this case is reapable only once the job is gone; the
-    # notification pin itself (upstream's subject here) must already be released.
-    assert not server._session_is_reapable(sid, session)
-    proc.mark_exited(0)
-    registry._move_to_finished(proc)
-    _drain(registry)
     assert server._session_is_reapable(sid, session)
 
 
 def test_queued_notice_survives_registry_pruning(server, registry, detached):
     """Retained history is pruned by start time and a process cap, on every spawn: a long job's queued completion
     must keep protecting its owner after its finished entry is gone."""
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 
     sid, session, _ = detached
     proc = _spawn(registry, session["session_key"], notify_on_complete=True)
@@ -231,36 +223,6 @@ def test_queued_notice_survives_registry_pruning(server, registry, detached):
 
     assert proc.id not in registry._finished
     assert not server._session_is_reapable(sid, session)
-
-
-def test_notice_held_for_refused_turn_keeps_session(server, registry, detached, monkeypatch):
-    """A completion whose turn could not start (update admission hold, a paused turn's continuation due) waits in
-    the session's own held list, off the queue and out of the in-flight hold. The reapers must still see it as
-    pending: hub chat 20261111_005201_05663e ended on "the tests are still running, I'll report back", its job
-    exited at 10:36:18 during a core-update admission hold, the notice went to ``_notif_held``, the headless session
-    was reaped, and the completion was parked, then dropped. The chat never woke and ended without a summary."""
-    from tools.process_registry_awaiting import release, take_ready
-
-    sid, session, _ = detached
-    session["_notif_held"] = []
-    proc = _spawn(registry, session["session_key"], notify_on_complete=True)
-    proc.mark_exited(0)
-    registry._move_to_finished(proc)
-    monkeypatch.setattr(server, "_notif_claim_turn", lambda s: False)  # admission refused the notice turn
-    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
-
-    ready = take_ready(registry.completion_queue, 0)
-    try:
-        server._notif_handle_ready(sid, session, ready, set(), registry,
-                                   lambda evt: "process finished", None)
-    finally:
-        release(ready)
-
-    assert registry.completion_queue.empty() and len(session["_notif_held"]) == 1, "held for this session's poller"
-    assert not server._session_is_reapable(sid, session), "a held notice is still owed: reaping drops it"
-
-    session["_turn_cancel_requested"] = True  # after Stop the held notice waits for the next prompt: never pins
-    assert server._session_is_reapable(sid, session)
 
 
 def test_notice_held_after_stop_does_not_pin_session(server, registry, detached):
@@ -299,15 +261,8 @@ def test_uncollected_recovered_exit_never_pins_session(server, registry, detache
 def test_silent_background_process_does_not_pin_session(server, registry, detached):
     """A process nobody asked to hear from (a dev server) must not make its session immortal."""
     sid, session, _ = detached
-    proc = _spawn(registry, session["session_key"])
+    _spawn(registry, session["session_key"])
 
-    assert not server._session_owns_pending_process_notification(session)
-    # Fork: the fork also keeps the owner of ANY still-running background job (closing the session kills it,
-    # b2251b13754 _session_owns_running_process), so this case is reapable only once the job is gone; the
-    # notification pin itself (upstream's subject here) must already be released.
-    assert not server._session_is_reapable(sid, session)
-    proc.mark_exited(0)
-    registry._move_to_finished(proc)
     assert server._session_is_reapable(sid, session)
 
 
@@ -338,14 +293,6 @@ def test_disabled_watch_does_not_pin_session(server, registry, detached):
     proc = _spawn(registry, session["session_key"], watch_patterns=["VERDICT"])
     proc._watch_disabled = True
 
-    assert not server._session_owns_pending_process_notification(session)
-    # Fork: the fork also keeps the owner of ANY still-running background job (closing the session kills it,
-    # b2251b13754 _session_owns_running_process), so this case is reapable only once the job is gone; the
-    # notification pin itself (upstream's subject here) must already be released.
-    assert not server._session_is_reapable(sid, session)
-    proc.mark_exited(0)
-    registry._move_to_finished(proc)
-    _drain(registry)
     assert server._session_is_reapable(sid, session)
 
 
@@ -395,7 +342,7 @@ def test_foreign_notice_in_another_sessions_post_turn_drain_keeps_its_owner(serv
 
 
 def test_post_turn_drain_routes_its_own_notice_and_releases_every_hold(server, registry, detached, monkeypatch):
-    from tools import process_registry_awaiting as awaiting
+    from agent.completion_notices import awaiting
 
     sid, session, _ = detached
     for owner in (session["session_key"], "someone-else"):
@@ -414,7 +361,7 @@ def test_post_turn_drain_routes_its_own_notice_and_releases_every_hold(server, r
 
 
 def test_post_turn_drain_releases_holds_when_routing_raises(server, registry, detached, monkeypatch):
-    from tools import process_registry_awaiting as awaiting
+    from agent.completion_notices import awaiting
 
     sid, session, _ = detached
     proc = _spawn(registry, session["session_key"], notify_on_complete=True)

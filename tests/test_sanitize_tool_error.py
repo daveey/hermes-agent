@@ -8,9 +8,8 @@ itself might react to (XML role tags, CDATA, markdown code fences) and to
 cap pathological lengths.
 """
 from __future__ import annotations
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
-from model_tools import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
+from tools.results import _sanitize_tool_error, _TOOL_ERROR_MAX_LEN
 
 
 class TestRoleTagStripping:
@@ -86,7 +85,7 @@ class TestHandleFunctionCallIntegration:
 
     def test_exception_path_error_is_sanitized(self):
         import json
-        from model_tools import handle_function_call
+        from tools.calls import handle_function_call
         from tools.registry import registry as _registry
 
         # Force a known tool to raise with a payload containing role tags.
@@ -95,7 +94,7 @@ class TestHandleFunctionCallIntegration:
 
         all_tools = _registry.get_all_tool_names()
         assert all_tools, "no tools registered — test environment broken"
-        target = all_tools[0]
+        target = next(name for name in all_tools if name in _registry._tools)
         original = _registry._tools[target].handler
         _registry._tools[target].handler = boom
         try:

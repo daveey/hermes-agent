@@ -1,7 +1,5 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron'
 
-import { isStartupDeadlineResult, unwrapConnectionDeadline } from '../../shared/src/backend-readiness-timeout'
-
 import type { DesktopProfileRoute } from './desktop-profile'
 import type { HudModifierApi, HudModifierStatus } from './hud-modifier-types'
 import { customWindowControlsEnabled } from './window-controls'
@@ -17,7 +15,7 @@ const translucencySupport = ipcRenderer.sendSync('hermes:translucency:support')
 const hudWindowing = ipcRenderer.sendSync('hermes:hud:windowing')
 const hudNativeDrag = hudWindowing?.nativeDrag === true
 
-const launchFlags: { localModels?: boolean; assumeFreshInstall?: boolean } | undefined =
+const launchFlags: { localModels?: boolean; assumeFreshInstall?: boolean; launchId?: string } | undefined =
   ipcRenderer.sendSync('hermes:feature-flags')
 
 // Local, sanitized skin payload for the first renderer theme paint. This does
@@ -40,6 +38,8 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   // Dev-only launch fact: an unpackaged app started with --fresh-install, so
   // onboarding treats this launch as a fresh install. Always false when packaged.
   assumeFreshInstall: launchFlags?.assumeFreshInstall === true,
+  // This app launch's id: the same in every window until the app quits.
+  launchId: typeof launchFlags?.launchId === 'string' ? launchFlags.launchId : undefined,
   localSkin: localSkin && typeof localSkin === 'object' ? localSkin : null,
   uiPreferences: {
     snapshot: uiPreferencesSnapshot && typeof uiPreferencesSnapshot === 'object' ? uiPreferencesSnapshot : null,
@@ -52,51 +52,17 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       return () => ipcRenderer.removeListener('hermes:ui-preferences:changed', listener)
     }
   },
-  getConnection: (profile, opts) => ipcRenderer.invoke('hermes:connection', profile, opts).then(unwrapConnectionDeadline),
-  getStartupConnection: async route => {
-    const result = await (route?.connectionId
-      ? ipcRenderer.invoke('hermes:connection:for', route)
-      : ipcRenderer.invoke('hermes:connection', route?.profile))
-
-    return isStartupDeadlineResult(result) ? result : { ok: true, connection: result }
-  },
+  getConnection: (profile, opts) => ipcRenderer.invoke('hermes:connection', profile, opts),
   // Loopback origin that hosts YouTube's player for the file:// renderer.
   getEmbedHostOrigin: () => ipcRenderer.invoke('hermes:embed-host:origin'),
   // Registry-scoped backend resolution: { connectionId, profile } → descriptor.
-  getConnectionFor: payload => ipcRenderer.invoke('hermes:connection:for', payload).then(unwrapConnectionDeadline),
-  // A user action (open, new chat, send) on a registry route: stamps the remote warm set (counts as use).
-  noteRemoteUse: payload => ipcRenderer.invoke('hermes:remote:note-use', payload),
+  getConnectionFor: payload => ipcRenderer.invoke('hermes:connection:for', payload),
   getProfileRoutes: profiles => ipcRenderer.invoke('hermes:plugin-profile-routes', profiles),
   revalidateConnection: () => ipcRenderer.invoke('hermes:connection:revalidate'),
-  // [daveey] Sidebar boot snapshot (cold start): read once, synchronously, before the backend is up.
-  bootSnapshot: {
-    read: () => ipcRenderer.sendSync('hermes:boot-snapshot:read'),
-    saveTree: payload => ipcRenderer.send('hermes:boot-snapshot:save-tree', payload)
-  },
-  // [daveey] Local transcript cache (instant session loads). `read` is synchronous so a
-  // click paints the cached transcript in the same tick; writes are fire-and-forget.
-  transcriptCache: {
-    read: key => ipcRenderer.sendSync('hermes:transcript-cache:read', key),
-    put: (key, messages, kind) => ipcRenderer.send('hermes:transcript-cache:put', { key, messages, kind }),
-    drop: key => ipcRenderer.send('hermes:transcript-cache:drop', { key }),
-    dropEverywhere: sessionId => ipcRenderer.send('hermes:transcript-cache:drop', { everywhere: true, sessionId }),
-    migrateProfile: (connectionId, from, to) =>
-      ipcRenderer.send('hermes:transcript-cache:migrate-profile', { connectionId, from, to }),
-    clear: () => ipcRenderer.send('hermes:transcript-cache:clear'),
-    stats: () => ipcRenderer.invoke('hermes:transcript-cache:stats'),
-    // [daveey] Fire-and-forget: warm an `@session`-referenced session before it is clicked.
-    prefetch: key => ipcRenderer.send('hermes:transcript-cache:prefetch', key),
-    // [daveey] Fire-and-forget: a gateway socket's `sessions.moved` push, for main's background prefetcher.
-    sessionsMoved: (connectionId, sessions) =>
-      ipcRenderer.send('hermes:transcript-cache:sessions-moved', { connectionId, sessions })
-  },
-  getGatewayWsUrl: (profile, opts) => ipcRenderer.invoke('hermes:gateway:ws-url', profile, opts),
+  getGatewayWsUrl: profile => ipcRenderer.invoke('hermes:gateway:ws-url', profile),
   // Registry-scoped fresh WS URL: { connectionId, profile } → result shape of
   // getGatewayWsUrl, minted against that connection's backend.
   getGatewayWsUrlFor: payload => ipcRenderer.invoke('hermes:gateway:ws-url-for', payload),
-  // [daveey] The chat WebSocket's connect limit for one ws URL (slow-link mode, electron/slow-link.ts) and its outcome.
-  gatewayConnectLimit: wsUrl => ipcRenderer.sendSync('hermes:gateway:connect-limit', wsUrl),
-  noteGatewayConnect: (wsUrl, outcome) => ipcRenderer.send('hermes:gateway:connect-outcome', wsUrl, outcome),
   // { connectionId, profile, pluginId, path } → one-use local plugin socket URL, null, or { refused: 'permission' }.
   getPluginWsUrl: payload => ipcRenderer.invoke('hermes:plugin:ws-url', payload),
   // Union agent roster across every registered connection.
@@ -325,6 +291,12 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   saveConnectionConfig: payload => ipcRenderer.invoke('hermes:connection-config:save', payload),
   applyConnectionConfig: payload => ipcRenderer.invoke('hermes:connection-config:apply', payload),
   testConnectionConfig: payload => ipcRenderer.invoke('hermes:connection-config:test', payload),
+  // Plugin SDK host.setProfileBackend / clearProfileBackend: main confirms
+  // natively before a plugin's backend serves, or stops serving, a profile.
+  setProfileBackend: payload => ipcRenderer.invoke('hermes:profile-backend:set', payload),
+  confirmSetProfileBackend: payload => ipcRenderer.invoke('hermes:profile-backend:confirm-set', payload),
+  clearProfileBackend: payload => ipcRenderer.invoke('hermes:profile-backend:clear', payload),
+  confirmClearProfileBackend: payload => ipcRenderer.invoke('hermes:profile-backend:confirm-clear', payload),
   // Opt-in OS-keychain encryption for stored gateway secrets (default off —
   // see secret-storage-policy.ts). get never touches the OS keychain.
   getSecretStorageEncryption: () => ipcRenderer.invoke('hermes:secret-storage:get'),
@@ -338,8 +310,6 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     setLaunchMode: mode => ipcRenderer.invoke('hermes:connections:set-launch-mode', mode),
     setLastUsed: id => ipcRenderer.invoke('hermes:connections:set-last-used', id),
     test: id => ipcRenderer.invoke('hermes:connections:test', id),
-    reconnectTarget: (id, profile) => ipcRenderer.invoke('hermes:connections:reconnect-target', id, profile),
-    reconnect: target => ipcRenderer.invoke('hermes:connections:reconnect', target),
     updateManaged: id => ipcRenderer.invoke('hermes:connections:update-managed', id),
     // Fan out `hermes update` to every eligible registered connection.
     // Optional excludeIds skips rows the caller updates through another path.
@@ -394,8 +364,8 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   // (Electron logs a stack for every rejected invoke). Turn it back into the
   // rejection the renderer expects — see electron/api-expected-404.ts.
   api: request => ipcRenderer.invoke('hermes:api', request).then(unwrapExpectedNotFound),
-  noteBackendWrite: () => ipcRenderer.send('hermes:backend:note-write'),
   notify: payload => ipcRenderer.invoke('hermes:notify', payload),
+  notifySupported: () => ipcRenderer.invoke('hermes:notify:supported'),
   claimStartupLatency: () => ipcRenderer.invoke('hermes:startup-latency:claim'),
   requestMicrophoneAccess: () => ipcRenderer.invoke('hermes:requestMicrophoneAccess'),
   readWindowBelow: () => ipcRenderer.invoke('hermes:window:readBelow'),
@@ -405,7 +375,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     get: () => ipcRenderer.invoke('hermes:data-url-read-max:get'),
     set: maxMb => ipcRenderer.invoke('hermes:data-url-read-max:set', maxMb)
   },
-  readFileText: (filePath, options) => ipcRenderer.invoke('hermes:readFileText', filePath, options),
+  readFileText: filePath => ipcRenderer.invoke('hermes:readFileText', filePath),
   readPluginSource: (filePath: string) => ipcRenderer.invoke('hermes:readPluginSource', filePath),
   selectPaths: options => ipcRenderer.invoke('hermes:selectPaths', options),
   selectSavePath: options => ipcRenderer.invoke('hermes:selectSavePath', options),
@@ -598,7 +568,6 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     dispose: id => ipcRenderer.invoke('hermes:terminal:dispose', id),
     resize: (id, size) => ipcRenderer.invoke('hermes:terminal:resize', id, size),
     start: options => ipcRenderer.invoke('hermes:terminal:start', options),
-    startRecovery: options => ipcRenderer.invoke('hermes:terminal:recovery:start', options),
     write: (id, data) => ipcRenderer.invoke('hermes:terminal:write', id, data),
     onData: (id, callback) => {
       const channel = `hermes:terminal:${id}:data`
@@ -692,9 +661,10 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     return () => ipcRenderer.removeListener('hermes:backend-exit', listener)
   },
   // Soft gateway-mode apply finished tearing down the primary backend. Renderer
-  // should wipe session lists + re-dial without a window reload.
+  // should wipe session lists + re-dial without a window reload. `detail.profile`
+  // names the one profile whose route moved (a plugin's setProfileBackend).
   onConnectionApplied: callback => {
-    const listener = () => callback()
+    const listener = (_event, detail) => callback(detail && typeof detail === 'object' ? detail : {})
     ipcRenderer.on('hermes:connection:applied', listener)
 
     return () => ipcRenderer.removeListener('hermes:connection:applied', listener)
@@ -712,6 +682,16 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     ipcRenderer.on('hermes:power-battery', listener)
 
     return () => ipcRenderer.removeListener('hermes:power-battery', listener)
+  },
+  // Whether the user is at this computer, by the OS idle clock where one is trustworthy.
+  presence: {
+    get: () => ipcRenderer.invoke('hermes:presence:get'),
+    onChange: callback => {
+      const listener = (_event, snapshot) => callback(snapshot)
+      ipcRenderer.on('hermes:presence', listener)
+
+      return () => ipcRenderer.removeListener('hermes:presence', listener)
+    }
   },
   onBootProgress: callback => {
     const listener = (_event, payload) => callback(payload)

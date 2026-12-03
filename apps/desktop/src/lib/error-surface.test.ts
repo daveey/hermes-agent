@@ -9,7 +9,6 @@ import {
   errorCardOffers,
   errorCardSeverity,
   errorCardShowsDiagnostics,
-  errorRecoveryPlan,
   type ErrorSurface,
   formatErrorDiagnostics,
   formatResetClock,
@@ -25,6 +24,24 @@ describe('parseErrorSurface', () => {
       code: 'stream_drop',
       retryable: true
     })
+  })
+
+  it('keeps the org-pinned plan link and reset only as provided by the gateway', () => {
+    const payload = {
+      layer: 'provider',
+      code: 'free_plan_limit',
+      org_id: 'org1',
+      resets_at: 1900000000,
+      billing_url: 'https://portal.nousresearch.com/manage-subscription?org_id=org1'
+    }
+
+    expect(parseErrorSurface(payload)).toMatchObject({
+      orgId: 'org1',
+      billingUrl: payload.billing_url,
+      resetsAt: 1900000000
+    })
+    expect(parseErrorSurface({ ...payload, code: 'rate_limit' })?.billingUrl).toBeUndefined()
+    expect(parseErrorSurface({ ...payload, billing_url: 'file:///secret' })?.billingUrl).toBeUndefined()
   })
 
   it('accepts every documented layer', () => {
@@ -243,7 +260,7 @@ describe('managed local model server down', () => {
 
 describe('usage-window refusal', () => {
   it('shows the stop-line sentence, not the out-of-credits copy', () => {
-    const message = "You've hit your daily limit · resets 15:56 · turn on Keep going in /topup"
+    const message = "You've hit your daily limit · resets 15:56 · turn on Keep going in /billing topup"
     const surface = parseErrorSurface({ code: 'usage_window', layer: 'billing', message, retryable: false })!
     const { body, title } = errorCardText(en.assistant.thread, surface)
     expect(title).toBe(en.assistant.thread.errorCodes.usage_window.title)
@@ -345,32 +362,6 @@ describe('limit reset (#98852)', () => {
     expect(
       parseErrorSurface({ layer: 'provider', code: 'rate_limit', retryable: true, resets_at: 'soon' })?.resetsAt
     ).toBeUndefined()
-  })
-})
-
-describe('take over (SESSION_NOT_OWNED)', () => {
-  it('offers Take over here (plus a new chat, never Retry) for a chat another window owns', () => {
-    const plan = errorRecoveryPlan({ code: 'SESSION_NOT_OWNED', layer: 'gateway', retryable: false })
-    expect(plan.takeOver).toBe(true)
-    expect(plan.startNewSession).toBe(true)
-    expect(plan.retry).toBe(false)
-  })
-
-  it('offers it for no other code', () => {
-    const others: ErrorSurface[] = [
-      ...ERROR_CODE_KEYS.filter(code => code !== 'SESSION_NOT_OWNED').map(code => ({
-        code,
-        layer: 'provider' as const,
-        retryable: false
-      })),
-      { code: 'unknown', layer: 'gateway', retryable: true }
-    ]
-
-    for (const surface of others) {
-      expect(errorRecoveryPlan(surface).takeOver).toBe(false)
-    }
-
-    expect(errorRecoveryPlan(null).takeOver).toBe(false)
   })
 })
 

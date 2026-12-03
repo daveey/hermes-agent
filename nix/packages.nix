@@ -58,13 +58,11 @@
           "azure-identity"
           "bedrock"
           "daytona"
-          "dingtalk"
           "edge-tts"
           "exa"
           "fal"
           "feishu"
           "firecrawl"
-          "kubernetes"
           "messaging"
           "modal"
           "parallel-web"
@@ -73,20 +71,11 @@
           "voice"
         ]
         # matrix is Linux-only (oqs/liboqs lacks aarch64-darwin wheels).
-        ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ "matrix" ];
+        ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ "matrix" "matrix-e2ee" ];
       };
     in
     {
       packages = {
-        # GC root for the expensive tool outputs and shared runtime dependencies.
-        # The build inputs alone do not keep patchelf alive after GC.
-        ci-cache = pkgs.writeText "hermes-ci-cache" (lib.concatStringsSep "\n" (
-          map toString ((lib.attrVals [ "pnpm" "ripgrep" "ffmpeg" "node" "python" "uv" ] pmPackages) ++ [
-            (pkgs.callPackage ./patchelf-fixed.nix { })
-            full.hermesVenv
-            full.hermesNpmLib.pnpmDeps
-          ])
-        ));
         node-gyp =
           (pkgs.callPackage ./lib.nix {
             inherit pmPackages;

@@ -367,8 +367,13 @@ def describe(status: Any, *, block_kind: Any = None, human: bool = False, park: 
              now: Optional[float] = None) -> Optional[dict[str, Any]]:
     """Canonical wait projection, including reader-verified todo dependency episodes."""
     if status == 'todo':
-        from hermes_cli.kanban_dependency_wait_clock import describe as dependency_wait
-        return dependency_wait(park, park_kind, since)
+        payload = park if isinstance(park, dict) else (_json(park) or {})
+        parents = payload.get('parents') if park_kind == 'dependency_wait' else None
+        if not isinstance(parents, list) or not parents or not all(isinstance(p, str) and p for p in parents):
+            return None
+        return {'wait_state': 'waiting', 'waiting_on': 'card ' + ', '.join(parents),
+                'waiting_since': epoch_s(since), 'agent_owned': False,
+                'agent_owned_certain': True, 'premise': None}
     return _describe_parked(status, block_kind=block_kind, human=human, park=park, park_kind=park_kind,
                             since=since, awaiting=awaiting, reason=reason, now=now)
 
@@ -503,7 +508,7 @@ def describe_replica(card: dict[str, Any], *, now: Optional[float] = None) -> Op
     park: dict[str, Any] = (raw_park if isinstance(raw_park, dict) else park_fields(card.get("run"))) or {}
     try:
         human = needs_human(_json(card.get("human_request")), kind=card.get("block_kind"))
-    except Exception:
+    except (TypeError, ValueError):
         human = False
     published = bool(card.get("awaiting") or card.get("wake_check"))
     outcome = park.get("outcome")

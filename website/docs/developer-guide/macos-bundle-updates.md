@@ -24,7 +24,7 @@ Existing tagged clients retain their native feed URLs. The generic
 register channels. The builder writes the legacy URL into `app-update.yml`;
 `updates.desktop_feed_base_url` can supply an explicit bucket-base URL.
 
-- Stable: `releases/darwin/stable/stable-mac.yml`
+- Stable: `releases/darwin/stable/stable-mac.yml` (and the unversioned Apple Silicon DMG alias at `releases/darwin/stable/HermesBundled-mac-arm64.dmg`, updated during stable desktop promotion with `Cache-Control: no-store`)
 - Canary: `releases/darwin/canary/canary-mac.yml`
 - Light: the same paths with `light/` between `darwin/` and the channel.
 - Artifacts: `releases/tag/TAG/FILENAME`, shared by download links and feeds.
@@ -70,56 +70,18 @@ The existing `release-signing` environment supplies:
   `CLOUDFLARE_R2_SECRET_ACCESS_KEY`: bucket access secrets.
 - `CLOUDFLARE_R2_BUCKET`, `CLOUDFLARE_R2_PUBLIC_URL`: repository/environment vars.
 
-Publishing requires the Apple credentials. The existing after-sign hook owns
-notarization, so electron-builder's second notarization path is disabled.
-The publish gate verifies the signature, stapled ticket and Gatekeeper assessment.
+Publishing requires the Apple credentials. The `afterSign` hook owns `.app`
+notarization (so electron-builder's second notarization path is disabled), and
+`artifactBuildCompleted` (`scripts/notarize-dmg.mjs`) signs the outer `.dmg`
+with `--timestamp`, notarizes and staples it, verifies `codesign`, `stapler`,
+and `spctl -t open --context context:primary-signature`, and refreshes
+`.dmg.blockmap` and feed hashes from the stapled bytes. The publish gate and
+macOS smoke verify both the outer `.dmg` and the contained `.app`.
 Recording the build refuses an update ZIP of 1 GiB (1,073,741,824 bytes) or
 more: Squirrel.Mac before Electron 44.7, which v0.22.0 ships, reads the whole ZIP
 into memory and crashes downloading one that size
 ([electron/electron#55089](https://github.com/electron/electron/issues/55089)).
 The Darwin publish job waits for the arm64 build and its smoke, and serializes channel writes.
-
-## Checkout updater: backend/client skew
-
-Checkout-managed updates are not atomic backend-and-client updates. The backend
-checkout can advance while Desktop remains open and its bundle swap is deferred.
-The POSIX handoff's `mac_swap` stages and rolls back **the bundle**, not the
-already committed backend code. Copy/install failure keeps or restores the old
-app and reports an `app-swap` follow-up warning; it does not undo the code update.
-Matching current install stamps therefore do not establish update atomicity.
-
-A legacy client without session mutation identity receives HTTP 409
-`client_upgrade_required`. The backend must not accept an unfenced edit to hide
-the mismatch. Desktop retains a client-install-wide update reminder for that
-refusal, including across ordinary notification clearing and renderer/app
-relaunch (when localStorage is available). It stores only an acknowledgement bit,
-not the failed edit, session identity or error text. The action opens **client**
-Updates, even while viewing a remote backend; a Cloud-served webapp offers reload.
-Nothing applies or restarts automatically. Explicit dismissal acknowledges the
-note; a later refusal restores it. Opening Updates alone does not establish
-compatibility or clear the reminder. After updating, retry the refused edit;
-this recovery does not replay it automatically.
-
-External `hermes-sync` safeguards are complementary: `desktop_contract_skew`
-recognizes changed session-contract files or a recent upgrade refusal, but still
-waits for the user to be away and for Desktop turns to finish before swapping.
-`desktop_bundle_lag` records lag in `deploy-check.json` and escalates overdue swaps.
-Those safeguards do not guarantee compatibility during the deferred interval.
-Do not bypass their drain/idle gates or force a busy app restart.
-
-Regression coverage:
-
-- `tests/hermes_cli/test_session_mutation_legacy_client.py` exercises real HTTP
-  refusal and verifies legacy archive/rename/delete do not change session state.
-- `tests/scripts/desktop_update/test_post_commit_bundle_failure.py` executes the
-  production shell swap functions on disposable old/new bundles after a real Git
-  contract commit. Copy failure and install-rename failure retain the advanced
-  code and complete old bundle, with an actionable warning.
-- `apps/desktop/src/store/client-upgrade-recovery.test.ts` exercises persistence,
-  reload, explicit acknowledgement, coalescing and client update targeting.
-
-These are controlled mechanism proofs, not a signed macOS installation test and
-not evidence for the cause of an earlier incident whose logs are unavailable.
 
 ## Verification limits
 

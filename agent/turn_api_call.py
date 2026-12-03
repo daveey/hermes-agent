@@ -19,7 +19,6 @@ from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholde
 from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.turn_failure_copy import site_copy, stamp_failure
-from agent import update_pause_cancel
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -47,9 +46,6 @@ class ApiCallVerdict:
 def _should_stream(agent: Any) -> bool:
     """Prefer streaming for liveness even without display consumers. Process providers
     must opt in; ACP transports and explicit session/provider disables stay non-streaming."""
-    from agent.observation_seam import active as observation_active
-    if observation_active():
-        return False  # Require original non-streaming SDK response IDs.
     if getattr(agent, "_disable_streaming", False):
         return False
     _base = str(agent.base_url or "").lower()
@@ -77,7 +73,7 @@ def perform_api_call(
     agent: Any, *, api_kwargs: Any, _original_api_kwargs: Any, _llm_middleware_trace: Any,
     _moa_prepared_request: Any, _retry: Any, thinking_spinner: Any, retry_count: Any,
     api_call_count: Any, api_request_id: Any, effective_task_id: Any, turn_id: Any,
-    interrupted: Any, messages: Any = None,
+    interrupted: Any,
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
@@ -92,20 +88,11 @@ def perform_api_call(
         nonlocal thinking_spinner
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
 
-    # [daveey] A resumed turn serves its original provider-retry epoch here, before middleware/SDK, in this
-    # execution thread (never in scheduling/activation). A Stop raises into the provider path's own handling.
-    from agent import provider_retry_deadline
-    _restored = provider_retry_deadline.wait_restored(agent, _retry, messages, api_call_count)
-    if _restored != "done":
-        if _restored == "yield":
-            yield_to_update_pause(_retry)
-        return _verdict("break")
-
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):
-        from agent.model_routing_request import validate_class_request
-        validate_class_request(agent, next_api_kwargs, streaming=_use_streaming)
+        from agent.class_routing.gateway import verify_agent_request
+        verify_agent_request(agent, next_api_kwargs)
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
 
@@ -113,78 +100,32 @@ def perform_api_call(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
-        from hermes_cli import execution_timing as _et
-        from hermes_cli.web_turn_stages import mark
-        mark('model_admitted')
-        call_t0 = time.perf_counter_ns()
-        call_c0 = time.thread_time_ns()
-        ttft_ns = 0
-        call_failed = False
-
-        def _on_first_delta():
-            nonlocal ttft_ns
-            if ttft_ns == 0:
-                ttft_ns = max(1, time.perf_counter_ns() - call_t0)
-                _et.record("turn_stages", "llm_ttft", wall_ns=ttft_ns)
-            _stop_spinner()
-
-        try:
-            if _use_streaming:
-                from agent.usage_execution import physical_call
-                return physical_call(lambda request: agent._interruptible_streaming_api_call(
-                    request, on_first_delta=_on_first_delta), next_api_kwargs,
-                    adapter=f'main/{agent.provider}/{agent.api_mode}/stream', logical_id=api_request_id)
-            from agent import relay_llm
-            from agent.usage_execution import physical_call
-            from agent.client_lifecycle import ClientLifecycleMixin
-
-            # Only the built-in native dispatch graph delegates to the shared Messages
-            # seam. Custom transports still get the conservative outer opaque gap.
-            from run_agent import AIAgent
-            native_dispatch = (agent.api_mode == 'anthropic_messages' and
-                getattr(getattr(agent, '_interruptible_api_call', None), '__func__', None)
-                is AIAgent._interruptible_api_call and
-                getattr(getattr(agent, '_anthropic_messages_create', None), '__func__', None)
-                is ClientLifecycleMixin._anthropic_messages_create)
-            def invoke(request):
-                if native_dispatch:
-                    from agent.usage_execution import owned_dispatch
-                    return owned_dispatch(agent._interruptible_api_call, request)
-                return physical_call(agent._interruptible_api_call, request,
-                    adapter=f'main/{agent.provider}/{agent.api_mode}', logical_id=api_request_id)
-
-            return relay_llm.execute(
-                next_api_kwargs,
-                invoke,
-                session_id=str(agent.session_id or ""),
-                name=str(agent.provider or "provider"),
-                model_name=str(agent.model or ""),
-                metadata={
-                    "api_mode": agent.api_mode,
-                    "api_request_id": api_request_id,
-                    "call_role": (
-                        "delegated"
-                        if getattr(agent, "is_subagent", False)
-                        else "fallback"
-                        if int(getattr(agent, "_fallback_index", 0) or 0) > 0
-                        else "primary"
-                    ),
-                    "retry_count": retry_count,
-                },
-                defer_logical_completion=True,
+        if _use_streaming:
+            return agent._interruptible_streaming_api_call(
+                next_api_kwargs, on_first_delta=_stop_spinner
             )
-        except BaseException:
-            call_failed = True
-            raise
-        finally:
-            _et.record(
-                "turn_stages",
-                "llm_api_call",
-                wall_ns=time.perf_counter_ns() - call_t0,
-                cpu_ns=time.thread_time_ns() - call_c0,
-                ttfb_ns=ttft_ns,
-                error=call_failed,
-            )
+        from agent import relay_llm
+
+        return relay_llm.execute(
+            next_api_kwargs,
+            agent._interruptible_api_call,
+            session_id=str(agent.session_id or ""),
+            name=str(agent.provider or "provider"),
+            model_name=str(agent.model or ""),
+            metadata={
+                "api_mode": agent.api_mode,
+                "api_request_id": api_request_id,
+                "call_role": (
+                    "delegated"
+                    if getattr(agent, "is_subagent", False)
+                    else "fallback"
+                    if int(getattr(agent, "_fallback_index", 0) or 0) > 0
+                    else "primary"
+                ),
+                "retry_count": retry_count,
+            },
+            defer_logical_completion=True,
+        )
 
     from hermes_cli.middleware import run_llm_execution_middleware
 
@@ -197,17 +138,13 @@ def perform_api_call(
         if _model_request_active is not None:
             _model_request_active.set()
     try:
-        # [daveey] t_01a1d293248f5e12: a request issued at a step boundary yields to a core-update pause.
-        from hermes_cli import execution_timing as _et
-        with update_pause_cancel.model_request_in_flight(agent, messages, api_call_count=api_call_count):
-            with _et.stage("turn_stages", "llm_middleware"):
-                response = run_llm_execution_middleware(
-                    api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
-                    task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
-                    session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
-                    provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
-                    api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
-                )
+        response = run_llm_execution_middleware(
+            api_kwargs, _perform_api_call, original_request=_original_api_kwargs,
+            task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
+            session_id=agent.session_id or "", platform=agent.platform or "", model=agent.model,
+            provider=agent.provider, base_url=agent.base_url, api_mode=agent.api_mode,
+            api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
+        )
     finally:
         with _bracket:
             if _model_request_active is not None:
@@ -225,22 +162,7 @@ def perform_api_call(
         else:
             interrupted = True
         return _verdict("break")
-    if update_pause_cancel.model_yield_requested(agent):
-        # The update's cancel landed as the response arrived: drop it like a cancelled one, so the turn
-        # pauses at the boundary the request was issued from instead of acting with the pause pending.
-        thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
-        response = None
-        yield_to_update_pause(_retry)
-        return _verdict("break")
     return _verdict("fallthrough")
-
-
-def yield_to_update_pause(_retry: Any) -> None:
-    """[daveey] t_01a1d293248f5e12: a model request the core-update pause cancelled produced nothing to keep.
-    Re-issue the same logical iteration (the redirect restart: iteration count and budget refunded, bounded by
-    ``max_retries``); ``begin_iteration`` then takes the pending cancel and pauses at the step boundary, with no
-    partial or interrupt row after the tool results."""
-    _retry.restart_with_redirected_messages = True
 
 
 @dataclass
@@ -270,16 +192,9 @@ def handle_api_interrupt(
     if agent._has_pending_redirect() and agent.clear_interrupt(preserve_redirect=True):
         _retry.restart_with_redirected_messages = True
         return ApiInterruptVerdict("break", thinking_spinner, interrupted, final_response)
-    if update_pause_cancel.model_yield_requested(agent):
-        # [daveey] t_01a1d293248f5e12: the core-update pause cancelled this boundary request. Its partial text is
-        # dropped (the resumed turn re-issues the request); the pause lands at the boundary (begin_iteration).
-        yield_to_update_pause(_retry)
-        return ApiInterruptVerdict("break", thinking_spinner, interrupted, final_response)
     api_elapsed = time.time() - api_start_time
     agent._vprint(f"{agent.log_prefix}⚡ Interrupted during API call.", force=True)
     interrupted = True
-    from agent.interrupt_control import record_api_interrupt
-    _interrupt_info = record_api_interrupt(agent, api_elapsed, messages)
     # A Stop during the empty-response nudge request leaves the synthetic assistant+nudge
     # pair after an executed tool result; strip it so the row appended below follows the tool
     # row (the finalizer then closes the tail with this exit's own reason).
@@ -291,13 +206,12 @@ def handle_api_interrupt(
         # The interrupted row is replayed next turn; looped bytes there re-seed the loop
         # (#112764). Same hidden shape as the redirect placeholder: nothing visible in the
         # transcript, a neutral api_content so the pre-call sanitizer does not re-heal it.
-        append_message(messages, {**hidden_interrupt_placeholder_row(),
-                                  "display_metadata": {"interrupt": _interrupt_info}})
+        append_message(messages, {**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"})
         final_response = REPETITION_LOOP_INTERRUPTED
     elif _partial:
         append_message(messages, {
-            "role": "assistant", "content": _partial,
-            "display_metadata": {"interrupted": True, "interrupt": _interrupt_info},
+            "role": "assistant", "content": _partial, "finish_reason": "interrupted",
+            "display_metadata": {"interrupted": True},
         })
         final_response = _partial
     else:
@@ -342,12 +256,13 @@ def nous_rate_limit_guard(
             pass
         try:
             from agent.nous_rate_guard import (
-                nous_rate_limit_remaining, format_remaining as _fmt_nous_remaining
+                active_nous_cooldown, format_remaining as _fmt_nous_remaining
             )
             from hermes_cli import anon_auth
             _anonymous = anon_auth.is_anonymous_agent(agent)
-            _nous_remaining = nous_rate_limit_remaining(anonymous=_anonymous)
-            if _nous_remaining is not None and _nous_remaining > 0:
+            cooldown = active_nous_cooldown(anonymous=_anonymous)
+            if cooldown is not None:
+                _nous_remaining = cooldown.reset_at - time.time()
                 reset = _fmt_nous_remaining(_nous_remaining)
                 if _anonymous:
                     _nous_msg = anon_auth.FREE_TIER_RATE_LIMIT_CHAT.format(
@@ -378,7 +293,7 @@ def nous_rate_limit_guard(
                     "error": _nous_msg,
                     # The free tier's card body and its sign-in door (agent/error_surface.py).
                     **({"free_tier": {"kind": "rate_limited", "message": anon_auth.FREE_TIER_RATE_LIMIT_CARD.format(
-                        reset=anon_auth.friendly_wait(_nous_remaining))}} if _anonymous else {}),
+                        reset=anon_auth.friendly_wait(_nous_remaining))}} if _anonymous else cooldown.free_plan_fields(agent)),
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop

@@ -8,11 +8,6 @@ import { $tabFlashText, flagTabAttention } from './browser-tab-attention'
 import { installBrowserTabTitle } from './browser-tab-title'
 
 vi.mock('@/lib/host-capabilities', () => ({ hostHas: (name: string) => name === 'tabTitleStatus' }))
-// This suite owns tab-attention timers, not the fork's unrelated Kanban freshness clock.
-vi.mock('./session-dot-state', async () => {
-  const { atom } = await import('nanostores')
-  return { $unreadSessionCount: atom(0) }
-})
 
 const ICON = 'http://localhost/icon.png'
 const BADGED = 'data:image/png;base64,badged'

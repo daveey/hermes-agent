@@ -18,10 +18,8 @@ import { useI18n } from '@/i18n'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
 import { isSlashCommandText } from '@/lib/chat-runtime'
 import { triggerHaptic } from '@/lib/haptics'
-import { asStopOrigin, interruptParams, type StopOrigin } from '@/lib/stop-origin'
 import { clearClarifyRequest } from '@/store/clarify'
 import type { ComposerAttachment } from '@/store/composer'
-import { getQueuedPrompts } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
@@ -65,7 +63,6 @@ import {
   revalidateEditPlan,
   runRewindSubmit,
   sealAcceptedCorrection,
-  stopLatchesInterrupt,
   type SurvivorUserRowIds
 } from '../session/hooks/use-prompt-actions/rewind'
 import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
@@ -359,10 +356,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     [listTileSession, scope.attachments.$attachments, submitPromptText]
   )
 
-  // A tile's Stop names the tile; its composer's Esc keeps the gesture too (`tile:esc`).
-  const cancelRun = useCallback(async (gesture?: StopOrigin) => {
+  const cancelRun = useCallback(async () => {
     const sessionId = runtimeIdRef.current
-    const origin: StopOrigin = asStopOrigin(gesture) === 'esc' ? 'tile:esc' : 'tile'
 
     // Frontend busy clears immediately; gateway wind-down can lag (#83855).
     markSessionRecentlyInterrupted(sessionId)
@@ -376,7 +371,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       streamId: null,
       pendingBranchGroup: null,
       needsInput: false,
-      interrupted: stopLatchesInterrupt(state, getQueuedPrompts(state.storedSessionId ?? storedIdRef.current))
+      interrupted: true
     }))
 
     clearSessionTodos(sessionId)
@@ -390,7 +385,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       await withSessionNotFoundResume(
         sessionId,
         storedIdRef.current,
-        liveId => requestSessionGateway('session.interrupt', interruptParams(liveId, origin)),
+        liveId => requestSessionGateway('session.interrupt', { session_id: liveId }),
         {
           requestGateway: requestSessionGateway,
           onRecovered: bindRecoveredRuntime
@@ -539,7 +534,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       truncateRowId?: number,
       sourceText?: string,
       rebindRowIds?: readonly number[],
-      confirmDeepTruncate?: boolean
+      confirmDeepTruncate?: boolean,
+      submissionId?: string
     ) =>
       runRewindSubmit(
         requestSessionGateway,
@@ -555,7 +551,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         truncateRowId,
         sourceText,
         rebindRowIds,
-        confirmDeepTruncate
+        confirmDeepTruncate,
+        submissionId
       ),
     [bindRecoveredRuntime, requestSessionGateway]
   )
@@ -616,7 +613,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
             plan.truncateRowId,
             plan.sourceText,
             durableRowIdsForRebind(messages),
-            plan.confirmDeepTruncate
+            plan.confirmDeepTruncate,
+            plan.submissionId
           )
         )
       } catch (err) {

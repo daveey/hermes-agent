@@ -26,17 +26,17 @@ import {
 } from '../chrome'
 import { shellOwnsPress } from '../reorderable-list'
 
-import { overviewFilterPolicy as filterPolicy } from './filtered-overview'
 import { ownedNewSessionHandlers } from './gateway-project-rows'
 import {
   expandedProjectSessions,
   latestProjectSessions,
+  PROJECT_PREVIEW_COUNT,
   PROJECT_SESSION_PAGE,
   useRevealedRows,
   useWorkspaceNodeOpen
 } from './model'
 import { ProjectContextMenu, ProjectMenu } from './project-menu'
-import { type SidebarProjectTree } from './workspace-groups'
+import { excludeProjectSessions, type SidebarProjectTree } from './workspace-groups'
 import { WorkspaceAddButton, WorkspaceShowMoreRow } from './workspace-header'
 
 // A bare color dot (no icon) or an icon glyph — tinted by `color` when set, else
@@ -83,8 +83,6 @@ export function ProjectBackRow({ label, onClick }: { label: string; onClick: () 
 
 interface ProjectOverviewRowProps {
   project: SidebarProjectTree
-  /** Display-only machine heading; the group header replaces this row's "+", not its owner-specific menus. */
-  presentation?: { heading: React.ReactNode; hideActions?: boolean }
   onEnter?: (id: string) => void
   /** `owner` is set for a project another gateway owns: the session starts there. */
   onNewSession?: (path: null | string, owner?: AgentProfileRoute) => void
@@ -108,29 +106,8 @@ interface ProjectOverviewRowProps {
   style?: React.CSSProperties
 }
 
-function overviewPresentation(project: SidebarProjectTree, presentation: ProjectOverviewRowProps['presentation']) {
-  return {
-    label: presentation?.heading ?? project.label,
-    menu: !project.isNoProject
-  }
-}
-
-function overviewHandlers(
-  project: SidebarProjectTree,
-  presentation: ProjectOverviewRowProps['presentation'],
-  onNewSession: ProjectOverviewRowProps['onNewSession'],
-  onNewSessionSplit: ProjectOverviewRowProps['onNewSessionSplit']
-) {
-  return ownedNewSessionHandlers(
-    project,
-    presentation?.hideActions ? undefined : onNewSession,
-    presentation?.hideActions ? undefined : onNewSessionSplit
-  )
-}
-
 export function ProjectOverviewRow({
   project,
-  presentation,
   onEnter,
   onNewSession: onNewSessionIn,
   onNewSessionSplit: onNewSessionSplitIn,
@@ -148,15 +125,7 @@ export function ProjectOverviewRow({
   const { t } = useI18n()
   const s = t.sidebar
   const isActive = project.id === activeProjectId
-
-  const { onNewSession, onNewSessionSplit } = overviewHandlers(
-    project,
-    presentation,
-    onNewSessionIn,
-    onNewSessionSplitIn
-  )
-
-  const display = overviewPresentation(project, presentation)
+  const { onNewSession, onNewSessionSplit } = ownedNewSessionHandlers(project, onNewSessionIn, onNewSessionSplitIn)
   const [open, toggleOpen] = useWorkspaceNodeOpen(project.id)
   // The appearance popover anchors here (the full row) so it opens flush with
   // the sidebar's content edge regardless of which side the sidebar is on.
@@ -167,29 +136,20 @@ export function ProjectOverviewRow({
   // rather than widening every project's preview window.
   const [expanded, setExpanded] = useState<SidebarProjectTree | null>(null)
   const [expanding, setExpanding] = useState(false)
-  const limit = filterPolicy.limit(project.filteredOverview, showAllSessions, expanded)
+  const limit = showAllSessions || expanded ? Infinity : PROJECT_PREVIEW_COUNT
   const fetched = (previewSessions ?? []).slice(0, limit)
-  // A preview override (even an empty one: its rows moved away) is the live
-  // overlay's answer; only its absence falls back to the snapshot lanes.
-  const recent = previewSessions ? fetched : latestProjectSessions(project, limit)
+  const recent = fetched.length ? fetched : latestProjectSessions(project, limit)
   // The hydrated lanes come straight from the backend, so — like the drill-in
   // (index.tsx) — they haven't been through the tree's exclusion filter yet.
-  const visible = filterPolicy.expanded(project, expanded, isSessionHidden)
+  const visible = expanded && isSessionHidden ? excludeProjectSessions(expanded, isSessionHidden) : expanded
   const preview = renderRows ? (visible ? expandedProjectSessions(recent, visible) : recent) : []
   // Once hydrated, the whole project is reachable but mounts a page at a time
   // (a project can hold thousands of chats; the collapsed preview stays 3).
   const page = useRevealedRows(preview, PROJECT_SESSION_PAGE)
-  const rows = filterPolicy.rows(project.filteredOverview, expanded, page.shown, preview)
+  const rows = expanded ? page.shown : preview
   const total = project.sessionCount - hiddenSessionCount
   const hiddenCount = total - preview.length
-
-  const offerShowAll = filterPolicy.offer(
-    project.filteredOverview,
-    showAllSessions,
-    expanded,
-    preview.length,
-    hiddenCount
-  )
+  const offerShowAll = !showAllSessions && !expanded && preview.length > 0 && hiddenCount > 0
 
   // #124808: a path-less explicit project (multi-folder, never assigned a
   // primary_path) still carries repo roots. Its trunk "+" must anchor at
@@ -242,7 +202,7 @@ export function ProjectOverviewRow({
       labelClassName={cn('hover:text-foreground hover:underline', isActive && 'text-foreground')}
       onClick={() => onEnter?.(project.id)}
     >
-      {display.label}
+      {project.label}
     </SidebarRowLink>
   )
 
@@ -254,7 +214,7 @@ export function ProjectOverviewRow({
               delete — but it still starts sessions: a null path is the "no
               folder" chat. New session sits outermost: it's the one you reach
               for. */}
-          {display.menu && <ProjectMenu anchorRef={rowRef} isActive={isActive} project={project} />}
+          {!project.isNoProject && <ProjectMenu anchorRef={rowRef} isActive={isActive} project={project} />}
           {onNewSession && (
             <WorkspaceAddButton
               label={s.newSessionIn(project.label)}
@@ -335,7 +295,7 @@ export function ProjectOverviewRow({
       style={style}
     >
       {/* Home has no per-project actions, so it gets no right-click menu. */}
-      {!display.menu ? (
+      {project.isNoProject ? (
         shell
       ) : (
         <ProjectContextMenu isActive={isActive} project={project}>
@@ -348,7 +308,7 @@ export function ProjectOverviewRow({
           {offerShowAll && (
             <WorkspaceShowMoreRow disabled={expanding} label={s.projects.showAllCount(total)} onClick={showAll} />
           )}
-          {!project.filteredOverview && expanded && page.more > 0 && (
+          {expanded && page.more > 0 && (
             <WorkspaceShowMoreRow label={s.showMoreIn(page.more, project.label)} onClick={page.showMore} />
           )}
         </SidebarRowNest>

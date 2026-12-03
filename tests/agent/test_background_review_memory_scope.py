@@ -114,70 +114,6 @@ class TestExplicitRefineOrigin:
         assert fork._memory_write_origin == "background_review"
         assert fork._review_attended is explicit
 
-    @pytest.mark.parametrize("routed", [False, True])
-    def test_fork_seeds_read_marks_from_the_history_it_replays(self, routed):
-        """Read-before-write: the fork seeds marks from exactly the history it will see (full
-        snapshot, or the digest when routed), after resetting and in its own context."""
-        seeded, replayed = [], []
-        snapshot = [{"role": "user", "content": "hi"}]
-
-        def fake_build(agent, task_cfg=None, *, max_iterations, write_origin="background_review"):
-            fork = SimpleNamespace(
-                _memory_enabled=True, _user_profile_enabled=False, _memory_write_origin=write_origin,
-                run_conversation=lambda **kw: replayed.append(kw["conversation_history"]),
-                _session_messages=[])
-            return fork, {}, routed
-
-        noop = lambda *a, **k: None
-        digest = [{"role": "user", "content": "digest"}]
-        with patch.object(bg, "build_cache_parity_fork", fake_build), \
-                patch.object(bg, "_digest_history", lambda m: digest), \
-                patch.object(bg, "_track_review_fork", noop), \
-                patch.object(bg, "_snapshot_review_usage", lambda a: {}), \
-                patch.object(bg, "_record_review_usage_to_parent", noop), \
-                patch.object(bg, "finish_background_review_run", noop), \
-                patch.object(bg, "_release_fork_clients", noop), \
-                patch("tools.skill_manager_guards.seed_background_review_reads_from_history",
-                      lambda history, session_id=None, stale=None: seeded.append((history, session_id)) or 0):
-            bg._run_review_fork(SimpleNamespace(session_id="s1"), snapshot, "p", None, None,
-                                bg._ReviewForkState())
-        expected = digest if routed else snapshot
-        assert seeded == [(expected, "s1")]
-        assert replayed == [expected]
-
-
-    def test_fork_prompt_names_skills_whose_replayed_copy_is_stale(self):
-        """The parent loaded kanban-orchestrator; another session's review edited it since. The
-        fork must be told its copy is stale, else it patches blind and read-before-write refuses
-        (coach bug: kanban-orchestrator refusals in long-lived sessions)."""
-        prompts = []
-
-        def fake_build(agent, task_cfg=None, *, max_iterations, write_origin="background_review"):
-            fork = SimpleNamespace(
-                _memory_enabled=True, _user_profile_enabled=False, _memory_write_origin=write_origin,
-                run_conversation=lambda **kw: prompts.append(kw["user_message"]),
-                _session_messages=[])
-            return fork, {}, False
-
-        def fake_seed(history, session_id=None, stale=None):
-            stale.extend([("kanban-orchestrator", None), ("bb", "references/x.md")])
-            return 0
-
-        noop = lambda *a, **k: None
-        with patch.object(bg, "build_cache_parity_fork", fake_build), \
-                patch.object(bg, "_track_review_fork", noop), \
-                patch.object(bg, "_snapshot_review_usage", lambda a: {}), \
-                patch.object(bg, "_record_review_usage_to_parent", noop), \
-                patch.object(bg, "finish_background_review_run", noop), \
-                patch.object(bg, "_release_fork_clients", noop), \
-                patch("tools.skill_manager_guards.seed_background_review_reads_from_history", fake_seed):
-            bg._run_review_fork(SimpleNamespace(session_id="s1"), [{"role": "user", "content": "hi"}],
-                                "p", None, None, bg._ReviewForkState())
-        assert len(prompts) == 1
-        assert "kanban-orchestrator (SKILL.md)" in prompts[0]
-        assert "bb (references/x.md)" in prompts[0]
-        assert "stale" in prompts[0] and "skill_view" in prompts[0]
-
 
 class TestConsolidationProposalSurfaces:
     """The fork's own review summary is never published back, so a consolidation the delete
@@ -261,37 +197,3 @@ class TestConsolidationProposalSurfaces:
         ]
         actions = bg.summarize_background_review_actions(review_messages, [])
         assert any("staged for your approval" in a for a in actions)
-
-
-class TestReviewPromptLiveBudget:
-    """An unattended memory review gets live per-store free space plus the staging rule; the
-    replayed system-prompt header is frozen at session start and was days stale."""
-
-    def _agent(self, tmp_path, monkeypatch):
-        from tools.memory_tool_store import MemoryStore
-        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
-        store = MemoryStore(memory_char_limit=200, user_char_limit=100)
-        store.load_from_disk()
-        store.add("memory", "m" * 150)
-        return SimpleNamespace(_memory_store=store)
-
-    def test_unattended_memory_review_prompt_has_live_budget(self, tmp_path, monkeypatch):
-        agent = self._agent(tmp_path, monkeypatch)
-        _, prompt = bg.spawn_background_review_thread(agent, [], review_memory=True, review_skills=False)
-        assert "Live memory budget" in prompt
-        assert "150/200 chars — a new entry of at most 47 chars fits" in prompt
-        assert "staged for the user's approval" in prompt
-        _, combined = bg.spawn_background_review_thread(agent, [], review_memory=True, review_skills=True)
-        assert "Live memory budget" in combined
-
-    def test_skill_only_and_explicit_reviews_omit_it(self, tmp_path, monkeypatch):
-        agent = self._agent(tmp_path, monkeypatch)
-        _, skills = bg.spawn_background_review_thread(agent, [], review_memory=False, review_skills=True)
-        _, explicit = bg.spawn_background_review_thread(
-            agent, [], review_memory=True, review_skills=False, explicit=True)
-        assert "Live memory budget" not in skills
-        assert "Live memory budget" not in explicit
-
-    def test_agent_without_store_keeps_plain_prompt(self):
-        _, prompt = bg.spawn_background_review_thread(SimpleNamespace(), [], review_memory=True)
-        assert prompt == bg._MEMORY_REVIEW_PROMPT

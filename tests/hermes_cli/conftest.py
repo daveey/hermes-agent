@@ -5,87 +5,6 @@ from __future__ import annotations
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _admitting_hub_judge(monkeypatch):
-    """Hub admission never reaches a live model in tests. [daveey]
-
-    Legacy placement/move/routing suites pin the pre-admission logic, so the default fake
-    admits (the old "stays on the hub" outcome). Gate behaviour is tested with the explicit
-    ``hub_judge`` fixture (tests/hermes_cli/hub_judge_support.py) and tests/test_kanban_hub_admission*.
-    """
-    from hermes_cli import kanban_hub_admission as judge
-    from tests.hermes_cli.hub_judge_support import FakeJudge
-    monkeypatch.setattr(judge, "admit", FakeJudge())
-
-
-@pytest.fixture(autouse=True)
-def _spend_reviewer_off(request, monkeypatch):
-    """Spend stops route to their chat or decision card, as before the reviewer, unless a test opts in. [daveey]
-
-    The reviewer judges with a live model from a daemon thread; the routing suites pin what happens once it is
-    off or has escalated. Reviewer behaviour is tested with the ``spend_reviewer`` fixture.
-    """
-    if "spend_reviewer" in request.fixturenames:
-        return
-    from hermes_cli import kanban_spend_reviewer as reviewer
-    monkeypatch.setattr(reviewer, "settings", lambda cfg=None: (False, reviewer.DEFAULT_MAX_GRANTS))
-
-
-@pytest.fixture(autouse=True)
-def _owner_backfill_off(request, monkeypatch):
-    """The dispatcher's hourly owner-chat backfill (``kanban_owner_chat.maybe_backfill``) stays out of the
-    dispatcher suites, which pin exact links and subscriptions; ``owner_backfill`` opts a test in. [daveey]"""
-    if "owner_backfill" in request.fixturenames:
-        return
-    from hermes_cli import kanban_owner_chat as owner
-    monkeypatch.setattr(owner, "maybe_backfill", lambda conn, *, now: None)
-
-
-@pytest.fixture
-def owner_backfill():
-    """Run the real hourly owner-chat backfill from dispatcher maintenance."""
-
-
-@pytest.fixture
-def spend_reviewer(monkeypatch):
-    """The reviewer on, its judge a scripted double: append verdict dicts to the returned list."""
-    from hermes_cli import kanban_spend_reviewer as reviewer
-    verdicts: list = []
-    monkeypatch.setattr(reviewer, "settings", lambda cfg=None: (True, reviewer.DEFAULT_MAX_GRANTS))
-    monkeypatch.setattr(reviewer, "judge", lambda ctx: verdicts.pop(0) if verdicts else None)
-    return verdicts
-
-
-@pytest.fixture(autouse=True)
-def _isolate_kanban_worker_process_registries(monkeypatch):
-    """Spawn doubles and exit classifications belong to one test, not the next tick's test.
-
-    Restoring Popen alone leaves its fake handles parked in the dispatcher's registries.
-    Use fresh dictionaries rather than clearing shared ones so teardown restores their owner.
-    """
-    from hermes_cli import kanban_db_dispatch
-    from hermes_cli import kanban_queue_reason
-
-    monkeypatch.setattr(kanban_db_dispatch, "_live_worker_procs", {})
-    monkeypatch.setattr(kanban_db_dispatch, "_recent_worker_exits", {})
-    monkeypatch.setattr(kanban_queue_reason, "_streaks", {})  # transient Board-failure streaks are per test
-    from hermes_cli import kanban_sync_claims
-    monkeypatch.setattr(kanban_sync_claims, "_STATE", kanban_sync_claims._State())  # a test's sync loop gates only it
-
-
-@pytest.fixture
-def isolate_usage_accounting(monkeypatch):
-    """Exercise unrelated retry/hold policy without inventing usage for lost turns.
-
-    Opt-in only: these lifecycle fixtures deliberately lose worker results. Their
-    next claim is now correctly accounting-held; accounting/admission integration
-    is exercised without this double in test_kanban_usage_accounting{,_sync}.py.
-    All decision, custody, failure and ordinary spend-budget gates stay real.
-    """
-    from hermes_cli import kanban_usage_accounting
-    monkeypatch.setattr(kanban_usage_accounting, "pending", lambda conn, task_id: [])
-
-
 @pytest.fixture
 def all_assignees_spawnable(monkeypatch):
     """Pretend every assignee maps to a real Hermes profile.
@@ -184,24 +103,6 @@ def _source_channels_resolve_locally(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _pr_state_offline(monkeypatch):
-    """Keep the respawn guard's PR-state lookup off the network: gh "fails", so ``active_pr``
-    holds exactly as before (fail closed). Tests of the lookup re-patch ``_gh_pr_state``. [daveey]"""
-    try:
-        from hermes_cli import kanban_db_dispatch_pr_state as prs
-    except Exception:
-        return
-    prs.clear_cache()
-    monkeypatch.setattr(prs, "_gh_pr_state", lambda url: None)
-    from hermes_cli import kanban_dependency_review_relink as relink
-    relink.clear_cache()
-    monkeypatch.setattr(relink, "_gh_pr_head", lambda url: None)
-    yield
-    prs.clear_cache()
-    relink.clear_cache()
-
-
-@pytest.fixture(autouse=True)
 def _no_detached_commit_graph_writer(monkeypatch):
     """The update's maintenance starts a detached ``git commit-graph write`` on the checkout it ran
     from: in a test, this repository or a tmp copy deleted under it. In-process runs never spawn it."""
@@ -286,33 +187,3 @@ def probe_root(tmp_path):
     """
     (tmp_path / "hermes_bootstrap.py").write_text("", encoding="utf-8")
     return tmp_path
-
-
-# Sync suites that prove WHAT a repair pass heals or credits, under the real clock, one round after a write by
-# another connection. Production batches such passes (``LOCAL_WRITE_REPAIR_MIN_S``); the batching itself is
-# pinned with the real constant in test_kanban_sync_repair_window.py. Listed by name so a new suite gets the
-# production window by default.
-_LOCAL_WRITES_REPAIR_AT_ONCE = frozenset(f"test_kanban_sync_{name}" for name in (
-    "client", "copy_chat_links", "copy_links", "feed_apply_credit", "idle_round", "own_writes",
-    "partition_repair", "placeholder_links", "repair_content", "round_connections"))
-
-
-@pytest.fixture(autouse=True)
-def _sync_repair_local_write_window(request, monkeypatch):
-    if request.module.__name__.rpartition(".")[2] in _LOCAL_WRITES_REPAIR_AT_ONCE:
-        from hermes_cli import kanban_sync_repair_window
-        monkeypatch.setattr(kanban_sync_repair_window, "LOCAL_WRITE_REPAIR_MIN_S", 0.0)
-
-
-@pytest.fixture(autouse=True)
-def _reset_retired_host_loops():
-    """A superseded or code-skewed watchdog under test retires this process's host loops; undo it after."""
-    yield
-    from tests._fixtures.host_loop_reset import reset_retired_host_loops
-    reset_retired_host_loops()
-
-
-def pytest_addoption(parser):
-    """Explicit cross-repository input for the courier/core integration gate."""
-    parser.addoption("--card-answer-courier", default=None,
-                     help="Exact hermes-hub client source for test_card_answer_courier_integration.py")

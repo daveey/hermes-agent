@@ -31,7 +31,6 @@ import types
 from pathlib import Path
 
 import pytest
-pytestmark = pytest.mark.usefixtures("no_background_link_refresh")
 
 from tui_gateway import server
 from tui_gateway.turn_marker import (
@@ -114,20 +113,14 @@ def turn_env(monkeypatch, tmp_path, marker_home):
 # ── Marker module ──────────────────────────────────────────────────────
 
 
-def test_marker_roundtrip(tmp_path, monkeypatch):
-    started_at = 1_700_000_000.125
-    # Patch only the marker's clock, not the shared time module: scheduling
-    # delays must not affect this persistence round-trip assertion.
-    clock = types.SimpleNamespace(time=lambda: started_at)
-    monkeypatch.setattr("tui_gateway.turn_marker.time", clock)
+def test_marker_roundtrip(tmp_path):
     record_turn_start(tmp_path, "abc", "fix the bug", attempts=1)
-    clock.time = lambda: started_at + 60
 
     marker = read_turn_marker(tmp_path, "abc")
     assert marker is not None
     assert marker["prompt"] == "fix the bug"
     assert marker["attempts"] == 1
-    assert marker["started_at"] == started_at
+    assert marker["started_at"] == pytest.approx(time.time(), abs=5)
 
     clear_turn_marker(tmp_path, "abc")
     assert read_turn_marker(tmp_path, "abc") is None
@@ -227,12 +220,12 @@ def test_interrupt_racing_marker_write_cannot_leave_recovery_state(
     session = _session(agent=agent, running=True)
     _patch_local_interrupt(monkeypatch, session)
 
-    def write_after_stop(home, key, prompt, *, attempts=0, auto_continue=True, **kwargs):
+    def write_after_stop(home, key, prompt, *, attempts=0, auto_continue=True):
         response = server._methods["session.interrupt"](
             "stop-during-write", {"session_id": "runtime-race"}
         )
         assert response["result"]["status"] == "interrupted"
-        return record_turn_start(home, key, prompt, attempts=attempts, auto_continue=auto_continue, **kwargs)
+        record_turn_start(home, key, prompt, attempts=attempts, auto_continue=auto_continue)
 
     monkeypatch.setattr(server, "record_turn_start", write_after_stop)
 
@@ -374,7 +367,7 @@ def test_older_agent_still_gets_the_post_turn_stamp(emits, turn_env, marker_home
     original behavior — the row is typed once the turn concludes."""
     stamped: list = []
 
-    class _LegacyDB:
+    class _Messages:
         def set_latest_matching_message_display_kind(self, session_id, **kwargs):
             stamped.append((session_id, kwargs["display_kind"]))
             return True
@@ -386,7 +379,7 @@ def test_older_agent_still_gets_the_post_turn_stamp(emits, turn_env, marker_home
         session_id="session-key",
         run_conversation=_run,
         clear_interrupt=lambda: None,
-        _session_db=_LegacyDB(),
+        persistence=types.SimpleNamespace(messages=_Messages()),
     )
     note = server._auto_continue_note("the original prompt")
 
@@ -414,52 +407,6 @@ def schedule_env(monkeypatch, marker_home):
         lambda rid, sid, session, text, **kw: submitted.append((text, kw)),
     )
     return submitted
-
-
-@pytest.mark.parametrize("paused", [False, True])
-@pytest.mark.parametrize("status", ["started", "unknown", None])
-def test_second_gate_ownership_race_keeps_continuation_without_card(
-    monkeypatch, emits, turn_env, marker_home, paused, status
-):
-    """Real kickoff/submit: custody can appear after the first slot check."""
-    record_turn_start(marker_home, "session-key", "original request", attempts=1)
-    if paused:
-        from tui_gateway.turn_marker import mark_turn_paused
-        mark_turn_paused(marker_home, "session-key", "core_update_pause")
-    marker = read_turn_marker(marker_home, "session-key")
-    session = _session()
-    checks, errors, turns = [], [], []
-    refusal = types.SimpleNamespace(
-        reason="SESSION_NOT_OWNED", ledger_status=status,
-        ownership_cause="ledger_started" if status else "lease_foreign", holder_pid=0)
-
-    def slot(*args, **kwargs):
-        checks.append(kwargs)
-        return None if len(checks) == 1 else refusal
-
-    monkeypatch.setattr(server, "_load_cfg", dict)
-    monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)
-    monkeypatch.setattr(server, "_wait_agent", lambda *args, **kwargs: None)
-    monkeypatch.setattr(server, "_session_moved_refusal", lambda _: None)
-    monkeypatch.setattr(server, "_ensure_active_session_slot", slot)
-    monkeypatch.setattr(server, "_emit_terminal_turn_error", lambda *a, **k: errors.append(a))
-    monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: turns.append(a))
-    before = time.monotonic()
-
-    assert server._maybe_schedule_auto_continue("sid", session, "session-key") is not None
-
-    assert len(checks) == 2  # preflight passed; the actual submit lost custody
-    assert errors == []
-    assert turns == []
-    assert session["running"] is False
-    assert session["_auto_continue_scheduled"] is False
-    assert session["_auto_continue_retry_after"] >= before + 30
-    assert session["_turn_owner_refusal"] == "SESSION_NOT_OWNED"
-    assert read_turn_marker(marker_home, "session-key") == marker
-    assert "_auto_continue_prompt" not in session
-    # A resume during backoff cannot dispatch or consume another attempt.
-    assert server._maybe_schedule_auto_continue("sid", session, "session-key") is None
-    assert len(checks) == 2
 
 
 def test_fresh_marker_schedules_continuation(emits, schedule_env, marker_home):
@@ -496,7 +443,7 @@ def test_hosted_room_marker_is_left_to_the_driver(schedule_env, marker_home):
 def test_stale_marker_is_cleared_not_continued(schedule_env, marker_home, monkeypatch):
     record_turn_start(marker_home, "session-key", "old prompt")
     monkeypatch.setattr(
-        server, "time", types.SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic)
+        server, "time", types.SimpleNamespace(time=lambda: time.time() + 3600)
     )
 
     result = server._maybe_schedule_auto_continue("sid", _session(), "session-key")
@@ -514,7 +461,7 @@ def test_config_widens_freshness_window(emits, schedule_env, marker_home, monkey
         lambda: {"desktop": {"auto_continue": {"freshness_minutes": 120}}},
     )
     monkeypatch.setattr(
-        server, "time", types.SimpleNamespace(time=lambda: time.time() + 3600, monotonic=time.monotonic)
+        server, "time", types.SimpleNamespace(time=lambda: time.time() + 3600)
     )
 
     result = server._maybe_schedule_auto_continue("sid", _session(), "session-key")
@@ -545,17 +492,6 @@ def test_disabled_by_config(schedule_env, marker_home, monkeypatch):
 
     assert result is None
     assert not schedule_env
-
-
-def test_unparseable_max_attempts_keeps_the_default_cap(schedule_env, marker_home, monkeypatch):
-    """``max_attempts: "abc"`` parses as the default cap (2), the same parse the sidebar reader uses
-    (``auto_continue_bounds``): attempt 1 still continues instead of the config raising."""
-    monkeypatch.setattr(server, "_load_cfg", lambda: {"desktop": {"auto_continue": {"max_attempts": "abc"}}})
-    assert server._auto_continue_config() == (True, 900.0, 2)
-    record_turn_start(marker_home, "session-key", "prompt", attempts=1)
-
-    assert server._maybe_schedule_auto_continue("sid", _session(), "session-key") is not None
-    assert len(schedule_env) == 1
 
 
 def test_no_marker_means_no_continuation(schedule_env, marker_home):
