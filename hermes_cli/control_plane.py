@@ -23,10 +23,12 @@ import urllib.parse
 import urllib.request
 from typing import Any, Iterator, Mapping, Optional
 
+from hermes_cli import aurora_env
+
 URL_ENV = "HERMES_CONTROL_PLANE_URL"
-URL_ENVS = (URL_ENV, "HERMES_AURORA_CP_URL")
+URL_ENVS = aurora_env.URL_ENV_KEYS
 TOKEN_ENV = "HERMES_CONTROL_PLANE_TOKEN"
-TOKEN_ENVS = (TOKEN_ENV, "HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN")
+TOKEN_ENVS = aurora_env.TOKEN_ENV_KEYS
 CARD_ACTIONS = frozenset({"release", "archive", "unblock", "complete", "block", "reclaim"})
 OPERATOR_ACTIONS = ("release", "archive")  # always offered, whatever the card's status
 
@@ -63,21 +65,21 @@ def _section(config: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
 def configured_url(config: Optional[Mapping[str, Any]] = None,
                    env: Optional[Mapping[str, str]] = None) -> str:
     """The Aurora base URL, or ``""`` when the control plane is not configured (env beats config)."""
-    env = os.environ if env is None else env
-    url = next((v for key in URL_ENVS if (v := (env.get(key) or "").strip())), "")
+    src = os.environ if env is None else env
+    url = aurora_env.resolve_cp_url(src, keys=URL_ENVS, read_file=False)
     if not url:
-        url = str(_section(config).get("url") or "").strip()
-    return url.rstrip("/")
+        url = str(_section(config).get("url") or "").strip().rstrip("/")
+    return url
 
 
 def configured_token(config: Optional[Mapping[str, Any]] = None,
                      env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Bearer token from control-plane token envs or the env var named by ``control_plane.token_env``."""
-    env = os.environ if env is None else env
-    token = next((v for key in TOKEN_ENVS if (v := (env.get(key) or "").strip())), "")
+    src = os.environ if env is None else env
+    token = aurora_env.resolve_cp_token(src, keys=TOKEN_ENVS, read_file=False)
     if not token:
         name = str(_section(config).get("token_env") or "").strip()
-        token = (env.get(name) or "").strip() if name else ""
+        token = str(src.get(name) or "").strip() if name else ""
     return token or None
 
 

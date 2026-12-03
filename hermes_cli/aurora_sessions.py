@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Iterable, Optional
@@ -16,6 +17,7 @@ from urllib.parse import quote as _url_quote
 
 import httpx
 
+from hermes_cli import aurora_env
 from hermes_cli.aurora_pytest_guard import (
     cp_env_token_candidates as _cp_env_token_candidates,
     live_cp_refusal_message as _live_cp_refusal_message,
@@ -33,8 +35,8 @@ from hermes_cli.aurora_sessions_rows import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AURORA_CP_URL = "http://127.0.0.1:8780"
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
+DEFAULT_AURORA_CP_URL = aurora_env.DEFAULT_CP_URL
+_TRUTHY = aurora_env.TRUTHY
 _READ_CACHE_TTL_S = 2.0
 _LIST_READ_CACHE = SingleFlightTTLCache(max_entries=128)
 _SESSION_READ_CACHE = SingleFlightTTLCache(max_entries=512)
@@ -108,11 +110,9 @@ def is_aurora_sessions_enabled() -> bool:
 
 def aurora_cp_url() -> str:
     """Return the configured control-plane base URL (without trailing slash)."""
-    raw = os.environ.get("HERMES_AURORA_CP_URL", "").strip()  # health: allow HX002 -- Aurora control-plane endpoint URL
-    return (raw or DEFAULT_AURORA_CP_URL).rstrip("/")
-
-
-_ENV_TOKEN_CACHE: tuple[str, int, str] | None = None
+    return aurora_env.resolve_cp_url(
+        os.environ, keys=("HERMES_AURORA_CP_URL",), read_file=False, default=DEFAULT_AURORA_CP_URL
+    )
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -129,33 +129,11 @@ def _is_loopback_url(url: str) -> bool:
 def _read_local_cp_env_token() -> str:
     """Fallback-read HERMES_CP_API_TOKEN / HERMES_AURORA_CP_TOKEN from ~/.hermes/aurora-cp.env
     for local loopback processes (timers, samplers, CLI) whose systemd unit lacks EnvironmentFile."""
-    global _ENV_TOKEN_CACHE
     if not _is_loopback_url(aurora_cp_url()):
         return ""
     for path in _cp_env_token_candidates(os.environ.get("HERMES_HOME", "").strip()):
-        try:
-            st = os.stat(path)
-        except OSError:
-            continue
-        if _ENV_TOKEN_CACHE and _ENV_TOKEN_CACHE[0] == path and _ENV_TOKEN_CACHE[1] == st.st_mtime_ns:
-            return _ENV_TOKEN_CACHE[2]
-        token = ""
-        try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
-                for line in fh:
-                    s = line.strip()
-                    if not s or s.startswith("#") or "=" not in s:
-                        continue
-                    k, v = s.split("=", 1)
-                    k = k.strip()
-                    if k in ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"):
-                        val = v.strip().strip('"').strip("'")
-                        if val:
-                            token = val
-                            break
-        except OSError:
-            continue
-        _ENV_TOKEN_CACHE = (path, st.st_mtime_ns, token)
+        parsed = aurora_env.read_env_file(Path(path))
+        token = aurora_env.first_nonempty(("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"), parsed)
         if token:
             return token
     return ""
@@ -163,8 +141,9 @@ def _read_local_cp_env_token() -> str:
 
 def _aurora_cp_token() -> str:
     return (
-        os.environ.get("HERMES_AURORA_CP_TOKEN", "").strip()  # health: allow HX002 -- Aurora control-plane auth token
-        or os.environ.get("HERMES_CP_API_TOKEN", "").strip()  # health: allow HX002 -- control-plane API auth token alias
+        aurora_env.resolve_cp_token(
+            os.environ, keys=("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"), read_file=False
+        )
         or _read_local_cp_env_token()
     )
 

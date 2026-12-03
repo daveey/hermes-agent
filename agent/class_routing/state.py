@@ -17,38 +17,15 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-_FALSY = frozenset({"0", "false", "no", "off"})
-_DEFAULT_CP_URL = "http://127.0.0.1:8780"
+from hermes_cli import aurora_env
+
+_TRUTHY = aurora_env.TRUTHY
+_FALSY = aurora_env.FALSY
+_DEFAULT_CP_URL = aurora_env.DEFAULT_CP_URL
 _CP_TIMEOUT_SECONDS = 10.0
 _COMMIT_RETRIES = 4
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
-
-
-def _read_env_file(path: Path) -> dict[str, str]:
-    key = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        with path.open("r", encoding="utf-8-sig") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k, v = k.strip(), v.strip().strip('"').strip("'")
-                if k and v:
-                    parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
+_ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE
+_read_env_file = aurora_env.read_env_file
 
 
 def _hermes_roots() -> list[Path]:
@@ -125,20 +102,15 @@ def aurora_routing_config(path) -> tuple[str, str, str] | None:
         sources.append(_read_env_file(env_dir / ".env"))
         sources.append(_read_env_file(env_dir / "aurora-cp.env"))
 
-    def first(*keys: str) -> str:
-        for src in sources:
-            for k in keys:
-                val = str(src.get(k) or "").strip()
-                if val:
-                    return val
-        return ""
-
-    if not force and first("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES").lower() not in _TRUTHY:
+    if not force and aurora_env.first_nonempty(("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES"), *sources).lower() not in _TRUTHY:
         return None
-    cp_url = (first("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL") or _DEFAULT_CP_URL).rstrip("/")
+    cp_url = aurora_env.resolve_cp_url(sources=sources, keys=aurora_env.AURORA_URL_ENV_KEYS, default=_DEFAULT_CP_URL)
     if blocked and not force and is_live_control_plane_url(cp_url):
         return None
-    token = first("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
+    token = aurora_env.resolve_cp_token(
+        sources=sources,
+        keys=("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"),
+    ) or ""
     return cp_url, token, namespace
 
 

@@ -28,6 +28,7 @@ import urllib.request
 
 _log = logging.getLogger(__name__)
 
+from hermes_cli import aurora_env
 from hermes_cli.aurora_pytest_guard import (
     env_files_allowed_under_pytest as _env_files_allowed_under_pytest,
     is_live_control_plane_url as _is_live_control_plane_url,
@@ -42,7 +43,7 @@ from hermes_cli.aurora_read_cache import (
     poller_reads_active,
 )
 
-DEFAULT_CP_URL = "http://127.0.0.1:8780"
+DEFAULT_CP_URL = aurora_env.DEFAULT_CP_URL
 _KANBAN_READ_CACHE_TTL_S = 2.5
 # Negative entries never outlive positive ones: a card created elsewhere must
 # appear to pollers within the same window as any other card change.
@@ -142,58 +143,12 @@ class AuroraKanbanError(RuntimeError):
         return self.status
 
 
-_ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
-
-
-def _load_aurora_env_file() -> dict[str, str]:
-    """Read ``<HERMES_HOME>/aurora-cp.env`` if present (cached by mtime)."""
-    default_home = Path.home() / ".hermes"  # health: allow HX001 -- standalone stdlib fallback when HERMES_HOME is unset
-    raw_home = (os.environ.get("HERMES_HOME") or "").strip()
-    if _pytest_live_aurora_blocked():
-        if not _env_files_allowed_under_pytest(raw_home, default_home, filenames=("aurora-cp.env",)):
-            return {}
-        env_path = Path(os.path.abspath(os.path.expanduser(raw_home))) / "aurora-cp.env"
-    else:
-        env_path = Path(raw_home or str(default_home)).expanduser() / "aurora-cp.env"
-    key = str(env_path)
-    try:
-        st = env_path.stat()
-    except OSError:
-        _ENV_FILE_CACHE.pop(key, None)
-        return {}
-    cached = _ENV_FILE_CACHE.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return cached[1]
-    parsed: dict[str, str] = {}
-    try:
-        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip("'\"")
-            if k:
-                parsed[k] = v
-    except OSError:
-        return {}
-    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
-    return parsed
+_ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE
+_load_aurora_env_file = aurora_env.load_aurora_env_file
 
 
 def _env_lookup(keys: tuple[str, ...], env: Mapping[str, str] | None = None) -> str:
-    src = os.environ if env is None else env
-    for k in keys:
-        val = src.get(k)
-        if val is not None and str(val).strip() != "":
-            return str(val).strip()
-    if env is None:
-        file_env = _load_aurora_env_file()
-        for k in keys:
-            val = file_env.get(k)
-            if val is not None and str(val).strip() != "":
-                return str(val).strip()
-    return ""
+    return aurora_env.env_lookup(keys, env)
 
 
 def is_primary(env: Mapping[str, str] | None = None) -> bool:
@@ -201,12 +156,12 @@ def is_primary(env: Mapping[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     raw = src.get("HERMES_AURORA_PRIMARY")
     if raw is not None and str(raw).strip() != "":
-        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+        return str(raw).strip().lower() in aurora_env.TRUTHY
     if env is not None:
         return False
     file_env = _load_aurora_env_file()
     raw_file = str(file_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower()
-    return raw_file in ("1", "true", "yes", "on")
+    return raw_file in aurora_env.TRUTHY
 
 
 def is_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -214,25 +169,21 @@ def is_enabled(env: Mapping[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
     explicit = src.get("HERMES_AURORA_KANBAN")
     if explicit is not None and str(explicit).strip() != "":
-        return str(explicit).strip().lower() in ("1", "true", "yes", "on")
+        return str(explicit).strip().lower() in aurora_env.TRUTHY
     primary = src.get("HERMES_AURORA_PRIMARY")
     if primary is not None and str(primary).strip() != "":
-        if str(primary).strip().lower() in ("1", "true", "yes", "on"):
+        if str(primary).strip().lower() in aurora_env.TRUTHY:
             return True
     if env is not None:
         return False
     file_env = _load_aurora_env_file()
     raw = str(file_env.get("HERMES_AURORA_KANBAN") or "").strip().lower()
     if raw:
-        return raw in ("1", "true", "yes", "on")
-    if str(file_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return raw in aurora_env.TRUTHY
+    if str(file_env.get("HERMES_AURORA_PRIMARY") or "").strip().lower() in aurora_env.TRUTHY:
         return True
     # If aurora-cp.env is present with a control-plane token (hub/worker), default to Aurora on.
-    return bool(
-        file_env.get("HERMES_CONTROL_PLANE_TOKEN")
-        or file_env.get("HERMES_CP_API_TOKEN")
-        or file_env.get("HERMES_AURORA_CP_TOKEN")
-    )
+    return bool(aurora_env.first_nonempty(aurora_env.AURORA_TOKEN_ENV_KEYS, file_env))
 
 
 is_aurora_kanban_enabled = is_enabled
@@ -240,13 +191,13 @@ is_aurora_kanban_enabled = is_enabled
 
 def control_plane_url(env: Mapping[str, str] | None = None) -> str:
     """Resolve the Aurora control-plane base URL (default ``http://127.0.0.1:8780``)."""
-    url = _env_lookup(("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL"), env) or DEFAULT_CP_URL
+    url = _env_lookup(aurora_env.AURORA_URL_ENV_KEYS, env) or DEFAULT_CP_URL
     return url.rstrip("/")
 
 
 def control_plane_token(env: Mapping[str, str] | None = None) -> str | None:
     """Resolve the optional Bearer API token for Aurora control-plane calls."""
-    tok = _env_lookup(("HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"), env)
+    tok = _env_lookup(aurora_env.AURORA_TOKEN_ENV_KEYS, env)
     return tok or None
 
 
@@ -997,11 +948,12 @@ def create_card_from_fields(
         "reasoning_effort": reasoning_effort,
         "workspace_kind": workspace_kind or "scratch",
         "branch_name": branch_name,
-        "owning_session_id": owning_session_id,
         "depends_on": list(depends_on or ()),
         "idempotency_key": idempotency_key,
         "metadata": meta,
     }
+    if owning_session_id is not None:
+        payload["owning_session_id"] = owning_session_id
     if block_kind is not None:
         payload["block_kind"] = block_kind
     if blocking_question is not None:
@@ -1014,7 +966,7 @@ def create_card_from_fields(
         if value not in (None, "") and key not in payload:
             payload[key] = value
     resp = cli.create_card(payload)
-    card = resp.get("card") or {}
+    card = resp.get("card") or resp.get("task") or {}
     return {
         "created": bool(resp.get("created", True)),
         "source": "aurora",

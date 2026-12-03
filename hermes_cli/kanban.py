@@ -154,18 +154,13 @@ def kanban_command(args: argparse.Namespace) -> int:
         return _err("kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI")
 
     # Aurora control plane active: never open or create the local SQLite board.
-    from hermes_cli import aurora_kanban, control_plane
+    from hermes_cli import aurora_kanban, aurora_kanban_dispatch, control_plane
 
-    cp_url = control_plane.configured_url()
-    aurora_enabled = aurora_kanban.is_enabled()
-    if aurora_enabled or cp_url:
-        from hermes_cli import aurora_kanban_dispatch, kanban_aurora
-
-        if aurora_enabled or action not in kanban_aurora.HANDLERS:
-            aurora_rc = aurora_kanban_dispatch.try_cli_dispatch(action, args)
-            if aurora_rc is not None:
-                return aurora_rc
-        return kanban_aurora.run(args)
+    if aurora_kanban.is_enabled() or control_plane.configured_url():
+        aurora_rc = aurora_kanban_dispatch.try_cli_dispatch(action, args)
+        if aurora_rc is not None:
+            return aurora_rc
+        return _err(f"kanban: {action!r} is not available on the Aurora control plane", 2)
 
     if action == "stranded":
         return _cmd_stranded_unavailable(args)

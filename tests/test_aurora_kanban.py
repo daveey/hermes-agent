@@ -1430,7 +1430,7 @@ def test_tool_and_cli_create_do_not_forward_parent_project_inbox_session(monkeyp
     capsys.readouterr()
     posted_cli = [b for m, path, b in fc_cli.calls if m == "POST" and path == "/v1/cards"]
     assert len(posted_cli) == 1
-    assert posted_cli[0]["owning_session_id"] is None
+    assert posted_cli[0].get("owning_session_id") is None
     assert posted_cli[0]["depends_on"] == ["t_real_parent"]
     assert posted_cli[0]["lane"] == "babybear"
 

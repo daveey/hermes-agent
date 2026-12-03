@@ -378,3 +378,89 @@ def test_hermes_home_for_pid_respects_custom_argv_reader_and_resolve_owner_catch
         )
         == "local-fallback-sid"
     )
+
+
+def test_aurora_env_shared_cache_and_sessions_token_resolution(monkeypatch, tmp_path) -> None:
+    """Shared ``aurora_env`` cache backs ``aurora_kanban``, ``class_routing.state``, and ``aurora_sessions``."""
+    from agent.class_routing import state as routing_state
+    from hermes_cli import aurora_env, aurora_kanban, aurora_sessions
+
+    assert aurora_kanban._ENV_FILE_CACHE is aurora_env._ENV_FILE_CACHE
+    assert routing_state._ENV_FILE_CACHE is aurora_env._ENV_FILE_CACHE
+
+    for key in ("HERMES_AURORA_CP_URL", "HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780")
+    (tmp_path / "aurora-cp.env").write_text("HERMES_CP_API_TOKEN=shared-tok\n", encoding="utf-8")
+    aurora_env._ENV_FILE_CACHE.clear()
+
+    assert aurora_kanban.control_plane_token() == "shared-tok"
+    assert aurora_sessions._aurora_cp_token() == "shared-tok"
+
+
+def test_kanban_cli_no_silent_retry_fallback_on_error_or_missing_args(monkeypatch, capsys) -> None:
+    """``kanban_command`` must not silently fall back to a second HTTP call or SQLite on error/missing args."""
+    from hermes_cli import aurora_kanban, control_plane, kanban, kanban_db
+
+    calls: list[tuple[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            calls.append(("GET", self.path))
+            raw = json.dumps({"error": "missing"}).encode("utf-8")
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
+        monkeypatch.setattr(kanban_db, "init_db", lambda *a, **k: pytest.fail("local SQLite touched"))
+        monkeypatch.setattr(
+            control_plane.ControlPlaneClient,
+            "__init__",
+            lambda *_a, **_k: pytest.fail("ControlPlaneClient fallback invoked"),
+        )
+
+        # 1. Missing required args returns exit 2 without touching HTTP or falling back.
+        rc_missing = kanban.kanban_command(argparse.Namespace(kanban_action="show", task_id="", json=False))
+        assert rc_missing == 2
+        assert calls == []
+        assert "task_id is required" in capsys.readouterr().err
+
+        # 2. HTTP 404 returns exit 1 after exactly one HTTP call (no silent retry fallback).
+        rc_err = kanban.kanban_command(argparse.Namespace(kanban_action="show", task_id="t_missing", json=False))
+        assert rc_err == 1
+        assert calls == [("GET", "/v1/cards/t_missing")]
+        assert "HTTP 404" in capsys.readouterr().err
+        aurora_kanban.invalidate_kanban_cache()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_kanban_db_dispatch_pid_alive_delegates_to_subprocess_compat(monkeypatch) -> None:
+    """``kanban_db_dispatch._pid_alive`` delegates POSIX zombie checks to ``_subprocess_compat.posix_is_zombie``."""
+    from hermes_cli import _subprocess_compat, kanban_db, kanban_db_dispatch
+
+    monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: True)
+    monkeypatch.setattr(kanban_db, "_IS_WINDOWS", False)
+    seen: list[int] = []
+
+    def fake_zombie(pid: int) -> bool:
+        seen.append(pid)
+        return pid == 4242
+
+    monkeypatch.setattr(_subprocess_compat, "posix_is_zombie", fake_zombie)
+    assert kanban_db_dispatch._pid_alive(4242) is False
+    assert kanban_db_dispatch._pid_alive(4243) is True
+    assert seen == [4242, 4243]
