@@ -1991,14 +1991,19 @@ def check_compression_model_feasibility(agent: Any) -> None:
             _resolve_task_provider_model, _try_configured_fallback_for_unavailable_client,
             get_text_auxiliary_client,
         )
-        from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+        from agent.model_metadata import MINIMUM_CONTEXT_LENGTH
         # Provider may be "auto"; fall back to the client's base_url hostname so the
         # user can tell where the compression model is actually called.
         try:
             _aux_cfg_provider, _, _, _, _ = _resolve_task_provider_model("compression")
         except Exception:
             _aux_cfg_provider = ""
-        client, aux_model = get_text_auxiliary_client("compression", main_runtime=agent._current_main_runtime())
+        from agent.class_routing.policy import ModelRoutingError
+        try:
+            client, aux_model = get_text_auxiliary_client("compression", main_runtime=agent._current_main_runtime())
+        except ModelRoutingError as exc:
+            logger.debug("Class compression helper unavailable at startup (non-fatal): %s", exc)
+            return
         if client is None or not aux_model:
             fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
                 "compression", _aux_cfg_provider
@@ -2032,17 +2037,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
         _aux_provider = (
             _aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(agent, "provider", "")
         )
-        _aux_cfg_ctx = _configured_compression_context_length(agent)
-        if _aux_cfg_ctx is None and _aux_inherits_main_route(agent, aux_model, aux_base_url):
-            # Same model on the same route: reuse the main model's already-resolved window (which honours
-            # model.context_length / provider pins). Re-resolving from scratch lost the pin and auto-lowered
-            # the session threshold to a catch-all catalog value (#89500, #45519).
-            aux_context = int(agent.context_compressor.context_length)
-        else:
-            aux_context = get_model_context_length(
-                aux_model, base_url=aux_base_url, api_key=aux_api_key, config_context_length=_aux_cfg_ctx,
-                provider=_aux_provider, custom_providers=_configured_custom_providers(agent),
-            )
+        from agent.class_routing.auxiliary import resolve_compression_aux_context
+        aux_context = resolve_compression_aux_context(agent, aux_model, aux_base_url, aux_api_key, _aux_provider)
         # Aux model must meet MINIMUM_CONTEXT_LENGTH like the main model, else it cannot summarise a full window.
         if aux_context and aux_context < MINIMUM_CONTEXT_LENGTH:
             raise ValueError(
@@ -2065,6 +2061,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
             # replayed (``replay_compression_warning``) for a session that is no longer clamped (#114707).
             agent._last_feasibility_notice = None
             agent._compression_warning = None
+    except ModelRoutingError as exc:
+        logger.debug("Compression class routing feasibility check failed (non-fatal): %s", exc)
     except ValueError:
         # Hard rejections (aux below minimum context) must propagate so the session refuses to start.
         raise
