@@ -225,7 +225,8 @@ function buildTileView(storedSessionId: string): SessionView {
     // Constant for the tile's lifetime — a plain atom, not a computed.
     $storedId: atom(storedSessionId),
     $transcriptStoredId: atom(storedSessionId),
-    $turnStartedAt: computed($state, state => state?.turnStartedAt ?? null)
+    $turnStartedAt: computed($state, state => state?.turnStartedAt ?? null),
+    $lastActivityDescription: computed($state, state => state?.lastActivityDescription ?? null)
   }
 }
 

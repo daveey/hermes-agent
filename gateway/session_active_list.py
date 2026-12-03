@@ -24,6 +24,15 @@ def _status(live, handle, pending) -> str:
     return 'starting' if any(row['status'] == 'queued' for row in pending) else 'idle'
 
 
+def _opt_float(value) -> float:
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 async def active_list(connection, ref, params):
     if set(params) - {'profile', 'current_session_id'}:
         raise AuthorityRefusal('invalid_params')
@@ -39,9 +48,12 @@ async def active_list(connection, ref, params):
         # chat open in a pane still needs its turn's liveness.
         if row.get('source') in INTERNAL_LISTING_SOURCES or entry.closed:
             continue
-        sid, started = entry.session_id, float(row.get('started_at') or 0)
+        sid, started = entry.session_id, _opt_float(row.get('started_at'))
+        last_active = _opt_float(row.get('last_activity_at')) or _opt_float(row.get('ended_at')) or started
         rows.append({'current': sid == current, 'id': sid, 'session_key': sid,
-                     'last_active': float(row.get('ended_at') or started), 'started_at': started,
+                     'last_active': last_active, 'started_at': started,
+                     'last_activity_description': row.get('last_activity_description') or None,
+                     'active_turn_state': row.get('active_turn_state') or None,
                      'message_count': int(row.get('message_count') or 0),
                      'model': str(row.get('model') or ''), 'preview': '', 'title': row.get('title') or '',
                      'source': row.get('source'), 'status': _status(entry.live, entry.handle, entry.pending)})

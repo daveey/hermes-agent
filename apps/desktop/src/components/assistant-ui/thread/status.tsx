@@ -1,5 +1,6 @@
 import { useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
+import { atom } from 'nanostores'
 import { type FC, type ReactNode, useEffect, useMemo, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
@@ -158,6 +159,8 @@ const ProgressHint: FC<{ label: string; percent: null | number }> = ({ label, pe
 /** These indicators render inside whichever transcript mounted them, so every
  *  session-scoped signal comes from that surface's view — a tile must never
  *  show the primary chat's compaction, prompt-wait, or turn timer. */
+const EMPTY_ACTIVITY_ATOM = atom<string | null>(null)
+
 function useThreadSessionStatus() {
   const view = useSessionView()
   const sessionId = useStore(view.$runtimeId)
@@ -168,6 +171,7 @@ function useThreadSessionStatus() {
   // while the app still said it was working.
   const busy = useStore(view.$busy)
   const turnStartedAt = useStore(view.$turnStartedAt)
+  const lastActivityDescription = useStore(view.$lastActivityDescription ?? EMPTY_ACTIVITY_ATOM)
   const compacting = useStore(useMemo(() => sessionCompacting(sessionId), [sessionId]))
   const drafting = useStore(useMemo(() => sessionDraftingTool(sessionId), [sessionId]))
   const providerWait = useStore(useMemo(() => sessionProviderWait(sessionId), [sessionId]))
@@ -181,6 +185,7 @@ function useThreadSessionStatus() {
     busy,
     compacting,
     drafting,
+    lastActivityDescription: lastActivityDescription ?? '',
     providerWait,
     // Epoch ms this surface's turn began, or undefined between turns. The
     // origin for anything measuring the WHOLE turn rather than one phase of
@@ -198,7 +203,12 @@ const DRAFTING_REVEAL_MS = 200
  * What to call the wait, if it deserves a name. Compaction outranks a draft —
  * it's rarer, slower, and explains a transcript that looks like it reset.
  */
-function useStatusHint(compacting: boolean, drafting: DraftingTool | null, providerWait: string): string {
+function useStatusHint(
+  compacting: boolean,
+  drafting: DraftingTool | null,
+  providerWait: string,
+  lastActivityDescription = ''
+): string {
   const [revealed, setRevealed] = useState(false)
   const name = drafting?.name ?? ''
 
@@ -222,7 +232,11 @@ function useStatusHint(compacting: boolean, drafting: DraftingTool | null, provi
     return providerWait
   }
 
-  return revealed && name ? toolPresentVerb(name) : ''
+  if (revealed && name) {
+    return toolPresentVerb(name)
+  }
+
+  return lastActivityDescription
 }
 
 export const CenteredThreadSpinner: FC = () => {
@@ -376,8 +390,11 @@ export const TurnActivityIndicator: FC<{ thinking?: boolean }> = ({ thinking = f
   // timer read "quiet for 12s" rather than the age of this component, which is
   // the whole turn so far.
   const [quietSince, setQuietSince] = useState<number | undefined>(undefined)
-  const { awaitingInput, busy, compacting, drafting, providerWait, turnStartedAt } = useThreadSessionStatus()
-  const hint = useStatusHint(compacting, drafting, providerWait)
+
+  const { awaitingInput, busy, compacting, drafting, lastActivityDescription, providerWait, turnStartedAt } =
+    useThreadSessionStatus()
+
+  const hint = useStatusHint(compacting, drafting, providerWait, lastActivityDescription)
 
   // A tool run at the tail already narrates the wait — its summary counts the
   // calls, its ticker names the current one, and it carries its own timer. A

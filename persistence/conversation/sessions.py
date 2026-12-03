@@ -813,6 +813,9 @@ class LiveListingRow:
     runtime_revision: int
     runtime_generation: int
     target_ended_at: Optional[float]
+    last_activity_at: Optional[float] = None
+    last_activity_description: Optional[str] = None
+    active_turn_state: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)

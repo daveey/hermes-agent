@@ -38024,6 +38024,18 @@
         "additionalProperties": false,
         "description": "``server._session_live_item``.",
         "properties": {
+          "active_turn_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Active Turn State"
+          },
           "current": {
             "title": "Current",
             "type": "boolean"
@@ -38035,6 +38047,18 @@
           "last_active": {
             "title": "Last Active",
             "type": "number"
+          },
+          "last_activity_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Activity Description"
           },
           "message_count": {
             "title": "Message Count",

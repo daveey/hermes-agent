@@ -604,46 +604,18 @@ def _run_tool_activity_heartbeat(
     label: str,
     interval: float = _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S,
     worker_tid: int | None = None,
+    progress_reporter=None,
 ) -> None:
-    """Daemon thread stamping ``agent._touch_activity`` every ``interval`` seconds until
-    ``stop_event`` is set, so the gateway inactivity watchdog never abandons a turn whose
-    tool runs silently. Wedged tools stay bounded by the tool layer's own timeouts and by the
-    executor deadline — but a worker the executor gave up on never reaches its ``stop_event``,
-    so the heartbeat also exits once ``worker_tid`` carries the interrupt bit the abandoning
-    executor raises (``_interrupt_worker_tids``). Otherwise a tool wedged in a kernel probe
-    keeps reporting "activity" for the rest of the run and the inactivity watchdog, the second
-    line of defense, can never fire (#111922)."""
-    from tools.context import is_thread_interrupted
-
-    try:
-        while not stop_event.wait(interval):
-            if is_thread_interrupted(worker_tid):
-                return
-            agent._touch_activity(label)
-    except Exception:
-        pass  # a heartbeat must never break the agent loop
+    from agent.activity_tracking import run_tool_activity_heartbeat  # health: allow PLC0415 -- sibling module
+    run_tool_activity_heartbeat(
+        agent, stop_event, label, interval=interval, worker_tid=worker_tid, progress_reporter=progress_reporter,
+    )
 
 
 def _run_with_activity_heartbeat(agent, function_name: str, fn):
     """Run ``fn()`` under the activity heartbeat; covers both executor paths."""
-    stop = threading.Event()
-    thread = threading.Thread(
-        # Keep the gateway turn-inactivity watchdog from abandoning a turn whose tool call runs silently for
-        # longer than the inactivity timeout (#84491): stamp activity periodically while the tool is in
-        # flight, not just at start/completion. Both the sequential and the concurrent paths funnel through
-        # here, so a single heartbeat covers every tool.
-        target=_run_tool_activity_heartbeat,
-        args=(agent, stop, f"tool running: {function_name}"),
-        kwargs={"interval": _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S, "worker_tid": threading.current_thread().ident},
-        daemon=True,
-        name=f"tool-activity-hb-{function_name[:24]}",
-    )
-    thread.start()
-    try:
-        return fn()
-    finally:
-        stop.set()
-        thread.join(timeout=2.0)
+    from agent.activity_tracking import run_with_activity_heartbeat  # health: allow PLC0415 -- sibling module
+    return run_with_activity_heartbeat(agent, function_name, fn, interval=_TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S)
 
 
 _PRUNED_TOOL_ARGUMENTS_ERROR = "suspected_pruned_tool_arguments"

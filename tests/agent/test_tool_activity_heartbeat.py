@@ -133,7 +133,7 @@ def test_heartbeat_touches_periodically_and_stops():
 
     assert not thread.is_alive(), "heartbeat thread did not exit on stop"
     assert len(touches) >= 2, f"expected periodic touches, got {len(touches)}"
-    assert all(touch == "tool running: terminal" for touch in touches)
+    assert all(touch.startswith("tool running: terminal") for touch in touches)
 
 
 def test_slow_tool_call_refreshes_activity_during_execution(monkeypatch):

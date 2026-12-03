@@ -3504,9 +3504,11 @@ export interface SessionActiveListResult {
 }
 /** ``server._session_live_item``. */
 export interface SessionActiveItem {
+  active_turn_state?: string | null
   current: boolean
   id: string
   last_active: number
+  last_activity_description?: string | null
   message_count: number
   model: string
   preview: string

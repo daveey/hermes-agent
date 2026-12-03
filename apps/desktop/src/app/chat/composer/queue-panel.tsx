@@ -1,5 +1,8 @@
+import { useStore } from '@nanostores/react'
+import { atom } from 'nanostores'
 import { useState } from 'react'
 
+import { useSessionView } from '@/app/chat/session-view'
 import { StatusRow } from '@/components/chat/status-row'
 import { StatusSection } from '@/components/chat/status-section'
 import { Button } from '@/components/ui/button'
@@ -38,6 +41,8 @@ const entryPreview = (entry: QueuedPromptEntry, c: Translations['composer']) =>
  *  part of it — the entry gets an in-place expand/collapse toggle (#45664). */
 const shouldOfferExpandedPreview = (preview: string) => preview.length > 140 || preview.includes('\n')
 
+const EMPTY_ACTIVITY_ATOM = atom<string | null>(null)
+
 export function QueuePanel({
   busy,
   editingId,
@@ -51,6 +56,8 @@ export function QueuePanel({
   parked
 }: QueuePanelProps) {
   const { t } = useI18n()
+  const view = useSessionView()
+  const lastActivityDescription = useStore(view.$lastActivityDescription ?? EMPTY_ACTIVITY_ATOM)
   const c = t.composer
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set())
 
@@ -183,6 +190,14 @@ export function QueuePanel({
               {c.queueResume}
             </Button>
           </Tip>
+        ) : busy && lastActivityDescription ? (
+          <span
+            className="max-w-56 truncate text-[0.68rem] text-muted-foreground/75"
+            data-slot="queue-activity-note"
+            title={lastActivityDescription}
+          >
+            {lastActivityDescription}
+          </span>
         ) : undefined
       }
       icon={<Codicon className="text-muted-foreground/70" name={paused ? 'debug-pause' : 'layers'} size="0.8rem" />}

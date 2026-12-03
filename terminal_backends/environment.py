@@ -203,12 +203,22 @@ def touch_activity_if_due(state: dict, label: str) -> None:
     if now - state["last_touch"] < state.get("interval", 10.0):
         return
     state["last_touch"] = now
+    elapsed = int(now - state["start"])
+    desc = f"{label} ({elapsed}s elapsed)"
     try:
         cb = get_activity_callback()
         if cb:
-            cb(f"{label} ({int(now - state['start'])}s elapsed)")
+            cb(desc)
     except Exception:
         logger.debug("activity callback failed during a long-running command", exc_info=True)
+    try:
+        from tools.context import current_tool_progress  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
+
+        reporter = current_tool_progress()
+        if reporter is not None:
+            reporter(elapsed, None, desc)
+    except Exception:
+        logger.debug("tool.progress reporter failed during a long-running command", exc_info=True)
 
 
 def get_sandbox_dir() -> Path:

@@ -59,6 +59,8 @@ export interface SessionView {
    *  for the same reason $busy is: a tile's activity timer must count its own
    *  turn, not whichever session the global mirror last reflected. */
   $turnStartedAt: ReadableAtom<number | null>
+  /** Latest backend-reported activity label while a turn/tool is in flight. */
+  $lastActivityDescription?: ReadableAtom<string | null>
   $cwd: ReadableAtom<string>
   $model: ReadableAtom<string>
   $provider: ReadableAtom<string>
@@ -138,7 +140,8 @@ export const PRIMARY_SESSION_VIEW: SessionView = {
   $runtimeId: $activeSessionId,
   $storedId: $selectedStoredSessionId,
   $transcriptStoredId: computed($primaryState, state => state?.storedSessionId ?? null),
-  $turnStartedAt: primaryField<number | null>(state => state.turnStartedAt, $turnStartedAt)
+  $turnStartedAt: primaryField<number | null>(state => state.turnStartedAt, $turnStartedAt),
+  $lastActivityDescription: computed($primaryState, state => state?.lastActivityDescription ?? null)
 }
 
 const SessionViewContext = createContext<SessionView>(PRIMARY_SESSION_VIEW)

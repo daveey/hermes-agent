@@ -225,6 +225,9 @@ export interface ClientSessionState {
    *  False while a submit is only optimistically armed — the discriminator the
    *  no-payload settle gate needs now that turnStartedAt is seeded at send. */
   turnLive: boolean
+  /** Latest backend-reported activity description for an in-flight turn or
+   *  long-running tool (e.g. "terminal command running (40s elapsed)"). */
+  lastActivityDescription?: string | null
   /** Cumulative token usage, updated per completed turn. Per-session twin of
    *  the primary-only $currentUsage — the statusbar reads it for a focused
    *  tile's context count. Null until the first turn reports. */

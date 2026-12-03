@@ -1065,6 +1065,7 @@ class SQLiteSessionRepository:
             rows = conn.execute(
                 "SELECT s.id, s.source, s.title, s.started_at, s.ended_at, s.message_count, s.model, s.hidden, "
                 "s.archived, s.runtime_revision, s.runtime_generation, "
+                "s.last_activity_at, s.last_activity_description, "
                 f"(SELECT t.ended_at FROM state_meta m JOIN sessions t ON t.id = {target_expr} "
                 f"WHERE m.key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
                 "AND m.key >= ? || s.id AND m.key <= ? || s.id) AS target_ended_at "
@@ -1086,6 +1087,8 @@ class SQLiteSessionRepository:
                     message_count=row['message_count'], model=row['model'], hidden=bool(row['hidden']),
                     archived=bool(row['archived']), runtime_revision=int(row['runtime_revision'] or 0),
                     runtime_generation=int(row['runtime_generation'] or 0), target_ended_at=row['target_ended_at'],
+                    last_activity_at=row['last_activity_at'],
+                    last_activity_description=row['last_activity_description'],
                 )
                 for row in rows
             },

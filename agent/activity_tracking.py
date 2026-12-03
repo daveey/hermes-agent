@@ -152,3 +152,81 @@ class ActivityTrackingMixin:
         from agent.runtime_session_store import call_off_event_loop
         with suppress(Exception):  # never let durable cleanup I/O break turn teardown
             call_off_event_loop(clear, session_id)
+
+
+def sync_turn_state_safe(session_id: Optional[str], state: str) -> None:
+    """Best-effort Aurora ``active_turn_state`` sync. Never raises."""
+    if not session_id:
+        return
+    with suppress(Exception):
+        from hermes_cli.aurora_sessions_turn import sync_active_turn_state  # health: allow PLC0415 -- lazy CLI/Aurora import
+        sync_active_turn_state(session_id, state)
+
+
+def finish_turn_state_safe(admitted: bool, session_id: Optional[str], relay_outcome: str) -> None:
+    """Sync terminal Aurora turn state only when this process actually admitted the turn."""
+    if not admitted:
+        return
+    sync_turn_state_safe(session_id, "failed" if relay_outcome == "failed" else "idle")
+
+
+def run_tool_activity_heartbeat(
+    agent,
+    stop_event: threading.Event,
+    label: str,
+    interval: float = 30.0,
+    worker_tid: int | None = None,
+    progress_reporter=None,
+) -> None:
+    """Stamp ``agent._touch_activity`` and emit ``tool.progress`` every ``interval`` seconds."""
+    from tools.context import is_thread_interrupted  # health: allow PLC0415 -- avoid agent <-> tools import cycle
+
+    started = time.monotonic()
+    try:
+        while not stop_event.wait(interval):
+            if is_thread_interrupted(worker_tid):
+                return
+            elapsed = int(time.monotonic() - started)
+            desc = f"{label} ({elapsed}s elapsed)"
+            agent._touch_activity(desc)
+            if progress_reporter is not None:
+                with suppress(Exception):
+                    progress_reporter(elapsed, None, desc)
+    except Exception:
+        logger.debug("tool activity heartbeat failed (ignored)", exc_info=True)
+
+
+def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: float = 30.0):
+    """Run ``fn()`` under the activity heartbeat and Aurora ``waiting_tool`` turn state."""
+    from tools.context import current_tool_progress  # health: allow PLC0415 -- avoid agent <-> tools import cycle
+
+    session_id = getattr(agent, "session_id", None)
+    with _activity_lock(agent):
+        prev_count = int(getattr(agent, "_active_tool_count", 0))
+        agent._active_tool_count = prev_count + 1
+    if prev_count == 0:
+        sync_turn_state_safe(session_id, "waiting_tool")
+    progress_reporter = current_tool_progress()
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=run_tool_activity_heartbeat,
+        args=(agent, stop, f"tool running: {function_name}"),
+        kwargs={
+            "interval": interval,
+            "worker_tid": threading.current_thread().ident,
+            "progress_reporter": progress_reporter,
+        },
+        daemon=True,
+        name=f"tool-activity-hb-{function_name[:24]}",
+    )
+    thread.start()
+    try:
+        return fn()
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+        with _activity_lock(agent):
+            remaining = max(0, int(getattr(agent, "_active_tool_count", 1)) - 1)
+            agent._active_tool_count = remaining
+        if remaining == 0:
+            sync_turn_state_safe(session_id, "running")

@@ -11,6 +11,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Dict, Generator, Iterator, List, Optional
 
+from agent.activity_tracking import finish_turn_state_safe, sync_turn_state_safe
 from agent.lazy_forward import forward as _forward
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -98,7 +99,7 @@ class TurnFacadeMixin:
         # Scope tokens start None: early returns leave the try before the set_*() calls and
         # the finally resets each one unconditionally.
         token = affinity_token = acct_token = None
-        task_started = task_finished = False
+        task_started = task_finished = turn_admitted = False
         relay_outcome = "failed"
 
         try:
@@ -120,6 +121,8 @@ class TurnFacadeMixin:
                 return admission.early_result
             lease = admission.lease
             conversation_history = admission.conversation_history
+            turn_admitted = True
+            sync_turn_state_safe(getattr(self, "session_id", None) or session_id, "running")
 
             relay_session_cwd, relay_turn_cwd = resolve_relay_scope_cwds(
                 self,
@@ -231,6 +234,9 @@ class TurnFacadeMixin:
                     # that skip finalize_turn. Keep ts.
                     with suppress(Exception):
                         self._reset_activity_labels_after_turn()
+                    finish_turn_state_safe(
+                        turn_admitted, getattr(self, "session_id", None) or session_id, relay_outcome
+                    )
                     if getattr(self, "_relay_pending_turn_id", None) == relay_turn_id:
                         self._relay_pending_turn_id = None
                     if acct_token is not None:

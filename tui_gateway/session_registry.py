@@ -679,9 +679,18 @@ def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
     elif inflight:
         preview = " ".join(str(inflight.get("assistant") or inflight.get("user") or preview).split())[:160]
     now = time.time()
+    last_activity_desc = getattr(agent, "_last_activity_desc", None) if agent is not None else None
+    current_tool = getattr(agent, "_current_tool", None) if agent is not None else None
+    active_turn_state = (
+        "waiting_tool"
+        if status in ("working", "waiting") and current_tool
+        else ("running" if status in ("working", "waiting") else "idle")
+    )
     return {
         "current": sid == current_sid, "id": sid,
         "last_active": float(session.get("last_active") or session.get("created_at") or now),
+        "last_activity_description": str(last_activity_desc) if last_activity_desc else None,
+        "active_turn_state": active_turn_state,
         "message_count": len(history),
         "model": str(getattr(agent, "model", "") or _resolve_model()), "preview": preview,
         "session_key": key, "started_at": float(session.get("created_at") or now), "status": status,

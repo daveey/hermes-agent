@@ -17349,9 +17349,8 @@ def test_session_active_list_reports_live_sessions(monkeypatch):
 
     rows = {row["id"]: row for row in session_rows}
     assert rows["sid-a"] == {
-        "current": False,
-        "id": "sid-a",
-        "last_active": 20.0,
+        "active_turn_state": "idle", "current": False, "id": "sid-a",
+        "last_active": 20.0, "last_activity_description": None,
         "message_count": 1,
         "model": "model-a",
         "preview": "find docs",

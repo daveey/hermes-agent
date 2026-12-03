@@ -271,9 +271,11 @@ class SessionActiveListParams(ProfileParams):
 class SessionActiveItem(Result):
     """``server._session_live_item``."""
 
+    active_turn_state: str | None = None
     current: bool
     id: str
     last_active: float
+    last_activity_description: str | None = None
     message_count: int
     model: str
     preview: str

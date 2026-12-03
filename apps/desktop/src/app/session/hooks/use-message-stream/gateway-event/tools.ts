@@ -81,6 +81,9 @@ export function handleToolProgressEvent({ deps, event, payload, sessionId }: Gat
 
   if (event.type === 'tool.complete') {
     clearToolProgress(sessionId, toolId)
+    deps.updateSessionState(sessionId, state =>
+      state.lastActivityDescription ? { ...state, lastActivityDescription: null } : state
+    )
 
     return false
   }
@@ -90,10 +93,70 @@ export function handleToolProgressEvent({ deps, event, payload, sessionId }: Gat
   }
 
   if (!deps.sessionInterrupted(sessionId)) {
+    const progressMessage = typeof payload?.message === 'string' && payload.message ? payload.message : null
+
     setToolProgress(sessionId, toolId, {
-      message: typeof payload?.message === 'string' && payload.message ? payload.message : null,
+      message: progressMessage,
       percent: typeof payload?.percent === 'number' ? payload.percent : null
     })
+
+    // A live tool.progress heartbeat proves this tool is still executing.
+    // Surface its activity label and unseal any transiently sealed-without-result
+    // tool row for the same toolId so it never stays stuck on "Result unavailable".
+    if (progressMessage || toolId) {
+      deps.updateSessionState(sessionId, state => {
+        let messagesChanged = false
+
+        const messages = toolId
+          ? state.messages.map(message => {
+              if (message.role !== 'assistant') {
+                return message
+              }
+
+              let partChanged = false
+
+              const parts = message.parts.map(part => {
+                if (
+                  part.type === 'tool-call' &&
+                  part.toolCallId === toolId &&
+                  part.result === undefined &&
+                  part.completedAt !== undefined &&
+                  !part.isError &&
+                  !part.interrupted
+                ) {
+                  partChanged = true
+                  const { completedAt: _completedAt, ...unsealed } = part
+
+                  return unsealed
+                }
+
+                return part
+              })
+
+              if (!partChanged) {
+                return message
+              }
+
+              messagesChanged = true
+
+              return { ...message, parts, pending: true }
+            })
+          : state.messages
+
+        const nextActivity = progressMessage ?? state.lastActivityDescription ?? null
+
+        if (!messagesChanged && (state.lastActivityDescription ?? null) === nextActivity) {
+          return state
+        }
+
+        return {
+          ...state,
+          busy: messagesChanged ? true : state.busy,
+          lastActivityDescription: nextActivity,
+          messages
+        }
+      })
+    }
   }
 
   return true

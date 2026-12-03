@@ -895,6 +895,9 @@ class AuroraSessions(UnsupportedRepository):
                 runtime_revision=rec.runtime_revision,
                 runtime_generation=rec.runtime_generation,
                 target_ended_at=rec.ended_at,
+                last_activity_at=rec.last_activity_at,
+                last_activity_description=rec.last_activity_description,
+                active_turn_state=getattr(rec, "active_turn_state", None),
             )
             pend = admissions.list(session_id=str(sid), pending_only=True)
             if pend:

@@ -753,8 +753,10 @@ const TYPING_BURST_QUIET_MS = 1_500
 export const TRANSCRIPT_RETURN_REFRESH_MIN_GAP_MS = 5_000
 
 interface LiveSessionStatusItem {
+  active_turn_state?: null | string
   id?: string
   last_active?: number
+  last_activity_description?: null | string
   session_key?: string
   source?: null | string
   status?: 'idle' | 'starting' | 'waiting' | 'working'
@@ -809,6 +811,34 @@ export function resetTypingActivityTracking(): void {
  * `running: false` edge, so the row keeps spinning and the busy→idle transition
  * that paints the green "your turn" dot never fires. Reaping runtimes that
  * vanish between polls restores both. */
+function resolveLiveActivityDescription(
+  working: boolean,
+  session: LiveSessionStatusItem,
+  existing: ClientSessionState | undefined
+): null | string {
+  if (!working) {
+    return null
+  }
+
+  return session.last_activity_description ?? existing?.lastActivityDescription ?? null
+}
+
+function liveSessionChanged(
+  existing: ClientSessionState | undefined,
+  storedSessionId: string,
+  busy: boolean,
+  needsInput: boolean,
+  lastActivityDescription: null | string
+): boolean {
+  return (
+    !existing ||
+    existing.storedSessionId !== storedSessionId ||
+    existing.busy !== busy ||
+    existing.needsInput !== needsInput ||
+    (existing.lastActivityDescription ?? null) !== lastActivityDescription
+  )
+}
+
 export function rehydrateLiveSessionStatuses(
   response: LiveSessionStatusResponse,
   nowMs = Date.now(),
@@ -853,18 +883,16 @@ export function rehydrateLiveSessionStatuses(
     // here a poll lands between submit and first token and darkens the row.
     const busy = working || Boolean(existing?.awaitingResponse && !existing.sawAssistantPayload)
 
+    const lastActivityDescription = resolveLiveActivityDescription(working, session, existing)
+
     // Avoid re-arming the watchdog on every poll. Publish only when the
     // authoritative live snapshot differs from the renderer mirror; normal
     // gateway events continue to own subsequent transitions.
-    if (
-      !existing ||
-      existing.storedSessionId !== storedSessionId ||
-      existing.busy !== busy ||
-      existing.needsInput !== needsInput
-    ) {
+    if (liveSessionChanged(existing, storedSessionId, busy, needsInput, lastActivityDescription)) {
       publishSessionState(runtimeSessionId, {
         ...(existing ?? createClientSessionState(storedSessionId)),
         busy,
+        lastActivityDescription,
         needsInput,
         storedSessionId
       })
@@ -923,6 +951,7 @@ export function rehydrateLiveSessionStatuses(
           ...existing,
           awaitingResponse: false,
           busy: false,
+          lastActivityDescription: null,
           needsInput: false,
           streamId: null,
           turnStartedAt: null,
