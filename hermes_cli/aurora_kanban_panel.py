@@ -1104,10 +1104,10 @@ def session_tasks_for_panel(
         return rows
 
     cards_by_sid: dict[str, list[Mapping[str, Any]]] | None = None
-    if not include_terminal and len(unique_sids) > 1:
-        # Collapse N per-session open-card queries into one shared cached open-board
+    if not include_terminal and (len(unique_sids) > 1 or client is None):
+        # Collapse per-session open-card queries into one shared cached open-board
         # read when the open board fits within one page (< 500 cards).
-        open_cards = cli.list_cards(include_terminal=False, limit=500)
+        open_cards = ak._cached_open_cards(cli) if client is None else cli.list_cards(include_terminal=False, limit=500)
         if len(open_cards) < 500:
             sid_set = set(unique_sids)
             cards_by_sid = {sid: [] for sid in unique_sids}

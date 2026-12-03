@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from collections import OrderedDict
 from typing import Any, Mapping, Optional, Sequence
 
 from ..authority.bindings import cron_run_from_request, legacy_cron_run_job
@@ -95,6 +97,39 @@ def _matches_workspace(rec: SessionRecord, workspace: str) -> bool:
     return _cwd_matches(rec.cwd, ws)
 
 
+_SESSION_PROFILE_CACHE_MAX = 4096
+_SESSION_PROFILE_LOCK = threading.Lock()
+_SESSION_PROFILE_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+
+def _profile_cache_scope(ctx: Context) -> str:
+    base = getattr(ctx.transport, "base_url", None)
+    return str(base) if base else f"transport:{id(ctx.transport)}"
+
+
+def _record_session_profile(ctx: Context, session_id: str, profile_name: Optional[str]) -> None:
+    if not session_id:
+        return
+    key = (_profile_cache_scope(ctx), str(session_id))
+    prof = str(profile_name or "")
+    with _SESSION_PROFILE_LOCK:
+        _SESSION_PROFILE_CACHE[key] = prof
+        _SESSION_PROFILE_CACHE.move_to_end(key)
+        while len(_SESSION_PROFILE_CACHE) > _SESSION_PROFILE_CACHE_MAX:
+            _SESSION_PROFILE_CACHE.popitem(last=False)
+
+
+def _invalidate_session_profile(ctx: Context, session_id: str) -> None:
+    key = (_profile_cache_scope(ctx), str(session_id))
+    with _SESSION_PROFILE_LOCK:
+        _SESSION_PROFILE_CACHE.pop(key, None)
+
+
+def _clear_session_profile_cache() -> None:
+    with _SESSION_PROFILE_LOCK:
+        _SESSION_PROFILE_CACHE.clear()
+
+
 class AuroraSessions(UnsupportedRepository):
     _name = "sessions"
     _protocol = SessionRepository
@@ -107,26 +142,45 @@ class AuroraSessions(UnsupportedRepository):
         """``(row, lineage ids)`` of the session in this profile, else ``None``. The control plane resolves an
         unambiguous id prefix; ``exact`` drops that answer. A row stamped with another profile is never returned."""
         ctx: Context = self._ctx
-        out = ctx.transport.request(
-            "GET",
-            f"/v1/sessions/{quote(session_id)}",
-            query={"profile_name": ctx.profile},
-            entity_id=str(session_id),
-        )
+        sid_str = str(session_id)
+        if exact:
+            cache_key = (_profile_cache_scope(ctx), sid_str)
+            with _SESSION_PROFILE_LOCK:
+                cached_prof = _SESSION_PROFILE_CACHE.get(cache_key)
+                if cached_prof is not None and cached_prof not in ("", ctx.profile):
+                    _SESSION_PROFILE_CACHE.move_to_end(cache_key)
+                    return None
+            out = ctx.transport.request(
+                "GET",
+                f"/v1/sessions/{quote(session_id)}",
+                entity_id=sid_str,
+            )
+        else:
+            out = ctx.transport.request(
+                "GET",
+                f"/v1/sessions/{quote(session_id)}",
+                query={"profile_name": ctx.profile},
+                entity_id=sid_str,
+            )
         if not out:
             return None
         row = out.get("session")
         if not isinstance(row, dict) or "id" not in row:
             return None
+        _record_session_profile(ctx, str(row["id"]), row.get("profile_name"))
         if row.get("profile_name") not in (None, "", ctx.profile):
             return None
-        if exact and str(row["id"]) != str(session_id):
+        if exact and str(row["id"]) != sid_str:
             return None
         lineage = out.get("lineage_ids") if isinstance(out.get("lineage_ids"), list) else None
         return row, tuple(SessionId(str(i)) for i in (lineage or [row["id"]]))
 
     def _page(self, params: dict[str, Any]) -> dict[str, Any]:
         out = self._ctx.transport.request("GET", "/v1/sessions", query=params)
+        if isinstance(out, dict):
+            for raw in out.get("sessions") or ():
+                if isinstance(raw, dict) and raw.get("id"):
+                    _record_session_profile(self._ctx, str(raw["id"]), raw.get("profile_name"))
         return out or {}
 
     def _fetch_all_raw(self, params: dict[str, Any], *, max_rows: Optional[int] = None) -> list[dict[str, Any]]:
@@ -1025,6 +1079,7 @@ class AuroraSessions(UnsupportedRepository):
             body=new_session_body(spec, ctx.profile),
             entity_id=str(spec.session_id),
         )
+        _record_session_profile(ctx, str(spec.session_id), ctx.profile)
         ctx.sync_pending_turn_lease(spec.session_id)
         return spec.session_id
 
@@ -1068,6 +1123,7 @@ class AuroraSessions(UnsupportedRepository):
             body={k: v for k, v in body.items() if v is not None},
             entity_id=str(session_id),
         )
+        _record_session_profile(ctx, str(session_id), ctx.profile)
         ctx.sync_pending_turn_lease(session_id)
         return session_record((out or {}).get("session") or {"id": str(session_id), "source": source})
 
@@ -1496,6 +1552,7 @@ class AuroraSessions(UnsupportedRepository):
         if AuroraAdmissions(self._ctx).ledger_busy(str(session_id), str(session_id)):
             return ()
         self._ctx.transport.request("DELETE", f"/v1/sessions/{quote(session_id)}", entity_id=str(session_id))
+        _invalidate_session_profile(self._ctx, str(session_id))
         return (session_id,)
 
     def delete_empty(self, *, media_root: str) -> tuple[SessionId, ...]:
@@ -1505,7 +1562,10 @@ class AuroraSessions(UnsupportedRepository):
             "/v1/sessions/empty",
             query={"profile_name": self._ctx.profile},
         )
-        return tuple(SessionId(str(i)) for i in ((out or {}).get("deleted_ids") or ()))
+        deleted = tuple(SessionId(str(i)) for i in ((out or {}).get("deleted_ids") or ()))
+        for sid in deleted:
+            _invalidate_session_profile(self._ctx, str(sid))
+        return deleted
 
     def backfill_repo_roots(self, cwd_to_root: Mapping[str, str]) -> None:
         self._ctx.require_writable()

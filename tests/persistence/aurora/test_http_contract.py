@@ -52,7 +52,8 @@ def test_create_get_and_async_decode_actual_envelopes(store, control_plane):
     assert (record.model, record.cwd, record.user_id, record.system_prompt) == ("model-a", "/project", "u", "system")
     assert record.model_config == {"temperature": 0.5}
     assert record.started_at > 0
-    assert cp.calls[-1][2] == {"profile_name": "work"}
+    # Exact GET /v1/sessions/{id} is profile-agnostic on the wire; profile isolation is enforced client-side.
+    assert cp.calls[-1][2] == {}
     assert asyncio.run(store.aio.sessions.get(sid)).session_id == sid
     assert store.sessions.get("absent") is None
 

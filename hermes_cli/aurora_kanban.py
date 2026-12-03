@@ -13,13 +13,17 @@ or standalone worker tooling without pulling in extra runtime dependencies.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 from datetime import UTC, datetime
+import hashlib
 import itertools
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Mapping
 import urllib.error
@@ -56,6 +60,12 @@ _CARD_STAMP_TTL_S = 3.0
 _CARD_STAMP_DETAIL_TTL_S = 15.0
 _CARD_STAMP_CACHE = BoundedTTLCache(max_entries=1024)
 _CARD_STAMP_DETAIL_CACHE = BoundedTTLCache(max_entries=512)
+_WORKERS_LIST_CACHE = SingleFlightTTLCache(max_entries=16)
+_WORKERS_LIST_TTL_S = 5.0
+_ETAG_PATHS = frozenset({"/v1/cards", "/v1/workers"})
+_ETAG_CACHE_MAX = 128
+_ETAG_LOCK = threading.Lock()
+_ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
 _SUBCLASS_SCOPE_IDS = itertools.count(1)
 
 
@@ -125,6 +135,9 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
         _CARD_404_CACHE.invalidate()
         _CARD_STAMP_CACHE.invalidate()
         _CARD_STAMP_DETAIL_CACHE.invalidate()
+        _WORKERS_LIST_CACHE.invalidate()
+    with _ETAG_LOCK:
+        _ETAG_CACHE.clear()
     _OPEN_CARDS_CACHE = None
 
 
@@ -271,21 +284,46 @@ class AuroraKanbanClient:
             }
             if params:
                 url = f"{url}?{urllib.parse.urlencode(params)}"
+        method_up = method.upper()
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
-        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        use_etag = method_up == "GET" and path in _ETAG_PATHS
+        etag_key: tuple[str, str] | None = None
+        cached_payload: dict[str, Any] | None = None
+        if use_etag:
+            tok_hash = hashlib.sha256((self.api_token or "").encode("utf-8")).hexdigest()[:16]
+            etag_key = (url, tok_hash)
+            with _ETAG_LOCK:
+                entry = _ETAG_CACHE.get(etag_key)
+                if entry is not None:
+                    _ETAG_CACHE.move_to_end(etag_key)
+                    headers["If-None-Match"] = entry[0]
+                    cached_payload = entry[1]
+        req = urllib.request.Request(url, data=data, method=method_up, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 raw = resp.read()
                 if not raw:
                     return {}
                 parsed = json.loads(raw.decode("utf-8"))
-                return parsed if isinstance(parsed, dict) else {"data": parsed}
+                result = parsed if isinstance(parsed, dict) else {"data": parsed}
+                if use_etag and etag_key is not None:
+                    resp_headers = getattr(resp, "headers", None)
+                    etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
+                    if etag:
+                        with _ETAG_LOCK:
+                            _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(result))
+                            _ETAG_CACHE.move_to_end(etag_key)
+                            while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
+                                _ETAG_CACHE.popitem(last=False)
+                return result
         except urllib.error.HTTPError as exc:
+            if exc.code == 304 and cached_payload is not None:
+                return copy.deepcopy(cached_payload)
             raw_err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc.reason)
             detail: Any = raw_err
             try:
@@ -593,12 +631,20 @@ class AuroraKanbanClient:
         return res
 
     def list_workers(self) -> list[dict[str, Any]]:
-        payload = self._request("GET", "/v1/workers")
-        workers = payload.get("workers")
-        return list(workers) if isinstance(workers, list) else []
+        def _fetch_bytes() -> bytes:
+            payload = self._request("GET", "/v1/workers")
+            workers = payload.get("workers")
+            return encode_json_bytes(list(workers) if isinstance(workers, list) else [])
+
+        if not poller_reads_active():
+            return decode_json_bytes(_fetch_bytes())
+        raw = _WORKERS_LIST_CACHE.get_or_fetch(self._cache_scope(), _fetch_bytes, ttl_s=_WORKERS_LIST_TTL_S)
+        return decode_json_bytes(raw)
 
     def heartbeat_worker(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/v1/workers/heartbeat", body=payload)
+        res = self._request("POST", "/v1/workers/heartbeat", body=payload)
+        _WORKERS_LIST_CACHE.invalidate()
+        return res
 
 
 # --- Timestamp & field translation helpers -----------------------------------
