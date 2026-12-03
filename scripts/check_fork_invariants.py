@@ -35,6 +35,10 @@ REQUIRED_FILES: tuple[str, ...] = (
     "apps/desktop/src/app/chat/sidebar/session-row-stripe.test.tsx",
     "apps/desktop/src/app/chat/sidebar/session-row.test.tsx",
     "apps/desktop/src/plugins/kanban/external-run.ts",
+    "apps/desktop/src/api/plugins.test.ts",
+    "apps/desktop/src/lib/chat-messages.tool-calls-text.test.ts",
+    "apps/desktop/src/app/chat/sidebar/project-filter.ts",
+    "apps/desktop/src/app/chat/sidebar/project-filter.test.ts",
     "apps/desktop/src/store/archive-hotkey.ts",
     "apps/desktop/src/store/archive-hotkey.test.ts",
     "apps/desktop/src/app/contrib/use-archive-hotkey.ts",
@@ -80,6 +84,31 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         rel_path="apps/desktop/src/store/layout.ts",
         feature="show all project sessions by default ($sidebarShowAllSessions=true)",
         required=("persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, true, Codecs.bool)",),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/store/layout.ts",
+        feature="hide empty projects by default ($sidebarShowEmptyProjects=false)",
+        required=("persistentAtom(SIDEBAR_SHOW_EMPTY_PROJECTS_STORAGE_KEY, false, Codecs.bool)",),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/api/plugins.ts",
+        feature="pluginRest gateway connection/profile/passive/priority scoping",
+        required=("connectionId?: string", "profile?: null | string", "passive?: boolean", "priority?: 'foreground'"),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/lib/chat-messages/hydration.ts",
+        feature="text-encoded [tool_calls] worker transcript hydration",
+        required=("export function extractTextEncodedToolCalls(", "resolvedAssistantToolCalls("),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/app/chat/sidebar/filter-menu.tsx",
+        feature="Show empty projects checkbox in sidebar filter menu",
+        required=("$sidebarShowEmptyProjects", "setSidebarShowEmptyProjects"),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/app/chat/sidebar/index.tsx",
+        feature="filter empty projects via sidebarProjectsShown",
+        required=("sidebarProjectsShown(",),
     ),
     FileInvariant(
         rel_path="apps/desktop/src/app/chat/sidebar/session-row.tsx",

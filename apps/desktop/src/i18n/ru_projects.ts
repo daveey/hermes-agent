@@ -2,6 +2,7 @@
 import type { TranslationOverrides } from './define-locale'
 export const ruProjects: NonNullable<TranslationOverrides['sidebar']>['projects'] = {
   showAllSessions: 'Показать все сессии',
+  showEmptyProjects: 'Показывать пустые проекты',
   sectionLabel: 'Проекты',
   home: 'Главная',
   newButton: 'Новый проект',

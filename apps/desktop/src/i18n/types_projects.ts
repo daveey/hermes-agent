@@ -1,6 +1,7 @@
 // The sidebar projects section's copy shape; `Translations.sidebar.projects`.
 export interface SidebarProjectsTranslations {
   showAllSessions: string
+  showEmptyProjects: string
   sectionLabel: string
   home: string
   autoDiscovered: string

@@ -5040,6 +5040,7 @@
     "sidebar.projects.sectionLabel",
     "sidebar.projects.showAllCount",
     "sidebar.projects.showAllSessions",
+    "sidebar.projects.showEmptyProjects",
     "sidebar.projects.staleBackend",
     "sidebar.projects.startWork",
     "sidebar.projects.startWorkFailed",

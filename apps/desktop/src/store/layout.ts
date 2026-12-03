@@ -62,6 +62,7 @@ const SIDEBAR_SORT_KEY_STORAGE_KEY = 'hermes.desktop.sidebarSortKey'
 const SIDEBAR_ROW_META_STORAGE_KEY = 'hermes.desktop.sidebarRowMeta'
 const SIDEBAR_CARD_ROWS_STORAGE_KEY = 'hermes.desktop.sidebarCardRows'
 const SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY = 'hermes.desktop.sidebarShowAllSessions'
+const SIDEBAR_SHOW_EMPTY_PROJECTS_STORAGE_KEY = 'hermes.desktop.sidebarShowEmptyProjects'
 const SIDEBAR_STATUS_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarStatusFilter'
 const SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY = 'hermes.desktop.sidebarShowArchived'
 const SIDEBAR_PROJECT_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarProjectFilter'
@@ -358,8 +359,15 @@ export const $sidebarCardRows = persistentAtom(SIDEBAR_CARD_ROWS_STORAGE_KEY, fa
 /** Project overview: show all sessions by default instead of three preview rows. */
 export const $sidebarShowAllSessions = persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, true, Codecs.bool)
 
+/** Project overview: hide empty projects by default unless the user opts in. */
+export const $sidebarShowEmptyProjects = persistentAtom(SIDEBAR_SHOW_EMPTY_PROJECTS_STORAGE_KEY, false, Codecs.bool)
+
 export function setSidebarShowAllSessions(on: boolean) {
   $sidebarShowAllSessions.set(on)
+}
+
+export function setSidebarShowEmptyProjects(on: boolean) {
+  $sidebarShowEmptyProjects.set(on)
 }
 
 export function setSidebarCardRows(on: boolean) {
@@ -449,14 +457,16 @@ export const $sidebarViewCustomized: ReadableAtom<boolean> = computed(
     $sidebarRowMeta,
     $sidebarCardRows,
     $sidebarShowAllSessions,
+    $sidebarShowEmptyProjects,
     $sidebarFiltersActive
   ],
-  (grouping, ordering, rowMeta, cardRows, showAllSessions, filtersActive) =>
+  (grouping, ordering, rowMeta, cardRows, showAllSessions, showEmptyProjects, filtersActive) =>
     grouping !== SIDEBAR_DEFAULT_GROUPING ||
     ordering !== SIDEBAR_DEFAULT_ORDERING ||
     !sameRowMeta(rowMeta, SIDEBAR_DEFAULT_ROW_META) ||
     cardRows ||
     !showAllSessions ||
+    showEmptyProjects ||
     filtersActive
 )
 
@@ -973,6 +983,7 @@ export function resetSidebarView() {
   $sidebarRowMeta.set(SIDEBAR_DEFAULT_ROW_META)
   $sidebarCardRows.set(false)
   $sidebarShowAllSessions.set(true)
+  $sidebarShowEmptyProjects.set(false)
   clearSidebarFilters()
 }
 

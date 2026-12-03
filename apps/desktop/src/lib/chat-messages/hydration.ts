@@ -35,19 +35,180 @@ const ATTACHED_CONTEXT_MARKER_RE = /(?:^|\n)--- Attached Context ---\s*\n/
 const LEGACY_HEARTBEAT_ROW_RE = /^\[Background process \S+ heartbeat #\d+ /
 const CONTEXT_WARNINGS_MARKER_RE = /(?:^|\n)--- Context Warnings ---[\s\S]*$/
 const CONTEXT_REF_RE = /@(file|folder|url|image|tool|terminal):(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|\S+)/g
+const TEXT_ENCODED_TOOL_CALLS_PREFIX = '[tool_calls]'
+
+type StoredToolCall = Record<string, unknown>
+
+function isStoredToolCallRecord(value: unknown): value is StoredToolCall {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+
+  const record = value as Record<string, unknown>
+
+  return (
+    Boolean(
+      record.function &&
+      typeof record.function === 'object' &&
+      !Array.isArray(record.function) &&
+      typeof (record.function as Record<string, unknown>).name === 'string'
+    ) || typeof record.name === 'string'
+  )
+}
+
+function advanceQuotedString(text: string, openQuoteIndex: number): number {
+  for (let i = openQuoteIndex + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      i += 1
+
+      continue
+    }
+
+    if (text[i] === '"') {
+      return i
+    }
+  }
+
+  return text.length - 1
+}
+
+function parseRecoveredToolCall(slice: string): StoredToolCall | null {
+  try {
+    const parsedObj = JSON.parse(slice)
+
+    return isStoredToolCallRecord(parsedObj) ? parsedObj : null
+  } catch {
+    return null
+  }
+}
+
+function scanPartialToolCalls(payload: string): StoredToolCall[] | null {
+  const recovered: StoredToolCall[] = []
+  let arrayDepth = 1
+  let depth = 0
+  let objStart = -1
+
+  for (let i = 1; i < payload.length; i += 1) {
+    const ch = payload[i]
+
+    if (ch === '"') {
+      i = advanceQuotedString(payload, i)
+
+      continue
+    }
+
+    if (ch === '[') {
+      arrayDepth += 1
+    } else if (ch === ']') {
+      arrayDepth -= 1
+
+      if (arrayDepth === 0) {
+        break
+      }
+    } else if (ch === '{') {
+      if (depth === 0) {
+        objStart = i
+      }
+
+      depth += 1
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1
+
+      if (depth === 0 && objStart >= 0) {
+        const parsedObj = parseRecoveredToolCall(payload.slice(objStart, i + 1))
+
+        if (parsedObj) {
+          recovered.push(parsedObj)
+        }
+
+        objStart = -1
+      }
+    }
+  }
+
+  return recovered.length ? recovered : null
+}
+
+/** Reconstruct structured `tool_calls` from `[tool_calls] [{...}]` assistant
+ *  text rows persisted by worker-daemon transcripts (including slices cut off
+ *  at `MAX_MESSAGE_CONTENT_CHARS`). */
+export function extractTextEncodedToolCalls(rawContent: unknown): StoredToolCall[] | null {
+  if (typeof rawContent !== 'string') {
+    return null
+  }
+
+  const trimmed = rawContent.trim()
+
+  if (!trimmed.startsWith(TEXT_ENCODED_TOOL_CALLS_PREFIX)) {
+    return null
+  }
+
+  const payload = trimmed.slice(TEXT_ENCODED_TOOL_CALLS_PREFIX.length).trimStart()
+
+  if (!payload.startsWith('[')) {
+    return null
+  }
+
+  try {
+    const parsed = JSON.parse(payload)
+
+    if (Array.isArray(parsed)) {
+      const valid = parsed.filter(isStoredToolCallRecord)
+
+      return valid.length ? valid : null
+    }
+  } catch {
+    // Fall through to partial-object scan for truncated worker transcript payloads.
+  }
+
+  return scanPartialToolCalls(payload)
+}
+
+function resolvedAssistantToolCalls(message: SessionMessage | null | undefined): {
+  toolCalls: StoredToolCall[] | undefined
+  fromText: boolean
+} {
+  if (!message || message.role !== 'assistant') {
+    return { toolCalls: undefined, fromText: false }
+  }
+
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    return { toolCalls: message.tool_calls, fromText: false }
+  }
+
+  if (message.display_content === undefined) {
+    const raw = message.content || message.text || message.context || message.name
+    const extracted = extractTextEncodedToolCalls(raw)
+
+    if (extracted) {
+      return { toolCalls: extracted, fromText: true }
+    }
+  }
+
+  return { toolCalls: undefined, fromText: false }
+}
 
 // Native ingress persists the image-routing hints followed by one placeholder
 // per flattened image part. Recognize that suffix only, not quoted caption prose.
 function persistedImageRefs(text: string) {
   const suffix = /\n\n((?:\[Image attached(?: at)?: [^\n]+\]\n)+)((?:\[screenshot\](?:\n|$))+)$/.exec(text)
 
-  if (!suffix) { return extractImageRefs(text) }
+  if (!suffix) {
+    return extractImageRefs(text)
+  }
+
   const paths = [...suffix[1].matchAll(/^\[Image attached(?: at)?: (.+)\]$/gm)].map(match => match[1])
 
-  if (paths.length !== suffix[2].split('[screenshot]').length - 1) { return extractImageRefs(text) }
+  if (paths.length !== suffix[2].split('[screenshot]').length - 1) {
+    return extractImageRefs(text)
+  }
+
   const extracted = extractImageRefs(text.slice(0, suffix.index))
 
-  return { cleanedText: extracted.cleanedText, refs: [...extracted.refs, ...paths.map(path => `@image:${formatRefValue(path)}`)] }
+  return {
+    cleanedText: extracted.cleanedText,
+    refs: [...extracted.refs, ...paths.map(path => `@image:${formatRefValue(path)}`)]
+  }
 }
 
 // Gateway routing note for Discord turns (gateway/run_inbound.py::discord_triggering_note).
@@ -282,9 +443,7 @@ function contentRefusedNotice(metadata: SessionMessage['display_metadata']): str
 // The spreadable contentRefused field for a hydrated row: present only on a
 // retained safety-refused turn, carrying its notice when the backend supplied
 // one. Extracted so toChatMessages keeps its complexity within the ratchet.
-function contentRefusedField(
-  message: SessionMessage
-): { contentRefused: { notice?: string } } | Record<string, never> {
+function contentRefusedField(message: SessionMessage): { contentRefused: { notice?: string } } | Record<string, never> {
   if (message.display_kind !== CONTENT_REFUSED_DISPLAY_KIND) {
     return {}
   }
@@ -440,12 +599,13 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
   const pairedTodoResult = (toolMessage: SessionMessage): boolean => {
     const id = toolMessage.tool_call_id
+    const calls = resolvedAssistantToolCalls(nearestAssistant).toolCalls
 
-    if (!id || !Array.isArray(nearestAssistant?.tool_calls)) {
+    if (!id || !calls?.length) {
       return false
     }
 
-    return nearestAssistant.tool_calls.some((call, index) => {
+    return calls.some((call, index) => {
       const part = toolPartFromStoredCall(call, index)
 
       if (part.type !== 'tool-call' || part.toolCallId !== id) {
@@ -635,11 +795,16 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         ? message.display_content
         : message.content || message.text || message.context || message.name
 
-    const rawDisplayContent = transcriptContent(
-      message.display_kind,
-      message.role,
-      timelineDisplayContent(message, displayContentForMessage(message.role, content))
-    )
+    const { toolCalls: effectiveToolCalls, fromText: hasTextEncodedToolCalls } = resolvedAssistantToolCalls(message)
+    const effectivelyHasTools = Boolean(effectiveToolCalls?.length)
+
+    const rawDisplayContent = hasTextEncodedToolCalls
+      ? ''
+      : transcriptContent(
+          message.display_kind,
+          message.role,
+          timelineDisplayContent(message, displayContentForMessage(message.role, content))
+        )
 
     const displayRole = isMachineNotice(message.display_kind) ? 'system' : message.role
 
@@ -651,7 +816,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     // optimistic composer already uses) and render them via the dedicated
     // attachments row below the bubble instead. The leading `@file:` block
     // (attached files, large pastes) moves there too, for the same parity.
-    const imageRefExtraction = displayRole === 'user' && rawDisplayContent ? persistedImageRefs(rawDisplayContent) : null
+    const imageRefExtraction =
+      displayRole === 'user' && rawDisplayContent ? persistedImageRefs(rawDisplayContent) : null
+
     const fileRefExtraction = imageRefExtraction ? splitLeadingAttachmentRefs(imageRefExtraction.cleanedText) : null
     const displayContent = fileRefExtraction ? fileRefExtraction.text : rawDisplayContent
     const liftedRefs = [...(fileRefExtraction?.refs ?? []), ...(imageRefExtraction?.refs ?? [])]
@@ -659,8 +826,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
     const parts: ChatMessagePart[] = []
     const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
-    const sourceHasTools = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
-    const durableComplete = sourceHasTools ? false : rowId !== undefined ? true : undefined
+    const durableComplete = effectivelyHasTools ? false : rowId !== undefined ? true : undefined
 
     const codexText =
       displayRole === 'assistant' && message.display_kind !== 'hidden' ? codexMessageItemText(message) : null
@@ -696,9 +862,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       )
     }
 
-    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+    if (effectiveToolCalls) {
       parts.push(
-        ...message.tool_calls.map((call, callIndex) =>
+        ...effectiveToolCalls.map((call, callIndex) =>
           toolPartFromStoredCall(call, callIndex, message.timestamp, message.tool_call_labels)
         )
       )

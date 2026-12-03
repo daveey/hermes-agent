@@ -22,6 +22,25 @@ export function resolveLiveProjectFilter(
 }
 
 /**
+ * Drop EVERY project with no sessions (explicit ones too), keeping Home and
+ * `keepId` (the active/entered project) so opening an empty project doesn't
+ * bounce the sidebar back to the overview.
+ */
+export function filterToNonEmptyProjects<T extends { id: string; isNoProject?: boolean; sessionCount?: number }>(
+  projects: readonly T[],
+  keepId?: null | string
+): T[] {
+  return projects.filter(project => project.isNoProject || project.id === keepId || (project.sessionCount ?? 0) > 0)
+}
+
+/** The sidebar overview projects after applying the Show empty projects preference. */
+export function sidebarProjectsShown<
+  T extends { id: string; isAuto?: boolean; isNoProject?: boolean; sessionCount?: number }
+>(projects: readonly T[], keepId?: null | string, showEmpty = false): T[] {
+  return showEmpty ? [...projects] : filterToNonEmptyProjects(projects, keepId)
+}
+
+/**
  * The sidebar overview is a session history, not a disk browser (#53004): an
  * auto-promoted repo with no sessions yet stays out of the sidebar until work
  * lands there (it reappears the moment it owns a session). Explicit projects

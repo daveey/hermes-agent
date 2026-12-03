@@ -41,6 +41,7 @@ import {
   $sidebarSessionOrderManual,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
+  $sidebarShowEmptyProjects,
   $sidebarStatusFilter,
   $sidebarWorkspaceOrderIds,
   $sidebarWorkspaceParentOrderIds,
@@ -136,7 +137,7 @@ import { ownerChatPolicy } from './owner-chats'
 import { filterSessionsByProfileScope } from './profile-scope'
 import { ProfileRail } from './profile-switcher'
 import { ProjectDialog } from './project-dialog'
-import { filterToSessionBearingProjects, resolveLiveProjectFilter } from './project-filter'
+import { resolveLiveProjectFilter, sidebarProjectsShown } from './project-filter'
 import {
   enteredProjectLiveRows,
   excludeProjectSessions,
@@ -295,6 +296,86 @@ interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
   onTriggerCronJob: (jobId: string) => Promise<void>
 }
 
+function sortRepoSubtrees(
+  repos: SidebarWorkspaceTree[],
+  parentIds: string[],
+  worktreeIds: string[]
+): SidebarWorkspaceTree[] {
+  return orderByIds(repos, parent => parent.id, parentIds).map(parent => ({
+    ...parent,
+    groups: orderByIds(parent.groups, group => group.id, worktreeIds)
+  }))
+}
+
+function useSidebarProjectModel(
+  gatewayProjectTree: SidebarProjectTree[],
+  projectFilter: readonly string[],
+  orderRepos: (repos: SidebarProjectTree['repos']) => SidebarProjectTree['repos'],
+  isHiddenFromProjects: (session: SessionInfo) => boolean
+): SidebarProjectTree[] {
+  const { t } = useI18n()
+  const projectScope = useStore($projectScope)
+  const activeProjectId = useStore($activeProjectId)
+  const showEmptyProjects = useStore($sidebarShowEmptyProjects)
+  const dismissedAutoProjects = useStore($dismissedAutoProjectIds)
+  const projectOrderIds = useStore($sidebarProjectOrderIds)
+  const homeLabel = t.sidebar.projects.home
+
+  return useMemo(() => {
+    const keepEmptyProjectId = projectScope !== ALL_PROJECTS ? projectScope : activeProjectId
+
+    const sorted = sortProjectsForOverview(
+      sidebarProjectsShown(
+        filterVisibleProjects(gatewayProjectTree, dismissedAutoProjects),
+        keepEmptyProjectId,
+        showEmptyProjects
+      )
+        // A filtered-out project drops its whole lane, header included — hiding
+        // only its rows would leave a row of empty folders behind.
+        .filter(project => !projectFilter.length || projectFilter.includes(project.id))
+        .map(project =>
+          excludeProjectSessions(
+            {
+              ...project,
+              // Home is synthetic, so its name is ours to translate — every
+              // other label is a repo basename or a name the user typed.
+              label: project.isNoProject ? homeLabel : project.label,
+              repos: orderRepos(project.repos)
+            },
+            isHiddenFromProjects
+          )
+        ),
+      activeProjectId
+    )
+
+    // Manual drag-order over the sorted list; dedupe by id (Windows path casing across profiles).
+    const seen = new Set<string>()
+
+    const deduped = sorted.filter(project => {
+      if (seen.has(project.id)) {
+        return false
+      }
+
+      seen.add(project.id)
+
+      return true
+    })
+
+    return orderProjectsByIds(deduped, projectOrderIds)
+  }, [
+    gatewayProjectTree,
+    dismissedAutoProjects,
+    orderRepos,
+    activeProjectId,
+    projectScope,
+    showEmptyProjects,
+    projectFilter,
+    projectOrderIds,
+    isHiddenFromProjects,
+    homeLabel
+  ])
+}
+
 export function ChatSidebar({
   currentView: routeView,
   onLoadMoreSessions,
@@ -378,7 +459,6 @@ export function ChatSidebar({
   const agentOrderManual = useStore($sidebarSessionOrderManual)
   const workspaceOrderIds = useStore($sidebarWorkspaceOrderIds)
   const workspaceParentOrderIds = useStore($sidebarWorkspaceParentOrderIds)
-  const projectOrderIds = useStore($sidebarProjectOrderIds)
   const projects = useStore($projects)
   const projectTree = useStore($projectTree)
   const projectOwners = useStore($projectOwnerBySessionId)
@@ -398,7 +478,6 @@ export function ChatSidebar({
   const activeProjectId = useStore($activeProjectId)
   const projectScope = useStore($projectScope)
   const gatewayState = useStore($gatewayState)
-  const dismissedAutoProjects = useStore($dismissedAutoProjectIds)
   const [searchQuery, setSearchQuery] = useState('')
   const [messagingLoadMorePending, setMessagingLoadMorePending] = useState<Record<string, boolean>>({})
   const [recentsLoadMorePending, setRecentsLoadMorePending] = useState(false)
@@ -475,11 +554,16 @@ export function ChatSidebar({
   )
 
   const coreFiltersNarrow =
-    statusFilter.length > 0 || projectFilter.length > 0 || prFilter.length > 0 || (showAllProfiles && profileFilter.length > 0)
+    statusFilter.length > 0 ||
+    projectFilter.length > 0 ||
+    prFilter.length > 0 ||
+    (showAllProfiles && profileFilter.length > 0)
 
-  const { filtersNarrow, sessionMatchesFilters: activeSessionMatchesFilters, visibleSessions } = usePluginSessionFilters(
-    scopedSessions, sessionMatchesFilters, coreFiltersNarrow
-  )
+  const {
+    filtersNarrow,
+    sessionMatchesFilters: activeSessionMatchesFilters,
+    visibleSessions
+  } = usePluginSessionFilters(scopedSessions, sessionMatchesFilters, coreFiltersNarrow)
 
   // Recents by activity (last_active || started_at). User send stamps
   // last_active immediately. Ordering by status doesn't sort here — it re-slots
@@ -791,10 +875,7 @@ export function ChatSidebar({
   // Apply the persisted repo + worktree orders to a project's repo subtrees.
   const orderRepos = useCallback(
     (repos: SidebarWorkspaceTree[]): SidebarWorkspaceTree[] =>
-      orderByIds(repos, parent => parent.id, workspaceParentOrderIds).map(parent => ({
-        ...parent,
-        groups: orderByIds(parent.groups, group => group.id, workspaceOrderIds)
-      })),
+      sortRepoSubtrees(repos, workspaceParentOrderIds, workspaceOrderIds),
     [workspaceParentOrderIds, workspaceOrderIds]
   )
 
@@ -803,51 +884,7 @@ export function ChatSidebar({
   // linked worktrees under their main repo. The desktop only layers local view
   // state on top: dismissed auto-projects, persisted repo/lane order, and the
   // overview sort. Membership is the backend tree's (plus other gateways' rows), never re-derived.
-  const projectModel = useMemo<SidebarProjectTree[]>(() => {
-    const sorted = sortProjectsForOverview(
-      filterToSessionBearingProjects(filterVisibleProjects(gatewayProjectTree, dismissedAutoProjects))
-        // A filtered-out project drops its whole lane, header included — hiding
-        // only its rows would leave a row of empty folders behind.
-        .filter(project => !projectFilter.length || projectFilter.includes(project.id))
-        .map(project =>
-          excludeProjectSessions(
-            {
-              ...project,
-              // Home is synthetic, so its name is ours to translate — every
-              // other label is a repo basename or a name the user typed.
-              label: project.isNoProject ? s.projects.home : project.label,
-              repos: orderRepos(project.repos)
-            },
-            isHiddenFromProjects
-          )
-        ),
-      activeProjectId
-    )
-
-    // Manual drag-order over the sorted list; dedupe by id (Windows path casing across profiles).
-    const seen = new Set<string>()
-
-    const deduped = sorted.filter(project => {
-      if (seen.has(project.id)) {
-        return false
-      }
-
-      seen.add(project.id)
-
-      return true
-    })
-
-    return orderProjectsByIds(deduped, projectOrderIds)
-  }, [
-    gatewayProjectTree,
-    dismissedAutoProjects,
-    orderRepos,
-    activeProjectId,
-    projectFilter,
-    projectOrderIds,
-    isHiddenFromProjects,
-    s
-  ])
+  const projectModel = useSidebarProjectModel(gatewayProjectTree, projectFilter, orderRepos, isHiddenFromProjects)
 
   // The overview only renders in grouped mode; the model stays live regardless
   // so scoping is consistent across views.

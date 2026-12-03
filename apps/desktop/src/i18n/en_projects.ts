@@ -2,6 +2,7 @@
 import type { Translations } from './types'
 export const enProjects: Translations['sidebar']['projects'] = {
   showAllSessions: 'Show all sessions',
+  showEmptyProjects: 'Show empty projects',
   sectionLabel: 'Projects',
   home: 'Home',
   autoDiscovered: 'Auto-discovered',

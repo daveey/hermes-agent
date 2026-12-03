@@ -15,6 +15,7 @@ import {
   $sidebarMessagingOpenIds,
   $sidebarProjectFilter,
   $sidebarShowArchived,
+  $sidebarShowEmptyProjects,
   $sidebarStatusFilter,
   requestSessionSearchFocus,
   setSidebarAgentsGrouped,
@@ -452,7 +453,7 @@ describe('ChatSidebar section labels', () => {
     label: 'new-project',
     path: '/repos/new-project',
     repos: [],
-    sessionCount: 0
+    sessionCount: 1
   }
 
   // The synthetic Home bucket the backend emits when no project claimed a
@@ -473,6 +474,7 @@ describe('ChatSidebar section labels', () => {
     $projectScope.set(ALL_PROJECTS)
     $projectTree.set([])
     setSidebarAgentsGrouped(false)
+    $sidebarShowEmptyProjects.set(false)
     $sessions.set([])
   })
 
@@ -484,6 +486,52 @@ describe('ChatSidebar section labels', () => {
 
     expect(screen.getByText('Projects')).toBeTruthy()
     expect(screen.queryByText('Sessions')).toBeNull()
+  })
+
+  it('hides a project with no sessions by default, and shows it when Show empty projects is on', () => {
+    setSidebarAgentsGrouped(true)
+    $projectTree.set([{ ...realProject, isAuto: false, sessionCount: 0 }])
+    $sessions.set(sessionRows)
+
+    renderSidebar('/', 'chat')
+
+    expect(screen.queryByText('new-project')).toBeNull()
+    expect(screen.queryByText('Projects')).toBeNull()
+
+    cleanup()
+    $sidebarShowEmptyProjects.set(true)
+    renderSidebar('/', 'chat')
+
+    expect(screen.getByText('Projects')).toBeTruthy()
+    expect(screen.getByText('new-project')).toBeTruthy()
+  })
+
+  it('keeps a project when a foreign preview session is pinned and local repo counts are zero', () => {
+    setSidebarAgentsGrouped(true)
+    $pinnedSessionIds.set(['foreign-pinned'])
+    $projectTree.set([
+      {
+        ...realProject,
+        isAuto: false,
+        sessionCount: 2,
+        repos: [
+          { id: '/repos/new-project', label: 'new-project', path: '/repos/new-project', sessionCount: 0, groups: [] }
+        ],
+        previewSessions: [
+          makeSessionInfo({ id: 'foreign-pinned', last_active: 10, profile: 'default', title: 'Pinned foreign' }),
+          makeSessionInfo({ id: 'foreign-open', last_active: 9, profile: 'default', title: 'Open foreign' })
+        ]
+      }
+    ])
+    $sessions.set(sessionRows)
+
+    renderSidebar('/', 'chat')
+
+    expect(screen.getByText('Projects')).toBeTruthy()
+    expect(screen.getByText('new-project')).toBeTruthy()
+    expect(screen.getByText('Open foreign')).toBeTruthy()
+    expect(screen.queryByText('Pinned foreign')).toBeNull()
+    $pinnedSessionIds.set([])
   })
 
   it('keeps the "Sessions" label when grouping is on but no projects exist', () => {

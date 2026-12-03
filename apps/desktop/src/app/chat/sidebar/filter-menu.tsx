@@ -45,6 +45,7 @@ import {
   $sidebarRowMeta,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
+  $sidebarShowEmptyProjects,
   $sidebarStatusFilter,
   $sidebarViewCustomized,
   $sidebarWorkspaceNodeOpen,
@@ -54,6 +55,7 @@ import {
   setSidebarOrdering,
   setSidebarShowAllSessions,
   setSidebarShowArchived,
+  setSidebarShowEmptyProjects,
   setWorkspaceNodesOpen,
   SIDEBAR_GROUPING_ORDER,
   type SidebarGrouping,
@@ -249,6 +251,7 @@ export function SidebarFilterMenu({ className }: { className?: string }) {
   const cardRows = useStore($sidebarCardRows)
   const profileRailVisible = useStore($profileRailVisible)
   const showAllSessions = useStore($sidebarShowAllSessions)
+  const showEmptyProjects = useStore($sidebarShowEmptyProjects)
   const statusFilter = useStore($sidebarStatusFilter)
   const projectFilter = useStore($sidebarProjectFilter)
   const profileFilter = useStore($sidebarProfileFilter)
@@ -388,11 +391,22 @@ export function SidebarFilterMenu({ className }: { className?: string }) {
           )}
 
           {grouping === 'project' && (
-            <OptionCheckbox
-              checked={showAllSessions}
-              onCheck={() => setSidebarShowAllSessions(!showAllSessions)}
-              option={{ icon: 'list-unordered', id: 'all-sessions', label: t.sidebar.projects.showAllSessions }}
-            />
+            <>
+              <OptionCheckbox
+                checked={showAllSessions}
+                onCheck={() => setSidebarShowAllSessions(!showAllSessions)}
+                option={{ icon: 'list-unordered', id: 'all-sessions', label: t.sidebar.projects.showAllSessions }}
+              />
+              <OptionCheckbox
+                checked={showEmptyProjects}
+                onCheck={() => setSidebarShowEmptyProjects(!showEmptyProjects)}
+                option={{
+                  icon: 'folder-opened',
+                  id: 'empty-projects',
+                  label: t.sidebar.projects.showEmptyProjects ?? 'Show empty projects'
+                }}
+              />
+            </>
           )}
 
           {/* A render variant, not a grouping: three-line cards (project · age /

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { filterToSessionBearingProjects, resolveLiveProjectFilter } from './project-filter'
+import {
+  filterToNonEmptyProjects,
+  filterToSessionBearingProjects,
+  resolveLiveProjectFilter,
+  sidebarProjectsShown
+} from './project-filter'
 
 describe('resolveLiveProjectFilter', () => {
   const treeA = [{ id: 'p_aaa' }, { id: '/Users/me/repos/alpha' }] as const
@@ -57,5 +62,32 @@ describe('filterToSessionBearingProjects (#53004)', () => {
 
     expect(ids).toContain('explicit_empty')
     expect(ids).toContain('home')
+  })
+})
+
+describe('filterToNonEmptyProjects & sidebarProjectsShown', () => {
+  const projects = [
+    { id: 'home', isNoProject: true, sessionCount: 0 },
+    { id: 'explicit_empty', isAuto: false, sessionCount: 0 },
+    { id: 'auto_empty', isAuto: true, sessionCount: 0 },
+    { id: 'unknown_count' },
+    { id: 'busy', sessionCount: 3 }
+  ]
+
+  it('drops every empty project (explicit included) by default, keeping Home and keepId', () => {
+    expect(filterToNonEmptyProjects(projects).map(p => p.id)).toEqual(['home', 'busy'])
+    expect(sidebarProjectsShown(projects).map(p => p.id)).toEqual(['home', 'busy'])
+    expect(sidebarProjectsShown(projects, 'explicit_empty').map(p => p.id)).toEqual(['home', 'explicit_empty', 'busy'])
+    expect(sidebarProjectsShown(projects, 'auto_empty').map(p => p.id)).toEqual(['home', 'auto_empty', 'busy'])
+  })
+
+  it('keeps empty projects when showEmpty is enabled', () => {
+    expect(sidebarProjectsShown(projects, null, true).map(p => p.id)).toEqual([
+      'home',
+      'explicit_empty',
+      'auto_empty',
+      'unknown_count',
+      'busy'
+    ])
   })
 })

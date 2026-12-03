@@ -2,6 +2,7 @@
 import type { TranslationOverrides } from './define-locale'
 export const esProjects: NonNullable<TranslationOverrides['sidebar']>['projects'] = {
   showAllSessions: 'Mostrar todas las sesiones',
+  showEmptyProjects: 'Mostrar proyectos vacíos',
   sectionLabel: 'Proyectos',
   home: 'Inicio',
   autoDiscovered: 'Detectado automáticamente',

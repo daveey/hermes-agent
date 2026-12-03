@@ -117,6 +117,7 @@ export const zhHantChrome = {
     noFilterMatches: '沒有工作階段符合這些篩選條件',
     projects: {
       showAllSessions: '顯示所有工作階段',
+      showEmptyProjects: '顯示空白專案',
       sectionLabel: '專案',
       home: '主頁',
       autoDiscovered: '自動探索',
@@ -371,8 +372,7 @@ export const zhHantChrome = {
       showTerminal: '顯示終端機',
       promptCacheLive: '快取有效',
       promptCacheCold: '快取失效',
-      promptCacheLiveTitle: until =>
-        `提示快取有效至 ${until} — 下一則訊息會重用它，更便宜也更快開始`,
+      promptCacheLiveTitle: until => `提示快取有效至 ${until} — 下一則訊息會重用它，更便宜也更快開始`,
       promptCacheColdTitle: '提示快取已失效 — 下一則訊息會以全價重新處理完整提示',
       togglePromptCache: '提示快取',
       hideTerminal: '隱藏終端機',
