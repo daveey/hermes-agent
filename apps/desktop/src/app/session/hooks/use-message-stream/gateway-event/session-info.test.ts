@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ClientSessionState } from '@/app/types'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import * as projectsStore from '@/store/projects'
 import { clearAllPrompts, sessionApprovalRequests, setApprovalRequest } from '@/store/prompts'
 import {
   $activeSessionId,
@@ -309,5 +310,34 @@ describe('handleSessionInfoEvent turn end and open approvals', () => {
         .get()
         .map(request => request.requestId)
     ).toEqual(['folder', 'site'])
+  })
+
+  it('forwards cwd_source and stored_session_id to followActiveSessionCwd', () => {
+    const followSpy = vi.spyOn(projectsStore, 'followActiveSessionCwd').mockResolvedValue(undefined)
+
+    try {
+      $selectedStoredSessionId.set('stored-1')
+      setCurrentCwd('/repo/src')
+
+      const ctx = sessionInfoEvent({
+        activeSessionId: 'runtime-1',
+        cwd: '/repo/dest',
+        explicitSid: 'runtime-1',
+        storedSessionId: 'stored-1'
+      })
+
+      ctx.deps.lastCwdInfoSessionRef.current = 'runtime-1'
+      ctx.payload = { ...ctx.payload, cwd_source: 'workspace_move' }
+
+      handleSessionInfoEvent(ctx)
+
+      expect($currentCwd.get()).toBe('/repo/dest')
+      expect(followSpy).toHaveBeenCalledWith('/repo/dest', {
+        cwdSource: 'workspace_move',
+        sessionId: 'stored-1'
+      })
+    } finally {
+      followSpy.mockRestore()
+    }
   })
 })

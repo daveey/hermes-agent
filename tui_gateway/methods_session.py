@@ -1025,7 +1025,7 @@ def _(rid, params: dict) -> dict:
             _set_session_cwd(live, target_cwd)
         except ValueError as e:
             return _err(rid, 4017, str(e))
-        _emit("session.info", live_sid, _cwd_info(live, target_cwd, branch=branch))
+        _emit("session.info", live_sid, {**_cwd_info(live, target_cwd, branch=branch), "cwd_source": "workspace_move"})
     return _ok(rid, {"cwd": target_cwd, "branch": branch, "git_repo_root": root})
 
 

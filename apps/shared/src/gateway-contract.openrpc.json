@@ -39707,6 +39707,18 @@
             "title": "Cwd",
             "type": "string"
           },
+          "cwd_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd Source"
+          },
           "branch": {
             "anyOf": [
               {
@@ -40726,6 +40738,18 @@
             "default": "",
             "title": "Cwd",
             "type": "string"
+          },
+          "cwd_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd Source"
           },
           "branch": {
             "anyOf": [

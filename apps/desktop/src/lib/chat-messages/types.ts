@@ -164,6 +164,7 @@ export type GatewayEventPayload = {
    *  (gateway/session_automation.admission_display), a visible row in history. */
   display_kind?: string
   cwd?: string
+  cwd_source?: null | string
   branch?: string
   terminal_backend?: string
   credential_warning?: string

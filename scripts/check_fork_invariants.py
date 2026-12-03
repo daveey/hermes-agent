@@ -129,7 +129,21 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
     FileInvariant(
         rel_path="apps/desktop/src/store/projects.ts",
         feature="Move to project suppresses followActiveSessionCwd auto-navigation",
-        required=("export function suppressMoveFollow(", "consumeMoveFollowSuppression("),
+        required=(
+            "export async function withMoveFollowSuppressed<",
+            "options?.cwdSource === 'workspace_move'",
+            "consumeMoveFollowSuppression(",
+        ),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/session-info.ts",
+        feature="session.info forwards cwd_source provenance to followActiveSessionCwd",
+        required=("cwdSource: payload.cwd_source",),
+    ),
+    FileInvariant(
+        rel_path="tui_gateway/methods_session.py",
+        feature="session.workspace.move stamps cwd_source=workspace_move on session.info",
+        required=('"cwd_source": "workspace_move"',),
     ),
     FileInvariant(
         rel_path="apps/desktop/src/lib/keybinds/actions.ts",

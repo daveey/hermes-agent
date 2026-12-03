@@ -1687,6 +1687,7 @@ describe('moveSessionToProject keeps the sidebar scope', () => {
     vi.clearAllMocks()
     setShowAllProfiles(false)
     $activeGatewayProfile.set('default')
+    $selectedStoredSessionId.set('s1')
     $projectTree.set(tree)
     $projectScope.set('p_src')
     moveHook = null
@@ -1719,38 +1720,83 @@ describe('moveSessionToProject keeps the sidebar scope', () => {
   })
 
   it('control: a live agent cwd move still follows into the new project', async () => {
-    await followActiveSessionCwd('/repos/dest')
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
     expect($projectScope.get()).toBe('p_dest')
   })
 
-  it('does not enter the destination when session.info lands during the move RPC', async () => {
-    moveHook = () => followActiveSessionCwd('/repos/dest')
-    await moveSessionToProject('s1', 'p_dest')
+  it('skips follow when backend stamps cwdSource=workspace_move without any client-side move', async () => {
+    await followActiveSessionCwd('/repos/dest', { cwdSource: 'workspace_move', sessionId: 's1' })
     expect($projectScope.get()).toBe('p_src')
   })
 
-  it('does not enter the destination from overview when session.info lands after the move RPC', async () => {
-    $projectScope.set(ALL_PROJECTS)
-    await moveSessionToProject('s1', 'p_dest')
-    await followActiveSessionCwd('/repos/dest/')
-    expect($projectScope.get()).toBe(ALL_PROJECTS)
-  })
-
-  it('suppresses a backend-normalized res.cwd echo after the move RPC', async () => {
+  it('does not enter the destination when session.info lands during the move RPC, even with a canonicalized path', async () => {
     moveResponseCwd = '/private/repos/dest'
     $projectTree.set([
       ...tree,
       { id: 'p_dest_canon', label: 'Dest', path: '/private/repos/dest', repos: [], sessionCount: 0 }
     ])
+    moveHook = () => followActiveSessionCwd('/private/repos/dest', { sessionId: 's1' })
     await moveSessionToProject('s1', 'p_dest')
-    await followActiveSessionCwd('/private/repos/dest')
     expect($projectScope.get()).toBe('p_src')
+
+    // Because the echo was already consumed during the RPC, no stale post-RPC
+    // suppression remains to eat a subsequent real agent relocation.
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    expect($projectScope.get()).toBe('p_dest')
+  })
+
+  it('does not enter the destination from overview when session.info lands after the move RPC', async () => {
+    $projectScope.set(ALL_PROJECTS)
+    await moveSessionToProject('s1', 'p_dest')
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    expect($projectScope.get()).toBe(ALL_PROJECTS)
+  })
+
+  it('moving an inactive session does not suppress follow for the active session', async () => {
+    await moveSessionToProject('s2', 'p_dest')
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    expect($projectScope.get()).toBe('p_dest')
+  })
+
+  it('falls back to $selectedStoredSessionId when session.info carries an empty stored_session_id', async () => {
+    await moveSessionToProject('s1', 'p_dest')
+    await followActiveSessionCwd('/repos/dest', { sessionId: '' })
+    expect($projectScope.get()).toBe('p_src')
+  })
+
+  it('preserves post-RPC suppression for overlapping moves on the same session', async () => {
+    const first = deferred<void>()
+    const second = deferred<void>()
+    let call = 0
+
+    moveHook = async () => {
+      call += 1
+      await (call === 1 ? first.promise : second.promise)
+    }
+
+    const p1 = moveSessionToProject('s1', 'p_dest')
+    const p2 = moveSessionToProject('s1', 'p_dest')
+
+    // First echo arrives while both moves are in flight.
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    first.resolve()
+    await p1
+    second.resolve()
+    await p2
+
+    // Second echo arrives after both RPCs resolve — must still be suppressed.
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    expect($projectScope.get()).toBe('p_src')
+
+    // No extra credits left: a subsequent real agent relocation still follows.
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
+    expect($projectScope.get()).toBe('p_dest')
   })
 
   it('clears suppression if session.workspace.move fails', async () => {
     moveError = new Error('boom')
     await expect(moveSessionToProject('s1', 'p_dest')).rejects.toThrow('boom')
-    await followActiveSessionCwd('/repos/dest')
+    await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
     expect($projectScope.get()).toBe('p_dest')
   })
 })

@@ -562,6 +562,7 @@ export interface SessionLiveInfo {
   tools?: Record<string, string[]>
   skills?: Record<string, string[]>
   cwd?: string
+  cwd_source?: string | null
   branch?: string | null
   project?: ProjectRef | null
   terminal_backend?: string
@@ -3596,6 +3597,7 @@ export interface SessionCwdSetResult {
   tools?: Record<string, string[]>
   skills?: Record<string, string[]>
   cwd?: string
+  cwd_source?: string | null
   branch?: string | null
   project?: ProjectRef | null
   terminal_backend?: string

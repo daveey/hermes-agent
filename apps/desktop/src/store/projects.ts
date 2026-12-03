@@ -281,48 +281,80 @@ export function projectNameForCwd(cwd: string): null | string {
   return best
 }
 
-// [daveey] Suppress auto-following the sidebar into the destination project when
-// the user explicitly moves a session via "Move to project" (⌘⇧P or row menu).
-// `session.workspace.move` makes the backend echo a `session.info` cwd change;
-// without suppression, `followActiveSessionCwd` would yank `$projectScope` into
-// the target project and force the user to hit Back.
+// [daveey] Skew-tolerant fallback for gateways that do not yet stamp
+// `cwd_source: 'workspace_move'` on `session.info`. Keyed by stored session
+// id (not cwd) so symlink/`~`/WSL path canonicalization during the RPC can
+// never miss and moving an inactive session cannot affect the active one.
 const MOVE_FOLLOW_SUPPRESS_MS = 15_000
-const moveFollowSuppressed = new Map<string, number>()
+const moveFollowSuppressed = new Map<
+  string,
+  { consumedInFlight: number; inFlight: number; postRpcCredits: number; until: number }
+>()
 
-function normalizeMoveFollowKey(cwd: string): string {
-  const trimmed = cwd.trim()
+export async function withMoveFollowSuppressed<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  const id = sessionId.trim()
 
-  if (!trimmed) {
-    return ''
+  if (!id) {
+    return fn()
   }
 
-  return trimmed.replace(/[/\\]+$/, '') || trimmed
-}
+  const entry = moveFollowSuppressed.get(id) ?? { consumedInFlight: 0, inFlight: 0, postRpcCredits: 0, until: 0 }
 
-export function suppressMoveFollow(cwd: string): void {
-  const key = normalizeMoveFollowKey(cwd)
+  entry.inFlight += 1
+  moveFollowSuppressed.set(id, entry)
 
-  if (key) {
-    moveFollowSuppressed.set(key, Date.now() + MOVE_FOLLOW_SUPPRESS_MS)
+  try {
+    const result = await fn()
+
+    if (entry.consumedInFlight > 0) {
+      entry.consumedInFlight -= 1
+    } else {
+      entry.postRpcCredits += 1
+      entry.until = Date.now() + MOVE_FOLLOW_SUPPRESS_MS
+    }
+
+    return result
+  } finally {
+    entry.inFlight -= 1
+
+    if (entry.inFlight === 0 && (entry.postRpcCredits === 0 || entry.until < Date.now())) {
+      moveFollowSuppressed.delete(id)
+    }
   }
 }
 
-function consumeMoveFollowSuppression(cwd: string): boolean {
-  const key = normalizeMoveFollowKey(cwd)
+function consumeMoveFollowSuppression(sessionId?: null | string): boolean {
+  const id = sessionId?.trim() || $selectedStoredSessionId.get()?.trim() || ''
 
-  if (!key) {
+  if (!id) {
     return false
   }
 
-  const until = moveFollowSuppressed.get(key)
+  const entry = moveFollowSuppressed.get(id)
 
-  if (until === undefined) {
+  if (!entry) {
     return false
   }
 
-  moveFollowSuppressed.delete(key)
+  if (entry.inFlight > 0) {
+    entry.consumedInFlight += 1
 
-  return until >= Date.now()
+    return true
+  }
+
+  if (entry.until >= Date.now() && entry.postRpcCredits > 0) {
+    entry.postRpcCredits -= 1
+
+    if (entry.postRpcCredits === 0) {
+      moveFollowSuppressed.delete(id)
+    }
+
+    return true
+  }
+
+  moveFollowSuppressed.delete(id)
+
+  return false
 }
 
 // The active session's agent relocated itself (created/entered another repo or
@@ -331,10 +363,13 @@ function consumeMoveFollowSuppression(cwd: string): boolean {
 // session row show live, then follow the view into the session's new project
 // (from the overview or a now-stale project alike). Caller gates this on a real
 // same-session cwd move, so a plain session switch never reaches here.
-export async function followActiveSessionCwd(cwd: string): Promise<void> {
+export async function followActiveSessionCwd(
+  cwd: string,
+  options?: { cwdSource?: null | string; sessionId?: null | string }
+): Promise<void> {
   const target = cwd.trim()
 
-  if (!target || consumeMoveFollowSuppression(target)) {
+  if (!target || options?.cwdSource === 'workspace_move' || consumeMoveFollowSuppression(options?.sessionId)) {
     return
   }
 
@@ -911,10 +946,6 @@ export async function moveSessionToProject(
     targetProjectId: projectId
   })
 
-  // Suppress auto-following the sidebar into the destination project when the
-  // backend echoes the move via `session.info` (during or right after the RPC).
-  suppressMoveFollow(cwd)
-
   patchSessionWorkspace(sessionId, cwd, null, null)
 
   if (move.nextTree !== previousTree) {
@@ -923,24 +954,19 @@ export async function moveSessionToProject(
 
   try {
     // The shared owner refuses a move while a turn runs (its frozen policy would change under it).
-    const res = await gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
-      cwd,
-      session_key: sessionId,
-      ...(profile ? { profile } : {})
-    }).catch((err: unknown) => {
-      moveFollowSuppressed.delete(normalizeMoveFollowKey(cwd))
-
+    const res = await withMoveFollowSuppressed(sessionId, () =>
+      gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
+        cwd,
+        session_key: sessionId,
+        ...(profile ? { profile } : {})
+      })
+    ).catch((err: unknown) => {
       throw (err as { data?: { reason?: string } })?.data?.reason === 'session_busy'
         ? new Error(translateNow('sidebar.projects.moveBusy'))
         : err
     })
 
     const moved = res.cwd || cwd
-
-    if (normalizeMoveFollowKey(moved) !== normalizeMoveFollowKey(cwd)) {
-      suppressMoveFollow(moved)
-    }
-
     const nextBranch = res.branch ?? null
     const nextRepoRoot = res.git_repo_root ?? null
 

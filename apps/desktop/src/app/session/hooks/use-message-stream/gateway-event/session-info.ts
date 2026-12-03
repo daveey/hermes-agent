@@ -539,7 +539,10 @@ export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
         setWorkspaceCwdOwner($selectedStoredSessionId.get())
 
         if (cwdMoved && sameSession) {
-          void followActiveSessionCwd(payload.cwd)
+          void followActiveSessionCwd(payload.cwd, {
+            cwdSource: payload.cwd_source,
+            sessionId: payload.stored_session_id
+          })
         }
       }
 
