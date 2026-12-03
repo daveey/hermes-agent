@@ -202,3 +202,55 @@ def test_tui_server_get_usage_and_eviction_count_preservation(tmp_path, monkeypa
     assert len(rolled["per_session"]) == 500
     assert rolled["evicted_sessions_count"] == 1
     assert rolled["sessions_affected"] == 501
+
+
+def test_micro_compaction_rollup_and_logging_shutdown_and_quiet_load(tmp_path, monkeypatch, caplog):
+    import copy
+    import logging
+    import sys
+
+    from agent.micro_compaction import MicroCompactionMixin
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+    from hermes_logging import _NonFormattingQueueHandler
+
+    hermes_home = tmp_path / "hermes_micro"
+    hermes_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    class _FakeMicro(MicroCompactionMixin):
+        model = "test-main"
+        summary_model = "test-aux"
+        _threshold_tokens = 100_000
+        _resolved_context_length = 200_000
+        _micro_compact_rolling_summary = "rolled"
+        _micro_compact_cursor = 2
+        _micro_compact_passes = 0
+        _micro_compact_tokens_saved_total = 0
+        _session_id = "micro-sess-1"
+
+    m = _FakeMicro()
+    m._emit_micro_compaction_telemetry(
+        outcome="absorbed",
+        messages_before=10,
+        messages_after=6,
+        tokens_before=40_000,
+        tokens_after=28_000,
+    )
+    rolled = json.loads((hermes_home / "cache" / "compaction_telemetry.json").read_text(encoding="utf-8-sig"))
+    assert rolled["compactions_total"] == 1
+    assert rolled["tokens_reclaimed_total"] == 12_000
+    assert rolled["sessions_affected"] == 1
+
+    # Shutdown meta_path=None guard skips copy.copy instead of raising ImportError
+    rec = logging.LogRecord("t", logging.INFO, __file__, 1, "hello", (), None)
+    monkeypatch.setattr(sys, "meta_path", None)
+    monkeypatch.setattr(copy, "copy", lambda _: (_ for _ in ()).throw(ImportError("sys.meta_path is None")))
+    assert _NonFormattingQueueHandler(queue=None).prepare(rec) is rec  # type: ignore[arg-type]
+
+    # Load-time baseline policy probe ("") denies quietly at DEBUG rather than INFO spam
+    (hermes_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    manifest = PluginManifest(name="quiet-plug", source="user", key="quiet-plug")
+    ctx = PluginContext(manifest, PluginManager())
+    with caplog.at_level(logging.INFO, logger="hermes_cli.plugin_capabilities"):
+        assert ctx._tool_override_allowed("") is False
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO and "capability_check" in r.getMessage()]

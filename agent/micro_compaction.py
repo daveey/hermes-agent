@@ -416,6 +416,14 @@ class MicroCompactionMixin:
             }
             logger.info("micro compaction telemetry: %s", json.dumps(payload, sort_keys=True, separators=(",", ":")))
             publish_micro(payload, turn_session_id=turn_session_id)
+            if outcome in ("absorbed", "defrag") and delta is not None and delta < 0:
+                from agent.conversation_compression_telemetry import record_micro_compaction_rollup
+
+                record_micro_compaction_rollup(
+                    payload["session_id"],
+                    tokens_before=_safe_int(tokens_before),
+                    tokens_after=_safe_int(tokens_after),
+                )
         except Exception as exc:
             logger.debug("failed to emit micro-compaction telemetry: %s", exc)
 

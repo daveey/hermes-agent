@@ -840,6 +840,8 @@ class _NonFormattingQueueHandler(QueueHandler):
     """
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        if sys.meta_path is None:
+            return record
         return copy.copy(record)
 
 

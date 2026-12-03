@@ -52,22 +52,15 @@ def _trim_per_session(per: dict[str, Any], data: dict[str, Any]) -> None:
     data["evicted_sessions_count"] = evicted_sessions
 
 
-def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, Any]) -> None:
-    """Persist cumulative compaction & reclaimed-token rollup + update live compressor counters."""
-    reclaimed = max(0, int(payload.get("tokens_reclaimed") or 0))
-    sid = str(payload.get("session_id") or getattr(agent, "session_id", "") or "").strip()
-    if compressor is not None:
-        prev_sid = getattr(compressor, "_compaction_reclaimed_sid", "")
-        cur_count = getattr(compressor, "compression_count", 0)
-        cur_count_int = cur_count if isinstance(cur_count, int) and not isinstance(cur_count, bool) else 0
-        prev_count = getattr(compressor, "_compaction_reclaimed_count", 0)
-        reset_seen = (sid != prev_sid and bool(sid or prev_sid)) or cur_count_int < prev_count
-        prev_total = 0 if reset_seen else int(getattr(compressor, "compaction_tokens_reclaimed", 0) or 0)
-        compressor.compaction_tokens_reclaimed = prev_total + reclaimed
-        compressor.last_compaction_tokens_reclaimed = reclaimed
-        compressor._compaction_reclaimed_sid = sid
-        compressor._compaction_reclaimed_count = cur_count_int
-
+def _persist_compaction_rollup(
+    sid: str,
+    *,
+    reclaimed: int,
+    tokens_before: int,
+    tokens_after: int,
+    prepared_summary: bool = False,
+) -> None:
+    """Persist cumulative compaction/micro-compaction metrics into ``compaction_telemetry.json``."""
     cache_dir = Path(get_hermes_home()) / "cache"
     rollup_path = cache_dir / "compaction_telemetry.json"
     lock_path = cache_dir / "compaction_telemetry.lock"
@@ -88,13 +81,9 @@ def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, An
 
                 data["compactions_total"] = int(data.get("compactions_total") or 0) + 1
                 data["tokens_reclaimed_total"] = int(data.get("tokens_reclaimed_total") or 0) + reclaimed
-                data["tokens_before_total"] = int(data.get("tokens_before_total") or 0) + max(
-                    0, int(payload.get("tokens_before") or 0)
-                )
-                data["tokens_after_total"] = int(data.get("tokens_after_total") or 0) + max(
-                    0, int(payload.get("tokens_after") or 0)
-                )
-                if payload.get("prepared_summary"):
+                data["tokens_before_total"] = int(data.get("tokens_before_total") or 0) + max(0, tokens_before)
+                data["tokens_after_total"] = int(data.get("tokens_after_total") or 0) + max(0, tokens_after)
+                if prepared_summary:
                     data["prepared_hits_total"] = int(data.get("prepared_hits_total") or 0) + 1
                 else:
                     data["prepared_hits_total"] = int(data.get("prepared_hits_total") or 0)
@@ -139,6 +128,49 @@ def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, An
                 os.replace(tmp, rollup_path)
             finally:
                 _flock_un(lf)
+
+
+def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, Any]) -> None:
+    """Persist cumulative compaction & reclaimed-token rollup + update live compressor counters."""
+    reclaimed = max(0, int(payload.get("tokens_reclaimed") or 0))
+    sid = str(payload.get("session_id") or getattr(agent, "session_id", "") or "").strip()
+    if compressor is not None:
+        prev_sid = getattr(compressor, "_compaction_reclaimed_sid", "")
+        cur_count = getattr(compressor, "compression_count", 0)
+        cur_count_int = cur_count if isinstance(cur_count, int) and not isinstance(cur_count, bool) else 0
+        prev_count = getattr(compressor, "_compaction_reclaimed_count", 0)
+        reset_seen = (sid != prev_sid and bool(sid or prev_sid)) or cur_count_int < prev_count
+        prev_total = 0 if reset_seen else int(getattr(compressor, "compaction_tokens_reclaimed", 0) or 0)
+        compressor.compaction_tokens_reclaimed = prev_total + reclaimed
+        compressor.last_compaction_tokens_reclaimed = reclaimed
+        compressor._compaction_reclaimed_sid = sid
+        compressor._compaction_reclaimed_count = cur_count_int
+
+    _persist_compaction_rollup(
+        sid,
+        reclaimed=reclaimed,
+        tokens_before=int(payload.get("tokens_before") or 0),
+        tokens_after=int(payload.get("tokens_after") or 0),
+        prepared_summary=bool(payload.get("prepared_summary")),
+    )
+
+
+def record_micro_compaction_rollup(
+    session_id: str,
+    *,
+    tokens_before: int | None,
+    tokens_after: int | None,
+) -> None:
+    """Fold absorbed/defrag micro-compaction token savings into the durable compaction rollup."""
+    if tokens_before is None or tokens_after is None or tokens_before <= tokens_after:
+        return
+    _persist_compaction_rollup(
+        str(session_id or "").strip(),
+        reclaimed=int(tokens_before - tokens_after),
+        tokens_before=int(tokens_before),
+        tokens_after=int(tokens_after),
+        prepared_summary=False,
+    )
 
 
 # Caller-side abort verdicts that only restate an outcome the compressor already classified more precisely:

@@ -404,8 +404,10 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         except Exception:
             return False  # fail closed: better to break the override than silently grant it
         # Pass THIS manager's profile-scoped config so a multi-profile process never consults the
-        # active profile's consent state instead.
-        return _facade().plugin_capability_granted(self.plugin_id, "tools.override", config=cfg)
+        # active profile's consent state instead. Quiet at DEBUG when probing baseline load-time policy ("").
+        return _facade().plugin_capability_granted(
+            self.plugin_id, "tools.override", config=cfg, audit=bool(tool_name),
+        )
 
     # Fail-closed by construction: any failure to read consent state inside plugin_capability_granted
     # returns False. The profile-scoped config is passed through so a multi-profile process consults THIS
