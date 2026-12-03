@@ -1,0 +1,136 @@
+"""Test-owned adapters. Never exported into persistence or selected by config."""
+from __future__ import annotations
+
+import copy
+import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli.control_plane import ControlPlaneClient
+from persistence.aurora._local import LocalCoordination
+from persistence.aurora._transport import AuroraTransport
+from persistence.aurora import _worker_graph as graph
+from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
+
+
+def empty():
+    state = {'revisions': dict.fromkeys(DOMAINS, 0), **{d: {} for d in DOMAINS}}
+    for table in TABLES:
+        state[table.domain][table.label] = []
+    return state
+
+
+def execution(eid='root', sid='sid', **changes):
+    return dict(execution_id=eid, session_id=sid, kind='kanban', owner_epoch=1,
+                generation=2, status='registered', adoption_digest='opaque digest', last_sequence=0) | changes
+
+
+class Evaluator:
+    """Explicit fixture bridge for the REAL existing SQL closures, not activation.
+
+    setup is internal to graph; no caller setup is executed or missing domains
+    auto-created. The method shape only makes selected existing closures testable.
+    """
+    check_epoch = LocalCoordination.check_epoch
+
+    def __init__(self, remote):
+        self.remote = remote
+        self.path = Path('/test-owned-never-opened/aurora-coordination.db')
+
+    def ensure_open(self):
+        return None
+
+    def store_adapter(self):
+        # Constructor-only slot; selected graph closures never use file-backed
+        # store/holder APIs. Deliberately provides no such methods.
+        return object()
+
+    def write(self, fn, *, setup=None, **kwargs):
+        del setup, kwargs
+        return graph.transition(self.remote, fn, write=True)
+
+    def read(self, fn, **kwargs):
+        del kwargs
+        return graph.transition(self.remote, fn, write=False)
+
+    @contextmanager
+    def transaction(self, *, write=False):
+        raise AssertionError('This fixture is not a general LocalCoordination replacement')
+        yield
+
+
+class Remote:
+    def __init__(self, url):
+        self.transport = AuroraTransport(client=ControlPlaneClient(url, token='owned-fixture'))
+
+    def call(self, method, path, **body):
+        return self.transport.request(method, '/v1/coordination/' + path,
+                                      body={'install_id': 'a'*32, 'profile_home': '/fixture', **body})
+
+
+@pytest.fixture
+def owned_graph(monkeypatch):
+    for key in ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL', 'AURORA_CP_URL', 'HERMES_CP_URL'):
+        monkeypatch.setenv(key, 'http://127.0.0.1:1')
+    state = SimpleNamespace(snapshot=empty(), reads=0, replaces=0, lock=threading.RLock(),
+                            before_replace=None, read_reply=None, replace_reply=None, requests=[])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return None
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            assert body.pop('install_id') == 'a'*32 and body.pop('profile_home') == '/fixture'
+            with state.lock:
+                state.requests.append((self.path, copy.deepcopy(body)))
+                if self.path.endswith('/read'):
+                    assert not body
+                    state.reads += 1
+                    response = (200, copy.deepcopy(state.snapshot)) if state.read_reply is None else state.read_reply
+                else:
+                    assert self.path.endswith('/replace')
+                    state.replaces += 1
+                    if state.before_replace is not None:
+                        state.before_replace(state, body)
+                    if body.pop('expected_revisions') != state.snapshot['revisions']:
+                        response = (409, {'detail': {'reason': 'revision_conflict'}})
+                    else:
+                        revisions = {d: old+1 for d, old in state.snapshot['revisions'].items()}
+                        state.snapshot = {'revisions': revisions, **copy.deepcopy(body)}
+                        response = (200, {'revisions': revisions})
+                    if state.replace_reply is not None:
+                        response = state.replace_reply
+            status, payload = response
+            if status == 0:
+                # Simulate a committed replace whose response is lost, owned
+                # connection only. The evaluator must not submit it again.
+                self.close_connection = True
+                self.connection.close()
+                return
+            encoded = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
+    thread.start()
+    remote = Remote(f'http://127.0.0.1:{server.server_port}')
+    state.remote = remote
+    state.local = Evaluator(remote)
+    try:
+        yield state
+    finally:
+        remote.transport.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
