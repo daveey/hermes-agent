@@ -143,6 +143,20 @@ def test_live_custody_never_chowns_or_records_ownership(tmp_path, monkeypatch):
     assert not list(ws.rglob(own.RECORD_NAME))
 
 
+def test_default_is_copy_only_and_never_adopts(tmp_path, monkeypatch):
+    from hermes_cli import kanban_scratch_archive_ownership as own
+
+    def boom(*a, **k):
+        raise AssertionError("the default must not chown/chmod/record foreign entries")
+
+    monkeypatch.setattr(own, "adopt", boom)
+    ws = _tree(tmp_path)
+    archive = sa.archive_workspace(ws, tmp_path / "out" / "t_00000000", task_id="t_00000000",
+                                   completed_at=None, owner_check=lambda: True)
+    sa.verify_complete_archive(archive)
+    assert not list(ws.rglob(own.RECORD_NAME))
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="fifo needed")
 def test_fifo_is_recorded_without_reading_content(tmp_path):
     ws = _tree(tmp_path)

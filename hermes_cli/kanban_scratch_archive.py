@@ -847,7 +847,7 @@ def _omission_plans(workspace: Path, repos: list[Path], payload: Path) -> tuple[
 def archive_workspace(workspace: Path, archive_dir: Path, *, task_id: str,
                       completed_at: Optional[int],
                       owner_check: Optional[Callable[[], bool]] = None,
-                      adopt_foreign: bool = True) -> ArchivedPath:
+                      adopt_foreign: bool = False) -> ArchivedPath:
     """Archive every standalone repo in *workspace* to *archive_dir*; return the final dir (an :class:`ArchivedPath`
     whose ``snapshot`` the caller must re-check at detach with :func:`check_snapshot`).
 
@@ -856,7 +856,7 @@ def archive_workspace(workspace: Path, archive_dir: Path, *, task_id: str,
     ``OSError``) on any failure; the caller then keeps the workspace.
     *owner_check* (the caller's owner re-check, run in its own short txn) gates the one step that
     changes the tree: foreign-owned entries are adopted only while it still returns True.
-    ``adopt_foreign=False`` (live-custody copies) never chowns, chmods or writes a record into the source:
+    ``adopt_foreign=False`` (the default; live-custody copies) never chowns, chmods or writes a record into the source:
     an unreadable foreign-owned entry then fails the scan closed and the tree is kept as is.
     """
     if adopt_foreign:
