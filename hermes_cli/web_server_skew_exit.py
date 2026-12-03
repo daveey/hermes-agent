@@ -348,13 +348,14 @@ def always_on_backend_port() -> Optional[int]:
 
 
 def _release_draining_idle_leases() -> None:
-    """Drop idle Desktop session leases immediately when this backend is superseded.
+    """Drop idle Desktop session leases and close idle WebSockets immediately when this backend is superseded.
 
     Otherwise any idle chat opened before a blue/green roll stays locked on this draining
-    slot for ``_IDLE_LEASE_RELEASE_S`` (10m) while another turn keeps the process alive.
+    slot for ``_IDLE_LEASE_RELEASE_S`` (10m) — or its WebSocket stays pinned behind the
+    TCP-splice proxy — while another turn keeps the process alive.
     """
     try:
-        from tui_gateway.server import _release_idle_session_leases
+        from tui_gateway.server import _close_idle_ws_transports, _release_idle_session_leases
     except ImportError:
         return
     try:
@@ -363,6 +364,12 @@ def _release_draining_idle_leases() -> None:
             _log.info("always-on backend draining: released %d idle session lease(s)", released)
     except Exception:  # health: allow BLE001 -- best effort: never block the superseded watchdog
         _log.debug("could not release idle session leases during drain", exc_info=True)
+    try:
+        closed = _close_idle_ws_transports()
+        if closed:
+            _log.info("always-on backend draining: closed %d idle WebSocket transport(s)", closed)
+    except Exception:  # health: allow BLE001 -- best effort: never block the superseded watchdog
+        _log.debug("could not close idle WebSocket transports during drain", exc_info=True)
 
 
 def _close_headers(headers) -> list:

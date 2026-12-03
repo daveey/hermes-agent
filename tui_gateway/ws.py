@@ -315,21 +315,29 @@ class WSTransport:
     def abort(self) -> None:
         """Close from any thread and drop the socket with 1011 so the client reconnects and replays
         (fanout overflow). One-shot: N mirrored sessions overflowing on this socket schedule one close."""
+        self._request_close(1011, "fanout overflow")
+
+    def drain_close(self, code: int = 1012, reason: str = "backend superseded") -> None:
+        """Close an idle socket from any thread with 1012 (Service Restart) so the client reconnects
+        to the active backend after a blue/green rollover. One-shot."""
+        self._request_close(code, reason)
+
+    def _request_close(self, code: int, reason: str) -> None:
         self._closed = True
         with self._token_lock:
             if self._abort_requested:
                 return
             self._abort_requested = True
         if self._on_loop():
-            self._finish_abort()
+            self._finish_close(code, reason)
             return
         # A loop that already shut down has nothing left to cancel or close.
         with contextlib.suppress(RuntimeError):
-            self._loop.call_soon_threadsafe(self._finish_abort)
+            self._loop.call_soon_threadsafe(self._finish_close, code, reason)
 
-    def _finish_abort(self) -> None:  # loop thread
+    def _finish_close(self, code: int, reason: str) -> None:  # loop thread
         self.close()
-        self._loop.create_task(self._close_socket(1011, "fanout overflow"))
+        self._loop.create_task(self._close_socket(code, reason))
 
     async def _close_socket(self, code: int, reason: str) -> None:
         """Close the peer socket so ``handle_ws``'s ``receive_text`` unblocks and its disconnect teardown

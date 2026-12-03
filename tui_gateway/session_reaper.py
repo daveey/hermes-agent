@@ -355,6 +355,17 @@ def _effective_idle_lease_release_s(idle_s: float | None) -> float:
     return 0.0 if _backend_is_draining() else _IDLE_LEASE_RELEASE_S
 
 
+def _session_is_busy(sid: str, session: dict, now: float) -> bool:
+    """True when *session* has a turn, build, transcript claim, input wait, delegation, or pending wakeup."""
+    if session.get("running") or session.get("_compute_host_turn_id") or _session_holds_transcript_claim(session, now):
+        return True
+    ready = session.get("agent_ready")
+    if ready is not None and not ready.is_set() and not session.get("lazy"):
+        return True
+    return bool(_session_pending_kind(sid) or _session_has_active_delegations(sid, session)
+                or _session_owns_live_wakeup_schedule(session) or _session_owns_pending_process_notification(session))
+
+
 def _session_lease_is_idle(sid: str, session: dict, now: float, *, idle_s: float | None = None) -> bool:
     """A liveness-tracked (Desktop) lease on a record with no turn, build, input wait or delegation in flight,
     untouched for ``_IDLE_LEASE_RELEASE_S`` (or immediately while a superseded always-on backend is draining).
@@ -365,13 +376,7 @@ def _session_lease_is_idle(sid: str, session: dict, now: float, *, idle_s: float
     threshold = _effective_idle_lease_release_s(idle_s)
     if threshold > 0 and now - float(session.get("last_active") or 0.0) <= threshold:
         return False
-    if session.get("running") or session.get("_compute_host_turn_id") or _session_holds_transcript_claim(session, now):
-        return False
-    ready = session.get("agent_ready")
-    if ready is not None and not ready.is_set():
-        return False
-    return not (_session_pending_kind(sid) or _session_has_active_delegations(sid, session)
-                or _session_owns_live_wakeup_schedule(session) or _session_owns_pending_process_notification(session))
+    return not _session_is_busy(sid, session, now)
 
 
 def _release_session_lease_if_idle(
@@ -405,6 +410,42 @@ def _release_idle_session_leases(now: float | None = None, *, idle_s: float | No
         if _release_session_lease_if_idle(sid, session, now, idle_s=idle_s):
             released += 1
     return released
+
+
+def _close_idle_ws_transports(now: float | None = None) -> int:
+    """Close live WebSocket transports that are not attached to any busy session (1012 Service Restart).
+
+    Called while a superseded always-on backend is draining so idle Desktop sockets move off the
+    draining slot onto the active successor instead of staying pinned behind the TCP-splice proxy.
+    """
+    with _live_transports_lock:
+        live_ws = [t for t in _live_transports if hasattr(t, "drain_close") and not getattr(t, "closed", False)]
+    if not live_ws:
+        return 0
+    now = time.time() if now is None else now
+    with _sessions_lock:
+        sessions = list(_sessions.items())
+    busy_transports: set[Any] = set()
+    for sid, session in sessions:
+        if not _session_is_busy(sid, session, now):
+            continue
+        transport = session.get("transport")
+        if transport is None:
+            continue
+        if hasattr(transport, "transports"):
+            busy_transports.update(transport.transports())
+        else:
+            busy_transports.add(transport)
+    closed = 0
+    for transport in live_ws:
+        if transport in busy_transports:
+            continue
+        try:
+            transport.drain_close()
+            closed += 1
+        except Exception:
+            logger.debug("idle ws drain_close failed", exc_info=True)
+    return closed
 
 
 def _reclaim_orphaned_leases() -> None:

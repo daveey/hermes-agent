@@ -157,17 +157,95 @@ def test_an_aborted_roll_stops_the_drain():
 
 def test_superseded_watchdog_sets_always_on_port_and_releases_idle_leases(monkeypatch):
     released_calls: list[float | None] = []
+    closed_ws_calls: list[int] = []
     from tui_gateway import server as tui_server
 
     def fake_release(*, now=None, idle_s=None):
         released_calls.append(idle_s)
         return 0
 
+    def fake_close_ws(*, now=None):
+        closed_ws_calls.append(1)
+        return 0
+
     monkeypatch.setattr(tui_server, "_release_idle_session_leases", fake_release)
+    monkeypatch.setattr(tui_server, "_close_idle_ws_transports", fake_close_ws)
     server, fence, _, _ = _watch(connections=lambda: 0, polls=15)
     assert server.should_exit is True and fence.prepared == 1
     assert skew.always_on_backend_port() == 9149
     assert released_calls and all(v == 0.0 for v in released_calls)
+    assert closed_ws_calls
+
+
+def test_close_idle_ws_transports_closes_only_idle_sockets(monkeypatch):
+    from tui_gateway import server as tui_server
+    from tui_gateway.transport import FanoutTransport
+
+    class _FakeWS:
+        def __init__(self, name: str):
+            self.name = name
+            self.closed = False
+            self.drain_calls = 0
+
+        def drain_close(self, code: int = 1012, reason: str = "backend superseded") -> None:
+            self.drain_calls += 1
+            self.closed = True
+
+    class _NonWS:
+        pass
+
+    idle_ws = _FakeWS("idle")
+    lazy_idle_ws = _FakeWS("lazy-idle")
+    building_ws = _FakeWS("building")
+    mux_ws = _FakeWS("mux-idle-and-busy")
+    busy_direct_ws = _FakeWS("busy-direct")
+    busy_multi_ws = _FakeWS("busy-multi")
+    non_ws = _NonWS()
+
+    fake_sessions = {
+        "s-idle": {"running": False, "transport": idle_ws},
+        "s-lazy": {"running": False, "lazy": True, "agent_ready": threading.Event(), "transport": lazy_idle_ws},
+        "s-building": {"running": False, "lazy": False, "agent_ready": threading.Event(), "transport": building_ws},
+        "s-mux-idle": {"running": False, "transport": mux_ws},
+        "s-mux-busy": {"running": True, "transport": mux_ws},
+        "s-busy": {"running": True, "transport": busy_direct_ws},
+        "s-multi": {"running": True, "transport": FanoutTransport(busy_multi_ws)},
+    }
+    monkeypatch.setattr(
+        tui_server,
+        "_live_transports",
+        {idle_ws, lazy_idle_ws, building_ws, mux_ws, busy_direct_ws, busy_multi_ws, non_ws},
+    )
+    monkeypatch.setattr(tui_server, "_sessions", fake_sessions)
+
+    assert tui_server._close_idle_ws_transports() == 2
+    assert idle_ws.drain_calls == 1
+    assert lazy_idle_ws.drain_calls == 1
+    assert building_ws.drain_calls == 0
+    assert mux_ws.drain_calls == 0
+    assert busy_direct_ws.drain_calls == 0
+    assert busy_multi_ws.drain_calls == 0
+
+
+def test_ws_transport_drain_close_uses_1012_one_shot():
+    from tui_gateway.ws import WSTransport
+
+    closed_codes: list[int] = []
+
+    class _Sock:
+        async def close(self, code: int = 1000) -> None:
+            closed_codes.append(code)
+
+    async def _exercise():
+        loop = asyncio.get_running_loop()
+        transport = WSTransport(_Sock(), loop, peer="test")
+        transport.drain_close()
+        transport.drain_close()
+        await asyncio.sleep(0)
+        assert transport.closed is True
+
+    asyncio.run(_exercise())
+    assert closed_codes == [1012]
 
 
 def test_open_http_connections_counts_http_protocols_only():
