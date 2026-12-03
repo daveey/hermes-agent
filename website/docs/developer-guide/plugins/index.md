@@ -1915,7 +1915,8 @@ For bounded Python hooks, callback attribute `hermes_hook_timeout` replaces the 
 default when it is a finite positive number, capped at 600 seconds. Invalid values retain the
 default. Final admission always has a finite timeout even when ordinary hook timeouts are disabled.
 `hermes_cli.plugins_dispatch.current_hook_call()` returns this callback's immutable `HookCall`
-(`hook_name`, effective `timeout`, monotonic `deadline`), or `None` outside dispatch. Nested
+(`hook_name`, effective `timeout`, monotonic `deadline`), or `None` outside dispatch.
+Unbounded caller-thread hooks report `timeout=0` and `deadline=None`. Nested
 calls restore their parent context; copied profile context is retained on worker threads.
 This is observational context, not a cancellation or authority token. Synchronous abandoned
 callbacks may finish late, but their result cannot release the blocked tool or withheld answer;

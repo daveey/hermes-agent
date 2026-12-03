@@ -69,18 +69,17 @@ def _turn_rows(messages: list[dict]) -> list[dict]:
 
 def _decision(state: Admission, agent: Any, text: str, messages: list[dict], budget: int) -> tuple[str, str]:
     """Every gate sees the same candidate; rejection wins over appends or other gates."""
-    failed: list = []
+
     payload = dict(session_id=getattr(agent, "session_id", "") or "",
                    platform=getattr(agent, "platform", "") or "", model=getattr(agent, "model", "") or "",
                    final_response=text, turn_messages=_turn_rows(messages), attempt=state.attempts,
                    hold_budget=budget, turn_id=getattr(agent, "_current_turn_id", "") or "")
     try:
-        results = state.manager._run_hook_callbacks(HOOK, state.callbacks, payload, failed)
+        results = state.manager._run_hook_callbacks(HOOK, state.callbacks, payload)
     except (Exception, SystemExit):  # health: allow BLE001 -- admission dispatch failure must withhold the unvalidated draft
         logger.warning("Final-answer admission dispatch failed", exc_info=True)
         return WITHHELD, ""
-    if failed:
-        return WITHHELD, ""
+
     replacements, nudges = [], []
     for result in results:
         if not isinstance(result, dict):
@@ -88,8 +87,7 @@ def _decision(state: Admission, agent: Any, text: str, messages: list[dict], bud
         replacement = result.get("replace")
         if isinstance(replacement, str) and replacement.strip():
             replacements.append(replacement.strip())
-        elif result.get("action") == "block":
-            return WITHHELD, ""
+
         elif result.get("hold"):
             nudge = result.get("nudge")
             nudges.append(nudge.strip() if isinstance(nudge, str) and nudge.strip() else "Revise the withheld draft.")

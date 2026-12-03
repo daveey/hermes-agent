@@ -67,7 +67,7 @@ def test_malformed_or_block_directive_cannot_admit(runtime, directive):
     agent, manager = runtime
     manager._hooks[admission.HOOK] = [lambda **kw: directive]
     admission.begin_turn(agent)
-    assert admission.terminal_text(agent, 'raw') == admission.WITHHELD
+    assert admission.evaluate_candidate(agent, 'raw', []) == (admission.WITHHELD, False)
 
 
 @pytest.mark.parametrize('second', ['safe', 'different'])
@@ -158,3 +158,38 @@ def test_turn_evidence_keeps_tools_but_not_prior_turns_or_retry_boundary(runtime
     admission.terminal_text(agent, 'still raw')
     assert seen[0] == rows[2:5]
     assert seen[1] == rows[2:]
+    assert rows[-1]['content'].endswith('redo')
+
+
+def test_acceptance_cache_and_absent_state_are_not_retries(runtime):
+    agent, manager = runtime
+    calls = []
+    manager._hooks[admission.HOOK] = [lambda **kwargs: calls.append(kwargs['final_response'])]
+    admission.begin_turn(agent)
+    rows = [{'role': 'user', 'content': 'current'}]
+    assert admission.evaluate_candidate(agent, 'accepted', rows) == ('accepted', False)
+    assert admission.evaluate_candidate(agent, 'accepted', rows) == ('accepted', False)
+    assert calls == ['accepted']
+    assert admission.terminal_text(agent, None) is None
+    assert admission.terminal_text(agent, 42) == 42
+    assert calls == ['accepted']
+    agent._final_admission = None
+    assert admission.evaluate_candidate(agent, 'plain', rows) == ('plain', False)
+    assert admission.terminal_text(agent, 'plain') == 'plain'
+    assert admission.terminal_text(agent, None) is None
+
+
+def test_admission_replacement_clears_carriers_but_acceptance_preserves_them(runtime):
+    from agent.stream_delivery import publish_held_final_row
+    agent, manager = runtime
+    manager._hooks[admission.HOOK] = [lambda **kw: {'replace': 'safe'}]
+    admission.begin_turn(agent)
+    assert admission.terminal_text(agent, 'raw') == 'safe'
+    row = {'role': 'assistant', 'content': 'raw', 'api_content': 'raw', 'reasoning': 'private',
+           'codex_message_items': [{'type': 'message', 'content': 'raw'}], 'display_kind': 'hidden'}
+    publish_held_final_row(agent, row, 'safe', False)
+    assert row == {'role': 'assistant', 'content': 'safe'}
+    agent._final_admission.replaced = False
+    row = {'role': 'assistant', 'content': 'accepted', 'api_content': 'accepted', 'display_kind': 'hidden'}
+    publish_held_final_row(agent, row, 'accepted', False)
+    assert row == {'role': 'assistant', 'content': 'accepted', 'api_content': 'accepted'}

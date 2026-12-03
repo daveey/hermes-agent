@@ -351,7 +351,7 @@ class PluginDispatchMixin:
                             results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
                         continue
                 else:
-                    ret = self._invoke_in_call(hook_name, timeout, cb, kwargs)
+                    ret = self._invoke_in_call(hook_name, 0.0, cb, kwargs)
                 if ret is not None:
                     results.append(ret)
             except (Exception, SystemExit) as exc:  # health: allow BLE001 -- moved from invoke_hook: plugin callbacks are untrusted; each failure is reported and isolated
@@ -677,8 +677,9 @@ class PluginDispatchMixin:
             if use_timeout and not inspect.iscoroutinefunction(cb):
                 results.extend(await asyncio.to_thread(self._run_hook_callbacks, hook_name, (cb,), kwargs))
                 continue
+            effective_timeout = timeout if use_timeout else 0.0
             token = _CURRENT_HOOK_CALL.set(HookCall(
-                hook_name, timeout, time.monotonic() + timeout if timeout > 0 else None))
+                hook_name, effective_timeout, time.monotonic() + effective_timeout if use_timeout else None))
             try:
                 ret = cb(**self._hook_callback_kwargs(cb, kwargs))
                 if inspect.isawaitable(ret):
