@@ -325,7 +325,6 @@ def _classify(runtime: dict, client, exc: BaseException):
 
 
 def _recover_class_pool(runtime: dict, failure, attempted: set) -> bool:
-    from agent import auxiliary_client as aux
     from agent import auxiliary_error_policy as aux_errors
     from agent.credential_pool_model_cooldowns import pool_failure_reason
     from agent.error_classifier import FailoverReason
@@ -338,6 +337,8 @@ def _recover_class_pool(runtime: dict, failure, attempted: set) -> bool:
         return False
 
     def _rotate(default_status: int) -> bool:
+        from agent.agent_runtime_helpers import extract_api_error_context  # heavy: not on the aux import path
+
         if not hasattr(pool, "mark_exhausted_and_rotate"):
             return False
         rot_key = (runtime["provider"], runtime["model"], entry_id, "rotate")
@@ -345,7 +346,7 @@ def _recover_class_pool(runtime: dict, failure, attempted: set) -> bool:
             return False
         attempted.add(rot_key)
         status = verdict.status_code if verdict.status_code is not None else default_status
-        error_ctx: dict[str, object] = dict(aux.extract_api_error_context(error) or {})
+        error_ctx: dict[str, object] = dict(extract_api_error_context(error) or {})
         error_ctx.setdefault("message", str(error))
         if verdict.status_code is not None:
             error_ctx.setdefault("status_code", verdict.status_code)

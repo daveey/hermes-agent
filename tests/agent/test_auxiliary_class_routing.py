@@ -422,3 +422,72 @@ def test_provisioned_context_window_oauth_401_refresh_feasibility_cooldown_and_v
     async_wrapped, _ = aux._to_async_client(v_client, v_model)
     assert isinstance(async_wrapped, DeferredClassClient) and async_wrapped.async_mode is True
 
+
+def test_auxiliary_class_module_references_real_auxiliary_client_attributes():
+    """Every ``aux.<attr>`` attribute used in agent/class_routing/auxiliary.py must exist on agent.auxiliary_client."""
+    import ast
+    from pathlib import Path
+
+    source = (Path(aux.__file__).resolve().parent / "class_routing" / "auxiliary.py").read_text()
+    tree = ast.parse(source)
+    attrs = sorted(
+        {
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "aux"
+        }
+    )
+    missing = [attr for attr in attrs if not hasattr(aux, attr)]
+    assert not missing, f"agent/class_routing/auxiliary.py references missing aux attrs: {missing}"
+
+
+def test_auxiliary_401_without_refresh_rotates_and_extracts_error_context(isolated_aux_class_env, monkeypatch):
+    """Revoked OAuth 401 when try_refresh_current returns None must extract error context via
+    agent_runtime_helpers.extract_api_error_context and call mark_exhausted_and_rotate cleanly."""
+    from agent import anthropic_adapter
+
+    cfg, pools, wire_calls = isolated_aux_class_env
+    cfg["model_routing"]["routes"]["fast"] = [cfg["model_routing"]["routes"]["fast"][0]]
+    fresh_key = "sk-ant-" + "oat-rotated-fresh"
+    fresh_entry = SimpleNamespace(id="anthropic-2", auth_type="oauth", access_token=fresh_key, runtime_api_key=fresh_key)
+    pools["anthropic"].try_refresh_current = Mock(return_value=None)
+    rotate_calls: list[dict] = []
+
+    def _rotate(**kwargs):
+        rotate_calls.append(kwargs)
+        pools["anthropic"].select.return_value = fresh_entry
+        pools["anthropic"].current = lambda: fresh_entry
+        return fresh_entry
+
+    pools["anthropic"].mark_exhausted_and_rotate = Mock(side_effect=_rotate)
+
+    orig_build = anthropic_adapter.build_anthropic_client
+
+    def _build_401_then_200(api_key: str, base_url: str | None = None):
+        cli = orig_build(api_key, base_url)
+        inner = cli._client._transport
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            if api_key != fresh_key:
+                return httpx.Response(
+                    401,
+                    json={
+                        "type": "error",
+                        "error": {"type": "authentication_error", "message": "OAuth access token has been revoked."},
+                    },
+                    request=req,
+                )
+            return inner.handle_request(req)
+
+        cli._client._transport = httpx.MockTransport(_handler)
+        return cli
+
+    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", _build_401_then_200)
+    resp = aux.call_llm("compression", messages=[{"role": "user", "content": "ok"}], max_tokens=32)
+    assert resp.choices[0].message.content == "summary ok"
+    assert len(rotate_calls) == 1
+    assert rotate_calls[0]["status_code"] == 401
+    assert "revoked" in str(rotate_calls[0]["error_context"].get("message", ""))
+    assert wire_calls[-1][1]["authorization"] == f"Bearer {fresh_key}"
+
+
