@@ -367,6 +367,19 @@ def test_same_process_different_tab_stays_not_owned_even_if_pid_in_backends(tmp_
     assert refusal.reason == SESSION_NOT_OWNED
 
 
+def test_active_port_wins_even_when_stale_custody_file_sorts_first(tmp_path, monkeypatch):
+    """If a stale 9148.json (without creationTime) sorts before active 9149.json for the same pid, active wins."""
+    holder_pid = os.getpid() + 10006
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="S-multi")
+    _write_always_on_state(hermes_home, port=9148, pid=holder_pid, superseded={"9148": 1700000100.0}, active_port=9149)
+    _write_always_on_state(hermes_home, port=9149, pid=holder_pid, active_port=9149)
+
+    lease, refusal = acquire("S-multi", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED
+
+
 def test_profile_home_resolves_root_always_on_draining_backend(tmp_path, monkeypatch):
     """Profile registries live under <root>/profiles/<name>, while always-on metadata lives under <root>."""
     holder_pid = os.getpid() + 10002

@@ -259,6 +259,7 @@ def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> in
         }
         superseded = _read_json_dict(always_on_dir / "superseded.json") or {}
         demoted = _read_json_dict(always_on_dir / "demoted.json") or {}
+        draining_port: int | None = None
         for backend_file in backend_files:
             record = _read_json_dict(backend_file)
             if not record or record.get("kind") != "always-on-backend":
@@ -269,15 +270,19 @@ def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> in
                 continue
             if not _creation_time_matches(pid, record):
                 continue
-            # active.json wins over stale superseded/demoted entries (e.g. rollback or race),
-            # and a warming successor is not draining.
+            # active.json wins over stale superseded/demoted entries (e.g. rollback, race,
+            # or a stale custody file sorting before the active port), and a warming
+            # successor is not draining.
             if active_port == port or port in warming_ports:
                 return None
-            port_key = str(port)
-            if port_key in superseded or port_key in demoted:
-                return port
-            if active_port is not None and active_port != port:
-                return port
+            if draining_port is None:
+                port_key = str(port)
+                if port_key in superseded or port_key in demoted or (
+                    active_port is not None and active_port != port
+                ):
+                    draining_port = port
+        if draining_port is not None:
+            return draining_port
     return None
 
 

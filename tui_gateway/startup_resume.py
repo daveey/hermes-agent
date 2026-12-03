@@ -87,19 +87,28 @@ def _skip_reason(m: dict | None, now: float, fresh: float, max_attempts: int) ->
 
 
 def pending_resumes(home: Path, cfg: dict | None, *, now: float | None = None,
-                    log_skips: bool = True) -> list[dict[str, Any]]:
+                    log_skips: bool = True,
+                    logged_skips: dict[tuple[str, str], str] | None = None) -> list[dict[str, Any]]:
     """Markers the sweep would resume: fresh, auto-continuable, under the attempt cap, writer process gone."""
     _, fresh, max_attempts, _ = _settings(cfg)
     now = time.time() if now is None else now
     out = []
+    seen_skips: set[tuple[str, str]] = set()
     for profile, h in _homes(home):
         for key in list(_load(_marker_path(h))):
             m = read_turn_marker(h, key)
             if (why := _skip_reason(m, now, fresh, max_attempts)) is not None:
-                if log_skips:
+                skip_id = (str(h), key)
+                seen_skips.add(skip_id)
+                if log_skips and (logged_skips is None or logged_skips.get(skip_id) != why):
                     logger.info("startup resume: marker %s (profile=%s) skipped: %s", key, profile or "default", why)
+                    if logged_skips is not None:
+                        logged_skips[skip_id] = why
                 continue
             out.append({"profile": profile, "home": str(h), "session_key": key, "started_at": m["started_at"]})
+    if logged_skips is not None:
+        for stale in set(logged_skips) - seen_skips:
+            logged_skips.pop(stale, None)
     out.sort(key=lambda r: r["started_at"], reverse=True)
     return out
 
@@ -131,10 +140,11 @@ def resume_interrupted_sessions(
     cfg: dict | None,
     *,
     skip_keys: set[tuple[str, str]] | None = None,
+    logged_skips: dict[tuple[str, str], str] | None = None,
 ) -> list[dict]:
     """Call ``resume(rid, params)`` (the ``session.resume`` handler) for each pending marker; returns outcomes."""
     results = []
-    for row in pending_resumes(home, cfg):
+    for row in pending_resumes(home, cfg, logged_skips=logged_skips):
         if skip_keys and (row["home"], row["session_key"]) in skip_keys:
             continue
         params: dict[str, Any] = {"session_id": row["session_key"], "omit_messages": True}
@@ -176,9 +186,11 @@ def _markers_remain(home: Path, cfg: dict | None, *, skip_keys: set[tuple[str, s
 
 
 def _observe_markers(handler: Callable, home: Path, cfg: dict, stopped: threading.Event,
-                     *, skip_keys: set[tuple[str, str]] | None = None) -> None:
+                     *, skip_keys: set[tuple[str, str]] | None = None,
+                     logged_skips: dict[tuple[str, str], str] | None = None) -> None:
     """Passive lifetime observer; transient refusals back off without spamming permanent skips."""
     permanent = set(skip_keys) if skip_keys else set()
+    skips = logged_skips if logged_skips is not None else {}
     retry_delay = 5.0
     while not stopped.is_set():
         try:
@@ -197,7 +209,7 @@ def _observe_markers(handler: Callable, home: Path, cfg: dict, stopped: threadin
             if not _settings(cfg)[0] or detect_code_skew() is not None:
                 retry_delay = 30.0
                 continue
-            done = resume_interrupted_sessions(handler, home, cfg, skip_keys=permanent)
+            done = resume_interrupted_sessions(handler, home, cfg, skip_keys=permanent, logged_skips=skips)
             for row in done:
                 if not row.get("scheduled") and not row.get("deleted") and not row.get("retryable"):
                     permanent.add((row["home"], row["session_key"]))
@@ -248,8 +260,9 @@ def start_startup_resume_sweep(*, stop: threading.Event | None = None) -> thread
         if stopped.is_set():
             return
         permanent: set[tuple[str, str]] = set()
+        logged_skips: dict[tuple[str, str], str] = {}
         try:
-            done = resume_interrupted_sessions(handler, home, cfg)
+            done = resume_interrupted_sessions(handler, home, cfg, logged_skips=logged_skips)
             for row in done:
                 if not row.get("scheduled") and not row.get("deleted") and not row.get("retryable"):
                     permanent.add((row["home"], row["session_key"]))
@@ -257,7 +270,7 @@ def start_startup_resume_sweep(*, stop: threading.Event | None = None) -> thread
                 logger.info("startup resume: %d interrupted session(s) processed", len(done))
         except Exception:  # health: allow BLE001 -- boot sweep errors must not kill the observer thread
             logger.exception("startup resume sweep failed")
-        _observe_markers(handler, home, cfg, stopped, skip_keys=permanent)
+        _observe_markers(handler, home, cfg, stopped, skip_keys=permanent, logged_skips=logged_skips)
 
     from agent.memory_provider import spawn_context_thread
     t = spawn_context_thread(_run, name="startup-resume-sweep")

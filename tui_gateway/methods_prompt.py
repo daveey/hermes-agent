@@ -725,9 +725,9 @@ def _run_after_agent_ready(
 _TRUNCATION_PARAMS = (
     "truncate_before_user_ordinal", "truncate_before_row_id", "truncate_before_message_id")
 
-#: The refusal reason when the owner's FIFO could not take a typed prompt (RT-37): transient, the
-#: gateway's turn ends on its own, so the client offers "send when the turn ends", not a new chat.
-SESSION_OWNER_BUSY = "SESSION_OWNER_BUSY"
+#: The refusal reason when the owner's FIFO could not take a typed prompt (RT-37) or a superseded
+#: always-on backend is draining a turn: transient, so the client offers Retry, not a new chat.
+from hermes_cli.active_sessions import SESSION_OWNER_BUSY
 #: The owner's FIFO did not confirm a forwarded prompt in time; it may still have been queued, so the
 #: client must not offer Retry (a second copy would run): check the chat first.
 SESSION_OWNER_UNCONFIRMED = "SESSION_OWNER_UNCONFIRMED"

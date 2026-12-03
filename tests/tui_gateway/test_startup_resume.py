@@ -326,3 +326,30 @@ def test_warm_reuse_under_detached_transport_keeps_reap_and_skips_lazy(monkeypat
     assert cancel_calls == []
     assert auto_calls == []
     assert server._detached_ws_transport not in (session.get("viewers") or {})
+
+
+def test_pending_resumes_dedupes_repeated_skip_logs(tmp_path, caplog):
+    import logging
+
+    _write(tmp_path, {"s-live": _entry(age=10, pid=os.getpid())})
+    skips: dict[tuple[str, str], str] = {}
+
+    with caplog.at_level(logging.INFO, logger="tui_gateway.startup_resume"):
+        assert sr.pending_resumes(tmp_path, {}, logged_skips=skips) == []
+        assert sr.pending_resumes(tmp_path, {}, logged_skips=skips) == []
+    skip_lines = [r.message for r in caplog.records if "marker s-live" in r.message]
+    assert len(skip_lines) == 1
+    assert "still alive" in skip_lines[0]
+
+    # When the marker disappears, its dedupe entry is pruned so a future skip logs again.
+    _write(tmp_path, {})
+    assert sr.pending_resumes(tmp_path, {}, logged_skips=skips) == []
+    assert skips == {}
+
+    caplog.clear()
+    _write(tmp_path, {"s-live": _entry(age=10, auto=False)})
+    with caplog.at_level(logging.INFO, logger="tui_gateway.startup_resume"):
+        assert sr.pending_resumes(tmp_path, {}, logged_skips=skips) == []
+    skip_lines = [r.message for r in caplog.records if "marker s-live" in r.message]
+    assert len(skip_lines) == 1
+    assert "auto_continue off" in skip_lines[0]
