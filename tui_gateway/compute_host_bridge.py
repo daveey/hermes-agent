@@ -314,6 +314,12 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     if not frame.get("session_info_emitted"):
         _emit("session.info", sid, info)
     _drain_queued_prompt(rid, sid, session)
+    try:
+        from hermes_cli.web_server_skew_exit import draining as _backend_draining
+    except ImportError:
+        return
+    if _backend_draining():
+        _release_session_lease_if_idle(sid, session, idle_s=0.0)
 
 
 def _submit_prompt_to_compute_host(

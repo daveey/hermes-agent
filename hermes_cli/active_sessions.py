@@ -204,6 +204,11 @@ def _strict_int(value: Any) -> int | None:
         return None
 
 
+def _positive_int(value: Any) -> int | None:
+    parsed = _strict_int(value)
+    return parsed if parsed is not None and parsed > 0 else None
+
+
 def _linux_proc_starttime(pid: int) -> str | None:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8-sig")
@@ -238,23 +243,21 @@ def _draining_always_on_backend_port(
     Hermes window/terminal" is misleading: it is their own turn finishing on the superseded
     backend. Best-effort only — any missing/unreadable state fails closed to ``None``.
     """
-    pid = _strict_int(holder_pid)
-    if pid is None or pid <= 0 or pid == os.getpid():
+    pid = _positive_int(holder_pid)
+    if pid is None or pid == os.getpid():
         return None
-    meta_port = _strict_int((metadata or {}).get("always_on_port"))
-    if meta_port is not None and meta_port <= 0:
-        meta_port = None
+    meta_port = _positive_int((metadata or {}).get("always_on_port"))
     candidates = [registry_home / "desktop-ssh" / "always-on"]
     if registry_home.parent.name == "profiles":
         candidates.append(registry_home.parent.parent / "desktop-ssh" / "always-on")
     for always_on_dir in candidates:
         active = _read_json_dict(always_on_dir / "active.json")
-        active_port = _strict_int(active.get("port")) if active else None
-        active_pid = _strict_int(active.get("pid")) if active else None
+        active_port = _positive_int(active.get("port")) if active else None
+        active_pid = _positive_int(active.get("pid")) if active else None
         raw_warming = active.get("warming") if active else None
         warming_ports = {
             p for item in (raw_warming if isinstance(raw_warming, list) else ())
-            if (p := _strict_int(item)) is not None
+            if (p := _positive_int(item)) is not None
         }
         superseded = _read_json_dict(always_on_dir / "superseded.json") or {}
         demoted = _read_json_dict(always_on_dir / "demoted.json") or {}
@@ -270,8 +273,8 @@ def _draining_always_on_backend_port(
                 if not record or record.get("kind") != "always-on-backend":
                     continue
                 record_pid = _strict_int(record.get("pid"))
-                port = _strict_int(record.get("port"))
-                if record_pid != pid or port is None or port <= 0:
+                port = _positive_int(record.get("port"))
+                if record_pid != pid or port is None:
                     continue
                 if not _creation_time_matches(pid, record):
                     continue

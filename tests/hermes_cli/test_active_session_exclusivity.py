@@ -487,3 +487,38 @@ def test_lease_metadata_includes_always_on_port_when_set(monkeypatch):
         "live_session_id": "live-1",
         "always_on_port": 9148,
     }
+
+
+def test_corrupt_zero_active_port_or_pid_fails_closed_to_not_owned(tmp_path, monkeypatch):
+    """active.json with port<=0 or pid<=0 must normalize to None and never falsely classify as draining."""
+    import json
+    from hermes_cli import active_sessions
+    from hermes_cli.active_sessions import _state_path, _write_entries
+
+    holder_pid = os.getpid() + 10025
+    hermes_home = tmp_path / ".hermes"
+    _write_entries(
+        _state_path(None),
+        [
+            {
+                "lease_id": "foreign-zero-1",
+                "session_id": "S-zero",
+                "pid": holder_pid,
+                "surface": "desktop",
+                "started_at": 1700000000.0,
+                "updated_at": 1700000000.0,
+                "track_liveness": True,
+                "metadata": {"live_session_id": "foreign-live", "always_on_port": 9149},
+            }
+        ],
+    )
+    monkeypatch.setattr(active_sessions, "_pid_liveness", lambda pid, *a, **kw: True)
+    _write_always_on_state(hermes_home, port=9149, pid=holder_pid)
+    always_on = hermes_home / "desktop-ssh" / "always-on"
+    (always_on / "active.json").write_text(
+        json.dumps({"port": 0, "pid": 0, "warming": []}), encoding="utf-8"
+    )
+
+    lease, refusal = acquire("S-zero", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED

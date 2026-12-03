@@ -109,3 +109,28 @@ def test_release_session_lease_if_idle_drops_lease_when_draining_turn_finishes(r
     assert server._release_session_lease_if_idle("finishing", rec, now=now, idle_s=0.0) is True
     assert _held() == []
     assert rec.get("active_session_lease") is None
+
+
+def test_compute_host_turn_done_releases_lease_immediately_when_draining(resident):
+    from hermes_cli import web_server_skew_exit as skew
+
+    now = time.time()
+    rec = resident("iso-turn", _desktop_record("stored-iso", last_active=now, running=True))
+    assert _held() == ["stored-iso"]
+
+    # Non-draining: isolated turn completion keeps the lease for _IDLE_LEASE_RELEASE_S.
+    skew._DRAINING.clear()
+    server._on_compute_host_turn_done("r1", "iso-turn", rec, {"type": "turn.complete"})
+    assert rec["running"] is False
+    assert _held() == ["stored-iso"]
+
+    # Draining: isolated turn completion releases the lease immediately.
+    rec["running"] = True
+    skew._DRAINING.set()
+    try:
+        server._on_compute_host_turn_done("r2", "iso-turn", rec, {"type": "turn.complete"})
+        assert rec["running"] is False
+        assert _held() == []
+        assert rec.get("active_session_lease") is None
+    finally:
+        skew._DRAINING.clear()
