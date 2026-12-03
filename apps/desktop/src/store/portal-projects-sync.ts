@@ -26,7 +26,7 @@ import {
   upsertPortalProject
 } from '@/store/portal-projects'
 import { $activeGatewayProfile } from '@/store/profile'
-import { refreshProjects, refreshProjectTree } from '@/store/projects'
+import { refreshProjects, refreshProjectTree, suppressMoveFollow } from '@/store/projects'
 import { $sessions, sessionMatchesStoredId } from '@/store/session'
 
 const SYNC_TIMEOUT_MS = 8_000
@@ -59,7 +59,9 @@ function isOfflineOrUnsupportedRpc(err: unknown): boolean {
 /** Owner-routed `session.workspace.move`: updates the backend session's workspace `cwd` directly
  *  on the owning machine/profile without depending on the active gateway's `$projectTree`. */
 async function moveWorkspaceSession(owner: AgentSidebarOwner, sessionId: string, cwd: string): Promise<void> {
-  await requestGatewayForAgent(
+  suppressMoveFollow(cwd)
+
+  const res = await requestGatewayForAgent<{ cwd?: string }>(
     owner.connectionId,
     owner.profile,
     'session.workspace.move',
@@ -69,12 +71,18 @@ async function moveWorkspaceSession(owner: AgentSidebarOwner, sessionId: string,
     { spawnPriority: 'foreground' }
   )
 
+  const moved = res?.cwd || cwd
+
+  if (moved !== cwd) {
+    suppressMoveFollow(moved)
+  }
+
   $sessions.set(
     $sessions.get().map(row =>
       sessionMatchesStoredId(row, sessionId) &&
       (row.connection_id ?? null) === (owner.connectionId ?? null) &&
       (row.profile || 'default').toLowerCase() === (owner.profile || 'default').toLowerCase()
-        ? { ...row, cwd }
+        ? { ...row, cwd: moved }
         : row
     )
   )

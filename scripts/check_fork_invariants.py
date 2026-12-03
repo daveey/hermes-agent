@@ -117,6 +117,11 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         forbidden=("showsRunningArc(",),
     ),
     FileInvariant(
+        rel_path="apps/desktop/src/store/projects.ts",
+        feature="Move to project suppresses followActiveSessionCwd auto-navigation",
+        required=("export function suppressMoveFollow(", "consumeMoveFollowSuppression("),
+    ),
+    FileInvariant(
         rel_path="apps/desktop/src/lib/keybinds/actions.ts",
         feature="fork shortcut action definitions",
         required=(

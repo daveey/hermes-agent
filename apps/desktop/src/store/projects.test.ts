@@ -22,6 +22,8 @@ import {
   deleteProject,
   enterProject,
   fetchProjectSessions,
+  followActiveSessionCwd,
+  moveSessionToProject,
   openProjectCreate,
   pickProjectFolder,
   pickProjectFolders,
@@ -1293,5 +1295,85 @@ describe('tombstone pruning', () => {
     await refreshProjectTree()
 
     expect($removedSessionIds.get().has('sess-1')).toBe(false)
+  })
+})
+
+describe('moveSessionToProject keeps the sidebar scope', () => {
+  const tree: SidebarProjectTree[] = [
+    { id: 'p_src', label: 'Src', path: '/repos/src', repos: [], sessionCount: 1 },
+    { id: 'p_dest', label: 'Dest', path: '/repos/dest', repos: [], sessionCount: 0 }
+  ]
+
+  let moveHook: (() => Promise<void>) | null = null
+  let moveResponseCwd = '/repos/dest'
+  let moveError: Error | null = null
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setShowAllProfiles(false)
+    $activeGatewayProfile.set('default')
+    $projectTree.set(tree)
+    $projectScope.set('p_src')
+    moveHook = null
+    moveResponseCwd = '/repos/dest'
+    moveError = null
+    const request = vi.fn(async (method: string) => {
+      if (method === 'projects.tree') {
+        return { active_id: null, projects: tree, scoped_session_ids: [] }
+      }
+
+      if (method === 'projects.list') {
+        return { active_id: null, projects: [] }
+      }
+
+      if (method === 'session.workspace.move') {
+        if (moveError) {
+          throw moveError
+        }
+
+        await moveHook?.()
+
+        return { branch: null, cwd: moveResponseCwd, git_repo_root: null }
+      }
+
+      return {}
+    })
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+  })
+
+  it('control: a live agent cwd move still follows into the new project', async () => {
+    await followActiveSessionCwd('/repos/dest')
+    expect($projectScope.get()).toBe('p_dest')
+  })
+
+  it('does not enter the destination when session.info lands during the move RPC', async () => {
+    moveHook = () => followActiveSessionCwd('/repos/dest')
+    await moveSessionToProject('s1', 'p_dest')
+    expect($projectScope.get()).toBe('p_src')
+  })
+
+  it('does not enter the destination from overview when session.info lands after the move RPC', async () => {
+    $projectScope.set(ALL_PROJECTS)
+    await moveSessionToProject('s1', 'p_dest')
+    await followActiveSessionCwd('/repos/dest/')
+    expect($projectScope.get()).toBe(ALL_PROJECTS)
+  })
+
+  it('suppresses a backend-normalized res.cwd echo after the move RPC', async () => {
+    moveResponseCwd = '/private/repos/dest'
+    $projectTree.set([
+      ...tree,
+      { id: 'p_dest_canon', label: 'Dest', path: '/private/repos/dest', repos: [], sessionCount: 0 }
+    ])
+    await moveSessionToProject('s1', 'p_dest')
+    await followActiveSessionCwd('/private/repos/dest')
+    expect($projectScope.get()).toBe('p_src')
+  })
+
+  it('clears suppression if session.workspace.move fails', async () => {
+    moveError = new Error('boom')
+    await expect(moveSessionToProject('s1', 'p_dest')).rejects.toThrow('boom')
+    await followActiveSessionCwd('/repos/dest')
+    expect($projectScope.get()).toBe('p_dest')
   })
 })
