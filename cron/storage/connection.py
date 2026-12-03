@@ -74,7 +74,7 @@ class Connection:
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed cron connection")
 
-    def _post(self, path, payload):
+    def _post(self, path, payload, *, timeout: float = 30):
         headers = {"Content-Type": "application/json", "X-Hermes-Store-Scope": self.config.scope}
         if self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
@@ -83,7 +83,7 @@ class Connection:
         try:
             # Do not inherit a proxy for loopback CP and never follow a redirect with the bearer.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-            with opener.open(req, timeout=30) as response:
+            with opener.open(req, timeout=timeout) as response:
                 result = json.loads(response.read())
         except urllib.error.HTTPError as exc:
             # Do not expose SQL parameters or server error bodies (cron payloads can be private).
@@ -96,6 +96,22 @@ class Connection:
             self._closed = True
             raise sqlite3.OperationalError("cron control plane returned a non-object")
         return result
+
+    def pending_delivery_keys(self) -> tuple[str, ...]:
+        """One short, read-only CP snapshot; no writer lock or retained transaction.
+
+        Used by housekeeping's once-per-second watcher, not read-modify-write callers.
+        The server owns the whole transaction so a timed-out observation leaks no tx handle.
+        """
+        self._check_open()
+        result = self._post("/exec", {"read_only": True, "statements": [{
+            "sql": "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id",
+            "params": [],
+        }]}, timeout=0.5)
+        try:
+            return tuple(row[0] for row in Cursor(result["results"][0]).fetchall())
+        except (KeyError, IndexError, TypeError):
+            raise sqlite3.OperationalError("invalid cron queue observation") from None
 
     def _begin(self):
         self._check_open()

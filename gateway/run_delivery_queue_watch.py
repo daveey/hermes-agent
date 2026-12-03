@@ -3,14 +3,16 @@
 A restart-safe worker runs its job outside the gateway, queues the final send in
 ``cron/deliveries.db`` and polls that row once a second; the gateway drained the
 queue only on its housekeeping tick, so a turn that ended in 8 s reached the user
-a minute later. Between ticks the housekeeping thread now stats the queue file
-(and its WAL) and drains as soon as either changed. The tick's own drain stays
-as the fallback for anything the stat cannot see.
+a minute later. Between ticks the housekeeping thread stats SQLite queue files
+(and their WALs), or observes pending delivery keys through the read-only primary
+bridge. It drains on change; the tick's own drain remains the fallback.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -32,7 +34,9 @@ class DeliveryQueueWatch:
         self._homes = homes
         self.drain = drain
         self._served: list = list(homes())
-        self._seen = self._stamp()
+        self._remote_stamps: dict[str, tuple[str, ...]] = {}
+        self._seen = None
+        self.changed()
 
     def refresh_homes(self) -> None:
         """Re-resolve the served profiles once per tick (a directory read under multiplex),
@@ -41,20 +45,43 @@ class DeliveryQueueWatch:
 
     def _stamp(self) -> tuple:
         from cron.delivery_queue import queue_path
+        from cron.storage import connect_primary
 
         stamps = []
+        remote = {}
         for home in self._served:
             path = queue_path(home)
+            primary = connect_primary(path, home=home)
+            if primary is not None:
+                scope = primary.config.scope
+                try:
+                    # Remote writers never touch SQLite stamps. Pending keys, not terminal
+                    # history or a process-local data_version, identify work across CP replicas.
+                    keys = primary.pending_delivery_keys()
+                except sqlite3.Error:
+                    # A failed observation is not an empty queue. Keep the prior stamp and
+                    # continue watching healthy homes; the ordinary tick reports drain errors.
+                    keys = self._remote_stamps.get(scope, ())
+                    logging.getLogger(__name__).debug("Cron primary queue watch unavailable", exc_info=True)
+                finally:
+                    primary.close()
+                remote[scope] = keys
+                stamps.append((scope, keys))
+                continue
             for candidate in (path, path.with_name(path.name + "-wal")):
                 try:
                     info = os.stat(candidate)
                 except OSError:
                     continue
                 stamps.append((str(candidate), info.st_mtime_ns, info.st_size))
+        self._remote_stamps = remote
         return tuple(stamps)
 
     def changed(self) -> bool:
         current = self._stamp()
+        if self._seen is None:
+            self._seen = current
+            return False
         if current == self._seen:
             return False
         self._seen = current
