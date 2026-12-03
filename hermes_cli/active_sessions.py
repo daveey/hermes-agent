@@ -103,8 +103,10 @@ def active_session_limit_message(
 
 # Machine-readable refusal reasons (the reason is the contract, the message is for
 # people). Capacity = "busy, come back later"; ownership = "a live owner exists and
-# writing would interleave with theirs".
+# writing would interleave with theirs"; owner-busy = "a superseded always-on backend
+# is still draining an in-progress turn after a reload (transient: retry when done)".
 SESSION_NOT_OWNED = "SESSION_NOT_OWNED"
+SESSION_OWNER_BUSY = "SESSION_OWNER_BUSY"
 MAX_CONCURRENT_SESSIONS = "MAX_CONCURRENT_SESSIONS"
 # Ownership could not be PROVEN (registry unreadable/corrupt). Deliberately distinct
 # from SESSION_NOT_OWNED: treating "can't tell" as a go-ahead is the fail-open hole
@@ -174,6 +176,109 @@ def session_already_owned_message(session_id: str, entry: dict[str, Any]) -> str
         "This chat is open in another Hermes window/terminal. Use it there, or start a new chat here.\n"
         + session_owner_details(session_id, entry)
     )
+
+
+def session_draining_backend_message(session_id: str, entry: dict[str, Any], port: int) -> str:
+    """Refusal text when a superseded always-on backend is still draining an in-progress turn."""
+    return (
+        f"This chat is still finishing a turn on a previous Hermes backend (port {port}) after a reload. "
+        "Wait for that turn to finish, then retry.\n"
+        + session_owner_details(session_id, entry)
+    )
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _linux_proc_starttime(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat[rparen + 2 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _creation_time_matches(pid: int, record: dict[str, Any]) -> bool:
+    """Reject stale custody records whose PID was recycled by an unrelated process."""
+    creation = record.get("creationTime")
+    if not isinstance(creation, str) or not creation.startswith("linux:"):
+        return True
+    expected = creation[len("linux:") :].strip()
+    if not expected:
+        return True
+    actual = _linux_proc_starttime(pid)
+    return actual is None or actual == expected
+
+
+def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> int | None:
+    """Return the port of a superseded/demoted always-on backend holding *holder_pid*, else None.
+
+    When the always-on blue/green roller cuts Desktop over to a new backend port, the previous
+    backend stays alive to drain in-flight turns. Telling the user the chat is "open in another
+    Hermes window/terminal" is misleading: it is their own turn finishing on the superseded
+    backend. Best-effort only — any missing/unreadable state fails closed to ``None``.
+    """
+    pid = _strict_int(holder_pid)
+    if pid is None or pid <= 0 or pid == os.getpid():
+        return None
+    candidates = [registry_home / "desktop-ssh" / "always-on"]
+    if registry_home.parent.name == "profiles":
+        candidates.append(registry_home.parent.parent / "desktop-ssh" / "always-on")
+    for always_on_dir in candidates:
+        backends_dir = always_on_dir / "backends"
+        if not backends_dir.is_dir():
+            continue
+        try:
+            backend_files = sorted(backends_dir.glob("*.json"))
+        except OSError:
+            continue
+        active = _read_json_dict(always_on_dir / "active.json")
+        active_port = _strict_int(active.get("port")) if active else None
+        raw_warming = active.get("warming") if active else None
+        warming_ports = {
+            p for item in (raw_warming if isinstance(raw_warming, list) else ())
+            if (p := _strict_int(item)) is not None
+        }
+        superseded = _read_json_dict(always_on_dir / "superseded.json") or {}
+        demoted = _read_json_dict(always_on_dir / "demoted.json") or {}
+        for backend_file in backend_files:
+            record = _read_json_dict(backend_file)
+            if not record or record.get("kind") != "always-on-backend":
+                continue
+            record_pid = _strict_int(record.get("pid"))
+            port = _strict_int(record.get("port"))
+            if record_pid != pid or port is None or port <= 0:
+                continue
+            if not _creation_time_matches(pid, record):
+                continue
+            # active.json wins over stale superseded/demoted entries (e.g. rollback or race),
+            # and a warming successor is not draining.
+            if active_port == port or port in warming_ports:
+                return None
+            port_key = str(port)
+            if port_key in superseded or port_key in demoted:
+                return port
+            if active_port is not None and active_port != port:
+                return port
+    return None
 
 
 def _registry_home(registry_home: str | Path | None = None) -> Path:
@@ -643,6 +748,17 @@ def try_acquire_active_session(
                     entries[index] = entry
                     _write_entries(state_path, entries)
                     return lease, None
+                draining_port = _draining_always_on_backend_port(
+                    existing.get("pid"), state_path.parent.parent
+                )
+                if draining_port is not None:
+                    return refuse(
+                        session_draining_backend_message(key, existing, draining_port),
+                        SESSION_OWNER_BUSY,
+                        "Refused active session %s: still finishing turn on superseded "
+                        "always-on backend port=%s pid=%s surface=%s",
+                        key, draining_port, existing.get("pid"), existing.get("surface"),
+                    )
                 return refuse(
                     session_already_owned_message(key, existing), SESSION_NOT_OWNED,
                     "Refused active session %s: already held by pid=%s surface=%s",

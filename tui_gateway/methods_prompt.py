@@ -738,6 +738,8 @@ def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_subm
     if getattr(refusal, "ledger_status", None) is not None and not internal_hosted_submit:
         return _submit_to_ledger_owner(rid, sid, session, text, params, refusal)
     reason = getattr(refusal, "reason", None)
+    if reason == SESSION_OWNER_BUSY:
+        _unstage_refused_images(session)
     return _err(rid, 4090, str(refusal), {"reason": reason} if reason else None)
 
 

@@ -25,6 +25,7 @@ import pytest
 from hermes_cli.active_sessions import (
     MAX_CONCURRENT_SESSIONS,
     SESSION_NOT_OWNED,
+    SESSION_OWNER_BUSY,
     active_session_registry_snapshot,
     release_active_session,
     try_acquire_active_session,
@@ -202,3 +203,221 @@ def test_the_same_live_session_may_re_acquire_its_own_lease():
     other, refusal = acquire("S", live_id="tab-2")
     assert other is None
     assert refusal.reason == SESSION_NOT_OWNED
+
+
+def _seed_foreign_holder(monkeypatch, holder_pid: int, *, registry_home=None, session_id: str = "S"):
+    """Write a live-looking lease held by another process ``holder_pid``."""
+    from hermes_cli import active_sessions
+    from hermes_cli.active_sessions import _state_path, _write_entries
+
+    if registry_home is not None:
+        registry_home.mkdir(parents=True, exist_ok=True)
+    state_path = _state_path(registry_home)
+    _write_entries(
+        state_path,
+        [
+            {
+                "lease_id": "foreign-lease-1",
+                "session_id": session_id,
+                "pid": holder_pid,
+                "surface": "desktop",
+                "started_at": 1700000000.0,
+                "updated_at": 1700000000.0,
+                "track_liveness": True,
+                "metadata": {"live_session_id": "foreign-live"},
+            }
+        ],
+    )
+    monkeypatch.setattr(active_sessions, "_pid_liveness", lambda pid, *a, **kw: True)
+
+
+def _write_always_on_state(
+    root,
+    *,
+    port: int,
+    pid: int,
+    superseded=None,
+    demoted=None,
+    active_port=None,
+    warming=None,
+    creation_time: str | None = None,
+):
+    import json
+
+    always_on = root / "desktop-ssh" / "always-on"
+    backends = always_on / "backends"
+    backends.mkdir(parents=True, exist_ok=True)
+    record = {"schemaVersion": 1, "kind": "always-on-backend", "pid": pid, "port": port}
+    if creation_time is not None:
+        record["creationTime"] = creation_time
+    (backends / f"{port}.json").write_text(json.dumps(record), encoding="utf-8")
+    if superseded is not None:
+        (always_on / "superseded.json").write_text(json.dumps(superseded), encoding="utf-8")
+    if demoted is not None:
+        (always_on / "demoted.json").write_text(json.dumps(demoted), encoding="utf-8")
+    if active_port is not None or warming is not None:
+        active_doc = {}
+        if active_port is not None:
+            active_doc["port"] = active_port
+        if warming is not None:
+            active_doc["warming"] = warming
+        (always_on / "active.json").write_text(json.dumps(active_doc), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "state_kwargs",
+    [
+        {"superseded": {"9148": 1700000100.0}, "active_port": 9149},
+        {"demoted": {"9148": 1700000100.0}, "active_port": 9149},
+        {"active_port": 9149},
+    ],
+    ids=["superseded", "demoted", "non-active-port"],
+)
+def test_draining_always_on_backend_refuses_with_owner_busy(tmp_path, monkeypatch, state_kwargs):
+    """A lease held by a superseded/draining always-on backend is transient busy, not another window."""
+    holder_pid = os.getpid() + 10000
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="20261203_085214_57dc61")
+    _write_always_on_state(hermes_home, port=9148, pid=holder_pid, **state_kwargs)
+
+    lease, refusal = acquire("20261203_085214_57dc61", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_OWNER_BUSY
+    text = str(refusal)
+    assert "previous Hermes backend (port 9148)" in text
+    assert "another Hermes window/terminal" not in text
+    assert "Details: session 20261203_085214_57dc61 opened by desktop" in text
+
+
+def test_active_always_on_backend_still_refuses_not_owned(tmp_path, monkeypatch):
+    """If the holder is the CURRENT active always-on backend (even with stale superseded/demoted), keep SESSION_NOT_OWNED."""
+    holder_pid = os.getpid() + 10001
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="S-active")
+    _write_always_on_state(
+        hermes_home,
+        port=9149,
+        pid=holder_pid,
+        superseded={"9149": 1700000100.0},
+        demoted={"9149": 1700000100.0},
+        active_port=9149,
+    )
+
+    lease, refusal = acquire("S-active", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED
+    assert "another Hermes window/terminal" in str(refusal)
+
+
+def test_warming_always_on_backend_still_refuses_not_owned(tmp_path, monkeypatch):
+    """A port listed in active.json warming[] is not draining and must stay SESSION_NOT_OWNED."""
+    holder_pid = os.getpid() + 10004
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="S-warming")
+    _write_always_on_state(hermes_home, port=9150, pid=holder_pid, active_port=9149, warming=[9150])
+
+    lease, refusal = acquire("S-warming", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED
+
+
+def test_stale_custody_record_with_recycled_pid_fails_closed_to_not_owned(tmp_path, monkeypatch):
+    """A stale backends/<port>.json whose linux creationTime disagrees with /proc/<pid>/stat must not match."""
+    from hermes_cli import active_sessions
+
+    holder_pid = os.getpid() + 10005
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="S-recycled")
+    _write_always_on_state(
+        hermes_home,
+        port=9148,
+        pid=holder_pid,
+        superseded={"9148": 1700000100.0},
+        active_port=9149,
+        creation_time="linux:103811793",
+    )
+    monkeypatch.setattr(active_sessions, "_linux_proc_starttime", lambda pid: "999999999")
+
+    lease, refusal = acquire("S-recycled", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED
+
+    # When creationTime matches the live process starttime, it IS recognized as draining.
+    monkeypatch.setattr(active_sessions, "_linux_proc_starttime", lambda pid: "103811793")
+    lease2, refusal2 = acquire("S-recycled", surface="desktop")
+    assert lease2 is None
+    assert refusal2.reason == SESSION_OWNER_BUSY
+
+
+def test_same_process_different_tab_stays_not_owned_even_if_pid_in_backends(tmp_path):
+    """pid == os.getpid() must never be classified as a draining foreign backend."""
+    hermes_home = tmp_path / ".hermes"
+    lease_a, _ = acquire("S-self", surface="desktop", live_id="tab-a")
+    assert lease_a is not None
+    _write_always_on_state(
+        hermes_home,
+        port=9148,
+        pid=os.getpid(),
+        superseded={"9148": 1700000100.0},
+        active_port=9149,
+    )
+
+    lease_b, refusal = acquire("S-self", surface="desktop", live_id="tab-b")
+    assert lease_b is None
+    assert refusal.reason == SESSION_NOT_OWNED
+
+
+def test_profile_home_resolves_root_always_on_draining_backend(tmp_path, monkeypatch):
+    """Profile registries live under <root>/profiles/<name>, while always-on metadata lives under <root>."""
+    holder_pid = os.getpid() + 10002
+    hermes_home = tmp_path / ".hermes"
+    profile_home = hermes_home / "profiles" / "coach"
+    _seed_foreign_holder(monkeypatch, holder_pid, registry_home=profile_home, session_id="S-prof")
+    _write_always_on_state(hermes_home, port=9148, pid=holder_pid, superseded={"9148": 1700000100.0})
+
+    lease, refusal = try_acquire_active_session(
+        session_id="S-prof",
+        surface="desktop",
+        config={},
+        registry_home=profile_home,
+        metadata={"live_session_id": "live-prof"},
+    )
+    assert lease is None
+    assert refusal.reason == SESSION_OWNER_BUSY
+
+
+def test_corrupt_always_on_metadata_fails_closed_to_not_owned(tmp_path, monkeypatch):
+    """Broken always-on JSON must never weaken exclusivity or crash lease acquisition."""
+    holder_pid = os.getpid() + 10003
+    hermes_home = tmp_path / ".hermes"
+    _seed_foreign_holder(monkeypatch, holder_pid, session_id="S-corrupt")
+    backends = hermes_home / "desktop-ssh" / "always-on" / "backends"
+    backends.mkdir(parents=True, exist_ok=True)
+    (backends / "9148.json").write_text("{not-json", encoding="utf-8")
+
+    lease, refusal = acquire("S-corrupt", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_NOT_OWNED
+
+
+def test_slot_refusal_unstages_images_on_session_owner_busy(monkeypatch):
+    """_slot_refusal must clear staged images on SESSION_OWNER_BUSY to match Desktop's retry contract."""
+    import threading
+    from hermes_cli.active_sessions import ActiveSessionRefusal
+    from tui_gateway import methods_prompt
+
+    monkeypatch.setattr(
+        methods_prompt,
+        "_err",
+        lambda rid, code, message, data=None: {
+            "id": rid,
+            "error": {"code": code, "message": message, **({"data": data} if data is not None else {})},
+        },
+        raising=False,
+    )
+    session = {"history_lock": threading.Lock(), "attached_images": [{"path": "/tmp/img.png"}]}
+    refusal = ActiveSessionRefusal("draining", SESSION_OWNER_BUSY)
+    reply = methods_prompt._slot_refusal("r1", "sid1", session, "hello", {}, refusal, internal_hosted_submit=False)
+    assert reply["error"]["code"] == 4090
+    assert reply["error"]["data"] == {"reason": SESSION_OWNER_BUSY}
+    assert session["attached_images"] == []
