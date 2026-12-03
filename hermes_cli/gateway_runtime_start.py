@@ -8,6 +8,7 @@ import sys
 
 from hermes_cli._subprocess_compat import windows_detach_popen_kwargs, _WINDOWS_GATEWAY_BREAKAWAY_ENV
 from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
+from hermes_cli.gateway_custody.client import CustodyRefusal, preserve_custody_env, worker_custody
 from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
 from hermes_cli._startup_fast import project_root_str
 
@@ -126,9 +127,16 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     logs = home / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":  # LAN access must outlive the app that asked for the gateway
-        if job := start_gateway_job(command, env=env, cwd=root, log_path=logs / "gateway-stdio.log",
-                                    deadline=deadline):
-            return job
+        preserve_custody_env(os.environ, env)
+        try:
+            custody = worker_custody(env)
+            if job := start_gateway_job(command, env=env, cwd=root, log_path=logs / "gateway-stdio.log",
+                                        deadline=deadline):
+                return job
+            if custody is not None:
+                raise CustodyRefusal("worker custody launch returned no job")
+        except CustodyRefusal as exc:
+            raise RuntimeStartError("worker_custody_refused", detail=str(exc)) from exc
     try:
         output = (logs / "gateway-stdio.log").open("ab", buffering=0)
     except OSError as exc:

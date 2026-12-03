@@ -30,6 +30,7 @@ _SOURCE = textwrap.dedent(
             windows_detach_flags, windows_detach_flags_without_breakaway,
         )
         from hermes_cli.gateway_launchd_runtime import start_gateway_job
+        from hermes_cli.gateway_custody.client import CustodyRefusal, worker_custody
 
         pid = int(sys.argv[1])
         cmd = sys.argv[2:]
@@ -83,9 +84,19 @@ _SOURCE = textwrap.dedent(
                     _popen_kwargs["creationflags"] = windows_detach_flags_without_breakaway()
                     _popen_kwargs["env"] = {{**_base_env, _WINDOWS_GATEWAY_BREAKAWAY_ENV: "0"}}
                     subprocess.Popen(cmd, **_popen_kwargs)
-            elif sys.platform == "darwin" and _stdio_fh and start_gateway_job(
-                    cmd, env=_base_env, cwd=os.getcwd(), log_path=_log_dir / "gateway-stdio.log"):
-                pass  # a launchd job: its LAN access outlives whoever ran this one
+            elif sys.platform == "darwin":
+                _custody = worker_custody(_base_env)
+                if _custody is not None and _stdio_fh is None:
+                    raise CustodyRefusal("worker custody launch requires stdio log")
+                _job = start_gateway_job(
+                    cmd, env=_base_env, cwd=os.getcwd(), log_path=_log_dir / "gateway-stdio.log"
+                ) if _stdio_fh else None
+                if not _job:
+                    if _custody is not None:
+                        raise CustodyRefusal("worker custody launch returned no job")
+                    _popen_kwargs["env"] = _base_env
+                    _popen_kwargs["start_new_session"] = True
+                    subprocess.Popen(cmd, **_popen_kwargs)
             else:
                 if _respawn_env_overlay:
                     _popen_kwargs["env"] = _base_env

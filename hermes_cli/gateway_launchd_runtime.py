@@ -21,6 +21,8 @@ import time
 import uuid
 from pathlib import Path
 
+from hermes_cli.gateway_custody.client import CustodyRefusal, WORKER_LABEL_PREFIX, worker_custody
+
 # Never ``ai.hermes.*``: that prefix is what the gateway's restart route, its control-socket
 # supervisor declaration and every fleet scan read as "an installed, KeepAlive service".
 LABEL_PREFIX = "com.nousresearch.hermes.runtime."
@@ -100,12 +102,20 @@ def _remove_finished_jobs(deadline: float | None) -> None:
 def start_gateway_job(command: list[str], *, env: dict[str, str], cwd: str | Path,
                       log_path: str | Path, deadline: float | None = None) -> GatewayJob | None:
     """Run ``command`` as a one-off job in this user's GUI launchd domain. ``None`` when launchd
-    cannot take it (no GUI session, e.g. over SSH): the caller starts it as a plain child instead.
+    cannot take it (no GUI session, e.g. over SSH): an ordinary caller may start a plain child.
+    A worker must enroll before bootstrap and bind after disable; uncertainty raises
+    CustodyRefusal, never None, with no job removal or submission retry.
     ``deadline`` (monotonic) bounds every launchctl call, here and in the job's ``poll()``."""
     from hermes_cli.gateway_launchd import launchd_program_arguments
-    _remove_finished_jobs(deadline)
-    label = f"{LABEL_PREFIX}{uuid.uuid4().hex[:12]}"
+    custody = worker_custody(env)  # validate before any launchctl call, even legacy cleanup
+    if custody is None:
+        _remove_finished_jobs(deadline)
+    label = (f"{WORKER_LABEL_PREFIX}{uuid.uuid4().hex}" if custody is not None
+             else f"{LABEL_PREFIX}{uuid.uuid4().hex[:12]}")
     target = f"gui/{os.getuid()}/{label}"  # windows-footgun: ok — macOS-only module
+    nonce = uuid.uuid4().hex
+    if custody is not None:
+        enrollment, sequence = custody.exchange("enroll", target=target, nonce=nonce, deadline=deadline)
     log_path = Path(log_path)
     # launchd stamps XPC_SERVICE_NAME=<label> on the job; the gateway must still read as the
     # unsupervised process it is, or /restart would exit for a respawn no KeepAlive provides.
@@ -125,4 +135,12 @@ def start_gateway_job(command: list[str], *, env: dict[str, str], cwd: str | Pat
                           timeout=_budget(deadline, 10))
     finally:
         plist.unlink(missing_ok=True)
+    if custody is not None:
+        if done is None or done.returncode != 0:
+            raise CustodyRefusal("worker custody bootstrap uncertain or refused; enrollment retained")
+        disabled = _launchctl("disable", target, timeout=_budget(deadline, 5))
+        if disabled is None or disabled.returncode != 0:
+            raise CustodyRefusal("worker custody disable uncertain or refused; enrollment retained")
+        custody.exchange("bind", target=target, nonce=nonce, deadline=deadline,
+                         enrollment=enrollment, sequence=sequence)
     return GatewayJob(target, deadline) if done is not None and done.returncode == 0 else None

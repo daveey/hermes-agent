@@ -46,6 +46,12 @@ run first, then `INSERT ... ON CONFLICT DO NOTHING` and verify key/count parity.
 Observe the original SQLite database and WAL for at least 24 hours after actual
 writer cutover before quarantining them; keep the quarantine for 14 days.
 
+## Mac worker delegated launch
+
+Mac worker delegated startup and restart use the fail-closed
+[worker custody v1 consumer](mac-worker-custody.md). Source/wire tests do not
+authorize activation or native clean-handoff acceptance.
+
 ## Update pipeline
 
 User-facing behaviour (receipts, `--plan`, snapshot modes) is in
