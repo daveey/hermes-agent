@@ -89,24 +89,38 @@ def _refuse_backend_writers(home: Path) -> None:
             raise RuntimeError(f"backend PID {pid} still owns {home}; close its desktop/dashboard before retrying")
 
 
-def _refuse_cron_writers(home: Path) -> None:
+def _cron_owner_rows(home: Path) -> list[dict]:
     from contextlib import closing
     import sqlite3
-    from gateway.status import get_process_start_time, _pid_exists
+    from cron.storage.config import primary_config
+    from cron.storage.connection import Connection
 
+    config = primary_config(home)
+    if config is not None:
+        with closing(Connection(config)) as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM executions WHERE status IN ('claimed','running')"
+            ).fetchall()]
     path = home / "cron" / "executions.db"
     try:
         path.stat()
     except FileNotFoundError:
-        return
-    # Importing cron initializes scheduler/config defaults. A deletion probe
-    # must only read the existing ledger, not recreate the data being removed.
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM executions WHERE status IN ('claimed','running')"
+        ).fetchall()]
+
+
+def _refuse_cron_writers(home: Path) -> None:
+    import sqlite3
+    from gateway.status import get_process_start_time, _pid_exists
+
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM executions WHERE status IN ('claimed','running')").fetchall()
-    except sqlite3.Error as exc:
-        raise RuntimeError(f"cannot inspect cron owners in {path}: {exc}") from exc
+        rows = _cron_owner_rows(home)
+    except (sqlite3.Error, OSError) as exc:
+        raise RuntimeError(f"cannot inspect cron owners in {home}: {exc}") from exc
     for raw in rows:
         row = dict(raw)
         pid = row["pid"]
