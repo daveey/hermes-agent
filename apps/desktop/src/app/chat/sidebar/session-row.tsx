@@ -26,6 +26,8 @@ import { handoffOriginSource, sessionSourceLabel } from '@/lib/session-source'
 import { coarseElapsed } from '@/lib/time'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
+import { sessionGatewayId } from '@/store/gateway-visibility'
 import { $sidebarRowMeta } from '@/store/layout'
 import { normalizeProfileKey } from '@/store/profile'
 import { $projects } from '@/store/projects'
@@ -52,11 +54,15 @@ import {
   SidebarRowLeadGlyph,
   SidebarRowShell
 } from './chrome'
+import { GatewayDeviceIcon } from './gateway-device-icon'
 import { shellOwnsPress } from './reorderable-list'
 import { SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
+import { useFlatRowCardMarks } from './session-row-card-squares'
+import { SessionRowCardTimers } from './session-row-card-timers'
 import { sessionRowDetails } from './session-row-details'
 import { resolveSessionRowClick } from './session-row-gesture'
 import { SessionRowSlot } from './session-row-slots'
+import { resolveSessionStripe, SessionRowStatusStripe } from './session-row-stripe'
 import { useProfilePrewarm } from './use-profile-prewarm'
 
 interface SidebarSessionRowProps extends React.ComponentProps<'div'> {
@@ -125,6 +131,89 @@ function formatAge(seconds: number, r: Translations['sidebar']['row']): string {
 
   // Under a minute reads as "now" — the sidebar never shows a seconds tick.
   return unit === 'second' ? r.ageNow : `${value}${r[AGE_KEY[unit]]}`
+}
+
+function useRowStatusAndMarks(session: SessionInfo, card: boolean) {
+  const gatewayRegistry = useStore($connectionsRegistry)
+  const gatewayId = sessionGatewayId(session, gatewayRegistry)
+
+  const gatewayIcon =
+    (gatewayRegistry?.connections.length ?? 0) > 1 ? (
+      <GatewayDeviceIcon className="ml-1 align-[-2px]" gatewayId={gatewayId} />
+    ) : null
+
+  const { outcomePainted, statusStripe } = resolveSessionStripe(session, !session.archived)
+  const flatMarks = useFlatRowCardMarks(session, 0, gatewayIcon, statusStripe)
+
+  const trailingMarks = card ? (
+    <>
+      <SessionRowCardTimers session={session} />
+      {gatewayIcon}
+    </>
+  ) : (
+    flatMarks
+  )
+
+  return {
+    flatMarks: card ? null : flatMarks,
+    outcomePainted,
+    statusStripe,
+    stripeAttr: statusStripe ?? undefined,
+    trailingMarks
+  }
+}
+
+function RowFigures({
+  absoluteAge,
+  age,
+  card,
+  figures,
+  showAge,
+  timestampDate,
+  trailingMarks
+}: {
+  absoluteAge: string
+  age: string
+  card: boolean
+  figures: string[]
+  showAge: boolean
+  timestampDate: Date
+  trailingMarks: React.ReactNode
+}) {
+  const sep = card ? '\u00A0\u00A0' : ' · '
+  const head = (showAge ? figures : figures.slice(0, -1)).join(sep)
+
+  return (
+    <span className="pointer-events-none whitespace-nowrap text-[0.625rem] leading-none text-(--ui-text-tertiary)">
+      {head}
+      <span className={cn('inline-block text-right', TAIL_HIDES)}>
+        {head && sep}
+        {showAge ? (
+          <Tip label={absoluteAge} side="top">
+            <time
+              aria-label={`${age}, ${absoluteAge}`}
+              className="pointer-events-auto"
+              dateTime={timestampDate.toISOString()}
+            >
+              {age}
+            </time>
+          </Tip>
+        ) : (
+          figures.at(-1)
+        )}
+        {trailingMarks}
+      </span>
+    </span>
+  )
+}
+
+function maybePushFlatMarks(
+  trailing: { key: string; node: React.ReactNode }[],
+  flatMarks: React.ReactNode
+): void {
+  if (flatMarks) {
+    trailing.push({ key: 'gateway', node: flatMarks })
+  }
 }
 
 function SidebarSessionRowImpl({
@@ -214,39 +303,25 @@ function SidebarSessionRowImpl({
   }
 
   const showAge = pinnedAge || card
+  const { flatMarks, outcomePainted, statusStripe, stripeAttr, trailingMarks } = useRowStatusAndMarks(session, card)
 
   if (figures.length || showAge) {
-    // The card's meta lines separate by spacing alone, so its header figures
-    // match (non-breaking pair — plain spaces collapse to one); the one-line
-    // row keeps the interpunct between joined figures.
-    const sep = card ? '\u00A0\u00A0' : ' · '
-    const head = (showAge ? figures : figures.slice(0, -1)).join(sep)
-
     trailing.push({
       key: 'figures',
       node: (
-        <span className="pointer-events-none whitespace-nowrap text-[0.625rem] leading-none text-(--ui-text-tertiary)">
-          {head}
-          {/* The figures own their tail: the separator goes with it. */}
-          <span className={cn('inline-block text-right', TAIL_HIDES)}>
-            {head && sep}
-            {showAge ? (
-              <Tip label={absoluteAge} side="top">
-                <time
-                  aria-label={`${age}, ${absoluteAge}`}
-                  className="pointer-events-auto"
-                  dateTime={timestampDate.toISOString()}
-                >
-                  {age}
-                </time>
-              </Tip>
-            ) : (
-              figures.at(-1)
-            )}
-          </span>
-        </span>
+        <RowFigures
+          absoluteAge={absoluteAge}
+          age={age}
+          card={card}
+          figures={figures}
+          showAge={showAge}
+          timestampDate={timestampDate}
+          trailingMarks={trailingMarks}
+        />
       )
     })
+  } else {
+    maybePushFlatMarks(trailing, flatMarks)
   }
 
   // A chip that ends the slot hides whole; the figures handle their own tail.
@@ -393,6 +468,8 @@ function SidebarSessionRowImpl({
           className
         )}
         data-glass-opaque={dragging ? '' : undefined}
+        data-sidebar-session-id={session.id}
+        data-sidebar-stripe={stripeAttr}
         data-working={liveTurn ? 'true' : undefined}
         // The row runs BOTH drags off one press, and each declines outside its
         // own region — so no timing/arbitration rule is needed and neither can
@@ -433,6 +510,7 @@ function SidebarSessionRowImpl({
         {...rest}
       >
         {showsRunningArc(dotState) && <span aria-hidden="true" className="arc-border arc-row" />}
+        <SessionRowStatusStripe outcomePainted={outcomePainted} session={session} statusStripe={statusStripe} />
         {/* #38072 finding 3: the row's body is a DIV, not a button — the
             reorder grabber (dnd-kit role="button" + tabIndex, kept for
             keyboard reorder, #83617) and the ⋯ trigger must be SIBLINGS of

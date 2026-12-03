@@ -41,6 +41,7 @@ import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
 import { $gatewaySwitching } from '@/store/gateway-switch'
@@ -83,6 +84,7 @@ import { paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
+import { SessionTabAccent } from './session-tab-accent'
 import { useSessionTileActions } from './session-tile-actions'
 import { tileOwnerRoute } from './session-tile-owner'
 import { reasoningEffortPending, type SessionView, SessionViewProvider } from './session-view'
@@ -937,10 +939,13 @@ function useSessionTabActions({ onClose, onHideTabBar, storedSessionId, tabPaneI
  *  menu. Shared by tile tabs AND the main tab. */
 export function SessionTabMenu({ children, ...target }: SessionTabMenuTarget & { children: React.ReactElement }) {
   const actions = useSessionTabActions(target)
+  const row = useStoreSelector($sessions, list => list.find(s => s.id === target.storedSessionId) ?? null)
 
   return (
     <span className="contents" onContextMenu={event => event.stopPropagation()}>
-      <SessionContextMenu {...actions}>{children}</SessionContextMenu>
+      <SessionTabAccent session={row} storedSessionId={target.storedSessionId}>
+        <SessionContextMenu {...actions}>{children}</SessionContextMenu>
+      </SessionTabAccent>
     </span>
   )
 }

@@ -81,6 +81,16 @@ export const $delegatingSessionIds = computed(
   }
 )
 
+export type SessionStatusStripe =
+  | 'attention'
+  | 'blocked'
+  | 'done'
+  | 'external'
+  | 'external_down'
+  | 'stalled'
+  | 'stuck'
+  | 'waiting'
+
 export type SessionDotState =
   | 'background'
   | 'delegating'
@@ -111,6 +121,7 @@ export type SessionStatusBucket = 'draft' | 'idle' | 'needs-input' | 'unread' | 
 
 export const sessionStatusBucket = (state: SessionDotState = 'idle'): SessionStatusBucket =>
   state === 'stalled' || state === 'background' || state === 'delegating' ? 'working' : state
+
 const STATUS_RANK: Record<SessionStatusBucket, number> = {
   'needs-input': 0,
   working: 1,

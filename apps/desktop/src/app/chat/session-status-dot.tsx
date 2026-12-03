@@ -1,11 +1,15 @@
 import { useStore } from '@nanostores/react'
 
 import { type Translations, useI18n } from '@/i18n'
+import { enSessionRowStatus } from '@/i18n/en_session_row_status'
+import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { $sessionColorById, sessionColorFor } from '@/store/session-color'
 import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-state'
 import type { SessionInfo } from '@/types/hermes'
+
+import { resolveSessionStripe } from './sidebar/session-row-stripe'
 
 // A pure lookup table: each state maps to its className, aria-label, and title.
 // No priority resolution here — $sessionDotStateById already picked one.
@@ -130,6 +134,34 @@ export interface SessionStatusDotProps {
  * An idle session shows its project color; the active states own the dot with
  * their semantic color so an attention cue is never masked by the tint.
  */
+function stripeDotLabel(
+  stripe: NonNullable<ReturnType<typeof resolveSessionStripe>['statusStripe']>,
+  running: boolean,
+  reason: null | string | undefined
+): string {
+  switch (stripe) {
+    case 'done':
+      return enSessionRowStatus.outcomeDone
+
+    case 'stuck':
+
+    case 'external_down':
+      return enSessionRowStatus.outcomeDecision
+
+    case 'blocked':
+      return enSessionRowStatus.outcomeMuted
+
+    case 'waiting':
+      return running ? enSessionRowStatus.outcomeRunning : enSessionRowStatus.outcomeWaiting
+
+    case 'external':
+      return enSessionRowStatus.outcomeWaiting
+
+    default:
+      return enSessionRowStatus.outcomeUnresolved(reason ?? null)
+  }
+}
+
 export function SessionStatusDot({ storedSessionId, session, branchStem, className }: SessionStatusDotProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
@@ -146,6 +178,12 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
   )
 
   const variant = DOT_VARIANTS[dotState]
+  const stripe = session ? resolveSessionStripe(session, !session.archived).statusStripe : null
+  const stripeRunning = stripe === 'waiting' && session?.outcome?.status?.kind === 'running'
+
+  const stripeLabel = stripe
+    ? (variant.ariaLabel?.(r) ?? stripeDotLabel(stripe, stripeRunning, session?.outcome?.reason))
+    : undefined
 
   return (
     <span className={cn('flex items-center gap-0.5', className)}>
@@ -154,7 +192,24 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
           {branchStem}
         </span>
       ) : null}
-      {dotState === 'idle' ? (
+      {stripe ? (
+        <span
+          aria-label={stripeLabel}
+          className={cn(
+            DOT_BASE,
+            stripe === 'done'
+              ? 'bg-(--ui-success)'
+              : stripeRunning
+                ? 'bg-(--ui-accent)'
+                : 'bg-(--session-status-color)',
+            sessionStatusStripeColor(stripe)
+          )}
+          data-session-status-dot={stripe}
+          role="status"
+          style={stripe === 'external' ? { backgroundColor: '#38bdf8' } : undefined}
+          title={variant.title?.(r) ?? stripeLabel}
+        />
+      ) : dotState === 'idle' ? (
         // Rendered even with no color to paint: an empty dot of the same size
         // keeps every row's title on one left edge, so a session finishing
         // can't shift the list under the pointer.

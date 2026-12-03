@@ -2,6 +2,7 @@ import type { ConnectionRequestPayload, FreeTierChallengePayload, ToolLabel } fr
 
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { ApprovalKindFields } from '@/types/hermes-approval'
+import type { SessionActivityFields } from '@/types/hermes-session-activity'
 
 export type StoredToolCallLabels = Record<string, ToolLabel[]>
 
@@ -606,7 +607,7 @@ export interface SessionCreateResponse {
   stored_session_id?: string
 }
 
-export interface SessionInfo {
+export interface SessionInfo extends SessionActivityFields {
   archived?: boolean
   cwd?: null | string
   /** Git branch checked out in {@link cwd} when the session started/resumed.

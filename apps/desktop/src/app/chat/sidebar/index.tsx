@@ -192,6 +192,7 @@ import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
 import { useEnteredProjectSessions } from './use-entered-project-sessions'
+import { usePluginSessionFilters } from './use-plugin-session-filters'
 import { useServerSessionSearch } from './use-server-session-search'
 
 export { searchResultToSession, stripFtsMarkers } from './search-result-to-session'
@@ -564,15 +565,11 @@ export function ChatSidebar({
     ]
   )
 
-  const filtersNarrow =
-    statusFilter.length > 0 ||
-    projectFilter.length > 0 ||
-    prFilter.length > 0 ||
-    (showAllProfiles && profileFilter.length > 0)
+  const coreFiltersNarrow =
+    statusFilter.length > 0 || projectFilter.length > 0 || prFilter.length > 0 || (showAllProfiles && profileFilter.length > 0)
 
-  const visibleSessions = useMemo(
-    () => (filtersNarrow ? scopedSessions.filter(sessionMatchesFilters) : scopedSessions),
-    [scopedSessions, filtersNarrow, sessionMatchesFilters]
+  const { filtersNarrow, sessionMatchesFilters: activeSessionMatchesFilters, visibleSessions } = usePluginSessionFilters(
+    scopedSessions, sessionMatchesFilters, coreFiltersNarrow
   )
 
   // Recents by activity (last_active || started_at). User send stamps
@@ -650,8 +647,8 @@ export function ChatSidebar({
   // What the project tree drops: pins, synthetic kanban owners, and filtered-out rows.
   const isHiddenFromProjects = useCallback(
     (session: SessionInfo) =>
-      ownerChatPolicy.hiddenFromProjects(session, isPinnedSession, filtersNarrow, sessionMatchesFilters),
-    [isPinnedSession, filtersNarrow, sessionMatchesFilters]
+      ownerChatPolicy.hiddenFromProjects(session, isPinnedSession, filtersNarrow, activeSessionMatchesFilters),
+    [isPinnedSession, filtersNarrow, activeSessionMatchesFilters]
   )
 
   const { searchPending, serverMatches } = useServerSessionSearch(trimmedQuery, searchScope)

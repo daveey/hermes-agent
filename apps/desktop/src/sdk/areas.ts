@@ -3,6 +3,12 @@
 // lives in core but has no other public door.
 
 export const PANES_AREA = 'panes'
+/** Full-window strip between the native titlebar band and workspace tabs. */
+export const TOP_STRIP_AREA = 'shell.topStrip'
+/** Persistent strip inside the workspace zone, below its header and above the active chat/page. */
+export const MAIN_PANE_TOP_AREA = 'workspace.mainTop'
+/** Right end of the tab strip of the zone showing the Sessions pane (beside Sessions / Bots). */
+export const SESSIONS_TAB_STRIP_AREA = 'sessions.tabStrip'
 export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' } as const
 /** Titlebar slots are PERMANENT mount points: a component registered here
  *  stays mounted across chat ↔ page navigation, so `useEffect` setup/cleanup

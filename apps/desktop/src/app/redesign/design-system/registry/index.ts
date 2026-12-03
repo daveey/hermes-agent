@@ -26,6 +26,7 @@ export const GALLERY: readonly GalleryEntry[] = [
 
 /** `components/ui/` files (by stem) the page does not render, and why. */
 export const NOT_SHOWN: Readonly<Record<string, string>> = {
+  'card-count-squares': 'Numbered Kanban status-count squares rendered inside sidebar session rows and plugin lanes strips.',
   'card-stack': 'Stacks, swipes and promotes a live queue of pending approvals; it needs that queue.',
   command:
     'The list behind ⌘K and the searchable pickers. It scrolls its selected row into view as it mounts, which would move this page; press ⌘K to see it.',

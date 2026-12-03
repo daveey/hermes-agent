@@ -107,8 +107,10 @@ import {
 import { CompactTabPicker } from './compact-tab-picker'
 import { startPaneDrag } from './drag-session'
 import { KeepAlivePaneSlot, useStablePaneHosts } from './keep-alive-panes'
+import { MainPaneTop } from './main-pane-top'
 import { PaneBody } from './pane-body'
 import { usePanelTitlebar } from './panel-titlebar'
+import { SessionsTabStripSlot } from './sessions-tab-strip'
 import { useActiveTabVisible } from './tab-strip-scroll'
 import { paneChrome } from './track-model'
 import { useZoneFrameAttrs, zoneFrameStyle } from './zone-frame'
@@ -429,6 +431,7 @@ function PortalWcoSpacer() {
 
   return width > 0 ? <div aria-hidden="true" className="shrink-0" style={{ width }} /> : null
 }
+
 function ClassicTitlebarTrailing({
   headerVisible,
   tabsInTitlebar,
@@ -456,6 +459,7 @@ function ClassicTitlebarTrailing({
     </>
   )
 }
+
 function orderPinnedFirst(shown: string[], pinFirstPaneId?: string): string[] {
   return pinFirstPaneId && shown.includes(pinFirstPaneId)
     ? [pinFirstPaneId, ...shown.filter(id => id !== pinFirstPaneId)]
@@ -481,6 +485,7 @@ function tabPinnedFlag(pinned: boolean): true | undefined {
 function canShowNewTab(newTab: unknown, hideNewTab?: boolean): boolean {
   return Boolean(newTab) && !hideNewTab
 }
+
 function beginOrTapTabDrag(params: {
   chrome: ReturnType<typeof paneChrome>
   e: ReactPointerEvent<HTMLDivElement>
@@ -502,6 +507,48 @@ function beginOrTapTabDrag(params: {
   if (!chrome.tabDrag?.(e, onTap)) {
     startPaneDrag(paneId, e, onTap, strip ? { groupId, strip } : undefined, title)
   }
+}
+
+export function TreeGroupStripTrailing({
+  groupId,
+  minimizable,
+  minimizeLabel,
+  minimized,
+  onToggleCollapse,
+  restoreLabel,
+  shown,
+  stripRef,
+  stripTrailing
+}: {
+  groupId: string
+  minimizable: boolean
+  minimizeLabel: string
+  minimized?: boolean
+  onToggleCollapse: () => void
+  restoreLabel: string
+  shown: readonly string[]
+  stripRef: React.RefObject<HTMLDivElement | null>
+  stripTrailing: React.ReactNode
+}) {
+  return (
+    <>
+      <SessionsTabStripSlot minimized={minimized} panes={shown} />
+      {stripTrailing}
+      {minimizable && (
+        <button
+          aria-label={minimized ? restoreLabel : minimizeLabel}
+          className="mx-1 grid size-5 shrink-0 place-items-center self-center [-webkit-app-region:no-drag] rounded-md text-(--ui-text-tertiary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground focus-visible:opacity-100 group-hover/pane-header:opacity-100"
+          data-slot="zone-minimize"
+          onClick={onToggleCollapse}
+          onPointerDown={e => e.stopPropagation()}
+          type="button"
+        >
+          <Codicon name={minimized ? 'chevron-up' : 'chevron-down'} size="0.75rem" />
+        </button>
+      )}
+      <StripDropCaret groupId={groupId} stripRef={stripRef} />
+    </>
+  )
 }
 
 export function TreeGroup({
@@ -673,6 +720,7 @@ export function TreeGroup({
       paneFor,
       shown
     })
+
   const orderedShown = orderPinnedFirst(shown, pinFirstPaneId)
   // empty column, so the minimized form is a narrow vertical rail instead
   // (tabs reading top-to-bottom). In a column (stacked zones) the horizontal
@@ -686,6 +734,7 @@ export function TreeGroup({
   // chat bar) is the top of the chat column and exists even when the user hides the tab strip.
   const headerVisible =
     !isEmpty && !verticalCollapse && (Boolean(node.minimized) || conversationBar || stripVisible || Boolean(pageHeader))
+
   const topHeaderHeight = computeTopHeaderHeight({ headerVisible, portal, tabStripHeight, tabsBelowControls, titlebarHeight })
   const showNewTab = canShowNewTab(newTab, hideNewTab)
   // left both the new tab and the button that made it out of view.
@@ -884,22 +933,17 @@ export function TreeGroup({
                 style={{ cursor: 'grab', WebkitAppRegion: dragging ? 'no-drag' : undefined } as CSSProperties}
                 titlebar={tabsInTitlebar}
                 trailing={
-                  <>
-                    {stripTrailing}
-                    {minimizable && (
-                      <button
-                        aria-label={node.minimized ? t.zones.restore : minimizeLabel}
-                        className="mx-1 grid size-5 shrink-0 place-items-center self-center [-webkit-app-region:no-drag] rounded-md text-(--ui-text-tertiary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground focus-visible:opacity-100 group-hover/pane-header:opacity-100"
-                        data-slot="zone-minimize"
-                        onClick={toggleCollapse}
-                        onPointerDown={e => e.stopPropagation()}
-                        type="button"
-                      >
-                        <Codicon name={node.minimized ? 'chevron-up' : 'chevron-down'} size="0.75rem" />
-                      </button>
-                    )}
-                    <StripDropCaret groupId={node.id} stripRef={stripRef} />
-                  </>
+                  <TreeGroupStripTrailing
+                    groupId={node.id}
+                    minimizable={minimizable}
+                    minimized={node.minimized}
+                    minimizeLabel={minimizeLabel}
+                    onToggleCollapse={toggleCollapse}
+                    restoreLabel={t.zones.restore}
+                    shown={shown}
+                    stripRef={stripRef}
+                    stripTrailing={stripTrailing}
+                  />
                 }
               >
                 {orderedShown.map((paneId, index) => {
@@ -1061,6 +1105,7 @@ export function TreeGroup({
 
       {/* Default mode: one floating control over the stage's top-end corner, no bar. */}
       {!conversationBar && conversationHeader}
+      <MainPaneTop minimized={node.minimized} panes={shown} />
 
       {/* Body: the zone's pane content — the active pane and bounded hot-hidden
           cache stay mounted in absolute layers; parked panes are unmounted.

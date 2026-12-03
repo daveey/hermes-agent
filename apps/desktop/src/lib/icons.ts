@@ -45,6 +45,7 @@ import {
   IconDeviceDesktop,
   IconDeviceDesktopAnalytics,
   IconDeviceFloppy,
+  IconDeviceLaptop,
   IconDots,
   IconDotsVertical,
   IconDownload,
@@ -203,6 +204,7 @@ export const ImageIcon = shellIcon(IconPhoto, 'ImageIcon')
 export const Info = shellIcon(IconInfoCircle, 'Info')
 export const Keyboard = shellIcon(IconKeyboard, 'Keyboard')
 export const KeyRound = shellIcon(IconKey, 'KeyRound')
+export const Laptop = IconDeviceLaptop
 export const Layers3 = shellIcon(IconLayersIntersect2, 'Layers3')
 export const LayoutDashboard = shellIcon(IconLayoutDashboard, 'LayoutDashboard')
 export const Link = shellIcon(IconLink, 'Link')

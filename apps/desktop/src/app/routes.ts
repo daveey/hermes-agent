@@ -139,6 +139,7 @@ function isContributedPath(pathname: string): boolean {
 
 export const SIDEBAR_NAV_AREA = 'sidebar.nav'
 export const SIDEBAR_SECTIONS_AREA = 'sidebar.sections'
+export const SIDEBAR_SECTIONS_TOP_AREA = 'sidebar.sections.top'
 
 /** Payload of a `sidebar.nav` data contribution. */
 export interface SidebarNavContribution {
