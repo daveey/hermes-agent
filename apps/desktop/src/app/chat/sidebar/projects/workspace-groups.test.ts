@@ -1456,6 +1456,36 @@ describe('excludeProjectSessions', () => {
 
     expect(overlaid.repos[0].groups.map(g => g.id)).toEqual(['wt'])
   })
+
+  it('evicts a snapshot row from an entered project as soon as authoritativeOwners moves it elsewhere', () => {
+    const moved = makeCwdSession('/www/app', { id: 'moved-row' })
+    const kept = makeCwdSession('/www/app', { id: 'kept-row' })
+
+    const enteredProjectA = projectNode({
+      id: 'p_a',
+      path: '/www/app',
+      repos: [
+        {
+          id: '/www/app',
+          label: 'app',
+          path: '/www/app',
+          sessionCount: 2,
+          groups: [lane({ id: '/www/app::branch::main', isMain: true, label: 'main', path: '/www/app', sessions: [moved, kept] })]
+        }
+      ],
+      sessionCount: 2
+    })
+
+    const owners = new Map([
+      ['moved-row', 'p_b'],
+      ['kept-row', 'p_a']
+    ])
+
+    const overlaid = overlayLiveLanes(enteredProjectA, [kept], new Set(), owners)
+
+    expect(overlaid.sessionCount).toBe(1)
+    expect(overlaid.repos[0].groups[0].sessions.map(s => s.id)).toEqual(['kept-row'])
+  })
 })
 
 describe('project filter row rule (#97762)', () => {

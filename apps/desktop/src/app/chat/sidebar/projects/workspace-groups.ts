@@ -700,7 +700,8 @@ const NO_REMOVED: ReadonlySet<string> = new Set()
 export function overlayRepoLanes(
   repo: SidebarWorkspaceTree,
   live: SessionInfo[],
-  removed: ReadonlySet<string> = NO_REMOVED
+  removed: ReadonlySet<string> = NO_REMOVED,
+  isEvicted?: (session: SessionInfo) => boolean
 ): SidebarWorkspaceTree {
   const repoRootKey = pathKey(repo.path)
   let changed = false
@@ -708,14 +709,15 @@ export function overlayRepoLanes(
   // structure (a `git worktree list` lane, or one whose sessions are pinned
   // away). The prune below is only allowed to drop lanes IT emptied.
   const emptyOnInput = new Set(repo.groups.filter(g => !g.sessions.length).map(g => g.id))
+  const evicted = (session: SessionInfo): boolean => removed.has(session.id) || Boolean(isEvicted?.(session))
 
-  // Snapshot lanes minus anything the user just deleted/archived.
+  // Snapshot lanes minus anything the user just deleted/archived or moved to another project.
   const lanes = repo.groups.map(g => {
-    if (!removed.size) {
+    if (!removed.size && !isEvicted) {
       return { ...g, sessions: [...g.sessions] }
     }
 
-    const kept = g.sessions.filter(s => !removed.has(s.id))
+    const kept = g.sessions.filter(s => !evicted(s))
 
     changed ||= kept.length !== g.sessions.length
 
@@ -725,7 +727,7 @@ export function overlayRepoLanes(
   for (const session of live) {
     const sessionPath = livePathForRepo(repo.path ?? '', session)
 
-    if (removed.has(session.id) || !sessionPath) {
+    if (evicted(session) || !sessionPath) {
       continue
     }
 
@@ -941,14 +943,16 @@ export function overlayLiveLanes(
 
   let changed = false
 
-  const projectLive = live.filter(session => {
+  const ownedElsewhere = (session: SessionInfo): boolean => {
     const owner = ownerOf(authoritativeOwners, session)
 
-    return !owner || owner === project.id
-  })
+    return Boolean(owner) && owner !== project.id
+  }
+
+  const projectLive = live.filter(session => !ownedElsewhere(session))
 
   const repos = project.repos.map(repo => {
-    const next = overlayRepoLanes(repo, projectLive, removed)
+    const next = overlayRepoLanes(repo, projectLive, removed, ownedElsewhere)
 
     changed ||= next !== repo
 

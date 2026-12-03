@@ -10,6 +10,7 @@ import { deferred } from '@/test/deferred'
 import type { ProjectInfo } from '@/types/hermes'
 
 import { $projectScope, ALL_PROJECTS, exitProjectScope } from './project-scope'
+import { resetPendingSessionMoves } from './project-session-move'
 import {
   $activeProjectId,
   $projects,
@@ -1298,6 +1299,380 @@ describe('tombstone pruning', () => {
   })
 })
 
+describe('moveSessionToProject optimistic updates', () => {
+  beforeEach(() => {
+    resetPendingSessionMoves()
+  })
+
+  const makeSession = (id: string, cwd: string, overrides: Record<string, unknown> = {}) => ({
+    cwd,
+    git_branch: 'main',
+    git_repo_root: cwd,
+    id,
+    last_active: 200,
+    started_at: 100,
+    title: `Chat ${id}`,
+    ...overrides
+  })
+
+  const makeTree = (sessionA = makeSession('sess-move', '/proj/a')): SidebarProjectTree[] => [
+    {
+      id: 'p_a',
+      label: 'Project A',
+      lastActive: 200,
+      path: '/proj/a',
+      previewSessions: [sessionA as never],
+      repos: [
+        {
+          groups: [
+            {
+              id: '/proj/a::branch::main',
+              isMain: true,
+              label: 'main',
+              path: '/proj/a',
+              sessions: [sessionA as never]
+            }
+          ],
+          id: '/proj/a',
+          label: 'a',
+          path: '/proj/a',
+          sessionCount: 1
+        }
+      ],
+      sessionCount: 1,
+      sessionIds: ['sess-move']
+    },
+    {
+      id: 'p_b',
+      label: 'Project B',
+      lastActive: 50,
+      path: '/proj/b',
+      previewSessions: [],
+      repos: [
+        {
+          groups: [],
+          id: '/proj/b',
+          label: 'b',
+          path: '/proj/b',
+          sessionCount: 0
+        }
+      ],
+      sessionCount: 0,
+      sessionIds: []
+    },
+    {
+      id: 'p_c',
+      label: 'Project C',
+      lastActive: 10,
+      path: '/proj/c',
+      previewSessions: [],
+      repos: [
+        {
+          groups: [],
+          id: '/proj/c',
+          label: 'c',
+          path: '/proj/c',
+          sessionCount: 0
+        }
+      ],
+      sessionCount: 0,
+      sessionIds: []
+    }
+  ]
+
+  it('moves the session in $sessions and $projectTree synchronously before the RPC resolves', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a')
+    const initialTree = makeTree(sessionA)
+    const untouchedC = initialTree[2]
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const moveRpc = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        return moveRpc.promise
+      }
+
+      if (method === 'projects.tree') {
+        return Promise.resolve({
+          active_id: null,
+          projects: [
+            { ...initialTree[0], previewSessions: [], repos: [], sessionCount: 0, sessionIds: [] },
+            {
+              ...initialTree[1],
+              lastActive: 200,
+              previewSessions: [{ ...sessionA, cwd: '/proj/b', git_branch: 'dev', git_repo_root: '/proj/b' }],
+              sessionCount: 1,
+              sessionIds: ['sess-move']
+            },
+            untouchedC
+          ],
+          scoped_session_ids: ['sess-move']
+        })
+      }
+
+      return Promise.resolve({})
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    const movePromise = moveSessionToProject('sess-move', 'p_b')
+
+    // Frame 0: before the RPC resolves, both $sessions and $projectTree already reflect Project B.
+    expect($sessions.get()[0]?.cwd).toBe('/proj/b')
+    expect($sessions.get()[0]?.git_branch).toBeNull()
+    expect($sessions.get()[0]?.git_repo_root).toBeNull()
+
+    const optimisticTree = $projectTree.get()
+    expect(optimisticTree[0].sessionCount).toBe(0)
+    expect(optimisticTree[0].sessionIds).toEqual([])
+    expect(optimisticTree[0].previewSessions).toEqual([])
+    expect(optimisticTree[1].sessionCount).toBe(1)
+    expect(optimisticTree[1].sessionIds).toEqual(['sess-move'])
+    expect(optimisticTree[1].previewSessions?.map(s => s.id)).toEqual(['sess-move'])
+    expect(optimisticTree[1].lastActive).toBe(200)
+    expect(optimisticTree[2]).toBe(untouchedC)
+
+    // Backend confirms with resolved branch/repo root.
+    moveRpc.resolve({ branch: 'dev', cwd: '/proj/b', git_repo_root: '/proj/b' })
+    await movePromise
+
+    expect($sessions.get()[0]?.git_branch).toBe('dev')
+    expect($sessions.get()[0]?.git_repo_root).toBe('/proj/b')
+    await waitFor(() => expect(request).toHaveBeenCalledWith('projects.tree', expect.anything()))
+  })
+
+  it('keeps the optimistic move across a stale in-flight projects.tree response until confirmed', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a')
+    const initialTree = makeTree(sessionA)
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const moveRpc = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    let treeCalls = 0
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        return moveRpc.promise
+      }
+
+      if (method === 'projects.tree') {
+        treeCalls += 1
+
+        if (treeCalls === 1) {
+          // Stale snapshot from before the move committed on the backend.
+          return Promise.resolve({ active_id: null, projects: initialTree, scoped_session_ids: ['sess-move'] })
+        }
+
+        // Authoritative post-move snapshot.
+        return Promise.resolve({
+          active_id: null,
+          projects: [
+            { ...initialTree[0], previewSessions: [], repos: [], sessionCount: 0, sessionIds: [] },
+            {
+              ...initialTree[1],
+              lastActive: 200,
+              previewSessions: [{ ...sessionA, cwd: '/proj/b' }],
+              sessionCount: 1,
+              sessionIds: ['sess-move']
+            },
+            initialTree[2]
+          ],
+          scoped_session_ids: ['sess-move']
+        })
+      }
+
+      return Promise.resolve({})
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    const movePromise = moveSessionToProject('sess-move', 'p_b')
+
+    // Stale tree arrives while the move RPC is still in flight — must NOT snap back to p_a.
+    await refreshProjectTree()
+    expect($projectTree.get()[0].sessionIds).toEqual([])
+    expect($projectTree.get()[1].sessionIds).toEqual(['sess-move'])
+
+    moveRpc.resolve({ branch: 'main', cwd: '/proj/b', git_repo_root: '/proj/b' })
+    await movePromise
+    await waitFor(() => expect(treeCalls).toBe(2))
+    expect($projectTree.get()[1].sessionIds).toEqual(['sess-move'])
+  })
+
+  it('rolls back $sessions and $projectTree when session.workspace.move fails', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a')
+    const initialTree = makeTree(sessionA)
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const moveRpc = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        return moveRpc.promise
+      }
+
+      return Promise.resolve({ active_id: null, projects: initialTree, scoped_session_ids: ['sess-move'] })
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    const movePromise = moveSessionToProject('sess-move', 'p_b')
+    expect($projectTree.get()[1].sessionIds).toEqual(['sess-move'])
+
+    moveRpc.reject({ data: { reason: 'session_busy' } })
+    await expect(movePromise).rejects.toThrow('sidebar.projects.moveBusy')
+
+    expect($sessions.get()[0]?.cwd).toBe('/proj/a')
+    expect($sessions.get()[0]?.git_branch).toBe('main')
+    expect($projectTree.get()[0].sessionIds).toEqual(['sess-move'])
+    expect($projectTree.get()[1].sessionIds).toEqual([])
+  })
+
+  it('does not let an earlier failed move clobber a newer move for the same session', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a')
+    const initialTree = makeTree(sessionA)
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const move1 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    const move2 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    let moveCalls = 0
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        moveCalls += 1
+
+        return moveCalls === 1 ? move1.promise : move2.promise
+      }
+
+      return Promise.resolve({
+        active_id: null,
+        projects: [
+          { ...initialTree[0], previewSessions: [], repos: [], sessionCount: 0, sessionIds: [] },
+          initialTree[1],
+          {
+            ...initialTree[2],
+            lastActive: 200,
+            previewSessions: [{ ...sessionA, cwd: '/proj/c' }],
+            sessionCount: 1,
+            sessionIds: ['sess-move']
+          }
+        ],
+        scoped_session_ids: ['sess-move']
+      })
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    const p1 = moveSessionToProject('sess-move', 'p_b')
+    const p2 = moveSessionToProject('sess-move', 'p_c')
+
+    expect($projectTree.get()[2].sessionIds).toEqual(['sess-move'])
+
+    move1.reject(new Error('stale move failed'))
+    await expect(p1).rejects.toThrow('stale move failed')
+
+    // Move 2 (to p_c) remains intact.
+    expect($sessions.get()[0]?.cwd).toBe('/proj/c')
+    expect($projectTree.get()[2].sessionIds).toEqual(['sess-move'])
+
+    move2.resolve({ branch: 'main', cwd: '/proj/c', git_repo_root: '/proj/c' })
+    await p2
+    expect($sessions.get()[0]?.cwd).toBe('/proj/c')
+  })
+
+  it('prunes a settled move after a post-confirm refresh so a deleted session is never resurrected', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a')
+    const initialTree = makeTree(sessionA)
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const emptyTree = initialTree.map(node => ({ ...node, previewSessions: [], repos: [], sessionCount: 0, sessionIds: [] }))
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        return Promise.resolve({ branch: 'main', cwd: '/proj/b', git_repo_root: '/proj/b' })
+      }
+
+      // Post-confirm refresh where the session has since been deleted/archived.
+      return Promise.resolve({ active_id: null, projects: emptyTree, scoped_session_ids: [] })
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    await moveSessionToProject('sess-move', 'p_b')
+
+    await waitFor(() => expect($projectTree.get()[1].sessionIds).toEqual([]))
+    // A subsequent refresh also keeps it absent (pending move was pruned, not leaked).
+    await refreshProjectTree()
+    expect($projectTree.get()[1].sessionIds).toEqual([])
+  })
+
+  it('rolls back all the way to Project A when rapid A -> B -> C moves both fail, and ignores rollback after profile switch', async () => {
+    const sessionA = makeSession('sess-move', '/proj/a', { _lineage_root_id: 'sess-root' })
+    const initialTree = makeTree(sessionA)
+    $sessions.set([sessionA as never])
+    $projectTree.set(initialTree)
+
+    const move1 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    const move2 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    let moveCalls = 0
+
+    const request = vi.fn((method: string) => {
+      if (method === 'session.workspace.move') {
+        moveCalls += 1
+
+        return moveCalls === 1 ? move1.promise : move2.promise
+      }
+
+      return Promise.resolve({ active_id: null, projects: initialTree, scoped_session_ids: ['sess-move'] })
+    })
+
+    activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
+    gatewayAtom.set({ connectionState: 'open', request } as never)
+
+    // Move 1 uses lineage root id; Move 2 uses tip id of the same conversation.
+    const p1 = moveSessionToProject('sess-root', 'p_b')
+    const p2 = moveSessionToProject('sess-move', 'p_c')
+
+    move1.reject({ data: { reason: 'session_busy' } })
+    await expect(p1).rejects.toThrow('sidebar.projects.moveBusy')
+    // Move 1 was superseded by Move 2 even across lineage ids.
+    expect($projectTree.get()[2].sessionIds).toEqual(['sess-move'])
+
+    move2.reject({ data: { reason: 'session_busy' } })
+    await expect(p2).rejects.toThrow('sidebar.projects.moveBusy')
+    // Double failure rolls all the way back to Project A (not intermediate Project B).
+    expect($sessions.get()[0]?.cwd).toBe('/proj/a')
+    expect($sessions.get()[0]?.git_branch).toBe('main')
+    expect($projectTree.get()[0].sessionIds).toEqual(['sess-move'])
+    expect($projectTree.get()[1].sessionIds).toEqual([])
+    expect($projectTree.get()[2].sessionIds).toEqual([])
+
+    // Profile switch guard: a failed move from profile A must not overwrite profile B's tree.
+    const move3 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
+    request.mockImplementation((method: string) =>
+      method === 'session.workspace.move' ? move3.promise : Promise.resolve({ active_id: null, projects: [], scoped_session_ids: [] })
+    )
+    const p3 = moveSessionToProject('sess-move', 'p_b')
+    $activeGatewayProfile.set('other-profile')
+    const otherTree = [{ id: 'p_other', label: 'Other', path: '/other', repos: [], sessionCount: 0 }] as never
+    $projectTree.set(otherTree)
+
+    move3.reject(new Error('network lost'))
+    await expect(p3).rejects.toThrow('network lost')
+    expect($projectTree.get()).toBe(otherTree)
+  })
+})
+
 describe('moveSessionToProject keeps the sidebar scope', () => {
   const tree: SidebarProjectTree[] = [
     { id: 'p_src', label: 'Src', path: '/repos/src', repos: [], sessionCount: 1 },
@@ -1317,6 +1692,7 @@ describe('moveSessionToProject keeps the sidebar scope', () => {
     moveHook = null
     moveResponseCwd = '/repos/dest'
     moveError = null
+
     const request = vi.fn(async (method: string) => {
       if (method === 'projects.tree') {
         return { active_id: null, projects: tree, scoped_session_ids: [] }
@@ -1338,6 +1714,7 @@ describe('moveSessionToProject keeps the sidebar scope', () => {
 
       return {}
     })
+
     activeGateway.mockReturnValue({ connectionState: 'open', request } as never)
   })
 

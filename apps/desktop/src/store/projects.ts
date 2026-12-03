@@ -58,6 +58,11 @@ import {
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
+import {
+  applyPendingMovesToProjects,
+  findSessionInProjectTree,
+  startOptimisticSessionMove
+} from './project-session-move'
 
 // First-class, per-profile Projects (named, multi-folder workspaces). State is
 // served by the live gateway's `projects.*` JSON-RPC methods, which wrap the
@@ -77,6 +82,7 @@ let projectTreeConnectionId: null | string = null
 export function getProjectTreeConnectionId(): null | string {
   return projectTreeConnectionId
 }
+
 export const $activeProjectId = atom<null | string>(null)
 
 // The authoritative project -> repo -> lane tree (overview), served by
@@ -546,20 +552,25 @@ function tagProjectSessionConnection(project: SidebarProjectTree, owner: Project
   }
 }
 
-function applyProjectTreePayload(res: ProjectTreePayload, owner: ProjectRowOwner): void {
+function applyProjectTreePayload(res: ProjectTreePayload, owner: ProjectRowOwner, refreshGeneration: number): void {
   const scoped = new Set(res.scoped_session_ids ?? [])
   projectTreeConnectionId = owner.connectionId
+  const tombstones = $removedSessionIds.get()
+
+  const incomingProjects = applyPendingMovesToProjects(
+    (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner)),
+    owner.connectionId,
+    projectProfile(),
+    projectTreePreviewLimit(),
+    refreshGeneration,
+    tombstones
+  )
+
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
-  $projectTree.set(
-    replaceEqualDeep(
-      $projectTree.get(),
-      (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner))
-    )
-  )
+  $projectTree.set(replaceEqualDeep($projectTree.get(), incomingProjects))
   $activeProjectId.set(res.active_id ?? null)
-  const tombstones = $removedSessionIds.get()
 
   if (tombstones.size) {
     // Keep a tombstone while the backend still lists the id (delete pending on
@@ -611,7 +622,7 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       return
     }
 
-    applyProjectTreePayload(res, context)
+    applyProjectTreePayload(res, context, generation)
     markProjectsRpcSuccess()
   } catch (err) {
     if (generation === projectTreeRefreshGeneration && stillOnProjectsContext(context)) {
@@ -666,7 +677,7 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
       return
     }
 
-    applyProjectTreePayload(res, owner)
+    applyProjectTreePayload(res, owner, generation)
     markProjectsRpcSuccess()
   } catch (err) {
     markProjectsRpcFailure(err)
@@ -841,52 +852,130 @@ interface WorkspaceMovePayload {
   git_repo_root?: null | string
 }
 
+function patchSessionWorkspace(
+  sessionId: string,
+  cwd: null | string | undefined,
+  gitBranch: null | string | undefined,
+  gitRepoRoot: null | string | undefined
+): void {
+  setSessions(prev =>
+    prev.map(s =>
+      sessionMatchesStoredId(s, sessionId)
+        ? { ...s, cwd: cwd ?? null, git_branch: gitBranch ?? null, git_repo_root: gitRepoRoot ?? null }
+        : s
+    )
+  )
+}
+
 // Re-home a stored session into another project's root folder — the fix for a
 // chat created in the wrong directory. The backend replaces cwd + git identity
 // (so the tree's grouping follows) and re-anchors any live agent bound to the
-// row; here we mirror the move into the `$sessions` cache so both the flat list
-// and the grouped tree reflect it before the next authoritative refresh.
+// row; here we optimistically update both `$sessions` and `$projectTree` on
+// frame 0 (and guard against stale in-flight `projects.tree` refreshes) so the
+// sidebar moves the row instantly without waiting for the RPC + tree round-trip.
 export async function moveSessionToProject(
   sessionId: string,
   projectId: string,
   profile?: null | string
 ): Promise<void> {
-  const cwd = projectRootCwd($projectTree.get().find(node => node.id === projectId))
+  const previousTree = $projectTree.get()
+  const cwd = projectRootCwd(previousTree.find(node => node.id === projectId))
 
   if (!cwd) {
     throw new Error(translateNow('sidebar.projects.moveNoFolder'))
   }
 
+  const moveConnectionId = projectRowOwner().connectionId
+  const moveGateway = activeGateway()
+  const moveProfile = normalizeProfileKey(profile || $activeGatewayProfile.get())
+
+  const sameMoveContext = (): boolean =>
+    activeGateway() === moveGateway &&
+    activeGatewayConnectionId() === moveConnectionId &&
+    (viewingAllProfiles() || normalizeProfileKey($activeGatewayProfile.get()) === moveProfile)
+
+  const previousSession =
+    $sessions.get().find(s => sessionMatchesStoredId(s, sessionId)) ?? findSessionInProjectTree(previousTree, sessionId)
+
+  const optimisticSession = previousSession
+    ? { ...previousSession, cwd, git_branch: null, git_repo_root: null }
+    : null
+
+  const move = startOptimisticSessionMove(previousTree, {
+    connectionId: moveConnectionId,
+    originalSession: previousSession,
+    previewLimit: projectTreePreviewLimit(),
+    profile: moveProfile,
+    session: optimisticSession,
+    sessionId,
+    targetProjectId: projectId
+  })
+
   // Suppress auto-following the sidebar into the destination project when the
   // backend echoes the move via `session.info` (during or right after the RPC).
   suppressMoveFollow(cwd)
 
-  // The shared owner refuses a move while a turn runs (its frozen policy would change under it).
-  const res = await gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
-    cwd,
-    session_key: sessionId,
-    ...(profile ? { profile } : {})
-  }).catch((err: unknown) => {
-    moveFollowSuppressed.delete(normalizeMoveFollowKey(cwd))
+  patchSessionWorkspace(sessionId, cwd, null, null)
 
-    throw (err as { data?: { reason?: string } })?.data?.reason === 'session_busy'
-      ? new Error(translateNow('sidebar.projects.moveBusy'))
-      : err
-  })
-
-  const moved = res.cwd || cwd
-
-  if (normalizeMoveFollowKey(moved) !== normalizeMoveFollowKey(cwd)) {
-    suppressMoveFollow(moved)
+  if (move.nextTree !== previousTree) {
+    $projectTree.set(move.nextTree)
   }
-  setSessions(prev =>
-    prev.map(s =>
-      sessionMatchesStoredId(s, sessionId)
-        ? { ...s, cwd: moved, git_branch: res.branch ?? null, git_repo_root: res.git_repo_root ?? null }
-        : s
-    )
-  )
-  void refreshProjectTree()
+
+  try {
+    // The shared owner refuses a move while a turn runs (its frozen policy would change under it).
+    const res = await gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
+      cwd,
+      session_key: sessionId,
+      ...(profile ? { profile } : {})
+    }).catch((err: unknown) => {
+      moveFollowSuppressed.delete(normalizeMoveFollowKey(cwd))
+
+      throw (err as { data?: { reason?: string } })?.data?.reason === 'session_busy'
+        ? new Error(translateNow('sidebar.projects.moveBusy'))
+        : err
+    })
+
+    const moved = res.cwd || cwd
+
+    if (normalizeMoveFollowKey(moved) !== normalizeMoveFollowKey(cwd)) {
+      suppressMoveFollow(moved)
+    }
+
+    const nextBranch = res.branch ?? null
+    const nextRepoRoot = res.git_repo_root ?? null
+
+    const confirmedSession = optimisticSession
+      ? { ...optimisticSession, cwd: moved, git_branch: nextBranch, git_repo_root: nextRepoRoot }
+      : null
+
+    if (!move.confirm(confirmedSession, projectTreeRefreshGeneration) || !sameMoveContext()) {
+      return
+    }
+
+    patchSessionWorkspace(sessionId, moved, nextBranch, nextRepoRoot)
+    void refreshProjectTree()
+  } catch (err) {
+    const rolled = move.rollback($projectTree.get(), projectTreePreviewLimit())
+
+    if (rolled.applied && sameMoveContext()) {
+      if (rolled.originalSession) {
+        patchSessionWorkspace(
+          sessionId,
+          rolled.originalSession.cwd,
+          rolled.originalSession.git_branch,
+          rolled.originalSession.git_repo_root
+        )
+      }
+
+      if (rolled.nextTree !== $projectTree.get()) {
+        $projectTree.set(rolled.nextTree)
+      }
+
+      void refreshProjectTree()
+    }
+
+    throw err
+  }
 }
 
 // Projects a stored session can be moved into: every project with a folder
