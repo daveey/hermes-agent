@@ -849,6 +849,41 @@ function liveSessionChanged(
   )
 }
 
+function settleIdleSessionState(
+  runtimeSessionId: string,
+  existing: ClientSessionState,
+  storedSessionId: null | string = existing.storedSessionId
+): void {
+  clearSessionToolProgress(runtimeSessionId)
+  publishSessionState(runtimeSessionId, {
+    ...existing,
+    awaitingResponse: false,
+    busy: false,
+    lastActivityDescription: null,
+    needsInput: false,
+    storedSessionId,
+    streamId: null,
+    turnLive: false,
+    turnStartedAt: null,
+    // The turn ended without its completion events reaching us — a lost
+    // `tool.complete` would otherwise leave a spinning tool row in an
+    // idle session. Seal open tool parts the same way the settle path
+    // does, so the transcript matches the state.
+    messages: sealOpenToolParts(existing.messages)
+  })
+}
+
+function hasLiveTurnFields(existing: ClientSessionState): boolean {
+  return Boolean(
+    existing.busy ||
+    existing.needsInput ||
+    existing.awaitingResponse ||
+    existing.turnLive ||
+    existing.streamId !== null ||
+    existing.turnStartedAt !== null
+  )
+}
+
 function publishLiveSessionIfChanged(
   runtimeSessionId: string,
   existing: ClientSessionState | undefined,
@@ -857,12 +892,14 @@ function publishLiveSessionIfChanged(
   needsInput: boolean,
   lastActivityDescription: null | string
 ): void {
-  if (!liveSessionChanged(existing, storedSessionId, busy, needsInput, lastActivityDescription)) {
+  if (existing && !busy && hasLiveTurnFields(existing)) {
+    settleIdleSessionState(runtimeSessionId, existing, storedSessionId)
+
     return
   }
 
-  if (existing?.busy && !busy) {
-    clearSessionToolProgress(runtimeSessionId)
+  if (!liveSessionChanged(existing, storedSessionId, busy, needsInput, lastActivityDescription)) {
+    return
   }
 
   publishSessionState(runtimeSessionId, {
@@ -973,23 +1010,8 @@ export function rehydrateLiveSessionStatuses(
         continue
       }
 
-      if (existing?.busy || existing?.needsInput || existing?.awaitingResponse) {
-        clearSessionToolProgress(runtimeSessionId)
-        publishSessionState(runtimeSessionId, {
-          ...existing,
-          awaitingResponse: false,
-          busy: false,
-          lastActivityDescription: null,
-          needsInput: false,
-          streamId: null,
-          turnStartedAt: null,
-          turnLive: false,
-          // The turn ended without its completion events reaching us — a lost
-          // `tool.complete` would otherwise leave a spinning tool row in an
-          // idle session. Seal open tool parts the same way the settle path
-          // does, so the transcript matches the state.
-          messages: sealOpenToolParts(existing.messages)
-        })
+      if (existing && hasLiveTurnFields(existing)) {
+        settleIdleSessionState(runtimeSessionId, existing)
       }
     }
   }

@@ -4,6 +4,7 @@ import { rehydrateLiveSessionStatuses, resetLiveRuntimeTracking } from '@/app/co
 import { handleToolProgressEvent } from '@/app/session/hooks/use-message-stream/gateway-event/tools'
 import type { GatewayEventContext } from '@/app/session/hooks/use-message-stream/gateway-event/types'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { $activeSessionId } from '@/store/session'
 import { $sessionStates, publishSessionState } from '@/store/session-states'
 import { $toolProgressFor, clearSessionToolProgress, setToolProgress } from '@/store/tool-progress'
 
@@ -11,6 +12,7 @@ const RUNTIME = 'rt-long-tool-1'
 const STORED = 'local-long-tool-1'
 
 afterEach(() => {
+  $activeSessionId.set(null)
   $sessionStates.set({})
   clearSessionToolProgress(RUNTIME)
   resetLiveRuntimeTracking()
@@ -87,6 +89,70 @@ describe('long-running tool liveness in Desktop UI', () => {
 
     rehydrateLiveSessionStatuses({ sessions: [] })
     expect($toolProgressFor(RUNTIME, 'call-1').get()).toBeUndefined()
+  })
+
+  it('settles turnLive, streamId, turnStartedAt, tool progress, and open tool parts on explicit idle poll', () => {
+    $activeSessionId.set(RUNTIME)
+    publishSessionState(RUNTIME, {
+      ...createClientSessionState(STORED),
+      awaitingResponse: true,
+      busy: true,
+      lastActivityDescription: 'terminal command running (45s elapsed)',
+      messages: [
+        {
+          id: 'asst-idle-1',
+          parts: [
+            {
+              args: { command: 'pytest' },
+              argsText: '{"command":"pytest"}',
+              timestamp: 1700000000,
+              toolCallId: 'call-open-1',
+              toolName: 'terminal',
+              type: 'tool-call'
+            }
+          ],
+          pending: false,
+          role: 'assistant',
+          timestamp: 1700000000
+        }
+      ],
+      sawAssistantPayload: true,
+      streamId: 'asst-idle-1',
+      turnLive: true,
+      turnStartedAt: 1700000000
+    })
+    setToolProgress(RUNTIME, 'call-open-1', { message: 'terminal command running (45s elapsed)', percent: null })
+
+    rehydrateLiveSessionStatuses({
+      sessions: [
+        {
+          active_turn_state: 'idle',
+          id: RUNTIME,
+          last_active: Math.floor(Date.now() / 1000),
+          last_activity_description: null,
+          session_key: STORED,
+          status: 'idle'
+        }
+      ]
+    })
+
+    const settled = $sessionStates.get()[RUNTIME]
+
+    expect(settled?.busy).toBe(false)
+    expect(settled?.awaitingResponse).toBe(false)
+    expect(settled?.turnLive).toBe(false)
+    expect(settled?.streamId).toBeNull()
+    expect(settled?.turnStartedAt).toBeNull()
+    expect(settled?.lastActivityDescription).toBeNull()
+    expect($toolProgressFor(RUNTIME, 'call-open-1').get()).toBeUndefined()
+
+    const part = settled?.messages[0]?.parts[0]
+
+    expect(part?.type).toBe('tool-call')
+
+    if (part?.type === 'tool-call') {
+      expect(part.completedAt).toBe(1700000000)
+    }
   })
 
   it('unseals batched tool call ids (<call_id>:<index>) when tool.progress arrives for the base id', () => {
