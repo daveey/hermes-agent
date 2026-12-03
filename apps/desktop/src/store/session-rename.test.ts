@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { getSessionMessages } from '@/api/sessions'
 
 import {
   buildShortNameExcerpt,
@@ -7,15 +9,22 @@ import {
   suggestSessionShortName
 } from './session-rename'
 
+vi.mock('@/api/sessions', () => ({
+  getSessionMessages: vi.fn()
+}))
+
 describe('session-rename suggestion helpers', () => {
+  beforeEach(() => {
+    vi.mocked(getSessionMessages).mockReset()
+  })
+
   it('filters transcript rows to user/assistant text and clips opening + latest turns', () => {
     const rows = [
       { role: 'system', row_kind: 'compaction', text: 'summary' },
-      { role: 'tool', row_kind: 'message', text: 'tool output' },
+      { content: 'tool output', role: 'tool' },
       ...Array.from({ length: 14 }, (_, i) => ({
-        role: i % 2 === 0 ? 'user' : 'assistant',
-        row_kind: 'message',
-        text: `turn ${i}`
+        content: i === 0 ? [{ text: `turn ${i}`, type: 'text' }] : `turn ${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant'
       }))
     ]
 
@@ -33,26 +42,30 @@ describe('session-rename suggestion helpers', () => {
     expect(cleanSuggestedName('   ')).toBeNull()
   })
 
-  it('reads transcript via session.transcript and generates name via llm.oneshot', async () => {
-    const request = vi.fn(async (method: string) => {
-      if (method === 'session.transcript') {
-        return { rows: [{ role: 'user', row_kind: 'message', text: 'fix keybinds' }] }
-      }
+  it('reads messages via getSessionMessages and generates name via llm.oneshot', async () => {
+    vi.mocked(getSessionMessages).mockResolvedValue({
+      messages: [{ content: 'fix keybinds', role: 'user' }]
+    } as never)
 
-      return { text: 'Hermes Shortcuts' }
-    })
+    const request = vi.fn(
+      async (_method: string, _params?: Record<string, unknown>, _timeoutMs?: number) => ({
+        text: 'Hermes Shortcuts'
+      })
+    )
 
-    const title = await suggestSessionShortName({ request: request as SuggestRenameGateway['request'] }, 'sess-1', 'work')
+    const title = await suggestSessionShortName(
+      { request: request as SuggestRenameGateway['request'] },
+      'sess-1',
+      'work'
+    )
 
     expect(title).toBe('hermes shortcuts')
-    expect(request).toHaveBeenNthCalledWith(
-      1,
-      'session.transcript',
-      { limit: 20, order: 'latest', profile: 'work', session_id: 'sess-1' },
-      15_000
-    )
-    expect(request).toHaveBeenNthCalledWith(
-      2,
+    expect(getSessionMessages).toHaveBeenCalledWith('sess-1', 'work', {
+      includeCompacted: true,
+      limit: 20,
+      order: 'latest'
+    })
+    expect(request).toHaveBeenCalledWith(
       'llm.oneshot',
       expect.objectContaining({
         input: 'user: fix keybinds',
@@ -62,12 +75,17 @@ describe('session-rename suggestion helpers', () => {
       }),
       45_000
     )
+    expect(request.mock.calls[0]?.[1]).not.toHaveProperty('session_id')
   })
 
-  it('returns null without calling llm.oneshot when transcript is empty', async () => {
-    const request = vi.fn(async () => ({ rows: [] }))
+  it('returns null without calling llm.oneshot when messages are empty', async () => {
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [] } as never)
 
-    expect(await suggestSessionShortName({ request: request as SuggestRenameGateway['request'] }, 'sess-empty')).toBeNull()
-    expect(request).toHaveBeenCalledTimes(1)
+    const request = vi.fn()
+
+    expect(
+      await suggestSessionShortName({ request: request as SuggestRenameGateway['request'] }, 'sess-empty')
+    ).toBeNull()
+    expect(request).not.toHaveBeenCalled()
   })
 })

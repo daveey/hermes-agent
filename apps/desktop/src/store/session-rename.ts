@@ -1,5 +1,7 @@
 import { atom } from 'nanostores'
 
+import { getSessionMessages } from '@/api/sessions'
+
 /** Session the global rename dialog (⌘⇧E) edits; null = closed. */
 export interface SessionRenameTarget {
   profile?: string
@@ -22,9 +24,9 @@ export interface SuggestRenameGateway {
 
 interface TranscriptRow {
   content?: unknown
-  role?: string
-  row_kind?: string
-  text?: null | string
+  role?: null | string
+  row_kind?: unknown
+  text?: unknown
 }
 
 const SHORT_NAME_INSTRUCTIONS =
@@ -35,6 +37,35 @@ const SHORT_NAME_INSTRUCTIONS =
 
 const SHORT_NAME_MAX_CHARS = 6000
 const SHORT_NAME_PER_MESSAGE = 600
+
+function extractRowText(row: TranscriptRow): string {
+  if (typeof row.text === 'string') {
+    return row.text
+  }
+
+  if (typeof row.content === 'string') {
+    return row.content
+  }
+
+  if (Array.isArray(row.content)) {
+    return row.content
+      .map(part => {
+        if (typeof part === 'string') {
+          return part
+        }
+
+        if (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string') {
+          return part.text
+        }
+
+        return ''
+      })
+      .filter(Boolean)
+      .join(' ')
+  }
+
+  return ''
+}
 
 export function buildShortNameExcerpt(rows: readonly TranscriptRow[] | null | undefined): string {
   const turns: string[] = []
@@ -50,8 +81,7 @@ export function buildShortNameExcerpt(rows: readonly TranscriptRow[] | null | un
       continue
     }
 
-    const raw = typeof row.text === 'string' ? row.text : typeof row.content === 'string' ? row.content : ''
-    const text = raw.replace(/\s+/g, ' ').trim()
+    const text = extractRowText(row).replace(/\s+/g, ' ').trim()
 
     if (text) {
       turns.push(`${role}: ${text.slice(0, SHORT_NAME_PER_MESSAGE)}`)
@@ -99,27 +129,28 @@ export function cleanSuggestedName(raw: null | string | undefined): null | strin
 }
 
 /**
- * Suggest a 2-4 lowercase-word session name using upstream `session.transcript` + `llm.oneshot`.
- * Read-only and fails open (returns `null` on empty transcript or error).
+ * Suggest a 2-4 lowercase-word session name using upstream `getSessionMessages`
+ * (`/api/sessions/:id/messages`, Aurora + SQLite compatible) + `llm.oneshot`.
+ * Read-only; returns `null` when the transcript has no user/assistant text.
  */
 export async function suggestSessionShortName(
   gateway: SuggestRenameGateway,
   sessionId: string,
   profile?: string
 ): Promise<null | string> {
-  const profileParam = profile ? { profile } : {}
+  const response = await getSessionMessages(sessionId, profile, {
+    includeCompacted: true,
+    limit: 20,
+    order: 'latest'
+  })
 
-  const transcript = await gateway.request<{ rows?: TranscriptRow[] }>(
-    'session.transcript',
-    { limit: 20, order: 'latest', session_id: sessionId, ...profileParam },
-    15_000
-  )
-
-  const excerpt = buildShortNameExcerpt(transcript?.rows)
+  const excerpt = buildShortNameExcerpt(response?.messages)
 
   if (!excerpt.trim()) {
     return null
   }
+
+  const profileParam = profile ? { profile } : {}
 
   const oneshot = await gateway.request<{ text?: string }>(
     'llm.oneshot',

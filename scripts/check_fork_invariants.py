@@ -223,8 +223,8 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
     ),
     FileInvariant(
         rel_path="apps/desktop/src/store/session-rename.ts",
-        feature="Cmd+Shift+E rename suggestion via upstream session.transcript + llm.oneshot",
-        required=("export async function suggestSessionShortName(", "'session.transcript'", "'llm.oneshot'"),
+        feature="Cmd+Shift+E rename suggestion via upstream getSessionMessages + llm.oneshot",
+        required=("export async function suggestSessionShortName(", "getSessionMessages(", "'llm.oneshot'"),
     ),
 )
 
