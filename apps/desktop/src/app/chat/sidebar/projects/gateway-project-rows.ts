@@ -5,6 +5,7 @@ import type { SessionInfo } from '@/types/hermes'
 import {
   branchLaneId,
   NO_PROJECT_ID,
+  ownerOf,
   reconcileEnteredProjectSessions,
   type SessionOwnerKey,
   sessionRecency,
@@ -223,19 +224,30 @@ export function rowsForProjectOwner(
   return rows.filter(session => foreignOwner(session) === owner)
 }
 
-/** The live rows the entered project overlays: its owner's rows plus its overview previews. */
+/** The live rows the entered project overlays: its owner's rows (excluding rows
+ *  authoritatively owned by another project, e.g. a nested child project under an
+ *  umbrella folder) plus its overview previews. */
 export function enteredProjectLiveRows(
   project: SidebarProjectTree | undefined,
   live: SessionInfo[],
-  owners: { foreignOwner: (session: SessionInfo) => null | string; ownerKey: SessionOwnerKey }
+  owners: { foreignOwner: (session: SessionInfo) => null | string; ownerKey: SessionOwnerKey },
+  projectOwners?: ReadonlyMap<string, string>
 ): SessionInfo[] {
   if (!project) {
     return live
   }
 
-  return reconcileEnteredProjectSessions(
-    rowsForProjectOwner(project, live, owners.foreignOwner),
-    project.previewSessions,
-    owners.ownerKey
-  )
+  const scoped = rowsForProjectOwner(project, live, owners.foreignOwner).filter(session => {
+    // `projectOwners` comes from the window gateway's `$projectTree` only, so
+    // never match foreign-gateway rows against it (ids are only unique per gateway).
+    if (!projectOwners?.size || owners.foreignOwner(session) !== null) {
+      return true
+    }
+
+    const owner = ownerOf(projectOwners, session)
+
+    return !owner || owner === project.id
+  })
+
+  return reconcileEnteredProjectSessions(scoped, project.previewSessions, owners.ownerKey)
 }

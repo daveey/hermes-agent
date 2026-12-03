@@ -63,13 +63,14 @@ const localApp: SidebarProjectTree = {
 afterEach(cleanup)
 
 function renderEntered(project: SidebarProjectTree, tree: SidebarProjectTree[], live: SessionInfo[]) {
-  const liveSessions = enteredProjectLiveRows(project, live, owners)
+  const projectOwners = projectOwnerBySessionId(tree)
+  const liveSessions = enteredProjectLiveRows(project, live, owners, projectOwners)
 
   render(
     <SidebarProvider>
       <EnteredProjectContent
         liveSessions={liveSessions}
-        project={overlayLiveLanes(project, liveSessions, new Set(), projectOwnerBySessionId(tree), ownerKey)}
+        project={overlayLiveLanes(project, liveSessions, new Set(), projectOwners, ownerKey)}
         renderRows={sessions => sessions.map(session => <span key={session.id}>{session.title}</span>)}
       />
     </SidebarProvider>
@@ -139,5 +140,62 @@ describe('projects another gateway owns', () => {
     renderEntered(tree[0], tree, [local, remote])
     expect(screen.getByText('LOCAL SAME')).toBeTruthy()
     expect(screen.getByText('REMOTE SAME')).toBeTruthy()
+  })
+
+  it('does not re-inject a session owned by a nested child project when entered in an umbrella project', () => {
+    const umbrellaChat = makeSessionInfo({ cwd: '/work', id: 'umbrella-1', title: 'UMBRELLA' })
+    const movedToChild = makeSessionInfo({ cwd: '/work/app', id: 'child-1', title: 'MOVED TO CHILD' })
+
+    const umbrellaProject: SidebarProjectTree = {
+      id: 'p_umbrella',
+      label: 'work',
+      path: '/work',
+      previewSessions: [umbrellaChat],
+      repos: [
+        {
+          groups: [{ id: '/work::branch::main', isMain: true, label: 'main', path: '/work', sessions: [umbrellaChat] }],
+          id: '/work',
+          label: 'work',
+          path: '/work',
+          sessionCount: 1
+        }
+      ],
+      sessionCount: 1,
+      sessionIds: ['umbrella-1']
+    }
+
+    const childProject: SidebarProjectTree = {
+      id: 'p_child',
+      label: 'app',
+      path: '/work/app',
+      previewSessions: [movedToChild],
+      repos: [],
+      sessionCount: 1,
+      sessionIds: ['child-1']
+    }
+
+    renderEntered(umbrellaProject, [umbrellaProject, childProject], [umbrellaChat, movedToChild])
+
+    expect(screen.getByText('UMBRELLA')).toBeTruthy()
+    expect(screen.queryByText('MOVED TO CHILD')).toBeNull()
+  })
+
+  it('does not drop a foreign-gateway session that shares an id with a local project session', () => {
+    const collidingStudioChat = makeSessionInfo({
+      connection_id: 'studio',
+      cwd: '/code/app',
+      id: localChat.id,
+      profile: 'research',
+      title: 'STUDIO COLLIDING'
+    })
+
+    const tree = withGatewayProjectRows([localApp], [localChat, collidingStudioChat], foreignOwner, label)
+    const studioProject = tree.find(project => project.connectionId === 'studio')!
+    // Production `$projectOwnerBySessionId` is computed from the window gateway's tree only.
+    const windowOwners = projectOwnerBySessionId([localApp])
+
+    const rows = enteredProjectLiveRows(studioProject, [localChat, collidingStudioChat], owners, windowOwners)
+
+    expect(rows.map(row => row.title)).toContain('STUDIO COLLIDING')
   })
 })
