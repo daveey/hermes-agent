@@ -11,16 +11,16 @@
 import type { TourPreset } from '@hermes/shared'
 
 import { runtimeTranslations } from '@/i18n'
+import { formatCombo } from '@/lib/keybinds/combo'
 import { startTour, type TourResult } from '@/lib/tour'
 import { $interfaceMode } from '@/store/interface-mode'
+import { bindingsFor } from '@/store/keybinds'
 import { readLocalSetupEligibility } from '@/store/local-setup-offer'
 
 const SELECTORS = {
-  capabilities: '[data-tour="sidebar-nav-capabilities"]',
   composer: '[data-tour="composer"]',
-  messaging: '[data-tour="sidebar-nav-messaging"]',
   model: '[data-tour="model-pill"]',
-  newSession: '[data-tour="sidebar-nav-new-session"]',
+  newSession: '[data-tour="composer"]',
   rightPane: '[data-tour="right-pane-toggle"]',
   sessions: '[data-tour="sessions-sidebar"]'
 }
@@ -33,8 +33,8 @@ const ESSENTIALS: StopId[] = ['sessions', 'composer', 'newSession', 'model']
 
 /** Full adds what the interface mode puts on screen:
  *  Simple is for talking to Hermes, Advanced has the working pane. */
-const SIMPLE_EXTRAS: StopId[] = ['capabilities', 'messaging']
-const ADVANCED_EXTRAS: StopId[] = ['rightPane', 'capabilities']
+const SIMPLE_EXTRAS: StopId[] = []
+const ADVANCED_EXTRAS: StopId[] = ['rightPane']
 
 const PRESET_STOPS = {
   full: () => [...ESSENTIALS, ...($interfaceMode.get() === 'simple' ? SIMPLE_EXTRAS : ADVANCED_EXTRAS)],
@@ -97,11 +97,17 @@ export async function runBuiltInTour(
   }
 
   const copy = runtimeTranslations().appTour
+  const newSessionHint = bindingsFor('session.new')[0]
 
   return startTour(
     stops.map(id => ({
       selector: SELECTORS[id],
-      text: id === 'model' && localLine ? `${copy.model.text} ${copy.modelLocal}` : copy[id].text,
+      text:
+        id === 'newSession' && newSessionHint
+          ? `${copy.newSession.text} (${formatCombo(newSessionHint)})`
+          : id === 'model' && localLine
+            ? `${copy.model.text} ${copy.modelLocal}`
+            : copy[id].text,
       title: copy[id].title
     }))
   )

@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { SidebarProvider } from '@/components/ui/sidebar'
+import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
 import { en } from '@/i18n/en'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
@@ -15,6 +16,7 @@ import {
   $sidebarProjectFilter,
   $sidebarShowArchived,
   $sidebarStatusFilter,
+  requestSessionSearchFocus,
   setSidebarAgentsGrouped,
   setSidebarGrouping
 } from '@/store/layout'
@@ -38,6 +40,7 @@ import { makeSessionInfo } from '@/test/session-info'
 import { type AppView, ROUTES_AREA, SIDEBAR_NAV_AREA } from '../../routes'
 
 import { $gatewayGroupCollapsed } from './gateway-group-preferences'
+import { useSidebarNavItems } from './nav-items'
 
 import { ChatSidebar } from './index'
 
@@ -75,10 +78,11 @@ const renderSidebar = (pathname: string, currentView: AppView, onRetrySessions: 
 const currentButtons = () =>
   screen.queryAllByRole('button').filter(button => button.classList.contains('bg-(--ui-control-active-background)'))
 
-const expectOnlyCurrent = (label: string | null) => {
-  const button = label ? screen.getByRole('button', { name: label }) : null
+const expectNavigationAbsent = (label: string | null) => {
+  const button = label ? screen.queryByRole('button', { name: label }) : null
 
-  expect(currentButtons()).toEqual(button ? [button] : [])
+  expect(button).toBeNull()
+  expect(currentButtons()).toEqual([])
 }
 
 const expectOnlySelectedSession = (title: string | null) => {
@@ -127,21 +131,110 @@ describe('ChatSidebar navigation activity', () => {
     noteActiveTreeGroup(null)
   })
 
-  it('keeps navigation and session activity coherent with the focused pane', () => {
+  it('hides the core and contributed page navigation block while retaining registered routes', () => {
+    const extraPlugins = [
+      ['orchestrator', 'Orchestration', '/orchestrator'],
+      ['security', 'Security', '/security']
+    ] as const
+
+    const disposeExtra = registry.registerMany(
+      extraPlugins.flatMap(([id, label, path]) => [
+        { area: ROUTES_AREA, id: `${id}-page`, data: { path }, render: () => null },
+        { area: SIDEBAR_NAV_AREA, id: `${id}-nav`, data: { codicon: 'plug', label, path } }
+      ])
+    )
+
+    const routes = registry.getArea(ROUTES_AREA)
+    const nav = registry.getArea(SIDEBAR_NAV_AREA)
+
+    try {
+      const { container, unmount } = renderSidebar('/', 'chat')
+
+      for (const label of [
+        'Capabilities',
+        'Messaging',
+        'Inbox',
+        'Artifacts',
+        en.cron.title,
+        'Kanban',
+        'Reports',
+        'Orchestration',
+        'Security'
+      ]) {
+        expect(screen.queryByRole('button', { name: label })).toBeNull()
+      }
+
+      expect(container.querySelector('[data-slot="sidebar-menu"]')).toBeNull()
+      expect(container.querySelector('[data-tour^="sidebar-nav-"]')).toBeNull()
+      expect(container.querySelector('[data-slot="sidebar-content"] > [data-slot="sidebar-group"]')).toBeNull()
+      expect(container.querySelector('[data-slot="sidebar-content"]')?.className).toContain('pt-(--titlebar-height)')
+      expect(screen.getByText('Tile one')).toBeTruthy()
+      expect(screen.getByText('Tile two')).toBeTruthy()
+      expect(registry.getArea(ROUTES_AREA)).toEqual(routes)
+      expect(registry.getArea(SIDEBAR_NAV_AREA)).toEqual(nav)
+      unmount()
+      expect(registry.getArea(ROUTES_AREA)).toEqual(routes)
+      expect(registry.getArea(SIDEBAR_NAV_AREA)).toEqual(nav)
+    } finally {
+      disposeExtra()
+    }
+  })
+
+  it('does not revive navigation rows from a legacy collapsed preference', () => {
+    localStorage.setItem('sidebar.nav.collapsed', '1')
+
+    try {
+      const { container } = renderSidebar('/', 'chat')
+      expect(screen.queryByRole('button', { name: 'Capabilities' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Messaging' })).toBeNull()
+      expect(container.querySelector('[data-tour="sidebar-nav-new-session"]')).toBeNull()
+    } finally {
+      localStorage.removeItem('sidebar.nav.collapsed')
+    }
+  })
+
+  it('reveals sidebar search only on shortcut and keeps results area mounted with zero loaded sessions', async () => {
+    $sessions.set([])
+    const { container } = renderSidebar('/', 'chat')
+
+    expect(screen.queryByPlaceholderText('Search sessions…')).toBeNull()
+
+    act(() => requestSessionSearchFocus())
+
+    const input = await waitFor(() => {
+      const el = screen.getByPlaceholderText('Search sessions…') as HTMLInputElement
+
+      expect(el).toBe(el.ownerDocument.activeElement)
+
+      return el
+    })
+
+    fireEvent.change(input, { target: { value: 'missing-query' } })
+    expect(container.querySelector('[data-sessions-mode="search"]')).not.toBeNull()
+    expect(screen.getByText(en.sidebar.results)).toBeTruthy()
+
+    act(() => input.blur())
+    expect(screen.getByPlaceholderText('Search sessions…')).toBe(input)
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByPlaceholderText('Search sessions…')).toBeNull()
+  })
+
+  it('keeps session activity coherent with the focused pane without restoring hidden page rows', () => {
     renderSidebar('/kanban', 'extension')
-    expectOnlyCurrent('Kanban')
+    expectNavigationAbsent('Kanban')
     expectOnlySelectedSession(null)
 
     focus('tile-one-group')
-    expectOnlyCurrent(null)
+    expectNavigationAbsent(null)
     expectOnlySelectedSession('Tile one')
 
     focus('tile-two-group')
-    expectOnlyCurrent(null)
+    expectNavigationAbsent(null)
     expectOnlySelectedSession('Tile two')
 
     focus(null)
-    expectOnlyCurrent('Kanban')
+    expectNavigationAbsent('Kanban')
     expectOnlySelectedSession(null)
 
     focus('tile-two-group')
@@ -149,7 +242,7 @@ describe('ChatSidebar navigation activity', () => {
       $removedSessionIds.set(new Set(['tile-two']))
       $sessions.set([sessionRows[0]])
     })
-    expectOnlyCurrent(null)
+    expectNavigationAbsent(null)
     expectOnlySelectedSession(null)
 
     act(() => {
@@ -166,18 +259,18 @@ describe('ChatSidebar navigation activity', () => {
       cleanup()
       focus('workspace-group')
       renderSidebar(pathname, currentView)
-      expectOnlyCurrent(label)
+      expectNavigationAbsent(label)
       expectOnlySelectedSession(null)
 
       focus('tile-one-group')
-      expectOnlyCurrent(null)
+      expectNavigationAbsent(null)
       expectOnlySelectedSession('Tile one')
     }
 
     cleanup()
     focus('workspace-group')
     renderSidebar('/reports', 'extension')
-    expectOnlyCurrent('Reports')
+    expectNavigationAbsent('Reports')
 
     cleanup()
     disposeContributions()
@@ -185,27 +278,38 @@ describe('ChatSidebar navigation activity', () => {
     focus('workspace-group')
     renderSidebar('/kanban', 'extension')
     expect(screen.queryByRole('button', { name: 'Kanban' })).toBeNull()
-    expectOnlyCurrent(null)
+    expectNavigationAbsent(null)
     expectOnlySelectedSession(null)
   })
 
-  // Teardown proof: the loader disposes a plugin's contributions on disable,
-  // and that disposer alone must bring the row back — no store to clear.
-  it('hides a nav row while a sidebarNav.prefs contribution is registered and restores it on dispose', () => {
-    renderSidebar('/kanban', 'extension')
-    expect(screen.getByRole('button', { name: 'Kanban' })).toBeTruthy()
+  // Preference semantics remain available to consumers; hiding the presentation
+  // must not unregister the plugin or change its route contributions.
+  it('preserves nav preference registration and teardown independently of sidebar presentation', () => {
+    const contributed = [
+      { id: 'kanban-nav', label: 'Kanban', icon: () => null, route: '/kanban' },
+      { id: 'reports-nav', label: 'Reports', icon: () => null, route: '/reports' }
+    ]
+
+    const { result } = renderHook(() => {
+      const prefs = useContributions(SIDEBAR_NAV_PREFS_AREA)
+
+      return useSidebarNavItems(contributed, 'advanced', prefs)
+    })
+
+    expect(result.current.some(item => item.id === 'kanban-nav')).toBe(true)
 
     let dispose = () => {}
 
     act(() => {
       dispose = registry.register({ area: SIDEBAR_NAV_PREFS_AREA, id: 'prefs', data: { hide: ['kanban-nav'] } })
     })
-    expect(screen.queryByRole('button', { name: 'Kanban' })).toBeNull()
-    // A hidden row is a preference, not a removal: the sibling nav row stays.
-    expect(screen.getByRole('button', { name: 'Reports' })).toBeTruthy()
+
+    expect(result.current.some(item => item.id === 'kanban-nav')).toBe(false)
+    expect(result.current.some(item => item.id === 'reports-nav')).toBe(true)
+    expect(registry.getArea(ROUTES_AREA).some(c => c.id === 'kanban-page')).toBe(true)
 
     act(() => dispose())
-    expect(screen.getByRole('button', { name: 'Kanban' })).toBeTruthy()
+    expect(result.current.some(item => item.id === 'kanban-nav')).toBe(true)
   })
 })
 
@@ -445,10 +549,9 @@ describe('ChatSidebar empty-profile sections', () => {
     // The Telegram platform section renders with its threads…
     expect(screen.getAllByText('Telegram').length).toBeGreaterThan(0)
     expect(screen.getByText('tg-one')).toBeTruthy()
-    // …and the sidebar did not collapse to the blank state: the search field
-    // only renders inside the session area, so its presence proves the area
-    // (and the messaging sections inside it) rendered.
-    expect(screen.getByPlaceholderText('Search sessions…')).toBeTruthy()
+    // …and the sidebar did not collapse to the blank state.
+    expect(container.querySelector('[data-sessions-mode]')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'New project' })).toBeNull()
   })
 
   it('still shows the blank state when a profile has nothing at all', () => {
@@ -456,11 +559,11 @@ describe('ChatSidebar empty-profile sections', () => {
     $sidebarMessagingOpenIds.set([])
 
     // SidebarBlankState: a centered "No sessions yet" plus a "New project"
-    // button, rendered INSTEAD of the whole session area (search included).
+    // button, rendered INSTEAD of the whole session area.
     const { container } = renderSidebar('/', 'chat')
 
     expect(container.textContent).toContain('No sessions yet')
-    expect(screen.queryByPlaceholderText('Search sessions…')).toBeNull()
+    expect(container.querySelector('[data-sessions-mode]')).toBeNull()
   })
 
   it('shows a section per profile when several profiles have no chats anywhere', () => {
@@ -480,7 +583,7 @@ describe('ChatSidebar empty-profile sections', () => {
         node => node.dataset.gatewayGroup
       )
 
-      expect(screen.getByPlaceholderText('Search sessions…')).toBeTruthy()
+      expect(container.querySelector('[data-sessions-mode]')).not.toBeNull()
       expect(groups.some(id => id?.includes('"default"'))).toBe(true)
       expect(groups.some(id => id?.includes('"work"'))).toBe(true)
     } finally {

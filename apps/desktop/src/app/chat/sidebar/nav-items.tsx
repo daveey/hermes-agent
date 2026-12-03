@@ -16,13 +16,6 @@ import { INBOX_NAV_ITEM, InboxNavBadge, inboxNavShown } from './inbox-nav-badge'
 // Advanced adds the readouts); the list filters once, nothing is passed down.
 export const SIDEBAR_NAV: SidebarNavItem[] = [
   {
-    id: 'new-session',
-    label: '',
-    icon: props => <Codicon name="robot" {...props} />,
-    action: 'new-session',
-    keybindActionId: 'session.new'
-  },
-  {
     id: 'capabilities',
     label: '',
     icon: props => <Codicon name="symbol-misc" {...props} />,

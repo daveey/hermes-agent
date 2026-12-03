@@ -122,6 +122,7 @@ import {
   sessionRoute,
   SETTINGS_ROUTE
 } from '../routes'
+import { prepareDefaultNewSession } from '../session/new-session-route'
 
 import { buildForkSessionKeybindHandlers } from './fork-session-keybinds'
 
@@ -354,10 +355,11 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       // below — the chord is never swallowed by a sidebar that cannot service it.
       if (requestSimplifiedNewSession()) { return }
       // Match the sidebar New Session button. A plain keyboard new chat should
-      // target the current live profile, not a stale per-profile quick-create
-      // selection from a prior action.
+      // target the default/boot-owner route if configured, not a stale
+      // per-profile quick-create selection from a prior action.
       setWorkspaceScope('sessions')
       $newChatProfile.set(null)
+      prepareDefaultNewSession()
       deps.startFreshSession()
       window.dispatchEvent(new CustomEvent('hermes:new-session-shortcut'))
     },
