@@ -4,6 +4,7 @@ Explicit non-live DB paths remain SQLite. Primary Aurora failures never fall bac
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -123,11 +124,14 @@ class Connection:
             with urllib.request.urlopen(request, timeout=15) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
+            try:
+                detail = exc.read().decode(errors="replace")
+            except (http.client.HTTPException, OSError) as read_error:
+                detail = f"unreadable error response: {read_error}"
             error = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError
             raise error(f"Aurora projects HTTP {exc.code}: {detail}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise sqlite3.OperationalError(f"Aurora projects unavailable: {exc}") from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+            raise sqlite3.OperationalError(f"Aurora projects unavailable or invalid response: {exc}") from None
 
     def execute(self, sql, parameters=()):
         command = sql.strip().rstrip(";").upper()
@@ -160,7 +164,8 @@ class Connection:
             tx_id, self._tx_id = self._tx_id, None
             try:
                 self._post(f"tx/{tx_id}/{operation}", {})
-            except sqlite3.Error:
+            except BaseException:
+                # Even cancellation or an unexpected protocol failure leaves the outcome unknown.
                 self._closed = True
                 raise
 
