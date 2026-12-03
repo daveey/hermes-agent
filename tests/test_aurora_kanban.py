@@ -1874,3 +1874,85 @@ def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(mo
     assert replay_res["code"] == "self_work_accepted"
     assert replay_res["handoff_complete"] is True
     assert replay_res["task_id"]
+
+
+def test_lanes_view_held_and_update_support_max_workers() -> None:
+    calls: list[tuple[str, str, Any]] = []
+    lane_state: dict[str, Any] = {
+        "name": "babybear",
+        "target_share_pct": 50,
+        "daily_card_cap": None,
+        "daily_cards_used": 0,
+        "capped": False,
+        "max_concurrent_runs": 4,
+        "concurrency_capped": True,
+        "max_concurrent_runs_set_by": "repo-manager:babybear",
+        "max_concurrent_runs_reason": "CI red",
+        "max_concurrent_runs_expires_at": "2026-12-03T19:00:00+00:00",
+        "paused": False,
+        "require_human_approval": False,
+    }
+
+    class FakeClient(ak.AuroraKanbanClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8780")
+
+        def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
+            calls.append((method, path, dict(body) if isinstance(body, dict) else body))
+            if method == "GET" and path == "/v1/lanes":
+                return {"lanes": [dict(lane_state)]}
+            if method == "PUT" and path == "/v1/lanes/babybear":
+                if (body or {}).get("clear_max_concurrent_runs"):
+                    lane_state["max_concurrent_runs"] = None
+                    lane_state["concurrency_capped"] = False
+                    lane_state["max_concurrent_runs_set_by"] = None
+                    lane_state["max_concurrent_runs_reason"] = None
+                    lane_state["max_concurrent_runs_expires_at"] = None
+                elif "max_concurrent_runs" in (body or {}):
+                    lane_state["max_concurrent_runs"] = int(body["max_concurrent_runs"])
+                    lane_state["concurrency_capped"] = True
+                return {"lane": dict(lane_state)}
+            if method == "GET" and path == "/v1/cards":
+                return {
+                    "cards": [
+                        {
+                            "id": "t_mw_1",
+                            "title": "Held by concurrency cap",
+                            "status": "ready",
+                            "lane": "babybear",
+                            "human_approved": True,
+                            "unmet_dependencies": 0,
+                        }
+                    ]
+                }
+            if method == "GET" and path == "/v1/workers":
+                return {"workers": [{"worker_id": "w1", "status": "online", "max_slots": 16, "active_slots": 4}]}
+            return {}
+
+    fc = FakeClient()
+    view = ak.get_lanes_view(client=fc)
+    bb = view["lanes"]["babybear"]
+    assert bb["limits"] == {"max_workers": 4}
+    assert bb["max_workers"] == 4
+    assert bb["concurrency_capped"] is True
+    assert bb["held"] == 1
+    assert bb["strip"]["cap"] == 4 and bb["strip"]["cap_kind"] == "max"
+    assert any(
+        h["id"] == "lane_max_workers" and h["group"] == "lane_dial" and "max 4w" in h["name"]
+        for h in bb["holds"]
+    )
+
+    held = ak.get_lanes_held("babybear", client=fc)
+    assert [c["id"] for c in held["cards"]] == ["t_mw_1"]
+    assert "max 4w" in (held["cards"][0].get("reason") or "")
+
+    after_clear = ak.update_lane_from_plugin("babybear", {"max_workers": None}, client=fc)
+    put_calls = [b for m, p, b in calls if m == "PUT" and p == "/v1/lanes/babybear"]
+    assert put_calls == [{"clear_max_concurrent_runs": True, "actor": "lanes-plugin"}]
+    assert after_clear["lanes"]["babybear"]["limits"] == {"max_workers": None}
+    assert after_clear["lanes"]["babybear"]["concurrency_capped"] is False
+
+    after_set = ak.update_lane_from_plugin("babybear", {"max_workers": 6}, client=fc)
+    put_calls = [b for m, p, b in calls if m == "PUT" and p == "/v1/lanes/babybear"]
+    assert put_calls[-1] == {"max_concurrent_runs": 6, "actor": "lanes-plugin"}
+    assert after_set["lanes"]["babybear"]["limits"] == {"max_workers": 6}
