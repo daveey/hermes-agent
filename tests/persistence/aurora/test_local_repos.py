@@ -974,3 +974,96 @@ def test_profile_identity_rekey_collision_and_purge(tmp_path):
         _assert_no_sessions_schema(local.path)
     finally:
         local.close()
+
+
+def test_aurora_validate_lineage_accepts_json_legacy_binding_and_rejects_mismatch(tmp_path) -> None:
+    """``validate_lineage`` accepts JSON ``gateway.local_legacy.v1:*`` records written by ``local_migration``."""
+    import json
+    from persistence.aurora._bindings import AuroraBindings, ensure_binding_tables
+    from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+
+    local = LocalCoordination(tmp_path / "aurora-coordination.db", read_only=False)
+    try:
+        bindings = AuroraBindings(local)
+        legacy_sid = SessionId("local-legacy-abc123")
+        entry = {
+            "session_id": legacy_sid,
+            "session_key": "agent:default:local:legacy1",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "origin": {"chat_id": legacy_sid, "profile": "default"},
+        }
+        spec = NewSessionBinding(
+            profile_id="/home/ubuntu/.hermes",
+            principal_id="uid:1000",
+            request_id="req-legacy-1",
+            session_id=legacy_sid,
+            route="agent:default:local:legacy1",
+            entry=entry,
+            policy={"source": "cli", "model": None, "cwd": None, "request_json": "{}"},
+            created_source="cli",
+            legacy_session_id=legacy_sid,
+        )
+        local.write(
+            lambda conn: conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES (?, ?)",
+                (
+                    LEGACY_PREFIX + legacy_sid,
+                    json.dumps(
+                        {
+                            "legacy_session_id": legacy_sid,
+                            "principal_id": "uid:1000",
+                            "profile_id": "/home/ubuntu/.hermes",
+                            "session_id": legacy_sid,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                ),
+            ),
+            setup=ensure_binding_tables,
+        )
+        res = bindings.reserve(epoch=1, binding=spec, client_request={}, owner=None)
+        assert res.created is True
+        assert bindings.validate_lineage(res.binding) == legacy_sid
+
+        local.write(
+            lambda conn: conn.execute(
+                "UPDATE state_meta SET value = ? WHERE key = ?",
+                (legacy_sid, LEGACY_PREFIX + legacy_sid),
+            ),
+            setup=ensure_binding_tables,
+        )
+        assert bindings.validate_lineage(res.binding) == legacy_sid
+
+        local.write(
+            lambda conn: conn.execute(
+                "UPDATE state_meta SET value = ? WHERE key = ?",
+                (
+                    json.dumps(
+                        {
+                            "legacy_session_id": legacy_sid,
+                            "principal_id": "uid:9999",
+                            "profile_id": "/home/ubuntu/.hermes",
+                            "session_id": legacy_sid,
+                        }
+                    ),
+                    LEGACY_PREFIX + legacy_sid,
+                ),
+            ),
+            setup=ensure_binding_tables,
+        )
+        with pytest.raises(AuthorityRefusal):
+            bindings.validate_lineage(res.binding)
+
+        local.write(
+            lambda conn: conn.execute(
+                "UPDATE state_meta SET value = ? WHERE key = ?",
+                ("{corrupt-json", LEGACY_PREFIX + legacy_sid),
+            ),
+            setup=ensure_binding_tables,
+        )
+        with pytest.raises(AuthorityRefusal):
+            bindings.validate_lineage(res.binding)
+    finally:
+        local.close()

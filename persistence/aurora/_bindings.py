@@ -95,6 +95,41 @@ def _encode_json(value: Any) -> str:
         raise AuthorityRefusal("invalid_params") from exc
 
 
+def _legacy_record_payload(
+    *, session_id: str, profile_id: str, principal_id: str, legacy_session_id: str,
+) -> dict[str, str]:
+    return {
+        "session_id": session_id,
+        "profile_id": profile_id,
+        "principal_id": principal_id,
+        "legacy_session_id": legacy_session_id,
+    }
+
+
+def _legacy_record_matches(
+    raw: Any,
+    *,
+    session_id: str,
+    profile_id: str,
+    principal_id: str,
+    legacy_session_id: str,
+) -> bool:
+    if not isinstance(raw, str) or not raw:
+        return False
+    if raw == session_id:
+        return True
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    return parsed == _legacy_record_payload(
+        session_id=session_id,
+        profile_id=profile_id,
+        principal_id=principal_id,
+        legacy_session_id=legacy_session_id,
+    )
+
+
 def _lineage_owner_conn(conn: sqlite3.Connection, session_id: str) -> str:
     if table_exists(conn, "binding_targets"):
         row = conn.execute(
@@ -253,11 +288,27 @@ class AuroraBindings:
                 existing_legacy = conn.execute(
                     "SELECT value FROM state_meta WHERE key = ?", (LEGACY_PREFIX + legacy_sid,),
                 ).fetchone()
-                if existing_legacy is not None and existing_legacy[0] != sid:
+                if existing_legacy is not None and not _legacy_record_matches(
+                    existing_legacy[0],
+                    session_id=sid,
+                    profile_id=str(receipt["profile_id"]),
+                    principal_id=str(receipt["principal_id"]),
+                    legacy_session_id=legacy_sid,
+                ):
                     raise AuthorityRefusal("admission_conflict")
                 conn.execute(
                     "INSERT INTO state_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
-                    (LEGACY_PREFIX + legacy_sid, sid),
+                    (
+                        LEGACY_PREFIX + legacy_sid,
+                        _encode_json(
+                            _legacy_record_payload(
+                                session_id=sid,
+                                profile_id=str(receipt["profile_id"]),
+                                principal_id=str(receipt["principal_id"]),
+                                legacy_session_id=legacy_sid,
+                            )
+                        ),
+                    ),
                 )
             policy, entry = receipt["policy"], receipt["entry"]
             started = datetime.fromisoformat(entry["created_at"]).timestamp()
@@ -646,7 +697,13 @@ class AuroraBindings:
                 ),
                 default=None,
             )
-            if legacy_owner != receipt.session_id:
+            if not _legacy_record_matches(
+                legacy_owner,
+                session_id=receipt.session_id,
+                profile_id=receipt.profile_id,
+                principal_id=receipt.principal_id,
+                legacy_session_id=receipt.legacy_session_id,
+            ):
                 raise AuthorityRefusal("storage_unavailable")
         lineage = receipt.lineage
         if not lineage or len(set(lineage)) != len(lineage):

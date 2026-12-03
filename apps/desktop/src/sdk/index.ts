@@ -108,6 +108,7 @@ import type { SessionMutationSnapshot } from '../../../shared/src/session-http-m
 import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
+import { $gateways, type PluginGateway } from './gateways'
 import { i18nHost } from './i18n'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
@@ -126,6 +127,7 @@ import { $viewport, type ViewportRect } from './viewport'
 
 /** Pane, status bar and titlebar slots; see `./areas` for the mount rules. */
 export * from './areas'
+export type { PluginGateway } from './gateways'
 /** The plugin authoring contract (`HermesPlugin`, `PluginContext`, `ctx.*` door types). */
 export type * from './plugin-contract'
 export type { PluginProfileRequestOptions, PluginProfileRoute } from './profile-request'
@@ -589,14 +591,12 @@ export const host = {
     /** Stored (durable) id of the focused session — for navigation and
      *  session-list matching, where runtime ids don't survive reloads. */
     focusedStoredSessionId: readonlyAtom<null | string>($focusedStoredSessionId),
-    /** Live usage snapshot of the focused session (`context_used` /
-     *  `context_max` / `context_percent`, token counts, `cost_usd`) —
-     *  streamed by the backend, no RPC needed. Null while unresolved.
-     *  The UsageStats-optional fields (context_*, cost_usd) arrive as the
-     *  backend reports them, so read them with a fallback. */
+    /** Live usage snapshot of the focused session (null while unresolved). */
     focusedUsage: readonlyAtom<null | UsageStats>($focusedUsage),
     /** Gateway socket state: 'idle' | 'connecting' | 'open' | …. Not turn-busy. */
     gateway: readonlyAtom<string>($gatewayState),
+    /** Every configured gateway (id, kind, label), registry order. */
+    gateways: readonlyAtom<PluginGateway[]>($gateways),
     /** Current main model slug. */
     model: readonlyAtom<string>($currentModel),
     /** Profile the live gateway is routed to. */
@@ -1533,6 +1533,7 @@ export const host = {
 // -- react bridge -------------------------------------------------------------
 
 export type { DesktopSettingKey, DesktopSettingValues } from './settings'
+export * from './sidebar-sections'
 
 // -- ui: the design language --------------------------------------------------
 
@@ -1629,6 +1630,7 @@ export {
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
+  SIDEBAR_SECTIONS_AREA,
   type SidebarNavContribution,
   WORKSPACE_PAGE_HEADER_AREA
 } from '@/app/routes'

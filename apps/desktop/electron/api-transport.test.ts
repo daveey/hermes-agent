@@ -13,16 +13,19 @@
  */
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { deflateSync, gzipSync } from 'node:zlib'
 
 import { afterAll, describe, expect, it } from 'vitest'
 
 import {
+  decodeHttpBody,
   destroyKeepaliveAgents,
   htmlResponseError,
   httpStatusError,
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  parseJsonHttpResponse,
   shouldRetryRequest,
   withRetry
 } from './api-transport'
@@ -452,5 +455,44 @@ describe('htmlResponseError', () => {
     expect(
       htmlResponseError('https://gateway.example.com/api/profiles', 302, 'https://gateway.example.com/login').message
     ).toMatch(/authentication proxy/)
+  })
+})
+
+describe('decodeHttpBody', () => {
+  it('returns plain UTF-8 text when no compression header is present', () => {
+    expect(decodeHttpBody(Buffer.from('{"ok":true}', 'utf8'))).toBe('{"ok":true}')
+    expect(decodeHttpBody(Buffer.alloc(0), 'gzip')).toBe('')
+  })
+
+  it('decompresses gzip and deflate payloads', () => {
+    const payload = '{"sessions":["s1"],"changes":[1,2,3]}'
+
+    expect(decodeHttpBody(gzipSync(Buffer.from(payload, 'utf8')), 'gzip')).toBe(payload)
+    expect(decodeHttpBody(gzipSync(Buffer.from(payload, 'utf8')), 'x-gzip')).toBe(payload)
+    expect(decodeHttpBody(deflateSync(Buffer.from(payload, 'utf8')), 'deflate')).toBe(payload)
+  })
+
+  it('throws on corrupt gzip payloads rather than returning raw binary', () => {
+    expect(() => decodeHttpBody(Buffer.from('not-gzip-bytes'), 'gzip')).toThrow()
+  })
+
+  it('parses gzipped JSON HTTP responses and preserves error status handling', () => {
+    const body = gzipSync(Buffer.from('{"ok":true}', 'utf8'))
+
+    expect(
+      parseJsonHttpResponse(
+        'http://127.0.0.1:9147/api/plugins/session-panel/changes',
+        { headers: { 'content-encoding': 'gzip', 'content-type': 'application/json' }, statusCode: 200 },
+        [body]
+      )
+    ).toEqual({ ok: true })
+
+    expect(() =>
+      parseJsonHttpResponse(
+        'http://127.0.0.1:9147/api/missing',
+        { headers: { 'content-type': 'text/html' }, statusCode: 200 },
+        [Buffer.from('<!doctype html><html></html>')]
+      )
+    ).toThrow(/Expected JSON/)
   })
 })

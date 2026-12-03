@@ -35,6 +35,69 @@
 
 import http from 'node:http'
 import https from 'node:https'
+import { gunzipSync, inflateSync } from 'node:zlib'
+
+const MAX_DECOMPRESSED_HTTP_BODY_BYTES = 16 * 1024 * 1024
+
+/** Decode an HTTP response buffer to UTF-8, decompressing bounded gzip/deflate bodies. */
+function decodeHttpBody(body: Buffer, contentEncoding?: string | string[]): string {
+  if (body.length === 0) {
+    return ''
+  }
+
+  const raw = Array.isArray(contentEncoding) ? contentEncoding[0] : contentEncoding
+
+  const encoding = String(raw || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase()
+
+  if (encoding === 'gzip' || encoding === 'x-gzip') {
+    return gunzipSync(body, { maxOutputLength: MAX_DECOMPRESSED_HTTP_BODY_BYTES }).toString('utf8')
+  }
+
+  if (encoding === 'deflate') {
+    return inflateSync(body, { maxOutputLength: MAX_DECOMPRESSED_HTTP_BODY_BYTES }).toString('utf8')
+  }
+
+  return body.toString('utf8')
+}
+
+/** Decode, validate status/content-type, and parse a JSON backend HTTP response. */
+function parseJsonHttpResponse(
+  url: string,
+  res: Pick<http.IncomingMessage, 'headers' | 'statusCode' | 'statusMessage'>,
+  chunks: readonly Buffer[]
+): unknown {
+  const text = decodeHttpBody(Buffer.concat(chunks), res.headers['content-encoding'])
+  const statusCode = res.statusCode || 500
+
+  if (statusCode >= 400) {
+    throw httpStatusError(res.statusCode, text, res.statusMessage)
+  }
+
+  // http.request never follows redirects, so any 3xx is a proxy or scheme/slash bounce.
+  if (statusCode >= 300) {
+    throw htmlResponseError(url, res.statusCode, res.headers.location)
+  }
+
+  if (!text) {
+    return null
+  }
+
+  const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
+  const contentType = String(res.headers['content-type'] || '')
+
+  if (looksHtml || contentType.includes('text/html')) {
+    throw htmlResponseError(url, res.statusCode)
+  }
+
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`)
+  }
+}
 
 // JSON pool: many small concurrent calls (session lists, config, prompts).
 const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
@@ -293,6 +356,7 @@ function isSchemeOrSlashRedirect(requestUrl: string, location: null | string): b
 export type { BackendFetchOptions }
 
 export {
+  decodeHttpBody,
   destroyKeepaliveAgents,
   downloadAgentFor,
   htmlResponseError,
@@ -300,6 +364,7 @@ export {
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  parseJsonHttpResponse,
   readJsonErrorBody,
   readStatusCode,
   shouldRetryRequest,
