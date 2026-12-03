@@ -32,6 +32,32 @@ RETIRED_ROW = "_retired_row"
 OWN_ROW = "_own_row"
 
 
+def flush_applied_steers_before_compaction(agent: Any, messages: list) -> None:
+    """Make applied, not merely queued, steer rows durable before the summary can drop them.
+
+    In-place compaction archives only rows already in the store. Unlike rotation it has no parent
+    flush, so a steer appended after the last tool-result flush could otherwise disappear from BOTH
+    raw row sets. Flush the live source before copying/pruning it, preserving the tool-call context
+    and the ordinary row identity/repair rules. No new receipt or content-bearing event is needed.
+    """
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.prompt_builder import STEER_DISPLAY_KIND
+
+    if not agent._session_db or getattr(agent, "_persist_disabled", False):
+        return
+    first = next((i for i, message in enumerate(messages) if isinstance(message, dict)
+                  and message.get("role") == "user" and message.get("display_kind") == STEER_DISPLAY_KIND
+                  and not message.get(_DB_PERSISTED_MARKER)), None)
+    if first is None:
+        return
+    current_idx = getattr(agent, "_persist_user_message_idx", None)
+    # Cold-resumed history may not be stamped yet. Never treat the applied steer itself as a
+    # durable prefix, even if a host's current-turn index has drifted past it.
+    prefix_end = min(current_idx, first) if type(current_idx) is int and current_idx >= 0 else 0
+    if agent._flush_messages_to_session_db(messages, conversation_history=messages[:prefix_end]) is not True:
+        raise RuntimeError("Cannot compact before applied steer rows are durable")
+
+
 def _positive_id(value: Any) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value

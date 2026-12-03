@@ -3540,7 +3540,8 @@ def _commit_compaction(
             from hermes_cli.partial_compress import rejoin_compressed_head_and_tail
             if in_place:
                 # In-place compaction: same session_id; soft-archive old turns (active=0, still
-                # searchable) + insert `compressed` atomically; no pre-flush (tail already in).
+                # searchable) + insert `compressed` atomically. Applied steers were flushed before
+                # summary dispatch; other unpersisted rows can still be carried in the tail.
                 # Tail rows tagged by compress() are archived as superseded duplicates, not
                 # compacted=1. Count against the FINAL list — salvage may have dropped rows.
                 tail_count = sum(1 for m in compressed if id(m) in _tail_tagged_ids)
@@ -3607,19 +3608,10 @@ def _commit_compaction(
                 agent._last_flushed_db_idx = 0
             else:
                 # Bind old_session_id first: it is the rollback key in the handler below.
-                # ── Rotation (legacy): end this session, fork a continuation ─ Flush any un-persisted
-                # current-turn messages to the OLD session before ending it, so they survive in the
-                # preserved parent transcript (#47202). (In-place skips this — see above.) Pass the
-                # already-durable prefix as conversation_history so the flush skips it by identity (#68196).
-                # Preflight compression runs BEFORE the normal turn flush has stamped the cold-resumed
-                # history dicts with _DB_PERSISTED_MARKER, so without a boundary
-                # _flush_messages_to_session_db treats every restored row as new and re-appends the whole
-                # transcript to the parent. turn_context anchors _persist_user_message_idx at the
-                # current-turn user message before preflight runs, so messages[:idx] is exactly the
-                # persisted prefix; only the current turn's new messages get written. Bound to
-                # old_session_id, hoisted above the flush: the ``except`` handler below keys its in-memory
-                # rollback off this name, so anything that fails from here on rolls the transcript back
-                # instead of leaving the failed attempt's compacted snapshot in place.
+                # Flush unpersisted current-turn rows to the preserved parent before ending it.
+                # The persist index separates cold-resumed history from this turn, avoiding duplicate
+                # parent rows. Bind the rollback key first: a failed publication must restore the
+                # original live transcript, not hand back the uncommitted compacted snapshot.
                 old_session_id = agent.session_id
                 if verbatim_tail:
                     # Publish the kept exchanges with the head, as the in-place branch stores them: the
@@ -3726,6 +3718,9 @@ def _run_summary_phase(
 
     try:
         lease.start_refresher()
+        if in_place:
+            from agent.conversation_compression_archive import flush_applied_steers_before_compaction
+            flush_applied_steers_before_compaction(agent, messages)
         if not in_place:
             _adopted_parent = _adopt_grown_durable_parent(agent, lease, messages)
             if _adopted_parent is not None:

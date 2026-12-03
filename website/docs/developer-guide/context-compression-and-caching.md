@@ -346,6 +346,7 @@ With `compression.in_place: true` (the default), a compaction **rewrites the liv
 
 Consumers observe the mode rather than diffing session ids:
 
+- Applied steering is retained as ordinary typed `display_kind="steer"` user rows. Before an in-place summary can fold an unpersisted steer away, the agent flushes its live source transcript under the compression lease. The original row then remains in the active or archived raw transcript even when the summary omits it. A failed flush aborts compaction before summary dispatch; queued-but-not-applied or rejected steering does not acquire an applied row. This is transcript evidence of insertion into the live context, not proof that a model acted on the guidance. No steer text or compaction content is added to compaction events, and rotation keeps its existing parent-flush behavior.
 - The `session:compress` event carries `in_place: true/false` and `old_session_id` (empty string in in-place mode, since there is no old id).
 - The gateway re-baselines transcript handling from the agent's rotation-independent `_last_compaction_in_place` flag, not from an id-change diff.
 
