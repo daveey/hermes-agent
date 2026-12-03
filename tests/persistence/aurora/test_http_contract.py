@@ -238,3 +238,57 @@ def test_missing_append_is_not_session_creation(store, control_plane):
         store.messages.append("missing", NewMessage(role="user", content="x"))
     assert "missing" not in control_plane.sessions
     assert not any(call[0] == "POST" for call in control_plane.calls)
+
+
+def test_message_reactions_wire_contract(store, control_plane):
+    cp = control_plane
+    cp.response_overrides[("POST", "/v1/sessions/s1/messages/42/reactions")] = {
+        "found": True,
+        "row_id": 42,
+        "reactions": [
+            {"emoji": "👍", "author": "user", "at": 1700000001.5},
+            {"emoji": "👀", "author": "agent", "at": 1700000002.0, "seen": True},
+        ],
+    }
+    res = store.messages.set_reaction("s1", 42, "👍", author="user")
+    assert cp.calls[-1] == (
+        "POST",
+        "/v1/sessions/s1/messages/42/reactions",
+        {},
+        {"emoji": "👍", "author": "user", "profile_name": "work"},
+    )
+    assert res is not None and len(res) == 2
+    assert (res[0].emoji, res[0].author, res[0].at, res[0].seen) == ("👍", "user", 1700000001.5, False)
+    assert (res[1].emoji, res[1].author, res[1].at, res[1].seen) == ("👀", "agent", 1700000002.0, True)
+
+    cp.response_overrides[("POST", "/v1/sessions/s1/messages/999/reactions")] = {
+        "found": False,
+        "reactions": None,
+    }
+    assert store.messages.set_reaction("s1", 999, "👍", author="user") is None
+
+    cp.response_overrides[("POST", "/v1/sessions/s1/messages/reactions/take-unseen")] = {
+        "reactions": [
+            {"row_id": 42, "role": "assistant", "emoji": "👍", "text": "hello"},
+        ],
+    }
+    unseen = store.messages.take_unseen_reactions("s1", author="user")
+    assert cp.calls[-1] == (
+        "POST",
+        "/v1/sessions/s1/messages/reactions/take-unseen",
+        {},
+        {"author": "user", "profile_name": "work"},
+    )
+    assert len(unseen) == 1
+    assert (unseen[0].row_id, unseen[0].role, unseen[0].emoji, unseen[0].text) == (42, "assistant", "👍", "hello")
+
+
+def test_message_reactions_refuse_on_read_only_handle(control_plane, no_sqlite):
+    cp = control_plane
+    with assembly.open_persistence_reader(cp.home) as reader:
+        before = len(cp.calls)
+        with pytest.raises(PermanentStoreError, match="read-only"):
+            reader.messages.set_reaction("s1", 1, "👍", author="user")
+        with pytest.raises(PermanentStoreError, match="read-only"):
+            reader.messages.take_unseen_reactions("s1", author="user")
+        assert len(cp.calls) == before

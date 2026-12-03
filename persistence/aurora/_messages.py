@@ -28,6 +28,7 @@ from ..conversation.messages import (
     PrUrlHit,
     PrunedRowChange,
     PruneRewriteResult,
+    Reaction,
     ReadCheck,
     ReplaceMode,
     ReplaceResult,
@@ -41,6 +42,7 @@ from ..conversation.messages import (
     TranscriptRead,
     TranscriptRow,
     TranscriptView,
+    UnseenReaction,
     Watermark,
 )
 from ..core.conventions import RowVisibility
@@ -537,6 +539,79 @@ class AuroraMessages(UnsupportedRepository):
             },
             entity="session",
             entity_id=str(session_id),
+        )
+
+    def set_reaction(
+        self,
+        session_id: SessionId,
+        message_id: MessageId,
+        emoji: Optional[str],
+        *,
+        author: str,
+    ) -> Optional[tuple[Reaction, ...]]:
+        ctx: Context = self._ctx
+        ctx.require_writable()
+        if not session_id or message_id is None:
+            return None
+        out = ctx.transport.request(
+            "POST",
+            f"/v1/sessions/{quote(session_id)}/messages/{int(message_id)}/reactions",
+            body={
+                "emoji": emoji,
+                "author": author,
+                "profile_name": ctx.profile,
+            },
+            entity="session",
+            entity_id=str(session_id),
+        )
+        if not out or not out.get("found"):
+            return None
+        raw = out.get("reactions")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(
+            Reaction(
+                emoji=r.get("emoji"),
+                author=r.get("author"),
+                at=float(r.get("at") or 0.0),
+                seen=bool(r.get("seen")),
+            )
+            for r in raw
+            if isinstance(r, dict)
+        )
+
+    def take_unseen_reactions(
+        self,
+        session_id: SessionId,
+        *,
+        author: str = "user",
+    ) -> tuple[UnseenReaction, ...]:
+        ctx: Context = self._ctx
+        ctx.require_writable()
+        if not session_id:
+            return ()
+        out = ctx.transport.request(
+            "POST",
+            f"/v1/sessions/{quote(session_id)}/messages/reactions/take-unseen",
+            body={
+                "author": author,
+                "profile_name": ctx.profile,
+            },
+            entity="session",
+            entity_id=str(session_id),
+        )
+        raw = (out or {}).get("reactions")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(
+            UnseenReaction(
+                row_id=MessageId(int(p["row_id"])),
+                role=str(p.get("role") or ""),
+                emoji=str(p.get("emoji") or ""),
+                text=str(p.get("text") or ""),
+            )
+            for p in raw
+            if isinstance(p, dict) and p.get("row_id") is not None
         )
 
     # ── reads ──
