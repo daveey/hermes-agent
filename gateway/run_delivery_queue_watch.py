@@ -35,6 +35,7 @@ class DeliveryQueueWatch:
         self.drain = drain
         self._served: list = list(homes())
         self._remote_stamps: dict[str, tuple[str, ...]] = {}
+        self._home_stamps: dict[str, tuple] = {}
         self._seen = None
         self.changed()
 
@@ -51,7 +52,15 @@ class DeliveryQueueWatch:
         remote = {}
         for home in self._served:
             path = queue_path(home)
-            primary = connect_primary(path, home=home)
+            try:
+                primary = connect_primary(path, home=home)
+            except sqlite3.Error:
+                # A malformed or unreadable activation receipt closes only this
+                # home.  Do not let one profile suppress healthy homes below it.
+                logging.getLogger(__name__).debug(
+                    "Cron primary queue selection unavailable for home", exc_info=True)
+                stamps.append(self._home_stamps.get(str(path), ("unavailable", str(path))))
+                continue
             if primary is not None:
                 scope = primary.config.scope
                 try:
@@ -66,7 +75,9 @@ class DeliveryQueueWatch:
                 finally:
                     primary.close()
                 remote[scope] = keys
-                stamps.append((scope, keys))
+                stamp = (scope, keys)
+                self._home_stamps[str(path)] = stamp
+                stamps.append(stamp)
                 continue
             for candidate in (path, path.with_name(path.name + "-wal")):
                 try:

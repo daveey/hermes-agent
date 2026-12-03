@@ -215,3 +215,20 @@ def test_invalid_receipt_keeps_housekeeping_alive_without_local_fallback(remote_
     (home / "cron-aurora-primary.json").write_text("not-json")
     assert watch.changed() is False
     assert not list(home.rglob("*.db"))
+
+
+def test_invalid_receipt_does_not_hide_healthy_home(remote_queue):
+    home, _requests = remote_queue
+    healthy = home / "profiles" / "healthy-after-invalid"
+    healthy.mkdir(parents=True)
+    _activate(healthy)
+    watch = DeliveryQueueWatch(lambda: [home, healthy], lambda: None)
+    (home / "cron-aurora-primary.json").write_text("not-json")
+    token = set_hermes_home_override(str(healthy))
+    try:
+        delivery_queue.enqueue("healthy-after-invalid", {"id": "job"}, "hello")
+    finally:
+        reset_hermes_home_override(token)
+    assert watch.changed() is True
+    assert watch.changed() is False
+    assert not list(home.rglob("*.db"))
