@@ -37,6 +37,7 @@ from gateway.run_shutdown_home_notice import (
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from utils.files import read_json_or_none
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1298,14 +1299,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import _hermes_home
         return _hermes_home / self._STUCK_LOOP_FILE
 
-    @staticmethod
-    def _read_json_counts(path: Path) -> Optional[dict]:
-        """Parsed counter dict, or None when the file is missing/unreadable (no exists() pre-check needed)."""
-        try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            return None
-
     def _increment_restart_failure_counts(self, active_session_keys: set) -> None:
         """Increment persisted restart-failure counters for active sessions; drop the rest (loop broken)."""
         from gateway.stuck_loop_counts import increment_restart_failure_counts
@@ -1316,7 +1309,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         path = self._stuck_loop_counts_path()
         if not path.exists():
             return 0
-        counts = self._read_json_counts(path)
+        counts = read_json_or_none(path)
         if counts is None:
             return 0
         suspended = 0

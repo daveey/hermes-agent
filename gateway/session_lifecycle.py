@@ -33,16 +33,6 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.isoformat() if dt else None
 
 
-def _parse_iso(value) -> Optional[datetime]:
-    """``datetime.fromisoformat`` that returns None for empty/malformed input."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return None
-
-
 # Auto-continue freshness window (1 hour) after the ``resume_pending`` mark; ``gateway/run.py``
 # bridges config.yaml ``agent.gateway_auto_continue_freshness`` into the env var at startup.
 _AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT = 60 * 60

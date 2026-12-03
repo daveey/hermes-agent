@@ -14,19 +14,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from utils.files import read_json_or_none
+from utils.timestamps import parse_iso_datetime as parse_iso
+
 logger = logging.getLogger(__name__)
 
 CLAIM_STALE_SECONDS = 3600.0
 # This process image: ``os.execvp`` (hermes_cli/relaunch.py) keeps the pid and its start time, so a
 # claim the image before the exec took would otherwise look held by a live owner until this exits.
 _IMAGE = uuid.uuid4().hex
-
-
-def parse_iso(ts: Optional[str]) -> Optional[datetime]:
-    try:
-        return datetime.fromisoformat(ts) if ts else None
-    except (TypeError, ValueError):
-        return None
 
 
 def interval_due(
@@ -78,11 +74,7 @@ def _owner_record() -> dict[str, Any]:
 
 def _read_owner(lock: Path) -> Optional[dict[str, Any]]:
     """The claim's owner record; ``None`` when unreadable or a bare pid (a claim of an older Hermes)."""
-    try:
-        data = json.loads(lock.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_or_none(lock)
 
 
 def _owner_alive(owner: Optional[dict[str, Any]]) -> Optional[bool]:

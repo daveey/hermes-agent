@@ -15,6 +15,7 @@ from datetime import datetime, timezone, UTC
 from typing import Any, Optional, Tuple
 
 from hermes_time import safe_strftime
+from utils.timestamps import parse_iso_datetime
 
 
 # Leading timestamp prefix, either the current human format
@@ -57,13 +58,9 @@ def _localize(dt: datetime, tz) -> Optional[float]:
 
 
 def _parse_iso(text: str, tz=None) -> Optional[float]:
-    """Parse an ISO-8601 string (incl. ``+0200`` offsets fromisoformat rejects)."""
-    for parse in (datetime.fromisoformat, lambda t: datetime.strptime(t, "%Y-%m-%dT%H:%M:%S%z")):
-        try:
-            return _localize(parse(text), tz)
-        except (TypeError, ValueError):
-            continue
-    return None
+    """Parse an ISO-8601 string (incl. ``+0200`` offsets) and localize to ``tz``."""
+    dt = parse_iso_datetime(text)
+    return _localize(dt, tz) if dt is not None else None
 
 
 def _parse_timestamp_match(match: re.Match, tz=None) -> Optional[float]:

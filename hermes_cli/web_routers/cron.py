@@ -26,6 +26,7 @@ from hermes_cli.web_server_cron import (
 from hermes_cli.web_models import AutomationBlueprintInstantiate, CronJobCreate, CronJobUpdate
 from hermes_cli.web_routers._common import log as _log
 from hermes_time import get_timezone as _get_timezone
+from utils.timestamps import parse_iso_epoch as _iso_to_epoch
 from persistence.authority.bindings import legacy_cron_run_job
 from persistence.conversation.sessions import SessionWindow
 from hermes_constants import (
@@ -281,13 +282,7 @@ def _cron_job_last_run_timestamp(job: Optional[dict[str, Any]]) -> Optional[floa
     if isinstance(raw, (int, float)):
         return float(raw)
     if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return None
-        try:
-            return datetime.fromisoformat(text).timestamp()
-        except ValueError:
-            return None
+        return _iso_to_epoch(raw)
     return None
 
 
@@ -317,15 +312,6 @@ def _cron_output_run_row(started_at: float, title: str, preview: Optional[str]) 
         "archived": False,
         "is_active": False,
     }
-
-
-def _iso_to_epoch(text: Any) -> Optional[float]:
-    if not isinstance(text, str) or not text.strip():
-        return None
-    try:
-        return datetime.fromisoformat(text.strip()).timestamp()
-    except ValueError:
-        return None
 
 
 def _owner_profile_executions(canonical_job_id: str) -> list[dict[str, Any]]:

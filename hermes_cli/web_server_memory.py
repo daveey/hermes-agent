@@ -1,14 +1,16 @@
 """Memory-provider dashboard helpers: manifest/schema loading, setup-env and dependency probes, configured-status discovery.
 """
 
-import logging
 import json
+import logging
 import os
 import shlex
 import subprocess
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from utils.files import read_json_or_empty
 
 # Same logger the code used before extraction (record parity).
 _log = logging.getLogger("hermes_cli.web_server")
@@ -196,15 +198,6 @@ def _normalize_memory_provider_schema(name: str, provider: Any) -> list[dict[str
     return fields
 
 
-def _read_json_file(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
-    except Exception:
-        _log.debug("Failed to read JSON config from %s", path, exc_info=True)
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _read_memory_provider_existing_values(name: str) -> dict[str, Any]:
     """Best-effort read of existing provider config across legacy/native stores."""
     from hermes_cli.config import get_hermes_home, load_config
@@ -212,7 +205,7 @@ def _read_memory_provider_existing_values(name: str) -> dict[str, Any]:
     hermes_home = get_hermes_home()
     values: dict[str, Any] = {}
     for path in (hermes_home / f"{name}.json", hermes_home / name / "config.json"):
-        values.update(_read_json_file(path))
+        values.update(read_json_or_empty(path))
 
     try:
         cfg = load_config()

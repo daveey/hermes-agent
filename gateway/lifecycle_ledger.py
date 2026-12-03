@@ -22,6 +22,9 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from utils.files import read_json_or_none
+from utils.timestamps import parse_iso_datetime
+
 logger = logging.getLogger(__name__)
 
 
@@ -167,9 +170,7 @@ def _heartbeat_oom_baseline(sentinel: dict[str, Any], hb: dict[str, Any]) -> Any
     pid = hb.get("pid")
     if type(pid) is not int or pid != sentinel.get("pid"):
         return None
-    from gateway.memory_status import _parse_iso
-
-    written = _parse_iso(hb.get("updated_at"))
+    written = parse_iso_datetime(hb.get("updated_at"), default_tz=UTC)
     if written is None:
         return None
     claimed = sentinel.get("start_time")
@@ -200,14 +201,6 @@ def _oom_kill_scope(prior: Any) -> Optional[str]:
     if type(before) is int and type(after) is int and after > before:
         return source
     return None
-
-
-def _read_json(path: Path) -> Optional[dict[str, Any]]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _write_sentinel(payload: dict[str, Any], home: Optional[Path]) -> None:
@@ -283,7 +276,7 @@ def _suspected_oom(mem: dict[str, Any]) -> bool:
 
 def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Evidence dict when the previous life died uncleanly, else ``None``. Read-only."""
-    return _unclean_exit_evidence(_read_json(get_lifecycle_sentinel_path(home)), home)
+    return _unclean_exit_evidence(read_json_or_none(get_lifecycle_sentinel_path(home)), home)
 
 
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
@@ -306,7 +299,7 @@ def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Pa
     try:
         from gateway.shutdown_watchdog import get_loop_heartbeat_path
 
-        hb = _read_json(get_loop_heartbeat_path(home)) or {}
+        hb = read_json_or_none(get_loop_heartbeat_path(home)) or {}
     except Exception:
         logger.debug("Heartbeat unreadable for unclean-exit evidence", exc_info=True)
         hb = {}
@@ -439,7 +432,7 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
     evidence: Optional[dict[str, Any]] = None
     watchdog_exit: dict[str, Any] = {}
     try:
-        sentinel = _read_json(get_lifecycle_sentinel_path(home)) or {}  # one read for both verdicts
+        sentinel = read_json_or_none(get_lifecycle_sentinel_path(home)) or {}  # one read for both verdicts
         evidence = _unclean_exit_evidence(sentinel, home)
         if evidence is not None:
             _report_unclean_exit(evidence, home, defer_integrity_check=defer_integrity_check)
@@ -545,7 +538,7 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
     be clobbered.  ``pid=None`` / malformed sentinels have unknown ownership → left alone.
     """
     try:
-        sentinel = _read_json(get_lifecycle_sentinel_path(home))
+        sentinel = read_json_or_none(get_lifecycle_sentinel_path(home))
         if sentinel is not None and sentinel.get("pid") != os.getpid():
             return
         exited: dict[str, Any] = {"phase": "exited", "pid": os.getpid(), "exit_code": exit_code, "exit_reason": reason,
@@ -566,7 +559,7 @@ def read_prior_exit_label(profile_home: Path) -> str:
     """``clean``/``unclean``/``unknown`` for the profile's last gateway life; annotates
     ``container-boot.log``.  ``running`` is unclean: the old PID namespace is gone at container boot."""
     try:
-        phase = (_read_json(get_lifecycle_sentinel_path(profile_home)) or {}).get("phase")
+        phase = (read_json_or_none(get_lifecycle_sentinel_path(profile_home)) or {}).get("phase")
         return {"exited": "clean", "running": "unclean"}.get(phase, "unknown")
     except Exception:
         return "unknown"

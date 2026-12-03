@@ -21,9 +21,9 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.memory_status import _parse_iso
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
+from utils.timestamps import parse_iso_datetime
 
 _log = logging.getLogger(__name__)
 
@@ -165,7 +165,7 @@ def _marker_is_expired(body: dict[str, Any]) -> bool:
     """
     global _expiry_logged_for
     raw = body.get("requested_at")
-    requested_at = _parse_iso(raw)
+    requested_at = parse_iso_datetime(raw, default_tz=UTC)
     if requested_at is None:
         return False
     age = (datetime.now(UTC) - requested_at).total_seconds()

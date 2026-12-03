@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from utils.files import read_json_or_empty
+
 
 logger = logging.getLogger("hermes_cli.models")
 
@@ -84,8 +86,7 @@ def _reasoning_caps_disk_path() -> Path:
 
 
 def _read_reasoning_caps_disk() -> dict[str, Any]:
-    from hermes_cli.models import _read_json_cache
-    return _read_json_cache(_reasoning_caps_disk_path()) or {}
+    return read_json_or_empty(_reasoning_caps_disk_path())
 
 
 def _load_reasoning_caps_disk(url: str) -> tuple[Optional[Caps], float]:

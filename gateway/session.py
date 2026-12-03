@@ -19,10 +19,11 @@ from gateway.session_identity import receiving_bridge_home, transport_profile_of
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from session_keys import profile_from_session_key_namespace
+from utils.timestamps import parse_iso_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -608,7 +609,7 @@ class SessionEntry:
             except ValueError as e:
                 logger.debug("Unknown platform value %r: %s", data["platform"], e)
         token = data.get("active_turn_token")
-        started_at = _parse_iso(data.get("active_turn_started_at"))
+        started_at = parse_iso_datetime(data.get("active_turn_started_at"))
         if not isinstance(token, str) or not token:
             # The pair is written atomically; a partial/malformed pair must not auto-resume.
             token = started_at = None
@@ -633,7 +634,7 @@ class SessionEntry:
             updated_at=datetime.fromisoformat(data["updated_at"]), origin=origin,
             display_name=data.get("display_name"), platform=platform,
             chat_type=data.get("chat_type", "dm"), metadata=dict(data.get("metadata") or {}),
-            last_resume_marked_at=_parse_iso(data.get("last_resume_marked_at")),
+            last_resume_marked_at=parse_iso_datetime(data.get("last_resume_marked_at")),
             active_turn_token=token, active_turn_started_at=started_at,
             model_override=sanitize_model_override(data.get("model_override")),
             prompt_pin=sanitize_prompt_pin(data.get("prompt_pin")),

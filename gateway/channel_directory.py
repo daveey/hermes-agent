@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_cli.config import get_hermes_home
 from utils import atomic_json_write
+from utils.files import read_json_or_empty
 
 logger = logging.getLogger(__name__)
 
@@ -51,24 +52,13 @@ def _read_json(path: Path) -> Any:
         return json.load(f)
 
 
-def _load_json_dict(path: Path) -> dict[str, Any]:
-    """Read a JSON object from *path*; {} when missing, unreadable, or not a dict."""
-    if not path.exists():
-        return {}
-    try:
-        data = _read_json(path)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def _apply_channel_aliases(platforms: dict[str, Any]) -> None:
     """Overlay friendly names onto directory entries by chat_id, in place.
 
     An aliased id not yet discovered gets a placeholder entry so a freshly-created
     group is addressable by name before its first message.
     """
-    for plat_name, id_map in _load_json_dict(_aliases_path()).items():
+    for plat_name, id_map in read_json_or_empty(_aliases_path()).items():
         if not isinstance(id_map, dict):
             continue
         entries = platforms.setdefault(plat_name, [])

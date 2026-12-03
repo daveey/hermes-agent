@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 from agent.secret_scope import get_secret_str
 from hermes_cli.urllib_security import url_origin
+from utils.files import read_json_or_none
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.models")
@@ -633,10 +634,8 @@ def _ollama_cloud_cache_path() -> Path:
 
 def _load_ollama_cloud_cache(*, ignore_ttl: bool = False) -> Optional[dict]:
     """Load cached Ollama Cloud models from disk (None when missing, empty, or stale)."""
-    from hermes_cli.models import _read_json_cache
-
     try:
-        data = _read_json_cache(_ollama_cloud_cache_path())
+        data = read_json_or_none(_ollama_cloud_cache_path())
         models = data.get("models") if data is not None else None
         if not (isinstance(models, list) and models):
             return None

@@ -32,6 +32,7 @@ from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_m
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.urllib_security import open_credentialed_url
 from hermes_cli.version_info import hermes_user_agent
+from utils.files import read_json_or_empty, read_json_or_none
 from hermes_cli.models_catalog_static import (
     CuratedFallbackModels,
     CANONICAL_PROVIDERS,
@@ -87,16 +88,6 @@ def _get_json(
             body = gzip.decompress(body)
         return json.loads(body.decode())
 
-
-
-def _read_json_cache(path: Path, *, errors=Exception) -> Optional[dict]:
-    """Load a JSON-object cache file; None when missing, unreadable, or not a dict."""
-    try:
-        with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-    except errors:
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _write_json_cache(path: Path, data: Any, **dump_kwargs: Any) -> None:
@@ -163,7 +154,7 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
     """Fresh curated catalog from disk, or None (missing, corrupt, expired, or empty).
 
     ``allow_stale`` ignores the TTL — the cache-only read path prefers a stale copy over a live GET."""
-    obj = _read_json_cache(_openrouter_catalog_disk_path())
+    obj = read_json_or_none(_openrouter_catalog_disk_path())
     if obj is None:
         return None
     try:
@@ -362,7 +353,7 @@ def _nous_recommended_disk_path() -> Path:
 
 def _read_nous_recommended_disk(base: str) -> tuple[dict[str, Any], float] | None:
     """Return the last good payload and its age for the freshness check."""
-    blob = _read_json_cache(_nous_recommended_disk_path(), errors=(OSError, json.JSONDecodeError, UnicodeDecodeError))
+    blob = read_json_or_none(_nous_recommended_disk_path())
     entry = (blob or {}).get(base)
     data = entry.get("data") if isinstance(entry, dict) else None
     if not isinstance(data, dict) or not data:
@@ -381,7 +372,7 @@ def _write_nous_recommended_disk(base: str, data: dict[str, Any]) -> None:
         return
     path = _nous_recommended_disk_path()
     try:
-        blob = _read_json_cache(path, errors=(OSError, json.JSONDecodeError, UnicodeDecodeError)) or {}
+        blob = read_json_or_empty(path)
         blob[base] = {"data": data, "ts": time.time()}
         _write_json_cache(path, blob, indent=2)
     except OSError as exc:
@@ -1948,7 +1939,7 @@ def _credential_fingerprint(provider: str) -> str:
 def _load_provider_models_cache() -> dict:
     """Return the full cache dict, or {} on any error."""
     try:
-        return _read_json_cache(_provider_models_cache_path()) or {}
+        return read_json_or_empty(_provider_models_cache_path())
     except Exception:
         return {}
 

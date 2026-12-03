@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from agent.i18n import t
+from utils.files import read_json_or_empty
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
 _SUBAGENT_TOOL_NAMES = frozenset({"delegate_task"})
@@ -236,16 +237,6 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
     return payload
 
 
-def _read_json_dict(path: Path) -> dict[str, Any]:
-    try:
-        if not path.is_file():
-            return {}
-        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, json.JSONDecodeError, ValueError):
-        return {}
-
-
 def _validated_grafana_sweeper_url(hermes_home: Path) -> Optional[str]:
     from hermes_cli.config_backend import config_exists, read_config_doc_readonly
 
@@ -275,11 +266,11 @@ def read_sweeper_telemetry_summary(session_id: Optional[str] = None) -> Optional
     from hermes_constants import get_hermes_home
 
     hermes_home = Path(get_hermes_home())
-    comp = _read_json_dict(hermes_home / "cache" / "compaction_telemetry.json")
-    rot = _read_json_dict(hermes_home / "session-rotate" / "metrics.json")
+    comp = read_json_or_empty(hermes_home / "cache" / "compaction_telemetry.json")
+    rot = read_json_or_empty(hermes_home / "session-rotate" / "metrics.json")
     agy_env = os.environ.get("AGY_SWEEPER_SUMMARY_PATH")
     agy_path = Path(agy_env).expanduser() if agy_env else (Path.home() / ".local" / "state" / "agy-sweeper" / "telemetry_summary.json")
-    agy = _read_json_dict(agy_path)
+    agy = read_json_or_empty(agy_path)
     grafana_url = _validated_grafana_sweeper_url(hermes_home)
 
     if not comp and not rot and not agy and not grafana_url:

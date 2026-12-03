@@ -25,6 +25,7 @@ from hermes_constants import get_hermes_home
 from agent.skill_utils import get_disabled_skill_names
 from tools import skill_usage
 from utils import atomic_json_write
+from utils.timestamps import parse_iso_datetime
 
 
 # v0.23.3 and earlier gateways cache agent.skill_utils at boot without get_skill_desc_limit.
@@ -161,12 +162,6 @@ def get_consolidate() -> bool:
 
 # --- Idle / interval check ---
 
-def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
-    from agent.idle_schedule import parse_iso
-
-    return parse_iso(ts)
-
-
 def should_run_now(now: Optional[datetime] = None) -> bool:
     """Gates: curator.enabled, not paused, ``last_run_at`` present AND older than interval_hours. First observation seeds
     ``last_run_at`` to now and defers one interval, so a fresh install/update never mutates the library on its first tick.
@@ -239,12 +234,12 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
             continue
         # A bundled skill's telemetry record predates the curator's first sight of it; anchor the clock here, once.
         if (row.get("provenance") == "bundled" and int(row.get("use_count", 0) or 0) == 0
-                and not _parse_iso(row.get("last_activity_at")) and not row.get("first_seen_at")):
+                and not parse_iso_datetime(row.get("last_activity_at")) and not row.get("first_seen_at")):
             _u.reanchor_clock(name)
             counts["seeded"] += 1
             continue
         # Never-active skills anchor on created_at so they don't self-archive.
-        anchor = _parse_iso(row.get("last_activity_at")) or _parse_iso(row.get("created_at")) or now
+        anchor = parse_iso_datetime(row.get("last_activity_at")) or parse_iso_datetime(row.get("created_at")) or now
         if anchor.tzinfo is None:
             anchor = anchor.replace(tzinfo=UTC)
         current = row.get("state", _u.STATE_ACTIVE)

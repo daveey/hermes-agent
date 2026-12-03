@@ -24,6 +24,7 @@ from typing import Any, Iterator, Optional
 
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_live
 from utils import atomic_json_write, default_new_file_mode
+from utils.files import read_json_or_empty, read_json_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -187,14 +188,6 @@ def session_draining_backend_message(session_id: str, entry: dict[str, Any], por
     )
 
 
-def _read_json_dict(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def _strict_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -251,7 +244,7 @@ def _draining_always_on_backend_port(
     if registry_home.parent.name == "profiles":
         candidates.append(registry_home.parent.parent / "desktop-ssh" / "always-on")
     for always_on_dir in candidates:
-        active = _read_json_dict(always_on_dir / "active.json")
+        active = read_json_or_none(always_on_dir / "active.json")
         active_port = _positive_int(active.get("port")) if active else None
         active_pid = _positive_int(active.get("pid")) if active else None
         raw_warming = active.get("warming") if active else None
@@ -259,8 +252,8 @@ def _draining_always_on_backend_port(
             p for item in (raw_warming if isinstance(raw_warming, list) else ())
             if (p := _positive_int(item)) is not None
         }
-        superseded = _read_json_dict(always_on_dir / "superseded.json") or {}
-        demoted = _read_json_dict(always_on_dir / "demoted.json") or {}
+        superseded = read_json_or_empty(always_on_dir / "superseded.json")
+        demoted = read_json_or_empty(always_on_dir / "demoted.json")
         backends_dir = always_on_dir / "backends"
         if backends_dir.is_dir():
             try:
@@ -269,7 +262,7 @@ def _draining_always_on_backend_port(
                 backend_files = []
             draining_port: int | None = None
             for backend_file in backend_files:
-                record = _read_json_dict(backend_file)
+                record = read_json_or_none(backend_file)
                 if not record or record.get("kind") != "always-on-backend":
                     continue
                 record_pid = _strict_int(record.get("pid"))

@@ -33,6 +33,7 @@ from urllib.parse import urlparse
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key, mkdir_under_hermes_home, secure_parent_dir
 from agent.credential_persistence import sanitize_borrowed_credential_payload
 from utils import atomic_json_write, env_float, file_cache_version, is_truthy_value
+from utils.timestamps import parse_iso_epoch
 from hermes_cli.auth_zai_kimi import (
     ZAI_ENDPOINTS, detect_zai_endpoint)
 from hermes_cli.auth_declared_providers import (
@@ -1708,18 +1709,7 @@ def _utc_now_z() -> str:
 
 
 def _parse_iso_timestamp(value: Any) -> Optional[float]:
-    text = value.strip() if isinstance(value, str) else ""
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except Exception:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.timestamp()
+    return parse_iso_epoch(value, default_tz=UTC)
 
 
 def _is_expiring(expires_at_iso: Any, skew_seconds: int) -> bool:

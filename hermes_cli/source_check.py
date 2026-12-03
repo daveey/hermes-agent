@@ -19,6 +19,7 @@ import urllib.request
 
 from hermes_constants import get_hermes_home
 from hermes_cli.source_releases import OFFICIAL_REPOSITORY, _GITHUB_ORIGIN, resolve_source_target
+from utils import read_json_or_empty
 
 logger = logging.getLogger(__name__)
 UPDATE_AVAILABLE_NO_COUNT = -1
@@ -251,10 +252,6 @@ class _Checkout:
     dirty: bool
 
 
-def _read_json(path: Path):
-    return _quiet(lambda: json.loads(path.read_text(encoding="utf-8-sig")))
-
-
 def _unsupported_reason(stamp: dict, root: Path, *, explicit_root: bool, embedded: Optional[str]) -> Optional[dict]:
     """Fields explaining why this install cannot self-update from Git, or None when it can."""
     from hermes_cli.config import detect_install_method
@@ -314,8 +311,8 @@ def _cached_status(cache_file: Path, identity: dict, now: float) -> Optional[dic
 
     Failures expire sooner so a transient network error does not hide updates for a day.
     """
-    cached = _read_json(cache_file)
-    if not (isinstance(cached, dict) and cached.get("identity") == identity
+    cached = read_json_or_empty(cache_file)
+    if not (cached.get("identity") == identity
             and isinstance(cached.get("status"), dict) and cached["status"].get("supported") is True):
         return None
     status = cached.get("status", {})
@@ -429,8 +426,7 @@ def _github_predates_runtime(repository: str, sha: str, cache_file: Path) -> Opt
     """Read an unfetched release without Git writes. Definite verdicts are immutable per SHA;
     unknown verdicts expire so passive cache hits do not repeatedly contact an unreachable GitHub.
     Schema blobs use raw.githubusercontent.com rather than spending the anonymous API quota."""
-    known = _read_json(cache_file)
-    known = known if isinstance(known, dict) else {}
+    known = read_json_or_empty(cache_file)
     cached = known.get(sha)
     if isinstance(cached, bool):
         return cached
@@ -549,7 +545,7 @@ def _branch_remote(co: _Checkout, selected_branch: str) -> str:
 def _heal_deleted_branch(branch_config_path: Path, desktop_config: dict) -> None:
     """Point the Desktop branch setting back at main after its branch was deleted upstream."""
     # Do not overwrite a concurrent choice made while the network probe ran.
-    if _read_json(branch_config_path) == desktop_config:
+    if read_json_or_empty(branch_config_path) == desktop_config:
         from utils import atomic_json_write
         atomic_json_write(branch_config_path, {**desktop_config, "branch": "main"})
 
@@ -647,7 +643,7 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
     channel = resolve_update_channel(config, root) if channel is None else validate_name(channel)
     forward_only = rides_default_channel(channel_record(config, root), channel, root)
     co = _read_checkout(root, _installed_git(git), embedded)
-    desktop_config = _read_json(branch_config_path) if branch_config_path else None
+    desktop_config = read_json_or_empty(branch_config_path) if branch_config_path else None
     configured_branch = _configured_branch(desktop_config)
     selected_branch = branch or configured_branch or _checked_out_branch(co.current_branch, "main")
     result.update(supported=True, currentSha=co.head, currentBranch=co.current_branch, dirty=co.dirty)

@@ -13,6 +13,7 @@ from datetime import datetime, timezone, UTC
 from typing import Any, Literal, Optional
 
 from hermes_cli.nous_billing import BillingLookupFailure, classify_billing_lookup_failure
+from utils.timestamps import parse_iso_epoch
 
 
 NousAccountInfoSource = Literal["jwt", "account_api", "inference_key", "none", "error"]
@@ -592,8 +593,8 @@ def _select_nous_pool_entry() -> Optional[Any]:
         return None
 
     def _entry_sort_key(entry: Any) -> tuple[float, float, int]:
-        agent_exp = _parse_iso_timestamp(getattr(entry, "agent_key_expires_at", None)) or 0.0
-        access_exp = _parse_iso_timestamp(getattr(entry, "expires_at", None)) or 0.0
+        agent_exp = parse_iso_epoch(getattr(entry, "agent_key_expires_at", None)) or 0.0
+        access_exp = parse_iso_epoch(getattr(entry, "expires_at", None)) or 0.0
         return (agent_exp, access_exp, -int(getattr(entry, "priority", 0) or 0))
 
     return max(entries, key=_entry_sort_key)
@@ -738,18 +739,6 @@ def _portal_base_url(state: dict[str, Any]) -> Optional[str]:
 
     value = _nous_portal_env_override() or state.get("portal_base_url")
     return value.strip().rstrip("/") if _nonblank(value) else None
-
-
-def _parse_iso_timestamp(value: Any) -> Optional[float]:
-    if not isinstance(value, str) or not value:
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except Exception:
-        return None
 
 
 def _coerce_str(value: Any) -> Optional[str]:
