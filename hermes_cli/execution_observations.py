@@ -16,7 +16,6 @@ WHITESPACE = ("\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u
               "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
 STATES = frozenset({"running", "queued", "waiting", "needs_user", "done", "failed", "cancelled", "unknown"})
 SOURCE_TTLS = {"sidebar": 180, "imported_owner": 600}
-CAPACITY_CODES = frozenset({"memory_pressure", "provider_limit", "placement", "dependency", "update_drain"})
 
 
 def epoch(value):
@@ -37,16 +36,6 @@ def ident(value):
 
 def _ttl(source_class):
     return SOURCE_TTLS.get(source_class) if isinstance(source_class, str) else None
-
-
-def capacity_reason(code, *, native_code, phase, evidence_ref):
-    """Retain concurrent native diagnostics and their causal phase, never a work state."""
-    if code not in CAPACITY_CODES or phase not in {"pre_claim", "post_claim", "post_start"}:
-        raise ValueError("unknown capacity diagnostic or phase")
-    if not all(isinstance(v, str) and v for v in (native_code, evidence_ref)):
-        raise ValueError("native code and evidence reference required")
-    return {"code": "capacity." + code, "native_code": native_code,
-            "phase": phase, "evidence_ref": evidence_ref}
 
 
 def _integral(value):

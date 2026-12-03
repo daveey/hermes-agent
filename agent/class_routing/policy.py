@@ -29,11 +29,6 @@ def is_class_selector(model):
     return isinstance(model, str) and model.startswith("class:")
 
 
-def exact_class_selector(model):
-    """Policy membership only; callers own normalization, never this predicate."""
-    return isinstance(model, str) and model in {f"class:{level}" for level in CLASSES}
-
-
 def _validate_route(route):
     if not isinstance(route, dict):
         raise ModelRoutingError("Route must be an exact provider/model/billing/weight/capabilities mapping")

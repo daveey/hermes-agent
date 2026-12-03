@@ -220,10 +220,6 @@ def stamp_automated(
     return rows
 
 
-def automated_policy_key(policy: AutomatedSourcePolicy) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    return tuple(policy), tuple(policy.interactive)
-
-
 def show_subagent_sessions(hermes_home: str | Path) -> bool:
     """``sessions.show_subagents`` from *hermes_home*'s own config.yaml. One ``serve`` lists many
     profiles' stores, so the store's home decides, never the process ``HERMES_HOME``. False when

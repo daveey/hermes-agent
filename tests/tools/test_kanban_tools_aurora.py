@@ -617,3 +617,23 @@ def test_gateway_kanban_watchers_skip_sqlite_when_aurora_configured(monkeypatch,
     assert runner._kanban_dispatcher_boot() is None
     asyncio.run(runner._kanban_notifier_watcher(interval=1.0))
     assert not list(no_sqlite.rglob("kanban.db"))
+
+
+@pytest.mark.parametrize("env_key", ["HERMES_AURORA_KANBAN", "HERMES_AURORA_PRIMARY"])
+def test_gateway_kanban_watchers_skip_sqlite_when_aurora_kanban_enabled_without_url(
+    monkeypatch, no_sqlite, env_key
+):
+    import asyncio
+    from gateway.kanban_watchers import GatewayKanbanWatchersMixin
+
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.setenv(env_key, "1")
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {"notify_in_gateway": True, "dispatch_in_gateway": True}})
+
+    class _DummyRunner(GatewayKanbanWatchersMixin):
+        _running = True
+
+    runner = _DummyRunner()
+    assert runner._kanban_dispatcher_boot() is None
+    asyncio.run(runner._kanban_notifier_watcher(interval=1.0))
+    assert not list(no_sqlite.rglob("kanban.db"))

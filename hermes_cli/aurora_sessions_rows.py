@@ -1,24 +1,11 @@
-"""Row-conversion helpers between Aurora control-plane JSON and Hermes SQLite/Desktop shapes."""
+"""Row-conversion helpers between Aurora control-plane JSON and Hermes Desktop shapes."""
 from __future__ import annotations
 
-import json
 import time
 from datetime import UTC, datetime
 from typing import Any, Optional
 
 _ACTIVE_WINDOW_S = 300.0
-
-_LIFECYCLE_PREFIXES = (
-    "[kanban]",
-    "✔ [",
-    "⏸ [",
-    "❓ [",
-    "[System]",
-    "[chat-closeout]",
-    "[session-repair]",
-    "Canonical user decision",
-    "[ASYNC DELEGATION BATCH COMPLETE",
-)
 
 
 def _iso_to_epoch(val: Any) -> Optional[float]:
@@ -43,25 +30,6 @@ def _iso_to_epoch(val: Any) -> Optional[float]:
         except ValueError:
             return None
     return None
-
-
-def _classify_channel(role: str, content: Any, display_kind: Optional[str]) -> str:
-    if display_kind == "kanban_notice":
-        return "lifecycle"
-    if role == "user" and isinstance(content, str) and content.lstrip().startswith(_LIFECYCLE_PREFIXES):
-        return "lifecycle"
-    return "chat"
-
-
-def _serialize_content_for_cp(content: Any) -> Optional[str]:
-    if content is None:
-        return None
-    if isinstance(content, str):
-        return content
-    try:
-        return json.dumps(content, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(content)
 
 
 def aurora_session_to_desktop_row(
@@ -212,70 +180,3 @@ def aurora_message_to_desktop_row(
         if extra_key in meta and meta[extra_key] is not None:
             msg[extra_key] = meta[extra_key]
     return msg
-
-
-def aurora_message_to_conversation_row(
-    raw_or_desktop: dict[str, Any], *, session_id: Optional[str] = None
-) -> dict[str, Any]:
-    """Convert an Aurora message dict (raw or desktop-normalized) into the exact SQLite row dict
-    expected by ``SessionDB._rows_to_conversation``, ``_dedupe_display_generations``, and
-    ``agent.transcript_repair.transcript_row_snapshot``."""
-    meta = raw_or_desktop.get("metadata") if isinstance(raw_or_desktop.get("metadata"), dict) else {}
-
-    def _pick(key: str, default: Any = None) -> Any:
-        if key in raw_or_desktop and raw_or_desktop[key] is not None:
-            return raw_or_desktop[key]
-        if key in meta and meta[key] is not None:
-            return meta[key]
-        return default
-
-    def _as_json_text(val: Any) -> Optional[str]:
-        if val is None or val == "":
-            return None
-        if isinstance(val, str):
-            return val
-        try:
-            return json.dumps(val, ensure_ascii=False)
-        except (TypeError, ValueError):
-            return None
-
-    content = _pick("content")
-    if isinstance(content, (list, dict)):
-        content = _as_json_text(content)
-    ts = _pick("timestamp")
-    if ts is None:
-        ts = _iso_to_epoch(raw_or_desktop.get("created_at")) or 0.0
-    row_id = _pick("id")
-    active_raw = _pick("active", 1)
-    compacted_raw = _pick("compacted", 0)
-    return {
-        "id": int(row_id) if row_id is not None else 0,
-        "session_id": _pick("session_id") or session_id or "",
-        "role": _pick("role") or "user",
-        "content": content,
-        "tool_call_id": _pick("tool_call_id"),
-        "tool_calls": _as_json_text(_pick("tool_calls")),
-        "tool_name": _pick("tool_name"),
-        "effect_disposition": _pick("effect_disposition"),
-        "finish_reason": _pick("finish_reason"),
-        "reasoning": _pick("reasoning"),
-        "reasoning_content": _pick("reasoning_content"),
-        "reasoning_details": _as_json_text(_pick("reasoning_details")),
-        "codex_reasoning_items": _as_json_text(_pick("codex_reasoning_items")),
-        "codex_message_items": _as_json_text(_pick("codex_message_items")),
-        "platform_message_id": _pick("platform_message_id"),
-        "observed": 1 if _pick("observed") else 0,
-        "_compressed_summary": 1 if _pick("_compressed_summary") else 0,
-        "timestamp": float(ts or 0.0),
-        "token_count": _pick("token_count"),
-        "active": 1 if active_raw else 0,
-        "compacted": 1 if compacted_raw else 0,
-        "display_order": _pick("display_order"),
-        "api_content": _pick("api_content"),
-        "display_kind": _pick("display_kind"),
-        "display_metadata": _as_json_text(_pick("display_metadata")),
-        "message_uid": _pick("message_uid"),
-        "absorbed_message_uids": _as_json_text(_pick("absorbed_message_uids")),
-        "tool_call_uids": _as_json_text(_pick("tool_call_uids")),
-        "tool_call_uid": _pick("tool_call_uid"),
-    }

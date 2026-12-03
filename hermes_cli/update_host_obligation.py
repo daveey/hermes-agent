@@ -104,11 +104,6 @@ def host_obligation_present() -> bool:
         return False
 
 
-def amend_host_obligation(**fields: Any) -> None:
-    """Merge ``fields`` into the armed record (test/diagnostic surface). Never raises."""
-    _update_record(lambda record: record.update(fields), "amend")
-
-
 def write_host_obligation(
     *, expected_sha: str = "", runtimes: Optional[list] = None, profile: str = "", owner: str = ""
 ) -> bool:

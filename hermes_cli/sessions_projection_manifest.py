@@ -521,10 +521,6 @@ def shape_violations(value: Mapping[str, Any], fields: Iterable[FieldSpec]) -> l
     return out
 
 
-def row_violations(row: Mapping[str, Any], projection: Projection) -> list[str]:
-    return shape_violations(row, projection.fields)
-
-
 def response_violations(value: Mapping[str, Any], endpoint: str,
                         selector: Mapping[str, Any]) -> list[str]:
     """Check an envelope against a route-bound, already validated selector.

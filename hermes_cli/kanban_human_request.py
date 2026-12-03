@@ -112,17 +112,3 @@ def needs_human(value: Any, *, kind: str | None = None) -> bool:
         return validate_human_request(value, kind=kind) is not None
     except ValueError:
         return False
-
-
-def validate_initial_request(value, initial_status, triage):
-    """Creation evidence is meaningful only for an explicitly parked card."""
-    request = validate_human_request(value)
-    if request is not None and (initial_status != "blocked" or triage):
-        raise ValueError("human_request requires initial_status='blocked' without triage")
-    return request
-
-
-def reject_timed_request(value):
-    """Automatic wake-up and a pending human action cannot share a block."""
-    if value is not None:
-        raise ValueError("human_request cannot be combined with automatic timed resumption")

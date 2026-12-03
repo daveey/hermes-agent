@@ -432,15 +432,6 @@ def _default_is_superseded(port: int) -> bool:
     return data.get("port") != port and port not in warming
 
 
-def _default_successor_pending(port: int) -> bool:
-    import importlib.util
-
-    if importlib.util.find_spec("hermes_cli.always_on_rollover") is not None:
-        from hermes_cli import always_on_rollover  # type: ignore[import-not-found]
-        return bool(always_on_rollover.successor_pending(port))
-    return _default_is_superseded(port)
-
-
 def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callable[[int], bool]] = None,
                               pending: Optional[Callable[[int], bool]] = None,
                               fence=None, poll_s: float = SUPERSEDED_POLL_S,
@@ -453,14 +444,11 @@ def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callabl
     """[daveey] An always-on blue/green backend (``hermes_cli/always_on_rollover``) runs this INSTEAD of the
     code-skew watchdog: the roller replaces it with a warmed successor, so it must not exit on skew before
     that successor serves. It retires (through the same idle fence) once ``active.json`` names neither its
-    port as active nor as warming. Registered as a skew watchdog: a core-update-paused turn still learns
-    that this process will be replaced (``tui_gateway.update_pause``), and ``successor_pending`` tells it the
-    successor is still booting or warming, which takes longer than a plain skew retirement. The poll is
-    fast (a file read), so an idle superseded backend hands its paused turns over seconds after the switch."""
+    port as active nor as warming."""
     global _ALWAYS_ON_PORT
     _ALWAYS_ON_PORT = int(port)
+    del pending
     check: Callable[[int], bool] = superseded or _default_is_superseded
-    on_the_way: Callable[[int], bool] = pending or _default_successor_pending
     count: Callable[[], Optional[int]] = http_connections or (lambda: open_http_connections(server))
     if skew_fn is None:
         from gateway.code_skew import detect_code_skew
@@ -503,23 +491,4 @@ def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callabl
                                       max_polls=max_polls, thread_name="always-on-superseded-watchdog",
                                       busy_poll_s=max(poll_s, SUPERSEDED_BUSY_POLL_S))
     _SKEW_WATCHDOGS[:] = [t for t in _SKEW_WATCHDOGS if t.is_alive()] + [thread]
-    _SUCCESSOR_PROBES[:] = [(t, p) for t, p in _SUCCESSOR_PROBES if t.is_alive()]
-    _SUCCESSOR_PROBES.append((thread, lambda: on_the_way(port)))
     return thread
-
-
-# [daveey] Live superseded watchdogs with their "successor on the way" probe (``successor_pending``).
-_SUCCESSOR_PROBES: list[tuple[threading.Thread, Callable[[], bool]]] = []
-
-
-def successor_pending() -> bool:
-    """Whether a live superseded watchdog in this process says its warmed successor is being prepared (or
-    already serves): a paused turn then waits past ``update_pause.HANDOFF_WAIT_S`` for it. Errors read False."""
-    for thread, probe in _SUCCESSOR_PROBES.copy():
-        if thread.is_alive():
-            try:
-                if probe():
-                    return True
-            except (OSError, ValueError, TypeError, KeyError):
-                _log.debug("successor probe failed", exc_info=True)
-    return False

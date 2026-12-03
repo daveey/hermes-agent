@@ -349,7 +349,7 @@ def _sample_workers() -> list[dict[str, Any]]:
     ]
 
 
-def test_env_helpers_and_tailscale_worker_daemon_env() -> None:
+def test_env_helpers() -> None:
     assert ak.is_enabled({"HERMES_AURORA_KANBAN": "1"}) is True
     assert ak.is_enabled({"HERMES_AURORA_KANBAN": "true"}) is True
     assert ak.is_enabled({"HERMES_AURORA_KANBAN": "0"}) is False
@@ -358,63 +358,6 @@ def test_env_helpers_and_tailscale_worker_daemon_env() -> None:
     assert ak.control_plane_url({}) == "http://127.0.0.1:8780"
     assert ak.control_plane_url({"HERMES_AURORA_CP_URL": "http://100.104.201.88:8780/"}) == "http://100.104.201.88:8780"
     assert ak.control_plane_token({"HERMES_CP_API_TOKEN": "secret-tok"}) == "secret-tok"
-
-    wenv = ak.worker_daemon_env(
-        cp_url="http://100.104.201.88:8780",
-        api_token="tok-ts",
-        max_slots=16,
-        capabilities=("linux", "git", "pytest", "pool:worker"),
-    )
-    assert wenv["HERMES_CONTROL_PLANE_URL"] == "http://100.104.201.88:8780"
-    assert wenv["HERMES_CP_API_TOKEN"] == "tok-ts"
-    assert wenv["HERMES_CONTROL_PLANE_TOKEN"] == "tok-ts"
-    assert wenv["HERMES_WORKER_MAX_SLOTS"] == "16"
-    assert wenv["HERMES_WORKER_CAPABILITIES"] == "linux,git,pytest,pool:worker"
-
-
-def test_translate_boards_matches_desktop_shape() -> None:
-    out = ak.translate_boards(_sample_lanes(), _sample_cards(), current="default")
-    assert out["current"] == "default"
-    by_slug = {b["slug"]: b for b in out["boards"]}
-    assert set(by_slug) == {"default", "hermes", "paused-lane"}
-    assert by_slug["default"]["is_current"] is True
-    assert by_slug["default"]["counts"]["running"] == 1
-    assert by_slug["default"]["counts"]["ready"] == 5
-    assert by_slug["default"]["counts"]["done"] == 2
-    assert by_slug["default"]["total"] == 10
-    assert by_slug["paused-lane"]["paused"] is True
-    assert by_slug["hermes"]["require_human_approval"] is True
-
-
-def test_translate_board_matches_desktop_columns_done_limit_and_card_fields() -> None:
-    out = ak.translate_board(_sample_cards(), _sample_lanes(), board="default", done_limit=1, now_s=NOW_S)
-    assert [c["name"] for c in out["columns"]] == list(ak.BOARD_COLUMNS)
-    assert out["source"] == "aurora"
-    assert out["now"] == NOW_S
-    cols = {c["name"]: c for c in out["columns"]}
-
-    # Done column ordered newest-completed-first and trimmed with total/omitted.
-    assert cols["done"]["total"] == 2
-    assert cols["done"]["omitted"] == 1
-    assert [t["id"] for t in cols["done"]["tasks"]] == ["t_done_new"]
-
-    # Ready body > 200 chars is preview-truncated just like board_read.py.
-    ready_pool = next(t for t in cols["ready"]["tasks"] if t["id"] == "t_ready_pool")
-    assert len(ready_pool["body"]) == 200
-    assert ready_pool["body_truncated"] is True
-    assert ready_pool["runs_on"] == ["linux", "pool:worker"]
-    assert ready_pool["age"]["created_age_seconds"] == 200
-
-    # Blocked human card carries synthesized human_request and red=True.
-    blocked = cols["blocked"]["tasks"][0]
-    assert blocked["red"] is True
-    assert blocked["human_request"]["question"] == "Ship Stage B now?"
-    assert blocked["human_request"]["choices"] == [{"id": "yes", "label": "Yes"}]
-
-    # Lane-filtered board shows only that lane's cards.
-    hermes_board = ak.translate_board(_sample_cards(), _sample_lanes(), board="hermes", now_s=NOW_S)
-    hermes_ready = next(c for c in hermes_board["columns"] if c["name"] == "ready")["tasks"]
-    assert [t["id"] for t in hermes_ready] == ["t_hermes_unapproved"]
 
 
 def test_translate_fleet_enforces_waiting_parked_held_and_hub_note() -> None:
@@ -503,13 +446,6 @@ def test_aurora_client_http_roundtrip_auth_and_actions() -> None:
         cli = ak.AuroraKanbanClient(f"http://127.0.0.1:{port}", api_token="cp-tok-123")
         assert cli.health()["ok"] is True
 
-        boards = ak.get_boards(cli)
-        assert boards["current"] == "default"
-        assert len(boards["boards"]) == 3
-
-        board = ak.get_board(cli, board="default", done_limit=1)
-        assert board["source"] == "aurora"
-
         fleet = ak.get_fleet(cli, profile="default", me="hub")
         assert fleet["gateways"]["waiting"] == 1
 
@@ -578,8 +514,6 @@ def test_aurora_tool_and_cli_secondary_verbs_dispatch() -> None:
 
     gov = ak.get_governors_config(client=fc)
     assert gov["source"] == "aurora" and gov["fleet_max_slots"] == 16 and gov["online_workers"] == 1
-    bulk = ak.bulk_cards("release", ["t_new1"], client=fc)
-    assert bulk["ok"] is True and bulk["applied"] == 1
     assert ak.try_tool_dispatch("kanban_create", {"title": "Ignored"}, client=fc, env={"HERMES_AURORA_KANBAN": "0"}) is None
 
 

@@ -1,13 +1,11 @@
 """Stage B Aurora Kanban & Workers control-plane adapter.
 
 Translates ``hermes-control-plane`` HTTP API responses (``/v1/cards``, ``/v1/lanes``,
-``/v1/workers``, ``/v1/cards/{id}/{action}``) into the exact JSON shapes expected by:
-  - Desktop Kanban boards switcher (``GET /api/plugins/kanban/boards``)
-  - Desktop Kanban board view (``GET /api/plugins/kanban/board``)
+``/v1/workers``, ``/v1/cards/{id}/{action}``) into the JSON shapes expected by:
   - Runners Workers panel (``GET /api/plugins/runners/v1/fleet``)
+  - Kanban CLI, agent tools, and session panel helpers
 
-Also provides Tailscale worker-daemon configuration helpers (``http://100.104.201.88:8780``
-with ``HERMES_CP_API_TOKEN``) and feature-flag helpers (``HERMES_AURORA_KANBAN=1``,
+Also provides feature-flag helpers (``HERMES_AURORA_KANBAN=1``,
 ``HERMES_AURORA_CP_URL=http://127.0.0.1:8780``).
 
 Pure stdlib only so it can be imported from ``hermes-agent``, ``plugins/runners``,
@@ -45,7 +43,6 @@ from hermes_cli.aurora_read_cache import (
 )
 
 DEFAULT_CP_URL = "http://127.0.0.1:8780"
-TAILSCALE_CP_URL = "http://100.104.201.88:8780"
 _KANBAN_READ_CACHE_TTL_S = 2.5
 # Negative entries never outlive positive ones: a card created elsewhere must
 # appear to pollers within the same window as any other card change.
@@ -100,17 +97,6 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
 
 invalidate_card_cache = invalidate_kanban_cache
 
-# Exact left-to-right column order matching ``hermes_cli.kanban_workflow.DEFAULT_WORKFLOW``.
-BOARD_COLUMNS: tuple[str, ...] = (
-    "triage",
-    "todo",
-    "scheduled",
-    "ready",
-    "running",
-    "blocked",
-    "review",
-    "done",
-)
 VALID_CARD_ACTIONS: frozenset[str] = frozenset({
     "release",
     "reclaim",
@@ -262,41 +248,6 @@ def control_plane_token(env: Mapping[str, str] | None = None) -> str | None:
     """Resolve the optional Bearer API token for Aurora control-plane calls."""
     tok = _env_lookup(("HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"), env)
     return tok or None
-
-
-def worker_daemon_env(
-    *,
-    cp_url: str | None = None,
-    api_token: str | None = None,
-    max_slots: int | None = None,
-    host_type: str = "ec2",
-    capabilities: tuple[str, ...] | list[str] | None = None,
-    evidence_root: str | None = "/home/ubuntu/.hermes/kanban/evidence",
-    env: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Build environment variables for ``hermes-worker-daemon`` pulling over Tailscale."""
-    src = os.environ if env is None else env
-    resolved_url = (cp_url or src.get("HERMES_AURORA_CP_URL") or TAILSCALE_CP_URL).strip().rstrip("/")
-    resolved_token = api_token if api_token is not None else control_plane_token(src)
-    out: dict[str, str] = {
-        "HERMES_CONTROL_PLANE_URL": resolved_url,
-        "HERMES_AURORA_CP_URL": resolved_url,
-        "HERMES_WORKER_HOST_TYPE": host_type,
-        "HERMES_WORKER_WORK_ROOT": "/tmp/hermes-work",  # no-tmp: ok — remote EC2 worker default path
-        "HERMES_WORKER_MIRROR_ROOT": "/var/cache/hermes-mirrors",
-    }
-    if resolved_token:
-        out["HERMES_CP_API_TOKEN"] = resolved_token
-        out["HERMES_CONTROL_PLANE_TOKEN"] = resolved_token
-    if max_slots is not None:
-        out["HERMES_WORKER_MAX_SLOTS"] = str(int(max_slots))
-    elif host_type == "ec2":
-        out["HERMES_WORKER_MAX_SLOTS"] = str(max(1, min(os.cpu_count() or 16, 32)))
-    if capabilities:
-        out["HERMES_WORKER_CAPABILITIES"] = ",".join(str(c).strip() for c in capabilities if str(c).strip())
-    if evidence_root:
-        out["HERMES_WORKER_EVIDENCE_ROOT"] = str(evidence_root)
-    return out
 
 
 class AuroraKanbanClient:
@@ -618,12 +569,6 @@ class AuroraKanbanClient:
     def heartbeat_worker(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/workers/heartbeat", body=payload)
 
-    def claim_leases(self, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-        payload_out = self._request("POST", "/v1/leases/claim", body=payload)
-        invalidate_kanban_cache()
-        leases = payload_out.get("leases")
-        return list(leases) if isinstance(leases, list) else []
-
 
 # --- Timestamp & field translation helpers -----------------------------------
 
@@ -879,173 +824,7 @@ def translate_card(
     return translated
 
 
-def _empty_counts() -> dict[str, int]:
-    return {col: 0 for col in (*BOARD_COLUMNS, "archived")}
-
-
-def translate_boards(
-    lanes: list[Mapping[str, Any]],
-    cards: list[Mapping[str, Any]],
-    *,
-    current: str = "default",
-) -> dict[str, Any]:
-    """Translate Aurora ``/v1/lanes`` + ``/v1/cards`` into ``GET /api/plugins/kanban/boards``."""
-    by_lane_counts: dict[str, dict[str, int]] = {}
-    all_counts = _empty_counts()
-    for card in cards:
-        status = str(card.get("status") or "todo")
-        bucket = status if status in all_counts else ("archived" if status == "cancelled" else "todo")
-        all_counts[bucket] += 1
-        lane_name = str(card.get("lane") or "default")
-        lane_counts = by_lane_counts.setdefault(lane_name, _empty_counts())
-        lane_counts[bucket] += 1
-
-    lane_meta_by_name = {str(l["name"]): l for l in lanes if l.get("name")}
-    slugs: list[str] = ["default"]
-    for name in sorted(set(lane_meta_by_name) | set(by_lane_counts)):
-        if name != "default":
-            slugs.append(name)
-
-    boards_out: list[dict[str, Any]] = []
-    for slug in slugs:
-        meta = lane_meta_by_name.get(slug, {})
-        counts = dict(all_counts if slug == "default" else by_lane_counts.get(slug, _empty_counts()))
-        # If no card list was provided for a lane, fall back to the lane's aggregate counts.
-        if not cards and meta:
-            counts["running"] = int(meta.get("running") or 0)
-            counts["ready"] = int(meta.get("ready") or 0)
-            counts["blocked"] = int(meta.get("blocked") or 0)
-        total = sum(n for st, n in counts.items() if st != "archived")
-        boards_out.append({
-            "slug": slug,
-            "name": "Default" if slug == "default" else slug,
-            "description": f"Aurora lane {slug}" if slug != "default" else "All Aurora control-plane cards",
-            "is_current": slug == current,
-            "counts": counts,
-            "total": total,
-            "default_workspace_kind": "scratch",
-            "archived": False,
-            "color": None,
-            "icon": None,
-            "project_id": None,
-            "project_name": None,
-            "paused": bool(meta.get("paused", False)),
-            "target_share_pct": int(meta.get("target_share_pct", 100 if slug == "default" else 0)),
-            "daily_card_cap": meta.get("daily_card_cap"),
-            "daily_token_cap": meta.get("daily_token_cap"),
-            "require_human_approval": bool(meta.get("require_human_approval", False)),
-        })
-    return {"boards": boards_out, "current": current}
-
-
-def translate_board(
-    cards: list[Mapping[str, Any]],
-    lanes: list[Mapping[str, Any]] | None = None,
-    *,
-    board: str = "default",
-    tenant: str | None = None,
-    include_archived: bool = False,
-    done_limit: int = 80,
-    now_s: int | None = None,
-    latest_event_id: int = 0,
-) -> dict[str, Any]:
-    """Translate Aurora ``/v1/cards`` into the exact ``GET /api/plugins/kanban/board`` payload."""
-    now = int(time.time()) if now_s is None else int(now_s)
-    columns: dict[str, list[dict[str, Any]]] = {col: [] for col in BOARD_COLUMNS}
-    if include_archived:
-        columns["archived"] = []
-
-    tenants_set: set[str] = set()
-    assignees_set: set[str] = set()
-    board_norm = (board or "default").strip()
-
-    for raw in cards:
-        raw_lane = str(raw.get("lane") or "default")
-        if board_norm != "default" and raw_lane != board_norm:
-            continue
-        raw_tenant = raw.get("tenant") or raw_lane
-        if tenant and raw_tenant != tenant:
-            continue
-        status = str(raw.get("status") or "todo")
-        if status in ("archived", "cancelled"):
-            if not include_archived:
-                continue
-            bucket = "archived"
-        else:
-            bucket = status if status in columns else "todo"
-
-        item = translate_card(raw, now_s=now)
-        columns[bucket].append(item)
-        if item.get("tenant"):
-            tenants_set.add(str(item["tenant"]))
-        if item.get("assignee"):
-            assignees_set.add(str(item["assignee"]))
-
-    # Match board_read.py done ordering: completed_at DESC NULLS LAST, id DESC.
-    columns["done"].sort(key=lambda d: d["id"], reverse=True)
-    columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
-    done_total = len(columns["done"])
-    if done_limit > 0 and done_total > done_limit:
-        columns["done"] = columns["done"][:done_limit]
-
-    columns_out: list[dict[str, Any]] = []
-    for name, tasks in columns.items():
-        col: dict[str, Any] = {"name": name, "tasks": tasks}
-        if name == "done":
-            col["total"] = done_total
-            col["omitted"] = done_total - len(tasks)
-        columns_out.append(col)
-
-    out: dict[str, Any] = {
-        "columns": columns_out,
-        "tenants": sorted(tenants_set),
-        "assignees": sorted(assignees_set),
-        "latest_event_id": int(latest_event_id),
-        "now": now,
-        "source": "aurora",
-    }
-    if lanes is not None:
-        out["lanes"] = list(lanes)
-    return out
-
-
 # --- High-level Stage B facade helpers ---------------------------------------
-
-
-def get_boards(
-    client: AuroraKanbanClient | None = None,
-    *,
-    current: str = "default",
-) -> dict[str, Any]:
-    cli = client or AuroraKanbanClient()
-    lanes = cli.list_lanes()
-    cards = cli.list_cards(include_terminal=True, limit=500)
-    return translate_boards(lanes, cards, current=current)
-
-
-def get_board(
-    client: AuroraKanbanClient | None = None,
-    *,
-    board: str = "default",
-    tenant: str | None = None,
-    include_archived: bool = False,
-    done_limit: int = 80,
-) -> dict[str, Any]:
-    cli = client or AuroraKanbanClient()
-    cards = cli.list_cards(
-        lane=None if (not board or board == "default") else board,
-        include_terminal=True,
-        limit=500,
-    )
-    lanes = cli.list_lanes()
-    return translate_board(
-        cards,
-        lanes,
-        board=board or "default",
-        tenant=tenant,
-        include_archived=include_archived,
-        done_limit=done_limit,
-    )
 
 
 def perform_card_action(
@@ -1364,34 +1143,6 @@ def unlink_cards(
     cli = client or AuroraKanbanClient()
     resp = cli.remove_dependency(child_id, parent_id)
     return {"ok": True, "source": "aurora", "parent_id": parent_id, "child_id": child_id, "removed": True, "card": resp.get("card")}
-
-
-def bulk_cards(
-    action: str,
-    task_ids: list[str],
-    *,
-    status: str | None = None,
-    actor: str = "dashboard",
-    note: str | None = None,
-    client: AuroraKanbanClient | None = None,
-) -> dict[str, Any]:
-    cli = client or AuroraKanbanClient()
-    results: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-    for tid in task_ids:
-        try:
-            if action in VALID_CARD_ACTIONS:
-                cli.card_action(tid, action, actor=actor, note=note)
-            elif action == "delete":
-                cli.card_action(tid, "archive", actor=actor, note=note)
-            elif action in ("move", "status") and status:
-                cli.update_card(tid, {"status": status, "actor": actor})
-            else:
-                cli.update_card(tid, {"status": status or action, "actor": actor})
-            results.append({"id": tid, "ok": True})
-        except AuroraKanbanError as exc:
-            errors.append({"id": tid, "error": str(exc)})
-    return {"ok": not errors, "source": "aurora", "applied": len(results), "results": results, "errors": errors}
 
 
 _AWAITING_KINDS = ("card", "ci", "deploy", "external", "clock", "human", "resource", "chat")

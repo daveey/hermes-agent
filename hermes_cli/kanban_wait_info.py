@@ -48,8 +48,6 @@ PARK_EVENT_KINDS = ("scheduled", "blocked", "gave_up", "continuation_exhausted",
 # Triage after a block loop waits on a human or a shared blocker; triage from intake (no park event) belongs to
 # its specifier.
 AGENT_TRIAGE_EVENTS = ("gave_up", "continuation_exhausted", "supervisor_escalated", "triage_swept", "ask_rechecked")
-# A replicated card carries only its last run's outcome; these outcomes mean a run failed into triage.
-_FAILED_RUN_OUTCOMES = ("gave_up", "reclaimed", "crashed", "timed_out", "oom_killed", "continuation_exhausted")
 
 _WAIT_CHECK_TASK = re.compile(r"wait-check\s+task\s+(\S+)")
 _WAIT_CHECK_BOARD = re.compile(r"wait-check\s+board-empty\s+(\S+)")
@@ -58,8 +56,6 @@ _CI = re.compile(r"\bgh\s+(?:run|pr\s+checks|workflow)\b|actions/runs|/check-run
 _SCRIPT = re.compile(r"([\w.-]+\.(?:py|sh|mjs|js))\b")
 _TASK_ID = re.compile(r"\bt_[0-9a-f]{6,}\b")
 _SHELL_NOISE = {"[", "[[", "test", "!", "if", "then", "set", "export", "env", "timeout", "sh", "bash", "-c", "exec"}
-# A naive stamp reads as UTC; ``Z`` / ``+HH:MM`` / ``+HHMM`` (and minus) are honoured (``park_fields``).
-_SCHEDULED_UNTIL = re.compile(r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)")
 
 
 def epoch_s(value: Any) -> Optional[float]:
@@ -472,54 +468,3 @@ def _describe_parked(status: Any, *, block_kind: Any = None, human: bool = False
     if payload.get("unknown_producer"):
         return out("scheduled:unknown", "a producer the owner did not publish", False)
     return out("scheduled:no_producer", "nothing named", True, certain=False)
-
-
-def park_fields(run: Any) -> Optional[dict[str, Any]]:
-    """The few run fields a replicated card's wait needs (outcome, ended_at, a bounded reason, a parsed
-    SCHEDULED_UNTIL), small enough to keep on cached remote rows. Recomputed into wait info at read time."""
-    if not isinstance(run, dict):
-        return None
-    summary = str(run.get("summary") or "")
-    until = _SCHEDULED_UNTIL.search(summary)
-    wake_at = None
-    if until:
-        from datetime import UTC, datetime
-        text = until.group(1)
-        try:
-            when = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=UTC)
-            wake_at = int(when.timestamp())
-        except ValueError:
-            wake_at = None
-    return {"outcome": run.get("outcome"), "ended_at": run.get("ended_at"), "reason": summary[:300],
-            "wake_at": wake_at}
-
-
-def describe_replica(card: dict[str, Any], *, now: Optional[float] = None) -> Optional[dict[str, Any]]:
-    """Wait info for a card on another gateway (status, block_kind, human_request and its last run, either as the
-    replica's ``run`` or the cached ``park`` fields). A remote schedule names a producer only when the owner
-    published one (``awaiting`` / ``wake_check``); otherwise it is shown as unknown and never counted as stalled,
-    because a clock park and an orphan wait look identical from here."""
-    from hermes_cli.kanban_human_request import needs_human
-
-    status = card.get("reported_status") or card.get("status")
-    raw_park = card.get("park")
-    park: dict[str, Any] = (raw_park if isinstance(raw_park, dict) else park_fields(card.get("run"))) or {}
-    try:
-        human = needs_human(_json(card.get("human_request")), kind=card.get("block_kind"))
-    except (TypeError, ValueError):
-        human = False
-    published = bool(card.get("awaiting") or card.get("wake_check"))
-    outcome = park.get("outcome")
-    if status == "triage":
-        outcome = "gave_up" if outcome in _FAILED_RUN_OUTCOMES else (
-            "block_loop_detected" if outcome == "blocked" else outcome)
-    contained = card.get("contained") if status == "triage" else None
-    if isinstance(contained, dict):
-        return describe_contained({**contained, "task": contained.get("task") or card.get("id")}, now=now)
-    return describe(status, block_kind=card.get("block_kind"), human=human,
-                    park={"wake_check": card.get("wake_check"), "reason": park.get("reason") or "",
-                          "wake_at": park.get("wake_at"), "unknown_producer": not published},
-                    park_kind=outcome, since=card.get("parked_at") or park.get("ended_at"),
-                    awaiting=card.get("awaiting"), now=now)
