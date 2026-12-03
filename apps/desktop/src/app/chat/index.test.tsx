@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
+import { $readOnlyStoredTranscripts, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $activeSessionId,
   $awaitingResponse,
@@ -20,16 +21,17 @@ import {
   $sessions
 } from '@/store/session'
 
-const threadRenderCount = vi.hoisted(() => ({ current: 0 }))
+const threadRenderState = vi.hoisted(() => ({ count: 0, loading: undefined as string | undefined }))
 
 vi.mock('@/components/assistant-ui/thread', async () => {
   const React = await import('react')
 
   return {
-    Thread: () => {
-      threadRenderCount.current += 1
+    Thread: ({ loading }: { loading?: string }) => {
+      threadRenderState.count += 1
+      threadRenderState.loading = loading
 
-      return React.createElement('div', { 'data-testid': 'thread' })
+      return React.createElement('div', { 'data-loading': loading ?? '', 'data-testid': 'thread' })
     }
   }
 })
@@ -74,7 +76,9 @@ function assistantMessage(id: string, text: string): ChatMessage {
 
 describe('ChatView render isolation', () => {
   beforeEach(() => {
-    threadRenderCount.current = 0
+    threadRenderState.count = 0
+    threadRenderState.loading = undefined
+    $readOnlyStoredTranscripts.set(new Set())
     $activeSessionId.set('runtime-1')
     $awaitingResponse.set(false)
     $busy.set(false)
@@ -92,6 +96,7 @@ describe('ChatView render isolation', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    $readOnlyStoredTranscripts.set(new Set())
     $activeSessionId.set(null)
     $awaitingResponse.set(false)
     $busy.set(false)
@@ -154,12 +159,64 @@ describe('ChatView render isolation', () => {
     render(<ParentTickHarness />)
 
     expect(screen.getByTestId('thread')).toBeTruthy()
-    expect(threadRenderCount.current).toBe(1)
+    expect(threadRenderState.count).toBe(1)
 
     fireEvent.click(screen.getByRole('button', { name: /parent tick/i }))
 
     // memo(ChatView) with stable props must absorb the parent's idle tick —
     // the transcript (Thread) must not re-render. This is PR #38470's contract.
-    expect(threadRenderCount.current).toBe(1)
+    expect(threadRenderState.count).toBe(1)
+  })
+
+  it('clears the session spinner reactively when a 0-message Kanban worker session settles read-only', () => {
+    $activeSessionId.set(null)
+    $messages.set([])
+    $selectedStoredSessionId.set('worker-empty')
+    $sessions.set([])
+
+    const props = {
+      gateway: null,
+      maxVoiceRecordingSeconds: 120,
+      onAddContextRef: vi.fn(),
+      onAddUrl: vi.fn(),
+      onAttachDroppedItems: vi.fn(),
+      onAttachImageBlob: vi.fn(),
+      onBranchInNewChat: vi.fn(),
+      onCancel: vi.fn(),
+      onDeleteSelectedSession: vi.fn(),
+      onEdit: vi.fn(),
+      onPasteClipboardImage: vi.fn(),
+      onPickFiles: vi.fn(),
+      onPickFolders: vi.fn(),
+      onPickImages: vi.fn(),
+      onReload: vi.fn(),
+      onRemoveAttachment: vi.fn(),
+      onRetryResume: vi.fn(),
+      onSteer: vi.fn(),
+      onSubmit: vi.fn(),
+      onThreadMessagesChange: vi.fn(),
+      onToggleSelectedPin: vi.fn(),
+      onTranscribeAudio: vi.fn()
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/worker-empty']}>
+          <ChatView {...props} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    expect(threadRenderState.loading).toBe('session')
+
+    act(() => {
+      markStoredTranscriptReadOnly('worker-empty')
+    })
+
+    expect(threadRenderState.loading).toBeUndefined()
   })
 })

@@ -7,8 +7,15 @@ import type * as HermesModule from '@/hermes'
 import { textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
-import { $notifications } from '@/store/notifications'
-import { $cronRunReadOnlyVerdicts, recordCronRunVerdict } from '@/store/read-only-transcript'
+import { $notifications, clearNotifications } from '@/store/notifications'
+import {
+  $cronRunReadOnlyVerdicts,
+  $readOnlyStoredTranscripts,
+  isStoredTranscriptReadOnly,
+  KANBAN_WORKER_RESUME_REFUSED_CODE,
+  readOnlyRuntimeIdFor,
+  recordCronRunVerdict
+} from '@/store/read-only-transcript'
 import { $activeSessionId, setSessionOwnerHint, setSessions } from '@/store/session'
 import { $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
@@ -1329,6 +1336,47 @@ describe('resumeTile revision fence', () => {
       expect(states.current.get('runtime-pick-resume')?.messages).toHaveLength(1)
     } finally {
       settleModelPick(pickKey, token, true)
+    }
+  })
+
+  it('opens a 4132 Kanban worker session tile read-only without emitting a no-owner toast', async () => {
+    clearNotifications()
+    $readOnlyStoredTranscripts.set(new Set())
+    setSessions([row({ id: 'worker-tile', profile: 'default', source: 'kanban' })])
+    vi.mocked(getLatestSessionMessages).mockResolvedValueOnce({
+      messages: [{ content: 'worker step', role: 'assistant' }] as never,
+      session_id: 'worker-tile'
+    })
+    vi.mocked(requestGatewayForProfile).mockRejectedValueOnce(
+      Object.assign(new Error('Kanban worker transcript'), { code: KANBAN_WORKER_RESUME_REFUSED_CODE })
+    )
+
+    const states = { current: new Map<string, ClientSessionState>() }
+
+    const update = vi.fn(
+      (id: string, updater: (state: ClientSessionState) => ClientSessionState, storedId?: string) => {
+        const next = updater(states.current.get(id) ?? createClientSessionState(storedId ?? null, []))
+        states.current.set(id, next)
+
+        return next
+      }
+    )
+
+    renderTile(vi.fn() as never, {
+      sessionStateByRuntimeIdRef: states as never,
+      updateSessionState: update as never
+    })
+
+    try {
+      const runtimeId = await sessionTileDelegate()!.resumeTile('worker-tile')
+
+      expect(runtimeId).toBe(readOnlyRuntimeIdFor('worker-tile'))
+      expect(isStoredTranscriptReadOnly('worker-tile')).toBe(true)
+      expect(states.current.get(runtimeId)?.messages).toHaveLength(1)
+      expect($notifications.get()).toEqual([])
+    } finally {
+      $readOnlyStoredTranscripts.set(new Set())
+      clearNotifications()
     }
   })
 })

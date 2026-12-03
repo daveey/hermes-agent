@@ -40,12 +40,10 @@ import { announceGoneSessionDraft, migrateSessionDraft } from '@/store/composer'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { $connectionRequests } from '@/store/connection-request'
 import { pendingSessionReplay, requestGatewayForAgent, retainGatewayForAgent } from '@/store/gateway'
-import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import {
   $activeGatewayProfile,
-  $gatewaySwapTarget,
   $newChatProfile,
   $profiles,
   type AgentProfileRoute,
@@ -60,7 +58,11 @@ import {
 import { $projectScope } from '@/store/project-scope'
 import { projectProfile, resolveNewSessionCwd } from '@/store/projects'
 import { clearAllPrompts } from '@/store/prompts'
-import { clearStoredTranscriptReadOnly, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
+import {
+  clearStoredTranscriptReadOnly,
+  isKanbanWorkerResumeRefusal,
+  markStoredTranscriptReadOnly
+} from '@/store/read-only-transcript'
 import {
   $activeSessionStoredIdRotation,
   $connection,
@@ -185,6 +187,7 @@ import {
   reconcileAuthoritativeMessages,
   resumedStreamTarget
 } from './resume-reconcile'
+import { probeGoneSessionVerdict } from './resume-verdicts'
 import { backgroundRuntimeOptions, runtimeOwner, runtimeOwnerProfile } from './runtime-owner'
 import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyStoredUsage, publishWarmSessionRuntime } from './session-usage'
@@ -203,7 +206,6 @@ import {
   dedupeInflightUserAgainstTranscript,
   dropListedSession,
   findListedSession,
-  goneSessionVerdict,
   isSessionGoneError,
   overlayConcurrentMessageChanges,
   patchSessionWorkspace,
@@ -2385,6 +2387,17 @@ export function useSessionActions({
           return
         }
 
+        // Kanban worker transcript: the gateway refuses to resume it on purpose
+        // (tui_gateway _resume_guard, JSON-RPC 4132) so a resumed chat cannot
+        // become a second, unsupervised writer beside the dispatcher's run. The
+        // REST fallback above already resolved the transcript, so open it
+        // read-only and quietly — no "Resume failed" toast, no retry latch.
+        if (isKanbanWorkerResumeRefusal(err) && !fallbackError) {
+          markStoredTranscriptReadOnly(storedSessionId)
+
+          return
+        }
+
         // #94724 no-owner recovery: the owner ladder failed closed — which is
         // CORRECT under registry topology — but the stored transcript may be
         // fully intact in some backend's state.db. If the ambient REST
@@ -2433,37 +2446,16 @@ export function useSessionActions({
         // permanently-dead id. (Booting straight into a no-longer-existent
         // last-session id is the common trigger.)
         if (viewMessagesForReconcile().length === 0 && isSessionGoneError(fallbackError)) {
-          // A 404 is only trustworthy from the backend that OWNS the session.
-          // A cross-profile open (Bots pane) races the gateway swap, so both
-          // lookups can land on a backend that never heard of the id (#88540).
-          // Re-resolve before discarding: a row still listed on any profile —
-          // or a swap in flight — means "retry once things settle", not gone.
-          let stillListed = false
-
-          try {
-            stillListed = Boolean(await resolveStoredSession(storedSessionId))
-          } catch {
-            // Resolution itself failed — inconclusive, treat as not listed.
-          }
+          const verdict = await probeGoneSessionVerdict(
+            storedSessionId,
+            sessionProfile,
+            sessionCreatedThisRun(storedSessionId),
+            resolveStoredSession
+          )
 
           if (!isCurrentResume()) {
             return
           }
-
-          const verdict = goneSessionVerdict({
-            createdThisRun: sessionCreatedThisRun(storedSessionId),
-            stillListed,
-            switchInFlight:
-              $gatewaySwitching.get() ||
-              Boolean($gatewaySwapTarget.get()) ||
-              // Known owner ≠ active gateway: the 404 came from the wrong
-              // backend. An UNKNOWN owner must not count — it would block the
-              // draft fallback for genuinely dead ids on secondary profiles.
-              Boolean(
-                sessionProfile?.trim() &&
-                normalizeProfileKey(sessionProfile) !== normalizeProfileKey($activeGatewayProfile.get())
-              )
-          })
 
           if (verdict === 'retry') {
             setResumeFailedSessionId(storedSessionId)

@@ -6,9 +6,12 @@ import {
   $cronRunReadOnlyVerdicts,
   $readOnlyStoredTranscripts,
   clearStoredTranscriptReadOnly,
+  hasReadOnlyStoredTranscript,
   isCronRunReadOnly,
+  isKanbanWorkerResumeRefusal,
   isReadOnlyRuntimeId,
   isStoredTranscriptReadOnly,
+  KANBAN_WORKER_RESUME_REFUSED_CODE,
   markStoredTranscriptReadOnly,
   readOnlyRuntimeIdFor,
   recordCronRunVerdict,
@@ -138,9 +141,52 @@ describe('read-only stored-transcript resume (#94724 no-owner recovery)', () => 
     expect(isReadOnlyRuntimeId(null)).toBe(false)
 
     markStoredTranscriptReadOnly('stored-9')
+    expect(hasReadOnlyStoredTranscript('stored-9')).toBe(true)
     expect(isStoredTranscriptReadOnly('stored-9')).toBe(true)
     clearStoredTranscriptReadOnly('stored-9')
+    expect(hasReadOnlyStoredTranscript('stored-9')).toBe(false)
     expect(isStoredTranscriptReadOnly('stored-9')).toBe(false)
+  })
+})
+
+describe('Kanban worker resume refusal (JSON-RPC 4132)', () => {
+  it('matches gateway 4132 refusal errors only', () => {
+    expect(KANBAN_WORKER_RESUME_REFUSED_CODE).toBe(4132)
+    expect(isKanbanWorkerResumeRefusal(Object.assign(new Error('worker'), { code: 4132 }))).toBe(true)
+    expect(isKanbanWorkerResumeRefusal({ code: 4132, message: 'kanban_owned' })).toBe(true)
+    expect(isKanbanWorkerResumeRefusal(Object.assign(new Error('nf'), { code: 4007 }))).toBe(false)
+    expect(isKanbanWorkerResumeRefusal(new Error('plain'))).toBe(false)
+    expect(isKanbanWorkerResumeRefusal(null)).toBe(false)
+    expect(isKanbanWorkerResumeRefusal(undefined)).toBe(false)
+  })
+
+  it('recovers into a read-only transcript on 4132 when REST succeeds and rethrows when REST fails', async () => {
+    const refusal = Object.assign(new Error('Kanban worker transcript'), { code: 4132 })
+    const transcript = { messages: [], session_id: 'worker-1' }
+
+    const outcome = await resumeWithStoredTranscriptFallback(
+      'worker-1',
+      async () => {
+        throw refusal
+      },
+      async () => transcript
+    )
+
+    expect(outcome).toEqual({ error: refusal, mode: 'read-only', transcript })
+    expect(isStoredTranscriptReadOnly('worker-1')).toBe(true)
+
+    await expect(
+      resumeWithStoredTranscriptFallback(
+        'worker-2',
+        async () => {
+          throw refusal
+        },
+        async () => {
+          throw new Error('404 stored row missing')
+        }
+      )
+    ).rejects.toBe(refusal)
+    expect(isStoredTranscriptReadOnly('worker-2')).toBe(false)
   })
 })
 

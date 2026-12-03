@@ -66,6 +66,46 @@ describe('routedSessionIsLoading', () => {
       })
     ).toBe(false)
   })
+
+  it('keeps the loader up for an unbound empty routed session before read-only settlement', () => {
+    expect(
+      routedSessionIsLoading({
+        ...base,
+        activeSessionId: null,
+        messagesEmpty: true,
+        readOnly: false
+      })
+    ).toBe(true)
+  })
+
+  it('clears the loader for a read-only 0-message stored transcript with no active runtime', () => {
+    expect(
+      routedSessionIsLoading({
+        ...base,
+        activeSessionId: null,
+        messagesEmpty: true,
+        readOnly: true
+      })
+    ).toBe(false)
+    expect(
+      routedSessionIsLoading({
+        ...base,
+        activeSessionId: null,
+        knownHistory: true,
+        messagesEmpty: true,
+        readOnly: true
+      })
+    ).toBe(false)
+    expect(
+      routedSessionIsLoading({
+        ...base,
+        activeSessionId: null,
+        messagesEmpty: true,
+        readOnly: true,
+        routeSessionMismatch: true
+      })
+    ).toBe(true)
+  })
 })
 
 describe('composerStaysMounted', () => {

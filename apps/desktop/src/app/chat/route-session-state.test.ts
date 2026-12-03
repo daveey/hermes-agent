@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { routeSessionId, sessionRoute } from '../routes'
 
-import { isRouteSessionMismatch } from './route-session-state'
+import { isRouteSessionMismatch, routedSessionHasHistory } from './route-session-state'
 
 describe('isRouteSessionMismatch', () => {
   it('keeps the composer mounted when auto-compression rotates root to tip', () => {
@@ -22,6 +22,14 @@ describe('isRouteSessionMismatch', () => {
   it('does not require a session row when the selected and routed ids already agree', () => {
     expect(isRouteSessionMismatch('same', 'same', [])).toBe(false)
     expect(isRouteSessionMismatch(null, 'same', [])).toBe(false)
+    expect(
+      isRouteSessionMismatch('worker-empty', 'worker-empty', [], {
+        activeRuntimeId: null,
+        contextSwitching: false,
+        messagesEmpty: true,
+        transcriptStoredSessionId: null
+      })
+    ).toBe(false)
   })
 
   it('keeps the same-session route visible while a context switch is in flight', () => {
@@ -76,5 +84,18 @@ describe('isRouteSessionMismatch', () => {
       }),
       'a background chat must never publish into the routed foreground'
     ).toBe(true)
+  })
+})
+
+describe('routedSessionHasHistory', () => {
+  it('detects whether the routed session has stored messages', () => {
+    const sessions = [
+      { id: 'empty-row', message_count: 0 },
+      { id: 'populated-row', message_count: 2 }
+    ] as never
+
+    expect(routedSessionHasHistory(null, sessions)).toBe(false)
+    expect(routedSessionHasHistory('empty-row', sessions)).toBe(false)
+    expect(routedSessionHasHistory('populated-row', sessions)).toBe(true)
   })
 })

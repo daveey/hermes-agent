@@ -1,30 +1,53 @@
 /**
- * Read-only stored-transcript resume — the no-owner recovery path (#94724).
+ * Read-only stored-transcript resume — no-owner recovery (#94724) and Kanban
+ * worker transcript inspection (JSON-RPC 4132).
  *
  * The fail-closed owner ladder is correct: a session-scoped RPC whose owner
- * nobody can name must NOT ride the ambient socket. But "fail closed" must
- * not mean "locked out of your own history": the transcripts of legacy
- * unowned rows sit fully intact in state.db, reachable over the id-only REST
- * read that needs no live-session routing at all.
+ * nobody can name must NOT ride the ambient socket. Likewise, `tui_gateway`
+ * `_resume_guard` intentionally refuses `session.resume` with code 4132 for
+ * Kanban worker transcripts (`source = 'kanban'`) so Desktop cannot attach a
+ * second, unsupervised writer beside the dispatcher's run. In both cases the
+ * stored transcript remains readable over REST without live-session routing.
  *
- * `resumeWithStoredTranscriptFallback` wraps a live `session.resume` dispatch
- * with exactly that recovery: when — and only when — the resume fails with
- * `SessionOwnerResolutionError` (owner genuinely unresolvable under registry
- * topology), it opens the stored transcript read-only instead of dead-ending.
- * Every other failure keeps its existing semantics. Rows whose owner IS
- * resolvable never take this path, and a later successful live resume (e.g.
- * after the single-match owner backfill stamps the row) clears the flag.
+ * `resumeWithStoredTranscriptFallback` (and the primary `resumeSession` catch
+ * path) recover into a read-only stored-transcript open when `session.resume`
+ * fails with `SessionOwnerResolutionError` or JSON-RPC 4132 and the REST
+ * transcript read succeeds. Every other failure keeps its existing semantics,
+ * and a later successful live resume clears the `$readOnlyStoredTranscripts`
+ * flag.
  *
- * A second, unrelated reason a stored transcript is read-only lives here too:
- * a cron run the scheduler no longer owns but never closed (#88443). It keeps
- * its own verdict (see `$cronRunReadOnlyVerdicts` below) so a live resume
- * cannot clear it, and `isStoredTranscriptReadOnly` reports both, so every
- * write path gets one answer.
+ * A third reason a stored transcript is read-only lives here too: a cron run
+ * the scheduler no longer owns but never closed (#88443). It keeps its own
+ * verdict (see `$cronRunReadOnlyVerdicts` below) so a live resume cannot clear
+ * it, and `isStoredTranscriptReadOnly` reports both, so every write path gets
+ * one answer.
  */
 import { atom } from 'nanostores'
 
+import { useStoreSelector } from '@/lib/use-session-slice'
+
 import type { SessionOwnerResolutionError } from './session-owner-resolution'
 import { isSessionOwnerResolutionError } from './session-owner-resolution'
+
+/** JSON-RPC 4132 — `tui_gateway` `_resume_guard` refuses to resume a Kanban
+ *  worker transcript on purpose: a resumed chat would be a second, unsupervised
+ *  writer beside the dispatcher-owned run. The stored transcript remains
+ *  readable over REST, so Desktop opens it read-only instead of erroring. */
+export const KANBAN_WORKER_RESUME_REFUSED_CODE = 4132
+
+export interface KanbanWorkerResumeRefusalError {
+  code: typeof KANBAN_WORKER_RESUME_REFUSED_CODE
+  message?: string
+  name?: string
+}
+
+export function isKanbanWorkerResumeRefusal(error: unknown): error is KanbanWorkerResumeRefusalError {
+  return (
+    Boolean(error) &&
+    typeof error === 'object' &&
+    (error as { code?: unknown }).code === KANBAN_WORKER_RESUME_REFUSED_CODE
+  )
+}
 
 /** Stored session ids currently open as read-only stored transcripts. The
  *  composer/submit surfaces consult this to refuse writes into a session
@@ -52,6 +75,14 @@ export function clearStoredTranscriptReadOnly(storedSessionId: string): void {
 
   next.delete(id)
   $readOnlyStoredTranscripts.set(next)
+}
+
+export function hasReadOnlyStoredTranscript(storedSessionId: null | string | undefined): boolean {
+  return Boolean(storedSessionId && $readOnlyStoredTranscripts.get().has(storedSessionId.trim()))
+}
+
+export function useHasReadOnlyStoredTranscript(storedSessionId: null | string | undefined): boolean {
+  return useStoreSelector($readOnlyStoredTranscripts, ids => Boolean(storedSessionId && ids.has(storedSessionId.trim())))
 }
 
 export function isStoredTranscriptReadOnly(storedSessionId: null | string | undefined): boolean {
@@ -118,18 +149,22 @@ export function isReadOnlyRuntimeId(runtimeId: null | string | undefined): boole
 
 export type StoredTranscriptResumeOutcome<TResumed, TTranscript> =
   | { mode: 'live'; resumed: TResumed }
-  | { error: SessionOwnerResolutionError; mode: 'read-only'; transcript: TTranscript }
+  | {
+      error: KanbanWorkerResumeRefusalError | SessionOwnerResolutionError
+      mode: 'read-only'
+      transcript: TTranscript
+    }
 
 /**
  * Dispatch a live resume, recovering into a read-only stored-transcript open
- * when the owner is unresolvable. `fetchStoredTranscript` must be an id-only
+ * when the owner is unresolvable or the gateway refuses to resume a Kanban
+ * worker transcript (JSON-RPC 4132). `fetchStoredTranscript` must be an id-only
  * stored read (REST `/api/sessions/:id/messages`) that performs NO gateway
  * routing — that is the whole point of the recovery path.
  *
- * When even the stored read fails, the ORIGINAL owner-resolution error is
- * rethrown: the caller's existing error UX (retry latch, stranded screen)
- * stays authoritative and no misleading transport error replaces the real
- * diagnosis.
+ * When even the stored read fails, the ORIGINAL error is rethrown: the caller's
+ * existing error UX (retry latch, stranded screen) stays authoritative and no
+ * misleading transport error replaces the real diagnosis.
  */
 export async function resumeWithStoredTranscriptFallback<TResumed, TTranscript>(
   storedSessionId: string,
@@ -145,7 +180,7 @@ export async function resumeWithStoredTranscriptFallback<TResumed, TTranscript>(
 
     return { mode: 'live', resumed }
   } catch (error) {
-    if (!isSessionOwnerResolutionError(error)) {
+    if (!isSessionOwnerResolutionError(error) && !isKanbanWorkerResumeRefusal(error)) {
       throw error
     }
 

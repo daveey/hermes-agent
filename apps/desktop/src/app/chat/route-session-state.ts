@@ -1,6 +1,16 @@
 import { sessionMatchesStoredId } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
+export function routedSessionHasHistory(
+  routedSessionId: null | string,
+  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id' | 'message_count'>[]
+): boolean {
+  return Boolean(
+    routedSessionId &&
+      sessions.some(session => sessionMatchesStoredId(session, routedSessionId) && (session.message_count ?? 0) > 0)
+  )
+}
+
 interface ActiveTranscriptState {
   activeRuntimeId: null | string
   contextSwitching: boolean

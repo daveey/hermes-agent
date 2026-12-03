@@ -6,7 +6,6 @@ import { memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useStat
 import { useLocation } from 'react-router'
 
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
-import { sessionShouldHaveTranscript } from '@/app/session/hooks/use-session-actions/utils'
 import { Thread } from '@/components/assistant-ui/thread'
 import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/transcript-window'
 import { FreePlanLimitProvider, useFreePlanLimitOwner } from '@/components/assistant-ui/thread/use-free-plan-limit'
@@ -30,6 +29,7 @@ import { $introSplash } from '@/store/intro-splash'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile, $profiles } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
+import { useHasReadOnlyStoredTranscript } from '@/store/read-only-transcript'
 import {
   $connection,
   $contextSuggestions,
@@ -76,7 +76,7 @@ import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
 import { ProfileTag } from './profile-tag'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
-import { isRouteSessionMismatch } from './route-session-state'
+import { isRouteSessionMismatch, routedSessionHasHistory } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
@@ -677,16 +677,14 @@ const ChatViewContent = memo(function ChatViewContent({
   // spinning forever. Gated on the route matching so a stale latch from another
   // session can't blank the current one.
   const resumeExhausted = isPrimary && isRoutedSessionView && resumeExhaustedSessionId === routedSessionId
-
-  const routedHasHistory = Boolean(
-    routedSessionId &&
-    sessions.some(session => sessionMatchesStoredId(session, routedSessionId) && sessionShouldHaveTranscript(session))
-  )
+  const readOnly = useHasReadOnlyStoredTranscript(routedSessionId)
+  const routedHasHistory = routedSessionHasHistory(routedSessionId, sessions)
 
   const loadingSession = routedSessionIsLoading({
     activeSessionId,
     knownHistory: routedHasHistory,
     messagesEmpty,
+    readOnly,
     resumeExhausted,
     routeSessionMismatch,
     routedSessionView: isRoutedSessionView

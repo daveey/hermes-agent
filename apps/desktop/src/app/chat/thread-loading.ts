@@ -66,6 +66,7 @@ export function routedSessionIsLoading({
   activeSessionId,
   knownHistory,
   messagesEmpty,
+  readOnly = false,
   resumeExhausted,
   routeSessionMismatch,
   routedSessionView
@@ -73,6 +74,7 @@ export function routedSessionIsLoading({
   activeSessionId: string | null
   knownHistory: boolean
   messagesEmpty: boolean
+  readOnly?: boolean
   resumeExhausted: boolean
   routeSessionMismatch: boolean
   routedSessionView: boolean
@@ -85,7 +87,10 @@ export function routedSessionIsLoading({
     return true
   }
 
-  if (!messagesEmpty) {
+  // A read-only stored transcript (e.g. a 4132 Kanban worker session or #94724
+  // no-owner recovery) intentionally leaves activeSessionId null once its REST
+  // transcript settles — even when that stored transcript has 0 messages.
+  if (!messagesEmpty || readOnly) {
     return false
   }
 

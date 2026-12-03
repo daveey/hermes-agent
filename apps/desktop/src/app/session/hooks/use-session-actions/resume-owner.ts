@@ -1,8 +1,11 @@
 import type { SessionInfo } from '@/hermes'
 import { isActivePrimary, openGatewayForAgent, openGatewayForProfile } from '@/store/gateway'
 import { $showAllProfiles, ensureGatewayAgent, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
+import { isKanbanWorkerResumeRefusal, KANBAN_WORKER_RESUME_REFUSED_CODE } from '@/store/read-only-transcript'
 import { $connection, setSessionOwnerHint } from '@/store/session'
 import type { SessionOwnerScope, SessionProfileRoute } from '@/store/session-request-router'
+
+export { isKanbanWorkerResumeRefusal, KANBAN_WORKER_RESUME_REFUSED_CODE }
 
 /**
  * Connection that supplied the current session list, captured before resume's

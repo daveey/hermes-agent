@@ -24,7 +24,7 @@ import {
   resumeWithStoredTranscriptFallback
 } from '@/store/read-only-transcript'
 import { knownSessionOwner, ownerLookupSessionRows } from '@/store/session'
-import { assertSessionOwnerResolved } from '@/store/session-owner-resolution'
+import { assertSessionOwnerResolved, isSessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import {
   profileScopeForSessionOwner,
   requestForSessionProfile,
@@ -543,11 +543,13 @@ export function useSessionTileDelegate({
             storedSessionId
           )
 
-          notify({
-            kind: 'info',
-            title: translateNow('desktop.readOnlyTranscriptTitle'),
-            message: translateNow('desktop.readOnlyTranscriptBody')
-          })
+          if (isSessionOwnerResolutionError(outcome.error)) {
+            notify({
+              kind: 'info',
+              title: translateNow('desktop.readOnlyTranscriptTitle'),
+              message: translateNow('desktop.readOnlyTranscriptBody')
+            })
+          }
 
           return readOnlyId
         }
