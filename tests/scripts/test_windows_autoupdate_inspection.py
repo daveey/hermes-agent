@@ -26,15 +26,6 @@ from pathlib import Path
 
 import pytest
 
-from tests.ci.desktop_release_roles import stage_step, universal_assembler
-from tests.ci.test_commit_build_staging import shell_step
-from tests.ci.test_desktop_release_tag_admission import _workflow
-from tests.scripts.test_release_r2 import r2_server
-from tests.scripts.test_stable_release import (
-    ATTEMPT, RECEIPT_COMMIT, WINDOWS_VERSION, _calls, _fake_stable_context, _receipt_env, _stage_darwin_handoff,
-    _stage_windows_handoff, https_origin,
-)
-
 UAP13_NS = "http://schemas.microsoft.com/appx/manifest/uap/windows10/13"
 
 
