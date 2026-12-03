@@ -58,15 +58,13 @@ class Cursor:
 
 def _read_env(path: Path) -> dict[str, str]:
     try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
-    result = {}
-    for line in lines:
-        key, sep, value = line.strip().removeprefix("export ").partition("=")
-        if sep and not key.startswith("#"):
-            result[key.strip()] = value.strip().strip("\"'")
-    return result
+    from hermes_cli.env_loader import parse_dotenv_text
+
+    # Reuse Hermes's tokenizer without interpolating or changing process env.
+    return {key: value for key, value in parse_dotenv_text(text) if value is not None}
 
 
 def open_primary(path: Path):
@@ -79,15 +77,21 @@ def open_primary(path: Path):
     root = home.parent.parent if home.parent.name == "profiles" else home
     profile = home.name if home != root else "default"
     # Root defaults are inherited by named profiles, then profile files and process env win.
-    settings = {}
-    for base in dict.fromkeys((root, home)):
-        for filename in (".env", "aurora-cp.env"):
-            settings.update(_read_env(base / filename))
-    settings.update(os.environ)
-    if settings.get("HERMES_AURORA_PRIMARY", "").strip().lower() not in {"1", "true", "yes", "on"}:
+    sources = [
+        _read_env(base / filename)
+        for base in dict.fromkeys((root, home))
+        for filename in (".env", "aurora-cp.env")
+    ]
+    sources.append(dict(os.environ))
+    sources.reverse()
+    primary = next((source["HERMES_AURORA_PRIMARY"] for source in sources
+                    if "HERMES_AURORA_PRIMARY" in source), "")
+    if primary.strip().lower() not in {"1", "true", "yes", "on"}:
         return None
+
     def value(*keys):
-        return next((source[k] for source in (os.environ, settings) for k in keys if source.get(k)), "")
+        # Resolve each alias family within a source before inheriting older defaults.
+        return next((source[k] for source in sources for k in keys if source.get(k)), "")
 
     url = value("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL") or "http://127.0.0.1:8780"
     token = value("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
