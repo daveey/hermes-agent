@@ -1,0 +1,185 @@
+"""Cron primary selection never falls back to SQLite; fixtures stay local."""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from cron import delivery_queue, executions, incidents, notepad
+from hermes_constants import get_hermes_home
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "offline-token")
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", None)
+    monkeypatch.setattr(incidents, "EXECUTIONS_FILE", None)
+    monkeypatch.setattr(notepad, "NOTEPAD_FILE", None)
+    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", None)
+
+
+@pytest.mark.parametrize("store,filename", [
+    (executions, "executions.db"), (incidents, "executions.db"),
+    (notepad, "notepad.db"), (delivery_queue, "deliveries.db"),
+])
+def test_primary_refusal_never_creates_sqlite(store, filename):
+    path = get_hermes_home() / "cron" / filename
+    conn = store._connect()
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT 1")
+    finally:
+        conn.close()
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("store,override,filename", [
+    (executions, "EXECUTIONS_FILE", "executions.db"),
+    (incidents, "EXECUTIONS_FILE", "executions.db"),
+    (notepad, "NOTEPAD_FILE", "notepad.db"),
+    (delivery_queue, "DELIVERY_DB", "deliveries.db"),
+])
+def test_explicit_fixture_path_stays_sqlite(store, override, filename, tmp_path, monkeypatch):
+    path = tmp_path / "fixture" / filename
+    monkeypatch.setattr(store, override, path)
+    conn = store._connect()
+    try:
+        assert isinstance(conn, sqlite3.Connection)
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.close()
+    assert path.exists()
+
+
+def test_notepad_clear_without_file_still_visits_primary():
+    with pytest.raises(sqlite3.OperationalError):
+        notepad.clear_notepad("gone-job")
+
+
+def test_config_files_and_scope_bind_active_home(tmp_path, monkeypatch):
+    from cron.storage.config import primary_config
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    for home in (a, b):
+        home.mkdir()
+        (home / ".env").write_text("HERMES_AURORA_PRIMARY=1\n")
+        (home / "aurora-cp.env").write_text(
+            "HERMES_AURORA_CP_URL=http://127.0.0.1:1\nHERMES_CP_API_TOKEN=fixture\n")
+    for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_CP_TOKEN", "HERMES_AURORA_CP_URL"):
+        monkeypatch.delenv(key, raising=False)
+    first = primary_config(a)
+    assert first.url == "http://127.0.0.1:1" and first.token == "fixture"
+    assert primary_config(a).scope == first.scope
+    assert primary_config(b).scope != first.scope
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    assert primary_config(a) is None
+
+
+def test_connection_transactions_and_no_replay(monkeypatch):
+    from cron.storage.connection import Connection
+
+    calls = []
+    def post(self, path, body):
+        calls.append((path, body))
+        if path.endswith("/begin"):
+            return {"tx_id": "test-tx"}
+        if path.endswith("/exec"):
+            return {"columns": ["id", "status"], "rows": [["one", "claimed"]], "rowcount": 1}
+        return {}
+    monkeypatch.setattr(Connection, "_post", post)
+    conn = executions._connect()
+    with conn:
+        row = conn.execute("SELECT id, status FROM executions").fetchone()
+        assert dict(row) == {"id": "one", "status": "claimed"}
+        assert tuple(row) == ("one", "claimed") and row[0] == "one"
+    assert calls[0][0].endswith("/begin")
+    assert calls[1][1]["sql"] == "BEGIN IMMEDIATE"
+    assert calls[-1][0].endswith("/commit")
+    assert not conn.in_transaction
+    with pytest.raises(ValueError):
+        with conn:
+            conn.execute("UPDATE executions SET status='failed'")
+            raise ValueError("rollback")
+    assert calls[-1][0].endswith("/rollback")
+    conn.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_commit_uncertainty_poison_connection(monkeypatch):
+    from cron.storage.connection import Connection
+
+    calls = []
+    def post(self, path, body):
+        calls.append(path)
+        if path.endswith("/begin"):
+            return {"tx_id": "test-tx"}
+        if path.endswith("/commit"):
+            raise sqlite3.OperationalError("lost response")
+        return {"columns": [], "rows": [], "rowcount": 1}
+    monkeypatch.setattr(Connection, "_post", post)
+    conn = executions._connect()
+    conn.execute("UPDATE executions SET status='failed'")
+    with pytest.raises(sqlite3.OperationalError, match="lost response"):
+        conn.commit()
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    conn.close()
+    assert sum(path.endswith("/commit") for path in calls) == 1
+
+
+@pytest.mark.parametrize("body", [b"[]", b"not-json"])
+def test_transport_bad_response_is_closed_and_not_retried(monkeypatch, body):
+    import io
+    from cron.storage.connection import Connection
+    from cron.storage.config import PrimaryConfig
+
+    requests = []
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            return io.BytesIO(body)
+    monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: Opener())
+    conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline-token", "home-test"))
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.full_url.endswith("/hermes_cron/tx/begin")
+    assert request.get_header("X-hermes-store-scope") == "home-test"
+    assert request.get_header("Authorization") == "Bearer offline-token"
+
+
+@pytest.mark.parametrize("status,error", [(409, sqlite3.IntegrityError), (503, sqlite3.OperationalError)])
+def test_transport_http_errors_are_sqlite_errors_without_private_body(monkeypatch, status, error):
+    import io
+    import urllib.error
+    from cron.storage.connection import Connection
+    from cron.storage.config import PrimaryConfig
+
+    calls = []
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request)
+            raise urllib.error.HTTPError(request.full_url, status, "refused", {}, io.BytesIO(b"private-payload"))
+    monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: Opener())
+    conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline-token", "home-test"))
+    with pytest.raises(error, match=f"HTTP {status}") as caught:
+        conn.execute("SELECT 1")
+    assert "private-payload" not in str(caught.value)
+    assert len(calls) == 1
+    conn.close()
+
+
+def test_delivery_drain_does_not_skip_quarantined_primary(monkeypatch):
+    from cron import scheduler
+
+    seen = []
+    monkeypatch.setattr(delivery_queue, "drain", lambda *a, **kw: seen.append(True) or 0)
+    assert scheduler.drain_delivery_queue(None, None) == 0
+    assert seen == [True]

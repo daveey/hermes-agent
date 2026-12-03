@@ -477,6 +477,37 @@ hermes cron run <job_id>            # Trigger immediate execution
 hermes cron remove <job_id>         # Delete a job
 ```
 
+## Aurora primary cron stores
+
+When the existing `HERMES_AURORA_PRIMARY` deployment setting is true, `cron.storage` selects
+control-plane storage for the active home's exact `cron/executions.db`, `cron/notepad.db` and
+`cron/deliveries.db` paths. Alternate fixture paths still use SQLite. Executions and incidents
+share the first store; the delivery queue includes its retained tombstones. Job definitions and
+occurrence file locks remain unchanged.
+
+Selection reads the active home's `aurora-cp.env` and `.env`, then explicit process values
+(including `PRIMARY=0`). `HERMES_AURORA_CP_URL` selects the endpoint; the existing
+`HERMES_AURORA_CP_TOKEN`, `HERMES_CP_API_TOKEN` and `HERMES_CONTROL_PLANE_TOKEN` aliases
+supply authentication. No new configuration keys are introduced. Primary failures raise
+`sqlite3.Error`; they never reopen SQLite or recreate quarantined files.
+
+The endpoint is `/v1/stores/pg-schema/hermes_cron` (`cron` is reserved by Aurora's pg_cron
+extension). Every transaction request carries `X-Hermes-Store-Scope`, computed as `home-`
+plus SHA-256 of the hostname, a NUL separator, and the resolved active-home path. This identity
+survives process restarts and distinguishes profiles on one host and identical paths on other
+hosts. A hostname rename or home relocation requires an explicit scope data migration.
+Transactions acquire the server's per-scope advisory write lock before reads as well as writes,
+protecting multi-process read/modify/write operations and notepad size caps. Uncertain HTTP
+writes are not replayed; an uncertain commit makes its connection unusable.
+
+Deploy the CP schema before activating the caller. Backfill each of the five tables with explicit
+scope using `INSERT ... ON CONFLICT DO NOTHING`, first in a rolled-back dry run. Reconcile
+keys/counts at the handoff while old writers are quiescent; a live snapshot followed by activation
+alone is not a consistent cut. Record DB and WAL mtimes after every process has adopted the new
+caller. Only quarantine the SQLite files after 24 hours with no change; retain quarantine for
+14 days. Tests must set `HERMES_AURORA_CP_URL=http://127.0.0.1:1` or explicitly use a disposable
+loopback control plane, never the live deployment.
+
 ## Related Docs
 
 - [Cron Feature Guide](../user-guide/features/cron.md)

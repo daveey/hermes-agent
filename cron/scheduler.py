@@ -1350,7 +1350,9 @@ def drain_delivery_queue(adapters, loop) -> int:
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
     # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
     # open/create entirely until a worker has actually queued something.
-    if not _path().exists():
+    from cron.storage import is_primary_path
+
+    if not is_primary_path(_path()) and not _path().exists():
         return 0
     def send(queued_job, queued_content, queued_for_failure):
         error = _deliver_result(

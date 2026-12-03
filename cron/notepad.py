@@ -41,6 +41,11 @@ def _connect() -> sqlite3.Connection:
     from hermes_cli.sqlite_util import open_db
 
     path = _current_notepad_file()
+    from cron.storage import connect_primary
+
+    primary = connect_primary(path)
+    if primary is not None:
+        return primary
     _ensure_cron_dir(path.parent)
     return open_db(path, db_label="cron/notepad.db", initialize=_initialize_schema)
 
@@ -137,7 +142,9 @@ def list_notes(job_id: str) -> list[dict[str, Any]]:
 def clear_notepad(job_id: str) -> int:
     """Delete every key for one job (called from ``cron.jobs.remove_job``). Returns row count;
     no-ops without creating the DB when no notepad file exists yet."""
-    if not _current_notepad_file().exists():
+    from cron.storage import is_primary_path
+
+    if not is_primary_path(_current_notepad_file()) and not _current_notepad_file().exists():
         return 0
     with _transaction() as conn:
         cur = conn.execute(

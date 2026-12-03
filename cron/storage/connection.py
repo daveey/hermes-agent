@@ -1,0 +1,171 @@
+"""The cron pg-schema bridge client; no automatic replay of uncertain writes."""
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import sqlite3
+import urllib.error
+import urllib.request
+
+from cron.storage.config import PrimaryConfig
+
+
+class Row:
+    def __init__(self, columns, values):
+        self._columns = tuple(columns)
+        self._values = tuple(values)
+
+    def keys(self):
+        return list(self._columns)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                key = self._columns.index(key)
+            except ValueError:
+                raise IndexError(key) from None
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+
+class Cursor:
+    def __init__(self, result):
+        columns = result["columns"]
+        self._rows = iter(Row(columns, values) for values in result["rows"])
+        self.rowcount = result["rowcount"]
+        self.description = [(c, None, None, None, None, None, None) for c in columns] or None
+
+    def fetchone(self):
+        return next(self._rows, None)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def __iter__(self):
+        return self._rows
+
+
+class Connection:
+    """The sqlite3 subset used by cron; each transaction serializes writers within one home.
+
+    Cron contains read-modify-write operations without an explicit BEGIN, relying on its local
+    connection discipline. Acquire the CP's per-scope advisory lock before even those reads so
+    multiple processes cannot race notepad caps, incident dedup or ledger transitions.
+    """
+    _ROOT = "/v1/stores/pg-schema/hermes_cron"
+    _BEGIN = re.compile(r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*;?\s*$", re.IGNORECASE)
+
+    def __init__(self, config: PrimaryConfig):
+        self.config = config
+        self._tx_id = None
+        self._closed = False
+
+    @property
+    def in_transaction(self):
+        return self._tx_id is not None
+
+    def _check_open(self):
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed cron connection")
+
+    def _post(self, path, payload):
+        headers = {"Content-Type": "application/json", "X-Hermes-Store-Scope": self.config.scope}
+        if self.config.token:
+            headers["Authorization"] = f"Bearer {self.config.token}"
+        req = urllib.request.Request(self.config.url + self._ROOT + path,
+                                     data=json.dumps(payload).encode(), headers=headers, method="POST")
+        try:
+            # Do not inherit a proxy for loopback CP and never follow a redirect with the bearer.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(req, timeout=30) as response:
+                result = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            # Do not expose SQL parameters or server error bodies (cron payloads can be private).
+            error = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError
+            raise error(f"cron control plane HTTP {exc.code}") from None
+        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
+            self._closed = True
+            raise sqlite3.OperationalError(f"cron control plane unavailable ({type(exc).__name__})") from None
+        if not isinstance(result, dict):
+            self._closed = True
+            raise sqlite3.OperationalError("cron control plane returned a non-object")
+        return result
+
+    def _begin(self):
+        self._check_open()
+        if self._tx_id is not None:
+            return
+        result = self._post("/tx/begin", {"read_only": False})
+        tx_id = result.get("tx_id")
+        if not isinstance(tx_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", tx_id):
+            self._closed = True
+            raise sqlite3.OperationalError("cron control plane omitted transaction id")
+        self._tx_id = tx_id
+        try:
+            self._post(f"/tx/{tx_id}/exec", {"sql": "BEGIN IMMEDIATE", "params": []})
+        except BaseException:
+            self.close()
+            raise
+
+    def execute(self, sql, parameters=()):
+        self._begin()
+        if self._BEGIN.fullmatch(sql):
+            return Cursor({"columns": [], "rows": [], "rowcount": -1})
+        try:
+            result = self._post(f"/tx/{self._tx_id}/exec", {"sql": sql, "params": list(parameters)})
+            return Cursor(result)
+        except (KeyError, TypeError):
+            raise sqlite3.OperationalError("invalid cron control plane statement result") from None
+
+    def executemany(self, sql, seq_of_parameters):
+        self._begin()
+        result = self._post(f"/tx/{self._tx_id}/exec",
+                            {"sql": sql, "params_list": [list(p) for p in seq_of_parameters]})
+        return Cursor(result)
+
+    def commit(self):
+        self._check_open()
+        if self._tx_id is None:
+            return
+        tx_id, self._tx_id = self._tx_id, None
+        try:
+            self._post(f"/tx/{tx_id}/commit", {})
+        except BaseException:
+            # A lost commit reply has an unknown outcome. Never start another transaction here.
+            self._closed = True
+            raise
+
+    def rollback(self):
+        if self._tx_id is not None:
+            tx_id, self._tx_id = self._tx_id, None
+            try:
+                self._post(f"/tx/{tx_id}/rollback", {})
+            except sqlite3.Error:
+                # Preserve the original caller error; the CP expires abandoned transactions.
+                self._closed = True
+
+    def close(self):
+        self.rollback()
+        self._closed = True
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None

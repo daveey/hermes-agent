@@ -143,6 +143,11 @@ def _connect() -> sqlite3.Connection:
     from hermes_cli.sqlite_util import open_db
 
     path = _path()
+    from cron.storage import connect_primary
+
+    primary = connect_primary(path)
+    if primary is not None:
+        return primary
     conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
     try:
         path.chmod(0o600)
