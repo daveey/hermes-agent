@@ -405,8 +405,9 @@ def assemble(parts: dict[str, Any], *, now: float) -> tuple[dict[str, Any], dict
     work = ([{"kind": "card", "id": f"card:{w['id']}", "state": _open_state(w.get("state")),
               **({"retained_stop": w["retained_stop"], "label": w.get("label")} if w.get("retained_stop") else {}),
               **({"triage_overdue": True} if w.get("triage_overdue") is True else {})} for w in card_waits]
-            + [{"kind": w["kind"], "id": f"control:{w['id']}", "state": _open_state(w.get("state"))}
-               for w in control_waits]
+            # The provider's own label is what names the wait to a person; the reducer passes it through to ``on``.
+            + [{"kind": w["kind"], "id": f"control:{w['id']}", "state": _open_state(w.get("state")),
+                **({"label": w["label"]} if w.get("label") else {})} for w in control_waits]
             + [{"kind": "subagent", "id": s["id"], "state": s["state"]} for s in subagents]
             + [{"kind": "process", "id": p["id"], "state": p["state"]} for p in processes if p not in earlier]
             + deepcopy(goals))
