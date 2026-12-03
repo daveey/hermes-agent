@@ -77,6 +77,10 @@ class _CatchUpPending(AuthorityRefusal):
     """The receipt's compression catch-up is committing in a worker; this restore is refused."""
 
 
+class _MissingStoredSession(ValueError):
+    """The receipt's target session row no longer exists in storage."""
+
+
 def _stored_receipt(authority, sid):
     """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
     binding = authority_persistence(authority).bindings.receipt(sid)
@@ -151,7 +155,9 @@ def _checked_entry(authority, receipt, source, route):
             or entry.origin.to_dict() != source.to_dict()):
         raise ValueError('entry mismatch')
     row = authority_persistence(authority).sessions.get(entry.session_id)
-    if row is None or (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
+    if row is None:
+        raise _MissingStoredSession('stored identity mismatch')
+    if (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
         raise ValueError('stored identity mismatch')
     return entry
 
@@ -205,6 +211,33 @@ def _stray_route_target(authority, receipt, session_id):
     return True
 
 
+def _quarantine_refused_receipt(authority, sid, reason):
+    """Quarantine a permanently-invalid local receipt (e.g. missing/mismatched stored session row)
+    so subsequent recovery passes do not re-scan and warn on it forever. Never writes on the owner
+    event loop: off-loop callers write directly, while on-loop callers schedule a tracked worker."""
+    from gateway.session_local_adoption import on_owner_loop
+    bindings = authority_persistence(authority).bindings
+    quarantine_fn = getattr(bindings, 'quarantine_receipt', None)
+    if not callable(quarantine_fn):
+        return False
+
+    def _run():
+        from persistence.core.errors import PersistenceError
+        try:
+            return bool(quarantine_fn(epoch=authority.epoch, session_id=sid, reason=reason))
+        except (AuthorityRefusal, PersistenceError, OSError) as exc:
+            logging.getLogger(__name__).debug('Could not quarantine local receipt %s: %s', sid, exc)
+            return False
+
+    if on_owner_loop():
+        if getattr(authority, 'retiring', False) or getattr(authority, 'retired', False):
+            return False
+        from gateway.session_runtime_workers import track_mutation
+        track_mutation(authority, asyncio.to_thread(_run))
+        return True
+    return _run()
+
+
 def prepare_local_session(authority, sid, *, catch_up=True):
     """Blocking receipt validation, with no live-session publication.
 
@@ -228,7 +261,12 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
-        logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
+        check = _refused_check(exc)
+        if isinstance(exc, _MissingStoredSession) and _quarantine_refused_receipt(authority, sid, check):
+            logging.getLogger(__name__).warning(
+                'Local session %s receipt refused (%s); quarantined permanently invalid receipt', sid, check)
+        else:
+            logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, check)
         if isinstance(exc, AuthorityRefusal):
             raise _ReceiptRefused(exc.reason, field=exc.field, detail=exc.detail) from exc
         raise _ReceiptRefused('storage_unavailable') from exc

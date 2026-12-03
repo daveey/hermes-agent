@@ -285,6 +285,10 @@ class SessionBindingRepository(Protocol):
         """One write: epoch, then every receipt whose current target row now carries another route and a source in ``lanes`` is handed off: its earlier segments take the lane's identity, the conversation's title follows its head, and the receipt and its legacy binding are deleted. Returns owner to (row, source) for the receipts handed off."""
         ...
 
+    def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = "") -> bool:
+        """One write: epoch, then if a creation receipt exists for ``session_id``, move it under a quarantined metadata key with ``reason`` and delete the live receipt, legacy binding, and viewer-close markers so recovery stops retrying it. Returns True when a live receipt was quarantined."""
+        ...
+
     def target_has_history(self, session_id: str) -> bool:
         """Whether ``session_id`` has a message, an admission, a worker execution or a child session."""
         ...

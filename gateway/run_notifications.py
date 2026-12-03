@@ -991,6 +991,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             exc.permanent = pin_gone or exc.reason in PERMANENT_REFUSAL_REASONS
             if pin_gone and not raise_not_accepted:
                 return None
+            if exc.reason == "stale_epoch" and not raise_not_accepted:
+                logger.warning(
+                    "Retiring %s notification for %s chat=%s (session_id=%s): stale_epoch",
+                    evt.get("type") or "watch", platform_name, source.chat_id,
+                    evt.get("session_id") or "unknown",
+                )
+                return None
             if not raise_not_accepted:
                 queued["_refusal_permanent"] = exc.permanent  # the drain counts only permanent refusals
             logger.warning("Watch notification not admitted for %s chat=%s: %s",
@@ -1314,6 +1321,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._mark_completions_delivered_locked((identity,))
             return True
         except WakeNotAccepted as exc:
+            if exc.reason == "stale_epoch":
+                # This authority's monotonic runtime epoch is permanently superseded: defer any
+                # durable claim so the new epoch owner can deliver it, and retire the in-memory
+                # watch/completion immediately instead of retrying in a backoff loop.
+                refused = True
+                return None
             # A proven-permanent refusal spends its durable attempt, so the row converges to
             # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner
             # not yet proven) is refunded and never drops a completion the owner will take later.

@@ -87,6 +87,10 @@ class SQLiteSessionBindingRepository:
         with refused():
             return _local.release_handed_off_receipts(self._store.holder(), epoch=epoch, lanes=lanes)
 
+    def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = "") -> bool:
+        with refused():
+            return _local.quarantine_receipt(self._store.holder(), epoch=epoch, session_id=session_id, reason=reason)
+
     # Reads
 
     def target_has_history(self, session_id: str) -> bool:

@@ -115,6 +115,36 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
     return holder._execute_write(write)
 
 
+QUARANTINED_POLICY_PREFIX = 'gateway.local_policy.quarantined.v1.'
+
+
+def quarantine_receipt(holder, *, epoch, session_id, reason=''):
+    """Move a permanently-invalid local creation receipt out of ``gateway.local_policy.v1.*`` so
+    subsequent recovery passes do not re-scan and refuse it forever, while preserving the raw receipt
+    under ``gateway.local_policy.quarantined.v1.*`` for inspection."""
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    from ..conversation._store.retirement import VIEWER_CLOSE_PREFIX
+    key = POLICY_PREFIX + session_id
+
+    def write(conn):
+        _epoch(conn, epoch)
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
+        if row is None:
+            return False
+        quarantined = json.dumps({
+            'quarantined_at': time.time(),
+            'reason': str(reason or ''),
+            'receipt': row[0],
+        }, separators=(',', ':'))
+        conn.execute('INSERT OR REPLACE INTO state_meta(key, value) VALUES (?, ?)',
+                     (QUARANTINED_POLICY_PREFIX + session_id, quarantined))
+        conn.execute('DELETE FROM state_meta WHERE key IN (?, ?, ?)',
+                     (key, LEGACY_PREFIX + session_id, VIEWER_CLOSE_PREFIX + session_id))
+        return True
+    return holder._execute_write(write)
+
+
 def local_receipt(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:

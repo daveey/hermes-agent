@@ -188,3 +188,23 @@ class LineageWriteVerbs:
             meta, sessions = staged.authority["meta"], staged.scope.setdefault("sessions", {})
             moved = {owner: pair for owner, pair in moved_receipts(meta, sessions).items() if pair[1] in lanes}
             return hand_off_conversations(meta, sessions, moved)
+
+    def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = "") -> bool:
+        from persistence.sqlite.authority._local import QUARANTINED_POLICY_PREFIX
+        from .mutation_commands import VIEWER_CLOSE_PREFIX
+        sid = str(session_id)
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+            meta = staged.authority["meta"]
+            raw = meta.pop(RECEIPT_PREFIX + sid, None)
+            if raw is None:
+                return False
+            meta[QUARANTINED_POLICY_PREFIX + sid] = json.dumps({
+                "quarantined_at": datetime.now(UTC).isoformat(),
+                "reason": str(reason or ""),
+                "receipt": raw,
+            }, separators=(",", ":"))
+            meta.pop(LEGACY_PREFIX + sid, None)
+            meta.pop(VIEWER_CLOSE_PREFIX + sid, None)
+            return True

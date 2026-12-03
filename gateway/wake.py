@@ -38,13 +38,14 @@ def adapter_supports_push(adapter: Any) -> bool:
 
 
 # Store refusal codes (``AuthorityRefusal.reason``) that refuse a notice for good by themselves: the
-# route has no session (``not_found``) or the payload is malformed (``invalid_params``). A bare
+# route has no session (``not_found``), the payload is malformed (``invalid_params``), or this
+# authority's monotonic runtime epoch has been permanently superseded (``stale_epoch``). A bare
 # ``admission_conflict`` proves nothing: an unowned completion, or one pinned to a live session the
 # route does not run, may still find its owner (d6635ffe03b), so it is permanent only when the
 # authority's state proves the pin gone (``refusal_proven_permanent``). Every other refusal
 # (``runtime_draining`` during a restart's after-turn wait or a parked profile, ``queue_full``,
-# ``session_busy``, ``stale_epoch``, ...) clears on its own: back off, never give the notice up.
-PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params'})
+# ``session_busy``, ...) clears on its own: back off, never give the notice up.
+PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params', 'stale_epoch'})
 
 
 class WakeNotAccepted(RuntimeError):

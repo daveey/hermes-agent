@@ -537,6 +537,33 @@ class AuroraBindings:
 
         return self._local.write(_do, setup=ensure_binding_tables)
 
+    def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = "") -> bool:
+        quarantined_prefix = "gateway.local_policy.quarantined.v1."
+        key = POLICY_PREFIX + session_id
+
+        def _do(conn: sqlite3.Connection) -> bool:
+            self._local.check_epoch(conn, epoch, write=True)
+            row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                return False
+            payload = _encode_json({
+                "quarantined_at": time.time(),
+                "reason": str(reason or ""),
+                "receipt": row["value"],
+            })
+            conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (quarantined_prefix + session_id, payload),
+            )
+            conn.execute(
+                "DELETE FROM state_meta WHERE key IN (?, ?, ?)",
+                (key, LEGACY_PREFIX + session_id, VIEWER_CLOSE_PREFIX + session_id),
+            )
+            return True
+
+        return self._local.write(_do, setup=ensure_binding_tables)
+
     # ── reads ───────────────────────────────────────────────────────────────
 
     def target_has_history(self, session_id: str) -> bool:
