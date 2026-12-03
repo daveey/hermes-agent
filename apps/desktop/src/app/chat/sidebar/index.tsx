@@ -173,8 +173,8 @@ import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
 import { SessionSearchField } from './session-search-field'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
 import { useEnteredProjectSessions } from './use-entered-project-sessions'
-import { usePluginSessionFilters } from './use-plugin-session-filters'
 import { useServerSessionSearch } from './use-server-session-search'
+import { useSidebarCardFilters } from './use-sidebar-card-filters'
 
 export { searchResultToSession, stripFtsMarkers } from './search-result-to-session'
 
@@ -563,7 +563,7 @@ export function ChatSidebar({
     filtersNarrow,
     sessionMatchesFilters: activeSessionMatchesFilters,
     visibleSessions
-  } = usePluginSessionFilters(scopedSessions, sessionMatchesFilters, coreFiltersNarrow)
+  } = useSidebarCardFilters(scopedSessions, sessionMatchesFilters, coreFiltersNarrow)
 
   // Recents by activity (last_active || started_at). User send stamps
   // last_active immediately. Ordering by status doesn't sort here — it re-slots

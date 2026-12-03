@@ -11,7 +11,7 @@ import { sessionMatchesCardFilter } from './session-status-filter-strip'
 /** Layers hidden-gateway exclusion and core card-status tab-strip filters on top of
  *  ChatSidebar's core filter predicate, publishing the pre-card-filter list for
  *  `SessionStatusFilterStrip`. */
-export function usePluginSessionFilters(
+export function useSidebarCardFilters(
   scopedSessions: SessionInfo[],
   coreMatches: (session: SessionInfo) => boolean,
   coreFiltersNarrow: boolean

@@ -108,7 +108,6 @@ import {
 import { CompactTabPicker } from './compact-tab-picker'
 import { startPaneDrag } from './drag-session'
 import { KeepAlivePaneSlot, useStablePaneHosts } from './keep-alive-panes'
-import { MainPaneTop } from './main-pane-top'
 import { PaneBody } from './pane-body'
 import { usePanelTitlebar } from './panel-titlebar'
 import { useActiveTabVisible } from './tab-strip-scroll'
@@ -1105,7 +1104,6 @@ export function TreeGroup({
 
       {/* Default mode: one floating control over the stage's top-end corner, no bar. */}
       {!conversationBar && conversationHeader}
-      <MainPaneTop minimized={node.minimized} panes={shown} />
 
       {/* Body: the zone's pane content — the active pane and bounded hot-hidden
           cache stay mounted in absolute layers; parked panes are unmounted.

@@ -26,7 +26,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "apps/desktop/electron/api-transport.test.ts",
     "apps/desktop/src/app/chat/sidebar/owner-chats.ts",
     "apps/desktop/src/app/chat/sidebar/owner-chats.test.ts",
-    "apps/desktop/src/app/chat/sidebar/use-plugin-session-filters.ts",
+    "apps/desktop/src/app/chat/sidebar/use-sidebar-card-filters.ts",
     "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.tsx",
     "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.test.tsx",
     "apps/desktop/src/app/chat/sidebar/filter-menu.tsx",

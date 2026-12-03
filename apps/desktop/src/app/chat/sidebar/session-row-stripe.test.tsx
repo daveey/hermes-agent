@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { SessionTabAccent } from '@/app/chat/session-tab-accent'
 import { resolveSessionStripe, SessionRowStatusStripe } from '@/app/chat/sidebar/session-row-stripe'
-import { usePluginSessionFilters } from '@/app/chat/sidebar/use-plugin-session-filters'
+import { useSidebarCardFilters } from '@/app/chat/sidebar/use-sidebar-card-filters'
 import type { DesktopConnectionsRegistry } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
@@ -103,7 +103,7 @@ describe('resolveSessionStripe & SessionRowStatusStripe', () => {
   })
 })
 
-describe('usePluginSessionFilters', () => {
+describe('useSidebarCardFilters', () => {
   it('filters by hidden gateways and core card-status filters and publishes pre-card-filter sessions', () => {
     $connectionsRegistry.set({
       connections: [
@@ -120,7 +120,7 @@ describe('usePluginSessionFilters', () => {
     let latest: readonly SessionInfo[] = []
 
     function Probe({ sessions }: { sessions: SessionInfo[] }) {
-      const result = usePluginSessionFilters(sessions, () => true, false)
+      const result = useSidebarCardFilters(sessions, () => true, false)
 
       latest = result.visibleSessions
 
