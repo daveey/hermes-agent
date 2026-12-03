@@ -75,17 +75,23 @@ describe('production ChatView SessionNotices', () => {
 
   it('replays/upserts silently on polling and rehydrates newly authorized older IDs', async () => {
     const api = wire()
+    vi.useFakeTimers()
     const mounted = render(<SessionNotices {...scope} includeLineage={false} />)
 
-    await waitFor(() => expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
     const row = mounted.container.querySelector('[data-event-id="17"]')
-    vi.useFakeTimers()
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000)
     })
     expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
     expect(mounted.container.querySelector('[data-event-id="17"]')).toBe(row)
     api.mockImplementation(async request => (request.method === 'POST' ? received : page([notice(5, 1), notice()])))
+    // Resolver membership can broaden without changing session or query scope.
+    // A process-local narrow highwater would silently omit this older row.
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(2)
+    expect(mounted.container.querySelector('[data-event-id="17"]')).toBe(row)
     await act(async () => {
       mounted.rerender(<SessionNotices {...scope} includeLineage />)
     })

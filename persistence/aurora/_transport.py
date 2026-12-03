@@ -62,7 +62,7 @@ def _detail(exc: Any) -> tuple[Optional[str], Optional[str]]:
     body = getattr(exc, "detail", None)
     detail = body.get("detail") if isinstance(body, Mapping) else body
     if isinstance(detail, Mapping):
-        reason = detail.get("reason")
+        reason = detail.get("reason") or detail.get("code")
         text = detail.get("detail")
         return (str(reason) if reason else None), (str(text) if text is not None else None)
     if isinstance(detail, str):

@@ -122,6 +122,7 @@ def test_receive_limit_strict_bounds(gateway, limit):
 
 
 @pytest.mark.parametrize(('status', 'detail', 'expected'), [
+    (409, {'detail': {'code': 'notice_receiver_not_enrolled', 'detail': 'explicit enrollment required'}}, 409),
     (409, {'detail': {'reason': 'notice_receiver_not_enrolled', 'detail': 'explicit enrollment required'}}, 409),
     (403, {'detail': 'wrong profile'}, 403),
     (404, {'detail': 'missing'}, 404),
