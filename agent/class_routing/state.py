@@ -51,25 +51,40 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return parsed
 
 
-def _live_namespace(path: Path) -> str | None:
-    """The store namespace when ``path`` is a live routing file (home or profile), else None."""
-    resolved = path.expanduser().resolve()
+def _hermes_roots() -> list[Path]:
+    """Hermes roots whose ``model-routing.sqlite3`` / ``profiles/<name>`` files are live.
+
+    The process root comes from ``HERMES_HOME`` the way the rest of Hermes derives it (``<root>/profiles/<name>``
+    names ``<root>``, any other home is its own root), so a profile launch and a root launch agree on custom roots.
+    """
+    from hermes_constants import get_default_hermes_root
+
     roots: list[Path] = []
-    env_home = os.environ.get("HERMES_HOME", "").strip()
-    if env_home:
-        roots.append(Path(env_home).expanduser().resolve())
-    default_home = (Path.home() / ".hermes").resolve()  # health: allow HX001 -- default root beside HERMES_HOME
-    if default_home not in roots:
-        roots.append(default_home)
+    for root in (get_default_hermes_root(), Path.home() / ".hermes"):  # health: allow HX001 -- native root beside HERMES_HOME
+        resolved = root.expanduser().resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _live_namespace(path: Path) -> str | None:
+    """The store namespace when ``path`` is a live routing file (home or profile), else None.
+
+    A profile file is checked before the root file so that ``HERMES_HOME=<root>/profiles/<name>`` (whose own
+    routing file *is* that profile's) never degrades to ``default``.
+    """
+    resolved = path.expanduser().resolve()
+    roots = _hermes_roots()
     for root in roots:
-        if resolved == root / "model-routing.sqlite3":
-            return "default"
         try:
             rel = resolved.relative_to(root / "profiles")
         except ValueError:
             continue
         if len(rel.parts) == 2 and rel.parts[1] == "model-routing.sqlite3":
             return f"profile:{rel.parts[0]}"
+    for root in roots:
+        if resolved == root / "model-routing.sqlite3":
+            return "default"
     return None
 
 
@@ -96,11 +111,19 @@ def aurora_routing_config(path) -> tuple[str, str, str] | None:
     blocked = pytest_live_aurora_blocked()
     raw_home = os.environ.get("HERMES_HOME", "").strip()
     default_home = Path.home() / ".hermes"  # health: allow HX001 -- root holding .env and aurora-cp.env
-    hermes_root = Path(raw_home or default_home).expanduser()
-    files_ok = env_files_allowed_under_pytest(raw_home, default_home) if blocked else True
-    dot_env = _read_env_file(hermes_root / ".env") if files_ok else {}
-    cp_env = _read_env_file(hermes_root / "aurora-cp.env") if files_ok else {}
-    sources = (os.environ, dot_env, cp_env)
+    hermes_home = Path(raw_home or default_home).expanduser()
+    # A named-profile launch keeps the fleet's Aurora settings in the root beside ``profiles/``: read the
+    # profile's own files first, then the root's, so the profile can override but never silently loses Aurora.
+    env_dirs = [hermes_home]
+    process_root = _hermes_roots()[0]
+    if process_root != hermes_home.resolve():
+        env_dirs.append(process_root)
+    sources: list = [os.environ]
+    for env_dir in env_dirs:
+        if blocked and not env_files_allowed_under_pytest(str(env_dir) if raw_home else "", default_home):
+            continue
+        sources.append(_read_env_file(env_dir / ".env"))
+        sources.append(_read_env_file(env_dir / "aurora-cp.env"))
 
     def first(*keys: str) -> str:
         for src in sources:
@@ -208,13 +231,7 @@ class RoutingState:
         assert cfg is not None
         namespace = cfg[2]
         excluded = {tuple(pair) for pair in excluded}
-        previous = self.peek(session, level)
-        if previous is not None:
-            identity = previous["selected_provider"], previous["selected_model"]
-            allowed = any((r["provider"], r["model"]) == identity and r["billing"] == previous["billing_group"]
-                          for r in candidates)
-            if identity not in excluded and not allowed:
-                raise ModelRoutingError("Sticky route is no longer eligible; explicit failure selection required")
+        self._require_sticky_eligible(self.peek(session, level), candidates, excluded)
         plan_body = {"namespace": namespace, "session_id": session, "parent_session_id": parent, "level": level,
                      "candidates": list(candidates), "version": version,
                      "excluded": [list(pair) for pair in excluded], "dry_run": True}
@@ -225,6 +242,10 @@ class RoutingState:
                 if exc.status in (409, 422):
                     raise ModelRoutingError(exc.detail) from exc
                 raise
+            # The CP planner silently replaces an ineligible, non-excluded sticky route (also for a new child
+            # of a lineage whose alias does not exist yet, which the peek above cannot see). SQLite refuses; so
+            # check the route this plan would replace, on every (re-)plan, before prepare() or commit.
+            self._require_sticky_eligible(plan.get("prev_metadata"), candidates, excluded)
             metadata = plan["metadata"]
             if prepare is not None:
                 prepare(metadata)
@@ -245,6 +266,18 @@ class RoutingState:
                     raise ModelRoutingError(exc.detail) from exc
                 raise
         raise ModelRoutingError("Model routing commit conflict after retries")
+
+    @staticmethod
+    def _require_sticky_eligible(previous, candidates, excluded) -> None:
+        from agent.class_routing.policy import ModelRoutingError
+
+        if previous is None:
+            return
+        identity = previous["selected_provider"], previous["selected_model"]
+        allowed = any((r["provider"], r["model"]) == identity and r["billing"] == previous["billing_group"]
+                      for r in candidates)
+        if identity not in excluded and not allowed:
+            raise ModelRoutingError("Sticky route is no longer eligible; explicit failure selection required")
 
     def _allocate(self, db, session, parent, level, candidates, version, excluded):
         from agent.class_routing.policy import ModelRoutingError

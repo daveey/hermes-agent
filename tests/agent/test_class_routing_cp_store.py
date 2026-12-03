@@ -24,6 +24,7 @@ class FakeStore:
         self.counters: dict[str, int] = {}
         self.calls: list[str] = []
         self.conflicts = 0
+        self.on_conflict = None  # callback run when a 409 is injected (a concurrent writer winning)
 
     def __call__(self, cfg, endpoint, payload):
         self.calls.append(endpoint)
@@ -41,8 +42,12 @@ class FakeStore:
         previous = self.routes.get((root, level))
         excluded = {tuple(p) for p in body["excluded"]}
         if previous is not None:
+            # CP planner (routes/stores.py ``_reusable_route``): reuse only an eligible, non-excluded
+            # sticky route; anything else is *replaced* (same-class-failover), never refused server side.
             ident = previous["selected_provider"], previous["selected_model"]
-            if ident not in excluded:
+            eligible = any((r["provider"], r["model"]) == ident and r["billing"] == previous["billing_group"]
+                           for r in body["candidates"])
+            if eligible and ident not in excluded:
                 return {"metadata": previous, "changed": sid not in self.aliases, "root": root,
                         "had_existing_route": True, "prev_metadata": previous}
         if not body["candidates"]:
@@ -61,6 +66,8 @@ class FakeStore:
     def commit(self, body):
         if self.conflicts:
             self.conflicts -= 1
+            if self.on_conflict is not None:
+                self.on_conflict(self)
             raise RoutingStoreError(409, "routing_route_conflict")
         root = body["root"]
         if body["parent_session_id"]:
@@ -189,3 +196,103 @@ def test_aux_sticky_peek_reads_control_plane(cp_state, monkeypatch):
     assert auxiliary._peek_sticky_route("aux:owner:compression:class:fast", "fast") == (
         meta["selected_provider"], meta["selected_model"])
     assert auxiliary._peek_sticky_route("unknown", "fast") is None
+
+
+def _route_identity(meta):
+    return meta["selected_provider"], meta["selected_model"]
+
+
+def _without(routes, meta):
+    return [r for r in routes if (r["provider"], r["model"]) != _route_identity(meta)]
+
+
+def test_cp_child_with_missing_alias_cannot_replace_ineligible_parent_sticky_route(cp_state):
+    """The CP planner replaces an ineligible sticky route; the SQLite contract refuses it instead."""
+    state, store, _ = cp_state
+    parent = state.allocate("root", None, "fast", ROUTES, 1, set())
+    survivors = _without(ROUTES, parent)
+    prepared = []
+    calls_before = list(store.calls)
+    with pytest.raises(ModelRoutingError, match="no longer eligible"):
+        state.allocate("child", "root", "fast", survivors, 1, set(), prepare=prepared.append)
+    assert prepared == []
+    assert "commit" not in store.calls[len(calls_before):]
+    assert state.peek("root", "fast") == parent
+    assert "child" not in store.aliases and store.counters == {"[1, \"fast\", [\"anthropic\", \"openai-codex\"]]": 1}
+
+
+def test_cp_conflict_replan_revalidates_sticky_eligibility_before_prepare(cp_state):
+    """A concurrent writer that left the lineage on a no-longer-eligible route must not be replaced on re-plan."""
+    state, store, _ = cp_state
+    parent = state.allocate("root", None, "fast", ROUTES, 1, set())
+    foreign = dict(parent, selected_provider="gone", selected_model="gone-a")
+
+    def concurrent_writer(fake):
+        fake.routes[("root", "fast")] = foreign
+
+    store.conflicts = 1
+    store.on_conflict = concurrent_writer
+    prepared = []
+    with pytest.raises(ModelRoutingError, match="no longer eligible"):
+        state.allocate("child", "root", "fast", ROUTES, 1, set(), prepare=prepared.append)
+    assert len(prepared) == 1  # only the first (eligible) plan reached prepare; the re-plan did not
+    assert store.routes[("root", "fast")] == foreign
+    assert "child" not in store.aliases
+
+
+def test_cp_explicit_exclusion_still_fails_over_for_a_new_child(cp_state):
+    state, _, _ = cp_state
+    parent = state.allocate("root", None, "fast", ROUTES, 1, set())
+    moved = state.allocate("child", "root", "fast", ROUTES, 1, {_route_identity(parent)})
+    assert _route_identity(moved) != _route_identity(parent)
+    assert moved["reason"] == "same-class-failover"
+    assert state.peek("root", "fast") == moved
+
+
+# ---- live namespace / env-file resolution for profile launches -------------------------------------------
+
+@pytest.fixture
+def custom_root(tmp_path, monkeypatch):
+    """A custom Hermes root (not ~/.hermes) with a ``coach`` profile; env hygiene as in ``cp_home``."""
+    root = tmp_path / "custom" / "hermes"
+    (root / "profiles" / "coach").mkdir(parents=True)
+    for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES", "HERMES_AURORA_MODEL_ROUTING",
+                "HERMES_AURORA_STORES_FORCE", "HERMES_AURORA_STORE_NAMESPACE", "HERMES_AURORA_CP_URL",
+                "HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN",
+                "HERMES_CONTROL_PLANE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("hermes_cli.aurora_pytest_guard.env_files_allowed_under_pytest", lambda *a, **k: True)
+    routing_state._ENV_FILE_CACHE.clear()
+    return root
+
+
+@pytest.mark.parametrize("launch", ["root", "profile"])
+def test_live_namespace_is_profile_scoped_for_root_and_profile_launches(custom_root, monkeypatch, launch):
+    coach = custom_root / "profiles" / "coach"
+    monkeypatch.setenv("HERMES_HOME", str(custom_root if launch == "root" else coach))
+    (custom_root / "aurora-cp.env").write_text("HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:18780\n")
+    assert aurora_routing_config(coach / "model-routing.sqlite3")[2] == "profile:coach"
+    assert aurora_routing_config(custom_root / "model-routing.sqlite3")[2] == "default"
+    assert aurora_routing_config(custom_root.parent / "elsewhere" / "model-routing.sqlite3") is None
+    assert aurora_routing_config(custom_root.parent / "profiles" / "coach" / "model-routing.sqlite3") is None
+
+
+def test_profile_launch_reads_root_env_and_profile_env_wins(custom_root, monkeypatch):
+    coach = custom_root / "profiles" / "coach"
+    monkeypatch.setenv("HERMES_HOME", str(coach))
+    (custom_root / "aurora-cp.env").write_text(
+        "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:18780\nHERMES_AURORA_CP_TOKEN=root-token\n")
+    state = RoutingState(coach / "model-routing.sqlite3")
+    assert state.uses_control_plane
+    assert aurora_routing_config(coach / "model-routing.sqlite3") == (
+        "http://127.0.0.1:18780", "root-token", "profile:coach")
+    (coach / "aurora-cp.env").write_text("HERMES_AURORA_CP_TOKEN=profile-token\n")
+    assert aurora_routing_config(coach / "model-routing.sqlite3")[1] == "profile-token"
+    assert not (coach / "model-routing.sqlite3").exists()
+
+
+def test_profile_launch_without_primary_anywhere_stays_on_sqlite(custom_root, monkeypatch):
+    coach = custom_root / "profiles" / "coach"
+    monkeypatch.setenv("HERMES_HOME", str(coach))
+    (custom_root / "aurora-cp.env").write_text("HERMES_AURORA_CP_TOKEN=root-token\n")
+    assert aurora_routing_config(coach / "model-routing.sqlite3") is None
