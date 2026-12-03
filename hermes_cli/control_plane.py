@@ -31,6 +31,7 @@ TOKEN_ENV = "HERMES_CONTROL_PLANE_TOKEN"
 TOKEN_ENVS = aurora_env.TOKEN_ENV_KEYS
 CARD_ACTIONS = frozenset({"release", "archive", "unblock", "complete", "block", "reclaim"})
 OPERATOR_ACTIONS = ("release", "archive")  # always offered, whatever the card's status
+_UNSET = object()
 
 
 class ControlPlaneError(RuntimeError):
@@ -279,11 +280,20 @@ class ControlPlaneClient:
                        metadata: Optional[dict[str, Any]] = None,
                        session_id: Optional[str] = None,
                        completion: Optional[dict[str, Any]] = None,
-                       exit_envelope: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                       exit_envelope: Optional[dict[str, Any]] = None,
+                       completion_outcome: Any = _UNSET) -> dict[str, Any]:
+        resolved_outcome: Optional[str] = None if completion_outcome is _UNSET else completion_outcome
+        if completion_outcome is _UNSET and isinstance(metadata, dict):
+            raw = metadata.get("completion_outcome")
+            if isinstance(raw, str):
+                norm = raw.strip().lower()
+                if norm in ("passed", "failed", "partial", "unverified"):
+                    resolved_outcome = norm
         body = {k: v for k, v in {
             "lease_token": lease_token, "summary": summary, "result": result,
             "next_status": next_status, "metadata": metadata, "session_id": session_id,
             "completion": completion, "exit_envelope": exit_envelope,
+            "completion_outcome": resolved_outcome,
         }.items() if v is not None}
         return self.request("POST", f"/v1/leases/{_q(run_id)}/complete", body=body)
 

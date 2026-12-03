@@ -24,6 +24,7 @@ from hermes_cli.config import cfg_get, load_config
 from hermes_cli import kanban_aurora_tools
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
+    COMPLETION_OUTCOME_VALUES,
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CONTINUE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
@@ -796,6 +797,21 @@ def _handle_complete(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_complete", args)
     summary = _redact_opt(args.get("summary"))
     result = _redact_opt(args.get("result"))
+    raw_outcome = args.get("completion_outcome")
+    completion_outcome: Optional[str] = None
+    if raw_outcome is not None:
+        if not isinstance(raw_outcome, str):
+            return tool_error(
+                f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
+                f"got {type(raw_outcome).__name__}"
+            )
+        normalized_outcome = raw_outcome.strip().lower()
+        if normalized_outcome not in COMPLETION_OUTCOME_VALUES:
+            return tool_error(
+                f"completion_outcome must be one of {list(COMPLETION_OUTCOME_VALUES)}, "
+                f"got {raw_outcome!r}"
+            )
+        completion_outcome = normalized_outcome
     metadata = args.get("metadata")
     if isinstance(metadata, dict):
         metadata = _redact_metadata(metadata)
@@ -806,6 +822,9 @@ def _handle_complete(args: dict, **kw) -> str:
         metadata = _merge_artifacts(metadata, artifacts)
     _check(summary or result, "provide at least one of: summary (preferred), result")
     _require_dict_metadata(metadata)
+    if completion_outcome is not None:
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata["completion_outcome"] = completion_outcome
     metadata = _stamp_worker_session_metadata(tid, metadata)
     with _board(args.get("board")) as (kb, conn):
         # Goal-mode pre-completion judge gate (Issue #38367). Prevent workers from bypassing the auxiliary

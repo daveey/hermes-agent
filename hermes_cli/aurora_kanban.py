@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 
 _log = logging.getLogger(__name__)
+_UNSET = object()
 
 from hermes_cli import aurora_env
 from hermes_cli.aurora_pytest_guard import (
@@ -484,11 +485,20 @@ class AuroraKanbanClient:
     def lease_complete(self, run_id: str, lease_token: str, *, summary: str | None = None, result: str | None = None,
                        next_status: str = "done", metadata: dict[str, Any] | None = None,
                        session_id: str | None = None, completion: dict[str, Any] | None = None,
-                       exit_envelope: dict[str, Any] | None = None) -> dict[str, Any]:
+                       exit_envelope: dict[str, Any] | None = None,
+                       completion_outcome: Any = _UNSET) -> dict[str, Any]:
+        resolved_outcome: str | None = None if completion_outcome is _UNSET else completion_outcome
+        if completion_outcome is _UNSET and isinstance(metadata, dict):
+            raw = metadata.get("completion_outcome")
+            if isinstance(raw, str):
+                norm = raw.strip().lower()
+                if norm in ("passed", "failed", "partial", "unverified"):
+                    resolved_outcome = norm
         return self._lease_post(run_id, "complete", {"lease_token": lease_token, "summary": summary, "result": result,
                                                      "next_status": next_status, "metadata": metadata,
                                                      "session_id": session_id, "completion": completion,
-                                                     "exit_envelope": exit_envelope})
+                                                     "exit_envelope": exit_envelope,
+                                                     "completion_outcome": resolved_outcome})
 
     def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human", question: str = "Blocked",
                     choices: list[dict[str, Any]] | None = None, human_request: dict[str, Any] | None = None,

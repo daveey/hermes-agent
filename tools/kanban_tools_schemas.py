@@ -11,6 +11,7 @@ from tools.kanban_tools_structural_schemas import (
 
 KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
+COMPLETION_OUTCOME_VALUES = ("passed", "failed", "partial", "unverified")
 
 _DESC_TASK_ID_DEFAULT = (
     "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env — the "
@@ -166,6 +167,15 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "workspace are copied to durable task attachments before "
                 "cleanup; a missing declared scratch artifact keeps the "
                 "task in-flight so you can fix the path and retry."
+            ),
+        },
+        "completion_outcome": {
+            "type": "string",
+            "enum": list(COMPLETION_OUTCOME_VALUES),
+            "description": (
+                "Structured outcome for this completion (defaults to \"passed\"). "
+                "Use \"failed\", \"partial\", or \"unverified\" when closing a "
+                "QA/verification or bounded card whose goal did not fully pass."
             ),
         },
     },
