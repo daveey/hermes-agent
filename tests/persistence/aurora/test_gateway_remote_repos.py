@@ -565,21 +565,46 @@ class _FakePlaneHandler(BaseHTTPRequestHandler):
     def _get_latest_descendant(self, sid, row, _query, _body):
         if row is None:
             return self.send_json(404, {"detail": "not found"})
+        override = self.state.latest_descendant_overrides.get(sid)
+        if override is not None:
+            return self.send_json(200, copy.deepcopy(override))
         cur = sid
         path = [cur]
         for _ in range(50):
-            nxt = next(
-                (
-                    r["id"]
-                    for r in self.state.sessions.values()
-                    if r["parent_session_id"] == cur
-                    and r["source"] not in ("subagent", "tool")
-                    and not (r["metadata"].get("model_config") or {}).get("_branched_from")
-                    and not (r["metadata"].get("model_config") or {}).get("_delegate_from")
-                    and not (r["metadata"].get("model_config") or {}).get("_reset_from")
-                ),
-                None,
+            cur_row = self.state.sessions.get(cur)
+            cur_is_kanban = bool(
+                cur_row
+                and (
+                    cur_row.get("source") == "kanban"
+                    or cur_row.get("created_source") == "kanban"
+                    or (cur_row.get("metadata") or {}).get("created_source") == "kanban"
+                )
             )
+            nxt = None
+            for r in self.state.sessions.values():
+                if r["parent_session_id"] != cur:
+                    continue
+                if r["source"] in ("subagent", "tool", "oneshot", "cron"):
+                    continue
+                if str(r["id"]).startswith("card_sess_"):
+                    continue
+                mc = r["metadata"].get("model_config") or {}
+                if mc.get("session_role") == "card_working_session":
+                    continue
+                edge_kind = str(mc.get("parent_edge_kind") or "").strip()
+                if edge_kind and edge_kind != "compression":
+                    continue
+                if mc.get("_branched_from") or mc.get("_delegate_from") or mc.get("_reset_from"):
+                    continue
+                r_is_kanban = (
+                    r.get("source") == "kanban"
+                    or r.get("created_source") == "kanban"
+                    or (r.get("metadata") or {}).get("created_source") == "kanban"
+                )
+                if r_is_kanban and not cur_is_kanban:
+                    continue
+                nxt = r["id"]
+                break
             if not nxt or nxt in path:
                 break
             cur = nxt
@@ -1186,6 +1211,7 @@ def remote_plane(tmp_path):
         raw_conflict_on_lease=False,
         admission_page_size=500,  # lowered by pagination test to exercise after_seq loop
         search_page_size=100,  # lowered by search pagination test to exercise before_id loop
+        latest_descendant_overrides={},
         next_seq=1,
     )
     handler_cls = type("Handler", (_FakePlaneHandler,), {"state": state})
@@ -1853,3 +1879,122 @@ def test_search_messages_keyset_pagination_and_wal_mode(remote_plane, tmp_path):
     with sqlite3.connect(local.path) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     local.close()
+
+
+def test_lineage_and_resume_isolate_card_working_and_non_continuation_children(remote_plane, no_sqlite):
+    state, repos, _ro = remote_plane
+    owner = SessionId("owner")
+    repos.sessions.create(NewSession(session_id=owner, source="cli"))
+    repos.sessions.end(owner, "compression")
+
+    non_cont_specs = [
+        ("card_sess_t_1", "kanban", {"session_role": "card_working_session", "parent_edge_kind": "card_working_session"}),
+        ("kanban-child", "kanban", {}),
+        ("oneshot-child", "oneshot", {}),
+        ("cron-child", "cron", {}),
+        ("subagent-child", "subagent", {}),
+        ("tool-child", "tool", {}),
+        ("role-only-child", "cli", {"session_role": "card_working_session"}),
+        ("edge-only-child", "cli", {"parent_edge_kind": "branch"}),
+    ]
+    for sid, source, model_config in non_cont_specs:
+        repos.sessions.create(
+            NewSession(
+                session_id=SessionId(sid),
+                source=source,
+                parent_session_id=owner,
+                model_config=model_config or None,
+            )
+        )
+
+    assert repos.lineage.tip(owner) == owner
+    assert repos.lineage.chain(owner) == (owner,)
+    assert repos.lineage.resolve_resume_target(owner) == owner
+    assert repos.lineage.resume_lineage_ids(owner) == (owner,)
+    assert [e.session_id for e in repos.sessions.descendants(owner)] == [owner]
+
+    for sid, _source, _mc in non_cont_specs:
+        child_id = SessionId(sid)
+        child_rec = repos.sessions.get(child_id)
+        assert child_rec is not None
+        assert repos.lineage.is_compression_child(child_rec) is False
+        assert repos.lineage.resume_lineage_ids(child_id) == (child_id,)
+
+    # Defense-in-depth: even if a stale CP returns card_sess_* in /latest-descendant,
+    # client-side guards truncate/reject it before returning for a non-card session.
+    state.latest_descendant_overrides["owner"] = {
+        "requested_session_id": "owner",
+        "session_id": "card_sess_t_1",
+        "path": ["owner", "card_sess_t_1"],
+        "changed": True,
+    }
+    assert repos.lineage.tip(owner) == owner
+    assert repos.lineage.chain(owner) == (owner,)
+    assert repos.lineage.resolve_resume_target(owner) == owner
+    assert [e.session_id for e in repos.sessions.descendants(owner)] == [owner]
+
+    owner_cont = SessionId("owner-cont")
+    repos.sessions.create(NewSession(session_id=owner_cont, source="cli", parent_session_id=owner))
+    state.latest_descendant_overrides["owner"] = {
+        "requested_session_id": "owner",
+        "session_id": "card_sess_t_1",
+        "path": ["owner", "owner-cont", "card_sess_t_1"],
+        "changed": True,
+    }
+    assert repos.lineage.tip(owner) == owner_cont
+    assert repos.lineage.chain(owner) == (owner, owner_cont)
+    assert repos.lineage.resolve_resume_target(owner) == owner_cont
+    assert [e.session_id for e in repos.sessions.descendants(owner)] == [owner, owner_cont]
+
+    state.latest_descendant_overrides["owner"] = {
+        "requested_session_id": "owner",
+        "session_id": "card_sess_t_1",
+        "changed": True,
+    }
+    assert repos.lineage.tip(owner) == owner
+    assert repos.lineage.chain(owner) == (owner,)
+    assert repos.lineage.resolve_resume_target(owner) == owner
+
+    # Starting from a card_sess_* session itself preserves its own card_sess_* continuation path.
+    card_one = SessionId("card_sess_t_1")
+    card_two = SessionId("card_sess_t_2")
+    state.latest_descendant_overrides["card_sess_t_1"] = {
+        "requested_session_id": "card_sess_t_1",
+        "session_id": "card_sess_t_2",
+        "path": ["card_sess_t_1", "card_sess_t_2"],
+        "changed": True,
+    }
+    assert repos.lineage.tip(card_one) == card_two
+    assert repos.lineage.chain(card_one) == (card_one, card_two)
+    assert repos.lineage.resolve_resume_target(card_one) == card_two
+
+
+def test_is_kanban_owned_isolates_owner_and_preserves_worker_compression(remote_plane, no_sqlite):
+    _state, repos, _ro = remote_plane
+    owner = SessionId("owner")
+    repos.sessions.create(NewSession(session_id=owner, source="cli"))
+    repos.sessions.end(owner, "compression")
+    card_sess = SessionId("card_sess_t_99")
+    repos.sessions.create(
+        NewSession(
+            session_id=card_sess,
+            source="kanban",
+            parent_session_id=owner,
+            model_config={"session_role": "card_working_session", "parent_edge_kind": "card_working_session"},
+        )
+    )
+
+    kb_root = SessionId("kb-root")
+    kb_tip = SessionId("kb-tip")
+    repos.sessions.create(NewSession(session_id=kb_root, source="kanban"))
+    repos.sessions.end(kb_root, "compression")
+    repos.sessions.create(NewSession(session_id=kb_tip, source="cli", parent_session_id=kb_root))
+
+    assert repos.sessions.is_kanban_owned(owner) is False
+    assert repos.sessions.is_kanban_owned(card_sess) is True
+    assert repos.sessions.is_kanban_owned(kb_root) is True
+    assert repos.sessions.is_kanban_owned(kb_tip) is True
+    kb_tip_rec = repos.sessions.get(kb_tip)
+    assert kb_tip_rec is not None
+    assert repos.lineage.is_compression_child(kb_tip_rec) is True
+    assert repos.lineage.resume_lineage_ids(kb_tip) == (kb_root, kb_tip)

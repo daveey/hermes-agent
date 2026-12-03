@@ -32,6 +32,57 @@ __all__ = ["AuroraLineage"]
 
 _MAX_HOPS = 100
 _FORK_KEYS = ("_branched_from", "_delegate_from", "_reset_from")
+_NON_CONTINUATION_SOURCES = frozenset({"subagent", "tool", "oneshot", "cron"})
+
+
+def _is_card_working_session_id(sid: SessionId | str) -> bool:
+    return str(sid or "").startswith("card_sess_")
+
+
+def _is_card_working_record(rec: SessionRecord) -> bool:
+    return (
+        _is_card_working_session_id(rec.session_id)
+        or rec.model_config.get("session_role") == "card_working_session"
+        or rec.model_config.get("parent_edge_kind") == "card_working_session"
+    )
+
+
+def _has_non_continuation_edge_kind(rec: SessionRecord) -> bool:
+    edge = str(rec.model_config.get("parent_edge_kind") or "").strip()
+    return bool(edge and edge != "compression")
+
+
+def _is_kanban_rec(rec: SessionRecord) -> bool:
+    return rec.source == "kanban" or rec.created_source == "kanban"
+
+
+def _truncate_non_card_path(session_id: SessionId, path: Sequence[Any]) -> tuple[SessionId, ...]:
+    if _is_card_working_session_id(session_id):
+        return tuple(SessionId(str(sid)) for sid in path)
+    kept: list[SessionId] = []
+    for sid in path:
+        if _is_card_working_session_id(str(sid)):
+            break
+        kept.append(SessionId(str(sid)))
+    return tuple(kept) if kept else (session_id,)
+
+
+def _sanitize_descendant_payload(session_id: SessionId, out: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not out or _is_card_working_session_id(session_id):
+        return out
+    sanitized = dict(out)
+    raw_path = sanitized.get("path")
+    if isinstance(raw_path, list) and raw_path:
+        truncated = [str(sid) for sid in _truncate_non_card_path(session_id, raw_path)]
+        sanitized["path"] = truncated
+        sanitized["session_id"] = truncated[-1]
+        sanitized["changed"] = truncated[-1] != str(session_id)
+        return sanitized
+    resolved = sanitized.get("session_id")
+    if resolved and _is_card_working_session_id(str(resolved)):
+        sanitized["session_id"] = str(session_id)
+        sanitized["changed"] = False
+    return sanitized
 
 
 def _clean_deadline(value: Optional[float]) -> Optional[float]:
@@ -292,20 +343,28 @@ class AuroraLineage(UnsupportedRepository):
     # ── reads ──
 
     def _latest_descendant(self, session_id: SessionId) -> Optional[dict[str, Any]]:
-        return self._ctx.transport.request(
+        out = self._ctx.transport.request(
             "GET",
             f"/v1/sessions/{quote(session_id)}/latest-descendant",
             query={"profile_name": self._ctx.profile},
             entity="session",
             entity_id=str(session_id),
         )
+        return _sanitize_descendant_payload(session_id, out)
 
     def tip(self, session_id: SessionId) -> SessionId:
         out = self._latest_descendant(session_id)
         if not out:
             return session_id
+        path = out.get("path")
+        if isinstance(path, list) and path:
+            return _truncate_non_card_path(session_id, path)[-1]
         resolved = out.get("session_id")
-        return SessionId(str(resolved)) if resolved else session_id
+        if resolved and (
+            _is_card_working_session_id(session_id) or not _is_card_working_session_id(str(resolved))
+        ):
+            return SessionId(str(resolved))
+        return session_id
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:
         out = self._latest_descendant(session_id)
@@ -313,10 +372,11 @@ class AuroraLineage(UnsupportedRepository):
             return (session_id,)
         path = out.get("path")
         if isinstance(path, list) and path:
-            return tuple(SessionId(str(sid)) for sid in path)
+            return _truncate_non_card_path(session_id, path)
         resolved = out.get("session_id")
         if resolved and str(resolved) != str(session_id):
-            return (session_id, SessionId(str(resolved)))
+            if _is_card_working_session_id(session_id) or not _is_card_working_session_id(str(resolved)):
+                return (session_id, SessionId(str(resolved)))
         return (session_id,)
 
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
@@ -325,13 +385,20 @@ class AuroraLineage(UnsupportedRepository):
         if found is None:
             return ()
         rec = session_record(found[0])
-        if rec.source == "tool" or (
-            rec.parent_session_id is not None
-            and rec.lineage_kind is not SessionLineageKind.NONE
-            and rec.lineage_origin_id == rec.parent_session_id
+        if (
+            rec.source in _NON_CONTINUATION_SOURCES
+            or _is_card_working_record(rec)
+            or _has_non_continuation_edge_kind(rec)
+            or (
+                rec.parent_session_id is not None
+                and rec.lineage_kind is not SessionLineageKind.NONE
+                and rec.lineage_origin_id == rec.parent_session_id
+            )
         ):
             return (session_id,)
         lineage_ids = found[1]
+        if not _is_card_working_session_id(session_id):
+            lineage_ids = tuple(lid for lid in lineage_ids if not _is_card_working_session_id(lid))
         if session_id in lineage_ids:
             return lineage_ids
         return (session_id,)
@@ -386,12 +453,23 @@ class AuroraLineage(UnsupportedRepository):
         )
 
     def is_compression_child(self, child: SessionRecord) -> bool:
-        if not child.parent_session_id or child.source == "tool":
+        if (
+            not child.parent_session_id
+            or child.source in _NON_CONTINUATION_SOURCES
+            or _is_card_working_record(child)
+            or _has_non_continuation_edge_kind(child)
+        ):
             return False
         if any(str(child.model_config.get(k) or "") == str(child.parent_session_id) for k in _FORK_KEYS):
             return False
         parent = self._sessions().get(child.parent_session_id)
-        return parent is not None and parent.end_reason == END_REASON_COMPRESSION
+        if parent is None or parent.end_reason != END_REASON_COMPRESSION:
+            return False
+        if _is_card_working_record(parent):
+            return False
+        if _is_kanban_rec(child) and not _is_kanban_rec(parent):
+            return False
+        return True
 
     def resolve_resume_target(self, session_id: SessionId) -> SessionId:
         resolved = session_id
@@ -401,10 +479,11 @@ class AuroraLineage(UnsupportedRepository):
                 return session_id
             path_raw = out.get("path")
             if isinstance(path_raw, list) and path_raw:
-                resolved = SessionId(str(path_raw[-1]))
-                return resolved
+                return _truncate_non_card_path(session_id, path_raw)[-1]
             tip_val = out.get("session_id")
-            if tip_val:
+            if tip_val and (
+                _is_card_working_session_id(session_id) or not _is_card_working_session_id(str(tip_val))
+            ):
                 resolved = SessionId(str(tip_val))
         except (PersistenceError, ValueError, TypeError):  # contract: resolve_resume_target never raises
             return resolved
@@ -420,12 +499,21 @@ class AuroraLineage(UnsupportedRepository):
         for _ in range(_MAX_HOPS):
             if not cur.parent_session_id or cur.parent_session_id in seen:
                 break
-            if cur.source == "tool":
+            if (
+                cur.source in _NON_CONTINUATION_SOURCES
+                or _is_card_working_record(cur)
+                or _has_non_continuation_edge_kind(cur)
+            ):
                 break
             if any(str(cur.model_config.get(k) or "") == str(cur.parent_session_id) for k in _FORK_KEYS):
                 break
             parent = sessions.get(cur.parent_session_id)
-            if parent is None or parent.end_reason != END_REASON_COMPRESSION:
+            if (
+                parent is None
+                or parent.end_reason != END_REASON_COMPRESSION
+                or _is_card_working_record(parent)
+                or (_is_kanban_rec(cur) and not _is_kanban_rec(parent))
+            ):
                 break
             seen.add(parent.session_id)
             chain_rev.append(parent.session_id)
@@ -518,7 +606,7 @@ class AuroraLineage(UnsupportedRepository):
                 if rec.end_reason == END_REASON_COMPRESSION:
                     lin = lineage_map.get(str(sid))
                     if isinstance(lin, list) and lin:
-                        out[sid] = SessionId(str(lin[-1]))
+                        out[sid] = _truncate_non_card_path(sid, lin)[-1]
                     else:
                         out[sid] = self.tip(sid)
                 else:

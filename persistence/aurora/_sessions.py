@@ -648,16 +648,21 @@ class AuroraSessions(UnsupportedRepository):
         return False
 
     def descendants(self, session_id: SessionId) -> tuple[SessionEdge, ...]:
-        from ._lineage import AuroraLineage
+        from ._lineage import AuroraLineage, _is_card_working_record, _is_card_working_session_id
 
         found = self._fetch(session_id)
         if found is None:
             return ()
         chain = AuroraLineage(self._ctx).chain(session_id)
+        allow_card = _is_card_working_session_id(session_id)
         edges: list[SessionEdge] = []
         for sid in chain:
+            if sid != session_id and not allow_card and _is_card_working_session_id(sid):
+                break
             rec = self.get(sid)
             if rec is not None:
+                if sid != session_id and not allow_card and _is_card_working_record(rec):
+                    break
                 edges.append(
                     SessionEdge(
                         session_id=rec.session_id,

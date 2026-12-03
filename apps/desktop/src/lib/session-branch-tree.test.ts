@@ -190,4 +190,20 @@ describe('flattenSessionsWithBranches', () => {
       { branchStem: '└─ ', session: branch }
     ])
   })
+
+  it('nests an unhidden card_sess_t_* row under owner without collapsing into its compression lineage', () => {
+    const owner = session('owner', { last_active: 20 })
+
+    const cardSession = session('card_sess_t_123', {
+      _lineage_root_id: 'card_sess_t_123',
+      last_active: 10,
+      parent_session_id: 'owner',
+      source: 'kanban'
+    })
+
+    expect(flattenSessionsWithBranches([owner, cardSession])).toEqual([
+      { session: owner },
+      { branchStem: '└─ ', session: cardSession }
+    ])
+  })
 })
