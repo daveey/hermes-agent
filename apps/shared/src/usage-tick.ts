@@ -11,6 +11,7 @@ export interface TickUsage {
   cache_hit_pct?: number
   cache_warm_until?: number
   calls: number
+  compaction_tokens_reclaimed?: number
   completion: number
   compressions?: number
   context_estimated?: boolean
@@ -19,6 +20,7 @@ export interface TickUsage {
   context_source?: string
   context_used?: number
   input: number
+  last_compaction_tokens_reclaimed?: number
   model?: string
   output: number
   plan_gauge?: PlanGauge
@@ -60,6 +62,16 @@ function contextFields(p: UsageTickPayload): Partial<TickUsage> {
   const compressions = num(p.compression_count)
   // A compressor, sized or not, sets `context_source` (`tui_usage`'s keying; `_get_usage`'s `if comp`).
   const fields: Partial<TickUsage> = p.context_source == null || compressions === undefined ? {} : { compressions }
+  if (p.context_source != null && compressions !== undefined && compressions > 0) {
+    const reclaimed = num(p.compaction_tokens_reclaimed)
+    const lastReclaimed = num(p.last_compaction_tokens_reclaimed)
+    if (reclaimed !== undefined && reclaimed > 0) {
+      fields.compaction_tokens_reclaimed = reclaimed
+    }
+    if (lastReclaimed !== undefined && lastReclaimed > 0) {
+      fields.last_compaction_tokens_reclaimed = lastReclaimed
+    }
+  }
 
   if (!used || !max) {
     return fields

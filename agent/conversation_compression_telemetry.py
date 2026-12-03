@@ -41,6 +41,17 @@ def _flock_un(fh: Any) -> None:
     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def _trim_per_session(per: dict[str, Any], data: dict[str, Any]) -> None:
+    evicted_sessions = int(data.get("evicted_sessions_count") or 0)
+    if len(per) > _MAX_ROLLUP_SESSIONS:
+        oldest = sorted(per.items(), key=lambda kv: int(kv[1].get("at") or 0) if isinstance(kv[1], dict) else 0)
+        for old_k, old_v in oldest[: len(per) - _MAX_ROLLUP_SESSIONS]:
+            per.pop(old_k, None)
+            if isinstance(old_v, dict) and int(old_v.get("count") or 0) > 0:
+                evicted_sessions += 1
+    data["evicted_sessions_count"] = evicted_sessions
+
+
 def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, Any]) -> None:
     """Persist cumulative compaction & reclaimed-token rollup + update live compressor counters."""
     reclaimed = max(0, int(payload.get("tokens_reclaimed") or 0))
@@ -99,30 +110,27 @@ def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, An
                     entry["last_reclaimed"] = reclaimed
                     entry["at"] = now_ts
                     per[sid] = entry
-                    if len(per) > _MAX_ROLLUP_SESSIONS:
-                        oldest = sorted(per.items(), key=lambda kv: int(kv[1].get("at") or 0) if isinstance(kv[1], dict) else 0)
-                        for old_k, _ in oldest[: len(per) - _MAX_ROLLUP_SESSIONS]:
-                            per.pop(old_k, None)
+                    _trim_per_session(per, data)
 
                 counts = [
                     int(v.get("count") or 0)
                     for v in per.values()
                     if isinstance(v, dict) and int(v.get("count") or 0) > 0
                 ]
-                affected = len(counts)
+                active_affected = len(counts)
                 data["per_session"] = per
-                data["sessions_affected"] = affected
+                data["sessions_affected"] = active_affected + int(data.get("evicted_sessions_count") or 0)
                 data["session_hits_max"] = max(counts) if counts else 0
-                data["session_hits_avg"] = round(sum(counts) / affected, 2) if affected else 0.0
+                data["session_hits_avg"] = round(sum(counts) / active_affected, 2) if active_affected else 0.0
                 data["session_hits"] = {
                     "sum": sum(counts),
-                    "count": affected,
+                    "count": active_affected,
                     "buckets": {
                         "le_1": sum(1 for c in counts if c <= 1),
                         "le_2": sum(1 for c in counts if c <= 2),
                         "le_5": sum(1 for c in counts if c <= 5),
                         "le_10": sum(1 for c in counts if c <= 10),
-                        "le_inf": affected,
+                        "le_inf": active_affected,
                     },
                 }
                 data["updated_at"] = now_ts

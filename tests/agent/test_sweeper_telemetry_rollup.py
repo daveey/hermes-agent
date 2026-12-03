@@ -155,3 +155,50 @@ def test_session_usage_carries_and_projects_reclaimed_tokens():
     successor = SimpleNamespace(context_compressor=SimpleNamespace(compression_count=0, compaction_tokens_reclaimed=0))
     seed_compression_count(live, successor)
     assert successor.context_compressor.compaction_tokens_reclaimed == 90_000
+
+
+def test_tui_server_get_usage_and_eviction_count_preservation(tmp_path, monkeypatch):
+    from tui_gateway.server import _get_usage
+
+    comp = SimpleNamespace(
+        last_prompt_tokens=30_000,
+        last_real_prompt_tokens=30_000,
+        context_length=200_000,
+        compression_count=2,
+        compaction_tokens_reclaimed=75_000,
+        last_compaction_tokens_reclaimed=25_000,
+    )
+    agent = SimpleNamespace(
+        model="m",
+        session_input_tokens=10,
+        session_output_tokens=5,
+        session_reasoning_tokens=0,
+        session_prompt_tokens=10,
+        session_completion_tokens=5,
+        session_total_tokens=15,
+        session_api_calls=1,
+        context_compressor=comp,
+    )
+    embedded = _get_usage(agent)
+    assert embedded["compressions"] == 2
+    assert embedded["compaction_tokens_reclaimed"] == 75_000
+    assert embedded["last_compaction_tokens_reclaimed"] == 25_000
+
+    hermes_home = tmp_path / "hermes"
+    cache_dir = hermes_home / "cache"
+    cache_dir.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    pre_per = {f"old-{i}": {"count": 1, "reclaimed": 1000, "at": i} for i in range(500)}
+    (cache_dir / "compaction_telemetry.json").write_text(
+        json.dumps({"per_session": pre_per, "compactions_total": 500}),
+        encoding="utf-8",
+    )
+    _record_compaction_rollup(
+        SimpleNamespace(session_id="new-501", model="m"),
+        comp,
+        {"session_id": "new-501", "tokens_reclaimed": 5000},
+    )
+    rolled = json.loads((cache_dir / "compaction_telemetry.json").read_text(encoding="utf-8-sig"))
+    assert len(rolled["per_session"]) == 500
+    assert rolled["evicted_sessions_count"] == 1
+    assert rolled["sessions_affected"] == 501

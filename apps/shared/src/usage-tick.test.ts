@@ -1,6 +1,58 @@
 import { describe, expect, it } from 'vitest'
 
-import { promptCacheNextChangeMs, promptCacheTimeLeft, promptCacheWidestTimeLeft } from './usage-tick'
+import { promptCacheNextChangeMs, promptCacheTimeLeft, promptCacheWidestTimeLeft, usageFromTick } from './usage-tick'
+
+describe('usageFromTick reclaimed tokens', () => {
+  it('propagates reclaimed counts when compressed and omits them when zero or uncompressed', () => {
+    const compressed = usageFromTick({
+      api_calls: 2,
+      input_tokens: 100,
+      output_tokens: 50,
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      total_tokens: 150,
+      reasoning_tokens: 0,
+      last_prompt_tokens: 40_000,
+      context_tokens: 40_000,
+      context_length: 200_000,
+      context_source: 'provider_usage',
+      compression_count: 2,
+      compaction_tokens_reclaimed: 80_000,
+      last_compaction_tokens_reclaimed: 30_000,
+      last_turn_tokens: 50,
+      active_subagents: 0,
+      model: 'test-model',
+      provider: 'anthropic'
+    })
+    expect(compressed).toBeDefined()
+    expect(compressed?.compaction_tokens_reclaimed).toBe(80_000)
+    expect(compressed?.last_compaction_tokens_reclaimed).toBe(30_000)
+
+    const uncompressed = usageFromTick({
+      api_calls: 1,
+      input_tokens: 100,
+      output_tokens: 50,
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      total_tokens: 150,
+      reasoning_tokens: 0,
+      last_prompt_tokens: 40_000,
+      context_tokens: 40_000,
+      context_length: 200_000,
+      context_source: 'provider_usage',
+      compression_count: 0,
+      compaction_tokens_reclaimed: 80_000,
+      last_compaction_tokens_reclaimed: 30_000,
+      last_turn_tokens: 50,
+      active_subagents: 0,
+      model: 'test-model',
+      provider: 'anthropic'
+    })
+    expect(uncompressed).toBeDefined()
+    expect(uncompressed?.compaction_tokens_reclaimed).toBeUndefined()
+    expect(uncompressed?.last_compaction_tokens_reclaimed).toBeUndefined()
+  })
+})
 
 describe('prompt cache time left', () => {
   it('holds each label until the change it announces, for every second of a 3h window', () => {

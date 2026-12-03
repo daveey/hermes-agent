@@ -1283,7 +1283,15 @@ def _get_usage(agent) -> dict:
     if comp:
         from agent.context_breakdown import context_usage_fields
         usage.update(context_usage_fields(comp))
-        usage["compressions"] = getattr(comp, "compression_count", 0) or 0
+        comp_count = getattr(comp, "compression_count", 0) or 0
+        usage["compressions"] = comp_count
+        if comp_count > 0:
+            reclaimed = getattr(comp, "compaction_tokens_reclaimed", 0)
+            if isinstance(reclaimed, int) and not isinstance(reclaimed, bool) and reclaimed > 0:
+                usage["compaction_tokens_reclaimed"] = reclaimed
+            last_reclaimed = getattr(comp, "last_compaction_tokens_reclaimed", 0)
+            if isinstance(last_reclaimed, int) and not isinstance(last_reclaimed, bool) and last_reclaimed > 0:
+                usage["last_compaction_tokens_reclaimed"] = last_reclaimed
     # Cache-hit ratio + rolling latency/tps (CLI status-bar parity). Omitted, not fabricated, when there is no
     # data (Codex reports no latency; zero cache reads shows no hit% rather than an alarming 0).
     with contextlib.suppress(Exception):
