@@ -6,9 +6,20 @@ import { app, ipcMain } from 'electron'
 
 import { writeSecretFileAtomic } from './hardening'
 
+export const MAX_JOURNAL_ENTRIES = 100
+
+/** Only provably not-admitted entries may be evicted by the size cap; unconfirmed prompt sends
+ *  and shared-journal records (such as canonical-group-send-v1) are never silently dropped. */
+function isEvictableEntry(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) { return false }
+  const record = value as Record<string, unknown>
+
+  return (record.outcome === 'refused' || record.outcome === 'aborted') && !record.earlierUnknown
+}
+
 // Match localStorage's origin isolation; destination keys additionally carry
 // connection/profile/session authority. No renderer-provided filesystem paths.
-export function preparedJournal(userData: string, origin: string) {
+export function preparedJournal(userData: string, origin: string, maxEntries = MAX_JOURNAL_ENTRIES) {
   const file = path.join(userData, `prepared-submissions-${createHash('sha256').update(origin).digest('hex')}.json`)
 
   const read = (): Record<string, unknown> => {
@@ -38,8 +49,21 @@ export function preparedJournal(userData: string, origin: string) {
   }
 
   const write = (journal: Record<string, unknown>, key: string, entry: unknown | null) => {
-    if (entry === null) {delete journal[key]}
-    else {Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })}
+    delete journal[key]
+
+    if (entry !== null) {
+      Object.defineProperty(journal, key, { value: entry, enumerable: true, configurable: true })
+
+      const keys = Object.keys(journal)
+      let excess = keys.length - Math.max(1, maxEntries)
+
+      for (const candidate of keys) {
+        if (excess <= 0) { break }
+        if (candidate === key || !isEvictableEntry(journal[candidate])) { continue }
+        delete journal[candidate]
+        excess -= 1
+      }
+    }
 
     fs.mkdirSync(userData, { recursive: true })
     // Same private atomic replacement used for native connection settings.

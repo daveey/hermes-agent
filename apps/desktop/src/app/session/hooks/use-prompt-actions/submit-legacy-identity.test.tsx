@@ -251,4 +251,56 @@ describe('retained sends reaching a legacy backend', () => {
     expect(storedJournal()).toEqual({})
     expect(notices()).not.toContain(en.promptNotices.legacySendUnconfirmed)
   })
+
+  it('heals a pre-fix refused entry that left legacyAttempted true and allows resending', async () => {
+    const submits: Submits = []
+    let owned = false
+
+    const handle = await render(async (method, params) => {
+      if (method !== 'prompt.submit') { return {} as never }
+      submits.push(params!)
+
+      if (params?.submission_id) { throw new JsonRpcGatewayError('unknown submission_id', { code: 4000 }) }
+
+      if (!owned) { throw new JsonRpcGatewayError('not owned', { code: 4090, data: { reason: 'SESSION_NOT_OWNED' } }) }
+
+      return { status: 'streaming' } as never
+    })
+
+    expect(await handle.submitText('resume', { submission_id: 'pre-fix-poisoned' })).toBe(false)
+    const [key, entry] = Object.entries(storedJournal())[0]
+    // Simulate a record persisted by an earlier build before definite refusals cleared legacyAttempted.
+    await writePreparedSubmission(key, { ...entry, legacyAttempted: true, outcome: 'refused', earlierUnknown: false })
+
+    owned = true
+    clearNotifications()
+    expect(await handle.submitText('resume', { submission_id: 'pre-fix-poisoned' })).toBe(true)
+    expect(identityless(submits)).toHaveLength(2)
+    expect(storedJournal()).toEqual({})
+    expect(notices()).not.toContain(en.promptNotices.legacySendUnconfirmed)
+  })
+
+  it('still retires a pre-fix refused legacyAttempted entry when earlierUnknown is true', async () => {
+    const submits: Submits = []
+
+    const handle = await render(async (method, params) => {
+      if (method !== 'prompt.submit') { return {} as never }
+      submits.push(params!)
+
+      if (params?.submission_id) { throw new JsonRpcGatewayError('unknown submission_id', { code: 4000 }) }
+
+      throw new JsonRpcGatewayError('not owned', { code: 4090, data: { reason: 'SESSION_NOT_OWNED' } })
+    })
+
+    expect(await handle.submitText('resume', { submission_id: 'earlier-unknown-poisoned' })).toBe(false)
+    const [key, entry] = Object.entries(storedJournal())[0]
+    await writePreparedSubmission(key, { ...entry, legacyAttempted: true, outcome: 'refused', earlierUnknown: true })
+
+    clearNotifications()
+    const before = submits.length
+    expect(await handle.submitText('resume', { submission_id: 'earlier-unknown-poisoned' })).toBe(false)
+    expect(submits).toHaveLength(before)
+    expect(storedJournal()).toEqual({})
+    expect(notices()).toEqual([en.promptNotices.legacySendUnconfirmed])
+  })
 })

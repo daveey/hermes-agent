@@ -6,6 +6,8 @@ import { notify, notifyError } from '@/store/notifications'
 
 import {
   adoptPreparedSubmission,
+  isLegacyUnconfirmed,
+  isPreparedEntryUncertain,
   type PreparedSubmission,
   readPreparedSubmission,
   removePreparedSubmission,
@@ -76,8 +78,13 @@ export const legacySubmissionPolicy = {
     try {
       const adopted = id ? await adoptPreparedSubmission(key(), id) : undefined
 
+      if (isLegacyUnconfirmed(adopted?.entry)) {
+        return await legacySubmissionPolicy.retire(adopted!.key, adopted!.entry, queueKey, title, fromQueue)
+      }
+
       if (adopted?.entry.legacyAttempted) {
-        return await legacySubmissionPolicy.retire(adopted.key, adopted.entry, queueKey, title, fromQueue)
+        // Heal pre-fix records where a definite refusal left `legacyAttempted: true` alongside `outcome: 'refused'`.
+        adopted.entry.legacyAttempted = false
       }
 
       return adopted
@@ -138,8 +145,7 @@ export const legacySubmissionPolicy = {
 
   /** Snapshot BEFORE `begin` clears the last attempt's outcome. Only a proven refusal (or an abort before
    *  the submit left) makes a retained send "not sent"; no record at all is unknown. */
-  uncertain: (entry: PreparedSubmission | undefined): boolean =>
-    Boolean(entry && (entry.earlierUnknown || (entry.outcome !== 'refused' && entry.outcome !== 'aborted'))),
+  uncertain: isPreparedEntryUncertain,
 
   /** Journal `entry` for the attempt about to start: until it ends its outcome is unknown, and an
    *  earlier attempt that ended unknown stays counted in `earlierUnknown`. */
@@ -156,6 +162,7 @@ export const legacySubmissionPolicy = {
     }
 
     delete entry.outcome
+    entry.updatedAt = Date.now()
 
     return writePreparedSubmission(key, entry)
   },

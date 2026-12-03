@@ -42,3 +42,39 @@ test('a corrupt journal is quarantined with its bytes kept, and the origin can s
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('bounds journal size by evicting only provably safe entries while preserving uncertain and shared-journal records', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prepared-journal-cap-'))
+
+  try {
+    const journal = preparedJournal(dir, 'http://localhost:5174', 2)
+    const groupSend = { event_id: 'evt-1', attempts: 1 }
+    const uncertain = { id: 'uncertain', outcome: 'unknown' }
+    const refusedOld = { id: 'r1', outcome: 'refused' }
+    const refusedNew = { id: 'r2', outcome: 'refused' }
+
+    journal.update('["canonical-group-send-v1","room"]', groupSend)
+    journal.update('uncertain-key', uncertain)
+    journal.update('r1', refusedOld)
+    journal.update('r2', refusedNew)
+
+    // r1 is evicted because it is provably not admitted, while the group send and uncertain entry are preserved.
+    expect(journal.read()).toEqual({
+      '["canonical-group-send-v1","room"]': groupSend,
+      'uncertain-key': uncertain,
+      r2: refusedNew
+    })
+
+    // compareAndSet with wrong expected does not evict; with matching expected refreshes recency.
+    expect(journal.compareAndSet('r2', { id: 'wrong' }, { id: 'r2-nope', outcome: 'refused' }).applied).toBe(false)
+    expect(journal.compareAndSet('r2', refusedNew, { id: 'r2-fresh', outcome: 'refused' }).applied).toBe(true)
+    journal.update('r3', { id: 'r3', outcome: 'aborted' })
+    expect(journal.read()).toEqual({
+      '["canonical-group-send-v1","room"]': groupSend,
+      'uncertain-key': uncertain,
+      r3: { id: 'r3', outcome: 'aborted' }
+    })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

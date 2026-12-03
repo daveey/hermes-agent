@@ -5,7 +5,13 @@ import { $parkedQueueSessions, $queuedPromptsBySession, enqueueQueuedPrompt } fr
 import { pageStorage } from '@/test/page-storage'
 
 import { isDefiniteSubmitRefusal, LegacySendUnconfirmed, legacySubmissionPolicy } from './legacy-submission-policy'
-import { type PreparedSubmission, readPreparedSubmission, writePreparedSubmission } from './prepared-submissions'
+import {
+  isLegacyUnconfirmed,
+  PREPARED_SUBMISSION_TTL_MS,
+  type PreparedSubmission,
+  readPreparedSubmission,
+  writePreparedSubmission
+} from './prepared-submissions'
 
 const prepared = (overrides: Partial<PreparedSubmission> = {}): PreparedSubmission => ({
   id: 'input',
@@ -179,4 +185,31 @@ it('warns and rethrows the original refusal when persisting cleared legacyAttemp
   ).rejects.toBe(refusal)
   expect(entry.legacyAttempted).toBe(false)
   expect(warn).toHaveBeenCalledTimes(1)
+})
+
+it('treats pre-fix refused legacyAttempted records as safe unless earlierUnknown is set, and prunes only expired safe entries', async () => {
+  expect(isLegacyUnconfirmed(prepared({ legacyAttempted: true, outcome: 'refused', earlierUnknown: false }))).toBe(false)
+  expect(isLegacyUnconfirmed(prepared({ legacyAttempted: true, outcome: 'refused', earlierUnknown: true }))).toBe(true)
+  expect(isLegacyUnconfirmed(prepared({ legacyAttempted: true, outcome: 'unknown' }))).toBe(true)
+  expect(isLegacyUnconfirmed(prepared({ legacyAttempted: true }))).toBe(true)
+
+  const expiredAt = Date.now() - PREPARED_SUBMISSION_TTL_MS - 1_000
+  const staleSafe = prepared({ id: 'stale-safe', outcome: 'refused', updatedAt: expiredAt })
+  const staleUncertain = prepared({ id: 'stale-uncertain', outcome: 'unknown', updatedAt: expiredAt })
+  const staleNoTimestamp = prepared({ id: 'stale-no-ts', outcome: 'refused' })
+  const fresh = prepared({ id: 'fresh-entry', outcome: 'refused', updatedAt: Date.now() })
+
+  await writePreparedSubmission('stale-safe-key', staleSafe)
+  await writePreparedSubmission('stale-uncertain-key', staleUncertain)
+  await writePreparedSubmission('stale-no-ts-key', staleNoTimestamp)
+  await writePreparedSubmission('fresh-key', fresh)
+
+  expect(await readPreparedSubmission('stale-safe-key')).toBeUndefined()
+  expect(await readPreparedSubmission('stale-uncertain-key')).toEqual(staleUncertain)
+  expect(await readPreparedSubmission('stale-no-ts-key')).toEqual(staleNoTimestamp)
+  expect(await readPreparedSubmission('fresh-key')).toEqual(fresh)
+
+  const entry = prepared({ id: 'stamped' })
+  await legacySubmissionPolicy.begin('stamped-key', entry)
+  expect(typeof entry.updatedAt).toBe('number')
 })

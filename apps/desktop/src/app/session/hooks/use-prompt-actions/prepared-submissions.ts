@@ -19,6 +19,8 @@ export const ENTRY_PREFIX = 'hermes.desktop.preparedSubmissions.v2:'
 // still-open tab of the earlier build writes under the same key stays visible.
 const LEGACY_RETIRED_PREFIX = 'hermes.desktop.preparedSubmissions.v1.retired:'
 
+export const PREPARED_SUBMISSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
 export interface PreparedSubmission {
   id: string
   owner: SessionOwnerScope
@@ -31,6 +33,19 @@ export interface PreparedSubmission {
   outcome?: 'aborted' | 'refused' | 'unknown'
   /** An earlier attempt's outcome was unknown: no later abort or refusal makes this send "not sent". */
   earlierUnknown?: boolean
+  /** Epoch ms when this entry was last journaled; entries older than PREPARED_SUBMISSION_TTL_MS are pruned. */
+  updatedAt?: number
+}
+
+/** Only a proven refusal (or an abort before the submit left) makes a retained send "not sent". */
+export function isPreparedEntryUncertain(entry: PreparedSubmission | undefined): boolean {
+  return Boolean(entry && (entry.earlierUnknown || (entry.outcome !== 'refused' && entry.outcome !== 'aborted')))
+}
+
+/** An identityless send whose admission cannot be ruled out. Contradictory pre-fix records
+ *  (`legacyAttempted: true` with `outcome: 'refused'` and `!earlierUnknown`) are not unconfirmed. */
+export function isLegacyUnconfirmed(entry: PreparedSubmission | undefined): boolean {
+  return Boolean(entry?.legacyAttempted && isPreparedEntryUncertain(entry))
 }
 
 // Admitted entries whose durable removal failed (ENOSPC/EIO): journal key -> spent submission id.
@@ -143,6 +158,21 @@ async function readJournal(): Promise<Record<string, PreparedSubmission>> {
     }
   }
 
+  const now = Date.now()
+
+  for (const [key, entry] of Object.entries(journal)) {
+    // Only prune provably not-admitted entries: expiring an unconfirmed send would drop its
+    // double-admission guard. Compare-and-delete so a concurrent write under `key` is never clobbered.
+    if (
+      !isPreparedEntryUncertain(entry) &&
+      typeof entry.updatedAt === 'number' &&
+      now - entry.updatedAt > PREPARED_SUBMISSION_TTL_MS
+    ) {
+      delete journal[key]
+      await pruneExpiredEntry(key, entry).catch(error => console.warn('[prepared-submission-prune]', error))
+    }
+  }
+
   return journal
 }
 
@@ -180,6 +210,29 @@ async function retireJournalEntry(key: string, id: string): Promise<void> {
   if (legacy[key]?.id === id) { window.localStorage.setItem(LEGACY_RETIRED_PREFIX + key, id) }
 }
 
+async function pruneExpiredEntry(key: string, entry: PreparedSubmission): Promise<void> {
+  const native = window.hermesDesktop?.preparedSubmissions
+  const expected = JSON.stringify(entry)
+
+  if (native) {
+    if (typeof native.compareAndSet === 'function') {
+      await native.compareAndSet(key, expected, null)
+    }
+
+    return
+  }
+
+  if (window.localStorage.getItem(ENTRY_PREFIX + key) === expected) {
+    window.localStorage.removeItem(ENTRY_PREFIX + key)
+  }
+
+  const legacy: Record<string, PreparedSubmission> = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}')
+
+  if (legacy[key]?.id === entry.id && legacy[key]?.updatedAt === entry.updatedAt) {
+    window.localStorage.setItem(LEGACY_RETIRED_PREFIX + key, entry.id)
+  }
+}
+
 export function preparedSubmissionKey(
   target: string | null | undefined,
   destination: SubmissionDestination,
@@ -209,7 +262,7 @@ export async function listPreparedImageDrafts(target: string, scopeKey: string) 
     // (historical slash keys omit submissionId; the retained invocation is excluded).
     return scope === scopeKey && session === target && !displayKind && !fromQueue &&
       (!submissionId || submissionId === entry.id) && !String(text).trimStart().startsWith('/') &&
-      !entry.legacyAttempted && entry.attachments.some(attachment => attachment.kind === 'image')
+      !isLegacyUnconfirmed(entry) && entry.attachments.some(attachment => attachment.kind === 'image')
       ? [{ key, id: entry.id, text: String(text), attachments: entry.attachments }]
       : []
   })
