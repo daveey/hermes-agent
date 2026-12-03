@@ -35,6 +35,7 @@ from hermes_cli.aurora_pytest_guard import (
     is_live_control_plane_url as _is_live_control_plane_url,
     pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
 )
+from hermes_cli.control_plane import ControlPlaneError
 from hermes_cli.aurora_read_cache import (
     BoundedTTLCache,
     SingleFlightTTLCache,
@@ -1110,35 +1111,40 @@ def _resolve_create_owning_session(
     *,
     default_tid: str = "",
     src_env: Mapping[str, str] | None = None,
-    client: AuroraKanbanClient | None = None,
+    client: Any = None,
 ) -> str | None:
     """Resolve an owning session for a newly created card.
 
     Order:
       1. Explicit ``session_id`` argument.
-      2. Active parent card's ``owning_session_id`` (when a worker spawns a child/continuation).
-      3. Request-scoped ``HERMES_SESSION_ID`` (context var, then env).
-    Server-side ``POST /v1/cards`` inherits from ``depends_on`` or falls back to
-    ``kanban_owner_needs_you`` if this returns ``None``.
+      2. Active parent card's ``owning_session_id`` (when a worker spawns a child/continuation),
+         skipping synthetic or fallback inbox owners (``needs_you_inbox``, ``kanban_owner_*``,
+         ``project_inbox_*``). Inside a worker (``default_tid`` non-empty), never falls back to
+         ``HERMES_SESSION_ID`` because that holds the worker's own ephemeral ``oneshot`` run ID.
+      3. Request-scoped ``HERMES_SESSION_ID`` (context var, then env) for non-worker callers.
+    Server-side ``POST /v1/cards`` inherits from ``depends_on`` or infers a
+    ``project_inbox_*`` fallback (with ``owning_session_inferred=True``) if this
+    returns ``None``.
     """
     if isinstance(explicit_sid, str) and explicit_sid.strip():
         return explicit_sid.strip()
-    if default_tid and client is not None:
-        from hermes_cli.control_plane import ControlPlaneError
-
-        try:
-            raw = client.get_card(default_tid)
-            parent_card = raw.get("card") if isinstance(raw, Mapping) and isinstance(raw.get("card"), Mapping) else raw
-            parent_sid = parent_card.get("owning_session_id") if isinstance(parent_card, Mapping) else None
-            if (
-                isinstance(parent_sid, str)
-                and parent_sid.strip()
-                and parent_sid.strip() != "needs_you_inbox"
-                and not parent_sid.strip().startswith("kanban_owner_")
-            ):
-                return parent_sid.strip()
-        except (AuroraKanbanError, ControlPlaneError, OSError, ValueError, TypeError, AttributeError):
-            _log.debug("aurora_kanban: parent card %s owning session lookup failed", default_tid, exc_info=True)
+    if default_tid:
+        if client is not None:
+            try:
+                raw = client.get_card(default_tid)
+                parent_card = raw.get("card") if isinstance(raw, Mapping) and isinstance(raw.get("card"), Mapping) else raw
+                parent_sid = parent_card.get("owning_session_id") if isinstance(parent_card, Mapping) else None
+                if (
+                    isinstance(parent_sid, str)
+                    and parent_sid.strip()
+                    and parent_sid.strip() != "needs_you_inbox"
+                    and not parent_sid.strip().startswith("kanban_owner_")
+                    and not parent_sid.strip().startswith("project_inbox_")
+                ):
+                    return parent_sid.strip()
+            except (AuroraKanbanError, ControlPlaneError, OSError, ValueError, TypeError, AttributeError):
+                _log.debug("aurora_kanban: parent card %s owning session lookup failed", default_tid, exc_info=True)
+        return None
     try:
         from gateway.session_context import get_session_env
 

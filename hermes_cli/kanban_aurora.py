@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, Callable
 
+from hermes_cli import aurora_kanban
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+from hermes_cli.kanban import _parse_duration
+from hermes_cli.kanban_cli_body import read_body
 
 _STATUS_ORDER = ("running", "ready", "todo", "blocked", "review", "triage", "scheduled", "done", "archived")
 
@@ -62,16 +66,66 @@ def _show(cli: ControlPlaneClient, args: argparse.Namespace) -> int:
 
 
 def _create(cli: ControlPlaneClient, args: argparse.Namespace) -> int:
-    body = args.body
-    if getattr(args, "body_file", None):
-        body = sys.stdin.read() if args.body_file == "-" else open(args.body_file, encoding="utf-8-sig").read()
+    body, body_error = read_body(args)
+    if body_error:
+        print(body_error, file=sys.stderr)
+        return 2
+    max_runtime_seconds = _parse_duration(getattr(args, "max_runtime", None))
+    cp_card_id = os.environ.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- worker control-plane card id injected by worker daemon
+    default_tid = str(cp_card_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    owning_sid = aurora_kanban._resolve_create_owning_session(
+        getattr(args, "session_id", None),
+        default_tid=default_tid,
+        src_env=os.environ,
+        client=cli,
+    )
+    lane = str(getattr(args, "board", None) or getattr(args, "tenant", None) or "default").strip() or "default"
+    raw_status = getattr(args, "status", None) or getattr(args, "initial_status", None)
+    if getattr(args, "triage", False):
+        status = "triage"
+    elif raw_status in (None, "", "running"):
+        status = "ready"
+    else:
+        status = str(raw_status)
+    caps = (
+        aurora_kanban._parse_caps_arg(getattr(args, "runs_on", None))
+        or aurora_kanban._parse_caps_arg(getattr(args, "requires", None))
+    )
+    skills = aurora_kanban._parse_caps_arg(getattr(args, "skills", None) or getattr(args, "skill", None))
+    ws_kind = getattr(args, "workspace_kind", None) or getattr(args, "workspace", None)
+    hr = aurora_kanban._parse_human_request_arg(getattr(args, "human_request", None))
+    block_kind = None
+    blocking_question = None
+    if status == "blocked":
+        block_kind = str(getattr(args, "block_kind", None) or ("needs_input" if hr else "human")).strip()
+        hr_q = str(hr.get("action") or hr.get("question") or "").strip() if isinstance(hr, dict) else ""
+        blocking_question = getattr(args, "blocking_question", None) or getattr(args, "reason", None) or hr_q or args.title
     payload = {k: v for k, v in {
-        "title": args.title, "body": body, "assignee": args.assignee, "tenant": args.tenant,
-        "priority": args.priority, "parents": list(args.parent or []) or None,
-        "idempotency_key": args.idempotency_key, "created_by": args.created_by or _actor(args),
-        "skills": list(getattr(args, "skills", None) or []) or None, "max_retries": args.max_retries,
-        "max_runtime": args.max_runtime, "status": "triage" if args.triage else args.initial_status,
-        "model_override": args.model_override, "provider_override": args.provider_override,
+        "title": args.title,
+        "body": body,
+        "lane": lane,
+        "tenant": getattr(args, "tenant", None),
+        "project_id": getattr(args, "project", None) or getattr(args, "project_id", None),
+        "assignee": getattr(args, "assignee", None),
+        "priority": getattr(args, "priority", None),
+        "depends_on": list(getattr(args, "parent", None) or getattr(args, "parents", None) or []) or None,
+        "owning_session_id": owning_sid,
+        "idempotency_key": getattr(args, "idempotency_key", None),
+        "created_by": getattr(args, "created_by", None) or _actor(args),
+        "required_capabilities": caps or None,
+        "skills": skills or None,
+        "workspace_kind": str(ws_kind) if ws_kind else None,
+        "branch_name": getattr(args, "branch", None) or getattr(args, "branch_name", None),
+        "completion_contract": getattr(args, "completion_contract", None),
+        "reasoning_effort": getattr(args, "reasoning_effort", None),
+        "max_retries": getattr(args, "max_retries", None),
+        "max_runtime_seconds": max_runtime_seconds,
+        "status": status,
+        "model_override": getattr(args, "model_override", None) or getattr(args, "model", None),
+        "provider_override": getattr(args, "provider_override", None) or getattr(args, "provider", None),
+        "block_kind": block_kind,
+        "blocking_question": blocking_question,
+        "human_request": hr,
     }.items() if v not in (None, "")}
     card = cli.create_card(payload)
     _emit(card, bool(getattr(args, "json", False)), f"Created {card.get('id')}")

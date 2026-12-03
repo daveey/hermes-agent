@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
+import argparse
 from datetime import UTC, datetime, timedelta
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,9 @@ from typing import Any
 
 import pytest
 
+from gateway import session_context
 from hermes_cli import aurora_kanban as ak
+from hermes_cli import aurora_kanban_dispatch as akd
 
 NOW_DT = datetime(2026, 11, 30, 8, 0, 0, tzinfo=UTC)
 NOW_S = int(NOW_DT.timestamp())
@@ -1403,7 +1406,6 @@ class _OwnerClient(ak.AuroraKanbanClient):
 
 def _no_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    from gateway import session_context
     monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "")
 
 
@@ -1420,18 +1422,81 @@ def test_create_owning_session_unwraps_get_card_envelope(monkeypatch: pytest.Mon
     assert ak._resolve_create_owning_session("sess_x", default_tid="t_parent", src_env={}, client=fc) == "sess_x"
 
 
-@pytest.mark.parametrize("synthetic", ["needs_you_inbox", "kanban_owner_needs_you", "kanban_owner_hermes"])
+@pytest.mark.parametrize(
+    "synthetic",
+    [
+        "needs_you_inbox",
+        "kanban_owner_needs_you",
+        "kanban_owner_hermes",
+        "project_inbox_hermes",
+        "project_inbox_babybear",
+    ],
+)
 def test_create_owning_session_skips_synthetic_parent_owners(monkeypatch: pytest.MonkeyPatch, synthetic: str) -> None:
     _no_session_env(monkeypatch)
     fc = _OwnerClient({"t_parent": synthetic})
     assert ak._resolve_create_owning_session(None, default_tid="t_parent", src_env={}, client=fc) is None
+    # Inside a worker (`default_tid` set), ephemeral worker `HERMES_SESSION_ID` (`local-<hex>`) must NOT leak!
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "local-worker-ctx")
     assert ak._resolve_create_owning_session(
-        None, default_tid="t_parent", src_env={"HERMES_SESSION_ID": "sess_env"}, client=fc) == "sess_env"
+        None, default_tid="t_parent", src_env={"HERMES_SESSION_ID": "local-worker-env"}, client=fc
+    ) is None
+    # Outside a worker (`default_tid` empty), `HERMES_SESSION_ID` still resolves for interactive chats.
+    _no_session_env(monkeypatch)
+    assert ak._resolve_create_owning_session(
+        None, default_tid="", src_env={"HERMES_SESSION_ID": "sess_env"}, client=fc
+    ) == "sess_env"
+    # Explicit session_id still honors project_inbox_* when intentionally requested.
+    assert ak._resolve_create_owning_session(
+        "project_inbox_babybear", default_tid="t_parent", src_env={}, client=fc
+    ) == "project_inbox_babybear"
 
     class _Bare(_OwnerClient):
         def get_card(self, card_id: str) -> dict:
             return {"id": card_id, "owning_session_id": synthetic}
     assert ak._resolve_create_owning_session(None, default_tid="t_p", src_env={}, client=_Bare({})) is None
+
+
+def test_tool_and_cli_create_do_not_forward_parent_project_inbox_session(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    # Simulate live worker where BOTH ContextVar + HERMES_SESSION_ID hold the worker's own oneshot ID.
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "local-worker-oneshot")
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-worker-oneshot")
+    fc = _OwnerClient({"t_inbox_parent": "project_inbox_hermes"})
+    env = {
+        "HERMES_AURORA_KANBAN": "1",
+        "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780",
+        "HERMES_CONTROL_PLANE_CARD_ID": "t_inbox_parent",
+        "HERMES_SESSION_ID": "local-worker-oneshot",
+    }
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_create",
+            {"title": "Probe child", "lane": "babybear", "depends_on": ["t_real_parent"]},
+            client=fc,
+            env=env,
+        )
+        or "{}"
+    )
+    posted = [b for m, path, b in fc.calls if m == "POST" and path == "/v1/cards"]
+    assert len(posted) == 1, out
+    assert posted[0].get("owning_session_id") is None
+    assert posted[0]["depends_on"] == ["t_real_parent"]
+    assert posted[0]["lane"] == "babybear"
+
+    fc_cli = _OwnerClient({"t_inbox_parent": "project_inbox_hermes"})
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_inbox_parent")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    assert akd._cli_create(
+        argparse.Namespace(title="Review child", body="b", board="babybear", parent=["t_real_parent"]),
+        fc_cli,
+        True,
+    ) == 0
+    capsys.readouterr()
+    posted_cli = [b for m, path, b in fc_cli.calls if m == "POST" and path == "/v1/cards"]
+    assert len(posted_cli) == 1
+    assert posted_cli[0]["owning_session_id"] is None
+    assert posted_cli[0]["depends_on"] == ["t_real_parent"]
+    assert posted_cli[0]["lane"] == "babybear"
 
 
 def test_tool_create_prefers_control_plane_card_over_kanban_task(monkeypatch: pytest.MonkeyPatch) -> None:

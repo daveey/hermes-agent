@@ -368,4 +368,13 @@ def test_hermes_home_for_pid_respects_custom_argv_reader_and_resolve_owner_catch
         client=_FailingClient(),
         src_env={"HERMES_SESSION_ID": "local-fallback-sid"},
     )
-    assert sid == "local-fallback-sid"
+    assert sid is None
+    assert (
+        aurora_kanban._resolve_create_owning_session(
+            explicit_sid=None,
+            default_tid="",
+            client=_FailingClient(),
+            src_env={"HERMES_SESSION_ID": "local-fallback-sid"},
+        )
+        == "local-fallback-sid"
+    )

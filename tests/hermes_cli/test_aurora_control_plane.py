@@ -14,7 +14,8 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from hermes_cli import control_plane, kanban_aurora
+from gateway import session_context
+from hermes_cli import aurora_kanban, control_plane, kanban, kanban_aurora
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, parse_sse
 
 
@@ -206,3 +207,119 @@ def test_parse_sse_multiline_and_plain_data():
 def test_kanban_aurora_handlers_cover_operator_actions():
     assert {"release", "archive"} <= set(kanban_aurora.HANDLERS)
     assert control_plane.OPERATOR_ACTIONS == ("release", "archive")
+
+
+def test_kanban_aurora_create_maps_owning_session_depends_on_lane_and_runtime(aurora, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "sekrit")
+    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
+    monkeypatch.setattr(aurora_kanban, "is_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+    # 1. Parent card with real chat owning_session_id propagates owning_session_id, depends_on, lane, tenant, runtime.
+    aurora.cards["t_real_parent"] = {
+        "id": "t_real_parent",
+        "title": "Real chat parent",
+        "status": "running",
+        "owning_session_id": "local-real-chat-1",
+    }
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_real_parent")
+
+    ns = _parse([
+        "create",
+        "Spawned child",
+        "--body",
+        "spec",
+        "--tenant",
+        "babybear",
+        "--parent",
+        "t_aaa",
+        "--max-runtime",
+        "30m",
+        "--max-retries",
+        "4",
+    ])
+    assert kanban.kanban_command(ns) == 0
+    assert "Created t_new" in capsys.readouterr().out
+
+    create_posts = [extra["body"] for m, p, _q, extra in aurora.requests if m == "POST" and p == "/v1/cards"]
+    assert len(create_posts) == 1
+    first = create_posts[0]
+    assert first["owning_session_id"] == "local-real-chat-1"
+    assert first["depends_on"] == ["t_aaa"]
+    assert "parents" not in first
+    assert first["lane"] == "babybear"
+    assert first["tenant"] == "babybear"
+    assert first["max_runtime_seconds"] == 1800
+    assert "max_runtime" not in first
+    assert first["max_retries"] == 4
+    assert first["status"] == "ready"
+
+    # 2. Parent card on fallback project_inbox_* does NOT forward project_inbox_* OR worker's own HERMES_SESSION_ID;
+    #    explicit --board, --runs-on, --project, --workspace, --branch, --completion-contract, --reasoning-effort map cleanly.
+    aurora.cards["t_inbox_parent"] = {
+        "id": "t_inbox_parent",
+        "title": "Inbox fallback parent",
+        "status": "running",
+        "owning_session_id": "project_inbox_hermes",
+    }
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_inbox_parent")
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-worker-oneshot-99")
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "local-worker-oneshot-99")
+
+    ns2 = _parse([
+        "--board",
+        "coglet",
+        "create",
+        "Cross-lane child",
+        "--tenant",
+        "softmax",
+        "--project",
+        "coglet",
+        "--runs-on",
+        "macos",
+        "--workspace",
+        "worktree",
+        "--branch",
+        "feat/x",
+        "--completion-contract",
+        "pytest passes",
+        "--reasoning-effort",
+        "high",
+        "--parent",
+        "t_real_parent",
+    ])
+    assert kanban.kanban_command(ns2) == 0
+    capsys.readouterr()
+
+    create_posts = [extra["body"] for m, p, _q, extra in aurora.requests if m == "POST" and p == "/v1/cards"]
+    assert len(create_posts) == 2
+    second = create_posts[1]
+    assert "owning_session_id" not in second
+    assert second["depends_on"] == ["t_real_parent"]
+    assert "parents" not in second
+    assert second["lane"] == "coglet"
+    assert second["tenant"] == "softmax"
+    assert second["project_id"] == "coglet"
+    assert second["required_capabilities"] == ["macos"]
+    assert second["workspace_kind"] == "worktree"
+    assert second["branch_name"] == "feat/x"
+    assert second["completion_contract"] == "pytest passes"
+    assert second["reasoning_effort"] == "high"
+
+    # 3. Interactive session env (HERMES_SESSION_ID) resolves when no active parent card owns the worker.
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_CARD_ID", raising=False)
+    monkeypatch.setattr(session_context, "get_session_env", lambda *_a, **_k: "")
+    monkeypatch.setenv("HERMES_SESSION_ID", "local-interactive-9")
+    ns3 = _parse(["create", "From chat"])
+    assert kanban.kanban_command(ns3) == 0
+    capsys.readouterr()
+
+    create_posts = [extra["body"] for m, p, _q, extra in aurora.requests if m == "POST" and p == "/v1/cards"]
+    assert len(create_posts) == 3
+    third = create_posts[2]
+    assert third["owning_session_id"] == "local-interactive-9"
+    assert third["lane"] == "default"
+    assert "tenant" not in third
