@@ -123,3 +123,60 @@ it('preserves the prepared identity if a required queue halt finds no exact entr
   await expect(legacySubmissionPolicy.retire('missing-prepared', entry, 'wrong-key', 'Prompt failed', true)).rejects.toThrow('Could not locate')
   expect(await readPreparedSubmission('missing-prepared')).toEqual(entry)
 })
+
+it('clears legacyAttempted on definite refusals and keeps it on uncertain failures', async () => {
+  const gateway = (code: number, reason?: string) => new JsonRpcGatewayError('refused', { code, data: reason ? { reason } : undefined })
+
+  for (const refusal of [
+    gateway(4090, 'SESSION_NOT_OWNED'),
+    gateway(4009),
+    gateway(4094),
+    new Error('session not found')
+  ]) {
+    const entry = prepared({ id: `definite-${refusal.message}` })
+    await expect(
+      legacySubmissionPolicy.sendIdentityless('definite-key', entry, { text: 'resume', submission_id: entry.id }, async () => {
+        throw refusal
+      })
+    ).rejects.toBe(refusal)
+    expect(entry.legacyAttempted).toBe(false)
+    expect((await readPreparedSubmission('definite-key'))?.legacyAttempted).toBe(false)
+  }
+
+  for (const uncertain of [
+    gateway(4090, 'SESSION_OWNER_UNCONFIRMED'),
+    new Error('request timed out: prompt.submit')
+  ]) {
+    const entry = prepared({ id: `uncertain-${uncertain.message}` })
+    await expect(
+      legacySubmissionPolicy.sendIdentityless('uncertain-key', entry, { text: 'resume', submission_id: entry.id }, async () => {
+        throw uncertain
+      })
+    ).rejects.toBe(uncertain)
+    expect(entry.legacyAttempted).toBe(true)
+    expect((await readPreparedSubmission('uncertain-key'))?.legacyAttempted).toBe(true)
+  }
+})
+
+it('warns and rethrows the original refusal when persisting cleared legacyAttempted fails', async () => {
+  const entry = prepared({ id: 'storage-fail' })
+  const refusal = new JsonRpcGatewayError('not owned', { code: 4090, data: { reason: 'SESSION_NOT_OWNED' } })
+  const storage = pageStorage()
+  const setItem = storage.setItem
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  let writes = 0
+
+  vi.spyOn(storage, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    writes += 1
+    if (writes > 1) { throw new Error('ENOSPC') }
+    setItem.call(this, key, value)
+  })
+
+  await expect(
+    legacySubmissionPolicy.sendIdentityless('storage-key', entry, { text: 'resume', submission_id: entry.id }, async () => {
+      throw refusal
+    })
+  ).rejects.toBe(refusal)
+  expect(entry.legacyAttempted).toBe(false)
+  expect(warn).toHaveBeenCalledTimes(1)
+})

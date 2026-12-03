@@ -225,4 +225,30 @@ describe('retained sends reaching a legacy backend', () => {
     expect(storedJournal()).toEqual({})
     expect(notices()).toEqual([en.promptNotices.legacySendUnconfirmed])
   })
+
+  it('allows resending after a legacy identityless send gets a definite 4090 SESSION_NOT_OWNED refusal', async () => {
+    const submits: Submits = []
+    let owned = false
+
+    const handle = await render(async (method, params) => {
+      if (method !== 'prompt.submit') { return {} as never }
+      submits.push(params!)
+
+      if (params?.submission_id) { throw new JsonRpcGatewayError('unknown submission_id', { code: 4000 }) }
+
+      if (!owned) { throw new JsonRpcGatewayError('not owned', { code: 4090, data: { reason: 'SESSION_NOT_OWNED' } }) }
+
+      return { status: 'streaming' } as never
+    })
+
+    expect(await handle.submitText('resume', { submission_id: 'refused-not-owned' })).toBe(false)
+    expect(Object.values(storedJournal())[0]).toMatchObject({ legacyAttempted: false, outcome: 'refused' })
+
+    owned = true
+    clearNotifications()
+    expect(await handle.submitText('resume', { submission_id: 'refused-not-owned' })).toBe(true)
+    expect(identityless(submits)).toHaveLength(2)
+    expect(storedJournal()).toEqual({})
+    expect(notices()).not.toContain(en.promptNotices.legacySendUnconfirmed)
+  })
 })

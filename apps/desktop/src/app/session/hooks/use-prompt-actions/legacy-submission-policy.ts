@@ -101,10 +101,13 @@ export const legacySubmissionPolicy = {
     try {
       return await send(legacyParams)
     } catch (error) {
-      // A stale runtime refuses before admission, so recovery may safely retry it.
-      if (isSessionNotFoundError(error)) {
+      // Any definite refusal (4090 SESSION_NOT_OWNED, 4009 busy, 4094, stale runtime) proves
+      // the backend admitted nothing, so a resend or recovery may safely retry it.
+      if (isDefiniteSubmitRefusal(error)) {
         entry.legacyAttempted = false
-        await writePreparedSubmission(key, entry)
+        await writePreparedSubmission(key, entry).catch(writeError =>
+          console.warn('[prepared-submission-legacy-clear]', writeError)
+        )
       }
 
       throw error
