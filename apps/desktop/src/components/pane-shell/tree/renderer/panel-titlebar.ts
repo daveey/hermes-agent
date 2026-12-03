@@ -48,12 +48,23 @@ export function usePanelTitlebar(ref: RefObject<HTMLElement | null>, enabled: bo
 
     const leftRect = leftControls.getBoundingClientRect()
     const rightRect = rightControls.getBoundingClientRect()
+    // Contributed pane tools (titleBar.tools.right) sit in their own cluster
+    // just left of the fixed one. Reserve them too while they share the band:
+    // Electron app-region ignores stacking, so the drag handle under them
+    // turns every real click on a plugin tool into a window drag.
+    const paneTools = document.querySelector<HTMLElement>('[data-titlebar-cluster="tools"]')?.getBoundingClientRect()
+
+    const rightEdge =
+      paneTools && paneTools.width > 0 && paneTools.top < rightRect.bottom
+        ? Math.min(rightRect.left, paneTools.left)
+        : rightRect.left
+
     const left = Math.min(rect.width, Math.max(0, leftRect.right + 12 - rect.left))
     // No extra pad on the right: a +N here is a dead strip (the spacer has no
     // app-region) flush against Settings. The 48px data-window-drag-handle is
     // already the gutter (#131729). Do not mark this spacer drag — it sits
     // under the z-70 cluster, and Electron app-region ignores stacking.
-    const right = Math.min(rect.width - left, Math.max(0, rect.right - rightRect.left))
+    const right = Math.min(rect.width - left, Math.max(0, rect.right - rightEdge))
     // Write only a change: the properties inherit through the whole pane, so an identical write
     // still restyles every descendant and makes the next panel's read lay the page out again.
     setReservation(element, '--panel-titlebar-left', `${left}px`)
