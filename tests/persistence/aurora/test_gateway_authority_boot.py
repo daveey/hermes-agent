@@ -203,3 +203,100 @@ async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, mo
     finally:
         server.shutdown()
         server.server_close()
+
+
+
+
+def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypatch):
+    """AuroraBindings.reserve persists the session row in Aurora and enforces profile isolation."""
+    from persistence.authority.bindings import NewSessionBinding, local_session_id
+    from persistence.core.errors import AuthorityRefusal
+
+    cp = _FullGatewayCP()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), cp.handler_cls())
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        home = tmp_path / "hermes-home"
+        home.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+        monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("HERMES_CP_API_TOKEN", "test-token")
+
+        scope = assembly.profile_scope(home=home)
+        store = assembly.open_persistence(scope, eager=True)
+        try:
+            sid = local_session_id("default", "uid:1000", "req-aurora-reserve-1")
+            route = f"agent:main:local:dm:{sid}"
+            entry = {
+                "session_id": sid,
+                "session_key": route,
+                "created_at": "2026-12-03T03:00:00+00:00",
+                "updated_at": "2026-12-03T03:00:00+00:00",
+                "origin": {"chat_id": sid, "user_id": "uid:1000", "profile": "default"},
+            }
+            spec = NewSessionBinding(
+                profile_id="default",
+                principal_id="uid:1000",
+                request_id="req-aurora-reserve-1",
+                session_id=sid,
+                route=route,
+                entry=entry,
+                policy={"source": "cli", "model": "claude-opus-5-5", "cwd": "/home/ubuntu/code/babybear", "request_json": "{}"},
+                created_source="cli",
+            )
+            reserved = store.bindings.reserve(epoch=1, binding=spec, client_request={}, owner=None)
+            assert reserved.created is True
+
+            row = store.sessions.get(sid)
+            assert row is not None
+            assert (row.session_key, row.chat_id, row.user_id) == (route, sid, "uid:1000")
+            assert row.model == "claude-opus-5-5"
+            assert row.cwd == "/home/ubuntu/code/babybear"
+
+            # Exact replay is idempotent and does not issue a duplicate PUT when the Aurora row exists.
+            put_count = sum(1 for method, _ in cp.calls if method == "PUT")
+            replay = store.bindings.reserve(epoch=1, binding=spec, client_request={}, owner=None)
+            assert replay.created is False
+            assert sum(1 for method, _ in cp.calls if method == "PUT") == put_count
+
+            # Cross-profile collision is refused BEFORE writing to aurora-coordination.db.
+            foreign_sid = local_session_id("default", "uid:1000", "req-foreign-profile")
+            cp.sessions[foreign_sid] = {
+                "id": foreign_sid,
+                "profile_name": "other-profile",
+                "source": "cli",
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "metadata": {},
+            }
+            foreign_route = f"agent:main:local:dm:{foreign_sid}"
+            foreign_spec = NewSessionBinding(
+                profile_id="default",
+                principal_id="uid:1000",
+                request_id="req-foreign-profile",
+                session_id=foreign_sid,
+                route=foreign_route,
+                entry={
+                    "session_id": foreign_sid,
+                    "session_key": foreign_route,
+                    "created_at": "2026-12-03T03:00:00+00:00",
+                    "updated_at": "2026-12-03T03:00:00+00:00",
+                    "origin": {"chat_id": foreign_sid, "user_id": "uid:1000", "profile": "default"},
+                },
+                policy={"source": "cli", "model": "claude-opus-5-5", "cwd": "/tmp", "request_json": "{}"},
+                created_source="cli",
+            )
+            with pytest.raises(AuthorityRefusal) as exc_info:
+                store.bindings.reserve(epoch=1, binding=foreign_spec, client_request={}, owner=None)
+            assert exc_info.value.reason == "permission_denied"
+            assert foreign_sid not in store.bindings.local_session_ids()
+            assert cp.sessions[foreign_sid]["profile_name"] == "other-profile"
+        finally:
+            assembly.close_all_stores()
+    finally:
+        server.shutdown()
+        server.server_close()

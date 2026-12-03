@@ -86,7 +86,7 @@ class AuroraStore:
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
                 continue
-            if name == "coordination":
+            if name in ("coordination", "bindings"):
                 repository = LOCAL_SERVED[name](backend.local(scope), ctx)
             elif name in LOCAL_SERVED:
                 repository = LOCAL_SERVED[name](backend.local(scope))
