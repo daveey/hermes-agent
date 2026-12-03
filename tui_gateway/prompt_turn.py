@@ -1280,6 +1280,12 @@ def _run_prompt_submit(
             followup = run_body()
         if followup is not None:
             _run_post_turn_followups(rid, sid, session, *followup)
+        try:
+            from hermes_cli.web_server_skew_exit import draining as _backend_draining
+            if _backend_draining():
+                _release_session_lease_if_idle(sid, session, idle_s=0.0)
+        except Exception:
+            logger.debug("post-turn draining lease release failed", exc_info=True)
     # The handle is resolved BEFORE _sessions_lock: a profile session opens its own SessionDB through the
     # state registry, and _sessions_lock gates every create/close/prompt on this backend.
     with _routing_provenance_db(session) as routing_db, _persistence_for(routing_db) as routing, _sessions_lock:

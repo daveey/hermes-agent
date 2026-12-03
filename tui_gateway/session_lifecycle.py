@@ -63,7 +63,15 @@ _AUTOMATIC_SESSION_END_REASONS = frozenset({"ws_orphan_reap", "ws_disconnect", "
 def _lease_metadata(live_session_id: str) -> dict:
     """Writer identity for a lease: ``live_session_id`` is half of ``_is_same_writer``. Bot Chat delivery is
     admitted by the session authority (gateway/session_bot), never gated on a lease flag."""
-    return {"live_session_id": live_session_id}
+    meta: dict[str, Any] = {"live_session_id": live_session_id}
+    try:
+        from hermes_cli.web_server_skew_exit import always_on_backend_port
+    except ImportError:
+        return meta
+    port = always_on_backend_port()
+    if port is not None:
+        meta["always_on_port"] = port
+    return meta
 
 
 def _claim_active_session_slot(

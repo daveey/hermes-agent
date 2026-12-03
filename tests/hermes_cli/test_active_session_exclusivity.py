@@ -434,3 +434,56 @@ def test_slot_refusal_unstages_images_on_session_owner_busy(monkeypatch):
     assert reply["error"]["code"] == 4090
     assert reply["error"]["data"] == {"reason": SESSION_OWNER_BUSY}
     assert session["attached_images"] == []
+
+
+def test_metadata_always_on_port_classifies_draining_after_port_wraparound(tmp_path, monkeypatch):
+    """If 4 blue/green rolls overwrite backends/<port>.json with a newer PID while an older PID still drains,
+    lease metadata ``always_on_port`` still classifies the holder as SESSION_OWNER_BUSY."""
+    import json
+    from hermes_cli import active_sessions
+    from hermes_cli.active_sessions import _state_path, _write_entries
+
+    old_pid = os.getpid() + 10020
+    new_pid = os.getpid() + 10021
+    hermes_home = tmp_path / ".hermes"
+    _write_entries(
+        _state_path(None),
+        [
+            {
+                "lease_id": "foreign-wrap-1",
+                "session_id": "S-wrap",
+                "pid": old_pid,
+                "surface": "desktop",
+                "started_at": 1700000000.0,
+                "updated_at": 1700000000.0,
+                "track_liveness": True,
+                "metadata": {"live_session_id": "foreign-live", "always_on_port": 9149},
+            }
+        ],
+    )
+    monkeypatch.setattr(active_sessions, "_pid_liveness", lambda pid, *a, **kw: True)
+    # Port 9149 was reused by new_pid, so backends/9149.json and active.json both name new_pid.
+    _write_always_on_state(hermes_home, port=9149, pid=new_pid, active_port=9149)
+    always_on = hermes_home / "desktop-ssh" / "always-on"
+    (always_on / "active.json").write_text(
+        json.dumps({"port": 9149, "pid": new_pid, "warming": []}), encoding="utf-8"
+    )
+
+    lease, refusal = acquire("S-wrap", surface="desktop")
+    assert lease is None
+    assert refusal.reason == SESSION_OWNER_BUSY
+    assert "port 9149" in str(refusal)
+
+
+def test_lease_metadata_includes_always_on_port_when_set(monkeypatch):
+    from hermes_cli import web_server_skew_exit as skew
+    from tui_gateway import session_lifecycle
+
+    monkeypatch.setattr(skew, "_ALWAYS_ON_PORT", None)
+    assert session_lifecycle._lease_metadata("live-1") == {"live_session_id": "live-1"}
+
+    monkeypatch.setattr(skew, "_ALWAYS_ON_PORT", 9148)
+    assert session_lifecycle._lease_metadata("live-1") == {
+        "live_session_id": "live-1",
+        "always_on_port": 9148,
+    }

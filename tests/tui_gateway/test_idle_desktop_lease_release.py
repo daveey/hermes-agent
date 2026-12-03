@@ -69,3 +69,43 @@ def test_idle_desktop_record_releases_its_lease_on_the_reaper_tick(resident):
         if other_surface is not None:
             other_surface.release()
     assert _held() == ["stored-busy"]
+
+
+def test_draining_backend_releases_recently_active_idle_lease_immediately(resident):
+    from hermes_cli import web_server_skew_exit as skew
+
+    now = time.time()
+    recent_idle = resident("recent-idle", _desktop_record("stored-recent-idle", last_active=now))
+    resident("mid-turn", _desktop_record("stored-busy", last_active=now, running=True))
+    assert _held() == ["stored-busy", "stored-recent-idle"]
+
+    # Normal (non-draining) backend keeps recently-active idle leases for _IDLE_LEASE_RELEASE_S.
+    skew._DRAINING.clear()
+    assert server._release_idle_session_leases(now=now) == 0
+    assert _held() == ["stored-busy", "stored-recent-idle"]
+
+    # Once superseded/draining, idle leases drop immediately while running turns keep theirs.
+    skew._DRAINING.set()
+    try:
+        assert server._release_idle_session_leases(now=now) == 1
+        assert _held() == ["stored-busy"]
+        assert recent_idle.get("active_session_lease") is None
+        assert recent_idle.get("_lease_idle_released") == "recent-idle"
+    finally:
+        skew._DRAINING.clear()
+
+
+def test_release_session_lease_if_idle_drops_lease_when_draining_turn_finishes(resident):
+    now = time.time()
+    rec = resident("finishing", _desktop_record("stored-finishing", last_active=now, running=True))
+    assert _held() == ["stored-finishing"]
+
+    # Still running: must not release.
+    assert server._release_session_lease_if_idle("finishing", rec, now=now, idle_s=0.0) is False
+    assert _held() == ["stored-finishing"]
+
+    # Turn completes: immediate release with idle_s=0.0.
+    rec["running"] = False
+    assert server._release_session_lease_if_idle("finishing", rec, now=now, idle_s=0.0) is True
+    assert _held() == []
+    assert rec.get("active_session_lease") is None

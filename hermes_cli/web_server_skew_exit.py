@@ -334,11 +334,35 @@ def start_code_skew_watchdog(server, *, skew_fn: Optional[Callable[[], Skew]] = 
 DRAIN_MIN_S = 8.0
 DRAIN_CAP_S = 30.0
 _DRAINING = threading.Event()
+_ALWAYS_ON_PORT: Optional[int] = None
 _CLOSE = (b"connection", b"close")
 
 
 def draining() -> bool:
     return _DRAINING.is_set()
+
+
+def always_on_backend_port() -> Optional[int]:
+    """Return this process's always-on backend port when supervised by the rollover, else None."""
+    return _ALWAYS_ON_PORT
+
+
+def _release_draining_idle_leases() -> None:
+    """Drop idle Desktop session leases immediately when this backend is superseded.
+
+    Otherwise any idle chat opened before a blue/green roll stays locked on this draining
+    slot for ``_IDLE_LEASE_RELEASE_S`` (10m) while another turn keeps the process alive.
+    """
+    try:
+        from tui_gateway.server import _release_idle_session_leases
+    except ImportError:
+        return
+    try:
+        released = _release_idle_session_leases(idle_s=0.0)
+        if released:
+            _log.info("always-on backend draining: released %d idle session lease(s)", released)
+    except Exception:  # health: allow BLE001 -- best effort: never block the superseded watchdog
+        _log.debug("could not release idle session leases during drain", exc_info=True)
 
 
 def _close_headers(headers) -> list:
@@ -433,6 +457,8 @@ def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callabl
     that this process will be replaced (``tui_gateway.update_pause``), and ``successor_pending`` tells it the
     successor is still booting or warming, which takes longer than a plain skew retirement. The poll is
     fast (a file read), so an idle superseded backend hands its paused turns over seconds after the switch."""
+    global _ALWAYS_ON_PORT
+    _ALWAYS_ON_PORT = int(port)
     check: Callable[[int], bool] = superseded or _default_is_superseded
     on_the_way: Callable[[int], bool] = pending or _default_successor_pending
     count: Callable[[], Optional[int]] = http_connections or (lambda: open_http_connections(server))
@@ -462,6 +488,7 @@ def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callabl
             # Only the connections already open drain here: host passes and their sweep wakes go to the
             # successor (or the gateway) now, never to this process's stale code (t_01a1d65520e78e7d).
             _retire_host_loops(_SUPERSEDED_KEY, f"always-on backend :{port} superseded")
+        _release_draining_idle_leases()
         elapsed = now - since[0]
         if elapsed < drain_cap_s:
             if elapsed < drain_min_s:

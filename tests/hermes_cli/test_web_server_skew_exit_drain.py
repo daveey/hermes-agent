@@ -23,8 +23,10 @@ from tests.waiting import wait_until
 @pytest.fixture(autouse=True)
 def _not_draining():
     skew._DRAINING.clear()
+    skew._ALWAYS_ON_PORT = None
     yield
     skew._DRAINING.clear()
+    skew._ALWAYS_ON_PORT = None
 
 
 # ── the response header ───────────────────────────────────────────────────────────────────────────────
@@ -151,6 +153,21 @@ def test_an_aborted_roll_stops_the_drain():
     server, fence, _, seen = _watch(superseded=lambda p: next(flips, False), polls=12)
     assert server.should_exit is False and fence.prepared == 0
     assert seen[1] is True and skew.draining() is False
+
+
+def test_superseded_watchdog_sets_always_on_port_and_releases_idle_leases(monkeypatch):
+    released_calls: list[float | None] = []
+    from tui_gateway import server as tui_server
+
+    def fake_release(*, now=None, idle_s=None):
+        released_calls.append(idle_s)
+        return 0
+
+    monkeypatch.setattr(tui_server, "_release_idle_session_leases", fake_release)
+    server, fence, _, _ = _watch(connections=lambda: 0, polls=15)
+    assert server.should_exit is True and fence.prepared == 1
+    assert skew.always_on_backend_port() == 9149
+    assert released_calls and all(v == 0.0 for v in released_calls)
 
 
 def test_open_http_connections_counts_http_protocols_only():

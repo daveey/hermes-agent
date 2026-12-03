@@ -228,7 +228,9 @@ def _creation_time_matches(pid: int, record: dict[str, Any]) -> bool:
     return actual is None or actual == expected
 
 
-def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> int | None:
+def _draining_always_on_backend_port(
+    holder_pid: Any, registry_home: Path, *, metadata: Optional[dict[str, Any]] = None,
+) -> int | None:
     """Return the port of a superseded/demoted always-on backend holding *holder_pid*, else None.
 
     When the always-on blue/green roller cuts Desktop over to a new backend port, the previous
@@ -239,19 +241,16 @@ def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> in
     pid = _strict_int(holder_pid)
     if pid is None or pid <= 0 or pid == os.getpid():
         return None
+    meta_port = _strict_int((metadata or {}).get("always_on_port"))
+    if meta_port is not None and meta_port <= 0:
+        meta_port = None
     candidates = [registry_home / "desktop-ssh" / "always-on"]
     if registry_home.parent.name == "profiles":
         candidates.append(registry_home.parent.parent / "desktop-ssh" / "always-on")
     for always_on_dir in candidates:
-        backends_dir = always_on_dir / "backends"
-        if not backends_dir.is_dir():
-            continue
-        try:
-            backend_files = sorted(backends_dir.glob("*.json"))
-        except OSError:
-            continue
         active = _read_json_dict(always_on_dir / "active.json")
         active_port = _strict_int(active.get("port")) if active else None
+        active_pid = _strict_int(active.get("pid")) if active else None
         raw_warming = active.get("warming") if active else None
         warming_ports = {
             p for item in (raw_warming if isinstance(raw_warming, list) else ())
@@ -259,30 +258,47 @@ def _draining_always_on_backend_port(holder_pid: Any, registry_home: Path) -> in
         }
         superseded = _read_json_dict(always_on_dir / "superseded.json") or {}
         demoted = _read_json_dict(always_on_dir / "demoted.json") or {}
-        draining_port: int | None = None
-        for backend_file in backend_files:
-            record = _read_json_dict(backend_file)
-            if not record or record.get("kind") != "always-on-backend":
-                continue
-            record_pid = _strict_int(record.get("pid"))
-            port = _strict_int(record.get("port"))
-            if record_pid != pid or port is None or port <= 0:
-                continue
-            if not _creation_time_matches(pid, record):
-                continue
-            # active.json wins over stale superseded/demoted entries (e.g. rollback, race,
-            # or a stale custody file sorting before the active port), and a warming
-            # successor is not draining.
-            if active_port == port or port in warming_ports:
-                return None
-            if draining_port is None:
-                port_key = str(port)
-                if port_key in superseded or port_key in demoted or (
-                    active_port is not None and active_port != port
-                ):
-                    draining_port = port
-        if draining_port is not None:
-            return draining_port
+        backends_dir = always_on_dir / "backends"
+        if backends_dir.is_dir():
+            try:
+                backend_files = sorted(backends_dir.glob("*.json"))
+            except OSError:
+                backend_files = []
+            draining_port: int | None = None
+            for backend_file in backend_files:
+                record = _read_json_dict(backend_file)
+                if not record or record.get("kind") != "always-on-backend":
+                    continue
+                record_pid = _strict_int(record.get("pid"))
+                port = _strict_int(record.get("port"))
+                if record_pid != pid or port is None or port <= 0:
+                    continue
+                if not _creation_time_matches(pid, record):
+                    continue
+                # active.json wins over stale superseded/demoted entries (e.g. rollback, race,
+                # or a stale custody file sorting before the active port), and a warming
+                # successor is not draining.
+                if (active_port == port and (active_pid is None or active_pid == pid)) or port in warming_ports:
+                    return None
+                if draining_port is None:
+                    port_key = str(port)
+                    if (
+                        port_key in superseded
+                        or port_key in demoted
+                        or (active_port is not None and active_port != port)
+                        or (active_pid is not None and active_pid != pid)
+                    ):
+                        draining_port = port
+            if draining_port is not None:
+                return draining_port
+        # Fallback when rapid blue/green rolls wrapped around the 4 backend ports and overwrote
+        # backends/<port>.json with a newer PID while *holder_pid* is still draining a turn.
+        if meta_port is not None and active is not None:
+            if active_pid is not None and active_pid != pid:
+                if meta_port not in warming_ports or active_port == meta_port:
+                    return meta_port
+            elif active_port is not None and active_port != meta_port and meta_port not in warming_ports:
+                return meta_port
     return None
 
 
@@ -754,7 +770,8 @@ def try_acquire_active_session(
                     _write_entries(state_path, entries)
                     return lease, None
                 draining_port = _draining_always_on_backend_port(
-                    existing.get("pid"), state_path.parent.parent
+                    existing.get("pid"), state_path.parent.parent,
+                    metadata=existing.get("metadata") if isinstance(existing.get("metadata"), dict) else None,
                 )
                 if draining_port is not None:
                     return refuse(

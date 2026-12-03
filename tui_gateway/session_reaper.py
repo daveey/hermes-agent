@@ -341,13 +341,29 @@ def _repair_missing_ws_orphan_reaps() -> None:
 _IDLE_LEASE_RELEASE_S = 600.0
 
 
-def _session_lease_is_idle(sid: str, session: dict, now: float) -> bool:
+def _backend_is_draining() -> bool:
+    try:
+        from hermes_cli.web_server_skew_exit import draining
+    except ImportError:
+        return False
+    return bool(draining())
+
+
+def _effective_idle_lease_release_s(idle_s: float | None) -> float:
+    if idle_s is not None:
+        return float(idle_s)
+    return 0.0 if _backend_is_draining() else _IDLE_LEASE_RELEASE_S
+
+
+def _session_lease_is_idle(sid: str, session: dict, now: float, *, idle_s: float | None = None) -> bool:
     """A liveness-tracked (Desktop) lease on a record with no turn, build, input wait or delegation in flight,
-    untouched for ``_IDLE_LEASE_RELEASE_S``. A borrowed compute-host token (``enabled=False``) is not ours."""
+    untouched for ``_IDLE_LEASE_RELEASE_S`` (or immediately while a superseded always-on backend is draining).
+    A borrowed compute-host token (``enabled=False``) is not ours."""
     lease = session.get("active_session_lease")
     if lease is None or not getattr(lease, "track_liveness", False) or not getattr(lease, "enabled", True):
         return False
-    if now - float(session.get("last_active") or 0.0) <= _IDLE_LEASE_RELEASE_S:
+    threshold = _effective_idle_lease_release_s(idle_s)
+    if threshold > 0 and now - float(session.get("last_active") or 0.0) <= threshold:
         return False
     if session.get("running") or session.get("_compute_host_turn_id") or _session_holds_transcript_claim(session, now):
         return False
@@ -358,26 +374,36 @@ def _session_lease_is_idle(sid: str, session: dict, now: float) -> bool:
                 or _session_owns_live_wakeup_schedule(session) or _session_owns_pending_process_notification(session))
 
 
-def _release_idle_session_leases(now: float | None = None) -> int:
+def _release_session_lease_if_idle(
+    sid: str, session: dict, now: float | None = None, *, idle_s: float | None = None,
+) -> bool:
+    """Release *sid*'s active-session lease under ``history_lock`` if it is idle; returns True if released."""
+    now = time.time() if now is None else now
+    if not _session_lease_is_idle(sid, session, now, idle_s=idle_s):
+        return False
+    # Turns mark ``running`` and off-turn writers refresh ``last_active`` / hold a transcript claim under
+    # history_lock: re-evaluate the WHOLE predicate there, or a writer that passed its ownership check after
+    # the unlocked probe above loses the lease mid-write. ``_lease_idle_released`` is set under the same lock:
+    # a submit that checked the lease before this release, and every rewind, refuses to write the transcript
+    # until the lease is re-claimed.
+    with session.get("history_lock") or contextlib.nullcontext():
+        if session.get("_finalized") or not _session_lease_is_idle(sid, session, now, idle_s=idle_s):
+            return False
+        if _release_active_session_slot(session):
+            session["_lease_idle_released"] = sid  # the writer identity a re-claim must present
+            return True
+    return False
+
+
+def _release_idle_session_leases(now: float | None = None, *, idle_s: float | None = None) -> int:
     """Release the active-session lease of every idle resident Desktop record; returns the count."""
     now = time.time() if now is None else now
     with _sessions_lock:
         candidates = [(sid, s) for sid, s in _sessions.items() if s.get("active_session_lease") is not None]
     released = 0
     for sid, session in candidates:
-        if not _session_lease_is_idle(sid, session, now):
-            continue
-        # Turns mark ``running`` and off-turn writers refresh ``last_active`` / hold a transcript claim under
-        # history_lock: re-evaluate the WHOLE predicate there, or a writer that passed its ownership check after
-        # the unlocked probe above loses the lease mid-write. ``_lease_idle_released`` is set under the same lock:
-        # a submit that checked the lease before this release, and every rewind, refuses to write the transcript
-        # until the lease is re-claimed.
-        with session.get("history_lock") or contextlib.nullcontext():
-            if session.get("_finalized") or not _session_lease_is_idle(sid, session, now):
-                continue
-            if _release_active_session_slot(session):
-                session["_lease_idle_released"] = sid  # the writer identity a re-claim must present
-                released += 1
+        if _release_session_lease_if_idle(sid, session, now, idle_s=idle_s):
+            released += 1
     return released
 
 
