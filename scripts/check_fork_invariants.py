@@ -59,6 +59,8 @@ REQUIRED_FILES: tuple[str, ...] = (
     "apps/desktop/src/store/session-rename.ts",
     "apps/desktop/src/store/sidebar-visible-order.ts",
     "apps/desktop/src/store/sidebar-visible-order.test.ts",
+    # Desktop contributed titlebar tools drag-handle reservation (#5118)
+    "apps/desktop/src/components/pane-shell/tree/renderer/panel-titlebar-tools.fork.test.tsx",
     # Backend cold Aurora auth, shutdown auto-resume, class routing (#5064, bdd19b3be18, #5082)
     "tests/gateway/test_aurora_cold_session_mutations.py",
     "tui_gateway/startup_resume.py",
@@ -168,6 +170,16 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         rel_path="apps/desktop/src/app/chat/sidebar/owner-chats.ts",
         feature="kanban_owner_* partitioning out of Pinned sidebar",
         required=("kanban_owner_",),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/app/shell/titlebar-controls.tsx",
+        feature="contributed titlebar tools cluster marker and chrome-change trigger (#5118)",
+        required=('data-titlebar-cluster="tools"', "paneToolsKey", "span?: number"),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/components/pane-shell/tree/renderer/panel-titlebar.ts",
+        feature="pane drag handle stops short of contributed titlebar tools (#5118)",
+        required=('[data-titlebar-cluster="tools"]',),
     ),
     FileInvariant(
         rel_path="gateway/session_mutations.py",
