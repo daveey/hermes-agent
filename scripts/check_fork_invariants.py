@@ -39,6 +39,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "apps/desktop/src/lib/chat-messages.tool-calls-text.test.ts",
     "apps/desktop/src/app/chat/sidebar/project-filter.ts",
     "apps/desktop/src/app/chat/sidebar/project-filter.test.ts",
+    "apps/desktop/src/sdk/sessions.test.ts",
     "apps/desktop/src/store/archive-hotkey.ts",
     "apps/desktop/src/store/archive-hotkey.test.ts",
     "apps/desktop/src/app/contrib/use-archive-hotkey.ts",
@@ -94,6 +95,11 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         rel_path="apps/desktop/src/api/plugins.ts",
         feature="pluginRest gateway connection/profile/passive/priority scoping",
         required=("connectionId?: string", "profile?: null | string", "passive?: boolean", "priority?: 'foreground'"),
+    ),
+    FileInvariant(
+        rel_path="apps/desktop/src/sdk/sessions.ts",
+        feature="host.sessions.rows sidebar atom for plugin sidebar pre-warming",
+        required=("rows: $sessions",),
     ),
     FileInvariant(
         rel_path="apps/desktop/src/lib/chat-messages/hydration.ts",
