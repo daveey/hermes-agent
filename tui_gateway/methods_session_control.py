@@ -416,33 +416,6 @@ def _dispatch_envelope(response: dict) -> dict:
     }
 
 
-@method("session.title.suggest")
-@_profile_scoped
-def _(rid, params: dict) -> dict:
-    """A 2-4 lowercase-word name from the transcript (⌘⇧E rename pre-fill), ``title`` None if none. Scoped: unscoped,
-    its aux credential read raised UnscopedSecretError on a multiplexed gateway (always null)."""
-    from agent.title_generator import suggest_short_name
-    from persistence.conversation.messages import ConversationRequest
-
-    target = str(params.get("session_key") or params.get("session_id") or "")
-    if not target:
-        return _err(rid, 4006, "session_id required")
-    live = _sessions.get(str(params.get("session_id") or ""))
-    with (_profile_db(params) if live is None else _session_db(live)) as db, _persistence_for(db) as persistence:
-        if persistence is None:
-            return _db_unavailable_error(rid, code=5007)
-        try:
-            key = live["session_key"] if live is not None else (persistence.sessions.resolve_id(target) or target)
-            messages = [
-                m.as_openai_message()
-                for m in persistence.messages.read_conversation(key, ConversationRequest(include_lineage=True))
-            ]
-        except Exception as e:
-            logger.debug("session.title.suggest db lookup failed", exc_info=True)
-            return _err(rid, 5007, str(e))
-    return _ok(rid, {"session_key": key, "title": suggest_short_name(messages)})
-
-
 def register(server) -> None:
     """Rebind this module's handlers onto the server namespace."""
     bind_module(globals(), server, skip=("_",))

@@ -64,7 +64,7 @@ import {
 } from '@/store/session'
 import { $sessionColorOverrides, setSessionColorOverride } from '@/store/session-color'
 import { ambientRequestFor } from '@/store/session-gone-latch'
-import { $sessionRenameTarget, closeSessionRename } from '@/store/session-rename'
+import { $sessionRenameTarget, closeSessionRename, suggestSessionShortName } from '@/store/session-rename'
 import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles, closeAllOpenSessionTiles, requestForOwnedSession } from '@/store/session-states'
 import { ackStoredSessionId } from '@/store/session-unread'
@@ -982,21 +982,14 @@ function RenameSessionDialog({
       undefined
 
     setSuggesting(true)
-    gateway
-      .request<{ title?: string }>(
-        'session.title.suggest',
-        { session_key: sessionId, ...(targetProfile ? { profile: targetProfile } : {}) },
-        45_000
-      )
-      .then(result => {
-        const title = result?.title?.trim()
-
+    suggestSessionShortName(gateway, sessionId, targetProfile)
+      .then(title => {
         if (!cancelled && title && editVersionRef.current === startEditVersion) {
           setValue(title)
           window.setTimeout(() => inputRef.current?.select(), 0)
         }
       })
-      .catch(err => console.warn('session.title.suggest failed', err))
+      .catch(err => console.warn('session rename suggestion failed', err))
       .finally(() => {
         if (!cancelled) {
           setSuggesting(false)

@@ -227,7 +227,7 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   // the sidebar toggle, which moves to ⌥⌘B.
   { id: 'session.toggleBlocked', category: 'session', defaults: ['mod+b'] },
   // ⌘⇧E — "e" for edit name: rename the selected session, pre-filled with an
-  // AI-suggested short name (`session.title.suggest`).
+  // AI-suggested short name (`session.transcript` + `llm.oneshot`).
   { id: 'session.rename', category: 'session', defaults: ['mod+shift+e'] },
   // Fork: ⌘R sends "resume" to the active chat (stalled turn). Main claims ⌘R
   // before the renderer sees it (window-accelerator), so the preview-nav
