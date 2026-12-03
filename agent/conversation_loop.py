@@ -1704,6 +1704,8 @@ def _run_conversation_turn(
     # before any exit, so an early one never reads the previous turn's hold.
     agent._held_transforms = held_stream_transforms()
     agent._hold_stream = bool(agent._held_transforms)
+    from agent.final_admission import begin_turn
+    begin_turn(agent)
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:

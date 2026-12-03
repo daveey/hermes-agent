@@ -46,6 +46,9 @@ def publish_held_final_row(agent: Any, final_msg: dict[str, Any], final_response
     length-continuation fragments (hidden above) were joined into it."""
     if getattr(agent, "_hold_stream", False) is not True:
         return
+    if getattr(getattr(agent, "_final_admission", None), "replaced", False):
+        final_msg.clear()
+        final_msg.update(role="assistant", content=final_response)
     if final_msg.get("display_kind") == "hidden":
         del final_msg["display_kind"]
     if commentary_items(final_msg):  # Codex commentary rides the row's items, for replay only

@@ -158,6 +158,15 @@ def apply_stop_gates(
             ),
         )
 
+    from agent.final_admission import evaluate_candidate
+    admitted, retry = evaluate_candidate(agent, final_response, messages)
+    if retry:
+        return StopGateVerdict(True, None, admitted, False)
+    if admitted != final_response:
+        final_response = admitted
+        final_msg.clear()
+        final_msg.update(role="assistant", content=admitted, display_kind="hidden")
+
     _lsp_note = _late_lsp_verdicts(agent)
     if _lsp_note:
         agent._lsp_turn_end_notes = getattr(agent, "_lsp_turn_end_notes", 0) + 1  # int: checked above

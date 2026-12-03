@@ -1884,6 +1884,43 @@ def register(ctx):
 
 Every session in the profile that loads the plugin then stops streaming its replies: the user sees the typing or thinking indicator, and then only your rewritten final, on the surfaces listed in the reference. Commentary between tool calls is dropped for those turns, and if your hook raises or times out the user gets a short "reply withheld" notice instead of the original. Leave the flag off for cosmetic transforms (footers, styling) so replies keep streaming. Details per surface: [Holding the reply until it is rewritten](../../user-guide/features/hooks.md#hold-stream).
 
+### Admit or retry a final answer
+
+Register `pre_final_gate` for policy validation before a finished answer becomes visible.
+The canonical capability contract is `agent.final_admission.PRE_FINAL_GATE_CAPABILITIES`
+(version 1: `replace`, `accepts_hold_budget`, `needs_buffer`, `post_transform_release`).
+This is a real runtime contract, not a retired-module compatibility alias.
+
+Callbacks receive `session_id`, `platform`, `model`, `final_response`, `turn_messages`,
+`attempt`, `hold_budget`, and `turn_id` as keyword arguments (narrow signatures are supported).
+Return `None` to accept, `{"replace": "nonempty safe text"}` to replace, or
+`{"hold": True, "nudge": "private revision instruction"}` to retry. Malformed directives,
+exceptions, timeouts, suppressed callbacks and conflicting replacements withhold the draft.
+Every callback sees the same candidate; a replacement takes precedence over ordinary holds.
+All registered admission callbacks buffer the turn before inference, including callbacks
+declaring `needs_buffer = True`. No rejected draft or retry nudge is persisted or shown.
+At most two private retries are allowed, using the existing loop's budgets and admission
+checks; summaries, interrupts and post-transform rechecks receive `hold_budget=0` and cannot
+authorize continuation. An exhausted hold produces a neutral withheld notice, not the draft.
+Replacements do not skip the verification or worker stop gates. Output transformed after an
+earlier acceptance is checked before release. Tool execution authority is unchanged.
+
+Gates are frozen for a turn so a concurrent plugin reload cannot silently remove validation.
+Cron, delegated children and managed workers require callback `include_background = True`;
+detached review/side-question forks additionally require `include_forks = True`.
+The safe-worker policy still disables plugins. These flags grant neither tool authority nor
+permission to spend or extend the iteration budget. Shell hooks do not support this return contract.
+
+For bounded Python hooks, callback attribute `hermes_hook_timeout` replaces the configured
+default when it is a finite positive number, capped at 600 seconds. Invalid values retain the
+default. Final admission always has a finite timeout even when ordinary hook timeouts are disabled.
+`hermes_cli.plugins_dispatch.current_hook_call()` returns this callback's immutable `HookCall`
+(`hook_name`, effective `timeout`, monotonic `deadline`), or `None` outside dispatch. Nested
+calls restore their parent context; copied profile context is retained on worker threads.
+This is observational context, not a cancellation or authority token. Synchronous abandoned
+callbacks may finish late, but their result cannot release the blocked tool or withheld answer;
+existing suppression and abandoned-worker caps remain in force.
+
 ### Hook reference
 
 Each hook is documented in full on the **[Event Hooks reference](../../user-guide/features/hooks.md#plugin-hooks)** — callback signatures, parameter tables, exactly when each fires, and examples. Here's the summary:
@@ -1930,6 +1967,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `transform_terminal_output` | `tools/terminal_tool_result.py` `_apply_output_transform_hook` |
 | `transform_tool_result` | `model_tools.py` `_apply_transform_tool_result_hook` |
 | `transform_llm_output` | `agent/turn_finalizer.py` `apply_llm_output_transform` |
+| `pre_final_gate` | `agent/final_admission/runtime.py` `evaluate_candidate` / `terminal_text`, from the stop gates and finalizer |
 | `pre_llm_call` | `agent/turn_context.py` `_collect_pre_llm_call_context` |
 | `post_llm_call` | `agent/turn_finalizer.py` `_apply_output_hooks` |
 | `on_stream_start` / `on_stream_end` | `agent/stream_delivery.py` `StreamDeliveryMixin._emit_stream_start` / `_emit_stream_end` |

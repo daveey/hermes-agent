@@ -11,6 +11,7 @@ import contextvars
 import copy
 import inspect
 import logging
+import math
 import queue
 import re
 import threading
@@ -57,7 +58,7 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
-_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
+_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "pre_final_gate"}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # After a timeout, suppress the same callback this long so a hung hook cannot pile up threads.
@@ -185,6 +186,35 @@ _MAX_HOOK_CALLBACK_TIMEOUT_SECS = 600.0
 _HOOK_SKIPPED = object()  # returned by _run_hook_callback_bounded on skip/timeout
 
 
+@dataclass(frozen=True)
+class HookCall:
+    """Observation of this callback's budget, not an authority or cancellation grant."""
+
+    hook_name: str
+    timeout: float
+    deadline: float | None
+
+
+_CURRENT_HOOK_CALL: contextvars.ContextVar[HookCall | None] = contextvars.ContextVar(
+    "hermes_current_hook_call", default=None)
+
+
+def current_hook_call() -> HookCall | None:
+    """Task-local callback context; absent outside dispatch, restored after nested calls."""
+    return _CURRENT_HOOK_CALL.get()
+
+
+def _callback_timeout(callback: Callable, default: float, hook_name: str) -> float:
+    """A finite positive declaration replaces the default, within the host hard cap."""
+    declared = getattr(callback, "hermes_hook_timeout", None)
+    if type(declared) in (int, float) and declared > 0:
+        if declared >= _MAX_HOOK_CALLBACK_TIMEOUT_SECS and declared != math.inf:
+            return _MAX_HOOK_CALLBACK_TIMEOUT_SECS
+        if math.isfinite(declared):
+            return float(declared)
+    return _HOOK_CALLBACK_TIMEOUT_SECS if hook_name == "pre_final_gate" and default <= 0 else default
+
+
 def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional[str]:
     """Identity of the call this callback fires for, or ``None`` when the event has none.
 
@@ -292,18 +322,27 @@ class PluginDispatchMixin:
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs)
 
+    @classmethod
+    def _invoke_in_call(cls, hook_name: str, timeout: float, cb: Callable, kwargs: dict[str, Any]) -> Any:
+        token = _CURRENT_HOOK_CALL.set(HookCall(
+            hook_name, timeout, time.monotonic() + timeout if timeout > 0 else None))
+        try:
+            return cls._invoke_hook_callback(cb, kwargs)
+        finally:
+            _CURRENT_HOOK_CALL.reset(token)
+
     def _run_hook_callbacks(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any],
                             failed: Optional[list] = None) -> list[Any]:
         """:meth:`invoke_hook`'s loop over ``callbacks``; each one that raised or timed out is
         appended to ``failed`` when given."""
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         results: list[Any] = []
-        timeout = _resolve_hook_callback_timeout()
-        use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
+        default_timeout = _resolve_hook_callback_timeout()
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
             try:
-                if use_timeout:
+                timeout = _callback_timeout(cb, default_timeout, hook_name)
+                if _hook_uses_callback_timeout(hook_name, timeout):
                     ret = self._run_hook_callback_bounded(hook_name, cb, kwargs, timeout)
                     if ret is _HOOK_SKIPPED:
                         if failed is not None:
@@ -312,7 +351,7 @@ class PluginDispatchMixin:
                             results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
                         continue
                 else:
-                    ret = self._invoke_hook_callback(cb, kwargs)
+                    ret = self._invoke_in_call(hook_name, timeout, cb, kwargs)
                 if ret is not None:
                     results.append(ret)
             except (Exception, SystemExit) as exc:  # health: allow BLE001 -- moved from invoke_hook: plugin callbacks are untrusted; each failure is reported and isolated
@@ -402,7 +441,7 @@ class PluginDispatchMixin:
 
         def _runner() -> None:
             try:
-                outcome["value"] = context.run(self._invoke_hook_callback, cb, kwargs)
+                outcome["value"] = context.run(self._invoke_in_call, hook_name, timeout, cb, kwargs)
             except BaseException as exc:
                 failure["exc"] = exc
             finally:
@@ -622,14 +661,24 @@ class PluginDispatchMixin:
         (the coroutine is cancelled, not abandoned); a timed-out ``pre_tool_call`` fails closed.
         """
         from hermes_cli.plugins import _resolve_hook_callback_timeout
+        from agent.safe_worker_policy import safe_worker_enabled
+
+        if safe_worker_enabled():
+            return []
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         results: list[Any] = []
-        timeout = _resolve_hook_callback_timeout()
-        use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
+        default_timeout = _resolve_hook_callback_timeout()
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in self._hooks.get(hook_name, []):
             callback_name = getattr(cb, "__name__", repr(cb))
+            timeout = _callback_timeout(cb, default_timeout, hook_name)
+            use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
+            if use_timeout and not inspect.iscoroutinefunction(cb):
+                results.extend(await asyncio.to_thread(self._run_hook_callbacks, hook_name, (cb,), kwargs))
+                continue
+            token = _CURRENT_HOOK_CALL.set(HookCall(
+                hook_name, timeout, time.monotonic() + timeout if timeout > 0 else None))
             try:
                 ret = cb(**self._hook_callback_kwargs(cb, kwargs))
                 if inspect.isawaitable(ret):
@@ -646,6 +695,8 @@ class PluginDispatchMixin:
                 self._report_hook_failure(hook_name, cb, kwargs, exc)
                 if fail_closed:
                     results.append(_policy_error_block_directive(hook_name, cb, exc))
+            finally:
+                _CURRENT_HOOK_CALL.reset(token)
         return results
 
     def iter_hook_callbacks(self, hook_name: str) -> tuple[Callable, ...]:

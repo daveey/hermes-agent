@@ -26,7 +26,9 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+_VERIFICATION_CONTINUATION_FLAGS = (
+    "_verification_stop_synthetic", "_pre_verify_synthetic", "_final_admission_synthetic",
+)
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -294,6 +296,10 @@ def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
     if not (isinstance(tail, dict) and tail.get("role") == "assistant" and tail.get("content") == raw
             and not tail.get(_DB_PERSISTED_MARKER)):
         return
+    if raw != final and getattr(getattr(agent, "_final_admission", None), "callbacks", ()):
+        tail.clear()
+        tail.update(role="assistant", content=final)
+        return
     if tail.get("display_kind") == "hidden" and getattr(agent, "_hold_stream", False) is True:
         del tail["display_kind"]
         if final != raw:
@@ -540,7 +546,9 @@ def apply_llm_output_transform(
     recorded = getattr(agent, "_llm_output_transform", None)
     if isinstance(recorded, tuple) and len(recorded) == 3 and recorded[0] == turn_id:
         _, transformed, pre_transform = recorded
-        return final_response, transformed, pre_transform
+        from agent.final_admission import terminal_text
+        admitted = terminal_text(agent, final_response)
+        return admitted, transformed or admitted != final_response, pre_transform
     if not final_response:
         return final_response, False, None
     if platform is None:
@@ -557,6 +565,10 @@ def apply_llm_output_transform(
                         if isinstance(r, str) and r), None)
     if rewrite:
         pre_transform, final_response, transformed = final_response, rewrite, True
+    from agent.final_admission import terminal_text
+    admitted = terminal_text(agent, final_response)
+    if admitted != final_response:
+        pre_transform, final_response, transformed = final_response, admitted, True
     agent._llm_output_transform = (turn_id, transformed, pre_transform)
     return final_response, transformed, pre_transform
 
@@ -587,6 +599,13 @@ def settle_held_final(agent, result: Any) -> None:
     if getattr(agent, "_hold_stream", False) is not True or not isinstance(result, dict):
         return
     text, turn_id = result.get("final_response"), getattr(agent, "_current_turn_id", "") or ""
+    from agent.final_admission import terminal_text
+    admitted = terminal_text(agent, text)
+    if admitted != text:
+        if result.get("error") == text:
+            result["error"] = admitted
+        result.update(final_response=admitted, response_transformed=True, pre_transform_response=None)
+        text = admitted
     recorded = getattr(agent, "_llm_output_transform", None)
     if not isinstance(text, str) or not text or (isinstance(recorded, tuple) and recorded[:1] == (turn_id,)):
         return
@@ -761,6 +780,10 @@ def finalize_turn(
             _raw = final_response
             final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
             _store_rewrite_on_tail(agent, messages, _raw, final_response)
+        from agent.final_admission import terminal_text
+        _raw = final_response
+        final_response = terminal_text(agent, final_response)
+        _store_rewrite_on_tail(agent, messages, _raw, final_response)
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed and not vetoed:
             _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
