@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import os
 
-JOB_GROUPS = ("darwin-arm64", "win32-arm64", "win32-x64",
-              "win32-bundle", "linux-x64", "linux-arm64", "termux")
+JOB_GROUPS = ("darwin-arm64", "linux-x64", "linux-arm64", "termux")
 ALL_JOBS = ",".join(JOB_GROUPS)
 
 # The workflow jobs each group runs, in the names desktop-bundled-release.yml
@@ -19,17 +18,12 @@ ALL_JOBS = ",".join(JOB_GROUPS)
 # result requires.
 GROUP_JOBS = {
     "darwin-arm64": ("build-darwin-arm64",),
-    "win32-arm64": ("build-win32-arm64",),
-    "win32-x64": ("build-win32-x64",),
-    "win32-bundle": ("assemble-win32-bundle",),
     "termux": ("termux-deb",),
 }
 # The native smoke each group runs after its build. A claim that skipped
 # tests runs none of them.
 GROUP_SMOKES = {
     "darwin-arm64": ("smoke-darwin-arm64",),
-    "win32-arm64": ("smoke-win32-arm64",),
-    "win32-x64": ("smoke-win32-x64",),
 }
 # Reported, never gating: the Linux desktop builds and smokes stay diagnostic until proven green.
 DIAGNOSTIC_JOBS = frozenset({"build-linux-x64", "build-linux-arm64", "smoke-linux-x64", "smoke-linux-arm64"})
@@ -37,7 +31,7 @@ DIAGNOSTIC_JOBS = frozenset({"build-linux-x64", "build-linux-arm64", "smoke-linu
 SIGNED_WINDOWS_GROUPS = frozenset({"win32-arm64", "win32-x64"})
 # Stable splits the Windows groups across calls. Its bundle call runs both MSIX smokes from the
 # staged handoffs so assembly does not wait for them after each build.
-BUNDLE_WINDOWS_SMOKES = ("smoke-win32-arm64", "smoke-win32-x64")
+BUNDLE_WINDOWS_SMOKES: tuple[str, ...] = ()  # Windows testing is disabled.
 
 
 def parse_jobs(raw: str | None) -> dict[str, bool]:
@@ -93,7 +87,7 @@ def phase_jobs(selected: dict[str, bool], phase: str, *, skip_tests: bool = Fals
     smokes: dict[str, tuple[str, ...]] = dict(GROUP_SMOKES)
     if windows_smokes_with_bundle:
         for group in SIGNED_WINDOWS_GROUPS:
-            del smokes[group]
+            smokes.pop(group, None)
         smokes["win32-bundle"] = BUNDLE_WINDOWS_SMOKES
     for group, jobs in GROUP_JOBS.items():
         if selected.get(group):

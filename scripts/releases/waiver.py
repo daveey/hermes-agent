@@ -64,14 +64,12 @@ WAIVABLE = {
     "nix": Caller("nix"),
     "pm-bundle": Caller("pm-bundle"),
     "termux-checks": Caller("termux-checks"),
-    "windows-live": Caller("windows-live"),
     "install-e2e": Caller(
         "Install and update E2E",
         # The source gate requires executed coverage on every OS (install-e2e.yml source-gate).
-        coverage=re.compile(r"(?P<group>linux|macos|windows): .+ / (?:install & update|e2e|Hermes-Setup\.dmg)"),
-        groups=frozenset({"linux", "macos", "windows"})),
+        coverage=re.compile(r"(?P<group>linux|macos): .+ / (?:install & update|e2e|Hermes-Setup\.dmg)"),
+        groups=frozenset({"linux", "macos"})),
     "bootstrap-version": Caller("Bootstrap installer release identity"),
-    "windows-packaged": Caller("Windows signed-package acceptance"),
     "macos-packaged-arm64": Caller("macOS arm64 signed-package acceptance"),
 }
 # Summary gates that only repeat an upstream red; a waiver never needs to name them.

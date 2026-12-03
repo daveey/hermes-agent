@@ -5,7 +5,7 @@ from scripts.releases import lanes as lane_set
 
 
 def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
-    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}
+    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux", *lane_set.RETIRED}
     assert lane_set.select() == lane_set.DEFAULT
     assert "linux" in lane_set.CANARY
     assert not lane_set.has_bundles(["linux"])
@@ -13,9 +13,9 @@ def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
 
 
 @pytest.mark.parametrize("kwargs,expected", [
-    # The request that motivated lanes: only the Windows bundles and the image, no tests.
-    ({"only": ["windows", "docker"]}, {"windows", "docker"}),
-    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
+    # A current partial selection: only the macOS bundles and the image, no tests.
+    ({"only": ["macos-arm64", "docker"]}, {"macos-arm64", "docker"}),
+    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES) - lane_set.RETIRED),
     ({"without": ["macos-arm64", "upgrade"]}, set(lane_set.DEFAULT) - {"macos-arm64", "upgrade"}),
     ({"only": ["windows"], "with_": ["smoke"], "without": ["windows"]}, {"smoke"}),
     ({"only": []}, set()),
@@ -41,7 +41,7 @@ def test_options_flatten_repeats_and_commas():
 
 def test_every_desktop_target_has_a_build_lane():
     from scripts.releases.desktop_targets import MANIFEST_TARGETS
-    desktop = {target for target in lane_set.TARGET_LANE if not target.startswith("termux/")}
+    desktop = {target for target in lane_set.targets(lane_set.DEFAULT) if not target.startswith("termux/")}
     assert desktop == {f"{platform}/{arch}" for platform, arch in MANIFEST_TARGETS}
 
 
@@ -57,8 +57,7 @@ def test_every_job_names_real_lanes():
 def test_a_job_runs_only_when_every_lane_it_needs_is_on():
     windows_only = lane_set.jobs_to_run(["windows", "docker"])
     assert {job for job, runs in windows_only.items() if runs} == {
-        "docker", "publish-docker", "candidates-win32-arm64", "candidates-win32-x64",
-        "candidates-win32-bundle", "candidate-manifest", "publish-bundles"}
+        "docker", "publish-docker"}
     # A test lane for something that is not built is inert.
     assert not lane_set.jobs_to_run(["upgrade", "windows"])["transitions-darwin-arm64"]
     assert lane_set.jobs_to_run(["upgrade", "macos-arm64"])["transitions-darwin-arm64"]
@@ -68,27 +67,15 @@ def test_a_job_runs_only_when_every_lane_it_needs_is_on():
     assert not any(lane_set.jobs_to_run([]).values())
 
 
-def test_each_windows_lane_alone_builds_its_own_package_with_the_shared_jobs():
-    shared = {"candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle",
-              "candidate-manifest", "publish-bundles"}
-    for lanes in (["windows"], ["windows-store"]):
-        assert {job for job, runs in lane_set.jobs_to_run(lanes).items() if runs} == shared
-    # The signed pipeline's test arms need the signed lane, never the Store one.
-    store_only = lane_set.jobs_to_run(["windows-store", "smoke", "upgrade"])
-    assert not store_only["transitions-win32"] and not store_only["windows-packaged"]
-    assert lane_set.jobs_to_run(["windows", "upgrade"])["transitions-win32"]
-    # A Store-only release has a manifest and smokes nothing: its bundle is not an install target.
-    assert lane_set.has_bundles(["windows-store"])
-    assert lane_set.targets(["windows-store"]) == frozenset()
-    assert not lane_set.runs_smokes(["windows-store", "smoke"])
-    assert not lane_set.advances_desktop(["windows-store", "macos-arm64"])
-    assert lane_set.handoffs(["windows-store"], ("win32-x64", "windows-universal", "termux")) == \
-        ("win32-x64", "windows-universal")
+def test_retired_windows_lanes_cannot_schedule_builds_or_receipts():
+    for selected in (["windows"], ["windows-store"], ["windows-live"]):
+        assert not any(lane_set.jobs_to_run(selected).values())
+        assert not lane_set.has_bundles(selected)
 
 
 def test_flags_round_trip_and_refuse_anything_loose():
     flags = lane_set.flags(["windows", "docker"])
-    assert flags["bundles"] is True and flags["macos-arm64"] is False
+    assert flags["bundles"] is False and flags["macos-arm64"] is False
     assert flags["desktop-channel"] is False
     assert lane_set.flags(lane_set.DEFAULT)["desktop-channel"] is True
     assert lane_set.from_flags(flags) == {"windows", "docker"}
@@ -119,9 +106,9 @@ def test_a_pre_lanes_claim_reads_only_while_it_left_macos_intel_out():
 
 
 def test_targets_and_handoffs_follow_the_build_lanes():
-    assert lane_set.targets(["windows", "termux"]) == {"windows/x64", "windows/arm64", "termux/aarch64"}
-    assert lane_set.handoffs(["windows"], ("win32-x64", "darwin-arm64", "windows-universal", "termux")) == \
-        ("win32-x64", "windows-universal")
+    assert lane_set.targets(["macos-arm64", "termux"]) == {"macos/arm64", "termux/aarch64"}
+    assert lane_set.handoffs(["macos-arm64"], ("win32-x64", "darwin-arm64", "windows-universal", "termux")) == \
+        ("darwin-arm64",)
 
 
 def test_smokes_run_only_for_a_built_desktop_package():
@@ -133,7 +120,7 @@ def test_smokes_run_only_for_a_built_desktop_package():
 def test_the_desktop_channel_moves_only_for_the_full_desktop_set():
     assert lane_set.advances_desktop(lane_set.DEFAULT)
     assert not lane_set.advances_desktop(["windows", "docker"])
-    assert not lane_set.advances_desktop(["macos-arm64"])
+    assert lane_set.advances_desktop(["macos-arm64"])
     # A release that moves no channel is finished once public.
     assert lane_set.moves_channels(["docker"]) and lane_set.moves_channels(["windows", "macos-arm64"])
     assert not lane_set.moves_channels(["windows"]) and not lane_set.moves_channels([])

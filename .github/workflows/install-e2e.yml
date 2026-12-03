@@ -12,7 +12,7 @@ name: Install & Update E2E
 #                     (install-e2e-run.yml)
 #   Matrix: windows   the real desktop user flow: website Hermes-Setup.exe
 #                     clicked by AutoHotkey, update via the app, Playwright
-#                     clicking "Update now" (install-e2e-windows-run.yml)
+#                     clicking "Update now" (Windows workflow retired)
 #   Matrix: macos     script installs on the shared OS-agnostic driver,
 #                     plus the real desktop user flow: website
 #                     Hermes-Setup.dmg mounted and run, updates via the
@@ -266,23 +266,6 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           node tests/install/e2e-assets/bundle-plan.mjs
 
-  windows-bundled:
-    name: ${{ matrix.name }}
-    if: inputs.windows-bundle-manifest != '' && contains(fromJSON('["all", "bundled", "windows-bundled"]'), inputs.route)
-    needs: bundle-inputs
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.bundle-inputs.outputs.windows) }}
-    uses: ./.github/workflows/install-e2e-windows-run.yml
-    with:
-      commit: ${{ inputs.commit }}
-      install-method: packaged-app
-      update-method: open-app-update
-      install-ref: ${{ matrix.install_ref }}
-      leg-id: ${{ matrix.leg_id }}
-      bundle-manifest-url: ${{ inputs.windows-bundle-manifest }}
-      bundle-arch: ${{ needs.bundle-inputs.outputs.windows-arch }}
-
   macos-bundled:
     name: ${{ matrix.name }}
     if: inputs.macos-bundle-manifest != '' && contains(fromJSON('["all", "bundled", "macos-bundled"]'), inputs.route)
@@ -312,23 +295,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.generate-matrix.outputs.linux) }}
     uses: ./.github/workflows/install-e2e-run.yml
-    with:
-      commit: ${{ inputs.commit }}
-      install-method: ${{ matrix.install_method }}
-      update-method: ${{ matrix.update_method }}
-      install-ref: ${{ matrix.install_ref }}
-      update-ref: ${{ matrix.update_ref }}
-      tag-has-desktop: ${{ matrix.tag_has_desktop }}
-      leg-id: ${{ matrix.leg_id }}
-
-  windows:
-    name: ${{ matrix.name }}
-    if: needs.generate-matrix.outputs.windows-legs != '0'
-    needs: generate-matrix
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.generate-matrix.outputs.windows) }}
-    uses: ./.github/workflows/install-e2e-windows-run.yml
     with:
       commit: ${{ inputs.commit }}
       install-method: ${{ matrix.install_method }}
@@ -393,22 +359,20 @@ jobs:
   source-gate:
     name: Source matrix gate
     if: always() && inputs.release == true
-    needs: [generate-matrix, linux, windows, macos]
+    needs: [generate-matrix, linux, macos]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Evaluate source legs
         env:
           LINUX: ${{ needs.linux.result }}
-          WINDOWS: ${{ needs.windows.result }}
           MACOS: ${{ needs.macos.result }}
           LINUX_MATRIX: ${{ needs.generate-matrix.outputs.linux }}
-          WINDOWS_MATRIX: ${{ needs.generate-matrix.outputs.windows }}
           MACOS_MATRIX: ${{ needs.generate-matrix.outputs.macos }}
         run: |
           set -euo pipefail
           fail=0
-          for os_name in LINUX WINDOWS MACOS; do
+          for os_name in LINUX MACOS; do
             result="${!os_name}"
             matrix_var="${os_name}_MATRIX"
             matrix="${!matrix_var}"
@@ -435,7 +399,7 @@ jobs:
   report:
     name: Result chart
     if: always()
-    needs: [leg-player, pick-releases, linux, windows, macos, bundle-inputs, windows-bundled, macos-bundled]
+    needs: [leg-player, pick-releases, linux, macos, bundle-inputs, macos-bundled]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -471,7 +435,7 @@ jobs:
             exit 0
           fi
           {
-            echo "OS jobs: linux ${{ needs.linux.result }}, windows ${{ needs.windows.result }}, macos ${{ needs.macos.result }}"
+            echo "OS jobs: linux ${{ needs.linux.result }}, macos ${{ needs.macos.result }}"
             echo
             # The tag annotations let the chart say WHY a cell skipped
             # (pre-desktop vs declared TODO) instead of a flat "skip".

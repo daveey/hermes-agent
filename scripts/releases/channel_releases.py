@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 from pathlib import Path
 import subprocess
 import tempfile
@@ -80,7 +81,8 @@ def match_accepted_packages(manifest: dict, accepted: dict) -> None:
     by_target = {(row["platform"], row["arch"]): row for row in accepted["packages"]}
     # Every desktop package the channel serves, and no other.
     electron = {manifest_platform: platform for platform, manifest_platform in MANIFEST_PLATFORM.items()}
-    accepted_targets = {(electron[platform], arch) for platform, arch in by_target if platform in electron}
+    accepted_targets = {(electron[platform], arch) for platform, arch in by_target
+                        if platform in electron and platform != "windows"}
     required = set(TARGETS)
     if (accepted_targets != required
             or {(row["platform"], row["arch"]) for row in manifest["packages"]} != required):
@@ -279,7 +281,7 @@ def verify_bootstrap(request: dict, manifest: dict, base: str, repository: str) 
         # The archive prefix is the attempt path the manifest itself names; a
         # releaseTag that is already the attempt ref must agree with it.
         keys = [package["artifact"]["key"] for package in manifest["packages"]]
-        archive = os.path.commonprefix(keys)
+        archive = posixpath.commonpath([posixpath.dirname(key) for key in keys]) + "/"
         parsed = parse_attempt_ref(tag)
         payload_tag = f"v{parsed[0]}" if parsed else tag
         if parsed is not None and archive != f"releases/tag/{tag}/":
@@ -389,12 +391,10 @@ def publish_release(policy: str, env: dict, root: Path) -> dict:
     handoff.fetch(tag, commit, list(NATIVE_LEGS), root, includes, public_base=publisher.public_base)
     native = read_native_receipts(root, tag, commit, payload_tag=payload_tag)
     log(f"Native receipts verified: {len(native['packages'])} packages, {len(native['files'])} files")
-    windows = next(row for row in native["packages"] if row["platform"] == "windows")
+    # The request schema retains a Windows version for historical readers; it is
+    # derived from the claim, never from a Windows package or receipt.
+    windows_version = stable.release_windows_version(payload_tag, release_epoch)
     if policy == "canary-release":
-        expected_windows = canary_windows_version(tag)
-        if (windows["version"] != expected_windows
-                or windows.get("executableVersion") != expected_windows):
-            raise ChannelError("Canary Windows version differs from its release timestamp")
         stable.output(["gh", "release", "edit", tag, "--repo", env["GITHUB_REPOSITORY"],
                        "--draft=false"])
         if admit_transaction(policy, env, require_published=True) != (tag, commit):
@@ -412,9 +412,9 @@ def publish_release(policy: str, env: dict, root: Path) -> dict:
     if source_version is None or version is None:
         raise ChannelError("Invalid protected release tag")
     log(f"Allocating a protected build on {name} for {version} "
-        f"(windows {windows['version']})")
+        f"(native macOS packages)")
     request = publisher.allocate_protected(name, commit, source_version, release_tag=payload_tag,
-                                           version=version, windows_version=windows["version"],
+                                           version=version, windows_version=windows_version,
                                            identity=identity, policy=policy, release_gate=release_gate,
                                            archive_ref=tag if parsed else None)
     manifest, feeds = assemble(request, native, root, artifact_prefix=f"releases/tag/{tag}/",

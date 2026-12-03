@@ -297,20 +297,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  windows:
-    name: Windows install and chat
-    needs: validate
-    if: inputs.platform == 'win32'
-    runs-on: ${{ inputs.arch == 'arm64' && 'windows-latest-32-arm-core' || 'blacksmith-32vcpu-windows-2025' }}
-    # windows-11-arm runners are much slower (the dependency install alone runs 12+ minutes and
-    # the MSIX leg exceeds 30 total); x64 legs complete in ~14.
-    timeout-minutes: 45
-    cache-mode: read
-    outputs:
-      smoke-passed: ${{ steps.verdict.outputs.passed == 'true' && 'true' || 'false' }}
-    env: *smoke-env
-    steps: *smoke-steps
-
   linux:
     name: Linux install and chat
     needs: validate

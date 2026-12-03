@@ -1,30 +1,9 @@
 name: OS-specific tests
 
-# Runs the tests that can only be trusted on their own host OS.
-#
-# The main Python suite (.github/workflows/tests.yml) runs on
-# ubuntu-latest and covers everything that is either platform-agnostic or
-# genuinely Linux-specific. Tests whose subject is macOS- or
-# Windows-specific behaviour carry a marker (see the ``_OS_MARKS`` block
-# comment in tests/conftest.py) and are SKIPPED on Linux, because faking
-# ``sys.platform`` on a Linux runner selects the branch under test without
-# reproducing any of the OS behaviour that branch exists for. This workflow
-# is where those markers actually execute:
-#
-#   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-32vcpu-windows-2025 and windows-latest-32-arm-core
-#
-# (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
-# foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
-# platforms`` expression selects "this host's own marked tests" on either
-# lane — the helper narrows WHICH FILES get imported first.)
-#
-# Deliberately NOT sliced. The marked set is small (tens of tests, not
-# thousands), so one plain ``pytest`` process per OS is both faster and far
-# less machinery than the per-file parallel runner the Linux lane uses.
-# Each lane FAILS when it selects zero tests (pytest exit code 5) — a
-# renamed marker or bad selector can never report a green job that ran
-# nothing.
+# Runs native macOS marked tests in two slices. Linux runs the main suite.
+# Windows tests are intentionally disabled by repository policy; their platform
+# markers still skip them on Linux/macOS. Each slice retains the canonical
+# per-file runner and zero-tests guard.
 
 on:
   workflow_call:
@@ -32,38 +11,6 @@ on:
       commit:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
-        default: ''
-      desktop_updater:
-        description: >-
-          Run the Windows desktop-update hand-off integration tests
-          (tests/scripts/desktop_update/test_desktop_update_windows_*.py). These spawn the real
-          scripts/desktop-update/windows.ps1 and poll its loopback server, so
-          they carry process-timing noise a shared runner amplifies; the
-          caller gates them on the classifier's desktop_updater lane so a PR
-          that never touched that surface cannot be failed by it. Push /
-          dispatch runs fail open (classifier sets every lane true).
-        type: boolean
-        required: false
-        default: true
-      e2e:
-        description: >-
-          Run the Windows E2E job (tests/e2e/core/windows). A slow lane
-          (scripts/ci/classify_changes.py); a caller that passes nothing gets it.
-        type: boolean
-        required: false
-        default: true
-      e2e_upgrade:
-        description: >-
-          Run the Windows install + update journey (tests/e2e/core/windows_update).
-          A slow lane; a caller that passes nothing gets it.
-        type: boolean
-        required: false
-        default: true
-      strict_acceptance:
-        description: >-
-          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
-        type: string
-        required: false
         default: ''
 
 permissions:
@@ -92,19 +39,11 @@ jobs:
             runner: blacksmith-12vcpu-macos-latest
             marker: macos
             slice: 2/2
-          - name: Windows-only tests
-            runner: blacksmith-32vcpu-windows-2025
-            marker: windows
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit }}
-
-      # No arm64 wheels for some of the extras below: PM builds them from sdist.
-      - name: Set up native ARM64 build dependencies
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        uses: ./.github/actions/setup-windows-build-deps
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -114,20 +53,11 @@ jobs:
           # each isolated PowerShell stage races to download/extract the archive.
           # pnpm (and with it PM's Node): tests that drive the real
           # scripts/build/node-deps.mjs and source builds need it on PATH.
-          packages: ${{ matrix.marker == 'windows' && 'git,ripgrep,pnpm' || 'ripgrep,pnpm' }}
+          packages: ripgrep,pnpm
           # keychain: the vault-key tests run against the host's real Keychain / Credential Manager.
           extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
-
-      - name: Warm PowerShell's module analysis cache
-        # Every PowerShell child a test spawns reads this cache (run_tests.sh forwards
-        # PSModuleAnalysisCachePath); cold, each launch costs ~22s on arm64. Started
-        # from cmd: a PowerShell step's own shell would pay the cold analysis too.
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
-        shell: cmd
-        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\ci\warm_powershell_module_cache.ps1
 
       - name: Run ${{ matrix.marker }} tests
         # scripts/run_tests.sh — the canonical runner, same as every other
@@ -172,19 +102,6 @@ jobs:
           echo "selected file(s) for ${{ matrix.marker }}:"
           cat "$LIST"
 
-          # Desktop-update hand-off integration tests spawn the real
-          # windows.ps1; deselect them unless the PR touched that surface
-          # (see the workflow_call input). ``--ignore-glob`` keeps the file
-          # list above intact, so a renamed test file still trips the
-          # zero-tests guard rather than silently vanishing.
-          # (bash 3.2 on the macOS runner: an empty array under ``set -u`` is
-          # an unbound-variable error, hence the ``${arr[@]+...}`` idiom.)
-          EXTRA_ARGS=()
-          if [ "${{ inputs.desktop_updater }}" != "true" ]; then
-            echo "desktop_updater lane off: skipping tests/scripts/desktop_update/test_desktop_update_windows_*.py"
-            EXTRA_ARGS+=(--ignore-glob='*test_desktop_update_windows_*.py')
-          fi
-
           # ``tr -d '\r'``: on Windows the helper's redirected stdout gains
           # CRLF line endings; a stray \r would corrupt the path. The list
           # uses the native path-list separator consumed by --files.
@@ -195,13 +112,9 @@ jobs:
           SEPARATOR="$(python -c 'import os, sys; sys.stdout.write(os.pathsep)')"
           FILES="$(tr -d '\r' < "$LIST" | paste -sd "$SEPARATOR" -)"
           scripts/run_tests.sh --files "$FILES" -- \
-            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          # These files spawn nested PowerShell trees. CPU-count parallelism
-          # starves cold child startup before the fixture's idle deadline.
-          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '16' || '16') || '' }}
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
@@ -209,92 +122,6 @@ jobs:
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
 
-      - name: Check the checkout is clean
-        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
-        # leaves an untracked or modified file in the checkout is reported here. Runs only when
-        # every earlier step passed: a step that failed midway can leave its own temp files
-        # (a half-extracted download, a worktree its later cleanup never removed).
-        uses: ./.github/actions/check-clean-worktree
-
-  install-update-e2e:
-    # The real scripts/install.ps1 -> `hermes update` HEAD -> NEXT journey on a real Windows
-    # host (tests/e2e/core/windows_update): fresh install, gateway across the update,
-    # interpreter selection, non-ASCII profile paths and tool ACLs, partial-clone fetch and
-    # venv holders. Its own workflow so wine2e-install/** pushes can run it alone.
-    name: Windows install + update E2E
-    if: inputs.e2e_upgrade
-    uses: ./.github/workflows/windows-install-update-e2e.yml
-    with:
-      commit: ${{ inputs.commit }}
-      strict_acceptance: ${{ inputs.strict_acceptance }}
-
-  e2e-windows:
-    # Real Hermes processes on a real Windows host (tests/e2e/core/windows): hermes.exe,
-    # `hermes serve`, `hermes gateway run/stop`, the tui_gateway stdio process, cron script
-    # jobs, the terminal tool's Git Bash / PowerShell / cmd children and a ConPTY console,
-    # all against the loopback fake provider (tests/fakes/fake_llm_provider.py). Separate
-    # from os-tests above: those are unit-level Windows tests, these spawn process
-    # trees per test. Every file there is also marked `integration`, so os-tests'
-    # `-m "platforms and not integration"` never runs them a second time.
-    #
-    # One pytest process per FILE, in parallel (same model as the Linux `e2e` job): the
-    # files spawn their own trees and must not share interpreter state. No retries: a
-    # Windows race that passes on retry is still a race. Tracked Windows bugs are strict
-    # xfails (per-file KNOWN tables), so a fix turns this job red until the entry goes.
-    name: Windows E2E (real processes)
-    if: inputs.e2e
-    # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
-    # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
-    # measured as fast as 32 (job 3.4 vs 3.45 min).
-    runs-on: blacksmith-8vcpu-windows-2025
-    timeout-minutes: 25
-    steps:
-      - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
-        with:
-          ref: ${{ inputs.commit }}
-
-      - name: Set up locked Python and test dependencies
-        uses: ./.github/actions/setup-pm
-        with:
-          packages: git,ripgrep
-          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web"]'
-          test-environment: 'true'
-          prune-python-cache: true
-
-      - name: Run Windows E2E suite
-        shell: bash
-        run: |
-          scripts/run_tests.sh tests/e2e/core/windows/ -- \
-            -m "platforms and integration" -v --tb=short -rA
-        env:
-          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
-          HERMES_TEST_WORKERS: '6'
-          HERMES_TEST_FILE_TIMEOUT: '900'
-          HERMES_TEST_FILE_RETRIES: '0'
-          OPENROUTER_API_KEY: ''
-          OPENAI_API_KEY: ''
-          NOUS_API_KEY: ''
-
-      - name: No leftover Python / Hermes processes
-        # Backstop for the per-test ownership checks: a file killed by its 900 s timeout,
-        # or a detached grandchild some test's cleanup missed, leaves an interpreter behind
-        # (Windows never re-parents, so nothing reaps it). The runner itself runs no
-        # python.exe / hermes.exe once the suite is done.
-        if: always()
-        shell: pwsh
-        run: |
-          $names = 'python.exe', 'pythonw.exe', 'hermes.exe'
-          $deadline = (Get-Date).AddSeconds(20)
-          do {
-            $left = @(Get-CimInstance Win32_Process | Where-Object { $names -contains $_.Name.ToLower() })
-            if ($left.Count -eq 0) { 'no leftover python/hermes processes'; exit 0 }
-            Start-Sleep -Milliseconds 500
-          } while ((Get-Date) -lt $deadline)
-          foreach ($p in $left) {
-            "::error::leftover pid=$($p.ProcessId) ppid=$($p.ParentProcessId): $($p.CommandLine)"
-          }
-          exit 1
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
         # leaves an untracked or modified file in the checkout is reported here. Runs only when

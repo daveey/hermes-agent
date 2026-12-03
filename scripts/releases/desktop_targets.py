@@ -6,9 +6,9 @@ platform (``macos`` / ``windows``). Intel macOS (darwin-x64) is not built.
 """
 from __future__ import annotations
 
-TARGETS = (("darwin", "arm64"), ("win32", "arm64"), ("win32", "x64"))
+TARGETS = (("darwin", "arm64"),)
 MANIFEST_PLATFORM = {"darwin": "macos", "win32": "windows"}
 # Manifest rows name the platform as macos/windows.
 MANIFEST_TARGETS = tuple((MANIFEST_PLATFORM[platform], arch) for platform, arch in TARGETS)
-# One staged handoff per target, plus the universal Windows bundle assembled from both arches.
-NATIVE_LEGS = (*(f"{platform}-{arch}" for platform, arch in TARGETS), "windows-universal")
+# One staged handoff per currently shipped target; Windows archives remain readable elsewhere.
+NATIVE_LEGS = tuple(f"{platform}-{arch}" for platform, arch in TARGETS)

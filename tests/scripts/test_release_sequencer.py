@@ -12,6 +12,7 @@ import pytest
 from datetime import UTC
 
 from tests.scripts.test_release_r2 import r2_server
+from scripts.releases import lanes as lane_set
 
 
 def _claims(*rows):
@@ -421,7 +422,7 @@ def _sequencer_fixture(*versions, manifest_digest, docker_digest="sha256:" + "b"
             "autopublish": False, "claimEpoch": claim["claimEpoch"],
             "claimTag": claim_tag, "claimTagObject": claim_object,
             "releaseId": index,
-            "candidateManifestSha256": manifest_digest,
+            "candidateManifestSha256": manifest_digest if lanes is None or lane_set.has_bundles(lanes) else None,
             "dockerManifestDigest": docker_digest,
             "archive": f"releases/tag/{claim_tag}/",
         }
@@ -590,13 +591,13 @@ def test_a_fresh_flip_advances_the_head_with_the_receipt_it_just_wrote():
     assert releases[0]["tag_name"] == "v0.21.5" and releases[0]["draft"] is False
 
 
-def test_the_store_release_joins_the_pass_after_the_aliases_move(monkeypatch):
+def test_retired_store_is_not_submitted_after_aliases_move(monkeypatch):
     from scripts.releases import channel_releases, docker, sequencer, store
 
     manifest = json.dumps({"files": [{"path": "Store-Product-win.msixbundle"}]}).encode()
     manifest_digest = hashlib.sha256(manifest).hexdigest()
     _tags, _releases, run = _sequencer_fixture(
-        "0.21.5", manifest_digest=manifest_digest, drafts_on_claim_tag=True)
+        "0.21.5", manifest_digest=manifest_digest, drafts_on_claim_tag=True, lanes=lane_set.DEFAULT | {"windows-store"})
     events = []
     head = ["0.21.4"]
     monkeypatch.setattr(
@@ -619,10 +620,8 @@ def test_the_store_release_joins_the_pass_after_the_aliases_move(monkeypatch):
     )
 
     assert steps == [{"advance": "0.21.5"}]
-    assert events == [("feed", "0.21.5"), ("aliases", "rc.1-v0.21.5", "v0.21.5"), ("store",)]
-    # The Store releases the draft named by the receipt-bound archived manifest.
-    assert seen[0][0]["MS_STORE_PRODUCT_ID"] == "9NTEST"
-    assert seen[0][1] == json.loads(manifest)
+    assert events == [("feed", "0.21.5"), ("aliases", "rc.1-v0.21.5", "v0.21.5")]
+    assert seen == []
 
 
 @pytest.mark.parametrize("recovery_head", ["0.21.5", "0.21.6"])
@@ -632,7 +631,7 @@ def test_store_release_recovers_after_alias_movement_without_rewinding_channels(
 
     manifest = json.dumps({"files": [{"path": STORE_FILE}]}).encode()
     _tags, _releases, run = _sequencer_fixture(
-        "0.21.5", manifest_digest=hashlib.sha256(manifest).hexdigest(), drafts_on_claim_tag=True)
+        "0.21.5", manifest_digest=hashlib.sha256(manifest).hexdigest(), drafts_on_claim_tag=True, lanes=lane_set.DEFAULT | {"windows-store"})
     head = ["0.21.4"]
     events = []
     api = _Api()
@@ -673,10 +672,10 @@ def test_store_release_recovers_after_alias_movement_without_rewinding_channels(
                         lambda *_args: pytest.fail("Store recovery moved the Docker aliases"))
     assert sequencer.reconcile(
         env, run=run, read_head=lambda: head[0], read_archive=lambda _key: manifest) == []
-    assert head[0] == recovery_head and events == ["feed", "aliases", "store"]
-    assert api.mode == "Immediate" and api.commits == 1
+    assert head[0] == recovery_head and events == ["feed", "aliases"]
+    assert api.mode == "Manual" and api.commits == 0
     sequencer.reconcile(env, run=run, read_head=lambda: head[0], read_archive=lambda _key: manifest)
-    assert api.commits == 1
+    assert api.commits == 0
 
 
 @pytest.mark.parametrize("pending_is_latest", [True, False])
@@ -690,7 +689,7 @@ def test_store_reconciliation_finds_the_newest_matching_published_submission(mon
             json.dumps({"files": [{"path": filename}]}).encode()
         for version, filename in [("0.21.5", STORE_FILE), ("0.21.6", newest_file)]
     }
-    tags, releases, run = _sequencer_fixture("0.21.5", "0.21.6", manifest_digest=None)
+    tags, releases, run = _sequencer_fixture("0.21.5", "0.21.6", manifest_digest=None, lanes=lane_set.DEFAULT | {"windows-store"})
     for version, raw in zip(("0.21.5", "0.21.6"), manifests.values()):
         tags[f"v{version}"][2]["candidateManifestSha256"] = hashlib.sha256(raw).hexdigest()
     # 0.21.6's advance finished: its candidate pointer names it.
@@ -718,11 +717,9 @@ def test_store_reconciliation_finds_the_newest_matching_published_submission(mon
            "MS_STORE_TENANT_ID": "T", "MS_STORE_CLIENT_ID": "C", "MS_STORE_CLIENT_SECRET": "S"}
     assert sequencer.reconcile(
         env, run=run, read_head=lambda: "0.21.6", read_archive=manifests.__getitem__) == []
-    # A newer public release may have failed its non-blocking Store upload;
-    # only a package mismatch permits trying an older public release.
-    assert seen == ([(newest_file, "immediate")] if pending_is_latest else
-                    [(newest_file, "superseded"), (STORE_FILE, "immediate")])
-    assert api.mode == "Immediate" and api.commits == 1
+    # Even historical published claims cannot release any held Store draft.
+    assert seen == []
+    assert api.mode == "Manual" and api.commits == 0
 
 
 def _registry(monkeypatch, images: dict[str, str]) -> dict[str, str]:
@@ -970,11 +967,11 @@ def test_a_release_that_skipped_bundles_ships_only_its_tag_release_and_docker_al
 
 @pytest.mark.parametrize("lanes,docker,store_checked", [
     # --only windows,docker: a partial desktop set. Only the aliases move; the channel stays.
-    (["windows", "docker"], True, True),
+    (["termux", "docker"], True, False),
     # --only windows: no channel moves at all, so the release is finished once public.
-    (["windows"], False, True),
+    (["termux"], False, False),
     # --only macos-arm64,docker: no Store, no channel.
-    (["macos-arm64", "docker"], True, False),
+    (["docker"], True, False),
 ])
 def test_a_partial_desktop_release_moves_only_what_it_built(monkeypatch, lanes, docker, store_checked):
     from scripts.releases import channel_releases, docker as docker_module, sequencer, store
@@ -1196,7 +1193,7 @@ def test_reconcile_linux_warns_when_the_live_feed_is_not_yaml(tmp_path, r2_serve
 
 def test_reconcilers_bound_r2_time_and_warn_on_stalled_endpoint(monkeypatch, capsys):
     import time
-    from scripts.releases import channel_releases, r2, sequencer
+    from scripts.releases import r2, sequencer
     from tests.scripts.test_release_r2 import _stalling_tcp_server
 
     port, _accepted, close = _stalling_tcp_server()
@@ -1216,24 +1213,9 @@ def test_reconcilers_bound_r2_time_and_warn_on_stalled_endpoint(monkeypatch, cap
         err = capsys.readouterr().err
         assert "::warning title=Linux AppImage feeds::TimeoutError:" in err
 
-        # 2. Stalled Store archive manifest GET warns cleanly inside the same budget.
-        store_record = {
-            **_linux_record(),
-            "lanes": frozenset({"windows-store"}),
-            "candidate_manifest_sha256": "0" * 64,
-        }
-        start = time.monotonic()
-        sequencer._reconcile_store({}, [store_record], channel_releases.read_archive_bytes)
-        assert time.monotonic() - start < 5.0
-        err = capsys.readouterr().err
-        assert "::warning title=Microsoft Store::" in err
-
-        # 3. Non-timeout R2RequestError during Store archive read also warns instead of crashing.
-        def _fail_r2(key: str) -> bytes:
-            raise r2.R2RequestError("GET", f"/{key}", 502, "bad gateway")
-
-        sequencer._reconcile_store({}, [store_record], _fail_r2)
-        err = capsys.readouterr().err
-        assert "::warning title=Microsoft Store::R2 GET /" in err and "-> 502: bad gateway." in err
+        # Retired Store reconciliation performs no reads, even with a stalled endpoint.
+        sequencer._reconcile_store({}, [{"lanes": {"windows-store"}}],
+                                   lambda _key: pytest.fail("retired Store archive read"))
+        assert capsys.readouterr().err == ""
     finally:
         close()

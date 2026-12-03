@@ -85,7 +85,6 @@ jobs:
       uv_lock: ${{ steps.gate-lanes.outputs.uv_lock }}
       npm_lock: ${{ steps.gate-lanes.outputs.npm_lock }}
       bootstrap: ${{ steps.gate-lanes.outputs.bootstrap }}
-      desktop_updater: ${{ steps.gate-lanes.outputs.desktop_updater }}
       rust: ${{ steps.gate-lanes.outputs.rust }}
       remote_backends: ${{ steps.gate-lanes.outputs.remote_backends }}
       catalog: ${{ steps.gate-lanes.outputs.catalog }}
@@ -141,8 +140,7 @@ jobs:
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
   # Skipped workflows (if condition is false) don't spin up runners.
   #
-  # The E2E suites (e2e, e2e-upgrade, both Desktop suites, and the two
-  # Windows journeys in tests-os) run ONLY on a release run (inputs.release)
+  # The E2E suites (e2e, e2e-upgrade and both Desktop suites) run ONLY on a release run (inputs.release)
   # or a manual dispatch; the detect gate forces their lanes off for pull
   # requests and pushes to main.
   # ─────────────────────────────────────────────────────────────────────
@@ -159,26 +157,14 @@ jobs:
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
       strict_acceptance: ${{ inputs.strict_acceptance || '' }}
 
-  # macOS + Windows lanes. The main `tests` lane above is Linux-only, and
-  # the OS-marked tests it collects are skipped there by design (see the
-  # `_OS_MARKS` comment in tests/conftest.py) — this is where they run.
-  # Gated on `python` and on each lane it consumes: desktop_updater is set by
-  # TypeScript-only changes too (the Electron marker / result readers), and with
-  # `python` alone those never reached the Windows hand-off tests below.
+  # Native macOS marked tests; Windows testing is disabled.
   tests-os:
     name: OS-specific tests
     needs: detect
-    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
+    if: needs.detect.outputs.python == 'true'
     uses: ./.github/workflows/tests-os.yml
     with:
       commit: ${{ inputs.commit }}
-      # The Windows lane spawns the real desktop-update hand-off script
-      # (tests/test_desktop_update_windows_*.py) only when that surface
-      # changed; unit-level platforms("windows") tests always run.
-      desktop_updater: ${{ needs.detect.outputs.desktop_updater == 'true' }}
-      e2e: ${{ needs.detect.outputs.e2e == 'true' }}
-      e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
-      strict_acceptance: ${{ inputs.strict_acceptance || '' }}
 
   lint:
     name: Python lints
@@ -237,7 +223,7 @@ jobs:
     needs: detect
     # The bootstrap-installer path: install.sh, the pin fragments it embeds,
     # and the version stamp it ships. The PowerShell installer's native tests
-    # are platforms("windows") pytest files and run in tests-os.
+    # are Windows-marked pytest files and no longer run in CI.
     if: needs.detect.outputs.bootstrap == 'true'
     uses: ./.github/workflows/bootstrap-installer.yml
     with:
@@ -280,8 +266,7 @@ jobs:
     # first run, "Update now" hand-off/relaunch, concurrent-update refusal.
     # Required when it runs: a PR that touches the Desktop update path (the
     # classifier's e2e_desktop_update lane) cannot merge on a red shard. Like
-    # the Linux e2e-upgrade shards and the Windows install + update journey
-    # (tests / tests-os, gated on e2e_upgrade), it is skipped — and the skip
+    # the Linux e2e-upgrade shards (tests, gated on e2e_upgrade), it is skipped — and the skip
     # counts as success — when the PR does not touch that path.
     if: needs.detect.outputs.e2e_desktop_update == 'true'
     uses: ./.github/workflows/e2e-desktop-update.yml

@@ -1,30 +1,8 @@
 name: Windows install + update E2E
 
-# PR-time native Windows install/update journey (tests/e2e/core/windows_update):
-# the real scripts/install.ps1 on a fresh fake user profile (git redirected to a local
-# bare clone, no git/python/uv on PATH), then the real `hermes update` HEAD -> NEXT,
-# a running gateway across that update, and a turn against the loopback provider.
-# Each file walks one journey (one install) and asserts several user-visible cells;
-# tracked bugs are message-gated xfails (tests/e2e/core/_pending_fixes.py).
-#
-# Called from tests-os.yml when a Python PR touches the install/update code
-# (the classifier's e2e_upgrade lane) and on every push to main. Pushes to
-# wine2e-install/** run it alone, for sabotage proofs and iteration without the
-# rest of CI.
+# Retired Windows diagnostic definition. Dispatch-only, with every job disabled.
 
 on:
-  workflow_call:
-    inputs:
-      commit:
-        description: Commit to test and build. Empty keeps the triggering commit.
-        type: string
-        default: ''
-      strict_acceptance:
-        description: >-
-          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
-        type: string
-        required: false
-        default: ''
   # An acceptance run of an integrated batch on its own: e.g.
   # `gh workflow run windows-install-update-e2e.yml --ref <branch> -f strict_acceptance=upd-txn`.
   workflow_dispatch:
@@ -35,9 +13,6 @@ on:
         type: string
         required: false
         default: ''
-  push:
-    branches: ['wine2e-install/**']
-
 permissions:
   contents: read
 
@@ -48,6 +23,8 @@ concurrency:
 
 jobs:
   plan:
+    # Windows tests are disabled, including manual dispatches.
+    if: ${{ false }}
     # One job per journey file. Every update and gateway lifetime on a runner takes the
     # harness's machine-wide gateway-phase lock (tests/e2e/core/windows_update/_machine.py), so
     # with all files on one runner the journeys queued for it: ~33 of the job's ~40 minutes
@@ -87,6 +64,8 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   install-update:
+    # Windows tests are disabled, including manual dispatches.
+    if: ${{ false }}
     name: Windows install.ps1 + hermes update E2E (${{ matrix.shard }})
     needs: plan
     # Measured over two dispatches each: the longest job (test_crash_cells.py) took 16.1-17.8 min

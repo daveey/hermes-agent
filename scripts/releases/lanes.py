@@ -26,8 +26,8 @@ class Lane:
 
 LANES = (
     Lane("docker", True, "build and publish the Docker image"),
-    Lane("windows", True, "signed Windows x64 + arm64 MSIX and the universal bundle (the update channel's package)"),
-    Lane("windows-store", True, "unsigned Microsoft Store bundle, submitted to Partner Center (needs no signing)"),
+    Lane("windows", False, "retired: Windows is no longer shipped"),
+    Lane("windows-store", False, "retired: no Microsoft Store submission"),
     Lane("macos-arm64", True, "macOS Apple Silicon DMG + ZIP"),
     Lane("termux", False, "Termux (Android aarch64) APT package"),
     Lane("linux", False, "diagnostic Linux x64 + arm64 AppImage builds (non-gating)"),
@@ -35,7 +35,7 @@ LANES = (
     Lane("nix", True, "Nix checks"),
     Lane("docker-tests", True, "tests of the Docker image before it is published"),
     Lane("pm-bundle", True, "PM bundle acceptance"),
-    Lane("windows-live", True, "Windows live venv E2E"),
+    Lane("windows-live", False, "retired: Windows tests are disabled"),
     Lane("install-e2e", True, "install and update E2E"),
     Lane("bootstrap-version", True, "bootstrap installer release identity check"),
     Lane("termux-checks", True, "Termux verification (runs only with termux)"),
@@ -53,23 +53,24 @@ DEFAULT = frozenset(lane.name for lane in LANES if lane.default)
 # Beyond that a canary differs from a stable release only in policy (POLICY_JOBS). CANARY is the
 # base a canary claim starts from; --only/--with/--without narrow or widen it exactly as they do
 # DEFAULT for a stable claim.
-CANARY = frozenset(NAMES) - {"upgrade"}
+RETIRED = frozenset({"windows", "windows-store", "windows-live"})
+CANARY = frozenset(NAMES) - {"upgrade", *RETIRED}
 # A commit build runs only the bundle and smoke lanes (no shared CI/Docker/Nix/E2E/Store/upgrade
 # suites). Those shared suites run reusable workflows on the default branch whose cache-save gates
 # assume trusted branch commits, and a commit build publishes to no channel, feed, GitHub release,
 # Docker tag or Store: its packages and builds page live only in its claim archive. COMMIT is the base a commit claim starts from (Termux stays opt-in via --with
 # termux, like DEFAULT); --only/--with/--without narrow or widen it within COMMIT_ALLOWED.
-COMMIT_ALLOWED = frozenset({"windows", "macos-arm64", "termux", "smoke"})
+COMMIT_ALLOWED = frozenset({"macos-arm64", "termux", "smoke"})
 COMMIT_REFUSED = frozenset(NAMES) - COMMIT_ALLOWED
 COMMIT = DEFAULT - COMMIT_REFUSED
 
-DESKTOP = ("windows", "macos-arm64")
+DESKTOP = ("macos-arm64",)
 WINDOWS = ("windows", "windows-store")
-BUNDLES = (*DESKTOP, "windows-store", "termux")
+BUNDLES = (*DESKTOP, "termux")
 # The protected desktop channel, the update feeds and the Termux index move only for a release that
-# built every desktop package the channel serves. A partial set still stages, verifies and (for
-# Windows) submits its packages, but leaves the channels on the previous release.
-CHANNEL_DESKTOP = ("windows", "macos-arm64")
+# built every desktop package the channel currently serves (macOS arm64).
+# Historical Windows lane names remain readable, but schedule no native jobs.
+CHANNEL_DESKTOP = DESKTOP
 DERIVED = ("bundles", "desktop-channel", "windows-build")
 
 # Each stable-release.yml job and the lanes that must all be on for it to run. A job named here
@@ -84,13 +85,9 @@ JOB_LANES: dict[str, frozenset[str]] = {name: frozenset(needs) for name, needs i
     "publish-docker": ("docker",),
     "pm-bundle": ("pm-bundle",),
     "termux-checks": ("termux-checks", "termux"),
-    "windows-live": ("windows-live",),
     "install-e2e": ("install-e2e",),
     "bootstrap-version": ("bootstrap-version",),
     "candidates-darwin-arm64": ("macos-arm64",),
-    "candidates-win32-arm64": ("windows-build",),
-    "candidates-win32-x64": ("windows-build",),
-    "candidates-win32-bundle": ("windows-build",),
     "candidates-termux": ("termux",),
     "candidates-linux-x64": ("linux",),
     "candidates-linux-arm64": ("linux",),
@@ -101,9 +98,7 @@ JOB_LANES: dict[str, frozenset[str]] = {name: frozenset(needs) for name, needs i
     # A commit build publishes only its claim archive's builds page, listing the bundles it built.
     "publish-commit": ("bundles",),
     "transitions-darwin-arm64": ("macos-arm64", "upgrade"),
-    "transitions-win32": ("windows", "upgrade"),
     "macos-packaged-arm64": ("macos-arm64", "upgrade"),
-    "windows-packaged": ("windows", "upgrade"),
 }.items()}
 
 # Diagnostic builds run in parallel on canaries (and when opted into) without entering
@@ -134,8 +129,8 @@ POLICY_BASE = {"stable": DEFAULT, "canary": CANARY, "commit": COMMIT}
 POLICY_REFUSED = {"stable": frozenset(), "canary": frozenset({"upgrade"}), "commit": COMMIT_REFUSED}
 
 # Candidate handoff group and manifest target, each with the lane that builds it.
-HANDOFF_LANE = {"win32-x64": "windows-build", "win32-arm64": "windows-build", "windows-universal": "windows-build",
-                "darwin-arm64": "macos-arm64", "termux": "termux"}
+HANDOFF_LANE = {"win32-x64": "windows-build", "win32-arm64": "windows-build",
+                "windows-universal": "windows-build", "darwin-arm64": "macos-arm64", "termux": "termux"}
 TARGET_LANE = {"windows/x64": "windows", "windows/arm64": "windows", "macos/arm64": "macos-arm64",
                "termux/aarch64": "termux"}
 LEFT_OUT = {
@@ -157,6 +152,9 @@ def select(*, only: Iterable[str] | None = None, with_: Iterable[str] = (),
     if added & removed:
         raise ValueError(f"--with and --without both name {', '.join(sorted(added & removed))}")
     lanes = frozenset((base | added) - removed)
+    retired = lanes & RETIRED
+    if retired:
+        raise ValueError(f"a {policy} claim cannot run retired release lanes: {', '.join(sorted(retired))}")
     require_allowed(lanes, policy)
     return lanes
 
@@ -223,7 +221,7 @@ def jobs_to_run(lanes: Iterable[str], policy: str = "stable") -> dict[str, bool]
 def handoffs(lanes: Iterable[str], names: Iterable[str]) -> tuple[str, ...]:
     """``names`` without the candidate handoff groups the lanes did not build."""
     on = effective(lanes)
-    return tuple(name for name in names if HANDOFF_LANE[name] in on)
+    return tuple(name for name in names if HANDOFF_LANE.get(name) in on)
 
 
 def targets(lanes: Iterable[str]) -> frozenset[str]:
@@ -239,7 +237,7 @@ def has_bundles(lanes: Iterable[str]) -> bool:
 def runs_smokes(lanes: Iterable[str]) -> bool:
     """A smoke result exists only for a built desktop package."""
     on = frozenset(lanes)
-    return "smoke" in on and bool(on & set(DESKTOP))
+    return "smoke" in on and "macos-arm64" in on
 
 
 def advances_desktop(lanes: Iterable[str]) -> bool:

@@ -13,7 +13,7 @@ from scripts.releases import lanes as lane_set, stable, waiver, workflow_jobs
 from scripts.releases.versioning import tag_record
 from tests.scripts.test_release_entrypoint import _claim, git, source as source  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
-LEG = "Install and update E2E / windows: installer-script -> hermes-update (v0.22.0 -> HEAD) / e2e"
+LEG = "Install and update E2E / macos: installer-script -> hermes-update (v0.22.0 -> HEAD) / install & update"
 GATE = "Install and update E2E / Source matrix gate"
 # The live-system guard refuses a child argv holding the word "update" (as the install-e2e
 # caller's name does), so the git-backed waive test waives a CI job instead.
@@ -88,7 +88,7 @@ def test_a_waiver_for_a_failed_test_job_makes_the_gate_pass_and_nothing_else(tmp
 def _source_legs(result: str) -> dict[str, str]:
     """One source leg per OS besides LEG, each concluded ``result``."""
     return {f"Install and update E2E / {os_name}: installer-script -> installer-script (v0.22.0 -> HEAD) / {job}": result
-            for os_name, job in (("linux", "install & update"), ("macos", "install & update"), ("windows", "e2e"))}
+            for os_name, job in (("linux", "install & update"), ("macos", "install & update"))}
 
 
 def test_waive_refuses_a_build_job_and_a_green_or_absent_job():
@@ -242,10 +242,10 @@ def test_only_an_executed_leg_is_waivable_and_its_lanes_gate_is_excused_only_alo
         "install-e2e": [LEG]}
     excused, notes = waiver.apply(needs, [_waiver()], RUN_ID, ran)
     assert excused["install-e2e"]["result"] == "success", notes
-    # The waived leg was the only Windows leg that ran: the gate's Windows coverage is gone.
-    lone = {**ran, **{name: "skipped" for name in _source_legs("") if "/ windows:" in name}}
+    # The waived leg was the only macOS leg that ran: the gate's macOS coverage is gone.
+    lone = {**ran, **{name: "skipped" for name in _source_legs("") if "/ macos:" in name}}
     excused, notes = waiver.apply(needs, [_waiver()], RUN_ID, lone)
-    assert excused["install-e2e"]["result"] == "failure" and "no windows source leg passed" in notes[0], notes
+    assert excused["install-e2e"]["result"] == "failure" and "no macos source leg passed" in notes[0], notes
 
 
 def test_a_waived_red_caller_needs_a_listed_red_it_names(tmp_path):
@@ -326,7 +326,7 @@ def test_planners_are_refused_and_reusable_workflow_legs_are_waivable():
         waiver.plan([{"name": name, "conclusion": result} for name, result in {**termux, detect: "failure"}.items()],
                     [detect])
     # A matrix caller: GitHub appends the matrix values, cut short past about a hundred characters.
-    signed = "Windows signed-package acceptance (x64, https://hermes-assets.nousresearch.com/releases/tag/rc.2-..."
+    signed = "macOS arm64 signed-package acceptance (arm64, https://hermes-assets.nousresearch.com/releases/tag/rc.2-..."
     bundle = f"{signed} / packaged bundle (open-app-update)"
     assert waiver.plan([{"name": bundle, "conclusion": "failure"}, {"name": f"{signed} / e2e", "conclusion": "skipped"}],
-                       [bundle]) == {"windows-packaged": [bundle]}
+                       [bundle]) == {"macos-packaged-arm64": [bundle]}

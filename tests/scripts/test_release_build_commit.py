@@ -126,7 +126,7 @@ def test_commit_build_cli_claims_only_the_resolved_remote_commit(fixture_repo):
     assert git(upstream, 'rev-parse', f'{tag}^{{commit}}') == tip
     record = claim_message(upstream, tag)
     assert record['commit'] == tip
-    assert record['lanes'] == ['macos-arm64', 'smoke', 'windows']
+    assert record['lanes'] == ['macos-arm64', 'smoke']
     dispatches = [call for call in calls if call[1:3] == ['workflow', 'run']]
     assert dispatches == [['gh', 'workflow', 'run', 'stable-release.yml', '--ref', 'main',
                            '--repo', 'fixture-owner/fixture-repo', '-f', f'tag={tag}']]

@@ -383,12 +383,7 @@ def test_claim_staging_reads_the_unreviewed_packages_without_the_r2_secrets(targ
 # recorder would trust, a metadata file or a package the recorder never reads (Store, another
 # arch, a second DMG, a stray blockmap, any of them hidden), a nested package, a blockmap whose
 # package isn't there, or a symlink in place of a package or the deb directory.
-_PLANTED = {"win32-x64": ("version-info-x64.json", "nested/HermesBundled-0.33.0-win-x64.msix",
-                          "Store-HermesBundled-0.33.0-win-x64.msix", "HermesBundled-0.33.0-win-arm64.msix",
-                          "<package symlink>"),
-            "win32-arm64": ("version-info-arm64.json", "metadata-windows-arm64.json",
-                            ".Other-0.33.0-win-arm64.msix"),
-            "darwin-arm64": ("metadata-macos-arm64.json", "nested/HermesBundled-0.33.0-mac-arm64.zip",
+_PLANTED = {"darwin-arm64": ("metadata-macos-arm64.json", "nested/HermesBundled-0.33.0-mac-arm64.zip",
                              "Other-0.33.0-mac-arm64.dmg", "HermesBundled-0.33.0-mac-x64.dmg", "evil.blockmap",
                              ".Other-0.33.0-mac-arm64.dmg", ".evil.blockmap",
                              "HermesBundled-0.33.0-mac-arm64.dmg.blockmap.blockmap",
@@ -437,8 +432,6 @@ def test_untrusted_commit_legs_disable_persisted_credentials_and_strip_write_sco
     legs = native_builds(jobs)
     t_legs = termux_builds(jobs)
     expected_perms = {
-        legs[("win32-x64", "commit")]: {"contents": "read", "id-token": "write"},
-        legs[("win32-arm64", "commit")]: {"contents": "read", "id-token": "write"},
         legs[("darwin-arm64", "commit")]: {"contents": "read"},
         t_legs["commit"]: {"contents": "read", "packages": "read"},
     }
@@ -604,18 +597,10 @@ def test_every_cache_save_step_skips_commit_and_channel_claims():
     assert save_steps >= 6
 
 
-def test_win32_assembly_cache_uses_exact_key_without_prefix_restore_keys():
-    jobs = _workflow("desktop-bundled-release.yml")["jobs"]
-    assembler = jobs[universal_assembler(jobs)]
-    assert assembler["cache-mode"] == "read"
-    restore = next(step for step in assembler["steps"]
-                   if step.get("name") == "Restore the bundle-assembly caches")
-    assert "win32-assembly-v1-" in restore["with"]["key"]
-    assert "restore-keys" not in restore["with"]
 
 
 def test_commit_policy_runs_bundles_and_smoke_only_and_never_touches_release_or_sandbox():
-    assert lane_set.COMMIT == frozenset({"windows", "macos-arm64", "smoke"})
+    assert lane_set.COMMIT == frozenset({"macos-arm64", "smoke"})
     refused = lane_set.POLICY_REFUSED["commit"]
     for forbidden in ("docker", "docker-tests", "ci", "nix", "pm-bundle", "install-e2e",
                       "termux-checks", "windows-live", "upgrade", "windows-store", "linux",
@@ -626,11 +611,10 @@ def test_commit_policy_runs_bundles_and_smoke_only_and_never_touches_release_or_
 
     # --with termux is allowed (runs read-only termux-deb-commit, never termux-checks).
     with_termux = lane_set.select(with_=["termux"], policy="commit")
-    assert with_termux == frozenset({"windows", "macos-arm64", "smoke", "termux"})
+    assert with_termux == frozenset({"macos-arm64", "smoke", "termux"})
     runs = lane_set.jobs_to_run(with_termux, "commit")
     assert {job for job, active in runs.items() if active} == {
-        "candidates-darwin-arm64", "candidates-win32-arm64", "candidates-win32-x64",
-        "candidates-win32-bundle", "candidates-termux", "candidate-manifest", "publish-commit",
+        "candidates-darwin-arm64", "candidates-termux", "candidate-manifest", "publish-commit",
     }
 
     # Commit concurrency isolates per claim tag; stable/sandbox/reconciler ignore Commit release runs.
@@ -656,9 +640,7 @@ def test_commit_policy_runs_bundles_and_smoke_only_and_never_touches_release_or_
 
     # Desktop store submission never runs on commit claims, and post-build receipt tag step is retired.
     desktop = _workflow("desktop-bundled-release.yml")["jobs"]
-    store_if = desktop["stable-store"]["if"]
-    assert not gate(store_if, {"release-phase": "publish", "skip-store": False, "tag": COMMIT_TAG},
-                    {"validate": {"result": "success"}})
+    assert "stable-store" not in desktop
     assert not any("commit_build receipt" in step.get("run", "")
                    for step in desktop["commit-builds-summary"]["steps"])
     assert desktop["stage-receipt-darwin-arm64"]["cache-mode"] == "read"

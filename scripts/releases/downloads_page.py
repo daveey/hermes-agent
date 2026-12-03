@@ -46,7 +46,7 @@ _ROW_ORDER = [("mac", "arm64"), ("win", "x64"), ("win", "arm64"),
 _SMOKE_SCOPE = (
     "Download availability is independent of smoke status. Each result covers all native legs "
     "in that format group. Diagnostic Linux AppImage install/chat smokes run independently of "
-    "the required table below; unsigned Store envelopes are not install-smoked. "
+    "the required table below. "
     "No-upload dry tags have no download handoff and are not smoke-qualified."
 )
 

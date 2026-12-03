@@ -12,9 +12,6 @@ name: Windows Desktop attach E2E
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['wine2e-desktop/**']
-
 permissions:
   contents: read
 
@@ -24,6 +21,8 @@ concurrency:
 
 jobs:
   attach:
+    # Windows tests are disabled, including manual dispatches.
+    if: ${{ false }}
     name: Desktop attach to a running local gateway (Windows)
     runs-on: blacksmith-32vcpu-windows-2025
     timeout-minutes: 60

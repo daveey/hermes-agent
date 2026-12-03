@@ -106,7 +106,7 @@ def test_lanes_select_starts_each_policy_from_its_own_base():
     assert lane_set.select(policy="canary") == lane_set.CANARY
     assert lane_set.select() == lane_set.DEFAULT
     assert lane_set.select(policy="canary", without=["termux"]) == lane_set.CANARY - {"termux"}
-    assert lane_set.select(policy="canary", only=["windows", "smoke"]) == {"windows", "smoke"}
+    assert lane_set.select(policy="canary", only=["macos-arm64", "smoke"]) == {"macos-arm64", "smoke"}
     with pytest.raises(ValueError, match="cannot run upgrade"):
         lane_set.select(policy="canary", with_=["upgrade"])
     with pytest.raises(ValueError, match="unknown release policy"):
@@ -116,8 +116,8 @@ def test_lanes_select_starts_each_policy_from_its_own_base():
 def test_a_canary_without_the_full_desktop_set_builds_and_tests_but_publishes_nothing():
     # A canary only advances channels, so a claim without a package the channel serves still
     # builds, smokes and runs its suites, and leaves every canary head where it is.
-    for lanes in (lane_set.select(policy="canary", without=["windows"]),
-                  lane_set.select(policy="canary", only=["macos-arm64", "smoke", "ci"])):
+    for lanes in (lane_set.select(policy="canary", without=["macos-arm64"]),
+                  lane_set.select(policy="canary", only=["termux", "smoke", "ci"])):
         jobs = lane_set.jobs_to_run(lanes, "canary")
         assert jobs["candidate-manifest"] and not jobs["publish-canary"]
         assert stable.gate_expectations(["publish-canary"], lanes, "canary") == {"publish-canary": "skipped"}
@@ -153,7 +153,7 @@ def test_canary_admission_needs_its_prerelease_and_emits_the_canary_policy(tmp_p
     assert jobs["candidates-linux-x64"] and jobs["candidates-linux-arm64"]
     # Old stable -> this commit runs unbundled (install-e2e); no signed-package upgrade arm runs.
     assert jobs["install-e2e"]
-    assert not any(jobs[job] for job in ("transitions-win32", "windows-packaged", "macos-packaged-arm64"))
+    assert not any(jobs[job] for job in ("macos-packaged-arm64",))
     assert "## Canary candidate" in summary.read_text(encoding="utf-8")
     # A canary owns a prerelease; a non-prerelease would be stable's draft.
     monkeypatch.setattr(stable, "output", lambda _argv: json.dumps({**release, "isPrerelease": False}))
@@ -202,16 +202,10 @@ def test_canary_candidates_carry_the_canary_package_versions():
     assert channel_releases.canary_windows_version(CANARY) == "26.1021.6.4100"
     manifest = canary_candidates()
     rows = stable.validate_candidates(manifest, CANARY, COMMIT, BASE, stable.canary_epoch(CANARY), archive=CANARY)
-    assert set(rows) == set(lane_set.TARGET_LANE)
+    assert set(rows) == lane_set.targets(lane_set.CANARY)
     stable.require_targets_match_claim(manifest, lane_set.CANARY)
     stable.require_smokes_match_claim(manifest, lane_set.CANARY)
     # A canary stamped with stable's quad, or a Termux package without its ~canary version, is refused.
-    wrong = copy.deepcopy(manifest)
-    for row in wrong["packages"]:
-        if row["platform"] == "windows":
-            row["version"] = row["executableVersion"] = stable.stable_windows_version(wrong["releaseEpoch"])
-    with pytest.raises(ValueError, match="Windows candidate version"):
-        stable.validate_candidates(wrong, CANARY, COMMIT, BASE, archive=CANARY)
     plain = copy.deepcopy(manifest)
     plain["packages"][-1]["version"] = f"{VERSION}-1"
     with pytest.raises(ValueError, match="Termux"):
@@ -301,11 +295,9 @@ def test_canary_promotion_writes_only_canary_feeds(tmp_path, monkeypatch):
     assert release_artifacts.release_channel(CANARY) == "canary"
     assert release_artifacts.release_channel("v1.2.3") == "stable"
     assert finalized == [{"tag": CANARY, "dir": tmp_path, "archive": CANARY, "verify_bytes": False}]
-    # The canary feed keeps its accepted bundle beside it; the descriptor is read back, not re-uploaded.
-    assert materialized[1]["only"] == {"arm64.msixbundle"}
-    assert appinstallers[0]["tag"] == CANARY and appinstallers[0]["version"] == "26.1021.6.4100"
-    assert pointers == [("releases/win32/canary/canary.appinstaller", False),
-                        ("releases/termux/canary/dists/hermes-canary/InRelease", True)]
+    assert len(materialized) == 1 and materialized[0]["metadata_only"] is True
+    assert not appinstallers
+    assert pointers == [("releases/termux/canary/dists/hermes-canary/InRelease", True)]
     assert not any("stable" in key for key, _upload in pointers)
 
 

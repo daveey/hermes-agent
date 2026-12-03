@@ -119,12 +119,6 @@ def render_pending(run_url: str) -> str:
 
 # A row needs a unique receipt-listed artifact and its uploaded object.
 _COMMIT_EXPECTED = [
-    ("Windows x64 (MSIX)", "win32-x64",
-     r"^HermesBundled-[^-]+-win-x64\.msix$"),
-    ("Windows ARM64 (MSIX)", "win32-arm64",
-     r"^HermesBundled-[^-]+-win-arm64\.msix$"),
-    ("Windows universal bundle (MSIXBUNDLE)", "windows-universal",
-     r"^HermesBundled-[^-]+-win\.msixbundle$"),
     ("macOS Apple Silicon (DMG)", "darwin-arm64",
      r"^HermesBundled-[^-]+-mac-arm64\.dmg$"),
     ("macOS Apple Silicon (ZIP)", "darwin-arm64",
@@ -138,9 +132,8 @@ _COMMIT_DISABLED = ["Linux x64 (AppImage)", "Linux ARM64 (AppImage)"]
 
 COMMIT_RECEIPT_NAMES = sorted({leg for _label, leg, _pattern in _COMMIT_EXPECTED})
 _COMMIT_JOBS = {
-    "win32-x64": "build-win32-x64", "win32-arm64": "build-win32-arm64",
     "darwin-arm64": "build-darwin-arm64",
-    "windows-universal": "assemble-win32-bundle", "termux": "termux-deb",
+    "termux": "termux-deb",
 }
 
 

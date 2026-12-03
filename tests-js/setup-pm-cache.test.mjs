@@ -98,7 +98,7 @@ const payloadEvents = {
 
 it('finds a release and a commit leg for every native target, a release leg per Linux target, and the payload producer', () => {
   const legs = desktopLegs.map(([, job]) => `${targetOf(job)}:${job['cache-mode']}`).sort()
-  const targets = ['darwin-arm64', 'win32-arm64', 'win32-x64']
+  const targets = ['darwin-arm64']
   // Linux builds only on tag builds, so it has no read-only commit leg.
   expect(legs).toEqual([...targets.flatMap(target => [`${target}:read`, `${target}:write`]),
     'linux-arm64:write', 'linux-x64:write'].sort())

@@ -421,8 +421,7 @@ published release with a Termux R2 handoff. Explicit non-publishing desktop buil
 retain no downloadable job artifacts.
 
 The desktop workflow takes a `jobs` input with the groups `darwin-arm64`,
-`win32-arm64`, `win32-x64`, `win32-bundle`, `linux-x64`, `linux-arm64`, and
-`termux`. Stable calls it once per group whose lane the claim selects (leaving
+`linux-x64`, `linux-arm64`, and `termux`. Stable calls it once per group whose lane the claim selects (leaving
 out `termux`, `linux`, and any other disabled lane). The `linux` lane runs
 `candidates-linux-x64` and `candidates-linux-arm64` strictly outside
 `candidate-manifest` and `acceptance`: on canaries `publish-linux-updater`
@@ -431,20 +430,17 @@ publishes `releases/linux/canary/canary-linux{,-arm64}.yml` one-way after
 stable claims `stage-linux-evidence` records `releases/tag/<archive>/linux-evidence.json`
 under the same condition, and `scripts/releases/sequencer.py` reconciles
 `releases/linux/stable/` from it only after publication succeeds (a release with
-no evidence receipt leaves the stable feeds unchanged). The Mac arch and the Windows bundle
-stage a receipt, and each install arm starts from its own receipt as soon as
+no evidence receipt leaves the stable feeds unchanged). The Mac arch
+stages a receipt, and its install arm starts from that receipt as soon as
 its own bytes are staged. `acceptance` is the one join that blocks publication.
 
 Every gate and every candidate starts straight after `admit`. CI is a gate that
 `acceptance` requires, not a lock the signed builds wait behind, so a slow gate
 cannot delay a bundle; the price is that a broken `main` still pays for signed
 candidates that `acceptance` then refuses.
-The `smoke-win32-universal` job is gone; the per-arch MSIX smokes cover each
-arch, and the Windows install arms install the `.msixbundle` on both arches.
-Stable runs those two MSIX smokes in its `win32-bundle` call, beside assembly,
-not in the per-arch calls: assembly starts as soon as both arches are built
-instead of waiting for the slower arch's smoke, and the bundle call (so
-`candidate-manifest`) still fails when either smoke fails.
+Windows builds, tests, bundle assembly and Store submission are retired.
+Historical Windows claims and artifact receipts remain readable, but new claims
+cannot select Windows lanes and publication never submits held Store drafts.
 
 ## Tag namespaces and receipts
 

@@ -28,7 +28,7 @@ workflow wins. Fix this file in the same PR.
 ```
 pull_request / push main
  ├─ ci.yaml  (CI)  ── detect ──┬─ tests.yml ─────────────── (e2e jobs: release/dispatch only)
- │                             ├─ tests-os.yml ──────────── windows-install-update-e2e.yml
+ │                             ├─ tests-os.yml (macOS only)
  │                             ├─ lint.yml, js-tests.yml, rust-tests.yml, catalog-tests.yml
  │                             ├─ remote-backends.yml, bootstrap-installer.yml, docs-site-checks.yml
  │                             ├─ e2e-desktop-core.yml, e2e-desktop-update.yml (release/dispatch only)
@@ -38,7 +38,7 @@ pull_request / push main
  │                                                   (+ the CI timing report steps)
  ├─ docker.yml   (own run; build/test, push :main on main)
  ├─ nix.yml      (own run; nix flake check)
- └─ path-filtered: pm-bundle, termux-verify, plugin-catalog-ci, sandbox-image, windows-bundle-sdk
+ └─ path-filtered: pm-bundle, termux-verify, plugin-catalog-ci, sandbox-image
 
 workflow_run CI started  → ci-review-comment.yml (live PR comment)
 PR labeled run-e2e       → label-rerun.yml (reruns CI, Docker, Nix)
@@ -49,9 +49,9 @@ schedule daily 06:41 UTC → canary-release.yml → (release.py dispatches) stab
 release.py release       → stable-release.yml ─┬─ ci.yaml (release: true, strict gate)
  (pushes rc.N-vX.Y.Z,                          ├─ docker.yml (release-phase test → publish)
   dispatches on main)                          ├─ nix.yml, pm-bundle.yml, termux-verify.yml
-                                               ├─ windows-venv-e2e.yml, install-e2e.yml
+                                               ├─ install-e2e.yml
                                                ├─ desktop-bundled-release.yml (candidate / publish)
-                                               └─ install-e2e-{windows,macos}-run.yml (signed upgrade)
+                                               └─ install-e2e-macos-run.yml (signed upgrade)
 Stable Release completed (failed) → stable-release-publication.yml (rerun failed jobs / publish)
 ```
 
@@ -64,8 +64,8 @@ Stable Release completed (failed) → stable-release-publication.yml (rerun fail
 | Kind | What starts it | Files |
 |---|---|---|
 | Entry point | `pull_request`, `push`, `schedule`, `workflow_run`, `workflow_dispatch`, `release` | `ci.yaml`, `docker.yml`, `nix.yml`, `canary-release.yml`, `stable-release.yml`, and the others under the headings below |
-| Reusable only | Another workflow's `uses: ./.github/workflows/<file>` | Most `ci.yaml` children (`tests.yml`, `lint.yml`, …), `desktop-bundle-smoke.yml` (also dispatchable), `install-e2e-run.yml`, `install-e2e-{windows,macos}-run.yml` |
-| Both | Its own triggers **and** a caller | `nix.yml`, `docker.yml`, `pm-bundle.yml`, `termux-verify.yml`, `windows-venv-e2e.yml`, `windows-install-update-e2e.yml`, `install-e2e.yml`, `desktop-bundled-release.yml`, `ci.yaml`, `archive-inputs.yml` |
+| Reusable only | Another workflow's `uses: ./.github/workflows/<file>` | Most `ci.yaml` children (`tests.yml`, `lint.yml`, …), `desktop-bundle-smoke.yml` (also dispatchable), `install-e2e-run.yml`, `install-e2e-macos-run.yml` |
+| Both | Its own triggers **and** a caller | `nix.yml`, `docker.yml`, `pm-bundle.yml`, `termux-verify.yml`, `install-e2e.yml`, `desktop-bundled-release.yml`, `ci.yaml`, `archive-inputs.yml` |
 
 A reusable workflow does not show up as its own run in the Actions tab. Its
 jobs appear inside the caller's run, under the caller's job name (for example
@@ -153,8 +153,8 @@ starts no `workflow_run` workflow when it completes. This is why:
 CI jobs measured when right-sizing, a halving of the cores was kept only where the job got
 less than 15% slower (a second halving, 16 → 8, was tried only for jobs under 10% at the
 first); `catalog-tests` and `docs-site-checks` moved anyway (each added under a minute).
-The only GitHub-hosted
-label is `windows-latest-32-arm-core`: Blacksmith has no Windows arm64 runners.
+Windows is no longer built, tested or shipped. No trigger allocates an enabled
+Windows job, including release builds, Microsoft Store submission and manual diagnostics.
 No workflow runs on Intel macOS. Jobs that only run `docker buildx imagetools`
 (manifest lists, alias promotion) set up buildx with `docker/setup-buildx-action`
 and `driver: docker`, never `useblacksmith/setup-docker-builder`: its no-`cache-key`
@@ -228,9 +228,7 @@ of every suite that reads it.
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
 | ↳ `e2e-upgrade-plan`, `e2e-upgrade (shard)` | | `e2e_upgrade` lane (release or dispatch) | every PR and every push |
 | OS-specific tests | `tests-os.yml` | `python` or `desktop_updater` or `e2e` or `e2e_upgrade` | none of those |
-| ↳ macOS (2 slices), Windows x64, Windows arm64 (2 slices) | | always inside `tests-os.yml`; the real Windows hand-off tests only with `desktop_updater` | |
-| ↳ Windows install + update E2E: `Plan Windows install + update journeys`, then one job per journey file | `windows-install-update-e2e.yml` | `e2e_upgrade` (release or dispatch) | PRs and pushes |
-| ↳ Windows E2E (real processes) | | `e2e` (release or dispatch) | PRs and pushes |
+| ↳ macOS (2 slices) | | always inside `tests-os.yml` | |
 | Python lints | `lint.yml` (one job) | `python` or `frontend`; the job itself skips a frontend-only push | neither |
 | ↳ Windows footguns + sibling guards, `ruff check .` (steps) | | `python` | frontend-only |
 | ↳ code health ratchet (step) | | PR (Python and TS) | push / dispatch / release |
@@ -339,11 +337,11 @@ branch protection.
 |---|---|---|---|
 | `docker.yml`, **Docker Build, Test, and Publish** | `pull_request`, `push: main`, `workflow_call` (stable) | **PR:** `mode` (phase + classification, one job) → `build` only when the `docker` slow lane is on (Docker meta, dependency manifests, `pm/`, `tests/docker/`, webapp build recipe, or the `run-e2e` label). Builds slim+desktop × amd64+arm64 and runs the docker integration tests. Never pushes. **Push to `main` on the upstream repo:** always builds, then `publish` (env `container-publish`) and `merge` push `:main` / `:main-desktop` only (never `:latest`). **Stable `release-phase: test`:** builds the claim commit, tests it (unless the claim has no `docker-tests` lane), and archives the exact image. **`release-phase: publish`:** pushes the archived bytes under the attempt ref and returns the manifest digest. No `release: published` trigger, on purpose. | none (`gh run rerun`) |
 | `nix.yml`, **Nix flake check** | `pull_request`, `push: main`, `workflow_call` | `flake-check` runs when the `nix` lane is on (`nix/`, `flake.*`, dependency/npm manifests, `.github/`, `run-e2e` label). Every push to `main` turns it on. `release: true` forces it. | none |
-| `pm-bundle.yml`, **PM Bundle** | `pull_request` on `pm/**` (not `*.md`), `scripts/bundles/**`, the Windows build deps, `uv.lock`, `pyproject.toml`, itself; `workflow_dispatch`; `workflow_call` (stable) | Stages and smoke-tests `hermes pm bundle` on linux-x64, linux-arm64, darwin-arm64, win32-x64, win32-arm64. There is no Intel macOS leg. | `gh workflow run pm-bundle.yml [-f ref=<sha>]` |
+| `pm-bundle.yml`, **PM Bundle** | `pull_request` on `pm/**` (not `*.md`), `scripts/bundles/**`, the Windows build deps, `uv.lock`, `pyproject.toml`, itself; `workflow_dispatch`; `workflow_call` (stable) | Stages and smoke-tests `hermes pm bundle` on linux-x64, linux-arm64, darwin-arm64. There is no Intel macOS leg. | `gh workflow run pm-bundle.yml [-f ref=<sha>]` |
 | `termux-verify.yml`, **Termux verification** | `push: main` / `pull_request` on `scripts/termux/**`, `pm/**` (not `*.md`), `tests/scripts/test_termux*`, itself; `workflow_dispatch`; `workflow_call` (stable) | `contracts` and `tui` always run. `r2-provisioned` is skipped on PRs. `native-runtime` (arm64) runs only when R2 secrets exist or `release: true`. A release run fails loudly without R2. | `gh workflow run termux-verify.yml` |
 | `plugin-catalog-ci.yml`, **Plugin Catalog CI** | `pull_request` on `plugin-catalog/**` | `structural` (schema) and `pinned-source-validate` (the pinned SHA is reachable and the plugin passes `hermes plugins validate`; inner steps skip when no entry file changed). | none |
 | `sandbox-image.yml`, **Sandbox desktop image** | `pull_request` on its Dockerfile and smoke script; `workflow_run` of a successful Stable Release; weekly `schedule`; `workflow_dispatch` (`publish`) | `build`+smoke on the upstream repo only. `publish`/`merge` (push `nousresearch/hermes-sandbox:desktop`, plus `:v<version>-desktop` after a stable release) on those three, a dispatch only with `publish=true`; publishing builds skip the layer cache to pick up base and apt fixes. The weekly run rolls `:desktop` from main's Dockerfile, so a Dockerfile change reaches users within a week. Never on `main` pushes. | `gh workflow run sandbox-image.yml -f publish=true` |
-| `windows-bundle-sdk.yml`, **Windows bundle SDK** | `pull_request` on the Windows bundle and signing scripts plus their tests; `workflow_dispatch` | Runs the real Windows SDK downloader on cold Windows runners. | `gh workflow run windows-bundle-sdk.yml --ref <branch>` |
+| `windows-bundle-sdk.yml`, **Windows bundle SDK** | `workflow_dispatch` (inert) | dispatch (all jobs disabled) | none |
 
 ---
 
@@ -389,7 +387,7 @@ There are three release paths, and none of them starts from a tag push:
 | Entry | `canary-release.yml` (daily cron or dispatch) → dispatches `stable-release.yml` | `python scripts/release.py release …` → dispatches `stable-release.yml` | `python scripts/release.py --build-commit REV [--channel NAME] --publish` → dispatches `desktop-bundled-release.yml` |
 | Identity | `canary.<UTC>-v<stable>` claim tag, separate `hermes-canary` app | `rc.<N>-vX.Y.Z` attempt ref, then a `vX.Y.Z` receipt at publish | commit: `hermes-<sha7>` app; channel: `Hermes NAME` or stable branding |
 | Tests | full Stable Release lanes except signed-package `upgrade` (plus diagnostic Linux); scheduled runs report red suites without blocking publication, tracked by `stable-release.yml` (`track-canary-red`) | full CI (strict) + Docker + Nix + PM bundle + install/update E2E + signed upgrade acceptance, per the claim's lanes | native smokes |
-| Publishes | canary feeds, canary Docker aliases (`:canary`, `:canary-desktop`), canary GitHub prerelease | Docker versioned tag → `stable`/`latest`, R2 stable feeds, App Installer, Store, APT, GitHub release | commit/channel pages under R2; never a feed or Store |
+| Publishes | canary feeds, canary Docker aliases (`:canary`, `:canary-desktop`), canary GitHub prerelease | Docker versioned tag → `stable`/`latest`, R2 stable feeds, APT, GitHub release | commit/channel pages under R2; never a feed or Store |
 
 Long-form reference: `website/docs/developer-guide/stable-releases.md`.
 
@@ -419,8 +417,8 @@ Long-form reference: `website/docs/developer-guide/stable-releases.md`.
 - **Runs:** `workflow_dispatch` only (`commit`: a full SHA; empty tests the
   dispatched ref). Daily canaries run these suites inside **Stable Release**
   instead, where `track-canary-red` updates the `install-e2e-red` tracker.
-- **Flow:** the same three calls `stable-release.yml` makes for its `ci`,
-  `install-e2e` and `windows-live` lanes, with the same inputs, permissions
+- **Flow:** the same two calls `stable-release.yml` makes for its `ci`
+  and `install-e2e` lanes, with the same inputs, permissions
   and secrets (none), on the dispatched commit.
 - **Effect:** reporting only; nothing is published.
 - **Manual:** `gh workflow run canary-e2e.yml -f commit=<sha>`.
@@ -437,7 +435,7 @@ Long-form reference: `website/docs/developer-guide/stable-releases.md`.
 
   ```sh
   python scripts/release.py release --commit "$(git rev-parse origin/main)" --bump patch --remote origin
-  python scripts/release.py release … --only windows,docker      # lane subset
+  python scripts/release.py release … --only macos-arm64,docker      # lane subset
   python scripts/release.py release … --with termux --without install-e2e
   python scripts/release.py publish --version X.Y.Z --remote origin
   python scripts/release.py abandon --version X.Y.Z --remote origin
@@ -461,12 +459,12 @@ Long-form reference: `website/docs/developer-guide/stable-releases.md`.
   | `nix` (on) | `nix` → `nix.yml` with `release: true` |
   | `pm-bundle` (on) | `pm-bundle` |
   | `termux` (off), `termux-checks` (on, only with `termux`) | `candidates-termux`, `termux-checks` |
-  | `windows-live` (on) | `windows-live` → `windows-venv-e2e.yml` |
+  | `windows-live` (retired, off) | accepted for old claim compatibility; starts no jobs |
   | `install-e2e` (on) | `install-e2e` → `install-e2e.yml` (route `all`) |
-  | `windows` (on), `windows-store` (on) | `candidates-win32-{x64,arm64,bundle}`, Store submission |
+  | `windows`, `windows-store` (retired, off) | old claim names only; no builds, receipts or Store submission |
   | `macos-arm64` (on) | `candidates-darwin-arm64` |
-  | `smoke` (on) | native smokes inside the candidate calls |
-  | `upgrade` (on) | `transitions-*` and `windows-packaged` / `macos-packaged-*` (signed OLD→NEW). Also skipped when no published baseline exists. |
+  | `smoke` (on) | macOS native smokes inside the candidate calls |
+  | `upgrade` (on) | `transitions-darwin-*` and `macos-packaged-*` (signed OLD→NEW). Also skipped when no published baseline exists. |
   | `bootstrap-version` (on) | `bootstrap-version` |
 
 - **Order:** every gate and candidate starts right after `admit`. CI does not
@@ -493,7 +491,7 @@ Long-form reference: `website/docs/developer-guide/stable-releases.md`.
 ### Desktop bundles: `desktop-bundled-release.yml`
 
 **Desktop Bundled Release.** This is the native build, sign, stage and publish
-pipeline for darwin-arm64, win32-x64/arm64 (+ universal bundle and Store
+pipeline for darwin-arm64 (signed macOS
 bundle), and Termux. There is no Intel macOS (darwin-x64) build. The
 linux-x64/arm64 groups build AppImages on tag builds only, as **diagnostic**
 jobs: they stage to the tag archive and gate nothing
@@ -503,9 +501,9 @@ the diagnostic smoke and `publish-canary` succeeded; its failure blocks nothing.
 
 | Mode | How it starts | Key inputs | Publishes |
 |---|---|---|---|
-| Canary tag | dispatched by `release.py --canary` from `canary-release.yml` | `tag=v…+canary.…`, `upload_release=true` | canary Windows/macOS feeds, Termux .deb, builds table, canary release |
-| Stable candidate | `workflow_call` from `stable-release.yml` | `release-phase=candidate`, `jobs=<one group>`, `skip-tests` / `skip-signed` / `skip-store` / `windows-smokes-with-bundle` from lanes | stages to `releases/tag/<attempt>/` only, plus receipts |
-| Stable publish | `workflow_call` (`publish-bundles`) | `release-phase=publish`, `manifest-sha256` | verifies candidate files; `stable-store` submits the Store bundle |
+| Canary tag | dispatched by `release.py --canary` from `canary-release.yml` | `tag=v…+canary.…`, `upload_release=true` | canary macOS feeds, Termux .deb, builds table, canary release |
+| Stable candidate | `workflow_call` from `stable-release.yml` | `release-phase=candidate`, `jobs=<one group>`, `skip-tests` from lanes | stages to `releases/tag/<attempt>/` only, plus receipts |
+| Stable publish | `workflow_call` (`publish-bundles`) | `release-phase=publish`, `manifest-sha256` | verifies candidate files; no Store submission |
 | Commit build | `release.py --build-commit SHA --publish` (default branch, maintainer) | `build_commit=<40-hex>`, `bundle_env` | `releases/commit/<sha>/` page; no feeds |
 | Preview channel | `release.py --channel NAME --build-commit … --publish` | `channel`, `branding` | channel head CAS after every smoke passes |
 | Disposable namespace (tests) | manual dispatch | `disposable_channel`, `build_commit`, `disposable_receivers` | allocation only, no native build |
@@ -526,7 +524,7 @@ Re-smoke an already staged artifact without rebuilding:
 
 ```sh
 gh workflow run desktop-bundle-smoke.yml --ref <test-branch> \
-  -f platform=win32 -f arch=x64 -f format=msix -f sha=<built commit> \
+  -f platform=darwin -f arch=arm64 -f format=dmg -f sha=<built commit> \
   -f commit-build=true -f public-base=https://hermes-assets.nousresearch.com/
 ```
 
@@ -534,15 +532,14 @@ gh workflow run desktop-bundle-smoke.yml --ref <test-branch> \
 
 | Workflow | Triggers | Notes |
 |---|---|---|
-| `install-e2e.yml`, **Install & Update E2E** | `workflow_dispatch`; `workflow_call` from Stable Release and manual Canary E2E (`route=all`) | "Can a user on a released version get to this commit?" `pick-releases` samples release tags (newest, oldest, spread; `tag-count` or `install-ref`). `generate-matrix` expands `scripts/sandbox/generate-e2e-matrix.mjs` into linux/windows/macos legs. The bundled legs need `windows-bundle-manifest` / `macos-bundle-manifest` and a matching `route`. **Never runs on PRs or pushes**; daily through Stable Release canary runs. |
+| `install-e2e.yml`, **Install & Update E2E** | `workflow_dispatch`; `workflow_call` from Stable Release and manual Canary E2E (`route=all`) | "Can a user on a released version get to this commit?" `pick-releases` samples release tags (newest, oldest, spread; `tag-count` or `install-ref`). `generate-matrix` expands `scripts/sandbox/generate-e2e-matrix.mjs` into linux/macos legs. The bundled legs need `macos-bundle-manifest` and a matching `route`. **Never runs on PRs or pushes**; daily through Stable Release canary runs. |
 | `install-e2e-run.yml` | `workflow_call` | Linux/OS-agnostic leg: real `curl \| bash` install, then update. Unsupported method pairs skip (grey). |
-| `install-e2e-windows-run.yml` | `workflow_call` | Windows leg (Hermes-Setup.exe via AutoHotkey, `install.ps1`, app "Update now" under Playwright). Packaged-bundle arm only with `install-method=packaged-app`. Also called by stable for signed acceptance. |
 | `install-e2e-macos-run.yml` | `workflow_call` | macOS leg (script installs, Hermes-Setup.dmg, packaged-bundle arm). Also called by stable. |
 | `install-e2e-red.yml`, **Canary E2E red tracker** | `workflow_dispatch` (`run-id`, `dry-run` default true) | Manual preview or replay of `tests/install/e2e-assets/red-tracker.mjs`. Automatic tracking runs inside `stable-release.yml` (`track-canary-red`) after every `Canary release` run (skipping stable/cancelled runs and non-gating diagnostic builds): a red run opens or rewrites `install-e2e-red`, a green run closes it. |
 
 ```sh
 gh workflow run install-e2e.yml --ref main -f route=all
-gh workflow run install-e2e.yml --ref main -f route=windows-desktop -f install-ref=v0.21.5
+gh workflow run install-e2e.yml --ref main -f route=macos-desktop -f install-ref=v0.21.5
 gh workflow run install-e2e-red.yml -f run-id=<id> -f dry-run=false
 ```
 
@@ -559,18 +556,18 @@ gh workflow run install-e2e-red.yml -f run-id=<id> -f dry-run=false
 
 ## Manual-only and iteration-branch workflows
 
-These let you iterate on Windows behaviour without the rest of CI. Push to a
-matching branch, or dispatch:
+Windows test workflows (`windows-bundle-sdk.yml`, `windows-venv-e2e.yml`,
+`windows-install-update-e2e.yml`, `windows-desktop-attach-e2e.yml`) are retired.
+Their definitions remain dispatch-only for historical diagnostics, but every job
+is explicitly disabled, including on dispatch. Iteration-branch pushes do not run
+Windows tests. The reusable Windows install/update workflow is deleted.
 
-| Workflow | Branch pattern | Dispatch | Other callers |
-|---|---|---|---|
-| `windows-venv-e2e.yml`, venv-holder live E2E | `wine2e/**` | no | stable (`windows-live` lane), Canary E2E |
-| `windows-install-update-e2e.yml`, install.ps1 + `hermes update` | `wine2e-install/**` | yes (`strict_acceptance`) | `tests-os.yml` (`e2e_upgrade` lane) |
-| `windows-desktop-attach-e2e.yml`, Desktop attach to a running gateway | `wine2e-desktop/**` | yes | none |
-
-```sh
-gh workflow run windows-install-update-e2e.yml --ref <branch> -f strict_acceptance=upd-txn
-```
+`tests-os.yml` retains both required macOS slices. Windows-marked pytest tests
+remain in source and skip on Linux/macOS; CI does not emulate Windows to run them.
+PM Bundle selects Linux/macOS on every trigger. Windows release builders, universal
+bundle assembly, bootstrap-installer builds and Microsoft Store submission have been
+removed. Stable, canary, channel and commit plans require no Windows jobs or receipts.
+Historical Windows application source remains in the repository.
 
 ---
 
@@ -600,7 +597,6 @@ gh workflow run windows-install-update-e2e.yml --ref <branch> -f strict_acceptan
 | `install-e2e-macos-run.yml` | install-e2e macos leg | R | install-e2e, stable |
 | `install-e2e-red.yml` | Canary E2E red tracker | dispatch | none |
 | `install-e2e-run.yml` | Install & Update E2E (reusable) | R | install-e2e, macos leg |
-| `install-e2e-windows-run.yml` | install-e2e windows leg | R | install-e2e, stable |
 | `install-e2e.yml` | Install & Update E2E | dispatch, call | stable, canary-e2e |
 | `js-autofix.yml` | auto-fix lint issues & formatting | main (paths), dispatch | none |
 | `js-tests.yml` | JS Tests | R | ci |
@@ -622,10 +618,10 @@ gh workflow run windows-install-update-e2e.yml --ref <branch> -f strict_acceptan
 | `termux-verify.yml` | Termux verification | PR/main (paths), dispatch, call | stable |
 | `tests-os.yml` | OS-specific tests | R | ci |
 | `tests.yml` | Tests | R | ci |
-| `windows-bundle-sdk.yml` | Windows bundle SDK | PR (paths), dispatch | none |
-| `windows-desktop-attach-e2e.yml` | Windows Desktop attach E2E | push `wine2e-desktop/**`, dispatch | none |
-| `windows-install-update-e2e.yml` | Windows install + update E2E | push `wine2e-install/**`, dispatch, call | tests-os |
-| `windows-venv-e2e.yml` | Windows venv-holder live E2E | push `wine2e/**`, call | stable, canary-e2e |
+| `windows-bundle-sdk.yml` | Windows bundle SDK | dispatch (all jobs disabled) | none |
+| `windows-desktop-attach-e2e.yml` | Windows Desktop attach E2E | dispatch (all jobs disabled) | none |
+| `windows-install-update-e2e.yml` | Windows install + update E2E | dispatch (all jobs disabled) | none |
+| `windows-venv-e2e.yml` | Windows venv-holder live E2E | dispatch (all jobs disabled) | none |
 
 ---
 

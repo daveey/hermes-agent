@@ -24,14 +24,11 @@ from scripts.releases.versioning import tag_record
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DESKTOP_TARGETS = tuple(f"{platform}/{arch}" for platform, arch in MANIFEST_TARGETS)
-ALL_TARGETS = tuple(lane_set.TARGET_LANE)
+ALL_TARGETS = tuple(lane_set.TARGET_LANE)  # Includes historical Windows manifests.
 SMOKE_JOBS = {
     "smoke-darwin-arm64": "macOS DMG + ZIP (arm64)",
-    "smoke-win32-arm64": "Windows MSIX (arm64)",
-    "smoke-win32-x64": "Windows MSIX (x64)",
 }
-SMOKE_TARGETS = {"smoke-darwin-arm64": "macos/arm64",
-                 "smoke-win32-arm64": "windows/arm64", "smoke-win32-x64": "windows/x64"}
+SMOKE_TARGETS = {"smoke-darwin-arm64": "macos/arm64"}
 
 
 # Stable releases are cut from ``main`` or from a ``release/*`` maintenance branch.
@@ -178,8 +175,7 @@ def require_success(needs: dict, required: list[str]) -> None:
 
 
 # Each signed-package upgrade arm and the transitions job that plans it.
-PACKAGED_BY = {"macos-packaged-arm64": "transitions-darwin-arm64",
-               "windows-packaged": "transitions-win32"}
+PACKAGED_BY = {"macos-packaged-arm64": "transitions-darwin-arm64"}
 
 
 def gate_expectations(required: list[str], lanes: Iterable[str], policy: str = "stable") -> dict:
@@ -223,7 +219,8 @@ def accepted_smoke_results(needs: object, *, absent: tuple[str, ...] | frozenset
         results[job] = {"result": row.get("result") if isinstance(row, dict) else None}
     if {row["result"] for row in results.values()} != {"skipped"}:
         built = [job for job in SMOKE_JOBS if SMOKE_TARGETS[job] not in absent]
-        require_success(results, built)
+        if built:
+            require_success(results, built)
         unbuilt = [f"{job}={results[job]['result']}" for job in SMOKE_JOBS
                    if job not in built and results[job]["result"] != "skipped"]
         if unbuilt:
@@ -1042,11 +1039,8 @@ def transitions(env: dict) -> None:
 # smokes run in the bundle call, beside assembly, not after each per-arch build.
 SMOKE_CALLS = {
     "smoke-darwin-arm64": "candidates-darwin-arm64",
-    "smoke-win32-arm64": "candidates-win32-bundle",
-    "smoke-win32-x64": "candidates-win32-bundle",
 }
-CANDIDATE_HANDOFFS = ("win32-x64", "win32-arm64", "darwin-arm64",
-                      "termux", "windows-universal")
+CANDIDATE_HANDOFFS = ("darwin-arm64", "termux")
 CANDIDATE_INCLUDES = ("metadata-*.json",)
 
 
@@ -1072,7 +1066,8 @@ def candidate_manifest(env: dict) -> None:
     smoke = {job: {"result": "skipped"} for job in SMOKE_CALLS}
     if lane_set.runs_smokes(lanes):
         ran = {job: {"result": (needs.get(call) or {}).get("result")} for job, call in calls.items()}
-        require_success(ran, list(ran))
+        if ran:
+            require_success(ran, list(ran))
         smoke.update(ran)
     # Every call the claim built, smoked or not (Termux has no smoke): a green call never stands in
     # for a smoke, but a failed or missing one leaves no manifest. A claim that builds a bundle

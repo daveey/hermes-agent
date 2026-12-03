@@ -27,7 +27,7 @@ STABLE_APPINSTALLER_KEY = "releases/win32/stable/stable.appinstaller"
 STABLE_MAC_FEED_KEY = "releases/darwin/stable/stable-mac.yml"
 SMOKE_RESULTS = {
     name: {"result": "success"}
-    for name in ("smoke-darwin-arm64", "smoke-win32-arm64", "smoke-win32-x64")
+    for name in ("smoke-darwin-arm64",)
 }
 BASE_EPOCH = 1_787_965_323
 
@@ -208,8 +208,8 @@ def test_stable_promotion_publishes_unversioned_dmg_and_downloads_page(
     page = r2_server.store[STABLE_PAGE_KEY][0].decode("utf-8")
     assert '<meta name="hermes-build" content="v1.2.3">' in page
     assert f"{https_origin.base}/releases/tag/{manifest['archive']}/HermesBundled-1.2.3-mac-arm64.dmg" in page
-    assert f"{https_origin.base}/releases/tag/{manifest['archive']}/HermesBundled-1.2.3-win-x64.msix" in page
-    assert f"{https_origin.base}/releases/tag/{manifest['archive']}/HermesBundled-1.2.3-win-arm64.msix" in page
+    assert f"{https_origin.base}/releases/tag/{manifest['archive']}/HermesBundled-1.2.3-win-x64.msix" not in page
+    assert f"{https_origin.base}/releases/tag/{manifest['archive']}/HermesBundled-1.2.3-win-arm64.msix" not in page
     assert "Attempt builds are not upgrade-safe" not in page
     assert orphan not in page
     assert "Hermes Light" not in page
@@ -396,7 +396,7 @@ def _stable_channel_controller(tmp_path, monkeypatch):
             _stage_accepted_native(tmp_path, objects, identity, attempt, commit, version, win_ver, "stable")
             # Override metadata tags to plain payload tag vX.Y.Z as stable releases stamp them.
             payload_tag = f"v{version}"
-            for name in ("metadata-macos-arm64.json", "metadata-windows-x64.json", "metadata-windows-arm64.json"):
+            for name in ("metadata-macos-arm64.json",):
                 key = f"releases/tag/{attempt}/{name}"
                 row = json.loads(objects[key])
                 row["tag"] = payload_tag
@@ -405,8 +405,6 @@ def _stable_channel_controller(tmp_path, monkeypatch):
             # Refresh receipts to match updated metadata bytes.
             for leg, meta_names in (
                 ("darwin-arm64", ["metadata-macos-arm64.json"]),
-                ("win32-x64", ["metadata-windows-x64.json"]),
-                ("win32-arm64", ["metadata-windows-arm64.json"]),
             ):
                 rkey = f"releases/tag/{attempt}/{handoff.receipt_name(leg)}"
                 receipt = json.loads(objects[rkey])
@@ -419,7 +417,6 @@ def _stable_channel_controller(tmp_path, monkeypatch):
 
             prefix = f"releases/tag/{attempt}/"
             zip_name = f"{identity['artifactNamePascal']}-{version}-mac-arm64.zip"
-            bundle_name = f"{identity['artifactNamePascal']}-{win_ver}-win.msixbundle"
             return {
                 "tag": payload_tag,
                 "archive": attempt,
@@ -435,21 +432,6 @@ def _stable_channel_controller(tmp_path, monkeypatch):
                             "sha256": hashlib.sha256(objects[prefix + zip_name]).hexdigest(),
                         },
                     },
-                    *[
-                        {
-                            "platform": "windows",
-                            "arch": arch,
-                            "identity": identity["msixAppIdWithOrg"],
-                            "version": win_ver,
-                            "publisher": "CN=Fixture",
-                            "applicationId": identity["appNamePascal"],
-                            "artifact": {
-                                "url": f"{base}/{prefix}{bundle_name}",
-                                "sha256": hashlib.sha256(objects[prefix + bundle_name]).hexdigest(),
-                            },
-                        }
-                        for arch in ("x64", "arm64")
-                    ],
                 ],
             }
 
@@ -510,7 +492,7 @@ def test_out_of_order_stable_retry_stops_before_feed_promotion(tmp_path, monkeyp
         assert channel.promoted == ["v2.1.0"]
 
 
-@pytest.mark.parametrize("lanes", [["windows-store"], ["windows"], ["macos-arm64"]])
+@pytest.mark.parametrize("lanes", [["termux"], []])
 def test_store_only_and_partial_desktop_release_leaves_stable_dmg_and_page_untouched(
     monkeypatch,
     r2_server,  # health: allow F811 -- pytest injects the imported r2_server fixture by parameter name
@@ -596,7 +578,7 @@ def test_stable_promotion_fails_on_public_readback_mismatch_for_dmg_and_page(
     r2_server.store[STABLE_DMG_KEY] = (b"wrong size on public origin", '"stale"')
     r2_server.metadata[STABLE_DMG_KEY] = {}
     del r2_server.store[STABLE_MAC_FEED_KEY]
-    del r2_server.store[STABLE_APPINSTALLER_KEY]
+    r2_server.store.pop(STABLE_APPINSTALLER_KEY, None)
     r2_server.corrupt_put = STABLE_DMG_KEY
     with pytest.raises(r2.R2RequestError, match="size mismatch"):
         artifacts.promote(manifest, tmp_path / "bad-dmg-copy", https_origin.base)

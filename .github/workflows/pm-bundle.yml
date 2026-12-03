@@ -64,16 +64,9 @@ jobs:
       fail-fast: false
       matrix:
         target:
-          - label: linux-x64
-            runner: blacksmith-32vcpu-ubuntu-2404
-          - label: linux-arm64
-            runner: blacksmith-32vcpu-ubuntu-2404-arm
-          - label: darwin-arm64
-            runner: blacksmith-12vcpu-macos-15
-          - label: win32-x64
-            runner: blacksmith-32vcpu-windows-2025
-          - label: win32-arm64
-            runner: windows-latest-32-arm-core
+          - {label: linux-x64, runner: blacksmith-32vcpu-ubuntu-2404}
+          - {label: linux-arm64, runner: blacksmith-32vcpu-ubuntu-2404-arm}
+          - {label: darwin-arm64, runner: blacksmith-12vcpu-macos-15}
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
@@ -139,6 +132,6 @@ jobs:
         run: sudo --preserve-env=PATH unshare --net bash scripts/smoke-payload.sh build/agent-payload
 
       - name: Smoke test the relocated payload (native launchers)
-        if: ${{ !startsWith(matrix.target.label, 'linux-') }}
+        if: startsWith(matrix.target.label, 'darwin-')
         shell: bash
         run: bash scripts/smoke-payload.sh build/agent-payload

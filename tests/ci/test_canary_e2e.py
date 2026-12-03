@@ -39,7 +39,7 @@ def resolved_commit(ctx: dict) -> str:
 
 def test_canary_e2e_and_red_tracker_replay_are_manual_only():
     canary_e2e = load("canary-e2e.yml")
-    # Daily canaries run ci, install-e2e, and windows-live inside Stable Release;
+    # Daily canaries run ci and install-e2e inside Stable Release;
     # keeping workflow_run on canary-e2e.yml would run the ~1,400-minute set twice.
     assert set(canary_e2e["on"]) == {"workflow_dispatch"}
     # Canary Release dispatches Stable Release with GITHUB_TOKEN, so GitHub Actions
@@ -72,7 +72,6 @@ def test_every_call_is_the_claims_call_on_the_dispatched_commit():
     assert {job["uses"] for job in calls.values()} == {
         "./.github/workflows/ci.yaml",
         "./.github/workflows/install-e2e.yml",
-        "./.github/workflows/windows-venv-e2e.yml",
     }
     for name, job in calls.items():
         assert job["needs"] == "resolve", name

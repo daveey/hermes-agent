@@ -494,7 +494,7 @@ def test_accepted_release_receipts_feed_the_protected_head_without_rebuilding(tm
         objects["releases/channels/released.json"] = canonical_json(record)
         assert channel_releases.select_channel(pub, "stable-release") == "released"
         native = channel_releases.read_native_receipts(tmp_path, tag, commit)
-        request = pub.allocate_protected("released", commit, "2.0.0", release_tag=tag, version="2.0.0", windows_version="2.0.0.0", identity=identity, policy="stable-release", release_gate=lambda request: True)
+        request = pub.allocate_protected("released", commit, "2.0.0", release_tag=tag, version="2.0.0", windows_version=channel_releases.stable.release_windows_version(tag, 1_787_965_323), identity=identity, policy="stable-release", release_gate=lambda request: True)
         from scripts.bundles.channel_artifacts import assemble
         manifest, feeds = assemble(request, native, tmp_path, artifact_prefix=prefix)
         assert {(p["platform"], p["arch"]) for p in manifest["packages"]} == set(desktop_targets.TARGETS)
@@ -511,7 +511,7 @@ def test_accepted_release_receipts_feed_the_protected_head_without_rebuilding(tm
         with pytest.raises(ChannelError, match="accepted"):
             channel_releases.match_accepted_packages(manifest, wrong)
         with pytest.raises(ChannelError, match="every native"):
-            channel_releases.match_accepted_packages(dict(manifest, packages=manifest["packages"][:1]), accepted)
+            channel_releases.match_accepted_packages(dict(manifest, packages=[]), accepted)
         # An accepted release carrying an Intel Mac package cannot advance the channel: none ships.
         intel = deepcopy(accepted)
         intel["packages"].append({**next(row for row in intel["packages"] if row["platform"] == "macos"), "arch": "x64"})
@@ -552,7 +552,7 @@ def test_accepted_release_receipts_feed_the_protected_head_without_rebuilding(tm
         before = dict(objects)
         assert channel_releases.publish_release("stable-release", {"GITHUB_REPOSITORY": pub.repository}, tmp_path / "retry") == result
         assert objects == before
-        (tmp_path / bundle_name).write_bytes(b"corrupt")
+        (tmp_path / manifest["packages"][0]["artifact"]["key"].rsplit("/", 1)[-1]).write_bytes(b"corrupt")
         with pytest.raises(ChannelError, match="receipt"):
             channel_releases.read_native_receipts(tmp_path, tag, commit)
 

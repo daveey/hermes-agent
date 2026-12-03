@@ -213,7 +213,7 @@ def _stage_full_release_with_per_arch_bundles(
         fetched,
         ["metadata-*.json", msix_autoupdate.VERDICT_NAME],
     )
-    lanes = lane_set.DEFAULT if channel == "stable" else ("windows", "macos-arm64")
+    lanes = lane_set.DEFAULT | {"windows", "windows-store"} if channel == "stable" else ("windows", "macos-arm64")
     manifest = artifacts.assemble(
         fetched,
         tag,

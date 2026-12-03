@@ -53,9 +53,7 @@ def transport_env(tmp_path, server, *, commit=False):
 
 @pytest.mark.parametrize('commit', [False, True])
 @pytest.mark.parametrize('platform,fmt,arch', [
-    ('darwin', 'dmg', 'arm64'), ('darwin', 'zip', 'arm64'),
-    ('win32', 'msix', 'arm64'), ('win32', 'msix', 'x64'),
-    ('win32', 'msixbundle', 'arm64'), ('win32', 'msixbundle', 'x64')])
+    ('darwin', 'dmg', 'arm64'), ('darwin', 'zip', 'arm64')])
 def test_public_smoke_fetches_the_receipt_bound_native_format(tmp_path, r2_server, commit, platform, fmt, arch):
     env = transport_env(tmp_path, r2_server, commit=commit)
     release = tmp_path / 'apps/desktop/release'
@@ -155,18 +153,15 @@ def test_stable_phase_result_requires_smoke_but_preserves_other_phases(tmp_path,
     jobs = _workflow()['jobs']
     gates, smokes = selection_gates(jobs), smoke_callers(jobs)
     group_jobs = {target: [gates[target], smokes[target]] for target in NATIVE_TARGETS}
-    group_jobs['win32-bundle'] = [universal_assembler(jobs)]
     group_jobs['termux'] = [termux_builder(jobs)]
     verdict = phase_result(jobs)
     members = {member for group in group_jobs.values() for member in group}
-    # Beyond admission and the build groups, the verdict needs the file publication
-    # and the Store submission; both run off validate, and only the Store is advisory.
+    # Beyond admission and the build groups, the verdict needs file publication.
     publication = [name for name in needs_of(jobs[verdict]) if name not in members | {'validate'}
                    and not set(needs_of(jobs[name])) - {'validate'}]
-    (store,) = [name for name in publication if jobs[name].get('continue-on-error') is True]
-    (publish,) = [name for name in publication if name != store]
+    (publish,) = publication
 
-    def run_phase(phase, selected, failed=None, skip_tests=False, skip_signed=False):
+    def run_phase(phase, selected, failed=None, skip_tests=False):
         needs = {name: {'result': 'success'} for name in needs_of(jobs[verdict])}
         needs['validate']['outputs'] = {group: ('true' if group in selected else 'false')
                                         for group in group_jobs}
@@ -177,39 +172,33 @@ def test_stable_phase_result_requires_smoke_but_preserves_other_phases(tmp_path,
         if skip_tests:
             for smoke in smokes.values():
                 needs[smoke]['result'] = 'skipped'
-        if skip_signed:
-            for target in ('win32-arm64', 'win32-x64'):
-                needs[smokes[target]]['result'] = 'skipped'
         if failed:
             needs[failed]['result'] = 'cancelled'
         (step,) = [step for step in jobs[verdict]['steps'] if 'SKIP_TESTS' in (step.get('env') or {})]
-        return shell_step(tmp_path, r2_server, '', '',
-                          {'RELEASE_NEEDS': json.dumps(needs), 'RELEASE_PHASE': phase,
-                           'SKIP_TESTS': 'true' if skip_tests else 'false',
-                           'SKIP_SIGNED': 'true' if skip_signed else 'false'}, script=step['run'])
+        env = {'RELEASE_NEEDS': json.dumps(needs), 'RELEASE_PHASE': phase,
+               'SKIP_TESTS': 'true' if skip_tests else 'false'}
+        # Replay the workflow's actual contract, never supply a removed input.
+        assert set(env) == set(step['env'])
+        return shell_step(tmp_path, r2_server, '', '', env, script=step['run'])
 
     every = set(group_jobs)
     assert run_phase('candidate', every).returncode == 0
     # A claim that skipped tests runs no smoke, and every build still counts.
     assert run_phase('candidate', every, skip_tests=True).returncode == 0
-    assert run_phase('candidate', every, failed=gates['win32-x64'], skip_tests=True).returncode != 0
-    # A Store-only Windows claim smokes no Windows package, but its builds and the Mac smoke still count.
-    assert run_phase('candidate', every, skip_signed=True).returncode == 0
-    assert run_phase('candidate', every, failed=gates['win32-x64'], skip_signed=True).returncode != 0
-    assert run_phase('candidate', every, failed=smokes['darwin-arm64'], skip_signed=True).returncode != 0
+    assert run_phase('candidate', every, failed=gates['darwin-arm64'], skip_tests=True).returncode != 0
+    # The surviving macOS build and smoke remain mandatory.
+    assert run_phase('candidate', every, failed=gates['darwin-arm64']).returncode != 0
+    assert run_phase('candidate', every, failed=smokes['darwin-arm64']).returncode != 0
     assert run_phase('publish', every).returncode == 0
     assert run_phase('publish', every - {'termux'}).returncode == 0
     for group in group_jobs:
         # A group that was not selected is not a failure of the phase.
         assert run_phase('candidate', every - {group}).returncode == 0, group
-    for failed in (smokes['darwin-arm64'], gates['win32-x64'], termux_builder(jobs)):
+    for failed in (smokes['darwin-arm64'], gates['darwin-arm64'], termux_builder(jobs)):
         assert run_phase('candidate', every, failed=failed).returncode != 0, failed
     assert run_phase('candidate', every, failed=publish).returncode == 0
     # A partial selection still judges the groups it selected.
     assert run_phase('candidate', {'darwin-arm64'}).returncode == 0
     assert run_phase('candidate', {'darwin-arm64'}, failed=smokes['darwin-arm64']).returncode != 0
-    # The Store is not a release gate: a failed submission leaves the publish phase green
-    # (the job names the package for a manual upload), while stable-publish still gates it.
-    assert run_phase('publish', set(), failed=store).returncode == 0
+    # Publication is still gated on the surviving file verifier.
     assert run_phase('publish', set(), failed=publish).returncode != 0
-    assert jobs[store].get('continue-on-error') is True

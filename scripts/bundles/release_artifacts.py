@@ -1085,15 +1085,16 @@ def promote(manifest: dict, root: Path, public_base: str) -> None:
     # Feeds need the per-arch feed legs and APT indexes, not the packages: those are
     # bound by the accepted candidate's sha256 receipts.
     materialize(manifest, root, public_base=public_base, metadata_only=True)
-    windows = next(r for r in manifest["packages"] if r["platform"] == "windows")
+    windows = next((r for r in manifest["packages"] if r["platform"] == "windows"), None)
     uri = f"{public_base.rstrip('/')}/releases/win32/{channel}/{channel}.appinstaller"
     appinstaller = root / f"{channel}.appinstaller"
     stable_downloads: StableDownloads | None = None
     if channel == "stable":
-        write_appinstaller(appinstaller, identity=windows["identity"], publisher=windows["publisher"],
-                           version=windows["version"], self_uri=uri, artifact_uri=windows["artifact"]["url"])
+        if windows is not None:
+            write_appinstaller(appinstaller, identity=windows["identity"], publisher=windows["publisher"],
+                               version=windows["version"], self_uri=uri, artifact_uri=windows["artifact"]["url"])
         stable_downloads = StableDownloads.prepare(manifest, public_base)
-    windows_aliases = WindowsAliases.prepare(manifest, public_base, channel=channel)
+    windows_aliases = WindowsAliases.prepare(manifest, public_base, channel=channel) if windows else None
     apt = root / "apt"
     indexes = sorted(p for p in apt.rglob("*") if p.is_file() and not p.relative_to(apt).as_posix().startswith("pool/") and "/by-hash/" not in p.relative_to(apt).as_posix())
     indexes.sort(key=lambda p: p.name == "InRelease")
@@ -1110,8 +1111,9 @@ def promote(manifest: dict, root: Path, public_base: str) -> None:
     publish_pointer = _pointer_publisher(manifest["tag"], public_base)
     if stable_downloads is not None:
         stable_downloads.publish_dmg()
-        publish_pointer("releases/win32/stable/stable.appinstaller", appinstaller)
-    else:
+        if windows is not None:
+            publish_pointer("releases/win32/stable/stable.appinstaller", appinstaller)
+    elif windows is not None:
         # The canary feed keeps its bundle beside it, as it always has: canary archives are pruned
         # after 14 days (scripts/releases/r2.py prune-canaries), and a quiet fortnight must not
         # leave the live feed pointing at a deleted archive. The bytes are the accepted bundle,

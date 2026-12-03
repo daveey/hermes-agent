@@ -266,6 +266,5 @@ def test_workflow_wires_r2_signature_cache_and_l1_keys():
                 assert "hashFiles('.cache/electron-builder-payload-signatures/**')" in key
                 assert "cache-matched-key" in str(step.get("if", ""))
 
-    assert any("win32" in job_name for job_name in found_restore), found_restore
-    assert any("darwin" in job_name for job_name in found_restore), found_restore
+    assert found_restore == {"build-darwin-arm64-commit", "build-darwin-arm64-release"}
     assert found_restore == found_save

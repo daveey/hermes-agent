@@ -16,7 +16,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 DRIVERS = ("windows-e2e.ps1", "installer-script-e2e.sh", "macos-desktop-e2e.sh")
 
 
-@pytest.mark.parametrize("workflow", ["install-e2e-run.yml", "install-e2e-windows-run.yml",
+@pytest.mark.parametrize("workflow", ["install-e2e-run.yml",
                                       "install-e2e-macos-run.yml"])
 def test_each_source_leg_driver_step_goes_through_the_leg_retry(workflow):
     jobs = hermes_yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]

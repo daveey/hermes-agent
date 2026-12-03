@@ -23,7 +23,7 @@ from scripts.releases import lanes as lane_set
 
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE_RESULTS = {name: {'result': 'success'} for name in (
-    'smoke-darwin-arm64', 'smoke-win32-arm64', 'smoke-win32-x64')}
+    'smoke-darwin-arm64',)}
 RELEASE_EPOCH = 1_787_965_323
 WINDOWS_VERSION = '2026.5761.123.0'
 
@@ -236,7 +236,7 @@ def test_bootstrap_reuses_published_candidate_and_rejects_substitution(staged_ca
                'identity': {'token': 'a' * 16, 'appNamePascal': 'App'}}
     packages = []
     for row in candidate['packages']:
-        if row['platform'] == 'termux':
+        if row['platform'] != 'macos':
             continue
         packages.append({**row, 'platform': 'darwin' if row['platform'] == 'macos' else 'win32',
                          'artifact': {'key': row['artifact']['url'].removeprefix(base + '/'),
@@ -610,7 +610,7 @@ def test_candidate_smoke_admission_fails_before_publication(tmp_path, monkeypatc
     for fault, message, controller_message in [
             ('legacy', 'Candidate manifest', 'Candidate manifest'),
             ('missing', 'Candidate smoke results', 'Candidate smoke results'),
-            ('failed', 'smoke-win32-x64=failure', 'smoke-win32-x64=failure'),
+            ('failed', 'smoke-darwin-arm64=failure', 'smoke-darwin-arm64=failure'),
             ('identity', 'release identity', 'release identity'),
             ('tampered', 'digest mismatch', 'SHA256 mismatch')]:
         invalid = copy.deepcopy(manifest)
@@ -620,7 +620,7 @@ def test_candidate_smoke_admission_fails_before_publication(tmp_path, monkeypatc
         elif fault == 'missing':
             invalid.pop('smoke_results', None)
         elif fault == 'failed':
-            invalid['smoke_results'] = {**SMOKE_RESULTS, 'smoke-win32-x64': {'result': 'failure'}}
+            invalid['smoke_results'] = {**SMOKE_RESULTS, 'smoke-darwin-arm64': {'result': 'failure'}}
         else:
             invalid['commit'] = 'b' * 40
         data = json.dumps(invalid).encode()

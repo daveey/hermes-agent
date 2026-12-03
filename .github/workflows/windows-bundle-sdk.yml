@@ -3,17 +3,6 @@ name: Windows bundle SDK
 # tools. The vitest halves under js-tests run on Linux and skip every
 # runIf(win32) leg, so this is the only lane that runs the real downloader.
 on:
-  pull_request:
-    paths:
-      - 'apps/desktop/scripts/windows-bundle-tools.mjs'
-      - 'apps/desktop/scripts/windows-bundle-tools.test.mjs'
-      - 'scripts/msix-shared.mjs'
-      - 'apps/desktop/scripts/msix-shared.test.mjs'
-      - 'apps/desktop/scripts/sign-msix.mjs'
-      - 'apps/desktop/scripts/sign-msix.test.mjs'
-      - 'apps/desktop/scripts/batch-sign-binaries.mjs'
-      - 'apps/desktop/scripts/batch-sign-binaries.test.mjs'
-      - '.github/workflows/windows-bundle-sdk.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows-bundle-tools:
+    # Windows tests are disabled, including manual dispatches.
+    if: ${{ false }}
     name: Cold Windows SDK (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     # Cold ARM64 package extraction alone can exceed 15 minutes on the hosted runner.

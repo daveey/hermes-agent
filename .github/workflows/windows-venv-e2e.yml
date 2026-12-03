@@ -1,33 +1,9 @@
 name: Windows venv-holder live E2E
 
-# ON-DEMAND ONLY (fleet-update #91277, venv-holder consolidation work).
-#
-# Runs the live venv-holder E2E suite on a real windows-latest runner:
-# spawns actual processes with realistic Hermes argv shapes and drives the
-# REAL detection/classification/exemption code against the live process
-# table — the coverage that cannot exist on the Linux lanes and that the
-# maintainer cannot exercise locally before the work reaches main.
-#
-# Deliberately NOT wired to pull_request/main: it fires only on pushes to
-# wine2e/** working branches, so it costs nothing on normal PRs. Delete or
-# keep dormant after the venv-holder work lands.
+# Retired Windows diagnostic definition. Dispatch-only, with every job disabled.
 
 on:
-  push:
-    branches:
-      - 'wine2e/**'
-  workflow_call:
-    inputs:
-      commit:
-        description: Commit to test and build. Empty keeps the triggering commit.
-        type: string
-        default: ''
-      release:
-        description: 'Stable-release candidate run. Unused by the jobs; the caller passes it for a uniform callable surface.'
-        required: false
-        type: boolean
-        default: false
-
+  workflow_dispatch:
 permissions:
   contents: read
 
@@ -41,6 +17,8 @@ concurrency:
 
 jobs:
   venv-holder-e2e:
+    # Windows tests are disabled, including manual dispatches.
+    if: ${{ false }}
     name: venv-holder live E2E (windows-latest)
     runs-on: blacksmith-32vcpu-windows-2025
     timeout-minutes: 25

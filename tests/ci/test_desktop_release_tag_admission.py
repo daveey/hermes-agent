@@ -292,25 +292,6 @@ def test_downloadable_native_builds_refuse_to_ship_unsigned(tmp_path: Path):
             assert gate(step["if"], inputs, {}, job_if=False), (name, dispatch)
         assert not gate(step["if"], DRY_DISPATCH, {}, job_if=False), name
 
-    windows = {credential_gate(jobs[name])["run"]: credential_gate(jobs[name])
-               for (target, _), name in legs.items() if target.startswith("win32-")}
-    assert windows, "walk broken: no Windows build legs"
-    for step in windows.values():
-        names = list(step["env"])
-        assert {"AZURE_SIGN_ENDPOINT", "AZURE_SIGN_ACCOUNT", "AZURE_SIGN_PROFILE", "AZURE_CLIENT_ID"} <= set(names)
-
-        def run(**values: str) -> subprocess.CompletedProcess:
-            env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path)}
-            env.update({name: "" for name in names})
-            env.update(values)
-            return subprocess.run(["bash", "-euo", "pipefail", "-c", step["run"]], env=env,
-                                  capture_output=True, text=True, timeout=60, check=False)
-
-        proc = run()
-        assert proc.returncode != 0 and "::error::" in proc.stdout and "AZURE_SIGN_ENDPOINT" in proc.stdout
-        assert run(**{name: "x" for name in names}).returncode == 0
-        partial = run(**{name: "x" for name in names if name != "AZURE_CLIENT_ID"})
-        assert partial.returncode != 0 and "AZURE_CLIENT_ID" in partial.stdout
 
 
 def test_retired_direct_tag_publishing_jobs_are_removed():

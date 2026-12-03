@@ -51,30 +51,27 @@ def test_release_reuses_whole_ci_and_docker_before_publication():
     assert jobs["docker"]["with"]["release-phase"] == "test"
     # B7: every gate and every signed candidate starts straight after admit.
     # The acceptance join requires CI, so a slow gate cannot delay a build.
-    for parallel in ("docker", "nix", "pm-bundle", "termux-checks", "windows-live", "install-e2e"):
+    for parallel in ("docker", "nix", "pm-bundle", "termux-checks", "install-e2e"):
         assert direct_needs(jobs, parallel) == ["admit"], parallel
-    candidate_calls = ["candidates-darwin-arm64", "candidates-win32-arm64",
-                       "candidates-win32-x64", "candidates-win32-bundle", "candidates-termux"]
+    candidate_calls = ["candidates-darwin-arm64", "candidates-termux"]
     # The Windows bundle group is the only candidate that waits on a peer.
     for call in candidate_calls:
         assert set(direct_needs(jobs, call)) <= {
             "admit", "candidates-win32-arm64", "candidates-win32-x64"}, call
-    required = {"ci", "docker", "nix", "pm-bundle", "install-e2e", "windows-packaged",
-                "macos-packaged-arm64", "termux-checks", "windows-live",
+    required = {"ci", "docker", "nix", "pm-bundle", "install-e2e",
+                "macos-packaged-arm64", "termux-checks",
                 "candidate-manifest", "transitions-darwin-arm64",
-                "transitions-win32", "bootstrap-version", *candidate_calls}
+                "bootstrap-version", *candidate_calls}
     assert required <= ancestors(jobs, "acceptance")
     # B3: stable calls one build group at a time; the bundle group waits for
     # both Windows arches, and the Linux groups are not called at all.
     assert "candidates" not in jobs
-    for name, group in zip(candidate_calls, ("darwin-arm64", "win32-arm64",
-                                            "win32-x64", "win32-bundle", "termux"), strict=True):
+    for name, group in zip(candidate_calls, ("darwin-arm64", "termux"), strict=True):
         call = jobs[name]
         assert call["uses"] == "./.github/workflows/desktop-bundled-release.yml"
         assert call["with"]["release-phase"] == "candidate"
         assert call["with"]["jobs"] == group
         assert {"tag", "claim-tag", "claim-object"} <= set(call["with"])
-    assert {"candidates-win32-arm64", "candidates-win32-x64"} <= set(jobs["candidates-win32-bundle"]["needs"])
     # Diagnostic Linux AppImage builds run on canaries (off on default stable) and
     # never gate candidate-manifest, publish-canary, acceptance, publication, or complete.
     diagnostic_calls = ("candidates-linux-x64", "candidates-linux-arm64")
@@ -114,7 +111,7 @@ def test_release_reuses_whole_ci_and_docker_before_publication():
         {"admit", *candidate_calls}
     for receipt, call, packaged, matrix in (
             ("transitions-darwin-arm64", "candidates-darwin-arm64", "macos-packaged-arm64", "macos"),
-            ("transitions-win32", "candidates-win32-bundle", "windows-packaged", "windows")):
+            ):
         assert jobs[receipt]["needs"] == ["admit", call]
         # The packaged leg names the claim commit, so it reads admit directly.
         assert jobs[packaged]["needs"] == ["admit", receipt]
@@ -137,7 +134,7 @@ def test_release_reuses_whole_ci_and_docker_before_publication():
 LANE_SETS = {
     "default": lane_set.DEFAULT,
     "everything": frozenset(lane_set.NAMES),
-    "windows and docker, untested": lane_set.select(only=["windows", "docker"]),
+    "windows and docker, untested": frozenset({"windows", "docker"}),
     "docker only": lane_set.select(only=["docker"]),
     "no mac": lane_set.select(without=["macos-arm64"]),
     "no tests": lane_set.select(without=lane_set.NAMES[6:]),
@@ -180,12 +177,12 @@ def test_a_canary_runs_every_stable_job_with_every_lane_and_differs_only_in_publ
     release with every lane runs, except those arms and the other policy's publication job."""
     jobs = workflow("stable-release.yml")["jobs"]
     # The canary app cannot upgrade a stable install; install-e2e tests old stable -> this commit.
-    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade"}
+    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", *lane_set.RETIRED}
     canary = lane_set.jobs_to_run(lane_set.CANARY, "canary")
     assert set(canary) <= set(jobs)
     upgrade = {job for job, needs in lane_set.JOB_LANES.items() if "upgrade" in needs}
-    assert upgrade == {"transitions-darwin-arm64", "transitions-win32",
-                       "macos-packaged-arm64", "windows-packaged"}
+    assert upgrade == {"transitions-darwin-arm64",
+                       "macos-packaged-arm64"}
     stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
     policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
                    if ("canary" in policies) != ("stable" in policies)}
@@ -291,11 +288,6 @@ def test_canary_publication_follows_its_claims_green_policy_and_never_touches_st
     bundles = jobs["publish-bundles"]
     accepted = {"admit": admit, "acceptance": {"result": "success"}, "candidate-manifest": manifest}
     assert not gate(bundles["if"], {}, accepted)
-    store = workflow("desktop-bundled-release.yml")["jobs"]["stable-store"]["if"]
-    publish_phase = {"release-phase": "publish", "skip-store": False}
-    assert gate(store, {**publish_phase, "tag": "rc.1-v1.2.3"}, {"validate": {"result": "success"}})
-    assert not gate(store, {**publish_phase, "tag": "canary.20261021T064100Z-v1.2.3"},
-                    {"validate": {"result": "success"}})
     # Publication runs the canary controller under the job's own needs, with the pinned candidate.
     steps = publish["steps"]
     assert any("release_artifacts publish" in step.get("run", "") for step in steps)
@@ -333,20 +325,8 @@ def test_lane_inputs_reach_the_workflows_they_configure():
     jobs = workflow("stable-release.yml")["jobs"]
     # Tests the image and the candidates run for themselves follow their own lane.
     assert jobs["docker"]["with"]["skip-tests"] == "${{ !fromJSON(needs.admit.outputs.lanes)['docker-tests'] }}"
-    for name in ("candidates-darwin-arm64", "candidates-win32-arm64",
-                 "candidates-win32-x64", "candidates-win32-bundle", "candidates-termux"):
+    for name in ("candidates-darwin-arm64", "candidates-termux"):
         assert jobs[name]["with"]["skip-tests"] == "${{ !fromJSON(needs.admit.outputs.lanes).smoke }}", name
-    # Which Windows packages the shared builds make follows the two Windows lanes, and the Store
-    # submission follows the Store lane.
-    store_off = "${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}"
-    for name in ("candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle"):
-        assert jobs[name]["with"]["skip-signed"] == "${{ !fromJSON(needs.admit.outputs.lanes).windows }}", name
-        assert jobs[name]["with"]["skip-store"] == store_off, name
-        # The MSIX smokes run in the bundle call, so the bundle never waits for them.
-        assert jobs[name]["with"]["windows-smokes-with-bundle"] == "true", name
-    assert jobs["publish-bundles"]["with"]["skip-store"] == store_off
-    desktop = workflow("desktop-bundled-release.yml")["jobs"]
-    assert "inputs.skip-store" in desktop["stable-store"]["if"]
     assert {"lanes", "jobs"} <= set(jobs["admit"]["outputs"])
     for name in ("acceptance", "publication", "complete"):
         gate_step = next(step for step in jobs[name]["steps"]
@@ -367,16 +347,6 @@ def test_lane_inputs_reach_the_workflows_they_configure():
         assert set(gated) <= set(direct_needs(jobs, name)), name
 
 
-def test_a_store_only_build_is_handed_no_signing_variables():
-    """after-pack and electron-builder sign whenever AZURE_SIGN_* are set; the Azure login is skipped
-    with the signed lane, so the build step must see them empty."""
-    jobs = workflow("desktop-bundled-release.yml")["jobs"]
-    step = next(step for step in jobs["build-win32-x64-release"]["steps"] if step.get("name") == "Build and package")
-    azure = {key: value for key, value in step["env"].items() if key.startswith("AZURE_") and key != "AZURE_TOKEN_CREDENTIALS"}
-    assert set(azure) == {"AZURE_SIGN_ENDPOINT", "AZURE_SIGN_ACCOUNT", "AZURE_SIGN_PROFILE", "AZURE_SIGN_PUBLISHER",
-                          "AZURE_CLIENT_ID", "AZURE_TENANT_ID"}
-    for key, value in azure.items():
-        assert value == f"${{{{ inputs.skip-signed != true && vars.{key} || '' }}}}", key
 
 
 def test_admit_emits_the_same_lanes_and_jobs_the_gate_reads(tmp_path):
@@ -386,7 +356,7 @@ def test_admit_emits_the_same_lanes_and_jobs_the_gate_reads(tmp_path):
     summary = tmp_path / "summary"
     admitted = {"claim_tag": "rc.1-v1.2.3", "claim_object": "a" * 40, "tag": "v1.2.3", "commit": "b" * 40,
                 "version": "1.2.3", "attempt": 1, "claim_epoch": 1, "autopublish": False,
-                "lanes": lane_set.select(only=["windows", "docker"]), "require_green": True,
+                "lanes": frozenset({"windows", "docker"}), "require_green": True,
                 "policy": "stable"}
     env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": "o/r"}
     from unittest import mock
@@ -432,9 +402,7 @@ def test_claim_custody_and_final_payload_identity_reach_every_privileged_phase()
     assert not {"autopublish", "lanes", "skip-bundles", "skip-tests"}.intersection(inputs)
     assert {"claim-tag", "claim-object", "tag", "commit", "version", "release-id", "release-epoch"} <= \
         set(jobs["admit"]["outputs"])
-    for name in ("publish-bundles", *("candidates-darwin-arm64",
-                                      "candidates-win32-arm64", "candidates-win32-x64",
-                                      "candidates-win32-bundle", "candidates-termux")):
+    for name in ("publish-bundles", *("candidates-darwin-arm64", "candidates-termux")):
         call = jobs[name]["with"]
         assert call["tag"] == "${{ needs.admit.outputs.tag }}"
         assert call["claim-tag"] == "${{ needs.admit.outputs.claim-tag }}"
@@ -447,7 +415,7 @@ def test_claim_custody_and_final_payload_identity_reach_every_privileged_phase()
     # receipt URL and digest cross the call boundary as workflow outputs.
     assert "manifest-url" not in desktop["on"]["workflow_call"]["outputs"]
     assert "manifest-sha256" not in desktop["on"]["workflow_call"]["outputs"]
-    receipts = {"darwin-arm64": "stage-receipt-darwin-arm64", "win32-bundle": "assemble-win32-bundle"}
+    receipts = {"darwin-arm64": "stage-receipt-darwin-arm64"}
     for group, job in receipts.items():
         producer = desktop["jobs"][job]
         assert producer["outputs"]["receipt-url"] == "${{ steps.receipt.outputs.receipt-url }}"
@@ -459,8 +427,7 @@ def test_claim_custody_and_final_payload_identity_reach_every_privileged_phase()
         assert f"stage-receipt-{name.removeprefix('smoke-')}" in desktop["jobs"][name]["needs"]
     for call, key, output in (("candidates-darwin-arm64", "RECEIPT_URL", "darwin-arm64-receipt-url"),
                               ("candidates-darwin-arm64", "RECEIPT_SHA256", "darwin-arm64-receipt-sha256"),
-                              ("candidates-win32-bundle", "RECEIPT_URL", "win32-bundle-receipt-url"),
-                              ("candidates-win32-bundle", "RECEIPT_SHA256", "win32-bundle-receipt-sha256")):
+                              ):
         receipt_job = {"candidates-darwin-arm64": "transitions-darwin-arm64",
                        "candidates-win32-bundle": "transitions-win32"}[call]
         expected = "${{ needs." + call + ".outputs." + output + " }}"

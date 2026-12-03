@@ -98,7 +98,6 @@ def test_downstream_jobs_handle_skipped_bundle_inputs_and_manifest_rehearsals():
 
     release_inputs = _typed_inputs("workflow_call", {"release": True, "route": "all"})
     assert not _job_runs(jobs["bundle-inputs"], release_inputs)
-    assert not _job_runs(jobs["windows-bundled"], release_inputs, _SKIPPED_NEED_STATUS)
     assert not _job_runs(jobs["macos-bundled"], release_inputs, _SKIPPED_NEED_STATUS)
     assert _job_runs(jobs["source-gate"], release_inputs, _SKIPPED_NEED_STATUS)
     assert _job_runs(jobs["report"], release_inputs, _SKIPPED_NEED_STATUS)
@@ -108,7 +107,6 @@ def test_downstream_jobs_handle_skipped_bundle_inputs_and_manifest_rehearsals():
         {"route": "all", "windows-bundle-manifest": "https://example.invalid/win.json"},
     )
     assert _job_runs(jobs["bundle-inputs"], win_inputs)
-    assert _job_runs(jobs["windows-bundled"], win_inputs)
     assert not _job_runs(jobs["macos-bundled"], win_inputs)
 
     mac_inputs = _typed_inputs(
@@ -116,5 +114,4 @@ def test_downstream_jobs_handle_skipped_bundle_inputs_and_manifest_rehearsals():
         {"route": "all", "macos-bundle-manifest": "https://example.invalid/mac.json"},
     )
     assert _job_runs(jobs["bundle-inputs"], mac_inputs)
-    assert not _job_runs(jobs["windows-bundled"], mac_inputs)
     assert _job_runs(jobs["macos-bundled"], mac_inputs)

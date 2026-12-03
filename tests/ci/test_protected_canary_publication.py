@@ -182,7 +182,7 @@ def native_leg(root, identity, env, platform, arch, *, channel_request: dict | N
         }, sort_keys=False))
 
 
-@pytest.mark.parametrize("platform", ["win32", "darwin"])
+@pytest.mark.parametrize("platform", ["darwin"])
 @pytest.mark.parametrize("variant,phase,commit_build", [
     ("bundled", "", False), ("bundled", "candidate", False),
     ("light", "", False), ("bundled", "", True),

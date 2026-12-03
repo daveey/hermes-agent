@@ -26,7 +26,7 @@ BASE = "https://releases.example"
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def candidates(tag, commit, digest, archive=None):
+def candidates(tag, commit, digest, archive=None, *, historical=False):
     """A desktop candidate manifest. `archive` is the R2 prefix ref the
     manifest itself names; the payload `tag` stays plain vX.Y.Z."""
     packages = []
@@ -35,7 +35,9 @@ def candidates(tag, commit, digest, archive=None):
                          + timedelta(seconds=second)).timestamp())
     native_version = f"2026.5761.{second}.0"
     ref = archive or tag
-    for platform, arch in desktop_targets.MANIFEST_TARGETS:
+    for platform, arch in (
+            (*desktop_targets.MANIFEST_TARGETS, ("windows", "arm64"), ("windows", "x64"))
+            if historical else desktop_targets.MANIFEST_TARGETS):
         packages.append({
             "platform": platform, "arch": arch, "tag": tag, "commit": commit,
             "identity": "test.application",
@@ -84,7 +86,7 @@ def test_gate_requires_every_success_including_real_cli(tmp_path):
 @pytest.mark.parametrize("lanes", [
     lane_set.select(without=lane_set.BUNDLES),
     lane_set.select(without=lane_set.NAMES[6:]),
-    lane_set.select(only=["windows", "docker"]),
+    frozenset({"windows", "docker"}),
     lane_set.select(only=[]),
 ])
 def test_gate_requires_every_lane_removed_job_to_have_skipped(tmp_path, lanes):
@@ -148,7 +150,7 @@ def _receipt_rows(manifest, targets):
 
 def test_each_receipt_accepts_its_own_rows():
     commit = "b" * 40
-    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4")
+    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4", historical=True)
     for receipt, targets in RECEIPTS:
         rows = validate_receipt(_receipt_rows(manifest, targets), receipt,
                                 manifest["tag"], commit, BASE, manifest["releaseEpoch"],
@@ -190,7 +192,7 @@ def test_a_win32_bundle_receipt_with_one_arch_is_refused():
 
 def test_a_receipt_is_accepted_without_smoke_results():
     commit = "b" * 40
-    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4")
+    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4", historical=True)
     for receipt, targets in RECEIPTS:
         rows = _receipt_rows(manifest, targets)
         # Receipts are staged before the smokes run; they carry no smoke results.
@@ -207,8 +209,8 @@ def test_the_final_manifest_still_requires_every_smoke_result():
         validate_candidates(manifest, manifest["tag"], commit, BASE,
                             manifest["releaseEpoch"], archive="rc.2-v1.2.4")
     failed = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4")
-    failed["smoke_results"]["smoke-win32-x64"] = {"result": "failure"}
-    with pytest.raises(ValueError, match="smoke-win32-x64=failure"):
+    failed["smoke_results"]["smoke-darwin-arm64"] = {"result": "failure"}
+    with pytest.raises(ValueError, match="smoke-darwin-arm64=failure"):
         validate_candidates(failed, failed["tag"], commit, BASE,
                             failed["releaseEpoch"], archive="rc.2-v1.2.4")
 
@@ -223,7 +225,7 @@ def test_an_unknown_receipt_is_refused():
 
 def test_a_manifest_must_carry_exactly_the_targets_its_claims_lanes_build():
     commit = "b" * 40
-    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4")
+    manifest = candidates("v1.2.4", commit, "2" * 64, archive="rc.2-v1.2.4", historical=True)
     # A release may build any subset of the lanes, so a partial manifest is a valid manifest.
     windows_only = _receipt_rows(manifest, {"windows/x64", "windows/arm64"})
     windows_only["smoke_results"] = {**manifest["smoke_results"], "smoke-darwin-arm64": {"result": "skipped"}}
@@ -240,8 +242,8 @@ def test_a_manifest_must_carry_exactly_the_targets_its_claims_lanes_build():
 
 
 def test_plan_receipt_transitions_yields_only_the_receipts_rows():
-    old = candidates("v1.2.3", "a" * 40, "1" * 64)
-    new = candidates("v1.2.4", "b" * 40, "2" * 64, archive="rc.2-v1.2.4")
+    old = candidates("v1.2.3", "a" * 40, "1" * 64, historical=True)
+    new = candidates("v1.2.4", "b" * 40, "2" * 64, archive="rc.2-v1.2.4", historical=True)
     for receipt, targets in RECEIPTS:
         rows = plan_receipt_transitions(old, _receipt_rows(new, targets), receipt, BASE)
         assert {row["target"] for row in rows} == {target.replace("/", "-") for target in targets}
@@ -249,19 +251,19 @@ def test_plan_receipt_transitions_yields_only_the_receipts_rows():
 
 
 def test_transitions_bind_all_arches_identity_version_and_archive():
-    old = candidates("v1.2.3", "a" * 40, "1" * 64)
+    old = candidates("v1.2.3", "a" * 40, "1" * 64, historical=True)
     old["schema"] = 1
     del old["smoke_results"]
     with pytest.raises(ValueError, match="does not match release identity"):
         validate_candidates(old, old["tag"], old["commit"], BASE, archive=old["archive"])
-    old = candidates("v1.2.3", "a" * 40, "1" * 64)
-    new = candidates("v1.2.4", "b" * 40, "2" * 64, archive="rc.1-v1.2.4")
+    old = candidates("v1.2.3", "a" * 40, "1" * 64, historical=True)
+    new = candidates("v1.2.4", "b" * 40, "2" * 64, archive="rc.1-v1.2.4", historical=True)
     require_stable_identity(new["tag"], new["commit"])
     for tag in ("canary.20260907T143420Z-v1.2.4", "v1.2.4-rc", "rc.1-v1.2.4"):
         with pytest.raises(ValueError):
             require_stable_identity(tag, new["commit"])
     transitions = plan_transitions(old, new, BASE)
-    assert {row["target"] for row in transitions} == {"windows-x64", "windows-arm64", "macos-arm64"}
+    assert {row["target"] for row in transitions} == {"macos-arm64"}
     assert all(row["transition"]["new"]["commit"] == new["commit"] for row in transitions)
     assert all(row["transition"]["new"]["artifact"]["url"].startswith(f"{BASE}/releases/tag/{new['archive']}/")
                for row in transitions)
@@ -270,7 +272,7 @@ def test_transitions_bind_all_arches_identity_version_and_archive():
     missing["packages"] = [row for row in missing["packages"] if row["platform"] != "macos"]
     missing["smoke_results"]["smoke-darwin-arm64"] = {"result": "skipped"}
     assert {row["target"] for row in plan_transitions(old, missing, BASE)} == \
-        {"windows-x64", "windows-arm64"}
+        set()
     with pytest.raises(ValueError, match="identity"):
         validate_candidates(new, new["tag"], old["commit"], BASE, archive=new["archive"])
     windows = next(i for i, row in enumerate(new["packages"]) if row["platform"] == "windows")
@@ -278,7 +280,7 @@ def test_transitions_bind_all_arches_identity_version_and_archive():
         changed = copy.deepcopy(new)
         changed["packages"][windows][key] = value
         with pytest.raises(ValueError):
-            plan_transitions(old, changed, BASE)
+            plan_receipt_transitions(old, _receipt_rows(changed, {"windows/x64", "windows/arm64"}), "win32-bundle", BASE)
     mutable = copy.deepcopy(new)
     mutable["packages"][windows]["artifact"]["url"] = f"{BASE}/releases/win32/stable/current.msixbundle"
     with pytest.raises(ValueError, match="immutable"):
@@ -289,7 +291,7 @@ def test_transitions_bind_all_arches_identity_version_and_archive():
         with pytest.raises(ValueError, match="path encoding"):
             plan_transitions(old, traversal, BASE)
     with pytest.raises(ValueError, match="increase"):
-        plan_transitions(new, candidates("v1.2.3", "a" * 40, "1" * 64), BASE)
+        plan_transitions(new, candidates("v1.2.3", "a" * 40, "1" * 64, historical=True), BASE)
 
 
 @pytest.fixture
@@ -532,11 +534,11 @@ def test_a_claim_cut_before_lanes_existed_reads_as_the_lane_set_that_gated_the_s
         validate_claim({**old, "includeMacosIntel": True}, version="0.21.7", attempt=11, commit=commit)
     untested = {**old, "skipTests": True}
     assert validate_claim(untested, version="0.21.7", attempt=11, commit=commit)["lanes"] == frozenset(
-        {"docker", "windows", "windows-store", "macos-arm64"})
+        {"docker", "macos-arm64"})
     # skipBundles built the image and nothing else a bundle touches, tests included.
     bundleless = {**old, "skipBundles": True}
     assert validate_claim(bundleless, version="0.21.7", attempt=11, commit=commit)["lanes"] == frozenset(
-        {"docker", "ci", "nix", "docker-tests", "windows-live", "install-e2e", "bootstrap-version", "termux-checks"})
+        {"docker", "ci", "nix", "docker-tests", "install-e2e", "bootstrap-version", "termux-checks"})
     # The keys stay exact, never loose: a non-boolean, an unknown key or a mix of shapes is refused.
     new = {k: v for k, v in old.items() if not k.startswith("skip")}
     # A lanes claim without a revision was cut when `windows` also meant the Store bundle (rc.2-v0.22.1).
@@ -585,14 +587,19 @@ def test_a_default_claim_builds_no_termux_and_lanes_restore_it(
     stored, _ = r2_server.store[f"releases/tag/{ATTEMPT}/release-candidates.json"]
     manifest = json.loads(stored)
     assert {f"{row['platform']}/{row['arch']}" for row in manifest["packages"]} == {
-        "macos/arm64", "windows/x64", "windows/arm64"}
+        "macos/arm64"}
     stable.validate_candidates(manifest, "v1.2.3", RECEIPT_COMMIT, https_origin.base,
                                RELEASE_EPOCH, archive=ATTEMPT)
     stable.require_targets_match_claim(manifest, lane_set.DEFAULT)
     with pytest.raises(ValueError, match="differ from the claim"):
         stable.require_targets_match_claim(manifest, lane_set.select(with_=["termux"]))
     # A smoke that claims to have passed for a target nobody built is refused.
-    lean = {**manifest, "packages": [row for row in manifest["packages"] if row["platform"] != "macos"]}
+    lean = candidates("v1.2.3", RECEIPT_COMMIT, "c" * 64, archive=ATTEMPT, historical=True)
+    lean["releaseEpoch"] = RELEASE_EPOCH
+    lean["packages"] = [row for row in lean["packages"] if row["platform"] == "windows"]
+    for row in lean["packages"]:
+        row["version"] = row["executableVersion"] = WINDOWS_VERSION
+        row["artifact"]["url"] = row["artifact"]["url"].replace(BASE, https_origin.base)
     with pytest.raises(ValueError, match="did not build"):
         stable.validate_candidates(lean, "v1.2.3", RECEIPT_COMMIT, https_origin.base,
                                    RELEASE_EPOCH, archive=ATTEMPT)
@@ -629,103 +636,12 @@ def test_a_termux_only_claim_assembles_a_termux_only_manifest(
     assert f"releases/tag/{ATTEMPT}/release-candidates.json" not in r2_server.store
 
 
-def test_a_windows_only_claim_assembles_a_windows_only_manifest(
-        tmp_path, r2_server, https_origin, monkeypatch):
-    """--only windows,docker: no macOS handoff exists, so none is read and no macOS row appears."""
-    from scripts.releases import stable
-
-    https_origin.store = r2_server.store
-    built = tmp_path / "built"
-    built.mkdir()
-    _stage_windows_handoff(built, "x64")
-    _stage_windows_handoff(built, "arm64")
-    _stage_universal_bundle(built, store=False)
-    lanes = lane_set.select(only=["windows", "docker"])
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lanes))
-    calls = _calls(lanes)
-    env = {**_receipt_env(tmp_path, https_origin.base), "RELEASE_NEEDS": json.dumps(calls)}
-    stable.main(["candidate-manifest"], env)
-    manifest = json.loads(r2_server.store[f"releases/tag/{ATTEMPT}/release-candidates.json"][0])
-    assert {f"{row['platform']}/{row['arch']}" for row in manifest["packages"]} == {"windows/x64", "windows/arm64"}
-    # Nothing smoked: the claim has no smoke lane, so every smoke is recorded skipped.
-    assert manifest["smoke_results"] == {job: {"result": "skipped"} for job in stable.SMOKE_JOBS}
-    stable.require_smokes_match_claim(manifest, lanes)
-    stable.require_targets_match_claim(manifest, lanes)
 
 
-def test_a_store_only_claim_assembles_a_manifest_with_the_store_bundle_and_no_packages(
-        tmp_path, r2_server, https_origin, monkeypatch):
-    """--only windows-store: the per-arch handoffs carry unsigned Store MSIX and no metadata."""
-    from scripts.releases import stable
-
-    https_origin.store = r2_server.store
-    built = tmp_path / "built"
-    built.mkdir()
-    for arch in ("x64", "arm64"):
-        (built / f"Store-Product-1.2.3-win-{arch}.msix").write_bytes(f"store msix: {arch}".encode())
-        from scripts.releases import handoff
-        handoff.stage(ATTEMPT, RECEIPT_COMMIT, f"win32-{arch}", built, [f"Store-Product-1.2.3-win-{arch}.msix"])
-    _stage_universal_bundle(built, signed=False)
-    lanes = lane_set.select(only=["windows-store"])
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lanes))
-    env = {**_receipt_env(tmp_path, https_origin.base), "RELEASE_NEEDS": json.dumps(_calls(lanes))}
-    stable.main(["candidate-manifest"], env)
-    manifest = json.loads(r2_server.store[f"releases/tag/{ATTEMPT}/release-candidates.json"][0])
-    assert manifest["packages"] == []
-    assert [file["path"] for file in manifest["files"] if file["path"].endswith(".msixbundle")] == [
-        "Store-Product-1.2.3-win.msixbundle"]
-    stable.validate_candidates(manifest, "v1.2.3", RECEIPT_COMMIT, https_origin.base, RELEASE_EPOCH, archive=ATTEMPT)
-    stable.require_smokes_match_claim(manifest, lanes)
-    stable.require_targets_match_claim(manifest, lanes)
 
 
-def test_a_store_plus_macos_claim_records_only_the_macos_smoke(
-        tmp_path, r2_server, https_origin, monkeypatch):
-    """--without windows: the Windows candidate calls run for the Store bundle and succeed, but no
-    Windows package is smoked, so their success is not a smoke result."""
-    from scripts.releases import handoff, stable
-
-    https_origin.store = r2_server.store
-    built = tmp_path / "built"
-    built.mkdir()
-    _stage_darwin_handoff(built, "arm64")
-    for arch in ("x64", "arm64"):
-        (built / f"Store-Product-1.2.3-win-{arch}.msix").write_bytes(f"store msix: {arch}".encode())
-        handoff.stage(ATTEMPT, RECEIPT_COMMIT, f"win32-{arch}", built, [f"Store-Product-1.2.3-win-{arch}.msix"])
-    _stage_universal_bundle(built, signed=False)
-    lanes = lane_set.select(without=["windows"])
-    assert lane_set.runs_smokes(lanes) and "windows-store" in lanes
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lanes))
-    calls = _calls(lanes)
-    assert calls["candidates-win32-x64"] == {"result": "success"}
-    env = {**_receipt_env(tmp_path, https_origin.base), "RELEASE_NEEDS": json.dumps(calls)}
-    stable.main(["candidate-manifest"], env)
-    manifest = json.loads(r2_server.store[f"releases/tag/{ATTEMPT}/release-candidates.json"][0])
-    assert {f"{row['platform']}/{row['arch']}" for row in manifest["packages"]} == {"macos/arm64"}
-    assert manifest["smoke_results"]["smoke-darwin-arm64"] == {"result": "success"}
-    assert manifest["smoke_results"]["smoke-win32-x64"] == {"result": "skipped"}
-    stable.require_smokes_match_claim(manifest, lanes)
-    stable.require_targets_match_claim(manifest, lanes)
 
 
-def test_the_manifest_refuses_a_windows_bundle_the_claims_lanes_did_not_build(
-        tmp_path, r2_server, https_origin, monkeypatch):
-    """A signed bundle under a Store-only claim, or a missing Store bundle under `windows` + `windows-store`."""
-    from scripts.releases import stable
-
-    https_origin.store = r2_server.store
-    built = tmp_path / "built"
-    built.mkdir()
-    _stage_windows_handoff(built, "x64")
-    _stage_windows_handoff(built, "arm64")
-    _stage_universal_bundle(built, store=False)
-    for lanes, message in ((["windows", "windows-store"], "Store bundle"), (["windows-store"], "signed Windows bundle")):
-        lanes = lane_set.select(only=lanes)
-        monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lanes))
-        env = {**_receipt_env(tmp_path, https_origin.base), "RELEASE_NEEDS": json.dumps(_calls(lanes))}
-        with pytest.raises(ValueError, match=message):
-            stable.main(["candidate-manifest"], env)
-    assert f"releases/tag/{ATTEMPT}/release-candidates.json" not in r2_server.store
 
 
 def _claim_fixture(tmp_path, *, tag, version, lanes=lane_set.DEFAULT):
@@ -899,7 +815,7 @@ def test_publish_attempt_writes_the_receipt_retargets_and_copies_no_bytes(tmp_pa
 
 
 @pytest.mark.parametrize("lanes,binds_manifest,binds_docker", [
-    (["windows"], True, False), (["docker"], False, True), ([], False, False)])
+    (["macos-arm64"], True, False), (["docker"], False, True), ([], False, False)])
 def test_the_final_receipt_binds_only_what_the_claims_lanes_built(
         tmp_path, monkeypatch, lanes, binds_manifest, binds_docker):
     from scripts.releases import stable
@@ -1054,7 +970,7 @@ def _calls(lanes=lane_set.NAMES):
     return {call: {"result": "success" if runs[call] else "skipped"} for call in lane_set.CANDIDATE_CALLS}
 
 
-def _fake_stable_context(*, lanes=lane_set.NAMES):
+def _fake_stable_context(*, lanes=frozenset(lane_set.NAMES) - lane_set.RETIRED):
     def context(env):
         return "v1.2.3", RECEIPT_COMMIT, {"claim_tag": ATTEMPT, "claim_object": "0" * 40,
                                           "claim_epoch": RELEASE_EPOCH, "lanes": frozenset(lanes)}
@@ -1148,7 +1064,7 @@ def test_stage_receipt_publishes_both_windows_rows_from_the_bundle(tmp_path, r2_
     _stage_windows_handoff(built, "x64")
     _stage_windows_handoff(built, "arm64")
     _stage_universal_bundle(built)
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context())
+    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lane_set.NAMES))
     stable.main(["stage-receipt", "--receipt", "win32-bundle"], _receipt_env(tmp_path, https_origin.base))
 
     stored, _ = r2_server.store[f"releases/tag/{ATTEMPT}/win32-bundle-receipt.json"]
@@ -1194,7 +1110,7 @@ def _stage_termux_handoff(built):
 
 def _local_baseline(base):
     """The published previous stable, keyed to the fixture's HTTPS origin."""
-    baseline = candidates("v1.2.2", "9" * 40, "3" * 64)
+    baseline = candidates("v1.2.2", "9" * 40, "3" * 64, historical=True)
     for row in baseline["packages"]:
         row["artifact"]["url"] = row["artifact"]["url"].replace(BASE, base)
     return baseline
@@ -1231,7 +1147,7 @@ def _staged_receipt(tmp_path, r2_server, https_origin, monkeypatch, receipt):
         _stage_windows_handoff(built, "x64")
         _stage_windows_handoff(built, "arm64")
         _stage_universal_bundle(built)
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context())
+    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lane_set.NAMES))
     stable.main(["stage-receipt", "--receipt", receipt], _receipt_env(tmp_path, https_origin.base))
     key = f"releases/tag/{ATTEMPT}/{receipt}-receipt.json"
     stored, _ = r2_server.store[key]
@@ -1331,7 +1247,7 @@ def test_candidate_manifest_needs_every_call_and_stages_the_archive_manifest(
     stored, _ = r2_server.store[f"releases/tag/{ATTEMPT}/release-candidates.json"]
     manifest = json.loads(stored)
     assert {f"{row['platform']}/{row['arch']}" for row in manifest["packages"]} == {
-        "macos/arm64", "windows/x64", "windows/arm64", "termux/aarch64"}
+        "macos/arm64", "termux/aarch64"}
     stable.validate_candidates(manifest, "v1.2.3", RECEIPT_COMMIT, https_origin.base,
                                RELEASE_EPOCH, archive=ATTEMPT)
     emitted = dict(line.split("=", 1)
@@ -1363,12 +1279,12 @@ def test_a_claim_without_the_smoke_lane_records_skipped_smokes_never_passed(
     _stage_windows_handoff(built, "arm64")
     _stage_universal_bundle(built)
     _stage_termux_handoff(built)
-    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lane_set.select(only=lane_set.NAMES, without=["smoke"])))
+    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lane_set.select(only=set(lane_set.NAMES) - lane_set.RETIRED, without=["smoke"])))
     calls = _calls()
     env = {**_receipt_env(tmp_path, https_origin.base), "RELEASE_NEEDS": json.dumps(calls)}
     # A build call that failed still leaves no manifest, even with the smokes off.
-    failed = {**env, "RELEASE_NEEDS": json.dumps({**calls, "candidates-win32-x64": {"result": "failure"}})}
-    with pytest.raises(ValueError, match="candidates-win32-x64"):
+    failed = {**env, "RELEASE_NEEDS": json.dumps({**calls, "candidates-darwin-arm64": {"result": "failure"}})}
+    with pytest.raises(ValueError, match="candidates-darwin-arm64"):
         stable.main(["candidate-manifest"], failed)
     assert f"releases/tag/{ATTEMPT}/release-candidates.json" not in r2_server.store
 
