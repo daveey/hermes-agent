@@ -38,6 +38,13 @@ const SHORT_NAME_INSTRUCTIONS =
 const SHORT_NAME_MAX_CHARS = 6000
 const SHORT_NAME_PER_MESSAGE = 600
 
+const CONTROL_WRAPPER_RE =
+  /<(system-reminder|context|user-context|delegation-context|task-notification|hermes-context)\b[^>]*>[\s\S]*?<\/\1>/gi
+
+function stripControlWrappers(text: string): string {
+  return text.replace(CONTROL_WRAPPER_RE, ' ')
+}
+
 function extractRowText(row: TranscriptRow): string {
   if (typeof row.text === 'string') {
     return row.text
@@ -81,7 +88,7 @@ export function buildShortNameExcerpt(rows: readonly TranscriptRow[] | null | un
       continue
     }
 
-    const text = extractRowText(row).replace(/\s+/g, ' ').trim()
+    const text = stripControlWrappers(extractRowText(row)).replace(/\s+/g, ' ').trim()
 
     if (text) {
       turns.push(`${role}: ${text.slice(0, SHORT_NAME_PER_MESSAGE)}`)
@@ -128,6 +135,20 @@ export function cleanSuggestedName(raw: null | string | undefined): null | strin
   return words.slice(0, 5).join(' ') || null
 }
 
+function isProfileMismatchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false
+  }
+
+  const record = err as { data?: { reason?: unknown }; message?: unknown }
+
+  if (record.data?.reason === 'profile_mismatch') {
+    return true
+  }
+
+  return typeof record.message === 'string' && record.message.includes('profile_mismatch')
+}
+
 /**
  * Suggest a 2-4 lowercase-word session name using upstream `getSessionMessages`
  * (`/api/sessions/:id/messages`, Aurora + SQLite compatible) + `llm.oneshot`.
@@ -150,19 +171,28 @@ export async function suggestSessionShortName(
     return null
   }
 
-  const profileParam = profile ? { profile } : {}
+  const baseParams = {
+    input: excerpt,
+    instructions: SHORT_NAME_INSTRUCTIONS,
+    max_tokens: 128,
+    task: 'title_generation'
+  }
 
-  const oneshot = await gateway.request<{ text?: string }>(
-    'llm.oneshot',
-    {
-      input: excerpt,
-      instructions: SHORT_NAME_INSTRUCTIONS,
-      max_tokens: 128,
-      task: 'title_generation',
-      ...profileParam
-    },
-    45_000
-  )
+  let oneshot: { text?: string } | undefined
+
+  if (profile) {
+    try {
+      oneshot = await gateway.request<{ text?: string }>('llm.oneshot', { ...baseParams, profile }, 45_000)
+    } catch (err) {
+      if (!isProfileMismatchError(err)) {
+        throw err
+      }
+
+      oneshot = await gateway.request<{ text?: string }>('llm.oneshot', baseParams, 45_000)
+    }
+  } else {
+    oneshot = await gateway.request<{ text?: string }>('llm.oneshot', baseParams, 45_000)
+  }
 
   return cleanSuggestedName(oneshot?.text)
 }

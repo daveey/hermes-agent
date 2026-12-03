@@ -78,6 +78,44 @@ describe('session-rename suggestion helpers', () => {
     expect(request.mock.calls[0]?.[1]).not.toHaveProperty('session_id')
   })
 
+  it('strips injected control wrappers before clipping turns', () => {
+    const rows = [
+      {
+        content: `<system-reminder>${'x'.repeat(800)}</system-reminder>\nfix aurora rename`,
+        role: 'user'
+      }
+    ]
+
+    expect(buildShortNameExcerpt(rows)).toBe('user: fix aurora rename')
+  })
+
+  it('retries llm.oneshot without profile on profile_mismatch (secondary connection row)', async () => {
+    vi.mocked(getSessionMessages).mockResolvedValue({
+      messages: [{ content: 'remote session work', role: 'user' }]
+    } as never)
+
+    const request = vi.fn(
+      async (_method: string, params?: Record<string, unknown>, _timeoutMs?: number) => {
+        if (params?.profile) {
+          throw Object.assign(new Error('profile_mismatch'), { data: { reason: 'profile_mismatch' } })
+        }
+
+        return { text: 'remote work' }
+      }
+    )
+
+    const title = await suggestSessionShortName(
+      { request: request as SuggestRenameGateway['request'] },
+      'sess-remote',
+      'remote-only-profile'
+    )
+
+    expect(title).toBe('remote work')
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[0]?.[1]).toHaveProperty('profile', 'remote-only-profile')
+    expect(request.mock.calls[1]?.[1]).not.toHaveProperty('profile')
+  })
+
   it('returns null without calling llm.oneshot when messages are empty', async () => {
     vi.mocked(getSessionMessages).mockResolvedValue({ messages: [] } as never)
 
