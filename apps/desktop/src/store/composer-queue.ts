@@ -61,6 +61,8 @@ export interface QueuedPromptEntry {
    *  A user gesture — manual send, redirect, queueing a fresh prompt — clears
    *  it, exactly like the composer's in-process counter. */
   drainFailures?: number
+  /** Possibly admitted legacy send: only an explicit action on THIS entry may release it. */
+  legacyUnconfirmed?: true
   /** The submission id a local entry drains under once its words or attachments were edited (else
    *  `id`). The first drain may already be admitted with its ack lost: under that id the edit would
    *  read as the original's retry and settle as delivered without ever running. */
@@ -413,7 +415,7 @@ export const enqueueQueuedPrompt = (
   // against the live persisted queue (mutateSession), so a same-session
   // write from another window that has not fired its storage event yet
   // is merged, not clobbered (#123249).
-  mutateSession(sid, queue => [...queue.map(e => (e.drainFailures ? { ...e, drainFailures: undefined } : e)), entry])
+  mutateSession(sid, queue => [...queue.map(e => (e.drainFailures && !e.legacyUnconfirmed ? { ...e, drainFailures: undefined } : e)), entry])
   // Queueing a new prompt is fresh intent to keep the conversation moving —
   // a park from an earlier Stop must not hold this (or the entries ahead of
   // it) back.
@@ -508,6 +510,31 @@ export const noteQueuedPromptDrainFailure = (key: string | null | undefined, id:
   })
 }
 
+/** Stop both auto-drainers after an unconfirmed legacy send. Persist the exhausted budget so
+ * restarting the app cannot turn retirement of the prepared identity into a fresh replay. */
+export const haltQueuedPromptDrain = (key: string | null | undefined, submissionId: string): boolean => {
+  // Recovery may have resolved a stored key while the queue still uses its runtime alias.
+  // Match only the exact submission identity, including any alias copies, never its text.
+  const sessions = new Set([sidOf(key), ...Object.keys(current())])
+  let found = false
+
+  for (const sid of sessions) {
+    if (!sid) { continue }
+
+    const changed = mutateSession(sid, queue => queue.some(e => queuedSubmissionId(e) === submissionId)
+      ? queue.map(e => queuedSubmissionId(e) === submissionId ? { ...e, legacyUnconfirmed: true, drainFailures: MAX_AUTO_DRAIN_ATTEMPTS } : e)
+      : null)
+
+    if (!changed) { continue }
+    found = true
+    parkQueuedPrompts(sid)
+
+    if (!storageCurrent) { throw new Error('Could not persist the halted prompt queue; its submission identity was preserved') }
+  }
+
+  return found
+}
+
 /** Clear a queued entry's persisted drain-failure budget — the queue-panel
  *  sibling of the composer's in-process counter reset. Called on the user
  *  gestures that express fresh intent to send (manual send, redirect, and
@@ -520,11 +547,11 @@ export const clearQueuedPromptDrainFailures = (key: string | null | undefined, i
   }
 
   mutateSession(sid, queue => {
-    if (!queue.some(e => e.id === id && e.drainFailures)) {
+    if (!queue.some(e => e.id === id && (e.drainFailures || e.legacyUnconfirmed))) {
       return null
     }
 
-    return queue.map(e => (e.id === id ? { ...e, drainFailures: undefined } : e))
+    return queue.map(e => (e.id === id ? { ...e, drainFailures: undefined, legacyUnconfirmed: undefined } : e))
   })
 }
 

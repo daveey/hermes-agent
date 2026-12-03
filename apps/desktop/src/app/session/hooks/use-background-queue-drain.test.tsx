@@ -9,6 +9,7 @@ import {
   $queuedPromptsBySession,
   enqueueQueuedPrompt,
   getQueuedPrompts,
+  haltQueuedPromptDrain,
   MAX_AUTO_DRAIN_ATTEMPTS,
   migrateQueuedPrompts,
   parkQueuedPrompts,
@@ -164,6 +165,28 @@ describe('useBackgroundQueueDrain', () => {
     } finally {
       delete (window.navigator as { locks?: unknown }).locks
     }
+  })
+
+  it('does not replay a submission halted while a background drain waited for the claim', async () => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+
+    const request = vi.fn(async (_name: string, run: () => Promise<unknown>) => { await gate;
+
+ return run() })
+
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } })
+
+    try {
+      const entry = enqueueQueuedPrompt('stored-session-a', { text: 'uncertain', attachments: [] })!
+      const submitText = vi.fn(async () => true)
+      render(<Harness runtimeMap={{ current: new Map([['stored-session-a', 'rt-session-a']]) }} submitText={submitText} />)
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+      act(() => { haltQueuedPromptDrain('stored-session-a', entry.id) })
+      await act(async () => { release(); await gate })
+      expect(submitText).not.toHaveBeenCalled()
+      expect(getQueuedPrompts('stored-session-a')[0].legacyUnconfirmed).toBe(true)
+    } finally { delete (window.navigator as { locks?: unknown }).locks }
   })
 
   it('forwards queued displayText so frozen @terminal chips render in the bubble', async () => {

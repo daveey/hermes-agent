@@ -1,0 +1,125 @@
+import { JsonRpcGatewayError } from '@hermes/shared'
+import { beforeEach, expect, it, vi } from 'vitest'
+
+import { $parkedQueueSessions, $queuedPromptsBySession, enqueueQueuedPrompt } from '@/store/composer-queue'
+import { pageStorage } from '@/test/page-storage'
+
+import { isDefiniteSubmitRefusal, LegacySendUnconfirmed, legacySubmissionPolicy } from './legacy-submission-policy'
+import { type PreparedSubmission, readPreparedSubmission, writePreparedSubmission } from './prepared-submissions'
+
+const prepared = (overrides: Partial<PreparedSubmission> = {}): PreparedSubmission => ({
+  id: 'input',
+  text: 'resume',
+  attachments: [],
+  params: {},
+  owner: null,
+  ...overrides
+})
+
+beforeEach(() => {
+  localStorage.clear()
+  $queuedPromptsBySession.set({})
+  $parkedQueueSessions.set({})
+  vi.restoreAllMocks()
+})
+
+it.each(['refused', 'aborted'] as const)('only a proven %s outcome permits legacy fallback', outcome => {
+  const entry = prepared({ outcome })
+  expect(legacySubmissionPolicy.uncertain(entry)).toBe(false)
+  expect(legacySubmissionPolicy.uncertain({ ...entry, earlierUnknown: true })).toBe(true)
+  expect(legacySubmissionPolicy.uncertain({ ...entry, outcome: undefined })).toBe(true)
+  expect(legacySubmissionPolicy.uncertain({ ...entry, outcome: 'unknown' })).toBe(true)
+  expect(legacySubmissionPolicy.uncertain(undefined)).toBe(false)
+})
+
+it('only answers that admitted nothing are definite refusals', () => {
+  const gateway = (code: number, reason?: string) => new JsonRpcGatewayError('refused', { code, data: reason ? { reason } : undefined })
+
+  expect(isDefiniteSubmitRefusal(gateway(4009))).toBe(true)
+  expect(isDefiniteSubmitRefusal(gateway(4090, 'SESSION_NOT_OWNED'))).toBe(true)
+  expect(isDefiniteSubmitRefusal(gateway(4090, 'SESSION_OWNER_UNCONFIRMED'))).toBe(false)
+  expect(isDefiniteSubmitRefusal(gateway(4094))).toBe(true)
+  expect(isDefiniteSubmitRefusal(new Error('session not found'))).toBe(true)
+  expect(isDefiniteSubmitRefusal(new Error('request timed out: prompt.submit'))).toBe(false)
+  expect(isDefiniteSubmitRefusal(new Error('socket closed before acknowledgement'))).toBe(false)
+})
+
+it('falls back identityless only on a pre-admission refusal of a send with no unknown earlier attempt', async () => {
+  const send = vi.fn(async () => 'identityless')
+  const base = { admittedReceipt: 'admitted', preAdmission: true, uncertain: false }
+
+  await expect(legacySubmissionPolicy.fallback(new Error('x'), base, send)).resolves.toBe('identityless')
+  expect(send).toHaveBeenCalledTimes(1)
+
+  const timeout = new Error('timeout')
+  await expect(legacySubmissionPolicy.fallback(timeout, { ...base, preAdmission: false }, send)).rejects.toBe(timeout)
+  await expect(legacySubmissionPolicy.fallback(timeout, { ...base, legacyAttempted: true }, send)).rejects.toBe(timeout)
+  await expect(legacySubmissionPolicy.fallback(timeout, { ...base, uncertain: true }, send)).rejects.toBeInstanceOf(LegacySendUnconfirmed)
+
+  const conflict = new JsonRpcGatewayError('conflict', { code: 4000, data: { reason: 'admission_conflict', field: 'request_id' } })
+  await expect(legacySubmissionPolicy.fallback(conflict, { ...base, uncertain: true }, send)).resolves.toBe('admitted')
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('a replay after an unanswered attempt is uncertain; one after a definite refusal is not', async () => {
+  const onReplay = vi.fn()
+  const answers = [new Error('request timed out'), new JsonRpcGatewayError('busy', { code: 4009 }), 'ok']
+
+  const run = legacySubmissionPolicy.noteUnansweredReplays(async () => {
+    const next = answers.shift()
+
+    if (next instanceof Error) { throw next }
+
+    return next
+  }, onReplay)
+
+  await expect(run()).rejects.toThrow('timed out')
+  expect(onReplay).not.toHaveBeenCalled()
+  await expect(run()).rejects.toThrow('busy')
+  expect(onReplay).toHaveBeenCalledTimes(1)
+  await expect(run()).resolves.toBe('ok')
+  expect(onReplay).toHaveBeenCalledTimes(2)
+})
+
+it('journals each attempt as unknown until it ends, and never downgrades an earlier unknown', async () => {
+  const entry = prepared()
+  await legacySubmissionPolicy.begin('key', entry)
+  expect((await readPreparedSubmission('key'))?.outcome).toBeUndefined()
+
+  await legacySubmissionPolicy.failed('key', entry, new JsonRpcGatewayError('not owned', { code: 4090, data: { reason: 'SESSION_NOT_OWNED' } }), false)
+  expect((await readPreparedSubmission('key'))?.outcome).toBe('refused')
+
+  // A refused attempt that follows an unanswered replay is unknown.
+  await legacySubmissionPolicy.begin('key', entry)
+  await legacySubmissionPolicy.failed('key', entry, new JsonRpcGatewayError('not owned', { code: 4090 }), true)
+  expect((await readPreparedSubmission('key'))?.outcome).toBe('unknown')
+
+  // Once unknown, a later refusal cannot erase it.
+  await legacySubmissionPolicy.begin('key', entry)
+  expect((await readPreparedSubmission('key'))?.earlierUnknown).toBe(true)
+  await legacySubmissionPolicy.failed('key', entry, new JsonRpcGatewayError('busy', { code: 4009 }), false)
+  expect((await readPreparedSubmission('key'))).toMatchObject({ outcome: 'unknown', earlierUnknown: true })
+})
+
+it('preserves the prepared identity if persisting the queue halt fails', async () => {
+  const entry = prepared()
+  await writePreparedSubmission('prepared', entry)
+  enqueueQueuedPrompt('stored', { id: entry.id, text: entry.text, attachments: [] })
+  const storage = pageStorage()
+  const setItem = storage.setItem
+
+  vi.spyOn(storage, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    if (key === 'hermes.desktop.composerQueue.v1') { throw new Error('ENOSPC') }
+    setItem.call(this, key, value)
+  })
+  await expect(legacySubmissionPolicy.retire('prepared', entry, 'stored', 'Prompt failed')).rejects.toThrow('Could not persist')
+  expect(await readPreparedSubmission('prepared')).toEqual(entry)
+  expect($parkedQueueSessions.get().stored).toBe(true)
+})
+
+it('preserves the prepared identity if a required queue halt finds no exact entry', async () => {
+  const entry = prepared({ id: 'missing-input' })
+  await writePreparedSubmission('missing-prepared', entry)
+  await expect(legacySubmissionPolicy.retire('missing-prepared', entry, 'wrong-key', 'Prompt failed', true)).rejects.toThrow('Could not locate')
+  expect(await readPreparedSubmission('missing-prepared')).toEqual(entry)
+})

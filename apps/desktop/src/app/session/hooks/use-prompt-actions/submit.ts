@@ -50,13 +50,11 @@ import { routeTargetFromToken, sessionContextDrift } from '../session-context-dr
 import type { CreateBackendSessionForSend } from '../use-session-actions/create-overrides'
 import { resolveSessionOwner, resolveSessionProfile } from '../use-session-actions/utils'
 
+import { isPreAdmissionRefusal, legacySubmissionPolicy } from './legacy-submission-policy'
 import {
-  adoptPreparedSubmission,
-  type PreparedSubmission,
   preparedSubmissionKey,
   preparedSubmissionSlot,
-  removePreparedSubmission,
-  writePreparedSubmission
+  removePreparedSubmission
 } from './prepared-submissions'
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import { captureSubmissionDestination, destinationAfterCreate, sameAuthorityPublishedOwner } from './submission-destination'
@@ -64,11 +62,9 @@ import {
   acquireSubmitInFlight,
   type GatewayRequest,
   inlineErrorMessage,
-  isAdmittedSubmissionConflict,
   isForwardedReceipt,
   isProviderSetupError,
   isSessionBusyError,
-  isSessionNotFoundError,
   isTargetSessionBusy,
   isVoiceStoppedReceipt,
   ownershipErrorSurface,
@@ -309,17 +305,6 @@ type SubmitReceipt = Pick<PromptSubmitResult, 'forwarded' | 'user_row_id'> & {
   status?: string
   /** TUI-26: the owner ended the session's voice chat on a typed stop phrase and admitted nothing. */
   voice_stopped?: boolean
-}
-
-/** A refusal the backend issued before admitting anything, so an identityless retry cannot duplicate a turn. */
-function isPreAdmissionRefusal(error: unknown): boolean {
-  if (!error || typeof error !== 'object' || !('code' in error)) {
-    return false
-  }
-
-  const { code, message } = error as { code?: unknown; message?: unknown }
-
-  return code === 4094 || (code === 4000 && typeof message === 'string' && /submission_id/.test(message))
 }
 
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
@@ -589,34 +574,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         )
 
       let startingRouteToken = getRouteToken()
-      let retained: PreparedSubmission | undefined
-      let retainedKey: string | undefined
 
-      try {
-        // Only an explicit retry (the caller names the uncertain send's identity) reuses a
-        // retained entry; a new message with the same text is a new turn.
-        const adopted = options?.submission_id
-          ? await adoptPreparedSubmission(retryKeyForTarget(), options.submission_id)
-          : undefined
+      const adopted = await legacySubmissionPolicy.adopt(
+        retryKeyForTarget, options,
+        resolveComposerSessionKey(targetStoredSessionId ?? sessionId, $sessions.get()), copy.promptFailed
+      )
 
-        retained = adopted?.entry
-        retainedKey = adopted?.key
-
-        // A legacy send has no deduplication identity. After an ambiguous ACK
-        // even an upgraded server cannot safely admit it under the saved ID, so
-        // the retry is refused once, visibly, and the entry is retired: sending
-        // the words again afterwards is the user's informed new turn.
-        if (retained?.legacyAttempted && retainedKey) {
-          await removePreparedSubmission(retainedKey, retained.id).catch(error => console.warn('[prepared-submission-retire]', error))
-          notify({ kind: 'warning', title: copy.promptFailed, message: translateNow('promptNotices.legacySendUnconfirmed') })
-
-          return false
-        }
-      } catch (err) {
-        notifyError(err, copy.promptFailed)
-
+      if (adopted === false) {
         return false
       }
+
+      const retained = adopted?.entry
+      const retainedKey = adopted?.key
 
       let destination = retained
         ? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway, retained)
@@ -629,22 +598,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         ? routedStoredSessionId
         : (selectedStoredSessionId ?? routedStoredSessionId)
 
-      // Selection publishes independently from the durable route. Keep its
-      // entry snapshot as the drift baseline instead of rewriting history to
-      // the routed target: an already-stale ref is not evidence that the user
-      // switched chats while this submit was in flight.
+      // Preserve the entry selection as drift baseline: a stale route ref is not a user switch.
       let startingSelectedStoredSessionId = selectedStoredSessionId
 
-      // Reason string (or null) for why the session context genuinely drifted
-      // under this in-flight submit. sessionContextDrift ignores the churn a
-      // busy gateway produces (selection null-resets on a gateway/profile
-      // switch, search/hash-only route changes, background active-ref
-      // retargets) so a second-session send doesn't silently abort — it fires
-      // only on a real move to a DIFFERENT chat. Reads the live refs/route each
-      // call and measures against the (mutable) baseline, which is re-pinned to
-      // the created chat after createBackendSessionForSend. submitTargetStoredId
-      // is the stored session this submit targets, so a move ONTO it (the
-      // pipeline's own re-home) is never counted as drift.
+      // Ignore gateway selection churn; abort only a genuine move to another chat.
+      // Compare against the captured selection and re-pin after creating a chat.
       const sessionDriftReason = (): string | null =>
         targetStartedInCurrentView
           ? sessionContextDrift({
@@ -1143,6 +1101,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       let acceptedByServer = false
+
       try {
         // Attach runs BEFORE prompt.submit, so a stale runtime id fails there
         // first and submit's own recovery never runs — that asymmetry is why
@@ -1228,9 +1187,14 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         }
 
         const retryKey = retainedKey ?? (await preparedSubmissionSlot(retryKeyForTarget()))
-        await writePreparedSubmission(retryKey, prepared)
+        // Snapshot before `begin` clears the last attempt's outcome: only a proven refusal lets a
+        // retained identity fall back identityless.
+        const priorSendUnconfirmed = legacySubmissionPolicy.uncertain(retained)
+        await legacySubmissionPolicy.begin(retryKey, prepared, priorSendUnconfirmed)
 
         if (sessionDriftReason()) {
+          await legacySubmissionPolicy.aborted(retryKey, prepared)
+
           return abortForSessionSwitch(liveSessionId)
         }
 
@@ -1241,6 +1205,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // through the same helper so one policy covers the whole bug class.
         let submitErr: unknown = null
         let legacyAccepted = false
+        let replayUncertain = priorSendUnconfirmed
         // The identity the backend actually accepted: the live runtime id,
         // replaced below when a stale binding was recovered.
         let acceptedRuntimeSessionId = liveSessionId
@@ -1256,7 +1221,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
             sessionId,
             recoverStoredSessionId,
-            liveId =>
+            legacySubmissionPolicy.noteUnansweredReplays((liveId: string) =>
               withSessionBusyRetry(async () => {
                 // Recovery can re-enter this callback within the same submit.
                 // An identityless write cannot be deduplicated after a lost ACK.
@@ -1271,48 +1236,33 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 } catch (error) {
                   // A retry whose payload no longer matches its admitted original (an attachment send
                   // offered back as text) is that original: settled as the dedupe it is, no new turn.
-                  if (isAdmittedSubmissionConflict(error)) {
-                    return { status: 'terminal', submission_id: submissionId }
-                  }
-
                   // 4094 is an explicit PRE-admission capability refusal; 4000 is the
                   // legacy `hermes serve` contract refusing `submission_id` as an unknown
                   // key (version skew) before any handler ran. Both are pre-admission and
-                  // safe to retry identityless. Never downgrade on a timeout, malformed
-                  // ACK or an ambiguous retry.
-                  if (!isPreAdmissionRefusal(error) || prepared.legacyAttempted) {
-                    throw error
-                  }
+                  // safe to retry identityless. Never downgrade on a timeout, malformed ACK or an
+                  // ambiguous retry, and never when an earlier attempt of this retained identity
+                  // may have been admitted: that intent is retired instead (LegacySendUnconfirmed).
+                  return await legacySubmissionPolicy.fallback<SubmitReceipt>(
+                    error,
+                    {
+                      admittedReceipt: { status: 'terminal', submission_id: submissionId },
+                      preAdmission: isPreAdmissionRefusal(error),
+                      legacyAttempted: prepared.legacyAttempted,
+                      uncertain: replayUncertain
+                    },
+                    async () => {
+                      const result = await legacySubmissionPolicy.sendIdentityless<SubmitReceipt>(
+                        retryKey, prepared, params,
+                        legacyParams => requestGateway<SubmitReceipt>('prompt.submit', legacyParams, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                      )
 
-                  prepared.legacyAttempted = true
-                  await writePreparedSubmission(retryKey, prepared)
-                  const { submission_id: _id, ...legacyParams } = params
+                      legacyAccepted = true
 
-                  let result: SubmitReceipt
-
-                  try {
-                    result = await requestGateway<SubmitReceipt>(
-                      'prompt.submit',
-                      legacyParams,
-                      PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
-                    )
-                  } catch (legacyError) {
-                    // "session not found" is refused before admission: nothing ran under this identityless
-                    // send, so the stale-runtime recovery below may offer it again on the recovered runtime
-                    // (a queued message drained right after its backend restarted).
-                    if (isSessionNotFoundError(legacyError)) {
-                      prepared.legacyAttempted = false
-                      await writePreparedSubmission(retryKey, prepared)
+                      return result
                     }
-
-                    throw legacyError
-                  }
-
-                  legacyAccepted = true
-
-                  return result
+                  )
                 }
-              }),
+              }), () => { replayUncertain = true }),
             {
               requestGateway,
               driftReason: sessionDriftReason,
@@ -1443,13 +1393,30 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           acceptedRuntimeSessionId = receiptSessionId
           acceptedByServer = true
         } catch (firstErr) {
+          // Halt unknown identityless queue attempts (and an uncertain retained identity that was refused)
+          // before releasing the queue claim: a second window cannot adopt our held journal lock and
+          // would otherwise send the entry fresh. The prepared identity is retired only after the exact
+          // queue entry is halted; if that fails the identity is preserved and the send fails instead.
+          if (legacySubmissionPolicy.unconfirmed(firstErr, prepared, options?.fromQueue)) {
+            dropOptimistic(sessionId)
+            releaseBusy()
+
+            return await legacySubmissionPolicy.retire(
+              retryKey,
+              prepared,
+              resolveComposerSessionKey(targetStoredSessionId ?? sessionId, $sessions.get()),
+              copy.promptFailed,
+              options?.fromQueue
+            )
+          }
+
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
 
             return abortForSessionSwitch(sessionId)
           }
 
-          submitErr = firstErr
+          submitErr = await legacySubmissionPolicy.failed(retryKey, prepared, firstErr, replayUncertain)
         }
 
         if (submitErr !== null) {

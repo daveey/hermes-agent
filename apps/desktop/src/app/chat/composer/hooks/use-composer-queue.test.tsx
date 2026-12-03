@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { legacySubmissionPolicy } from '@/app/session/hooks/use-prompt-actions/legacy-submission-policy'
 import type { HermesConnection } from '@/global'
 import { clearComposerTerminalSelections, setComposerTerminalSelection } from '@/store/composer'
 import {
@@ -9,6 +10,7 @@ import {
   enqueueQueuedPrompt,
   getFrozenQueuedTransport,
   getQueuedPrompts,
+  haltQueuedPromptDrain,
   isQueueParked,
   MAX_AUTO_DRAIN_ATTEMPTS,
   parkQueuedPrompts,
@@ -200,6 +202,62 @@ describe('useComposerQueue park integration', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('an unconfirmed legacy retirement stops auto-drain across a reload and permits an informed manual send', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'maybe sent' })!
+      const { hook, onSubmit } = renderQueueHook({ busy: true })
+      onSubmit.mockImplementation(async () => legacySubmissionPolicy.retire('retained-key', {
+        id: entry.id, text: entry.text, attachments: [], params: {}, owner: null
+      }, SESSION_KEY, 'Prompt failed'))
+      hook.rerender({ busy: false })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+      expect($notifications.get()).toHaveLength(1)
+      act(() => { enqueueQueuedPrompt(SESSION_KEY, { text: 'a different new message', attachments: [] }) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+      expect(getQueuedPrompts(SESSION_KEY)[0].drainFailures).toBeGreaterThanOrEqual(MAX_AUTO_DRAIN_ATTEMPTS)
+      hook.unmount()
+      $parkedQueueSessions.set({})
+      simulateComposerQueueReloadForTests()
+      const restored = renderQueueHook({ busy: true })
+      restored.onSubmit.mockResolvedValue(false)
+      restored.hook.rerender({ busy: false })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
+      expect(restored.onSubmit).not.toHaveBeenCalled()
+      restored.onSubmit.mockResolvedValue(true)
+      await act(async () => { await restored.hook.result.current.drainNextQueued() })
+      expect(restored.onSubmit).not.toHaveBeenCalled()
+      expect(getQueuedPrompts(SESSION_KEY)[0].legacyUnconfirmed).toBe(true)
+      await act(async () => { await restored.hook.result.current.sendQueuedNow(entry.id) })
+      expect(restored.onSubmit.mock.calls[0][0]).toBe('maybe sent')
+      expect(getQueuedPrompts(SESSION_KEY).some(e => e.id === entry.id)).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('does not replay a submission halted while its foreground drain waited for the claim', async () => {
+    const gate = deferred()
+
+    const request = vi.fn(async (_name: string, run: () => Promise<unknown>) => { await gate.promise;
+
+ return run() })
+
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } })
+
+    try {
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { text: 'uncertain', attachments: [] })!
+      const { hook, onSubmit } = renderQueueHook({ busy: true })
+      hook.rerender({ busy: false })
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+      act(() => { haltQueuedPromptDrain(SESSION_KEY, entry.id) })
+      await act(async () => { gate.resolve(undefined); await Promise.resolve() })
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(getQueuedPrompts(SESSION_KEY)[0].legacyUnconfirmed).toBe(true)
+    } finally { delete (window.navigator as { locks?: unknown }).locks }
   })
 
   it('cancels a pending retry on unmount without losing the queued entry', async () => {
@@ -836,8 +894,10 @@ describe('useComposerQueue scope', () => {
     ])
     clearNotifications()
     const replies = [deferred(), deferred(), deferred()]
+
     const replaceServerQueued = vi.fn((_admissionId: string, _text: string, _submissionId: string) =>
       replies[replaceServerQueued.mock.calls.length - 1]!.promise)
+
     const { draftRef, hook } = renderQueueHook({ busy: true, draft: 'my draft', replaceServerQueued })
 
     act(() => hook.result.current.beginQueuedEdit(getQueuedPrompts(SESSION_KEY)[0]!))
@@ -873,9 +933,11 @@ describe('useComposerQueue scope', () => {
     reconcilePendingSubmissions(SESSION_KEY, [
       { admission_id: 'adm-1', status: 'queued', user: 'old words', controls: ['steer', 'replace'] }
     ])
+
     const replaceServerQueued = vi.fn(async (_admissionId: string, _text: string, _submissionId: string) => {
       throw new Error('socket closed')
     })
+
     const { draftRef, hook } = renderQueueHook({ busy: true, replaceServerQueued })
 
     act(() => hook.result.current.beginQueuedEdit(getQueuedPrompts(SESSION_KEY)[0]!))

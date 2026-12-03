@@ -504,7 +504,7 @@ export function useComposerQueue({
   // queue as it stands inside the cross-window claim. Resolves null when there
   // is nothing to send: another window already sent the picked entry.
   const runDrain = useCallback(
-    async (pickEntry: (entries: QueuedPromptEntry[]) => QueuedPromptEntry | undefined): Promise<boolean | null> => {
+    async (pickEntry: (entries: QueuedPromptEntry[]) => QueuedPromptEntry | undefined, manual = false): Promise<boolean | null> => {
       // Held while the profile's backend is away on purpose: sent now, it would land on a backend going away.
       if (backendSwitching || drainingQueueRef.current || !activeQueueSessionKey) {
         return false
@@ -522,6 +522,12 @@ export function useComposerQueue({
 
           if (!entry) {
             return null
+          }
+
+          // Recheck uncertainty inside the cross-window claim, after any wait.
+          if (entry.legacyUnconfirmed) {
+            if (!manual) { return null }
+            clearQueuedPromptDrainFailures(drainQueueSessionKey, entry.id)
           }
 
           const resolved = resolveQueuedPromptTransport(entry)
@@ -601,6 +607,7 @@ export function useComposerQueue({
         // Unpark first: this interrupt exists to REACH the queue, so the
         // settle drain must flow — unlike a Stop/Esc halt, which parks.
         promoteQueuedPrompt(activeQueueSessionKey, id)
+        clearQueuedPromptDrainFailures(activeQueueSessionKey, id)
         unparkQueuedPrompts(activeQueueSessionKey)
         triggerHaptic('selection')
         void Promise.resolve(onCancel())
@@ -615,7 +622,7 @@ export function useComposerQueue({
       // entry (#98015) — a user gesture is fresh intent, not a replay.
       clearQueuedPromptDrainFailures(activeQueueSessionKey, id)
 
-      return runDrain(entries => entries.find(e => e.id === id))
+      return runDrain(entries => entries.find(e => e.id === id), true)
     },
     [activeQueueSessionKey, backendSwitching, busy, onCancel, queueEdit, runDrain]
   )
@@ -736,7 +743,7 @@ export function useComposerQueue({
 
     const entry = pickDrainHead(queuedPrompts)
 
-    if (!entry || (drainFailuresRef.current.get(entry.id) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
+    if (!entry || Math.max(entry.drainFailures ?? 0, drainFailuresRef.current.get(entry.id) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
       return
     }
 

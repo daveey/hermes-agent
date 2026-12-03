@@ -184,7 +184,7 @@ export function useBackgroundQueueDrain({
         const liveEntry = queue.find(candidate => candidate.id === entry.id)
 
         // Server-owned rows are already admitted to the gateway FIFO.
-        if (!liveEntry || liveEntry.serverStatus) {
+        if (!liveEntry || liveEntry.serverStatus || liveEntry.legacyUnconfirmed) {
           return true
         }
 
