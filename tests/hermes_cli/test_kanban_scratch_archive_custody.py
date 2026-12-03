@@ -173,3 +173,22 @@ def test_repo_git_env_accepts_shared_budget(tmp_path):
 
     with pytest.raises(TimeoutError):
         compat.noninteractive_repo_git_env(repo, budget=exhausted)
+
+
+def test_git_inspection_never_rewrites_the_live_source_index(tmp_path):
+    """Review finding: ``git diff`` refreshes .git/index when only stat data drifted; custody must not."""
+    ws = _tree(tmp_path)
+    repo = ws / "clean"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "tracked.txt").write_text("same content\n")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "c")
+    os.utime(repo / "tracked.txt", (1_000_000_000, 1_000_000_000))  # stat drift only; content unchanged
+    index = repo / ".git" / "index"
+    before = (index.read_bytes(), index.stat().st_mtime_ns)
+    archive = sa.archive_workspace(ws, tmp_path / "out" / "t_00000000", task_id="t_00000000",
+                                   completed_at=None, adopt_foreign=False)
+    sa.verify_complete_archive(archive)
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+    sa.check_snapshot(ws, archive.snapshot)

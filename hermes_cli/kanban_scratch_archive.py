@@ -379,11 +379,10 @@ def archive_repo(repo: Path, dest: Path, *, task_id: str, completed_at: Optional
         files.append(bundle.name)
     if bare:
         return _write_meta(dest, task_id, completed_at, repo, head, branch, remotes, unpushed, 0, files, extra)
-    if outside:
-        with shapes.private_index(repo, env, _git, dest) as private:
-            untracked = _archive_worktree(repo, dest, private, head, files, extra)
-    else:
-        untracked = _archive_worktree(repo, dest, env, head, files, extra)
+    # Always read through a private copy of the index: ``git diff`` rewrites a stat-dirty index (and
+    # GIT_OPTIONAL_LOCKS does not stop it), which would modify the live source repo's .git/index.
+    with shapes.private_index(repo, env, _git, dest) as private:
+        untracked = _archive_worktree(repo, dest, private, head, files, extra)
     return _write_meta(dest, task_id, completed_at, repo, head, branch, remotes, unpushed, len(untracked),
                        files, extra)
 
