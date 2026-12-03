@@ -1,6 +1,7 @@
 import { isMissingRestEndpoint, isUnroutedRestPath } from '@/lib/gateway-rpc'
 import { maybeBackfillLegacySessionOwners } from '@/lib/legacy-session-owner-backfill'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
+import { INTERACTIVE_SIDEBAR_SOURCE_IDS } from '@/lib/session-source'
 import { pageHonorsLatestOrder, recordTranscriptTail } from '@/store/transcript-tail'
 import type {
   PaginatedSessions,
@@ -149,6 +150,7 @@ export async function listSessions(
 // consumes the whole recents page and starves real conversations.
 export interface SessionSourceFilter {
   source?: string
+  sources?: string[]
   excludeSources?: string[]
 }
 
@@ -164,6 +166,10 @@ export async function listAllProfileSessions(
   const owner = captureListOwner()
   const sourceParam = filter.source ? `&source=${encodeURIComponent(filter.source)}` : ''
 
+  const sourcesParam = filter.sources?.length
+    ? `&sources=${encodeURIComponent(filter.sources.join(','))}`
+    : ''
+
   const excludeParam = filter.excludeSources?.length
     ? `&exclude_sources=${encodeURIComponent(filter.excludeSources.join(','))}`
     : ''
@@ -172,7 +178,7 @@ export async function listAllProfileSessions(
     ...listProfileScoped(profile),
     path:
       `/api/profiles/sessions?limit=${limit}&offset=${Math.max(0, offset)}&min_messages=${Math.max(0, minMessages)}` +
-      `&archived=${archived}&order=${order}&profile=${encodeURIComponent(profile)}${sourceParam}${excludeParam}`,
+      `&archived=${archived}&order=${order}&profile=${encodeURIComponent(profile)}${sourceParam}${sourcesParam}${excludeParam}`,
     timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
   })
 
@@ -274,6 +280,7 @@ export function resetSidebarBatchCapability() {
 async function listSidebarSessionsLegacy(req: SidebarSessionsRequest): Promise<SidebarSessionsResponse> {
   const [recents, cron, messaging] = await Promise.all([
     listAllProfileSessions(req.recentsLimit, 1, 'exclude', 'recent', req.recentsProfile, {
+      sources: INTERACTIVE_SIDEBAR_SOURCE_IDS,
       excludeSources: req.recentsExclude
     }),
     listAllProfileSessions(req.cronLimit, 1, 'exclude', 'recent', req.recentsProfile, { source: 'cron' }),

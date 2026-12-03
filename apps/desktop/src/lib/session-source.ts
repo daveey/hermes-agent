@@ -41,6 +41,20 @@ const SOURCE_ALIASES: Record<string, string[]> = {
   whatsapp: ['wa']
 }
 
+// Interactive local user-chat sources that belong in top-level sidebar recents.
+// Keep in sync with INTERACTIVE_SIDEBAR_SOURCES in hermes_cli/session_listing.py
+// and INTERACTIVE_SIDEBAR_SOURCE_IDS in electron/profile-session-routing.ts.
+export const INTERACTIVE_SIDEBAR_SOURCE_IDS = [
+  'cli',
+  'tui',
+  'gui',
+  'desktop',
+  'local',
+  'codex',
+  'claude',
+  'gateway'
+]
+
 // Sources that run on the local machine rather than an external messaging
 // platform. A handoff *from* one of these isn't a platform origin worth a badge.
 // Exported so the recents fetch can keep these in the main list while the

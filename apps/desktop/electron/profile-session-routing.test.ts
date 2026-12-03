@@ -126,9 +126,21 @@ test('remote sidebar slices all follow the selected profile', () => {
   assert.equal(slices.recents.get('profile'), 'work-vps')
   assert.equal(slices.cron.get('profile'), 'work-vps')
   assert.equal(slices.messaging.get('profile'), 'work-vps')
+  assert.equal(slices.recents.get('sources'), 'cli,tui,gui,desktop,local,codex,claude,gateway')
   assert.equal(slices.recents.get('exclude_sources'), 'cron,signal')
   assert.equal(slices.cron.get('source'), 'cron')
   assert.equal(slices.messaging.get('exclude_sources'), 'desktop,cron')
+})
+
+test('remote sidebar recents slice honors explicit recents_sources override', () => {
+  const slices = buildSidebarSessionSliceParams(
+    new URLSearchParams({
+      recents_profile: 'all',
+      recents_sources: 'desktop,cli'
+    })
+  )
+
+  assert.equal(slices.recents.get('sources'), 'desktop,cli')
 })
 
 test('remote sidebar slices preserve the explicit all-profiles scope', () => {

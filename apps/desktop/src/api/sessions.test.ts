@@ -6,7 +6,8 @@ import { makeSessionInfo } from '@/test/session-info'
 
 import type { SidebarSessionsResponse } from './sessions'
 
-vi.mock('@/lib/gateway-rpc', () => ({ isMissingRestEndpoint: () => false }))
+const isMissingRestEndpoint = vi.fn(() => false)
+vi.mock('@/lib/gateway-rpc', () => ({ isMissingRestEndpoint }))
 vi.mock('@/store/transcript-tail', () => ({ pageHonorsLatestOrder: () => true, recordTranscriptTail: vi.fn() }))
 vi.mock('./client', () => ({
   ambientOwnerConnectionId: vi.fn(() => 'prometheus'),
@@ -32,7 +33,8 @@ const {
   setSessionUnreadRemote,
   listSidebarSessions,
   listAllProfileSessions,
-  listSessions
+  listSessions,
+  resetSidebarBatchCapability
 } = await import('./sessions')
 
 const hermesApi = vi.mocked(client.hermesApi)
@@ -351,6 +353,34 @@ describe('listSidebarSessions storage health', () => {
     })
 
     expect(result.storage).toEqual({ default: 'corrupt' })
+  })
+
+  it('passes the interactive source allowlist on legacy fallback so synthetic sources stay out of recents', async () => {
+    isMissingRestEndpoint.mockReturnValueOnce(true)
+    hermesApi
+      .mockRejectedValueOnce(new Error('404 Not Found'))
+      .mockResolvedValue({ sessions: [], total: 0 } as never)
+
+    try {
+      await listSidebarSessions({
+        recentsProfile: 'all',
+        recentsLimit: 40,
+        recentsExclude: ['cron', 'kanban'],
+        cronLimit: 20,
+        messagingLimit: 40,
+        messagingExclude: ['cron']
+      })
+    } finally {
+      resetSidebarBatchCapability()
+    }
+
+    const recentsCall = hermesApi.mock.calls.find(
+      ([req]) => typeof req?.path === 'string' && req.path.startsWith('/api/profiles/sessions?') && req.path.includes('exclude_sources=cron%2Ckanban')
+    )
+
+    expect(recentsCall?.[0]?.path).toContain(
+      `sources=${encodeURIComponent('cli,tui,gui,desktop,local,codex,claude,gateway')}`
+    )
   })
 })
 

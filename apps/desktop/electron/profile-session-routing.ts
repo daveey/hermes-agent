@@ -215,6 +215,20 @@ export interface SidebarSessionSliceParams {
 }
 
 /** Build the three remote-profile sidebar reads from one workspace scope. */
+// Interactive local user-chat sources that belong in top-level sidebar recents.
+// Keep in sync with INTERACTIVE_SIDEBAR_SOURCES in hermes_cli/session_listing.py
+// and INTERACTIVE_SIDEBAR_SOURCE_IDS in src/lib/session-source.ts.
+export const INTERACTIVE_SIDEBAR_SOURCE_IDS = [
+  'cli',
+  'tui',
+  'gui',
+  'desktop',
+  'local',
+  'codex',
+  'claude',
+  'gateway'
+] as const
+
 export function buildSidebarSessionSliceParams(searchParams: URLSearchParams): SidebarSessionSliceParams {
   const profile = (searchParams.get('recents_profile') || 'all').trim() || 'all'
 
@@ -228,7 +242,11 @@ export function buildSidebarSessionSliceParams(searchParams: URLSearchParams): S
       ...extra
     })
 
-  const recents = slice('recents_limit', '20', { profile })
+  // Explicit interactive allowlist mirrors /api/profiles/sessions/sidebar so
+  // synthetic/custom sources (peer-mail, *-probe, mr-preflight, etc.) never
+  // leak into recents when Electron fans the sidebar request out across gateways.
+  const recentsSources = (searchParams.get('recents_sources') || '').trim() || INTERACTIVE_SIDEBAR_SOURCE_IDS.join(',')
+  const recents = slice('recents_limit', '20', { profile, sources: recentsSources })
   const recentsExclude = searchParams.get('recents_exclude')
 
   if (recentsExclude) {
