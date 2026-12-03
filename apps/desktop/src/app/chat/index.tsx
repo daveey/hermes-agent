@@ -79,6 +79,7 @@ import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch, routedSessionHasHistory } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
+import { SessionNoticeSurface } from './session-notices'
 import { useSessionView } from './session-view'
 import { SessionActionsMenu } from './sidebar/session-actions-menu'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
@@ -770,10 +771,10 @@ const ChatViewContent = memo(function ChatViewContent({
         <ChatSwitchIndicator failure={profileSwitchFailure} syncing={hydrationSyncProfile} target={switchTarget} />
       )}
 
-      {/* Mounted for the primary AND every tile, each scoped to its own session
-          so a tiled/background session's blocking prompt surfaces instead of
-          stalling to timeout. Sessionless prompts render in the window shell. */}
+      {/* Each primary/tile surface owns its sideband, outside the transcript. */}
       <PromptOverlays sessionId={activeSessionId} />
+      <SessionNoticeSurface {...{ gatewayOpen, selectedSessionId, routeSessionMismatch,
+        modelOptionsOwnerConnectionId, modelOptionsProfile, activeGatewayProfile }} />
 
       <ChatRuntimeBoundary
         busy={busy}

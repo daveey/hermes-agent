@@ -21,6 +21,7 @@ from fastapi.responses import StreamingResponse
 
 from hermes_cli.session_listing import stamp_automated, subagent_listing_scope
 from hermes_cli.web_deps import late
+from hermes_cli.web_routers.session_notices import router as notices_router
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant, _session_rows
 from hermes_cli.web_models import (
@@ -40,6 +41,7 @@ from storage_errors import is_malformed_db_error
 list_router = APIRouter()
 search_router = APIRouter()
 manage_router = APIRouter()
+manage_router.include_router(notices_router)
 
 _cron_default_profile = late("_cron_default_profile", "hermes_cli.web_server_cron")
 _cron_profile_home = late("_cron_profile_home", "hermes_cli.web_server_cron")

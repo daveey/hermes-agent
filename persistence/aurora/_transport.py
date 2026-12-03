@@ -42,7 +42,7 @@ _REFUSAL_REASONS = frozenset({
     "revision_conflict", "stale_epoch", "stale_generation", "admission_conflict", "queue_full", "not_found",
     "invalid_params", "session_idle", "session_busy", "admission_started", "unknown_execution",
     "ownership_conflict", "permission_denied", "runtime_coordination_required", "storage_unavailable",
-    "turn_lease_lost", "session_deleted",
+    "turn_lease_lost", "session_deleted", "notice_receiver_not_enrolled",
 })
 _TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
 _BUSY_STATUSES = frozenset({429, 503})

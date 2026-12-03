@@ -61,6 +61,7 @@ from ._codec import (
     transcript_row,
 )
 from ._sessions import AuroraSessions
+from ._notices import AuroraNotices
 from ._transport import quote
 
 __all__ = ["AuroraMessages"]
@@ -96,7 +97,7 @@ def _to_message_record(row: TranscriptRow) -> MessageRecord:
     )
 
 
-class AuroraMessages(UnsupportedRepository):
+class AuroraMessages(AuroraNotices, UnsupportedRepository):
     _name = "messages"
     _protocol = MessageRepository
 
