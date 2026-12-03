@@ -10,9 +10,8 @@ from __future__ import annotations
 from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
-from .common import OpenModel, PendingApproval, QueuedReason, SessionParams
+from .common import OpenModel, PendingApproval, SessionParams
 from .registry import method
-from .turn_latency import TurnLatencyTrace
 
 # ── prompt.submit ─────────────────────────────────────────────────────────────────────────────
 
@@ -30,7 +29,6 @@ class PromptSubmitParams(SessionParams):
     consent: ``confirm_truncate`` plus one durable target (``truncate_before_row_id`` preferred,
     ``truncate_before_message_id``, or the legacy ``truncate_before_user_ordinal``)."""
 
-    latency_trace: TurnLatencyTrace | None = None
     text: JsonValue = ""
     display_kind: str | None = None  # only "hidden" is honoured; anything else renders as a user row
     interrupted: bool | None = None  # client-side barge-in: the turn's model message carries the note
@@ -80,49 +78,10 @@ class PromptSubmitResult(Result):
     # the OWNER's FIFO (``status: queued``) and runs there after the current turn; nothing runs here.
     admission_id: str | None = None
     forwarded: bool | None = None
-    # [daveey] Set with ``forwarded``: the chat's only other holder was this host's gateway running a turn Hermes
-    # started (its display kind, e.g. ``kanban_notice``); the prompt waits behind that turn instead of a take-over.
-    queued_behind: str | None = None
-    # An idle send refused only by the core-update admission hold is queued here and runs once it lifts
-    # (``session_auto_continue._queue_submit_behind_update_hold``). ``queued_started_at``: when that hold
-    # was set (Unix seconds, its marker's mtime), null when unreadable. Both absent on any other reply.
-    queued_reason: QueuedReason | None = None
-    queued_started_at: float | None = None
 
 
 method("prompt.submit", params=PromptSubmitParams, result=PromptSubmitResult,
        doc="Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing.")
-
-
-# ── exact-session durable admission ───────────────────────────────────────────────────────────
-
-class PromptAdmissionGetParams(Params):
-    profile: str = Field(min_length=1, max_length=128)
-    stored_session_id: str = Field(min_length=1, max_length=256)
-    operation_id: str = Field(min_length=1, max_length=256)
-    payload_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-class PromptAdmitParams(PromptAdmissionGetParams):
-    text: str = Field(min_length=1, max_length=1000000)
-
-
-class PromptAdmissionResult(Result):
-    status: str
-    stored_session_id: str
-    operation_id: str
-    payload_digest: str
-    profile: str
-    user_row_id: int | None = None
-    message_uid: str | None = None
-    execution_status: str = "unknown"
-    dispatch: str = "unknown"  # cancelled = positively unstarted; audit user row is inactive
-
-
-method("prompt.admit", params=PromptAdmitParams, result=PromptAdmissionResult,
-       doc="Durably accept once into an idle exact live owner. Never cold-resume or replay execution.")
-method("prompt.admission.get", params=PromptAdmissionGetParams, result=PromptAdmissionResult,
-       doc="Verify the exact accepted user row; acceptance does not assert execution.")
 
 
 # ── attachments ───────────────────────────────────────────────────────────────────────────────
@@ -372,11 +331,13 @@ method("approval.received", params=ApprovalReceivedParams, result=ApprovalReceiv
 
 class ApprovalRespondParams(SessionParams):
     """``choice`` is one of the offered ``approval`` choices (once / session / always / deny); ``all``
-    resolves every pending approval, ``request_id`` a specific one, neither the oldest."""
+    resolves every pending approval, ``request_id`` a specific one, neither the oldest. ``reason`` is
+    why the user denied an ``access`` or ``network`` card; command approvals ignore it."""
 
     choice: str | None = None  # default "deny"
     all: bool | None = None
     request_id: str | None = None
+    reason: str | None = None
 
 
 class ApprovalRespondResult(Result):
@@ -541,7 +502,7 @@ class WakeStatusParams(Params):
 
 
 class WakeInputDevice(OpenModel):
-    """``tools/wake_word.py::_describe_input_device`` — PortAudio diagnostics for the configured mic."""
+    """``speech/wake_word/listener.py::_describe_input_device`` — PortAudio diagnostics for the configured mic."""
 
     selector: int | str | None = None
     name: str | None = None

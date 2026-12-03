@@ -160,6 +160,14 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def _entry_gone(path: str, root: str) -> bool:
+    """Whether the top-level entry of *root* that holds *path* no longer exists. A deleted cwd
+    inside a live entry belongs to that entry's owner (a job may remove its own working dir;
+    the shared pytest root holds concurrent runs), so only a whole removed entry orphans it."""
+    top = os.path.relpath(path, root).split(os.sep, 1)[0]
+    return top != os.curdir and not os.path.lexists(os.path.join(root, top))
+
+
 # The ancestry of the Hermes command that launched a detached pass (hermes_constants_scratch_detach),
 # as ``(pid, create_time)`` pairs the launcher computed before it spawned the pass: the pass is
 # reparented once that command exits, so its own ancestry no longer reaches the user's shell.
@@ -241,7 +249,7 @@ def _own_lineage() -> set[int] | None:
 def _registered_live_pids(home: Path) -> set[int]:
     """Live pids Hermes registered for *home*: the machine spawn ledger (every long-lived entry
     point and MCP helper, ``hermes_cli.process_identity``) and the background-process checkpoint
-    (``tools.process_registry``, ``processes.json``). A recorded start time that no longer
+    (``terminal_backends.process_registry``, ``processes.json``). A recorded start time that no longer
     matches is a reused pid, not ownership."""
     import psutil
 
@@ -295,11 +303,9 @@ def _owned_by_hermes(proc, registered: set[int]) -> bool:
         return False
 
 
-def reap_processes_rooted_in(
-    scratch_root: Path, doomed: list[Path], audit: logging.Logger = logger, *, reap_deleted_cwds: bool = True,
-) -> int:
+def reap_processes_rooted_in(scratch_root: Path, doomed: list[Path], audit: logging.Logger = logger) -> int:
     """TERM (then KILL) same-user processes whose cwd is inside an entry about to be
-    pruned, or is a path under *scratch_root* that no longer exists. Returns the count.
+    pruned, or inside an entry of *scratch_root* that no longer exists. Returns the count.
 
     Only the cwd is consulted: a process merely holding a file open inside scratch (an
     editor, a log tail) is not ours to kill, but one *living* in a directory we are
@@ -331,7 +337,8 @@ def reap_processes_rooted_in(
         cwd_path = cwd[: -len(" (deleted)")] if deleted else cwd
         if not _under(cwd_path, root):
             continue
-        if deleted or not os.path.exists(cwd_path) or any(_under(cwd_path, t) for t in targets):
+        gone = (deleted or not os.path.exists(cwd_path)) and _entry_gone(cwd_path, root)
+        if gone or any(_under(cwd_path, t) for t in targets):
             (lineage if skip is None or proc.pid in skip else victims).append((proc, cwd_path))
     # The owning home comes from the scratch path as configured, not its resolved target:
     # a cache/scratch symlinked onto another disk still belongs to <home>.
@@ -347,10 +354,9 @@ def reap_processes_rooted_in(
             audit.info("scratch prune: kept %r — live Hermes process pid=%d (%r) works inside",
                        os.fspath(entry), proc.pid, name)
     # Re-filter against the shrunk *doomed*: an orphan in a kept entry is spared with it (the
-    # reap only exists to clear the way for rmtree); one whose cwd is already gone still goes.
+    # reap only exists to clear the way for rmtree); one whose entry is already gone still goes.
     victims = [(proc, cwd_path) for proc, cwd_path in victims if (proc, cwd_path) not in owned
-               and ((reap_deleted_cwds and not os.path.exists(cwd_path))
-                    or any(_under(cwd_path, os.path.realpath(str(e))) for e in doomed))]
+               and (_entry_gone(cwd_path, root) or any(_under(cwd_path, os.path.realpath(str(e))) for e in doomed))]
     if not victims:
         return 0
     for proc, cwd_path in victims:
@@ -418,19 +424,15 @@ def release_git_worktrees(repos: set[str]) -> None:
 
 def prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], log_file: Path | None = None,
-    *, reap_deleted_cwds: bool = True,
 ) -> int:
     """Delete top-level entries of *root* with no write anywhere in their subtree for
     *max_idle_hours*, reaping processes and worktree registrations rooted in them first.
     Each removal, each signalled process and each entry rescued mid-prune (touched
     again after selection) is recorded in *log_file*. Returns the count actually
-    removed. Set ``reap_deleted_cwds=False`` for shared test roots: deleted working
-    directories inside fresh attempts are test fixtures, not abandoned processes.
-    Processes inside selected idle entries are still reaped before removal.
-    """
+    removed."""
     audit = _open_prune_log(log_file)
     try:
-        return _prune_idle_entries(root, max_idle_hours, skip_names, audit, reap_deleted_cwds=reap_deleted_cwds)
+        return _prune_idle_entries(root, max_idle_hours, skip_names, audit)
     finally:
         if audit is not logger:
             for handler in audit.handlers:
@@ -439,7 +441,6 @@ def prune_idle_entries(
 
 def _prune_idle_entries(
     root: Path, max_idle_hours: float, skip_names: frozenset[str], audit: logging.Logger,
-    *, reap_deleted_cwds: bool = True,
 ) -> int:
     cutoff = time.time() - max_idle_hours * 3600
     # Entries already known to hold files this user cannot read or delete are skipped before
@@ -458,13 +459,10 @@ def _prune_idle_entries(
             # A dir this user may not list (root-owned 0700) fails every idle scan: kept
             # (fail-closed) as before, but reported once and no longer re-scanned hourly.
             stuck.record(root, e, [denied_dir], audit)
-    # Runs even with nothing to delete: orphans whose cwd was removed by an earlier pass
-    # (or by hand) are found by the deleted-cwd rule, not by membership in ``doomed``.
+    # Runs even with nothing to delete: orphans whose entry was removed by an earlier pass
+    # (or by hand) are found by the gone-entry rule, not by membership in ``doomed``.
     try:
-        if reap_deleted_cwds:
-            reap_processes_rooted_in(root, doomed, audit)
-        else:
-            reap_processes_rooted_in(root, doomed, audit, reap_deleted_cwds=False)
+        reap_processes_rooted_in(root, doomed, audit)
     # health: allow BLE001 -- fail-closed boundary: any failure leaves who works inside unknown; audited below
     except Exception as exc:  # psutil missing or restricted host
         audit.info("scratch prune: process check failed (%s: %r), nothing deleted this pass",

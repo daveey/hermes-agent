@@ -38,12 +38,6 @@ import {
 } from '@hermes/plugin-sdk'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 
-// The bundled drawer hosts this SDK scope and the core contribution renderer.
-// eslint-disable-next-line no-restricted-imports
-import { Slot } from '@/contrib/react/slot'
-// eslint-disable-next-line no-restricted-imports
-import { KANBAN_TASK_DETAILS_AREA, KanbanTaskDetailsContext } from '@/sdk/kanban-task-details'
-
 import {
   $boardSlug,
   addComment,
@@ -51,25 +45,18 @@ import {
   deleteTask,
   estimateTask,
   fetchLog,
-  fetchOwnerProfiles,
   fetchProfiles,
   fetchTask,
   logKey,
   patchTask,
   profilesKey,
-  type ReadFetchContext,
   reassignTask,
   reclaimTask,
-  releaseTask,
-  retryingFetch,
   routedToScope,
   taskKey,
-  type TaskOwner,
-  useKanbanScope,
-  userOpenReads
+  uploadAttachment,
+  useKanbanScope
 } from './api'
-import { uploadFiles, useFileDrop } from './attach-drop'
-import { ExternalRunBadge } from './external-run-ui'
 import { ModelOverrideField, overridePatch } from './model-override'
 import {
   type Diagnostic,
@@ -99,7 +86,6 @@ import {
   useDefaultAssignee,
   useKanban
 } from './ui'
-import { useCardReadLatency } from './ui-latency'
 
 /**
  * Turn a task_events row into an operator-readable line. The backend logs
@@ -314,22 +300,14 @@ function Diagnostics({
  *  streak — the explicit human recovery action). */
 function AssigneeMenu({
   current,
-  owner,
   onReassign
 }: {
   current: null | string | undefined
-  owner?: TaskOwner
   onReassign: (p: string) => void
 }) {
   const k = useKanban()
   const scope = useKanbanScope()
-
-  const { data: roster } = useQuery({
-    enabled: query => !!owner || routedToScope(query),
-    queryKey: profilesKey(scope, owner),
-    queryFn: () => (owner ? fetchOwnerProfiles(owner) : fetchProfiles()),
-    staleTime: 60_000
-  })
+  const { data: roster } = useQuery({ queryKey: profilesKey(scope), queryFn: fetchProfiles, staleTime: 60_000 })
 
   return (
     <DropdownMenu>
@@ -605,12 +583,12 @@ function AttachmentsSection({
 // behind an explicit click + disclaimer since it makes a model call. The
 // control keeps a stable footprint (spinner swaps in place) so there's no
 // layout jump when it runs.
-function EstimateSection({ id, owner }: { id: string; owner?: TaskOwner }) {
+function EstimateSection({ id }: { id: string }) {
   const k = useKanban()
   const [result, setResult] = useState<null | TaskEstimate>(null)
 
   const est = useMutation({
-    mutationFn: () => estimateTask(id, owner),
+    mutationFn: () => estimateTask(id),
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
     onSuccess: r => {
       if (r.ok) {
@@ -853,93 +831,28 @@ function FeedTabs({
   )
 }
 
-function TaskDetailsContributions({ id, owner, slug }: { id: string; owner?: TaskOwner; slug: string }) {
-  return (
-    <KanbanTaskDetailsContext.Provider
-      value={{ taskId: id, board: owner?.board ?? slug, ownerGatewayId: owner?.gateway, ownerProfileId: owner?.profile }}
-    >
-      <Slot area={KANBAN_TASK_DETAILS_AREA} />
-    </KanbanTaskDetailsContext.Provider>
-  )
-}
-
-type DrawerTask = KanbanTaskDetail['task']
-
-function shouldShowOperatorActions(task: DrawerTask | null | undefined): task is DrawerTask {
-  if (!task) {
-    return false
-  }
-
-  return (
-    task.status === 'blocked' ||
-    task.status === 'triage' ||
-    task.status === 'scheduled' ||
-    Boolean(task.block_kind) ||
-    Boolean(task.diagnostics && task.diagnostics.length > 0)
-  )
-}
-
-function TaskDrawerOperatorActions({
-  archiveLabel,
-  disabled,
-  onArchive,
-  onRelease,
-  task
-}: {
-  archiveLabel: string
-  disabled: boolean
-  onArchive: () => void
-  onRelease: () => void
-  task: DrawerTask | null | undefined
-}) {
-  if (!shouldShowOperatorActions(task)) {
-    return null
-  }
-
-  return (
-    <>
-      <Button disabled={disabled} onClick={onRelease} size="xs" variant="secondary">
-        Release
-      </Button>
-      <Button disabled={disabled} onClick={onArchive} size="xs" variant="ghost">
-        {archiveLabel}
-      </Button>
-    </>
-  )
-}
-
 export function TaskDrawer({
   columns,
   id,
-  owner,
   onClose,
   onOpen
 }: {
   columns: string[]
   id: null | string
-  owner?: TaskOwner
   onClose: () => void
-  onOpen: (id: string, owner?: TaskOwner) => void
+  onOpen: (id: string) => void
 }) {
   const k = useKanban()
   const qc = useQueryClient()
   const scope = useKanbanScope()
   const slug = useValue($boardSlug)
-  // [daveey] The drawer mounts once per open (keyed by its task): the task and log reads of this open are the user's
-  // (foreground, never thinned on a slow link, retries included) until each has settled: answered, or failed with
-  // React Query's retries spent. The interval and socket refetches after that are polls. refetchOnMount 'always': the
-  // shared staleTime (60 s) would otherwise skip the mount read of a re-open with warm cache, leaving its first
-  // request the interval refetch 3-30 s later (log 3-15 s, task 30 s).
-  const [openRead] = useState(userOpenReads)
 
   // Socket-invalidated (bindApi); the interval is only the socketless heartbeat.
   const { data: detail, error } = useQuery({
-    enabled: query => !!id && (!!owner || routedToScope(query)),
-    queryFn: (context: ReadFetchContext) =>
-      openRead(`task:${id}`, read => fetchTask(id!, owner, read), retryingFetch(context)),
-    queryKey: taskKey(scope, slug, id ?? '', owner),
-    refetchInterval: 30_000,
-    refetchOnMount: 'always'
+    enabled: query => !!id && routedToScope(query),
+    queryFn: () => fetchTask(id!),
+    queryKey: taskKey(scope, slug, id ?? ''),
+    refetchInterval: 30_000
   })
 
   const task = detail?.task
@@ -947,36 +860,34 @@ export function TaskDrawer({
   const defaultAssignee = useDefaultAssignee()
 
   const { data: log } = useQuery({
-    enabled: query => !!id && (!!owner || routedToScope(query)),
-    queryFn: (context: ReadFetchContext) =>
-      openRead(`log:${id}`, read => fetchLog(id!, owner, read), retryingFetch(context)),
-    queryKey: logKey(scope, slug, id ?? '', owner),
-    refetchInterval: running ? 3_000 : 15_000,
-    refetchOnMount: 'always'
+    enabled: query => !!id && routedToScope(query),
+    queryFn: () => fetchLog(id!),
+    queryKey: logKey(scope, slug, id ?? ''),
+    refetchInterval: running ? 3_000 : 15_000
   })
 
   const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: taskKey(scope, slug, id!, owner) })
+    void qc.invalidateQueries({ queryKey: taskKey(scope, slug, id!) })
     void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
   }
 
   // Optimistic status change against the task cache; rolls back + toasts on a
   // rejected transition (the backend enforces the workflow).
   const moveMut = useMutation({
-    mutationFn: (status: string) => patchTask(id!, { status }, owner),
+    mutationFn: (status: string) => patchTask(id!, { status }),
     onMutate: async status => {
-      await qc.cancelQueries({ queryKey: taskKey(scope, slug, id!, owner) })
-      const previous = qc.getQueryData<KanbanTaskDetail>(taskKey(scope, slug, id!, owner))
+      await qc.cancelQueries({ queryKey: taskKey(scope, slug, id!) })
+      const previous = qc.getQueryData<KanbanTaskDetail>(taskKey(scope, slug, id!))
 
       if (previous) {
-        qc.setQueryData(taskKey(scope, slug, id!, owner), { ...previous, task: { ...previous.task, status } })
+        qc.setQueryData(taskKey(scope, slug, id!), { ...previous, task: { ...previous.task, status } })
       }
 
       return { previous }
     },
     onError: (err, _status, context) => {
       if (context?.previous) {
-        qc.setQueryData(taskKey(scope, slug, id!, owner), context.previous)
+        qc.setQueryData(taskKey(scope, slug, id!), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
@@ -994,7 +905,7 @@ export function TaskDrawer({
     )
 
   const commentMut = useMutation({
-    mutationFn: (body: string) => addComment(id!, body, owner),
+    mutationFn: (body: string) => addComment(id!, body),
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
     onSuccess: invalidate
   })
@@ -1004,8 +915,8 @@ export function TaskDrawer({
   // replacement for the block → comment → unblock dance.
   const requeueMut = useMutation({
     mutationFn: async (body: string) => {
-      await addComment(id!, body, owner)
-      await reclaimTask(id!, owner)
+      await addComment(id!, body)
+      await reclaimTask(id!)
     },
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
     onSuccess: () => {
@@ -1015,18 +926,15 @@ export function TaskDrawer({
   })
 
   const uploadMut = useMutation({
-    mutationFn: (files: File[]) => uploadFiles(id!, files, owner),
+    mutationFn: async (file: File) =>
+      uploadAttachment(id!, {
+        bytes: await file.arrayBuffer(),
+        contentType: file.type || undefined,
+        filename: file.name
+      }),
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
-    onSettled: invalidate
+    onSuccess: invalidate
   })
-
-  // The whole dialog is a file drop target once the backend supports
-  // attachments (older backends omit the list and have no upload route).
-  const canAttach = Array.isArray(detail?.attachments)
-  const drop = useFileDrop(files => uploadMut.mutate(files), canAttach && !uploadMut.isPending)
-
-  // [daveey] ui.card_read ends two frames after THIS card's detail committed; a failed read cancels it.
-  useCardReadLatency(id, task?.id === id, Boolean(error))
 
   if (!id) {
     return null
@@ -1063,28 +971,13 @@ export function TaskDrawer({
       <DialogContent
         aria-describedby={undefined}
         bodyClassName="flex max-h-[min(84vh,54rem)] flex-col gap-0 overflow-hidden p-0"
-        chrome={
-          drop.over ? (
-            <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center rounded-[inherit] border-2 border-dashed border-(--dt-composer-ring) bg-[color-mix(in_srgb,var(--ui-bg-elevated)_80%,transparent)] text-sm font-medium text-foreground">
-              <span className="inline-flex items-center gap-2">
-                <Codicon name="cloud-upload" size="1rem" />
-                {k.dropToAttach}
-              </span>
-            </div>
-          ) : null
-        }
         className="w-[min(62rem,94vw)] max-w-none"
-        data-file-over={drop.over || undefined}
         showCloseButton={false}
-        {...drop.handlers}
       >
         <header className="flex flex-col gap-2 px-5 pt-4 pb-3">
           <div className="flex items-center gap-2">
             {task ? (
-              <>
-                <StatusMenu columns={columns} onMove={move} status={task.status} />
-                <ExternalRunBadge task={task} />
-              </>
+              <StatusMenu columns={columns} onMove={move} status={task.status} />
             ) : (
               <span className="font-mono text-sm text-(--ui-text-tertiary)">{shortId(id)}</span>
             )}
@@ -1093,19 +986,7 @@ export function TaskDrawer({
                 {shortId(task.id)}
               </span>
             )}
-            <div className="ml-auto flex items-center gap-1">
-              <TaskDrawerOperatorActions
-                archiveLabel={k.archive}
-                disabled={moveMut.isPending}
-                onArchive={mutate(() => patchTask(task!.id, { status: 'archived' }, owner), onClose)}
-                onRelease={() =>
-                  void mutate(
-                    () => releaseTask(task!.id, { force: true }, owner),
-                    () => host.notify({ kind: 'success', message: k.unblockedMessage(shortId(task!.id)) })
-                  )()
-                }
-                task={task}
-              />
+            <div className="ml-auto flex items-center gap-0.5">
               {task && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -1133,15 +1014,13 @@ export function TaskDrawer({
                       {k.copyTitle}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onSelect={mutate(() => patchTask(task.id, { status: 'archived' }, owner), onClose)}
-                    >
+                    <DropdownMenuItem onSelect={mutate(() => patchTask(task.id, { status: 'archived' }), onClose)}>
                       <Codicon name="archive" size="0.85rem" />
                       {k.archive}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       className="text-destructive"
-                      onSelect={mutate(() => deleteTask(task.id, owner), onClose)}
+                      onSelect={mutate(() => deleteTask(task.id), onClose)}
                     >
                       <Codicon name="trash" size="0.85rem" />
                       {k.delete}
@@ -1178,16 +1057,14 @@ export function TaskDrawer({
                     </Callout>
                   )}
 
-                  <TaskDetailsContributions id={id} owner={owner} slug={slug} />
-
                   {task.diagnostics && task.diagnostics.length > 0 && (
                     <Section label={k.diagnosticsN(task.diagnostics.length)}>
                       <Diagnostics
                         items={task.diagnostics}
-                        onReclaim={() => void mutate(() => reclaimTask(task.id, owner))()}
+                        onReclaim={() => void mutate(() => reclaimTask(task.id))()}
                         onUnblock={() =>
                           void mutate(
-                            () => patchTask(task.id, { status: 'ready' }, owner),
+                            () => patchTask(task.id, { status: 'ready' }),
                             () => host.notify({ kind: 'success', message: k.unblockedMessage(shortId(task.id)) })
                           )()
                         }
@@ -1197,7 +1074,7 @@ export function TaskDrawer({
 
                   <DescriptionSection
                     body={task.body}
-                    onSave={body => void mutate(() => patchTask(task.id, { body }, owner))()}
+                    onSave={body => void mutate(() => patchTask(task.id, { body }))()}
                   />
 
                   {task.result && (
@@ -1226,8 +1103,7 @@ export function TaskDrawer({
                 <MetaRow label={k.assignee}>
                   <AssigneeMenu
                     current={task.assignee}
-                    onReassign={profile => void mutate(() => reassignTask(task.id, profile, owner))()}
-                    owner={owner}
+                    onReassign={profile => void mutate(() => reassignTask(task.id, profile))()}
                   />
                 </MetaRow>
                 {typeof task.priority === 'number' && (
@@ -1270,7 +1146,7 @@ export function TaskDrawer({
                 )}
                 <MetaRow label={k.model}>
                   <ModelOverrideField
-                    onChange={next => void mutate(() => patchTask(task.id, overridePatch(next), owner))()}
+                    onChange={next => void mutate(() => patchTask(task.id, overridePatch(next)))()}
                     value={{
                       effort: task.reasoning_effort ?? '',
                       model: task.model_override ?? '',
@@ -1282,24 +1158,20 @@ export function TaskDrawer({
                   (['parents', 'children'] as const).map(side =>
                     detail.links[side].length > 0 ? (
                       <MetaRow key={side} label={side === 'parents' ? k.blockedBy : k.blocks}>
-                        <LinkChips
-                          ids={detail.links[side]}
-                          linkTitles={linkTitles}
-                          onOpen={linked => (owner ? onOpen(linked, owner) : onOpen(linked))}
-                        />
+                        <LinkChips ids={detail.links[side]} linkTitles={linkTitles} onOpen={onOpen} />
                       </MetaRow>
                     ) : null
                   )}
                 {task.created_by && <MetaRow label={k.metaCreatedBy}>{task.created_by}</MetaRow>}
                 {ago(task.created_at) && <MetaRow label={k.metaCreated}>{ago(task.created_at)}</MetaRow>}
                 {running && task.worker_pid ? <MetaRow label={k.metaWorkerPid}>{task.worker_pid}</MetaRow> : null}
-                <EstimateSection id={task.id} owner={owner} />
+                <EstimateSection id={task.id} />
 
                 {Array.isArray(detail.attachments) && (
                   <AttachmentsSection
                     attachments={detail.attachments}
                     onDownload={detail.downloadAttachment}
-                    onUpload={file => uploadMut.mutate([file])}
+                    onUpload={file => uploadMut.mutate(file)}
                     pending={uploadMut.isPending}
                   />
                 )}

@@ -363,12 +363,8 @@ def test_cli_that_stops_reading_but_keeps_running_fails_fast(tmp_path):
     assert time.monotonic() - started < 60
 
 
-@pytest.mark.parametrize("exit_before_response_consumed", [False, True])
-def test_model_discovery_does_not_allow_file_requests(tmp_path, monkeypatch, exit_before_response_consumed):
-    """``list_models`` opens a session only to read the catalog: an fs request on that path is refused.
-
-    [daveey] ``exit_before_response_consumed``: the child writes its final response and exits before the
-    consumer reads it; the response must still be drained instead of reported as an early exit."""
+def test_model_discovery_does_not_allow_file_requests(tmp_path):
+    """``list_models`` opens a session only to read the catalog: an fs request on that path is refused."""
     target = tmp_path / "should-not-be-read.txt"
     target.write_text("private", encoding="utf-8")
     server = tmp_path / "fake_acp_fs_request.py"
@@ -387,18 +383,6 @@ print(json.dumps({{"jsonrpc": "2.0", "id": session["id"], "result": {{"sessionId
         encoding="utf-8",
     )
     client = _AcmeClient(command=sys.executable, args=[str(server)], acp_cwd=str(tmp_path))
-
-    if exit_before_response_consumed:
-        handle_message = client._handle_server_message
-
-        def handle_after_exit(msg, **kwargs):
-            handled = handle_message(msg, **kwargs)
-            if msg.get("method") == "fs/read_text_file":
-                # Force the consumer to lag behind the child's exit, without a scheduling sleep.
-                assert kwargs["process"].wait(timeout=30) == 0
-            return handled
-
-        monkeypatch.setattr(client, "_handle_server_message", handle_after_exit)
 
     assert client.list_models(timeout_seconds=30) == ["model-sol"]
 

@@ -49,8 +49,7 @@ def _collect(monkeypatch, current_runner: str) -> dict:
         return []
 
     monkeypatch.setattr(timings_report, "api_get", fake_api_get)
-    monkeypatch.setattr(timings_report, "_collect_cache_data", lambda jobs, repo, token, test_durations=None: {})
-    monkeypatch.setattr(timings_report, "collect_pr_changes", lambda token, repo: None)
+    monkeypatch.setattr(timings_report, "_collect_cache_data", lambda jobs, repo, token: {})
     return timings_report.collect_timings("t", "o/r", "9", "sha", current_runner=current_runner)
 
 
@@ -117,8 +116,7 @@ def test_report_steps_that_finish_before_collection_are_not_gate_time(monkeypatc
         return jobs if path.endswith("/runs/9/jobs") else []
 
     monkeypatch.setattr(timings_report, "api_get", fake_api_get)
-    monkeypatch.setattr(timings_report, "_collect_cache_data", lambda jobs, repo, token, test_durations=None: {})
-    monkeypatch.setattr(timings_report, "collect_pr_changes", lambda token, repo: None)
+    monkeypatch.setattr(timings_report, "_collect_cache_data", lambda jobs, repo, token: {})
     closed = {job["name"]: job for job in timings_report.collect_timings(
         "t", "o/r", "9", "sha", current_runner="runner-gate", last_step="Evaluate job results")["jobs"]}[GATE]
     assert closed["completed_at"] == "2026-01-01T00:05:04Z"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import threading
 import types
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,6 +23,7 @@ import pytest
 def hermes_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     # Bust the goal-module DB cache so it re-resolves HERMES_HOME.
@@ -117,9 +119,6 @@ def turn_env(server, monkeypatch, tmp_path):
     """Neutralize side paths unrelated to post-turn goal continuation."""
     emitted = []
     monkeypatch.setattr(server.threading, "Thread", _InlineThread)
-    # Inline turn execution must not inline the process-lifetime ledger daemon.
-    from hermes_cli import kanban_session_activity as activity
-    monkeypatch.setattr(activity, "_refresh_links_in_background", lambda scope: None)
     monkeypatch.setattr(
         server,
         "_emit",
@@ -535,27 +534,13 @@ def _write_moa_config(home, text):
 
 
 
-@pytest.fixture()
-def draft_rpc_pool(server, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    # A failed assertion must not leave a worker using the next test's session
-    # or monkeypatches. Drain it before either fixture can be torn down.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        monkeypatch.setattr(server, "_pool", pool)
-        yield pool
-
-
 @pytest.mark.parametrize("method", ["command.dispatch", "slash.exec"])
 def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
-    server, session, monkeypatch, tmp_path, method, draft_rpc_pool,
+    server, session, monkeypatch, tmp_path, method,
 ):
     from hermes_cli import goals
     from hermes_constants import get_hermes_home
-    import hermes_state
 
-    # Restore call-time profile resolution; conftest pins this constant to one DB.
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     sid, key, record = session
     secondary = tmp_path / "secondary"
     secondary.mkdir()
@@ -567,9 +552,7 @@ def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
     def draft(objective):
         observed.append(get_hermes_home())
         started.set()
-        # Only the caller's finally may unblock the draft: a slow runner must
-        # not make an inline (reader-blocking) dispatch appear asynchronous.
-        release.wait()
+        assert release.wait(10)
         return goals.GoalContract(verification="tests pass")
 
     def write(frame):
@@ -591,15 +574,14 @@ def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
     caller = threading.Thread(target=dispatch)
     caller.start()
     try:
-        assert started.wait(60), "draft worker did not start"
-        assert returned.wait(60), "draft blocked the transport reader"
-        assert not release.is_set()
+        assert started.wait(5)
+        assert returned.wait(2), "draft blocked the transport reader"
         ping = server.dispatch({"id": "ping", "method": "ping", "params": {}}, transport)
         assert ping["id"] == "ping" and "result" in ping
     finally:
         release.set()
-        caller.join()
-    assert replied.wait(60)
+        caller.join(5)
+    assert replied.wait(5)
     assert observed == [secondary]
     assert goals.load_goal(key) is None, "goal leaked into the launch profile"
     with server._session_profile_runtime_scope(record):

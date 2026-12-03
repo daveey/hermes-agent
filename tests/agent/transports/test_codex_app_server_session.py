@@ -130,31 +130,6 @@ def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
     )
 
 
-def test_turn_latency_native_dispatch_is_observed_only_after_startup_and_interrupt_checks(monkeypatch):
-    from hermes_cli.web_turn_stages import turn_scope
-
-    observed = []
-    class Journal:
-        def emit(self, stage, **fields):
-            observed.append(stage)
-    monkeypatch.setattr('hermes_cli.web_turn_stages.journal', Journal)
-    ids = {'trace_id': 'a'*32, 'root_span_id': 'b'*16}
-    for interrupted in (False, True):
-        client = FakeClient()
-        session = make_session(client)
-        monkeypatch.setattr(session, '_run_started_turn', lambda *args: None)
-        if interrupted:
-            session._interrupt_event.set()
-        observed.clear()
-        with turn_scope(ids):
-            session.run_turn('hello')
-        dispatched = any(method == 'turn/start' for method, _ in client.requests)
-        assert dispatched is not interrupted
-        assert observed == ([] if interrupted else ['turn.model_admitted'])
-        assert all('latency_trace' not in params and 'trace_id' not in params for _, params in client.requests)
-        session.close()
-
-
 # ---- choice mapping ----
 
 class TestApprovalChoiceMapping:

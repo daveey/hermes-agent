@@ -184,7 +184,7 @@ def _settle_units_proven_current(restart, fleet_rows: list) -> bool:
     return True
 
 
-def _record_owed_gateway_inventory(plan, stopped_unmapped_pids=(), stopped_homes=None, fleet_snapshot=()) -> None:
+def _record_owed_gateway_inventory(plan, stopped_unmapped_pids=()) -> None:
     """Name the pre-update gateways on the obligation once their restart is owed.
 
     The pull arms the obligation before the restart phase knows what it owes. An inventory-less
@@ -192,18 +192,11 @@ def _record_owed_gateway_inventory(plan, stopped_unmapped_pids=(), stopped_homes
     (nothing live, nothing named), which would silence the owed-restart warning that replaces a
     failed update under contract C3. A named inventory keeps it until those gateways run HEAD.
     A gateway stopped with no known profile is recorded as an unmapped row for the same reason: it
-    has no ``gateway_state.json`` the gateway-less probe could see, so absence would settle it. Its
-    ``home`` (read before the stop, *stopped_homes*) rides along when known, so that home's live
-    gateway can settle it (``_marker_owed_gateways``).
-    A profile the post-restart *fleet_snapshot* shows serving ANOTHER checkout (``external``, e.g.
-    an Ask Eve runtime pinned to its own core) owes this checkout nothing and is not recorded:
-    named, it was owed a row that only its own checkout's update can produce, and while that
-    runtime was down or restarting the obligation could not settle.
+    has no ``gateway_state.json`` the gateway-less probe could see, so absence would settle it.
     A readable inventory (a same-SHA catch-up keeps the standing record) only GROWS: rows this run
     newly owes are appended, so a mapped successor cannot discharge a newly stopped unmapped one.
     """
     from hermes_cli import update_cmd_fleet as fleet
-    from hermes_cli.update_receipt import row_is_external
     armed = fleet._fleet_restart_obligation_armed()
     fields = fleet._obligation_fields() if armed else {}
     if fields is None:
@@ -216,17 +209,13 @@ def _record_owed_gateway_inventory(plan, stopped_unmapped_pids=(), stopped_homes
         except ValueError:
             return
         recorded = inventory["runtimes"]
-    external = {row.get("profile") for row in fleet_snapshot or () if row_is_external(row)}
-    stopped_homes = stopped_homes or {}
     from dataclasses import asdict
     rows = [
         asdict(runtime) for runtime in getattr(plan, "runtimes", ()) or ()
         if getattr(runtime, "kind", None) == "gateway"
         and isinstance(getattr(runtime, "profile", None), str)
         and runtime.profile.strip() and runtime.profile != "unknown"
-        and runtime.profile not in external
-    ] + [{"kind": "gateway", "profile": None, "pid": pid, "stopped_unmapped": True,
-          **({"home": stopped_homes[pid]} if stopped_homes.get(pid) else {})}
+    ] + [{"kind": "gateway", "profile": None, "pid": pid, "stopped_unmapped": True}
          for pid in sorted(stopped_unmapped_pids)]
     rows = [row for row in rows if row not in recorded]
     if rows:
@@ -312,16 +301,6 @@ def _owed_restart_reason(restart, stopped, *, gateway_owed: bool, stale_serves: 
     return "; ".join(parts) or (_GATEWAY_OWED_REASON + _GATEWAY_RECOVERY)
 
 
-def _defer_manual_serve_outcomes(plan, outcomes) -> None:
-    """Credit live manual serves whose restart obligation was deferred. [daveey]"""
-    from dataclasses import asdict
-    from hermes_cli.update_serve_obligations import defer_manual_serve
-
-    for runtime, outcome in zip(plan.runtimes, outcomes):
-        if outcome["outcome"] == "unaccounted" and defer_manual_serve(asdict(runtime), require_alive=True):
-            outcome["outcome"] = "deferred"
-
-
 def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_resume, update_complete):
     """Post-restart verification: legacy-unit warning, dashboard cleanup, stale serve
     probe, fleet version matrix, plan-vs-execution reconciliation, receipt finalize.
@@ -377,14 +356,6 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
     # instead of assuming the restart phase worked.
     # Phase 1 (#91277): post-update fleet version verification.
     _fleet_snapshot: list = []
-    # [daveey] Inside hermes-sync's core-update fence the launchers park until this process exits,
-    # so no successor can publish a row yet: probe once (no settle window) and leave verification
-    # to the fence owner instead of owing a restart that is already scheduled (update_gateway_fence).
-    _fence_owner = None
-    with _best_effort('Core-update fence check failed: %s'):
-        from hermes_cli.update_gateway_fence import ancestor_fence_owner
-        _fence_owner = ancestor_fence_owner()
-    _fence_deferred = False
     _units_settled = False
     with _best_effort('Fleet version verification failed: %s'):
         from hermes_cli.update_receipt import print_fleet_version_matrix
@@ -399,7 +370,7 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         _fleet_rows_expected = _m()._fleet_probe_expected_runtimes(
             _pre_update_plan, _pre_restart, _windows_gateway_resume, restart.restarted_services, _killed,
         )
-        _fleet_snapshot = _collect_fleet_snapshot(restart, _fleet_rows_expected and _fence_owner is None)
+        _fleet_snapshot = _collect_fleet_snapshot(restart, _fleet_rows_expected)
         _units_settled = _settle_units_proven_current(restart, _fleet_snapshot)
         if _units_settled:
             _gateway_owed = _restart_phase_owes_gateway(restart)
@@ -410,18 +381,6 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
             # nothing else restarts it, #117275): hand it to the drain-first restart path.
             from hermes_cli.update_cmd_stale_survivors import signal_stale_fleet_survivors
             signal_stale_fleet_survivors(_fleet_snapshot, restart, fleet._gateway_drain_budget())
-        elif not _fleet_snapshot and _fleet_rows_expected and _fence_owner is not None:
-            # Not verified, not failed: the gateways start when the fence owner releases its intent
-            # (after this process exits). The fleet obligation stays armed below, so a gateway that
-            # never comes back still warns at the next CLI start and is retried by the next update.
-            _fence_deferred = True
-            print(
-                f"\n  ↻ Gateway restart held by the core-update fence (pid {_fence_owner}): launcher-supervised"
-                " gateways start when it releases, after this update exits; the fence owner verifies them."
-            )
-            with suppress(Exception):
-                from hermes_cli.update_receipt import record_skip
-                record_skip("gateway_verification", f"held by the core-update fence of pid {_fence_owner}")
         elif not _fleet_snapshot and _fleet_rows_expected:
             # collect_fleet_versions() swallows every failure, so zero rows with
             # expected runtimes is indistinguishable from health — keep the restart owed.
@@ -437,7 +396,8 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
             )
             restart.incomplete = _gateway_owed = True
     # Printed after the probe, not by the restart phase: only units it did not prove current.
-    fleet._warn_incomplete_gateway_fleet_restart(getattr(restart, "unrestarted_units", None) or [])
+    fleet._warn_incomplete_gateway_fleet_restart(getattr(restart, "unrestarted_units", None) or [],
+                                                 getattr(restart, "left_running_units", None) or ())
 
     # Every runtime the PLAN saw must appear in restart bookkeeping; an
     # unaccounted one is a silent miss and escalates like a STALE/DOWN row.
@@ -472,8 +432,14 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
                 # A symlinked profile served by another install's checkout (#120240).
                 external_gateway_pids={row.get("pid") for row in _fleet_snapshot if row_is_external(row)},
                 live_gateway_pids=_live_gateway_pids,
+                self_restart_pending=getattr(restart, "self_restart_pending_pids", None),
             )
-            _defer_manual_serve_outcomes(_pre_update_plan, _runtime_outcomes)
+            from dataclasses import asdict
+            from hermes_cli.update_serve_obligations import defer_manual_serve
+
+            for runtime, outcome in zip(_pre_update_plan.runtimes, _runtime_outcomes):
+                if outcome["outcome"] == "unaccounted" and defer_manual_serve(asdict(runtime), require_alive=True):
+                    outcome["outcome"] = "deferred"
             if report_unaccounted_runtimes(_runtime_outcomes):
                 restart.incomplete = True
                 _missed_gateway, _missed_serves = _split_unaccounted(_runtime_outcomes)
@@ -485,7 +451,7 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
                 if _active is not None:
                     _active.data["runtime_outcomes"] = _runtime_outcomes
 
-    if not restart.incomplete and not _fence_deferred:
+    if not restart.incomplete:
         with _best_effort('Owed-gateway check failed: %s'):
             # Only on an otherwise-complete run: the check can settle (clear) the host obligation,
             # which an incomplete run must not do mid-verification. An incomplete run keeps the
@@ -509,9 +475,7 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
             restart, stopped, gateway_owed=_gateway_owed, stale_serves=_stale_serves_owed,
             down_serves=set(_dashboards_down or ())))
         with _best_effort('Fleet restart inventory not recorded: %s'):
-            _record_owed_gateway_inventory(_pre_update_plan, stopped,
-                                           stopped_homes=getattr(restart, "stopped_unmapped_homes", None),
-                                           fleet_snapshot=_fleet_snapshot)
+            _record_owed_gateway_inventory(_pre_update_plan, stopped)
     if _units_settled:
         # Credited units changed the restart result; save it with the final verdict so it agrees with
         # the follow-up above.
@@ -524,24 +488,20 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         if _receipt_path is not None:
             logger.info("Update receipt written: %s", _receipt_path)
 
+    # Read-only, and only when this update saw a serve/dashboard backend: runs last on each path so a
+    # slow or interrupted notice can skip no required update step.
+    from hermes_cli.update_backend_notice import print_old_backend_notice
     if restart.incomplete:
-        return
-    if _fence_deferred:
-        # Unverified, so the armed obligation is neither cleared nor used to migrate the topology:
-        # the next CLI start discharges it once the fence's successors serve this checkout.
-        with _best_effort('Fleet restart inventory not recorded: %s'):
-            _record_owed_gateway_inventory(_pre_update_plan)
+        print_old_backend_notice(_pre_update_plan, restart)
         return
     fleet._clear_fleet_restart_pending_marker()
-    if not update_complete:
-        # Fleet caught up, but the selected runtime's SQLite is unsafe or the tail is still owed
-        # (both reported by the completion): leave the topology alone until they are repaired.
-        return
-    # Fleet is healthy on the new code: fold per-profile gateways into one multiplexer when nothing
-    # blocks it (deterministic; never prompts), else print the blockers and the one-liner to run later.
-    try:
-        from hermes_cli.gateway_migrate import maybe_auto_migrate_after_update
-        maybe_auto_migrate_after_update()
-    except (Exception, SystemExit) as exc:  # health: allow BLE001 -- a SystemExit here must not fail a committed update
-        logger.warning('Multiplex auto-migration after update failed: %s', exc)
-        print(f"  ⚠ Gateway multiplex migration did not finish: {exc} (run `hermes gateway migrate` later)")
+    if update_complete:
+        # Fleet is healthy on the new code: fold per-profile gateways into one multiplexer when nothing
+        # blocks it (deterministic; never prompts), else print the blockers and the one-liner to run later.
+        try:
+            from hermes_cli.gateway_migrate import maybe_auto_migrate_after_update
+            maybe_auto_migrate_after_update()
+        except (Exception, SystemExit) as exc:  # health: allow BLE001 -- a SystemExit here must not fail a committed update
+            logger.warning('Multiplex auto-migration after update failed: %s', exc)
+            print(f"  ⚠ Gateway multiplex migration did not finish: {exc} (run `hermes gateway migrate` later)")
+    print_old_backend_notice(_pre_update_plan, restart)

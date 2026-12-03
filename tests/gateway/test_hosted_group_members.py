@@ -20,6 +20,7 @@ import threading
 
 import pytest
 
+from persistence_assembly import close_stores_under, store_location
 from tests.gateway.test_session_authorities_multiplex import _reserve_homes
 from tests.waiting import wait_until
 
@@ -70,7 +71,7 @@ def _gateway(tmp_path, monkeypatch, *, served, unserved=(), linked=(), multiplex
             service = getattr(authority, 'hosted_room_service', None)
             if service is not None:
                 assert service.stop(timeout=5)
-            authority.db.close()
+            close_stores_under(store_location(authority.persistence.scope))
         if getattr(runner, 'session_control_server', None) is not None:
             call(runner.session_control_server.stop())
         loop.call_soon_threadsafe(loop.stop)
@@ -135,12 +136,12 @@ def test_desktop_group_of_served_bots_is_created_and_runs(tmp_path, monkeypatch)
         sent = desktop('default', 'groups.send', room_id='crew', event_id='hello',
                        payload={'text': '@alpha hello', 'thread_id': 'thread'})
         assert 'result' in sent, sent
-        db_path = runner.session_authority.db.db_path
+        room_store = runner.session_authority.persistence
         wait_until(lambda: any(e['kind'] == 'room.activity' and e['payload'].get('status') == 'settled'
-                               for e in hosted_rooms.read_events(db_path, room_id='crew')['events']),
+                               for e in hosted_rooms.read_events(room_store, placement='profile', room_id='crew')['events']),
                    what='the room settled after alpha answered')
         assert ran == [(str(homes['alpha']), str(homes['alpha']))], [
-            e['payload'] for e in hosted_rooms.read_events(db_path, room_id='crew')['events']]
+            e['payload'] for e in hosted_rooms.read_events(room_store, placement='profile', room_id='crew')['events']]
 
 
 def test_unserving_one_bot_keeps_the_rest_of_its_group_talking(tmp_path, monkeypatch):
@@ -161,17 +162,17 @@ def test_unserving_one_bot_keeps_the_rest_of_its_group_talking(tmp_path, monkeyp
                                    members=_members('default', 'alpha', 'beta'))
         assert call(unserve_profile_runtime(runner, homes['alpha']))
         assert runner.session_authorities.for_home(homes['alpha']) is None
-        db_path = runner.session_authority.db.db_path
+        room_store = runner.session_authority.persistence
 
         def settled(count):
             return sum(e['kind'] == 'room.activity' and e['payload'].get('status') == 'settled'
-                       for e in hosted_rooms.read_events(db_path, room_id='crew')['events']) >= count
+                       for e in hosted_rooms.read_events(room_store, placement='profile', room_id='crew')['events']) >= count
         sent = desktop('default', 'groups.send', room_id='crew', event_id='hello',
                        payload={'text': '@beta hello', 'thread_id': 'thread'})
         assert 'result' in sent, sent
         wait_until(lambda: settled(1), what='the room settled after beta answered')
         assert ran == [str(homes['beta'])], [
-            e['payload'] for e in hosted_rooms.read_events(db_path, room_id='crew')['events']]
+            e['payload'] for e in hosted_rooms.read_events(room_store, placement='profile', room_id='crew')['events']]
         # A turn for alpha fails as alpha's own turn, without wedging the room for beta.
         assert 'result' in desktop('default', 'groups.send', room_id='crew', event_id='to-alpha',
                                    payload={'text': '@alpha hello', 'thread_id': 'thread'})
@@ -244,13 +245,9 @@ def test_single_profile_gateway_seats_only_itself_and_configured_profiles(tmp_pa
         assert 'result' in created, created
 
 
-@pytest.mark.parametrize('entry_order', [('alpha', 'helper'), ('helper', 'alpha')])
-def test_a_bad_hosted_rooms_entry_refuses_only_the_member_naming_it(tmp_path, monkeypatch, caplog, entry_order):
-    from gateway import hosted_rooms, session_finite, session_hosted_members
+def test_a_bad_hosted_rooms_entry_refuses_only_the_member_naming_it(tmp_path, monkeypatch, caplog):
+    from gateway import hosted_rooms, session_finite
 
-    # The process-wide dedup cache otherwise carries value-independent warnings
-    # (such as alpha=None) from the first entry-order case into the next.
-    monkeypatch.setattr(session_hosted_members, '_REPORTED', set())
     caplog.set_level(logging.WARNING, logger='gateway.session_hosted_members')
     ran = []
 
@@ -273,7 +270,7 @@ def test_a_bad_hosted_rooms_entry_refuses_only_the_member_naming_it(tmp_path, mo
 
         # Now alpha's entry moves a served bot, and helper's names beta's home a second time.
         config.write_text(json.dumps({'hosted_rooms': {'profiles': {
-            name: str(homes['beta']) for name in entry_order}}}))
+            'alpha': str(homes['beta']), 'helper': str(homes['beta'])}}}))
         for attempt in range(2):
             assert 'result' in desktop('default', 'profiles.list', include_sessions=False)
             assert 'result' in create(desktop, f'rest-{attempt}', 'default', 'beta')
@@ -286,18 +283,17 @@ def test_a_bad_hosted_rooms_entry_refuses_only_the_member_naming_it(tmp_path, mo
             assert create(desktop, f'alias-{attempt}', 'default', 'helper')['error']['data'] == {
                 'reason': 'invalid_params', 'field': 'hosted_rooms.profiles.helper',
                 'detail': "member 1 profile 'helper': names the home already seated as 'beta'"}
-        # Concurrent roster readers can emit these in either order. Compare a sorted
-        # list, not a set: each ignored entry must still be logged exactly once.
-        assert sorted(ignored()) == [
+        # Each ignored entry is logged once, however often the roster is read.
+        assert ignored() == [
             'Ignoring hosted_rooms.profiles.alpha for profile=default: this gateway serves that profile from another home',
             "Ignoring hosted_rooms.profiles.helper for profile=default: names the home already seated as 'beta'"]
         # The room that already seats helper keeps running its other members.
         sent = desktop('default', 'groups.send', room_id='kept', event_id='hello',
                        payload={'text': '@beta hello', 'thread_id': 'thread'})
         assert 'result' in sent, sent
-        db_path = runner.session_authority.db.db_path
+        room_store = runner.session_authority.persistence
         wait_until(lambda: any(e['kind'] == 'room.activity' and e['payload'].get('status') == 'settled'
-                               for e in hosted_rooms.read_events(db_path, room_id='kept')['events']),
+                               for e in hosted_rooms.read_events(room_store, placement='profile', room_id='kept')['events']),
                    what='the room settled after beta answered')
         assert ran == [str(homes['beta'])]
 

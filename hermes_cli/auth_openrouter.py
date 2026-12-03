@@ -11,6 +11,7 @@ path is a 404 and never reaches the exchange.
 from __future__ import annotations
 
 import secrets
+import webbrowser
 from typing import Any, Dict
 from urllib.parse import urlencode
 
@@ -77,9 +78,8 @@ def _openrouter_loopback_code(auth_url_params: dict[str, str], *, open_browser: 
 
     print(f"Open this URL to authorize Hermes with OpenRouter:\n  {auth_url}\n\nDocs: {OPENROUTER_OAUTH_DOCS_URL}")
     if open_browser and _can_open_graphical_browser():
-        from hermes_cli import top_level_env  # late: the clean opener, not an in-process webbrowser.open
         try:
-            opened = top_level_env.open_url_for_person_checked(auth_url)
+            opened = webbrowser.open(auth_url)
         except Exception:
             opened = False
         print("Browser opened for OpenRouter authorization." if opened
@@ -108,3 +108,25 @@ def _openrouter_pkce_login(*, open_browser: bool = True, timeout_seconds: float 
         code = _openrouter_loopback_code(params, open_browser=open_browser, timeout_seconds=timeout_seconds)
     print("Exchanging the authorization code for an OpenRouter API key...")
     return {"api_key": _openrouter_exchange_code(code, code_verifier)}
+
+
+def _openrouter_pconfig():
+    """OpenRouter is absent from PROVIDER_REGISTRY (its model flow synthesizes this same pconfig)."""
+    from hermes_cli.auth import ProviderConfig
+
+    return ProviderConfig(id="openrouter", name="OpenRouter", auth_type="api_key", api_key_env_vars=("OPENROUTER_API_KEY",))
+
+
+def get_openrouter_auth_status() -> dict[str, Any]:
+    """``hermes auth status openrouter``: the API-key resolution every registry provider gets, the env
+    var, then the credential pool a ``hermes auth add openrouter`` key lands in."""
+    from hermes_cli.auth import get_api_key_provider_status
+
+    return get_api_key_provider_status("openrouter", _openrouter_pconfig())
+
+
+def resolve_openrouter_api_key() -> str:
+    """The OpenRouter key that resolution finds (env var, then the credential pool), or ``""``."""
+    from hermes_cli.auth import _resolve_api_key_provider_secret
+
+    return _resolve_api_key_provider_secret("openrouter", _openrouter_pconfig())[0]

@@ -78,14 +78,13 @@ The terminal tool can execute commands in different environments:
 | `modal` | Cloud execution | Serverless, scale |
 | `daytona` | Cloud sandbox workspace | Persistent remote dev environments |
 | `vercel_sandbox` | Vercel Sandbox cloud microVM | Cloud execution with snapshot-backed filesystem persistence |
-| `kubernetes` | One pod per session on a Kubernetes cluster | Agents on shared cluster capacity, optional existing workspace claim |
 
 ### Configuration
 
 ```yaml
 # In ~/.hermes/config.yaml
 terminal:
-  backend: local    # or: docker, ssh, modal, daytona, vercel_sandbox, kubernetes, or a plugin backend (singularity, sprites)
+  backend: local    # or: docker, ssh, modal, daytona, vercel_sandbox, or a plugin backend (singularity, sprites)
   cwd: "."          # Working directory
   timeout: 180      # Command timeout in seconds
 ```
@@ -306,6 +305,8 @@ it does not keep unfinished children alive after a timeout or crash.
 On an interactive parent session, supported sudo commands use the masked password prompt (cached for the session). This includes literal absolute or quoted executable paths and `env` prefixes with ordinary options and assignments, such as `env -u UNUSED /usr/bin/sudo id`. Passwordless sudo does not need a prompt. You can also configure `SUDO_PASSWORD` in your profile's `.env` file on the agent machine. It is sent to whichever terminal backend runs the command, so set it to the sudo password of that backend (the remote host for SSH, the container user for Docker), not to a password that belongs to a different machine. Programs running in a container, cloud sandbox or remote backend can read the password there, so use one that is only valid in that environment, or set up passwordless sudo in its image; Hermes logs a one-time warning the first time it sends a sudo password to a backend other than the local one.
 
 Where the backend's sudo supports an askpass helper (`sudo -A`) and its temp directory allows running a small helper script, the password is handed to each sudo invocation through that helper, so other commands in the same command line never read it from stdin. Otherwise, and for commands that already pass their own `-S` or `-A`, the password goes to sudo through its stdin.
+
+A password Hermes pipes to sudo is masked by its exact value in later tool results, transcripts and logs of that profile, wherever it appears. Masking needs at least 4 characters after surrounding whitespace is trimmed: a shorter sudo password is still used, but it is not masked. A short password that is an ordinary word (`true`, `sudo`) also masks that word in other text, including the field names of a tool's JSON result.
 
 Shell payloads such as `bash -c 'sudo id'`, `env -S` split strings, dynamic executable paths, and unrecognized `env` options are not interpreted by the password rewriter. Invoke sudo directly when you need the interactive prompt. This handling does not change approval rules or the guard against agent-supplied sudo passwords.
 

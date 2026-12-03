@@ -20,7 +20,6 @@ from agent.auxiliary_client import (
     _ClassifiedAttempt,
     _CodexCompletionsAdapter,
     _acreate_with_progress,
-    _acreate_with_stream,
     _aggregate_chat_stream,
     _aggregate_chat_stream_async,
     _anthropic_event_has_content,
@@ -315,10 +314,9 @@ class TestAggregateChatStream:
                     pass
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        server.daemon_threads = False
-        serve_thread = threading.Thread(target=server.serve_forever)
-        serve_thread.start()
-        return server, serve_thread
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
 
     @pytest.fixture
     def sse(self, monkeypatch):
@@ -327,7 +325,7 @@ class TestAggregateChatStream:
         import openai
 
         gates = {name: threading.Event() for name in ("release", "a", "b", "b_started", "usage")}
-        server, serve_thread = self._sse_server(gates)
+        server = self._sse_server(gates)
         monkeypatch.setattr("agent.auxiliary_client._AUX_STREAM_NO_PROGRESS_TIMEOUT_SECONDS", 3.0)
         monkeypatch.setattr("agent.auxiliary_client._get_task_no_progress_timeout",
                             lambda task: 0.4 if task == "compression" else None)
@@ -351,9 +349,7 @@ class TestAggregateChatStream:
             for gate in gates.values():
                 gate.set()
             server.shutdown()
-            serve_thread.join()
             client.close()
-            server.server_close()
 
     @pytest.mark.parametrize("via_relay_seam", [False, True], ids=["primary", "recovery_rung"])
     def test_silent_stream_fails_fast_through_the_real_transport(self, sse, via_relay_seam):
@@ -829,7 +825,7 @@ class TestAsyncStreamAggregation:
         assert stream.closed is True
 
     @pytest.mark.asyncio
-    async def test_acreate_with_stream_passes_stream_kwargs(self):
+    async def test_async_force_stream_streams_without_a_hook(self):
         calls = []
 
         class _AsyncStream:
@@ -853,8 +849,8 @@ class TestAsyncStreamAggregation:
                 calls.append(kwargs)
                 return _AsyncStream([_chunk(content="ok", finish_reason="stop")])
 
-        result = await _acreate_with_stream(
-            _AsyncClient(), {"model": "m1", "messages": [], "timeout": 30},
+        result = await _acreate_with_progress(
+            _AsyncClient(), {"model": "m1", "messages": [], "timeout": 30}, force_stream=True,
         )
         assert calls[0]["stream"] is True
         assert result.choices[0].message.content == "ok"

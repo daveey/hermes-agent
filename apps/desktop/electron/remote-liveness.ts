@@ -1,5 +1,4 @@
 import { isMissingHealthEndpointError } from './backend-health'
-import type { PrimaryRevalidationObserver } from './primary-revalidation-observation'
 
 export const REMOTE_LIVENESS_TIMEOUT_MS = 10_000
 // Dispatch is synchronous user intent: a cached descriptor must prove its
@@ -9,6 +8,19 @@ export const REMOTE_LIVENESS_TIMEOUT_MS = 10_000
 // reuse the background liveness budget so a quiet-box cold-start (~6-8s) can
 // finish instead of failing the probe and kicking off a reconnect storm.
 export const POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS = REMOTE_LIVENESS_TIMEOUT_MS
+// Pause before the one confirmation probe a failed dispatch probe gets. Short
+// enough that a genuinely dead descriptor still fails fast; long enough for a
+// stalled pooled socket or a busy backend to stop being the answer.
+export const POOLED_DISPATCH_PROBE_RETRY_DELAY_MS = 1_500
+// Wall-clock cap on the whole gate (probe + pause + confirmation). The
+// renderer bounds the IPC that waits on it (a WebSocket URL mint) at 20s
+// (RECONNECT_ATTEMPT_TIMEOUT_MS in src/lib/with-timeout.ts), so a confirmation
+// that answers must land inside that window, with room left for the mint.
+// It is timed from the resolved descriptor (an SSH bring-up before that is
+// not the gate's), and the confirmation never gets less than a real liveness
+// window: a short caller deadline must not read as a dead backend.
+export const POOLED_REMOTE_DISPATCH_BUDGET_MS = 17_000
+export const POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS = 5_000
 export const REMOTE_LIVENESS_FAILURE_LIMIT = 3
 // Even at the capped retry path, consecutive liveness observations are at most
 // about 48s apart (ticket mint + socket open + backoff + the next status probe).
@@ -23,7 +35,7 @@ export const REMOTE_LIVENESS_FAILURE_WINDOW_MS = 60_000
 // streak via recordSuccess(), so a wide window cannot produce false drops.
 export const REMOTE_POOLED_LIVENESS_FAILURE_WINDOW_MS = 15 * 60_000
 
-// A dispatch skips its /api/health probe when this backend answered a request within this window: the probe
+// [daveey] A dispatch skips its /api/health probe when this backend answered a request within this window: the probe
 // would only re-prove what the last answer already proved, and it costs a tunnel round trip on every send.
 export const DISPATCH_PROBE_SKIP_WINDOW_MS = 30_000
 
@@ -68,7 +80,6 @@ interface RemoteConnectionDescriptor {
 }
 
 export interface RevalidateRemoteConnectionOptions<TConnection extends RemoteConnectionDescriptor> {
-  observe?: PrimaryRevalidationObserver
   connectionPromise: Promise<TConnection>
   currentConnectionPromise: () => null | Promise<TConnection>
   log: (message: string) => void
@@ -118,99 +129,268 @@ export class RemoteRevalidationCoordinator {
 
 interface EnsureHealthyPooledRemoteBackendForDispatchOptions<TConnection extends RemoteConnectionDescriptor> {
   connectionPromise: Promise<TConnection>
+  /** Pause before the confirmation probe; injectable so tests need not sleep. */
+  confirmDelay?: () => Promise<void>
   currentConnectionPromise: () => null | Promise<TConnection>
-  // The probe asks for pool 'probe': its own small socket pool, so a JSON pool saturated by a slow link can't fail
-  // the health verdict and tear down a tunnel that answers.
-  probe: (connection: TConnection, path: string, options: { timeoutMs: number; pool?: 'probe' }) => Promise<unknown>
+  /** Receives the "first probe missed, confirmation answered" line. */
+  log?: (message: string) => void
+  now?: () => number
+  probe: (
+    connection: TConnection,
+    path: string,
+    options: { timeoutMs: number; freshSocket?: boolean }
+  ) => Promise<unknown>
   reconnect: () => Promise<TConnection>
   retire: (error: unknown) => Promise<void> | void
-  // Skip the probe when the backend answered within skipWindowMs (0 forces it, e.g. the prewarm keepalive).
+  // [daveey] Skip the probe when the backend answered within skipWindowMs (0 forces it, e.g. the prewarm keepalive).
   answers?: RemoteAnswerLedger
   skipWindowMs?: number
-  onProbe?: (outcome: 'ran' | 'skipped' | 'slow', elapsedMs: number) => void
-  // [daveey] Slow-link tolerance (slow-link.ts). A probe that TIMES OUT while the transport is still alive means
-  // the link is slow, not that the backend is gone: retiring it only makes the reconnect refetch everything over
-  // the same slow link. Such a descriptor is kept until noteTimeout reports giveUp.
-  slowLink?: {
-    isTimeout: (error: unknown) => boolean
-    transportAlive: () => Promise<boolean>
-    noteTimeout: (connection: TConnection) => { giveUp: boolean }
+  onProbe?: (outcome: 'ran' | 'skipped', elapsedMs: number) => void
+}
+
+/**
+ * One line for a probe failure: the message plus the `cause` and errno Node
+ * wraps underneath, so desktop.log tells a stalled socket ("socket hang up;
+ * errno ECONNRESET") from a timeout or a refused forward.
+ */
+export function describeProbeFailure(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return String(error)
   }
+
+  const parts = new Set([error.message])
+  const { cause, code } = error as Error & { cause?: unknown; code?: unknown }
+
+  if (cause instanceof Error && cause.message) {
+    parts.add(`cause: ${cause.message}`)
+  }
+
+  if (typeof code === 'string' && code) {
+    parts.add(`errno ${code}`)
+  }
+
+  return [...parts].join('; ')
+}
+
+// Nothing listens on the forward's local port any more: the tunnel is gone,
+// so there is no live stream to protect and no point confirming. Only the
+// transport can say so (the socket error's errno, or a wrapper's cause): an
+// HTTP response came through a live forward, whatever its body quotes.
+function isConnectionRefused(error: unknown): boolean {
+  const { cause, code } = (error ?? {}) as { cause?: { code?: unknown }; code?: unknown }
+
+  return code === 'ECONNREFUSED' || cause?.code === 'ECONNREFUSED'
+}
+
+/**
+ * The dispatch gate could not decide: the confirmation ran into a deadline the
+ * gate's budget cut short of a full liveness window. That is the budget, not
+ * the backend, so the descriptor (and every turn streaming over its forward)
+ * is kept; only this dispatch fails, and the caller's next attempt probes again.
+ */
+export class InconclusiveDispatchProbeError extends Error {}
+
+async function probeDescriptorHealth<TConnection extends RemoteConnectionDescriptor>(
+  probe: EnsureHealthyPooledRemoteBackendForDispatchOptions<TConnection>['probe'],
+  connection: TConnection,
+  options: { timeoutMs: number; freshSocket?: boolean }
+): Promise<void> {
+  try {
+    await probe(connection, '/api/health', options)
+  } catch (healthError) {
+    // A remote that predates /api/health would otherwise 404 every dispatch,
+    // retire the tunnel and reconnect forever; the boot probe falls back the
+    // same way (backend-health.ts).
+    if (!isMissingHealthEndpointError(healthError)) {
+      throw healthError
+    }
+
+    await probe(connection, '/api/status', options)
+  }
+}
+
+const sleepBeforeConfirm = () => new Promise<void>(resolve => setTimeout(resolve, POOLED_DISPATCH_PROBE_RETRY_DELAY_MS))
+
+// One full-window verdict in flight per cached descriptor, however many
+// dispatches come back inconclusive while it runs.
+const outOfBudgetConfirmations = new WeakMap<object, Promise<void>>()
+// Dispatch probes a descriptor answered. A detached confirmation that fails
+// after a newer probe answered is stale (its own socket stalled), not a verdict.
+const dispatchAnswers = new WeakMap<object, number>()
+
+const answeredCount = (connectionPromise: object) => dispatchAnswers.get(connectionPromise) ?? 0
+
+/**
+ * Finish the verdict an inconclusive dispatch could not: one fresh-socket
+ * probe with the full liveness window, detached from the caller's deadline.
+ * It answering keeps the descriptor; it failing too retires it (identity
+ * checked, so a replacement is never torn down), and the next dispatch
+ * rebuilds. Without this a forward that never answers stays cached while
+ * every dispatch fails inconclusive against it.
+ */
+function confirmOutsideDispatchBudget<TConnection extends RemoteConnectionDescriptor>({
+  connection,
+  connectionPromise,
+  currentConnectionPromise,
+  detail,
+  log,
+  probe,
+  retire
+}: Pick<
+  EnsureHealthyPooledRemoteBackendForDispatchOptions<TConnection>,
+  'connectionPromise' | 'currentConnectionPromise' | 'log' | 'probe' | 'retire'
+> & { connection: TConnection; detail: string }): void {
+  if (outOfBudgetConfirmations.has(connectionPromise)) {
+    return
+  }
+
+  const answeredBefore = answeredCount(connectionPromise)
+
+  const verdict = probeDescriptorHealth(probe, connection, {
+    timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
+    freshSocket: true
+  })
+    .then(
+      () =>
+        log?.(
+          `Pooled remote dispatch probe inconclusive (${detail}) but a full-window confirmation answered; keeping descriptor.`
+        ),
+      async (error: unknown) => {
+        if (answeredCount(connectionPromise) !== answeredBefore) {
+          log?.(
+            `Pooled remote full-window confirmation failed (${describeProbeFailure(error)}) after a newer dispatch probe answered; keeping descriptor.`
+          )
+
+          return
+        }
+
+        if (currentConnectionPromise() === connectionPromise) {
+          await retire(
+            new Error(`${detail}; full-window confirmation: ${describeProbeFailure(error)}`, { cause: error })
+          )
+        }
+      }
+    )
+    .catch((error: unknown) =>
+      log?.(
+        `Pooled remote descriptor could not be retired after a failed full-window confirmation (${describeProbeFailure(error)}).`
+      )
+    )
+    .finally(() => outOfBudgetConfirmations.delete(connectionPromise))
+
+  outOfBudgetConfirmations.set(connectionPromise, verdict)
 }
 
 /**
  * Gate dispatch through a cheap health probe of the exact cached descriptor.
  *
- * A failed descriptor is retired before reconnecting, while identity checks
- * prevent a late probe from tearing down a replacement installed by another
- * caller. The caller should single-flight this function per cached promise so
- * concurrent dispatches share one retire/reconnect sequence.
+ * Retiring a descriptor tears down its SSH forward, which also carries every
+ * running turn's WebSocket, so one missed probe must not be the verdict: the
+ * first probe rides the shared keep-alive pool, where a stalled reused socket
+ * or a busy backend reads as "socket hang up" / a timeout while the forward is
+ * healthy (#131765). A miss gets ONE confirmation probe on a fresh socket
+ * after a short pause; only a second failure (or a refused forward) retires.
+ * A confirmation that only ran out a budget-shortened deadline is
+ * inconclusive: the dispatch fails, the descriptor stays, and one full-window
+ * confirmation outside the budget decides whether to retire it.
+ * Dispatch still never receives a descriptor that did not answer.
+ *
+ * Identity checks prevent a late probe from tearing down a replacement
+ * installed by another caller. The caller should single-flight this function
+ * per cached promise so concurrent dispatches share one retire/reconnect.
  */
 export async function ensureHealthyPooledRemoteBackendForDispatch<TConnection extends RemoteConnectionDescriptor>({
+  confirmDelay = sleepBeforeConfirm,
   connectionPromise,
   currentConnectionPromise,
+  log,
+  now = Date.now,
   probe,
   reconnect,
   retire,
   answers,
   skipWindowMs = DISPATCH_PROBE_SKIP_WINDOW_MS,
-  onProbe,
-  slowLink
+  onProbe
 }: EnsureHealthyPooledRemoteBackendForDispatchOptions<TConnection>): Promise<TConnection> {
   let connection: TConnection | undefined
-  const startedAt = Date.now()
+  const calledAt = now()
 
   try {
     connection = await connectionPromise
+    const startedAt = now()
 
     if (currentConnectionPromise() !== connectionPromise) {
       return reconnect()
     }
 
     if (answers?.answeredWithin(connection.baseUrl, skipWindowMs)) {
-      onProbe?.('skipped', Date.now() - startedAt)
+      onProbe?.('skipped', now() - calledAt)
 
       return connection
     }
 
     try {
-      await probe(connection, '/api/health', {
-        timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
-        pool: 'probe'
-      })
-    } catch (healthError) {
-      // A remote that predates /api/health would otherwise 404 every dispatch,
-      // retire the tunnel and reconnect forever; the boot probe falls back the
-      // same way (backend-health.ts).
-      if (!isMissingHealthEndpointError(healthError)) {
-        throw healthError
+      await probeDescriptorHealth(probe, connection, { timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS })
+    } catch (firstError) {
+      if (isConnectionRefused(firstError) || currentConnectionPromise() !== connectionPromise) {
+        throw firstError
       }
 
-      await probe(connection, '/api/status', {
-        timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
-        pool: 'probe'
-      })
+      await confirmDelay()
+
+      if (currentConnectionPromise() !== connectionPromise) {
+        return reconnect()
+      }
+
+      const remainingMs = POOLED_REMOTE_DISPATCH_BUDGET_MS - (now() - startedAt)
+
+      const timeoutMs = Math.min(
+        POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
+        Math.max(POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS, remainingMs)
+      )
+
+      const confirmStartedAt = now()
+
+      try {
+        await probeDescriptorHealth(probe, connection, { timeoutMs, freshSocket: true })
+      } catch (confirmError) {
+        const detail = `${describeProbeFailure(firstError)}; confirmation on a fresh socket: ${describeProbeFailure(confirmError)}`
+        const budgetCut = timeoutMs < POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
+
+        if (budgetCut && !isConnectionRefused(confirmError) && now() - confirmStartedAt >= timeoutMs) {
+          confirmOutsideDispatchBudget({
+            connection,
+            connectionPromise,
+            currentConnectionPromise,
+            detail,
+            log,
+            probe,
+            retire
+          })
+
+          throw new InconclusiveDispatchProbeError(
+            `${detail}; the dispatch budget cut the confirmation to ${timeoutMs}ms, keeping descriptor while a full-window confirmation runs.`,
+            { cause: confirmError }
+          )
+        }
+
+        throw new Error(detail, { cause: confirmError })
+      }
+
+      log?.(
+        `Pooled remote dispatch probe missed (${describeProbeFailure(firstError)}) but a fresh-socket confirmation answered; keeping descriptor.`
+      )
     }
+
+    dispatchAnswers.set(connectionPromise, answeredCount(connectionPromise) + 1)
   } catch (error) {
-    if (
-      slowLink &&
-      connection &&
-      currentConnectionPromise() === connectionPromise &&
-      slowLink.isTimeout(error) &&
-      (await slowLink.transportAlive().catch(() => false)) &&
-      currentConnectionPromise() === connectionPromise &&
-      !slowLink.noteTimeout(connection).giveUp
-    ) {
-      // Slow, not down: keep the descriptor and let the request go out with its stretched timeout. The answer
-      // mark is set so the dispatches queued behind this one do not each pay another probe timeout; a request
-      // that times out forgets it again (remote-down-gate.ts), and the next dispatch probes and counts a strike.
-      answers?.recordAnswer(connection.baseUrl)
-      onProbe?.('slow', Date.now() - startedAt)
-
-      return connection
-    }
-
     answers?.forget(connection?.baseUrl)
+
+    if (error instanceof InconclusiveDispatchProbeError) {
+      log?.(`Pooled remote dispatch probe inconclusive (${error.message})`)
+
+      throw error
+    }
 
     if (currentConnectionPromise() === connectionPromise) {
       await retire(error)
@@ -220,7 +400,7 @@ export async function ensureHealthyPooledRemoteBackendForDispatch<TConnection ex
   }
 
   answers?.recordAnswer(connection.baseUrl)
-  onProbe?.('ran', Date.now() - startedAt)
+  onProbe?.('ran', now() - calledAt)
 
   if (currentConnectionPromise() !== connectionPromise) {
     return reconnect()
@@ -514,8 +694,7 @@ export async function revalidateRemoteConnection<TConnection extends RemoteConne
   log,
   probe,
   resetConnection,
-  tracker,
-  observe
+  tracker
 }: RevalidateRemoteConnectionOptions<TConnection>): Promise<RemoteRevalidationResult> {
   let connection: TConnection
 
@@ -523,49 +702,35 @@ export async function revalidateRemoteConnection<TConnection extends RemoteConne
     connection = await connectionPromise
   } catch {
     // The cached boot already rejected; its own recovery path will clear it.
-    observe?.('connection_rejected')
-
     return { ok: true, rebuilt: false }
   }
 
   if (currentConnectionPromise() !== connectionPromise) {
-    observe?.('stale_connection')
-
     return { ok: true, rebuilt: false }
   }
 
   if (connection.mode !== 'remote' || !connection.baseUrl) {
-    observe?.('not_remote')
-
     return { ok: true, rebuilt: false }
   }
 
   const baseUrl = connection.baseUrl.replace(/\/+$/, '')
-  const started = performance.now()
 
   try {
-    observe?.('probe_start')
     await probe(connection, '/api/status', { timeoutMs: REMOTE_LIVENESS_TIMEOUT_MS })
 
     if (currentConnectionPromise() !== connectionPromise) {
-      observe?.('stale_connection', { duration_ms: performance.now() - started })
-
       return { ok: true, rebuilt: false }
     }
 
     tracker.recordSuccess(baseUrl)
-    observe?.('probe_success', { failures: 0, duration_ms: performance.now() - started })
 
     return { ok: true, rebuilt: false }
   } catch {
     if (currentConnectionPromise() !== connectionPromise) {
-      observe?.('stale_connection', { duration_ms: performance.now() - started })
-
       return { ok: true, rebuilt: false }
     }
 
     const failure = tracker.recordFailure(baseUrl)
-    observe?.('probe_failure', { failures: failure.failures, should_reset: failure.shouldReset, duration_ms: performance.now() - started })
 
     if (!failure.shouldReset) {
       log(

@@ -5,8 +5,6 @@ import type { ErrorSurface } from '@/lib/error-surface'
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { MessageReaction, SessionMessage, UsageStats } from '@/types/hermes'
 
-import type { StreamSpan } from './stream-span'
-
 export interface TimelinePartMetadata {
   toolResultMetadata?: ToolResultMetadata
   /** Unix seconds when this visible activity segment began. Fractional values
@@ -19,8 +17,11 @@ export interface TimelinePartMetadata {
   /** Raw streamed text behind a `text` part whose MEDIA tags are already rendered,
    * so the next delta re-renders from the source instead of the render. */
   mediaSource?: string
-  /** Live text only: the stamped offsets its trailing raw text covers (stream-span.ts). */
-  streamSpan?: StreamSpan
+  /** Stored reply a live `text` tail part already shows ahead of its stream (a
+   * reconnect page's body the live row adopted): its raw text and the segment
+   * offset it reaches, so the stream's deltas that repeat it (including ones
+   * past a chunk the reconnect lost) are not drawn twice. */
+  storedTail?: { end: number; text: string }
   /** Stored tool result without a matching assistant call in the loaded page.
    *  Render for history, but never treat it as authoritative Todo state. */
   unpairedStoredToolResult?: boolean
@@ -36,6 +37,15 @@ export interface TimelinePartMetadata {
 
 export type ChatMessagePart = Exclude<ThreadMessageLike['content'], string>[number] & TimelinePartMetadata
 
+/** A card a plugin posted into the conversation (display kind `plugin_card`).
+ *  `directive` names a transcript directive the plugin's Desktop half claims;
+ *  its attrs are untrusted strings. Without a claim the row is its text. */
+export interface PluginCard {
+  pluginId: string
+  cardId: string
+  directive?: { name: string; attrs: Record<string, string> }
+}
+
 export type ChatMessage = {
   id: string
   role: SessionMessage['role']
@@ -43,8 +53,8 @@ export type ChatMessage = {
   /** Result body only; the system text remains the compact completion label. */
   asyncResult?: string
   asyncResultKind?: 'process'
-  /** [daveey] A blocked kanban notice whose card has since moved on: rendered dimmed, labelled outdated. */
-  staleNotice?: boolean
+  /** A plugin's card (`ctx.post_card`): the directive its Desktop half renders. */
+  pluginCard?: PluginCard
   timestamp?: number
   completedAt?: number
   pending?: boolean
@@ -53,10 +63,6 @@ export type ChatMessage = {
    *  Drives the error card's layer label + actions; absent on older
    *  backends, where the card falls back to generic copy. */
   errorSurface?: ErrorSurface
-  /** The failed turn was refused because another writer held the chat (`failure_reason:
-   *  session_busy`): the user's message was never processed, so the composer offers it back
-   *  (store/refused-sends.ts). */
-  refusedSend?: boolean
   branchGroupId?: string
   hidden?: boolean
   /** Sealed mid-turn commentary (`message.interim`) — rendered without the
@@ -65,12 +71,13 @@ export type ChatMessage = {
   interim?: boolean
   /** The user stopped this reply before it finished; its text is partial. */
   interrupted?: boolean
+  /** A stopped reply that the next turn went on with (a hidden prompt, no visible row between): it
+   *  did not end there, so its stopped mark is not drawn (use-message-stream/interrupted-reply.ts). */
+  continued?: boolean
   /** A projected queued prompt (`user-queued-…`) whose own turn has started:
    *  `message.start` arrived after it was drawn. It is now that turn's user
    *  row, not a prompt still waiting for a later turn. */
   queuedTurnStarted?: boolean
-  queued_reason?: 'core_update'
-  queued_started_at?: number | null
   /** Locally recovered output not yet represented by a durable completed reply. */
   recovered?: boolean
   /** Whether hydration reached a final assistant source row, rather than a tool round. */
@@ -85,6 +92,8 @@ export type ChatMessage = {
   attachmentRefs?: string[]
   /** Durable backend `messages.id`. Absent until the row is persisted. */
   rowId?: number
+  /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */
+  submissionId?: string
   /** Backend transcript rows this message represents — the hydration fold
    *  merges a turn's tool rows into the assistant message they belong to, so a
    *  message is not one backend row. The older-page offset (transcript-tail) is
@@ -103,7 +112,6 @@ export type ChatMessage = {
 }
 
 export type GatewayEventPayload = {
-  latency_trace?: { trace_id: string; root_span_id: string }
   /** Unix seconds supplied by tests/newer gateways; the desktop falls back to
    * its local receipt clock when older gateways omit it. */
   timestamp?: number
@@ -152,12 +160,13 @@ export type GatewayEventPayload = {
   turn_id?: string
   segment?: number
   offset?: number
+  /** message.start of an automation admission: its async-result card's kind
+   *  (gateway/session_automation.admission_display), a visible row in history. */
+  display_kind?: string
   cwd?: string
   branch?: string
   terminal_backend?: string
   credential_warning?: string
-  failure_kind?: 'exhausted' | 'auth_missing' | null
-  reset_at?: number | null
   install_warning?: string
   personality?: string
   usage?: Partial<UsageStats>
@@ -263,6 +272,8 @@ export type GatewayEventPayload = {
   response_transformed?: MessageCompletePayload['response_transformed']
   // message.complete — `text` is a response this turn already delivered: it adds no text.
   response_reused?: MessageCompletePayload['response_reused']
+  // message.complete — an interrupted turn its interrupter continues by itself (store/paused-replies.ts).
+  paused?: MessageCompletePayload['paused']
   persisted_turn?: PersistedTurn | null
   // message.complete — history-commit note the gateway surfaced instead of dropping.
   warning?: string

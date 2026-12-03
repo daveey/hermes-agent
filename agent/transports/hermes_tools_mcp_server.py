@@ -21,7 +21,7 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,9 @@ _JSON_TO_PY = {"string": str, "integer": int, "number": float, "boolean": bool, 
 
 def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict[str, type]]:
     """KEYWORD_ONLY signature + annotations from a JSON schema (optional params default to None)."""
+    # Here, not at module top: the CLI imports this module for a constant and must not load pydantic.
+    from pydantic import Field
+
     props = (schema or {}).get("properties") or {}
     required = set((schema or {}).get("required") or [])
     params, annots = [], {}
@@ -45,12 +48,17 @@ def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict
             continue
         py = _JSON_TO_PY.get((pspec or {}).get("type"), Any)
         ann, default = (py, inspect.Parameter.empty) if pname in required else (Optional[py], None)
+        # The SDK lists only what the annotation carries. Description, default, enum, limits and
+        # item shape ride as schema text, never as a check: the Hermes handler applies its limits.
+        advertised = {key: value for key, value in (pspec or {}).items() if key != "type"}
+        if advertised:
+            ann = Annotated[ann, Field(json_schema_extra=advertised)]
         annots[pname] = ann
         params.append(inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, annotation=ann, default=default))
     return inspect.Signature(params, return_annotation=str), annots
 
 
-# Each name MUST match a registered Hermes tool ``model_tools.handle_function_call()`` can dispatch.
+# Each name MUST match a registered Hermes tool ``tools.calls.handle_function_call()`` can dispatch.
 # NOT exposed: terminal/file/search/process/clarify (codex built-ins + its own approval UI);
 # delegate_task/memory/session_search/todo (need the running AIAgent context); browser_exec (runs
 # model-written Python on the Hermes host, outside codex's sandbox and approval UI).
@@ -59,13 +67,11 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "vision_analyze", "image_generate", "skill_view", "skills_list", "text_to_speech",
     # Kanban handoff tools: stateless (read HERMES_KANBAN_TASK, write kanban.db).
     # Without them a codex-runtime worker can't report completion and hangs.
-    "kanban_complete", "kanban_block", "kanban_schedule", "kanban_continue", "kanban_move", "kanban_request_review",
-    "kanban_request_changes", "kanban_comment", "kanban_contain", "kanban_resume_contained", "kanban_protect_stopped",
+    "kanban_complete", "kanban_continue", "kanban_block", "kanban_schedule", "kanban_request_review",
+    "kanban_request_changes", "kanban_comment",
     "kanban_heartbeat", "kanban_show", "kanban_list",
-    # A worker's graph-edit request to the non-worker supervisor executor. [daveey]
-    "kanban_supervisor_request",
     # Orchestrator-only (the kanban tool gates them on HERMES_KANBAN_TASK unset).
-    "kanban_create", "kanban_unblock", "kanban_link", "kanban_unlink",
+    "kanban_create", "kanban_unblock", "kanban_link",
 )
 
 
@@ -77,7 +83,8 @@ def _build_server() -> Any:
     except ImportError as exc:  # pragma: no cover - install hint
         raise ImportError(f"hermes-tools MCP server requires the 'mcp' package: {exc}") from exc
 
-    from model_tools import get_tool_definitions, handle_function_call
+    from tools.schemas import get_tool_definitions
+    from tools.calls import handle_function_call
 
     mcp = MCPServer(
         HERMES_TOOLS_MCP_SERVER_NAME,

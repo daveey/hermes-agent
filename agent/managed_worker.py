@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 import sys
 import threading
-from agent.usage_execution import AccountingFatal
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +34,15 @@ RESULT_FIELDS = ('final_response', 'failed', 'interrupted', 'completed', 'partia
                  'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens',
                  'estimated_cost_usd', 'cost_status', 'cost_source', 'service_tier', 'failure_reason',
                  'session_id', 'requested_model', 'served_model', '_turn_input_tokens', '_turn_output_tokens',
-                 'failure_retryable', 'failure_resets_at', 'billing_block', 'free_tier', 'usage_window_message',
-                 'refused_turn_boundary_row_id', 'refusal_category', 'refused_turn_ran_actions')
+                 'failure_retryable', 'failure_resets_at', 'billing_block', 'free_tier', 'free_plan_limit', 'usage_window_message',
+                 'refused_turn_boundary_row_id')
 # The structured fields and their allowed keys: ``billing_block`` (``agent/billing_links.BillingBlock``
 # plus ``unverified``) and ``free_tier`` (``agent/turn_recovery._stamp_free_tier``). With
 # ``failure_reason``, ``failure_retryable`` and ``failure_resets_at`` they are what
 # ``agent.error_surface.build_error_surface_from_result`` reads for the owner's error card.
 BILLING_FIELDS = ('provider', 'provider_label', 'model', 'billing_url', 'is_nous', 'message', 'unverified')
-STRUCTURED_FIELDS = {'billing_block': BILLING_FIELDS, 'free_tier': ('kind', 'message')}
+STRUCTURED_FIELDS = {'billing_block': BILLING_FIELDS, 'free_tier': ('kind', 'message'),
+                     'free_plan_limit': ('org_id', 'billing_url')}
 
 
 def _scalar(value):
@@ -109,9 +110,7 @@ def encode_frame(frame):
 
 
 def validate_bootstrap(frame):
-    if set(frame) - {'attachments_v1', 'usage_protocol'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
-        raise ValueError('invalid_managed_worker_bootstrap')
-    if 'usage_protocol' in frame and (type(frame['usage_protocol']) is not int or frame['usage_protocol'] != 2):
+    if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
@@ -121,7 +120,7 @@ def validate_bootstrap(frame):
             or any(not isinstance(frame[k], str) for k in ('text', 'route', 'user_id', 'chat_id'))
             or type(frame['safe_mode']) is not bool or type(frame['ignore_user_config']) is not bool
             or (frame['safe_mode'] and not frame['ignore_user_config'])
-            or frame['api_key'] is not None):
+            or (frame['api_key'] is not None and not isinstance(frame['api_key'], str))):
         raise ValueError('invalid_managed_worker_bootstrap')
     from agent.turn_author import parse_turn_author
     if frame['turn_author'] is not None and (not isinstance(frame['turn_author'], dict)
@@ -159,10 +158,75 @@ class WorkerChannel:
             self.stream.flush()
 
 
+# While a turn runs, the worker tells the owner its agent is still active: a quiet tool sends no
+# other frame, and the owner's restart wait reads frame silence past agent.gateway_timeout as a
+# wedged turn. The owner picks the interval from that timeout (``activity_interval``).
+ACTIVITY_FRAME_SECONDS = 30
+ACTIVITY_FRAME = {'type': 'activity'}
+
+
+def activity_interval(wedge_timeout):
+    """Several frames inside one wedge window, so no gap between two of them reads as silence."""
+    if wedge_timeout <= 0:
+        return ACTIVITY_FRAME_SECONDS  # wedge detection off: the frames only keep the clock fresh
+    return max(0.05, min(ACTIVITY_FRAME_SECONDS, wedge_timeout / 4))
+
+
+def forward_activity(agent, channel, done, interval=ACTIVITY_FRAME_SECONDS):
+    """Send ``ACTIVITY_FRAME`` each ``interval`` in which the agent itself recorded activity
+    (``_touch_activity``: tool-loop and provider-wait heartbeats), until ``done`` is set. A wedged
+    agent stops touching, so its frames stop too; nothing here is user-visible."""
+    while not done.wait(interval):
+        idle = agent.get_activity_summary().get('seconds_since_activity')
+        if idle is not None and idle < interval:
+            try:
+                channel.send(ACTIVITY_FRAME['type'])
+            except (OSError, ValueError):
+                return  # the channel closed under a finishing turn
+
+
+def activity_frame_interval(frame):
+    """Seconds between ``ACTIVITY_FRAME``s the owner asked for in the hydrated request, or None: an
+    older owner rejects unknown frames, so it never asks and never receives one."""
+    asked = json.loads(frame['policy'].get('request_json') or '{}').get('activity_frames_v1')
+    if isinstance(asked, dict) and isinstance(asked.get('interval'), (int, float)) and asked['interval'] > 0:
+        return float(asked['interval'])
+    return None
+
+
 _INTERRUPTED = object()
 # The owner's control pipe closing under a live worker means the owner died (a closing owner
 # signals the worker itself). The agent is interrupted at once; cooperative tools get this long.
 ORPHAN_GRACE_SECONDS = 10
+# When the owner dies, in-flight background subagents (daemon threads in this process) are about to be
+# SIGKILLed with the process group. Give them a bounded drain to finish + persist a real terminal result
+# first; a killed one is otherwise recovered next boot only as "outcome unknown" (recover_abandoned_delegations).
+DELEGATION_DRAIN_SECONDS = 30
+
+
+def _drain_background_delegations(budget):
+    """Wait (bounded) for in-flight background subagents to finish + persist so an owner-death SIGKILL does
+    not amputate a near-done one mid-write. Best-effort and read-only; on timeout the caller's hard-exit
+    guarantee still fires (those get recovered next boot as outcome unknown). Returns units still in flight."""
+    try:
+        from agent.subagents.background import active_count
+    except Exception:  # health: allow BLE001 -- best-effort on the owner-death exit path
+        return 0
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            remaining = active_count()
+        except Exception:  # health: allow BLE001 -- best-effort on the owner-death exit path
+            return 0
+        if remaining <= 0:
+            return 0
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "managed worker: %d background delegation(s) still in flight after %.0fs drain; "
+                "hard-exit will end them (recovered next boot as outcome unknown)", remaining, budget,
+            )
+            return remaining
+        time.sleep(0.2)
 
 
 def _die_with_owner():
@@ -179,8 +243,9 @@ def _die_with_owner():
 
 
 class WorkerControls:
-    def __init__(self, channel, route):
+    def __init__(self, channel, route, stream=None):
         self.channel, self.route = channel, route
+        self.stream = stream if stream is not None else sys.stdin.buffer
         self.agent = None
         self.stopped = threading.Event()
         self.finish = threading.Event()
@@ -200,10 +265,10 @@ class WorkerControls:
                 state['event'].set()
 
     def read(self):
-        from tools.approval import resolve_gateway_approval
+        from approval.gate import resolve_gateway_approval
         try:
             while True:
-                frame = read_frame(sys.stdin.buffer)
+                frame = read_frame(self.stream)
                 if frame == {'type': 'stop'}:
                     self.stop()
                     continue
@@ -226,12 +291,16 @@ class WorkerControls:
                             state['event'].set()
         except (EOFError, OSError, ValueError) as exc:
             self.stop()
+            # The owner is gone (EOF/OSError) — before the hard-exit SIGKILLs this process group, give
+            # in-flight background subagents a bounded chance to finish + persist a real result.
+            if not isinstance(exc, ValueError):
+                _drain_background_delegations(DELEGATION_DRAIN_SECONDS)
             self.finish.set()
             if not isinstance(exc, ValueError):
                 _die_with_owner()
 
     def approval(self, data):
-        from tools.approval import ack_gateway_approval
+        from approval.gate import ack_gateway_approval
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
         self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
         ack_gateway_approval(self.route, data['request_id'])
@@ -259,7 +328,7 @@ class WorkerControls:
 
     def _ask(self, question, choices, multi_select):
         import uuid
-        from tools.clarify_gateway import get_clarify_timeout
+        from approval.clarify_gateway import get_clarify_timeout
         timeout = get_clarify_timeout()  # the frozen worker config; <= 0 is unlimited, as on every surface
         prompt_id = uuid.uuid4().hex
         state = {'event': threading.Event(), 'answer': None}
@@ -296,8 +365,8 @@ def discover_profile_mcp(policy):
     """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
     configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
     agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
-    from tools.mcp_oauth import suppress_interactive_oauth
-    from tools.mcp_tool_discovery import discover_mcp_tools
+    from tools.mcp.oauth import suppress_interactive_oauth
+    from tools.mcp.discovery import discover_mcp_tools
     with suppress_interactive_oauth():
         discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
 
@@ -331,9 +400,7 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
-def execute(frame, channel):
-    from gateway.capsule_contract import check_worker_identity
-    check_worker_identity()
+def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
     bind_worker_policy(frame)
@@ -349,56 +416,38 @@ def execute(frame, channel):
     if adopted['owner_epoch'] != scope['epoch']:
         raise RuntimeError('stale_epoch')
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
-    from agent.observation_bind import observation_bind, observation_finish, observation_revoke
-    from tools.approval import register_gateway_notify, unregister_gateway_notify
+    from gateway.session_kanban import bind_worker_context
+    bind_worker_context(frame)
+    # Background processes a previous admission of this session started outlive that worker
+    # (F24); adopt them so process_manage in this turn can poll and kill them.
+    from terminal_backends.process_registry import process_registry
+    process_registry.recover_from_checkpoint()
+    # Store construction binds the delegation ledger before tool discovery.
+    from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
+    policy = restore_policy(frame['policy'])
+    register_worker_hooks(policy)
+    discover_profile_mcp(policy)
+    from run_agent import AIAgent
+    from approval.gate import register_gateway_notify, unregister_gateway_notify
+    from approval.context import set_current_session_key
+    set_current_session_key(frame['route'])
+    os.environ['HERMES_GATEWAY_SESSION'] = '1'
+    from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
+    construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
+    controls = WorkerControls(channel, frame['route'], controls_in)
+    register_gateway_notify(frame['route'], controls.approval)
     agent = None
-    completed = False
-    accounting = contextlib.ExitStack()
+    turn_done = threading.Event()  # ends forward_activity
     try:
-        from agent.usage_execution import managed_scope
-        accounting.enter_context(managed_scope(frame, store))
-        from gateway.session_worker_credentials import hydrate_credentials
-        hydrated = hydrate_credentials(frame, rpc)
-        if hydrated is not frame:
-            from agent.safe_worker_policy import _hydrate_worker_config
-            _hydrate_worker_config(json.loads(hydrated['policy']['config_json']))
-            frame = hydrated
-        from gateway.session_kanban import bind_worker_context
-        origin_custody = bind_worker_context(frame)
-        # [daveey] Capsule-required cards: bind before checkpoint recovery, hooks, MCP and tools.
-        # Cleanup also covers startup failures after adoption, not only constructed agents.
-        check_worker_identity()
-        observation_bind(frame)
-        # Adopt only this session's surviving processes; unrelated or keyless orphans stay
-        # with their gateway/route keeper, just as in the in-process turn path.
-        from tools.process_registry import process_registry
-        process_registry.recover_from_checkpoint(session_keys=(frame['route'], scope['session_id']))
-        check_worker_identity()
-        # Store construction binds the delegation ledger before tool discovery.
-        from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks, surface_label
-        policy = restore_policy(frame['policy'])
-        register_worker_hooks(policy)
-        discover_profile_mcp(policy)
-        from run_agent import AIAgent
-        from tools.approval_context import set_current_session_key
-        set_current_session_key(frame['route'])
-        os.environ['HERMES_GATEWAY_SESSION'] = '1'
-        from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
-        construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
-        controls = WorkerControls(channel, frame['route'])
-        register_gateway_notify(frame['route'], controls.approval)
-        from hermes_cli.kanban_fairness_activation import serving
-        with policy_scope(policy, home=frame['home']), serving(home=frame['home']):
-            check_worker_identity()
+        with policy_scope(policy, home=frame['home']):
             agent = _construct_agent(frame, AIAgent, policy, model=policy.model, provider=policy.provider, base_url=policy.base_url,
                 api_key=frame['api_key'], session_db=store, session_id=scope['session_id'],
                 # delegate_task stays offered: each child is reserved by the owner under this
                 # execution (agent/runtime_session_child.py) and retires with it.
                 enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
                 reasoning_config=policy.reasoning_config,
-                # ``tool`` / ``oneshot`` / a free ``--source`` tag are storage labels for a CLI-surface agent
-                # (session_policy.SURFACES, surface_label).
-                platform=policy.platform if surface_label(policy.source) in ('tool', 'oneshot') else policy.source,
+                # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
+                platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
                 gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],
                 skip_context_files=policy.ignore_rules, load_soul_identity=not policy.ignore_rules,
                 skip_memory=policy.ignore_rules, skip_background_review=True, quiet_mode=True,
@@ -411,18 +460,14 @@ def execute(frame, channel):
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
             controls.agent = agent
-            if origin_custody is None:
-                from agent.origin_managed_custody import bind_adopted_agent
-                bind_adopted_agent(agent, store, home=frame['home'], scope=scope)
-            if origin_custody is not None:
-                origin_custody.bind_agent(agent)
-                # Restriction-only lineage for NEW delegations (no authority; see kanban_delegation_policy).
-                from agent.kanban_delegation_policy import register_root
-                register_root(agent, origin_custody)
+            interval = activity_frame_interval(frame)
+            if interval is not None:
+                from agent.memory_provider import spawn_context_thread
+                spawn_context_thread(forward_activity, name='managed-activity',
+                                     args=(agent, channel, turn_done, interval)).start()
             if controls.stopped.is_set():
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
-            check_worker_identity()
             channel.send('ready', pid=os.getpid())
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
@@ -437,9 +482,9 @@ def execute(frame, channel):
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
             # Most failed results name no provider or model; the owner's error card needs the agent's.
-            check_worker_identity()
             result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None),
                       **run_worker_turns(agent, frame, history)}
+            turn_done.set()
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
             retire_agent(agent)
@@ -449,7 +494,6 @@ def execute(frame, channel):
             from agent.title_generator import wait_for_title_upgrades
             wait_for_title_upgrades()
             store.flush_token_counts()
-            accounting.close()  # owner inventory closes before product result may close the run
             if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
                 result['final_response'] = ''
             channel.send('result', result=result_frame(result))
@@ -457,70 +501,28 @@ def execute(frame, channel):
                 raise ValueError('managed_finish_timeout')
             store.finish()
             channel.send('finished')
-            completed = True
     finally:
+        turn_done.set()
+        unregister_gateway_notify(frame['route'])
+        if agent is not None:
+            retire_agent(agent)
         try:
-            # Capsule observation failure must not skip accounting/store cleanup.
-            try:
-                if observation_finish(completed) not in (None, 0):
-                    logger.warning('capsule observation left unsealed')
-            finally:
-                observation_revoke()
-            unregister_gateway_notify(frame['route'])
-            if agent is not None:
-                retire_agent(agent)
+            store.close()
         finally:
-            try:
-                try:
-                    accounting.close()
-                finally:
-                    store.close()
-            finally:
-                with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
-                    rpc.close()
+            with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
+                rpc.close()
 
 
 def _construct_agent(frame, factory, policy, **kwargs):
     """Agent construction resolves the provider credentials; a Kanban attempt that fails here
     still books the one-shot exit mapping (quota wall 75, re-login 78) before the crash."""
-    from gateway.session_worker_construct import worker_route
-    from hermes_cli.kanban_quota_recovery import quota_exception, recover_exception
-    from agent.codex_boot_recovery import construction_scope, recovery_deferred, resume_inline_recovery
-    kanban = json.loads(frame['policy'].get('kanban_json') or 'null') is not None
-    probed = False
-    with construction_scope(kanban):
-        for _ in range(3):  # fast selection, ordinary selection, one completion-proof retry
-            try:
-                from hermes_cli.kanban_refusal_boundary import require_policy
-                from agent.model_routing_exclusions import exclude_providers
-                with exclude_providers(require_policy(policy) or ()):
-                    selected = {**kwargs, **worker_route(policy, kwargs)}
-                    require_policy(policy, model=selected.get('model'), provider=selected.get('provider'))
-                    agent = factory(**selected)
-                try:
-                    if require_policy(policy, model=getattr(agent, 'model', ''), provider=getattr(agent, 'provider', '')):
-                        agent._kanban_refusal_policy = policy
-                except Exception:
-                    retire_agent(agent)
-                    raise
-                return agent
-            except Exception as exc:
-                wall = quota_exception(exc)
-                if kanban and wall is not None:
-                    if wall.provider == 'openai-codex' and recovery_deferred():
-                        resume_inline_recovery()
-                        continue
-                    if not probed:
-                        probed = True
-                        healed = recover_exception(exc)
-                        exc._kanban_quota_probe_attempted = True
-                        if healed:
-                            continue
-                    else:
-                        exc._kanban_quota_probe_attempted = True
-                from gateway.session_kanban import record_start_failure
-                record_start_failure(frame, exc)
-                raise
+    try:
+        from gateway.session_worker_construct import worker_route
+        return factory(**{**kwargs, **worker_route(policy, kwargs)})
+    except Exception as exc:
+        from gateway.session_kanban import record_start_failure
+        record_start_failure(frame, exc)
+        raise
 
 
 def hello():
@@ -533,6 +535,35 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def _claim_stdin_control():
+    """Control frames come from a private, non-inheritable dup of stdin; fd 0 is left on NUL.
+
+    The owner keeps the control pipe's write end open for the whole run, so anything else holding
+    the pipe blocks on it instead of seeing EOF. A child started without ``stdin=`` gets fd 0 (and
+    on Windows a duplicate of ``STD_INPUT_HANDLE``): ``git rev-parse`` from the version probe never
+    returned and the worker hung before its first model call (#152551, #146955). On Windows a
+    blocking read on fd 0 also holds the UCRT per-fd lock, so a native DLL init that probes stdin
+    (libgfortran inside numpy, reached from ``mem0 -> qdrant_client``) waits on it forever (#142271).
+
+    The returned stream is this process's for its whole life: the reader may still be parked in it
+    when the process ends, so nothing closes it (a close would hand its fd number to the next open).
+    """
+    stream = os.fdopen(os.dup(sys.stdin.fileno()), 'rb')  # windows-footgun: ok — binary control frames; os.dup is non-inheritable
+    try:
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null_fd, sys.stdin.fileno())
+        os.close(null_fd)
+    except BaseException:
+        stream.close()  # fd 0 still on the control pipe: give the dup back instead of leaking it while raising
+        raise
+    if sys.platform == 'win32':
+        import ctypes
+        import msvcrt
+        # Popen hands a child without stdin= GetStdHandle(STD_INPUT_HANDLE), not fd 0.
+        ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # type: ignore[attr-defined]  # STD_INPUT_HANDLE
+    return stream
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -542,29 +573,19 @@ def main():
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler(sys.stderr))
     logger.propagate = False
-    frame = None
     try:
-        # [daveey] The owner-only ``--observation-fd`` flag (capsule cards); any other argv is refused.
-        from agent.observation_bind import install_from_argv
-        from gateway.capsule_contract import install_worker_contract
-        install_from_argv(install_worker_contract(sys.argv[1:]))
         channel.send('hello', **hello())
-        frame = validate_bootstrap(read_frame(sys.stdin.buffer))
-        execute(frame, channel)
-    except (Exception, AccountingFatal) as exc:
+        # Claimed inside the try so a failure still reaches the owner as an error frame instead of a
+        # silent death; nothing reads stdin before this point, so the deadlock window is unchanged.
+        controls_in = _claim_stdin_control()
+        frame = validate_bootstrap(read_frame(controls_in))
+        execute(frame, channel, controls_in)
+    except Exception:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        if frame is not None:  # [daveey] a Kanban attempt books one redacted cause line on its card
-            from gateway.session_kanban import record_worker_failure
-            record_worker_failure(frame, exc)
         channel.send('error', reason='managed_worker_failed')
         return 1
     finally:
-        from agent.observation_bind import observation_finish, observation_revoke
-        try:
-            observation_finish(False)  # a failure before execute's try: poisoned, never sealed (else no-op)
-        finally:
-            observation_revoke()
         channel.stream.close()
     return 0
 

@@ -216,7 +216,7 @@ class TestPluginDiscovery:
         # fits the 64-char provider cap with the tool verb intact instead of being hash-clamped.
         [internal_name] = manager.get_portable_mcp_servers()
         assert internal_name == "worker"
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        from tools.mcp.schema import mcp_prefixed_tool_name
         wire = mcp_prefixed_tool_name(internal_name, "nvapp_client_get_driver_status")
         assert wire.endswith("__nvapp_client_get_driver_status") and len(wire) <= 64
         assert manager._plugins["portable.test"].enabled is True
@@ -1481,10 +1481,9 @@ class TestForceReloadSymmetry:
         mgr._hook_timeout_suppression_seconds = 0.2
         mgr._hooks["pre_tool_call"] = [guard]
 
-        def blocked(results):
-            return [r["message"].startswith(_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE) for r in results] == [True]
-        assert blocked(mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-a"))
-        assert blocked(mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-b"))  # in window
+        blocked = [{"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE}]
+        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-a") == blocked
+        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-b") == blocked  # in window
         time.sleep(0.3)  # suppression window passes; the first worker is still hung
         assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-c") == []
         assert len(starts) == 2
@@ -1556,12 +1555,12 @@ class TestForceReloadSymmetry:
         msg = resolve_pre_tool_block("web_search", {"query": "x"})
         elapsed = time.monotonic() - t0
 
-        assert msg.startswith(_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE)
+        assert msg == _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
         assert elapsed < 5.0
 
         # Still-running / suppression window must also fail closed.
         msg2 = resolve_pre_tool_block("web_search", {"query": "y"})
-        assert msg2.startswith(_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE)
+        assert msg2 == _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
         hold.set()
 
     def test_pre_tool_call_worker_start_failure_fails_closed_without_sticking(
@@ -1594,8 +1593,9 @@ class TestForceReloadSymmetry:
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [policy]
 
-        first = mgr.invoke_hook("pre_tool_call")
-        assert [r["message"].startswith(_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE) for r in first] == [True]
+        assert mgr.invoke_hook("pre_tool_call") == [
+            {"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE}
+        ]
         assert mgr.invoke_hook("pre_tool_call") == []
         assert calls == [1]
 
@@ -1630,8 +1630,8 @@ class TestForceReloadSymmetry:
         mock_registry = MagicMock()
         mock_registry.dispatch.side_effect = _dispatch
 
-        with patch("model_tools.registry", mock_registry):
-            from model_tools import handle_function_call
+        with patch("tools.calls.registry", mock_registry):
+            from tools.calls import handle_function_call
 
             result = handle_function_call(
                 "web_search",
@@ -1792,7 +1792,7 @@ class TestResolvePreToolBlock:
 
     def test_approve_gate_receives_tool_observability_context(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
-        from tools import approval_context
+        from approval import context as approval_context
 
         seen = {}
         monkeypatch.setattr(
@@ -1807,7 +1807,7 @@ class TestResolvePreToolBlock:
             seen["tool_call_id"] = approval_context._approval_tool_call_id.get()
             return {"approved": True, "message": None}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _approve)
 
         assert resolve_pre_tool_block(
             "write_file",
@@ -1839,7 +1839,7 @@ class TestResolvePreToolBlock:
             seen["rule_key"] = kwargs.get("rule_key")
             return {"approved": True, "message": None}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _approve)
 
         assert resolve_pre_tool_block("write_file", {}) is None
         assert seen == {
@@ -1857,7 +1857,7 @@ class TestResolvePreToolBlock:
         )
         def _boom(*a, **k):
             raise RuntimeError("gate crashed")
-        monkeypatch.setattr("tools.approval.request_tool_approval", _boom)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _boom)
         msg = resolve_pre_tool_block("terminal", {})
         assert msg is not None and "gate failed" in msg  # fail-closed
 
@@ -2252,7 +2252,7 @@ class TestPluginToolVisibility:
         mgr.discover_and_load()
         monkeypatch.setattr(plugins_mod, "_plugin_manager", mgr)
 
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         def _reachable(tools):
             names = [t["function"]["name"] for t in tools]

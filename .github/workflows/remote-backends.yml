@@ -2,7 +2,7 @@ name: Remote terminal backends
 
 # The SSH and Docker terminal backends against a real sshd and a real Docker
 # daemon. Every other test of these backends mocks subprocess / the docker CLI;
-# the gated real-backend tests in tests/tools/test_ssh_environment.py skipped on
+# the gated real-backend tests in tests/terminal_backends/test_ssh_environment.py skipped on
 # every CI run because nothing provided a host.
 #
 # This job provides one: a throwaway sshd container on 127.0.0.1 that accepts a
@@ -25,8 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: remote-backends-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
-  # fork: main pushes keep their own run; upstream: a stable dispatch (inputs.commit) never queues behind or cancels a push.
+  group: remote-backends-${{ (github.ref_type == 'tag' || inputs.commit != '') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.commit == '' }}
 
 env:
@@ -37,11 +36,11 @@ env:
 jobs:
   real-backends:
     name: SSH + Docker backends (real sshd, real daemon)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ inputs.commit }}
 
@@ -66,8 +65,6 @@ jobs:
       - name: Run the real-backend tests
         env:
           HERMES_TEST_DOCKER_IMAGE: ${{ env.HERMES_TEST_IMAGE_REF }}
-          # docker-ci jobs and the daemon share runner.temp, not /var/tmp.
-          HERMES_TEST_DOCKER_MOUNT_ROOT: ${{ runner.temp }}/docker-backend-real
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
@@ -75,9 +72,8 @@ jobs:
         # lane over zero coverage. --fail-on-skip fails the run on any skip, decided
         # from pytest's parsed counts rather than the progress line's display format.
         run: |
-          mkdir -p "$HERMES_TEST_DOCKER_MOUNT_ROOT"
           if ! scripts/run_tests.sh --fail-on-skip \
-              tests/tools/test_ssh_environment.py tests/tools/test_docker_backend_real.py; then
+              tests/terminal_backends/test_ssh_environment.py tests/tools/test_docker_backend_real.py; then
             echo "::error::real-backend tests failed or skipped (a skip means the sshd or docker image was not wired through)"
             exit 1
           fi

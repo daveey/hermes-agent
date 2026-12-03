@@ -2,15 +2,13 @@
 the profile/config scope context managers, skills-hub and tools/analytics catalog helpers.
 """
 
-import asyncio
 import logging
 import hashlib
 import os
 import re
 import sys
 import threading
-from contextlib import asynccontextmanager, contextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -84,7 +82,7 @@ def _approval_mode_of(config: dict[str, Any]) -> str:
     broadcast comparison use in-memory documents: re-reading through the config cache after
     a save can serve the pre-save document when the replacement file collides on the
     (mtime_ns, size) cache key, suppressing the broadcast exactly when the mode changed."""
-    from tools.approval_context import _normalize_approval_mode
+    from approval.context import _normalize_approval_mode
     approvals = config.get("approvals")
     default_mode = (DEFAULT_CONFIG.get("approvals") or {}).get("mode", "manual")
     mode = approvals.get("mode", default_mode) if isinstance(approvals, dict) else default_mode
@@ -208,44 +206,22 @@ _SKILLS_PROFILE_LOCK = threading.RLock()
 
 @contextmanager
 def _profile_scope(profile: Optional[str]):
-    """Scope config + skill-directory resolution to ``profile`` for one request.
+    """``_config_profile_scope(profile)`` held under ``_SKILLS_PROFILE_LOCK``. Yields the profile dir
+    for a named profile, None for the current one.
 
-    Two seams: (1) ``load_config``/``save_config`` resolve ``get_hermes_home()`` at call
-    time, so the contextvar override reaches them; (2) ``tools.skills_tool`` /
-    ``tools.skill_manager_tool`` bind ``SKILLS_DIR`` at import time, so both are retargeted
-    under a lock and restored after. For the dashboard's own profile config resolution is
-    untouched, but the skill-module globals are still retargeted to the *current*
-    ``get_hermes_home()`` so writes land in the live home even when the import-time binding
-    is stale (test isolation, late HERMES_HOME override). Yields the profile dir for a named
-    profile, None for the current one.
-
-    ``tools.skills_sync`` (reset/diff/list-modified/opt-in/opt-out/ repair-official) needs NO retargeting:
-    since #65828 its directory lookups resolve at call time through the same contextvar override set in step
-    1.
+    The lock serializes every scoped request in this process. Several bodies still do a bare
+    ``load_config``/``save_config`` read-modify-write without ``CONFIG_MUTATION_LOCK`` (MCP catalog
+    install, platform toggles, the raw config editor, credential mirror scrubs), and the lock is
+    what keeps them from losing a concurrent ``config_write_scope`` update.
     """
-    from hermes_constants import get_hermes_home
-    from tools import skills_tool as _skills_tool
-    from tools import skill_manager_tool as _skill_mgr
-    with _config_profile_scope(profile) as scoped:
-        profile_dir = get_hermes_home() if scoped is None else scoped
-        modules = (_skills_tool, _skill_mgr)
-        with _SKILLS_PROFILE_LOCK:
-            saved = [(m.HERMES_HOME, m.SKILLS_DIR) for m in modules]
-            for m in modules:
-                m.HERMES_HOME, m.SKILLS_DIR = profile_dir, profile_dir / "skills"
-            try:
-                yield scoped
-            finally:
-                for m, (home, skills_dir) in zip(modules, saved):
-                    m.HERMES_HOME, m.SKILLS_DIR = home, skills_dir
+    with _config_profile_scope(profile) as scoped, _SKILLS_PROFILE_LOCK:
+        yield scoped
 
 
 @contextmanager
 def _config_profile_scope(profile: Optional[str]):
     """Await-safe profile scope: the task-local HERMES_HOME contextvar PLUS the profile's secret
-    scope, never the process-global skills-module attributes ``_profile_scope`` swaps (holding
-    those across an ``await`` lets a concurrent request restore THIS request's dir on its
-    ``finally``). None/""/"current" = no override.
+    scope, without the process-wide lock ``_profile_scope`` adds. None/""/"current" = no override.
 
     Home alone left ``get_secret`` on the dashboard process's ``os.environ`` - the DEFAULT
     profile's values - so ``GET /api/config?profile=B`` expanded B's ``${VAR}`` refs to the default
@@ -261,34 +237,9 @@ def _config_profile_scope(profile: Optional[str]):
     profile's native ticket, ``native_profile_scope``) is that profile, so it gets that profile's
     secret scope rather than the launch profile's.
     """
-    prepared = _prepare_config_profile_scope(profile)
-    with _install_config_profile_scope(prepared):
-        yield prepared.scoped
-
-
-@dataclass(frozen=True)
-class _PreparedProfileScope:
-    """What ``_config_profile_scope`` decides BEFORE binding any context: the requested home (None =
-    no override), the secondary profile's dir (None = the process's own) and the secret mapping."""
-
-    profile_dir: Optional[Path]
-    scoped: Optional[Path]
-    secrets: Any
-    process_home: Path
-
-
-def _prepare_config_profile_scope(profile: Optional[str]) -> _PreparedProfileScope:
-    """Stage 1 of ``_config_profile_scope``: resolve the profile and build its secret mapping.
-
-    BLOCKING (profile lookup on disk, a secret source's first fetch, ``follow_bridged_env`` waiting
-    on ``YAML_ENV_LOCK`` while a config load publishes its bridge) and it binds NO context, so async
-    ingress runs it on a worker thread (:func:`config_profile_scope_async`). It only READS the
-    caller's context (the effective-home override for None/"current"), which ``asyncio.to_thread``
-    copies into the worker.
-    """
-    from agent.secret_scope import build_profile_secret_scope
+    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
     from hermes_cli.env_loader import hydrate_profile_secret_sources
-    from hermes_constants import get_hermes_home, get_hermes_home_override, hermes_home_key
+    from hermes_constants import get_hermes_home, get_hermes_home_override
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting, launch_secret_scope
 
     process_home = get_process_hermes_home()
@@ -296,10 +247,7 @@ def _prepare_config_profile_scope(profile: Optional[str]) -> _PreparedProfileSco
         profile_dir = get_hermes_home() if get_hermes_home_override() else None
     else:
         profile_dir = _resolve_profile_dir(profile.strip())
-    # ``hermes_home_key`` memoizes each home's realpath: a per-request realpath stalled the loop
-    # under FS pressure.
-    scoped = (None if profile_dir is None or hermes_home_key(profile_dir) == hermes_home_key(process_home)
-              else profile_dir)
+    scoped = None if profile_dir is None or profile_dir.resolve() == process_home.resolve() else profile_dir
     if scoped is not None:
         activate_multi_profile_hosting()
         hydrate_profile_secret_sources(scoped)  # first call may block on the source's fetch
@@ -311,36 +259,12 @@ def _prepare_config_profile_scope(profile: Optional[str]) -> _PreparedProfileSco
         # concurrent first ``?profile=B`` request flips ``get_secret`` to fail closed mid-request,
         # and an unscoped launch request would then raise ``UnscopedSecretError`` on its next read.
         secrets = launch_secret_scope(process_home)
-    return _PreparedProfileScope(profile_dir, scoped, secrets, process_home)
-
-
-@contextmanager
-def _install_config_profile_scope(prepared: _PreparedProfileScope):
-    """Stage 2: bind the prepared home override and secret scope for the block. Non-blocking. It
-    must be entered AND exited in the task that owns the scope (ContextVar tokens are only valid in
-    the context that set them), so it never runs in a worker."""
-    from agent.secret_scope import reset_secret_scope, set_secret_scope
-
-    profile_dir = prepared.profile_dir
     with (_hermes_home_scope(profile_dir) if profile_dir is not None else nullcontext()):
-        token = set_secret_scope(  # health: allow HX016 -- moved verbatim from _config_profile_scope; binding home+secrets only, as before
-            prepared.secrets, profile_home=str(profile_dir or prepared.process_home))
+        token = set_secret_scope(secrets, profile_home=str(profile_dir or process_home))
         try:
-            yield
+            yield scoped
         finally:
             reset_secret_scope(token)
-
-
-@asynccontextmanager
-async def config_profile_scope_async(profile: Optional[str]):
-    """:func:`_config_profile_scope` for code on the event loop. Preparation runs on a worker thread
-    (context copied in); the home/secret scope is installed and reset HERE, in the caller's task, so
-    success, error and cancellation unwind in the context that bound it. A cancellation while
-    preparing installs nothing. ``YAML_ENV_LOCK`` still publishes bridges all-or-nothing: the request
-    waits for it without holding the loop."""
-    prepared = await asyncio.to_thread(_prepare_config_profile_scope, profile)
-    with _install_config_profile_scope(prepared):
-        yield prepared.scoped
 
 
 # Terminal backend picker rows — GUI counterpart of terminal.backend. Keep in sync with
@@ -359,7 +283,6 @@ _TERMINAL_BACKENDS: list[dict[str, str]] = [
          "Run commands in an isolated Docker or Podman container with a persistent workspace."),
         ("modal", "Modal", "Run commands in a Modal cloud sandbox."),
         ("daytona", "Daytona", "Run commands in a Daytona cloud sandbox."),
-        ("kubernetes", "Kubernetes", "Run commands in a per-session pod on a Kubernetes cluster."),
         ("ssh", "SSH", "Run commands on a remote host over SSH."))]
 
 
@@ -392,35 +315,15 @@ def _token_volume(row: dict[str, Any]) -> Any:
     return (row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)
 
 
-def _aux_usage_rows(db, cutoff: float) -> list[dict[str, Any]]:
+def _aux_usage_rows(persistence, cutoff: float) -> list[dict[str, Any]]:
     """Per-(model, task) auxiliary usage within the window: the task-dimension rows
-    (task != '') record_auxiliary_usage writes into session_model_usage. [] when the
-    table predates the task column (older DB opened read-only by newer code).
+    (task != '') record_auxiliary_usage writes. [] when the store predates the task
+    column (older DB opened read-only by newer code) or the read fails.
 
     See #23270.
     """
-    if getattr(db, "_aurora_primary", False) or getattr(db, "_conn", None) is None:
-        return []
     try:
-        cur = db._conn.execute("""
-            SELECT u.model,
-                   u.task,
-                   u.billing_provider,
-                   SUM(u.input_tokens) as input_tokens,
-                   SUM(u.output_tokens) as output_tokens,
-                   SUM(u.cache_read_tokens) as cache_read_tokens,
-                   SUM(u.reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(u.estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(DISTINCT u.session_id) as sessions,
-                   SUM(COALESCE(u.api_call_count, 0)) as api_calls,
-                   MAX(u.last_seen) as last_used_at
-            FROM session_model_usage u
-            JOIN sessions s ON s.id = u.session_id
-            WHERE s.started_at > ? AND u.task != ''
-            GROUP BY u.model, u.task, u.billing_provider
-            ORDER BY SUM(u.input_tokens) + SUM(u.output_tokens) DESC
-        """, (cutoff,))
-        return [dict(r) for r in cur.fetchall()]
+        return persistence.usage_analytics.auxiliary_usage_by_model_task(started_after=cutoff)
     except Exception:
         return []
 
@@ -474,12 +377,13 @@ def _profile_cli_args(profile: Optional[str]) -> list[str]:
     return ["-p", profiles_mod.normalize_profile_name(requested)]
 
 
-def _hub_action_name(verb: str, key: str) -> str:
+def _hub_action_name(verb: str, key: str, profile: Optional[str] = None) -> str:
     """Unique per-skill hub action name (+ registered log file): ``_spawn_hermes_action``
     tracks one process/log per name, so a shared "skills-install" would make concurrent
     row-level actions overwrite each other. Slug (readable) + hash (collision-proof)."""
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:48] or "skill"
-    digest = hashlib.sha1(key.encode()).hexdigest()[:8]
+    profile_key = (profile or "current").strip().lower()
+    digest = hashlib.sha1(f"{profile_key}:{key}".encode()).hexdigest()[:8]
     name = f"skills-{verb}-{slug}-{digest}"
     _ACTION_LOG_FILES.setdefault(name, f"action-{name}.log")
     return name

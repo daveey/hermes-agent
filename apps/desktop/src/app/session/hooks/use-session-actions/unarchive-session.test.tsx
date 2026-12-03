@@ -9,7 +9,7 @@ import type { MutableRefObject } from 'react'
 import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { type SessionInfo, setSessionArchived } from '@/hermes'
+import { getSession, type SessionInfo, setSessionArchived } from '@/hermes'
 import { $sessions, setSessions } from '@/store/session'
 import { $archivedSessions } from '@/store/sidebar-archive'
 
@@ -40,7 +40,6 @@ function archivedSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
     id: 'arch-1',
     input_tokens: 0,
     is_active: false,
-    kanban_observed_at: Date.now() / 1000,
     last_active: 1,
     message_count: 2,
     model: null,
@@ -54,7 +53,7 @@ function archivedSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
   } as SessionInfo
 }
 
-type Handle = Pick<ReturnType<typeof useSessionActions>, 'archiveSession' | 'unarchiveSession'>
+type Handle = Pick<ReturnType<typeof useSessionActions>, 'unarchiveSession'>
 
 function Harness({ onReady }: { onReady: (handle: Handle) => void }) {
   const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
@@ -80,7 +79,7 @@ function Harness({ onReady }: { onReady: (handle: Handle) => void }) {
   })
 
   useEffect(() => {
-    onReady({ archiveSession: actions.archiveSession, unarchiveSession: actions.unarchiveSession })
+    onReady({ unarchiveSession: actions.unarchiveSession })
   }, [actions, onReady])
 
   return null
@@ -133,38 +132,6 @@ describe('unarchiveSession', () => {
     expect($sessions.get().map(session => session.id)).toEqual([])
   })
 
-  it('restores a row from ANOTHER gateway on that gateway (connection-scoped owner)', async () => {
-    $archivedSessions.set([archivedSession({ connection_id: 'mac-mini', profile: 'default' } as Partial<SessionInfo>)])
-    vi.mocked(setSessionArchived).mockResolvedValue({ ok: true })
-
-    const handle = await mountHarness()
-
-    await act(() => handle.unarchiveSession('arch-1'))
-
-    expect(vi.mocked(setSessionArchived)).toHaveBeenCalledWith('arch-1', false, {
-      connectionId: 'mac-mini',
-      profile: 'default'
-    })
-  })
-
-  it('archives a row from ANOTHER gateway on that gateway, not the active one', async () => {
-    // Regression: an All-Gateways sidebar row (connection_id=mac-mini) was
-    // archived via the active local backend, which 404'd; the row came back.
-    setSessions([
-      archivedSession({ archived: false, connection_id: 'mac-mini', id: 'remote-1', profile: 'default' } as Partial<SessionInfo>)
-    ])
-    vi.mocked(setSessionArchived).mockResolvedValue({ ok: true })
-
-    const handle = await mountHarness()
-
-    await act(() => handle.archiveSession('remote-1'))
-
-    expect(vi.mocked(setSessionArchived)).toHaveBeenCalledWith('remote-1', true, {
-      connectionId: 'mac-mini',
-      profile: 'default'
-    }, expect.any(Function))
-  })
-
   it('passes the archived row profile to setSessionArchived', async () => {
     $archivedSessions.set([archivedSession({ profile: 'sage' } as Partial<SessionInfo>)])
     vi.mocked(setSessionArchived).mockResolvedValue({ ok: true })
@@ -174,6 +141,36 @@ describe('unarchiveSession', () => {
     await act(() => handle.unarchiveSession('arch-1'))
 
     expect(vi.mocked(setSessionArchived)).toHaveBeenCalledWith('arch-1', false, 'sage')
+  })
+
+  // An archived search hit is in no cache until the Archived view loads; the
+  // clicked row must still restore it rather than leave the RPC unsent.
+  it('restores a search-only hit from the clicked row when the archive cache is cold', async () => {
+    vi.mocked(setSessionArchived).mockResolvedValue({ ok: true })
+
+    const handle = await mountHarness()
+
+    await act(() =>
+      handle.unarchiveSession('hit-1', archivedSession({ id: 'hit-1', profile: 'sage' } as Partial<SessionInfo>))
+    )
+
+    expect(vi.mocked(setSessionArchived)).toHaveBeenCalledWith('hit-1', false, 'sage')
+    expect($sessions.get().map(session => session.id)).toEqual(['hit-1'])
+    expect($sessions.get()[0]?.archived).toBe(false)
+  })
+
+  // Synthesized search rows carry no profile; the restored row must take the
+  // resolved owner, or a named-profile sidebar filters it out as `default`'s.
+  it('stamps the resolved owner on a restored search row that carried no profile', async () => {
+    vi.mocked(getSession).mockResolvedValue(archivedSession({ id: 'hit-2', profile: 'sage' } as Partial<SessionInfo>))
+    vi.mocked(setSessionArchived).mockResolvedValue({ ok: true })
+
+    const handle = await mountHarness()
+
+    await act(() => handle.unarchiveSession('hit-2', archivedSession({ id: 'hit-2' })))
+
+    expect(vi.mocked(setSessionArchived)).toHaveBeenCalledWith('hit-2', false, 'sage')
+    expect($sessions.get()[0]?.profile).toBe('sage')
   })
 
   it('keeps the archived row when the restore RPC fails', async () => {

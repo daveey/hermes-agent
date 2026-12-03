@@ -1,48 +1,41 @@
 """Refused producer turns must not hot-loop against the canonical ledger (#140385)."""
 
 import contextlib
-import itertools
 import queue
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
-from hermes_state_runtime import admit_session_input, begin_runtime_epoch, claim_session_input
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
 
 
 @pytest.mark.parametrize("kind", ["completion", "watch_match"])
 def test_canonical_busy_notification_backs_off_without_consuming_work(monkeypatch, tmp_path, kind):
-    with contextlib.closing(SessionDB(db_path=tmp_path / "state.db")) as db:
+    with open_persistence(profile_scope(home=tmp_path)) as db:
         key = "notification-owner"
-        db.create_session(key, "desktop")
-        epoch = begin_runtime_epoch(db, instance_id="gateway")
-        admit_session_input(db, epoch=epoch, principal_id="owner", session_id=key,
+        seed_session(db, key, "desktop")
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        db.admissions.admit(epoch=epoch, principal_id="owner", session_id=key,
                             request_id="busy", payload={"text": "running"})
-        claim_session_input(db, epoch=epoch, session_id=key)
+        db.admissions.claim(epoch=epoch, session_id=key)
         monkeypatch.setattr(server, "_session_db", lambda session: contextlib.nullcontext(db))
         monkeypatch.setattr(server, "_ensure_session_db_row", lambda session: True)
         emitted = []
         monkeypatch.setattr(server, "_emit", lambda *args: emitted.append(args))
         waits = []
-        # Fork: the fork's owner-refusal backoff (_notif_owner_refused, 30 s doubling) reads time.monotonic()
-        # and holds every automatic claim until it elapses. A clock that jumps past it between calls makes
-        # each dispatch below a real retry against the still-busy owner, which is what this test measures.
-        clock = itertools.count(step=10_000)
-        monkeypatch.setattr(server, "time", SimpleNamespace(sleep=waits.append, time=lambda: 1,
-                                                            monotonic=lambda: next(clock)))
-        # Fork: the fork's ownership refusal re-attaches the staged submit row to warm history, so the
-        # session carries the history list every live session has.
-        session = {"history_lock": threading.RLock(), "history": [], "session_key": key, "running": False}
+        monkeypatch.setattr(server, "time", SimpleNamespace(sleep=waits.append, time=lambda: 1))
+        session = {"history_lock": threading.RLock(), "session_key": key, "running": False}
         registry = SimpleNamespace(completion_queue=queue.Queue())
-        monkeypatch.setattr("tools.process_registry.process_registry", registry)
-        monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda *a: "")
+        monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+        monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda *a: "")
         completed = []
-        monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda *a: completed.append(a))
-        monkeypatch.setattr("tools.process_registry_notifications.ProcessNotificationBatch.render", lambda *a: "finished")
-        monkeypatch.setattr("tools.process_registry_notifications.ProcessNotificationBatch.display_text", lambda *a: "finished")
+        monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda *a: completed.append(a))
+        monkeypatch.setattr("agent.completion_notices.rendering.ProcessNotificationBatch.render", lambda *a: "finished")
+        monkeypatch.setattr("agent.completion_notices.rendering.ProcessNotificationBatch.display_text", lambda *a: "finished")
         event = {"type": kind, "session_id": "proc", "session_key": key}
 
         def dispatch():
@@ -54,36 +47,26 @@ def test_canonical_busy_notification_backs_off_without_consuming_work(monkeypatc
 
         dispatch()
         assert session["running"] is False
-        assert db.get_messages_as_conversation(key) == []
+        assert conversation(db, key) == []
         assert waits and waits[0] > 0, "refused notification must yield before its caller requeues it"
-        # Gateway-ledger contention is self-resolving, not a foreign owner requiring takeover.
-        # Exercise the real producer + SQLite admission boundary, not only direct helper calls.
-        assert not emitted, "even the first gateway-busy refusal must not show an ownership card"
-        assert session["_notif_owner_refusal_delay"] == 30.0
+        assert not emitted, "a retained notification must not paint a failed user turn"
         assert registry.completion_queue.get_nowait() is event
         assert not completed
 
-        # Still refused: the short producer requeue yields grow, but ownership retries stay at 30 s.
+        # Still refused (the gateway keeps owning the chat): each retry waits twice as long, to a cap.
         for _ in range(8):
             dispatch()
-            assert session["_notif_owner_refusal_delay"] == 30.0
             assert registry.completion_queue.get_nowait() is event
-        assert not emitted, "retries inside a refusal streak stay silent"
-        assert not completed
         assert waits == [0.25, 0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0, 5.0], waits
         assert waits[-1] == server._NOTIF_REFUSAL_BACKOFF_MAX_S
 
         # Human submissions still report ownership refusals.
         assert server._run_prompt_submit("human", "ui", session, "hello") is False
-        # Fork: the refusal is a terminal turn error (message.complete carrying error_surface), not "error".
-        assert emitted and emitted[0][2]["error_surface"]["code"] == "SESSION_NOT_OWNED", emitted
+        assert emitted[0][0] == "error"
 
         # A later accepted notification settles once and never takes the refusal delay.
         waits.clear()
         monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **k: True)
-        # Fork: inside a refusal streak the poller probes ownership first (_notif_owner_preflight);
-        # "accepted" means the other owner let go, so that probe now passes too.
-        monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *a, **k: None)
         dispatch()
         assert len(completed) == 1
         assert registry.completion_queue.empty()
@@ -95,7 +78,7 @@ def test_a_refusal_that_is_not_requeued_does_not_delay_the_poller(monkeypatch):
     """Kanban and /loop callers keep their notice themselves; the poller thread must not sleep for them
     (it also drives the kanban and loop polls)."""
     waits = []
-    monkeypatch.setattr(server, "time", SimpleNamespace(sleep=waits.append, time=lambda: 1, monotonic=lambda: 1))
+    monkeypatch.setattr(server, "time", SimpleNamespace(sleep=waits.append, time=lambda: 1))
     monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **k: False)
     session = {"history_lock": threading.RLock(), "running": False}
     assert server._notif_claim_turn(session)  # every caller claims first; the refusal releases that claim

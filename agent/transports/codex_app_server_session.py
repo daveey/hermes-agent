@@ -24,6 +24,7 @@ from agent.transports.codex_app_server import (
 )
 from agent.transports.codex_event_projector import CodexEventProjector, ProjectionResult
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
+from session_rules.turns import _IMAGE_PART_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,6 @@ def _notification_belongs_to_turn(note: dict, *, thread_id: Optional[str], turn_
 
 
 _TEXT_PART_TYPES = frozenset({"text", "input_text"})
-_IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 _IMAGE_URL_SCHEMES = ("data:", "http://", "https://")
 
 
@@ -169,7 +169,7 @@ _PRIMARY_ONLY_OAUTH_HINTS = ("401 unauthorized", "unauthorized", "oauth", "auth 
 
 _OAUTH_REAUTH_HINT = (
     "Codex authentication failed — your ChatGPT/Codex login looks expired or invalid. Run `codex login` to refresh, "
-    "then retry. (Fall back to default runtime with `/codex-runtime auto` if the issue persists.)"
+    "then retry. (Fall back to default runtime with `/model --runtime auto` if the issue persists.)"
 )
 
 
@@ -219,10 +219,7 @@ class CodexAppServerSession:
         developer_instructions: Optional[str] = None, resume_thread_id: Optional[str] = None,
         history_seed: Optional[str] = None,
     ) -> None:
-        if not cwd:
-            from agent.runtime_cwd import process_cwd_or_fallback
-            cwd = process_cwd_or_fallback()
-        self._cwd = cwd
+        self._cwd = cwd or os.getcwd()
         self._codex_bin = codex_bin
         self._codex_home = codex_home
         # A codex thread id persisted by an earlier process for this Hermes session: the first
@@ -486,8 +483,6 @@ class CodexAppServerSession:
                     params["effort"] = reasoning_effort
                 if service_tier != self._service_tier_sent:
                     params["serviceTier"] = service_tier
-                from hermes_cli.web_turn_stages import mark
-                mark('model_admitted')
                 ts = self._request_for(result, "turn/start", params, "turn/start")
                 if ts is not None:
                     self._service_tier_sent = service_tier

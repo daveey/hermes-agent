@@ -32,13 +32,13 @@ def build_auth_parser(subparsers, *, cmd_auth: Callable) -> None:
         help="openai-codex only: sign in with the browser authorization-code (PKCE) flow on "
              "http://localhost:1455/auth/callback instead of the default device-code flow; falls back "
              "to device code when that port is busy (config: auth.codex_login_flow)")
+    auth_add.add_argument(
+        "--force-consent", action="store_true",
+        help="Force the OAuth consent prompt to issue a fresh refresh token")
     auth_add.add_argument("--timeout", type=float, help="OAuth/network timeout in seconds")
     auth_add.add_argument(
         "--insecure", action="store_true", help="Disable TLS verification for OAuth login")
     auth_add.add_argument("--ca-bundle", help="Custom CA bundle for OAuth login")
-    auth_reauth = auth_subparsers.add_parser('reauth', help='Sign in again for an exact owned OAuth credential')
-    auth_reauth.add_argument('provider', choices=['anthropic', 'openai-codex'])
-    auth_reauth.add_argument('credential_id', help='Exact credential pool ID (not a label or row index)')
     auth_list = auth_subparsers.add_parser("list", help="List pooled credentials")
     auth_list.add_argument("provider", nargs="?", help="Optional provider filter")
     auth_remove = auth_subparsers.add_parser(
@@ -56,11 +56,6 @@ def build_auth_parser(subparsers, *, cmd_auth: Callable) -> None:
     auth_priority.add_argument("provider", help="Provider id")
     auth_priority.add_argument("target", help="Credential index, entry id, or exact label")
     auth_priority.add_argument("priority", type=int, help="New priority; others are renumbered")
-    for verb, text in (("disable", "Stop a pooled credential from being used (kept in the pool; undo with enable)"),
-                       ("enable", "Allow a disabled pooled credential to be used again")):
-        sub = auth_subparsers.add_parser(verb, help=text)
-        sub.add_argument("provider", help="Provider id")
-        sub.add_argument("target", help="Credential index, entry id, or exact label")
     auth_refresh = auth_subparsers.add_parser(
         "refresh", help="Refresh a pooled OAuth credential's tokens and clear its cooldown")
     auth_refresh.add_argument("provider", help="Provider id")
@@ -72,6 +67,11 @@ def build_auth_parser(subparsers, *, cmd_auth: Callable) -> None:
     auth_logout = auth_subparsers.add_parser(
         "logout", help="Log out a provider and clear stored auth state")
     auth_logout.add_argument("provider", help="Provider id")
+    auth_logout.add_argument("--sub", help="Target account subject ID (for multi-account providers)")
+    auth_disconnect = auth_subparsers.add_parser(
+        "disconnect", help="Revoke provider account access and clear local credentials")
+    auth_disconnect.add_argument("provider", help="Provider id")
+    auth_disconnect.add_argument("--sub", help="Target account subject ID (for multi-account providers)")
     auth_upgrade = auth_subparsers.add_parser(
         "upgrade", help="Sign in with a Nous account, keeping your connectors")
     auth_upgrade.add_argument(

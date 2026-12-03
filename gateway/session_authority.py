@@ -19,29 +19,18 @@ from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle, SessionRef, Submission,
     SubscriptionSnapshot,
 )
+from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_events import SessionEvents
 from gateway.session_pending_controls import PendingControls
+from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
-from hermes_cli.aurora_sessions import AuroraSessionsError
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
-from hermes_state_errors import is_transient_aurora_error
-from hermes_state_runtime import (
-    STEERING, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
-    cancel_session_input, claim_session_input, get_session_admission,
-    list_session_admissions, recover_session_inputs, resolve_unknown_session_input,
-)
+from persistence.authority.admissions import GateRefusal
+from persistence.authority.vocabulary import STEERING
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
-
-
-class _Attempt(list):
-    """The attempted-row list ``_claim_next`` fills, plus the selected attempt's local-work custody: a
-    successful claim appends its token to ``work`` for the drain to hold through execution and settlement."""
-
-    def __init__(self):
-        super().__init__()
-        self.work = []
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -52,6 +41,16 @@ native_write_started = ContextVar('native_write_started', default=False)
 # released once the input queues behind an earlier one of its chat, so a serial reader moves on
 # while acceptance itself still waits for the commit.
 messaging_admission = ContextVar('messaging_admission', default=None)
+
+
+def admission_row(record):
+    """The admission row dict of *record* (None stays None) that the drain, the settlement and the
+    producers read; a claim's row keeps its ``transcript_mark``."""
+    if record is None:
+        return None
+    row = asdict(record)
+    row.pop('queued_owner_epoch', None)
+    return row
 
 
 @dataclass
@@ -75,7 +74,6 @@ class LiveSession:
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
-    claim_changed: asyncio.Event = field(default_factory=asyncio.Event)
     # admission id -> its started claim, from the moment the settlement worker starts the terminal
     # write until the completion frame is published. The write runs outside ``event_stream.lock``
     # (a contended SQLite writer must not stall loop-side lock takers); readers holding that lock
@@ -89,6 +87,9 @@ class LiveSession:
     # (principal, effort) of a ``/reasoning`` command that arrived while a turn ran: applied in memory at
     # once, committed to the policy at the next boundary (gateway/session_setting_commands.py).
     pending_reasoning: tuple | None = None
+    # Folder a ``desktop_project`` tool call moved this chat to mid-turn: committed as its ``workspace``
+    # mutation at the next boundary (gateway/local_desktop_ui.py, session_mutation_policy.py).
+    pending_workspace: str | None = None
     # The background-review guard of a cold ``/refine`` (gateway/session_refine.py): its side agent is
     # per call, so the run token lives here; a second /refine joins it and the next turn cancels it.
     review: SimpleNamespace = field(default_factory=SimpleNamespace)
@@ -107,6 +108,7 @@ class LiveSession:
     retire_timer: object = None
     # Last-viewer detaches between losing their subscriber and recording the close (``detach``).
     detaching: int = 0
+    viewer_revision: int = 0  # an attach invalidates startup's prepared close, even after a live handoff
     # Set while a plugin's turn waits for the session's background work (run_plugin_injection
     # ``admission_turn_scope``): a person's input queued behind it sets it and ends that wait.
     background_wait: threading.Event | None = None
@@ -150,20 +152,18 @@ async def keyed_turn(table, key, *, queued=None):
 
 
 class SessionAuthority:
-    def __init__(self, runner, *, profile_id, instance_id, db, epoch):
+    def __init__(self, runner, *, profile_id, instance_id, epoch, persistence):
         self.runner = runner
         self.profile_id = profile_id
         self.instance_id = instance_id
-        self.db = db
+        self.persistence = persistence
         self.epoch = epoch
         self.sessions = {}
         self.waiters = {}
+        self._admission_sessions = {}
         self.events = {}
         self.native_waiters = set()
         self.pending_results = {}
-        self.update_parked = {}  # logical session -> durable unfinished update receipt
-        self.update_claims = {}  # logical session -> (admission id, its checkpoint/resume generations)
-        self.update_stops = set()  # admission identities, never a queued successor's generation
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
         # Stops accepted for a running generation whose agent does not exist yet
@@ -225,25 +225,16 @@ class SessionAuthority:
         from gateway.session_authorities import require_serving
         require_serving(self)
         if actor.profile_id != self.profile_id or ref.profile_id != self.profile_id:
-            raise RuntimeStoreError('profile_mismatch')
+            raise AuthorityRefusal('profile_mismatch')
         if capability not in actor.capabilities:
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         if ref.session_id not in self.sessions:
-            row = self.db.get_session(ref.session_id)
+            store = authority_persistence(self)
+            row = store.sessions.get(ref.session_id)
             if row is None:
-                raise RuntimeStoreError('not_found')
-            from hermes_state_local import POLICY_PREFIX
-            from hermes_state_local_migration import LEGACY_PREFIX
-            if getattr(self.db, "_aurora_primary", False):
-                local = bool(
-                    self.db.get_meta(POLICY_PREFIX + ref.session_id)
-                    or self.db.get_meta(LEGACY_PREFIX + ref.session_id)
-                )
-            else:
-                with self.db._read_ctx() as conn:
-                    local = conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?)',
-                        (POLICY_PREFIX + ref.session_id, LEGACY_PREFIX + ref.session_id)).fetchone()
-            if local or str(row.get('chat_id') or '').startswith('local-'):
+                raise AuthorityRefusal('not_found')
+            marks = store.bindings.binding_marks(ref.session_id)
+            if marks.policy or marks.legacy or str(row.chat_id or '').startswith('local-'):
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
             else:
@@ -261,7 +252,7 @@ class SessionAuthority:
         from gateway.owner_identity import same_owner
         if (source is not None and source.platform == Platform.LOCAL
                 and not same_owner(source.user_id, actor.subject) and 'session:operator' not in actor.capabilities):
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         from gateway.session_retirement import touch_restored
         touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
 
@@ -270,20 +261,24 @@ class SessionAuthority:
         after-turn wait accepts those (#139041): the row is durable FIFO input the next owner runs
         exactly once, while this owner's claim path stays refused."""
         if self.retiring:
-            raise RuntimeStoreError('runtime_draining')
+            raise AuthorityRefusal('runtime_draining')
         if self.runner._draining:
             from gateway.drain_control import restart_wait_open
             if not (queue_only and restart_wait_open(self.runner)):
-                raise RuntimeStoreError('runtime_draining')
+                raise AuthorityRefusal('runtime_draining')
 
-    def _admission_gate(self, authorize=None, *, queue_only=False):
-        """The admission gate re-checked inside an off-loop write transaction (with the caller's
-        own guard), so a drain that began while the write waited on the writer still refuses it."""
-        def guard(conn):
+    def gate_refusal(self, check=None, *, queue_only=False):
+        """The admission gate as the ``gate`` an admission or claim verb takes, decided when this is called
+        (callers call it in the write's own thread right before the verb): the refusal
+        ``_require_admission_open`` (then *check*, a route fence) raises now, else None. A drain that
+        begins after this returns does not refuse the write."""
+        try:
             self._require_admission_open(queue_only=queue_only)
-            if authorize is not None:
-                authorize(conn)
-        return guard
+            if check is not None:
+                check()
+        except AuthorityRefusal as exc:
+            return GateRefusal(exc.reason, field=exc.field, detail=exc.detail)
+        return None
 
     def logical_owner(self, session_id):
         """The FIFO/admission identity of a route: the root of its compression lineage.
@@ -291,11 +286,11 @@ class SessionAuthority:
         store does not hold (another served profile's, under multiplex) keeps its own id."""
         if not session_id:
             return session_id
-        lineage = self.db.get_compression_lineage(session_id)
+        lineage = authority_persistence(self).lineage.lineage(session_id)
         return lineage[0] if lineage else session_id
 
     def physical_target(self, ref):
-        return self.db.get_compression_tip(ref.session_id) or ref.session_id
+        return authority_persistence(self).lineage.tip(ref.session_id) or ref.session_id
 
     def register(self, source):
         return self._publish_route(source, *self._reserve_route(source))
@@ -307,8 +302,10 @@ class SessionAuthority:
         entry = self.runner.session_store.get_or_create_session(source)
         sid = self.logical_owner(entry.session_id)
         # SessionStore reserves routing metadata before the first AIAgent exists.
-        if self.db.get_session(sid) is None:
-            self.db.create_session(sid, source=source.platform.value)
+        store = authority_persistence(self)
+        if store.sessions.get(sid) is None:
+            from persistence.conversation.sessions import NewSession
+            store.sessions.create(NewSession(session_id=sid, source=source.platform.value))
         return sid, entry.session_key
 
     def _publish_route(self, source, sid, route):
@@ -346,7 +343,7 @@ class SessionAuthority:
         """Pending admissions as the event stream presents them: a settlement committed but not yet
         published (``LiveSession.settling``) still reads as its started claim. Callers that pair the
         result with stream state hold ``event_stream.lock``, under which ``settling`` changes."""
-        rows = list_session_admissions(self.db, session_id=ref.session_id)
+        rows = [admission_row(row) for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
         live = self.sessions.get(ref.session_id)
         masked = dict(live.settling) if live is not None else {}
         if not masked:
@@ -356,14 +353,13 @@ class SessionAuthority:
         return sorted(rows.values(), key=lambda row: row['seq'])
 
     def _handle(self, ref):
-        row = self.db.get_session(ref.session_id)
+        row = authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
         pending = self._pending_rows(ref)
         state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (
             'running' if any(r['status'] == 'started' for r in pending) else 'idle')
-        return SessionHandle(ref, self.instance_id, self.epoch, row['runtime_revision'],
-                             row['runtime_generation'], state)
+        return SessionHandle(ref, self.instance_id, self.epoch, row.runtime_revision, row.runtime_generation, state)
 
     async def resolve(self, actor, ref):
         self.authorize(actor, ref, 'session:read')
@@ -375,9 +371,9 @@ class SessionAuthority:
         retirement, and readers meet the missing receipt instead."""
         try:
             return read()
-        except RuntimeStoreError:
-            if self.db.get_session(ref.session_id) is None:
-                raise RuntimeStoreError('not_found') from None
+        except AuthorityRefusal:
+            if authority_persistence(self).sessions.get(ref.session_id) is None:
+                raise AuthorityRefusal('not_found') from None
             raise
 
     async def attach(self, actor, ref, *, history=True, replay_from=None):
@@ -402,10 +398,11 @@ class SessionAuthority:
             subscription = next((key for key, member in live.subscribers.items()
                                  if member == actor), None) or uuid.uuid4().hex
             live.subscribers[subscription] = actor
+            live.viewer_revision += 1
             self.pending_closes.pop(ref.session_id, None)
             from gateway.session_viewer_close import cancel_orphan_close
             cancel_orphan_close(self, ref.session_id)
-            from tools.async_delegation import allow_for_session
+            from agent.subagents.background import allow_for_session
             allow_for_session((self.profile_id, ref.session_id))  # a closed session's work may start again
             transport = self.events.get(actor.transport_id)
             if transport is not None:
@@ -422,7 +419,7 @@ class SessionAuthority:
                 history, target = (), self.unless_deleted(ref, lambda: transcript_target(self, ref))
             snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, history,
                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                        transcript_target=target, inflight=live.event_stream.live_inflight())
+                                        transcript_target=target)
         from gateway.session_viewer_close import cancel_persisted_close
         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach
@@ -436,16 +433,20 @@ class SessionAuthority:
         for subscription, member in list(live.subscribers.items()):
             if self.events.get(member.transport_id) is transport:
                 del live.subscribers[subscription]
+        from gateway.session_presence import detached
+        detached(self, transport, session_id)
 
     async def detach(self, actor, subscription_id, *, end_reason=None, orphaned=False):
         for session_id, live in self.sessions.items():
             if subscription_id in live.subscribers:
                 if live.subscribers[subscription_id] != actor:
-                    raise RuntimeStoreError('permission_denied')
+                    raise AuthorityRefusal('permission_denied')
                 del live.subscribers[subscription_id]
                 transport = self.events.get(actor.transport_id)
                 if transport is not None:
                     live.event_stream.fanout.detach(transport)
+                    from gateway.session_presence import detached
+                    detached(self, transport, session_id)
                 if not live.subscribers:
                     from gateway.session_local_mcp import release_editor_mcp
                     live.detaching += 1  # unwatched off the loop, its close not yet pending: not retirable
@@ -466,7 +467,7 @@ class SessionAuthority:
                         from gateway.session_viewer_close import arm_detached_orphan_close
                         await arm_detached_orphan_close(self, session_id)
                 return
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
 
     def _receipt(self, row):
         status, outcome = row['status'], row['outcome']
@@ -475,7 +476,7 @@ class SessionAuthority:
         return AdmissionReceipt(row['admission_id'], SessionRef(self.profile_id, row['target_session_id']),
                                 row['seq'], status, outcome, row['owner_epoch'] or self.epoch, row['generation'])
 
-    def _pending_receipt(self, row, *, interactive=None):
+    def _pending_receipt(self, row):
         # Only public input text crosses the viewer boundary, never the
         # private native envelope's routing or authorization provenance.
         payload = row['payload']
@@ -483,17 +484,21 @@ class SessionAuthority:
         if text is None:
             text = payload.get('native_text_v1', {}).get('event', {}).get('text', '')
         from gateway.session_queued_controls import queued_controls
+        # The automation descriptor ``session_automation.admission_display`` reads its card from.
+        automation = bool(payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation'))
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
-                                controls=queued_controls(self, row, interactive=interactive), steering=row['outcome'] == STEERING)
+                                controls=queued_controls(self, row), steering=row['outcome'] == STEERING,
+                                client=(payload.get('surface_v1') or {}).get('client'), automation=automation,
+                                display_kind=(payload.get('display_v1') or {}).get('kind'))
 
-    def _publish_pending(self, ref, *, prepared=None):
+    def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)  # input committed after its conversation retired
         live = self.sessions[ref.session_id]
         from gateway.session_queued_controls import pending_rows
         with live.event_stream.lock:
-            handle, pending = prepared if prepared is not None else (
-                self._handle(ref), [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)])
+            handle = self._handle(ref)
+            pending = [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)]
             # Turns bump runtime_revision without any session.updated event, so
             # this is the only place a viewer learns the CAS revision a later
             # prepared mutation must present.
@@ -512,7 +517,6 @@ class SessionAuthority:
         restore_retired(self, ref.session_id)
         live = self.sessions[ref.session_id]
         live.rescan = True
-        live.claim_changed.set()
         if getattr(live, "background_wait", None) is not None:
             from gateway.run_plugin_injection import wake_background_wait
             wake_background_wait(self, ref)
@@ -536,41 +540,36 @@ class SessionAuthority:
         will not run. The ingress turns that refusal into one user-facing notice per episode.
         ``session_busy`` is transient (a registered worker finishes and wakes the FIFO), so only
         the messaging delivery waiters are released for it; an API/webhook/Bot observer keeps
-        waiting for the answer instead of reporting accepted work as a conflict.
-
-        [daveey] t_01a1d6f94ac774a2: every pause is logged at WARNING, transient reasons included: a silent
-        pause stalled a chat for 1 h 45 min with only INFO refusals to show for it."""
-        import logging
-        logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, reason)
+        waiting for the answer instead of reporting accepted work as a conflict."""
         if not self.waiters and not self.native_waiters:
             return
         try:
-            admission_ids = [row['admission_id'] for row in list_session_admissions(self.db, session_id=ref.session_id)]
-        except (OSError, sqlite3.Error, AuroraSessionsError) as exc:
-            if isinstance(exc, AuroraSessionsError) and not is_transient_aurora_error(exc):
-                raise
-            # Fall back to the in-memory admission->session index so waiters for this session
-            # are still released when storage is temporarily unreachable (never strand adapters).
-            index = self.__dict__.get('_admission_sessions') or {}
-            admission_ids = [aid for aid, sid in list(index.items()) if sid == ref.session_id]
+            admission_ids = [row.admission_id for row in authority_persistence(self).admissions.list(session_id=ref.session_id)]
+        except (OSError, *STORE_FAILURES) as exc:
+            import logging
             logging.getLogger(__name__).warning(
-                'Session %s pause could not list admissions (%r); releasing %d tracked waiter(s) from memory',
-                ref.session_id, exc, len(admission_ids),
+                'Session %s pause (%s) could not list admissions (%r); releasing indexed local waiters',
+                ref.session_id, reason, exc,
             )
-        index = self.__dict__.get('_admission_sessions')
+            idx = self.__dict__.get('_admission_sessions') or {}
+            admission_ids = [
+                aid for aid in (set(self.waiters) | set(self.native_waiters))
+                if idx.get(aid) == ref.session_id
+            ]
+        idx = self.__dict__.get('_admission_sessions')
         for admission_id in admission_ids:
             if reason == 'session_busy' and admission_id not in self.native_waiters:
                 continue
             self.native_waiters.discard(admission_id)
-            if index is not None:
-                index.pop(admission_id, None)
+            if idx is not None:
+                idx.pop(admission_id, None)
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
-                waiter.set_exception(RuntimeStoreError(reason))
+                waiter.set_exception(AuthorityRefusal(reason))
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None):
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None):
         from gateway.session_automation import admit_automation
-        return await admit_automation(self, adapter, event, identity, replaces, fold)
+        return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay)
 
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
@@ -606,8 +605,8 @@ class SessionAuthority:
 
         def fence(_conn=None):
             if self.route_epoch(key) != arrived:
-                raise RuntimeStoreError('stale_generation', field='route',
-                                        detail='a /stop or /new of this chat came after this message')
+                raise AuthorityRefusal('stale_generation', field='route',
+                                       detail='a /stop or /new of this chat came after this message')
 
         def queued():  # its FIFO position is fixed behind the earlier input
             if isinstance(ingress, asyncio.Future) and not ingress.done():
@@ -633,6 +632,8 @@ class SessionAuthority:
         payload = await prepare_native(self.runner, event)
         if fingerprint := getattr(event, '_ingress_sha256', None):
             payload['native_text_v1']['ingress_sha256'] = fingerprint  # the delivery before a rewrite
+        from gateway.session_moa_turn import stamp_moa_turn
+        stamp_moa_turn(event, payload['native_text_v1'])
         self._require_admission_open()
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
         from gateway.session_runtime_workers import tracked_write
@@ -645,7 +646,7 @@ class SessionAuthority:
         committed = [ref]  # the row's target: the write may retarget a rotated-away reservation
         # A /retry re-send carries its transcript rewrite: it commits in this admission's own write.
         from gateway import session_retry_admission
-        rewrite = session_retry_admission.take(event, self.db)
+        rewrite = session_retry_admission.take(event, authority_persistence(self))
 
         def admitted(row):
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
@@ -658,26 +659,32 @@ class SessionAuthority:
         native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
-            request_id=request_id, payload=payload,
-            authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
+            request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
             raw=getattr(event, 'raw_message', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
 
-    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, authorize, raw=None):
+    def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
+                            raw=None):
         # Off the loop and in admission order: the redelivery reconcile reads the ledger it decides
         # against, so a concurrent first delivery of the same message cannot slip between them.
         from gateway.session_ingress_media import drop_capture_lease, reconcile_native_retry, release_unheld_media
         fresh = payload.get('native_text_v1', {}).get('media', [])
         session_id = self._current_owner(session_id)
+        store = authority_persistence(self)
         try:
-            payload = reconcile_native_retry(self.db, principal_id=principal_id, session_id=session_id,
+            payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
-            return admit_session_input(self.db, epoch=self.epoch, principal_id=principal_id, session_id=session_id,
-                                       request_id=request_id, payload=payload, _authorize_write=authorize)
+            # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
+            row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
+                                                  request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
+                                                  rewrite=rewrite.rewrite if rewrite is not None else None)
+            if rewrite is not None:
+                rewrite.applied = created
+            return admission_row(row)
         except Exception:
             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
             drop_capture_lease()
-            release_unheld_media(self.db, fresh, retain_history=False)
+            release_unheld_media(store, fresh, retain_history=False)
             raise
 
     def _current_owner(self, session_id):
@@ -691,7 +698,12 @@ class SessionAuthority:
         return current if current in self.sessions else session_id
 
     def _admitted(self, ref, event, row):
-        self.__dict__.setdefault('_admission_sessions', {})[row['admission_id']] = ref.session_id
+        if (
+            (idx := self.__dict__.get('_admission_sessions')) is not None
+            and (aid := row.get('admission_id'))
+            and row.get('status') != 'terminal'
+        ):
+            idx[aid] = ref.session_id
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
@@ -714,11 +726,12 @@ class SessionAuthority:
         for sid, available_source, adapter in bindings:
             try:
                 if counts[sid] != 1:
-                    raise RuntimeStoreError('admission_conflict')
-                rows = list_session_admissions(self.db, session_id=sid, pending_only=False)
+                    raise AuthorityRefusal('admission_conflict')
+                rows = [admission_row(row) for row in authority_persistence(self).admissions.list(
+                    session_id=sid, pending_only=False)]
                 native = [row for row in rows if 'native_text_v1' in row['payload']]
                 if not native:
-                    raise RuntimeStoreError('not_found')
+                    raise AuthorityRefusal('not_found')
                 target = self.physical_target(SessionRef(self.profile_id, sid))
                 source, route = await check_native_route(self.runner, native[-1]['payload'], target,
                                                     available_source, adapter)
@@ -738,15 +751,15 @@ class SessionAuthority:
                 self._require_admission_open()
                 self.sessions.setdefault(sid, LiveSession(source, route))
                 if any(row['status'] == 'unknown' for row in rows):
-                    raise RuntimeStoreError('unknown_execution')
+                    raise AuthorityRefusal('unknown_execution')
                 self._schedule(SessionRef(self.profile_id, sid))
                 results[sid] = 'ready'
-            except RuntimeStoreError as exc:
+            except AuthorityRefusal as exc:
                 results[sid] = exc.reason
         return results
 
-    async def submit(self, actor: SessionActor, request: Submission, *, _authorize_write=None, queue_while_restarting=False,
-                     _replay_guard=None, _kanban_card=None):
+    async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
+                     _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's
         after-turn wait, which commits the input queued for the next owner. Machine callers (a2a,
         kanban, hosted rooms) keep the plain ``runtime_draining`` refusal and retry against the next
@@ -754,45 +767,44 @@ class SessionAuthority:
 
         ``_kanban_card`` is the Kanban dispatcher's trusted producer marker (``session_kanban.run_task``
         only): committed as ``kanban_card_v1``, it lets a card attempt lost across an owner restart
-        settle interrupted (#134889 KB-8). Never a payload field: a client cannot supply it."""
+        settle interrupted (#134889 KB-8). Never a payload field: a client cannot supply it.
+
+        ``replaces``, ``supersedes``, ``api_target`` and ``hosted`` are the admission's typed write
+        checks (``AdmissionRepository.admit``)."""
         self.authorize(actor, request.ref, 'session:submit')
         async with self.sessions[request.ref.session_id].mutation_lock:
             # Deletion can retire this session while the caller waits on its writer.
             self.authorize(actor, request.ref, 'session:submit')
             from gateway.session_ingress_media import capture_lease
             with capture_lease():  # captured bytes are held from capture until commit or refusal
-                return await self._submit(actor, request, _authorize_write=_authorize_write,
-                                          queue_only=queue_while_restarting is True, _replay_guard=_replay_guard,
-                                          _kanban_card=_kanban_card)
+                return await self._submit(actor, request, queue_only=queue_while_restarting is True,
+                                          _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
+                                          api_target=api_target, hosted=hosted)
 
-    async def _submit(self, actor, request, *, _authorize_write=None, queue_only=False, _replay_guard=None,
-                      _kanban_card=None):
+    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
+                      api_target=None, hosted=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
-                'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch', 'latency_trace'}
+                'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch',
+                'client'}
                 or not isinstance(request.payload['text'], str)):
-            raise RuntimeStoreError('invalid_params')
+            raise AuthorityRefusal('invalid_params')
         from gateway.session_ingress_media import admit_attachments
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
         from gateway.session_cli_turn import admit_cli_turn
         finite = admit_finite(request.payload)
+        store = authority_persistence(self)
         def admitted():
             # The exact durable identity (authenticated principal + target + request id); the
             # attachment fields it yields still pass the full payload-digest comparison below.
-            from hermes_state_runtime import find_session_admission
-            return find_session_admission(self.db, principal_id=actor.subject,
-                                          session_id=request.ref.session_id, request_id=request.request_id)
+            return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
+                                                       request_id=request.request_id))
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
                    **admit_display(request.payload), **admit_cli_turn(request.payload),
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
-        from hermes_cli.web_turn_stages import admit_trace, accepted
-        try:
-            payload.update(admit_trace(request.payload))
-        except ValueError as exc:
-            raise RuntimeStoreError('invalid_params') from exc
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
@@ -805,27 +817,19 @@ class SessionAuthority:
             payload['local_operator_v1'] = {
                 'profile_id': self.profile_id, 'session_id': request.ref.session_id,
                 'principal_id': actor.subject}
-        observed_new = False
-        admission_gate = self._admission_gate(_authorize_write, queue_only=queue_only)
-        def observed_gate(conn):
-            nonlocal observed_new
-            admission_gate(conn)
-            observed_new = True
-        def committed(row):
-            if observed_new:
-                accepted(payload.get('latency_trace'), request.ref.session_id, self.profile_id)
-            return self._admitted(request.ref, None, row)
         def admit():
             try:
-                return admit_session_input(self.db, epoch=self.epoch, principal_id=actor.subject,
-                                           session_id=request.ref.session_id, request_id=request.request_id,
-                                           payload=payload, intent=request.intent, _replay_guard=_replay_guard,
-                                           _authorize_write=observed_gate)
+                row, _created = store.admissions.admit(
+                    epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
+                    request_id=request.request_id, payload=payload, intent=request.intent,
+                    gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
+                    api_target=api_target, hosted=hosted)
+                return admission_row(row)
             except Exception:
                 self._release_refused_capture(request, payload)
                 raise
         from gateway.session_runtime_workers import tracked_write
-        return await tracked_write(self, admit, then=committed, ordered=True,
+        return await tracked_write(self, admit, then=partial(self._admitted, request.ref, None), ordered=True,
                                    after=partial(self._schedule_admitted, request.ref))
 
     def _release_refused_capture(self, request, payload):
@@ -838,26 +842,33 @@ class SessionAuthority:
             return
         from gateway.session_ingress_media import drop_capture_lease
         drop_capture_lease()  # its own lease must not keep the refused bytes from collection
-        from hermes_state_media import collect_retired_media, retire_media
+        from session_retention import collect_retired_media
+        from session_rules.media import admission_media_references
         try:
-            self.db._execute_write(lambda conn: retire_media(conn, {'attachments_v1': {'media': media}}))
-            collect_retired_media(self.db)
+            store = authority_persistence(self)
+            store.admissions.record_retired_media(admission_media_references({'attachments_v1': {'media': media}}))
+            collect_retired_media(store, store.scope.profile_dir)
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
                 'Releasing refused attachments of request %s failed', request.request_id)
 
-    async def receipt(self, actor, ref, admission_id, *, receipt_only=False):
-        # Write callers retain submit authorization; only prompt.receipt opts into the read grant.
-        self.authorize(actor, ref, 'session:receipt' if receipt_only else 'session:submit')
-        row = get_session_admission(self.db, admission_id=admission_id)
+    async def receipt(self, actor, ref, admission_id):
+        self.authorize(actor, ref, 'session:submit')
+        # Off the owner loop like the cancel and claim paths: Kanban workers poll this route, and
+        # the synchronous read was caught in watchdog stacks stalling every session (#145022).
+        store = authority_persistence(self)
+        row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
         if row is None or row['target_session_id'] != ref.session_id:
-            raise RuntimeStoreError('not_found')
+            raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
-        if (not same_owner(row['principal_id'], actor.subject)
-                and (receipt_only or 'session:control' not in actor.capabilities)):
-            raise RuntimeStoreError('permission_denied')
-        live = self.sessions[ref.session_id]
+        if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
+        from gateway.session_retirement import restore_retired
+        restore_retired(self, ref.session_id)  # its drain's idle exit may have retired it during the read
+        live = self.sessions.get(ref.session_id)
+        if live is None:
+            raise AuthorityRefusal('not_found')
         with live.event_stream.lock:
             # Read after the row: a terminal row whose completion is not yet published reads as
             # its claim, so a receipt poller never replays events that lack the completion frame.
@@ -873,7 +884,7 @@ class SessionAuthority:
         # Media collection is its own write txn after the committed, settled cancellation: its
         # failure surfaces to the caller, and an exact retry collects again without re-settling.
         from gateway.session_ingress_media import release_admission_media
-        await asyncio.to_thread(release_admission_media, self.db, admission_id)
+        await asyncio.to_thread(release_admission_media, authority_persistence(self), admission_id)
         return self._receipt(row)
 
     async def cancel_or_claimed(self, actor, ref, admission_id):
@@ -883,12 +894,13 @@ class SessionAuthority:
         try:
             await self.cancel_queued(actor, ref, admission_id)
             return None
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             if exc.reason != 'stale_generation':
                 raise
-        row = get_session_admission(self.db, admission_id=admission_id)
+        row = admission_row(await asyncio.to_thread(authority_persistence(self).admissions.get,
+                                                    admission_id=admission_id))
         if row is None or row['status'] != 'started':
-            raise RuntimeStoreError('stale_generation')
+            raise AuthorityRefusal('stale_generation')
         return row
 
     async def _commit_cancel(self, ref, admission_id, before):
@@ -897,8 +909,9 @@ class SessionAuthority:
             # between the commit and observer settlement, leaves it for an exact retry to pay.
             self.cancel_obligations.add(admission_id)
         try:
-            row = await asyncio.to_thread(cancel_session_input, self.db, epoch=self.epoch, admission_id=admission_id)
-        except RuntimeStoreError:
+            row = admission_row(await asyncio.to_thread(authority_persistence(self).admissions.cancel, epoch=self.epoch,
+                                                        admission_id=admission_id))
+        except AuthorityRefusal:
             self.cancel_obligations.discard(admission_id)  # a definite refusal: nothing committed
             raise
         if (row['status'], row['outcome']) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
@@ -913,6 +926,8 @@ class SessionAuthority:
         # The only place a queued row becomes terminal: every observer kind that waits on
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
+        from gateway.session_retirement import restore_retired
+        restore_retired(self, ref.session_id)  # the committed cancel unpinned it before the loop got here
         live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             self._publish_pending(ref)
@@ -954,30 +969,31 @@ class SessionAuthority:
         closed a session whose turn recovered ``unknown`` (gateway/session_viewer_close), or when an
         unattended automation turn settles itself (``notice``: its transcript copy, GW-10)."""
         captured = self.pending_results.get(admission_id)
-        before = get_session_admission(self.db, admission_id=admission_id)
+        store = authority_persistence(self)
+        before = store.admissions.get(admission_id=admission_id)
         prepared = None
-        if captured is not None and before is not None and before['status'] == 'unknown':
+        if captured is not None and before is not None and before.status == 'unknown':
             from gateway.session_results import prepare_result
-            row = get_session_admission(self.db, admission_id=admission_id)
+            row = admission_row(store.admissions.get(admission_id=admission_id))
             prepared = prepare_result(row, captured['result'].get('final_response') or '', 'completed', captured)
         # The transcript boundary commits WITH the terminal transition: a follower can never be
         # claimed with the discarded text left open to be merged into its request. With a captured
         # result the answer is normally already the transcript tail, so the closer is a no-op.
-        from gateway.session_results import close_discarded_turn
         from gateway.session_runtime_workers import tracked_write
+        from persistence.authority.admissions import CapturedResult
         return await tracked_write(self, partial(
-            resolve_unknown_session_input, self.db, epoch=self.epoch, admission_id=admission_id,
-            generation=generation, _captured=prepared,
+            store.admissions.resolve_unknown, epoch=self.epoch, admission_id=admission_id, generation=generation,
+            captured=None if prepared is None else CapturedResult(*prepared),
             # ``notice`` says the turn was interrupted: only when that is the outcome, never beside a
             # captured result this resolution commits as the turn's own answer.
-            _terminal_write=lambda conn, lost: close_discarded_turn(self.db, conn, lost, None if (
-                prepared is not None and lost['owner_epoch'] == self.epoch) else notice)),
+            notice=notice),
             then=partial(self._resolved_unknown, ref, admission_id, prepared, captured))
 
-    async def _resolved_unknown(self, ref, admission_id, prepared, captured, row):
+    async def _resolved_unknown(self, ref, admission_id, prepared, captured, record):
+        row = admission_row(record)
         self.pending_results.pop(admission_id, None)
-        from gateway.session_settlement_recovery import drain_deferred_rows
-        await drain_deferred_rows(self, ref)
+        if (idx := self.__dict__.get('_admission_sessions')) is not None:
+            idx.pop(admission_id, None)
         # A resolution racing recovery leaves publication, delivery and collection to the drain. A
         # conversation idle retirement let go between the commit and this follow-up has no drain:
         # bring it back first, so the captured answer reaches its viewers.
@@ -1008,12 +1024,9 @@ class SessionAuthority:
 
     async def interrupt(self, actor, ref, generation):
         self.authorize(actor, ref, 'session:control')
-        from gateway.session_update_pause import interrupt_update
-        if await interrupt_update(self, ref, generation):
-            return self._handle(ref)
         handle = self._handle(ref)
         if handle.execution_generation != generation:
-            raise RuntimeStoreError('stale_generation')
+            raise AuthorityRefusal('stale_generation')
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
@@ -1041,10 +1054,11 @@ class SessionAuthority:
             request_hard_interrupt(agent)
         return self._handle(ref)
 
-    def _classic_turn_holds(self, route):
+    async def _classic_turn_holds(self, route):
         """The route's running slot is held by a turn this FIFO did not claim (the drain is serial:
         its own previous turn released the slot before this claim). Leaked and reaped slots are
-        evicted first, so they never block the FIFO; the reaped check reads state.db at most 1/s."""
+        evicted first, so they never block the FIFO; the reaped check reads state.db at most 1/s,
+        in a worker thread."""
         runner = self.runner
         running = getattr(runner, '_is_session_running', None)
         if running is None or not running(route):
@@ -1055,7 +1069,7 @@ class SessionAuthority:
             self._classic_evict_at[route] = now
             runner._hm_evict_idle_stale_agent(route)
             if running(route):
-                runner._hm_evict_reaped_agent(route)
+                await evict_reaped_agent_off_loop(runner, route)
         return running(route)
 
     def _runs_own_agent(self, ref):
@@ -1110,7 +1124,7 @@ class SessionAuthority:
     def check_approval_generation(self, session_id, generation):
         handle = self._handle(SessionRef(self.profile_id, session_id))
         if handle.execution_generation != generation or handle.execution_state != "running":
-            raise RuntimeStoreError("stale_generation")
+            raise AuthorityRefusal("stale_generation")
 
     def publish_execution(self, session_id, generation, event_type, payload):
         """Worker callbacks never outlive their exact running claim."""
@@ -1136,177 +1150,155 @@ class SessionAuthority:
         with live.event_stream.lock:
             self.check_approval_generation(session_id, generation)
             live.controls.register(session_id, route, generation, data, timeout_s=timeout_s)
+            from gateway.session_prompt_hooks import control_opened
+            control_opened(self, session_id, live.controls, data['request_id'])
 
     def register_clarify(self, session_id, generation, entry, *, timeout_s=None):
         live = self.sessions[session_id]
         with live.event_stream.lock:
             self.check_approval_generation(session_id, generation)
             live.controls.register_clarify(session_id, generation, entry, timeout_s=timeout_s)
+            from gateway.session_prompt_hooks import control_opened
+            control_opened(self, session_id, live.controls, entry.clarify_id)
 
     async def respond(self, actor, ref, generation, prompt_id, response, *, kind="approval"):
         capability = {"approval": "session:approve", "clarify": "session:respond"}.get(kind)
         if capability is None:
-            raise RuntimeStoreError("invalid_params")
+            raise AuthorityRefusal("invalid_params")
         self.authorize(actor, ref, capability)
         live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             if actor not in live.subscribers.values():
-                raise RuntimeStoreError("permission_denied")
+                raise AuthorityRefusal("permission_denied")
             if type(generation) is not int:
-                raise RuntimeStoreError("stale_generation")
+                raise AuthorityRefusal("stale_generation")
             self.check_approval_generation(ref.session_id, generation)
             if not isinstance(prompt_id, str) or not prompt_id:
-                raise RuntimeStoreError("invalid_params")
+                raise AuthorityRefusal("invalid_params")
             return live.controls.respond(ref.session_id, generation, prompt_id, response, kind=kind)
 
-    async def _claim_next(self, ref, live, attempted=None):
+    async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.
         async with live.claim_gate, live.mutation_lock:
+            store = authority_persistence(self)
             # Read in a worker (once per turn, on every drain): the claim below only takes the head this
             # read validated (``head=``), so input or a cancel committed meanwhile is re-read, not lost.
-            # [daveey] Clear before the off-loop read: a wake set while the read runs must survive it.
-            live.claim_changed.clear()
-            pending = await asyncio.to_thread(list_session_admissions, self.db, session_id=ref.session_id)
+            pending = [admission_row(row) for row in await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
-                raise RuntimeStoreError('unknown_execution')
-            from gateway.session_update_pause import checkpoint_head, update_held, UPDATE_PAUSED
-            from gateway.session_notifier_drain import eligible, queued_head
-            # A started update checkpoint precedes every queued row; only queued selection skips
-            # notifier wakes held by a core-update drain.
-            checkpoint = await asyncio.to_thread(checkpoint_head, self, ref)
-            if checkpoint is not None and update_held(self):
-                return UPDATE_PAUSED, None
-            first = (await asyncio.to_thread(get_session_admission, self.db, admission_id=checkpoint['admission_id'])
-                     if checkpoint else queued_head(pending))
-            if attempted is not None:
-                attempted[:] = [first]
-            if checkpoint is None and first is None and any(row['status'] == 'queued' for row in pending):
-                return 'notifier_held', None
-            if first is None:
-                # Empty / held polls never reserve (a held wake leaves the epoch unchanged).
-                return await self._claim_selected(ref, live, checkpoint, first)
-            # A row is selected: reserve BEFORE any local preflight (pending-setting application, MCP
-            # refreeze, tracked reopen) can run real work. On success the token transfers to the drain via
-            # ``work`` (execution + settlement); every other outcome releases it here. A failed attempt's
-            # off-loop continuations hold their own tracked reservations, taken before this one is released.
-            from agent import local_work_agent
-            held = local_work_agent.reserve('session_authority_attempt', 'gateway.session_authority._claim_next')
-            try:
-                result = await self._claim_selected(ref, live, checkpoint, first)
-            except BaseException:
-                local_work_agent.release(held)
-                raise
-            if held is not None and isinstance(result[0], dict) and getattr(attempted, 'work', None) is not None:
-                attempted.work.append(held)
-            else:
-                local_work_agent.release(held)
-            return result
-
-    async def _claim_selected(self, ref, live, checkpoint, first):
-        """Selected-attempt half of ``_claim_next``: preflight and the claim write (gates held by the caller)."""
-        expected_status = 'started' if checkpoint else 'queued'
-        from gateway.session_notifier_drain import eligible
-        from gateway.config import Platform
-        if live.source.platform == Platform.LOCAL:
-            # A reasoning command or a model pick made while the previous turn ran lands here, at the
-            # turn boundary.
-            from gateway.session_deferred_pick import apply_deferred_pick
-            from gateway.session_setting_commands import apply_pending_reasoning
-            await apply_pending_reasoning(self, ref, live)
-            await apply_deferred_pick(self, ref, live)
-        if first is not None and live.source.platform == Platform.LOCAL:
-            from gateway.session_local_recovery import restore_local_session
-            restore_local_session(self, ref.session_id)
-            if first['request_id'].startswith('hosted:'):
-                from gateway.session_hosted_transport import check_remote_hosted_admission
-                if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
-                    service = getattr(self, 'hosted_room_service', None)
-                    if service is None:
-                        raise RuntimeStoreError('permission_denied')
-                    await asyncio.to_thread(service.check_admission, ref, first)
-                # Cancellation may advance the FIFO while the source owner is awaited;
-                # the successor must earn its own reauthorization, not inherit this one.
-                current = await asyncio.to_thread(get_session_admission, self.db, admission_id=first['admission_id'])
-                if current is None or current['status'] != expected_status:
+                raise AuthorityRefusal('unknown_execution')
+            first = next((row for row in pending if row['status'] == 'queued'), None)
+            from gateway.config import Platform
+            if live.source.platform == Platform.LOCAL:
+                # A reasoning command or a model pick made while the previous turn ran lands here, at the
+                # turn boundary.
+                from gateway.session_deferred_pick import apply_deferred_pick
+                from gateway.session_setting_commands import apply_pending_reasoning
+                await apply_pending_reasoning(self, ref, live)
+                from gateway.session_mutation_policy import apply_pending_workspace
+                await apply_pending_workspace(self, ref, live)
+                await apply_deferred_pick(self, ref, live)
+            if first is not None and live.source.platform == Platform.LOCAL:
+                from gateway.session_local_recovery import restore_local_session
+                restore_local_session(self, ref.session_id)
+                if first['request_id'].startswith('hosted:'):
+                    from gateway.session_hosted_transport import check_remote_hosted_admission
+                    if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
+                        service = getattr(self, 'hosted_room_service', None)
+                        if service is None:
+                            raise AuthorityRefusal('permission_denied')
+                        await asyncio.to_thread(service.check_admission, ref, first)
+                    # Cancellation may advance the FIFO while the source owner is awaited;
+                    # the successor must earn its own reauthorization, not inherit this one.
+                    current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+                    if current is None or current.status != 'queued':
+                        return False, first
+                if 'local_automation_v1' in first['payload']:
+                    from gateway.session_automation import check_local_automation
+                    check_local_automation(self, ref, first)
+                else:
+                    from gateway.session_operator import check_local_input
+                    check_local_input(self, ref, first)
+                # Editor MCP schema drift re-freezes here, at this admission's start (a turn boundary),
+                # once the head is authorized: a refused head spawns no server and commits no change.
+                from gateway.session_local_mcp import refreeze_editor_mcp
+                await refreeze_editor_mcp(self, ref, live)
+                # The first real turn reopens a finalized row (#85303): mounts are reads, and
+                # SessionStore would route a stamped row as stale onto a FRESH session. A write: off-loop,
+                # tracked so retirement and the shutdown close gate count it.
+                from gateway.session_local_recovery import reopen_local_session
+                from gateway.session_runtime_workers import tracked_write
+                from gateway.session_completion_notes import noted_completion
+                if not noted_completion(first):  # a note leaves a closed row closed (session_completion_notes)
+                    await tracked_write(self, partial(reopen_local_session, self, ref))
+            if first is not None and 'native_text_v1' in first['payload']:
+                from gateway.session_envelope import check_native_route
+                await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                   self.runner._adapter_for_source(live.source))
+                # Cancellation may advance FIFO while the connector is awaited.
+                # Never let the successor inherit this row's fresh verdict.
+                current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+                if current is None or current.status != 'queued':
                     return False, first
-            if 'local_automation_v1' in first['payload']:
-                from gateway.session_automation import check_local_automation
-                check_local_automation(self, ref, first)
-            else:
-                from gateway.session_operator import check_local_input
-                check_local_input(self, ref, first)
-            # Editor MCP schema drift re-freezes here, at this admission's start (a turn boundary),
-            # once the head is authorized: a refused head spawns no server and commits no change.
-            from gateway.session_local_mcp import refreeze_editor_mcp
-            await refreeze_editor_mcp(self, ref, live)
-            # The first real turn reopens a finalized row (#85303): mounts are reads, and
-            # SessionStore would route a stamped row as stale onto a FRESH session. A write: off-loop,
-            # tracked so retirement and the shutdown close gate count it.
-            from gateway.session_local_recovery import reopen_local_session
+            if first is not None and live.source.platform == Platform.API_SERVER:
+                from gateway.session_api import reopen_api_session
+                from gateway.session_api_turn import check_api_turn
+                from gateway.session_runtime_workers import tracked_write
+                check_api_turn(self, ref, first['payload'])
+                await tracked_write(self, partial(reopen_api_session, self, ref))
+            elif first is not None and live.detached:
+                # The chat's /new ended its row; the app's turn makes it live again, as an API row's
+                # does. A note leaves it closed, as a local one's does (session_completion_notes).
+                from gateway.session_completion_notes import noted_completion, reopen_for_turn
+                if not noted_completion(first):
+                    await reopen_for_turn(self, ref)
+            if first is not None and await self._classic_turn_holds(live.route):
+                # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:
+                # a claim now would hand this row to its busy path and settle it unrun. The head
+                # waits queued, as main's pending slot did; /stop and /new still cancel it.
+                return 'classic_busy', first
+            self._require_admission_open()
             from gateway.session_runtime_workers import tracked_write
-            from gateway.session_completion_notes import noted_completion
-            if not noted_completion(first):  # a note leaves a closed row closed (session_completion_notes)
-                await tracked_write(self, partial(reopen_local_session, self, ref))
-        if first is not None and 'native_text_v1' in first['payload']:
-            from gateway.session_envelope import check_native_route
-            await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                               self.runner._adapter_for_source(live.source))
-            # Cancellation may advance FIFO while the connector is awaited.
-            # Never let the successor inherit this row's fresh verdict.
-            current = await asyncio.to_thread(get_session_admission, self.db, admission_id=first['admission_id'])
-            if current is None or current['status'] != expected_status:
-                return False, first
-        if first is not None and live.source.platform == Platform.API_SERVER:
-            from gateway.session_api import reopen_api_session
-            from gateway.session_api_turn import check_api_turn
-            from gateway.session_runtime_workers import tracked_write
-            check_api_turn(self, ref, first['payload'])
-            await tracked_write(self, partial(reopen_api_session, self, ref))
-        elif first is not None and live.detached:
-            # The chat's /new ended its row; the app's turn makes it live again, as an API row's
-            # does. A note leaves it closed, as a local one's does (session_completion_notes).
-            from gateway.session_completion_notes import noted_completion, reopen_for_turn
-            if not noted_completion(first):
-                await reopen_for_turn(self, ref)
-        if first is not None and self._classic_turn_holds(live.route):
-            # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:
-            # a claim now would hand this row to its busy path and settle it unrun. The head
-            # waits queued, as main's pending slot did; /stop and /new still cancel it.
-            return 'classic_busy', first
-        self._require_admission_open()
-        from gateway.session_runtime_workers import tracked_write
-        live.rescan = False  # a _schedule from here on may not be visible to this claim's read
-        # The row these checks validated, never whichever is first when the write runs: a
-        # cancellation commits from a worker thread and can advance the FIFO at any point.
-        if checkpoint is not None:
-            from gateway.session_update_pause import resume_checkpoint
-            return await resume_checkpoint(self, ref, live, first), first
-        from gateway.session_claim_publication import stamp_claim
-        row = await tracked_write(self, partial(claim_session_input, self.db, epoch=self.epoch,
-                                                session_id=ref.session_id, _guard=self._admission_gate(), _eligible=eligible,
-                                                head=first['admission_id'] if first is not None else None),
-                                  then=partial(stamp_claim, self, ref, live))
-        # Input scheduled while this claim's transaction ran may postdate its read: re-read
-        # instead of letting the drain exit idle over a committed admission.
-        return (False if row is None and live.rescan else row), first
+            live.rescan = False  # a _schedule from here on may not be visible to this claim's read
+            # The row these checks validated, never whichever is first when the write runs: a
+            # cancellation commits from a worker thread and can advance the FIFO at any point.
+            head = first['admission_id'] if first is not None else None
 
-    def _stamp_claim(self, ref, live, row, *, publish_pending=True, announce=True):
+            async def stamp(claimed):
+                # A claim that commits after a drain or retirement began goes back to the queue unstarted.
+                if claimed:
+                    try:
+                        self._require_admission_open()
+                    except AuthorityRefusal:
+                        returned = partial(store.admissions.return_claim, epoch=self.epoch,
+                                           admission_id=claimed.admission_id, generation=claimed.generation,
+                                           queued_owner_epoch=claimed.queued_owner_epoch)
+                        while True:  # every second, for as long as the handover's join waits for this task
+                            try:
+                                await asyncio.to_thread(returned)
+                                break
+                            except STORE_FAILURES:
+                                await asyncio.sleep(1.0)
+                        raise
+                return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+            row = await tracked_write(self, lambda: store.admissions.claim(
+                epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
+            # Input scheduled while this claim's transaction ran may postdate its read: re-read
+            # instead of letting the drain exit idle over a committed admission.
+            return (False if row is None and live.rescan else row), first
+
+    def _stamp_claim(self, ref, live, row):
         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
         retirement's join) ever sees a committed claim that no execution stamp names."""
         if row:  # None or False (the head changed under the write) claimed nothing
-            from gateway.session_update_pause import claim_started
-            claim_started(self, ref.session_id, row)
             with live.event_stream.lock:
                 live.event_stream.execution = {
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
                     'admission_id': row['admission_id']}
                 self.executing[ref.session_id] = row['generation']
-                if announce:
-                    from gateway.session_automation import admission_display
-                    live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
-                                              event_type='message.start')
-                if publish_pending:
-                    self._publish_pending(ref)
+                from gateway.session_automation import admission_display
+                live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
+                                          event_type='message.start')
+                self._publish_pending(ref)
         return row
 
     def _drain_stopping(self, ref, live):
@@ -1321,27 +1313,29 @@ class SessionAuthority:
         """Settle the queued head a preclaim check refused as cancelled: its waiters get *reason* (the
         ingress notice, the API's refusal) and its successors revalidate on their own merits."""
         from gateway.session_runtime_workers import tracked_write
-        before = get_session_admission(self.db, admission_id=admission_id)
-        if before is not None and before['status'] == 'queued':
+        store = authority_persistence(self)
+        before = store.admissions.get(admission_id=admission_id)
+        if before is not None and before.status == 'queued':
             # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
             # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
             self.cancel_obligations.add(admission_id)
         try:
-            row = await tracked_write(self, partial(cancel_session_input, self.db, epoch=self.epoch,
-                                                    admission_id=admission_id))
-        except RuntimeStoreError:
+            row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch, admission_id=admission_id))
+        except AuthorityRefusal:
             self.cancel_obligations.discard(admission_id)
             return False
-        if (row['status'], row['outcome']) != ('terminal', 'cancelled'):
+        if (row.status, row.outcome) != ('terminal', 'cancelled'):
             self.cancel_obligations.discard(admission_id)
             return False
         if admission_id in self.cancel_obligations:
+            if (idx := self.__dict__.get('_admission_sessions')) is not None:
+                idx.pop(admission_id, None)
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
-                waiter.set_exception(RuntimeStoreError(reason))
+                waiter.set_exception(AuthorityRefusal(reason))
             self._settle_cancelled(ref, admission_id)
         from gateway.session_ingress_media import release_admission_media
-        await asyncio.to_thread(release_admission_media, self.db, admission_id)
+        await asyncio.to_thread(release_admission_media, store, admission_id)
         return True
 
     async def _claim_with_retry(self, ref, live):
@@ -1355,32 +1349,9 @@ class SessionAuthority:
                 if refusing is not None:
                     await self._refuse_head(ref, *refusing)
                     refusing = None
-                # Remember the attempted FIFO identity, including a started checkpoint. A
-                # refusal must never select a queued follower behind unfinished work.
-                attempted = next(iter(await asyncio.to_thread(
-                    list_session_admissions, self.db, session_id=ref.session_id)), None)
-                # The row the claim actually validated: a held notifier wake is skipped, so the
-                # queued FIFO front is not necessarily the attempted queued identity.
-                selected = _Attempt()
-                work = selected.work
                 try:
-                    row, first = await self._claim_next(ref, live, selected)
-                except RuntimeStoreError as exc:
-                    if (attempted is not None and attempted['status'] == 'started'
-                            and exc.reason in {'admission_conflict', 'permission_denied', 'not_found',
-                                               'invalid_checkpoint'}):
-                        from gateway.session_update_pause import refuse_checkpoint
-                        fenced = await refuse_checkpoint(self, ref, live, attempted)
-                        if fenced is not False:
-                            # [daveey] t_01a1d6f94ac774a2: a fenced automation head settles (GW-10) and the drain
-                            # runs its follower; pausing here stalled the chat until the next owner boot.
-                            from gateway.session_unattended_unknown import settle_unattended_unknown
-                            if fenced and await settle_unattended_unknown(self, ref):
-                                continue
-                            self._pause(ref, 'unknown_execution' if fenced else exc.reason)
-                            return None
-                        # It changed while preflight awaited: retry, never refuse its successor.
-                        continue
+                    row, first = await self._claim_next(ref, live)
+                except AuthorityRefusal as exc:
                     if exc.reason == 'unknown_execution':
                         # An automation turn nobody is waiting on settles interrupted (GW-10); only a
                         # person's lost turn keeps the FIFO paused for them to resolve.
@@ -1391,15 +1362,8 @@ class SessionAuthority:
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.
-                        candidate = selected[0] if selected else None
-                        current = (get_session_admission(self.db, admission_id=candidate['admission_id'])
-                                   if candidate is not None else None)
-                        if candidate is not None and (current is None or current['status'] != 'queued'):
-                            # A cancel settled the conflicted row while its check ran: re-read and
-                            # run whichever row is now eligible, never pause its successor.
-                            conflicted = None
-                            continue
-                        head = current['admission_id'] if current is not None else None
+                        head = next((row.admission_id for row in authority_persistence(self).admissions.list(
+                            session_id=ref.session_id) if row.status == 'queued'), None)
                         if head is not None and head != conflicted:
                             conflicted = head
                             continue
@@ -1409,16 +1373,18 @@ class SessionAuthority:
                             refusing = None
                             if refused:
                                 continue
+                    import logging
+                    from gateway.session_local_recovery import _refused_check
+                    logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, _refused_check(exc))
                     self._pause(ref, exc.reason)
                     return None
-            except (OSError, sqlite3.OperationalError, AuroraSessionsError) as exc:
-                if isinstance(exc, AuroraSessionsError) and not is_transient_aurora_error(exc):
-                    raise
-                # A writer held past its patience, a full disk, or a brief Aurora control-plane
-                # restart is transient, and every _schedule caller is event-driven: a dead drain
-                # would strand the committed head and hang its waiters until the next submit.
-                # Retry in place (like recover_failed_settlement), keeping waiters: releasing them
-                # fails requests that would run a moment later.
+            except (CorruptStoreError, StoreReplaced):
+                raise
+            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
+                # A writer held past its patience or a full disk is transient, and every _schedule
+                # caller is event-driven: a dead drain would strand the committed head and hang its
+                # waiters until the next submit. Retry in place (like recover_failed_settlement),
+                # keeping waiters: releasing them fails requests that would run a moment later.
                 if self._drain_stopping(ref, live):
                     return None
                 backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)
@@ -1428,33 +1394,11 @@ class SessionAuthority:
                 await asyncio.sleep(backoff)
                 continue
             backoff = 0.0
-            if row not in ('update_paused', 'notifier_held', 'classic_busy'):
-                if work:
-                    # Successful claim: the selected attempt's token now belongs to the drain.
-                    self.__dict__.setdefault('_attempt_work', {})[ref.session_id] = work[0]
+            if row != 'classic_busy':
                 return row, first
-            if not await self._wait_claim_state(ref, live, row):
-                return None
-
-    async def _wait_claim_state(self, ref, live, row):
-        """Wait out a claim that found no runnable row: True to re-read, False when the drain must exit."""
-        if row == 'classic_busy':
             if self._drain_stopping(ref, live):
-                return False
+                return None
             await asyncio.sleep(_CLAIM_RETRY_MIN_S)
-            return True
-        # Durable unfinished work (update_paused) or only held notifier wakes (notifier_held). Keep the
-        # original waiters; shutdown leaves the receipt for the next owner rather than terminalizing it.
-        if self.runner._draining or self.retiring or self.sessions.get(ref.session_id) is not live:
-            return False
-        if row == 'update_paused':
-            await asyncio.sleep(_CLAIM_RETRY_MIN_S)
-            return True
-        try:
-            await asyncio.wait_for(live.claim_changed.wait(), _CLAIM_RETRY_MIN_S)
-        except TimeoutError:
-            pass  # the drain hold can expire without a new admission
-        return True
 
     async def _execute_claimed(self, ref, live, row):
         """Run the claimed admission: ``(response, outcome)``. The executing stamp clears the moment
@@ -1466,11 +1410,6 @@ class SessionAuthority:
         from gateway.session_open import settled
         try:
             try:
-                from gateway.session_update_pause import stopped
-                if row.get('update_resume') and stopped(self, row):
-                    self.pending_results[row['admission_id']] = {
-                        'result': {'interrupted': True, 'final_response': ''}, 'usage': {}}
-                    return '', 'interrupted'
                 if review is not None and not review.request_done.is_set():
                     # A cold /refine's review shares the session id, as the resident agent's does:
                     # cancel it before the turn (its bounded wait runs off-loop). Inside the try: a
@@ -1496,39 +1435,18 @@ class SessionAuthority:
                 return None, 'settled_unknown'
             self._pause(ref, 'unknown_execution')
             raise
-        except Exception as exc:
+        except Exception:
             import logging
-            if getattr(exc, 'expected_stop', False):  # a requested/shutdown cron stop: no traceback
-                logging.getLogger(__name__).info('Admitted turn %s stopped: %s', row['admission_id'], exc)
-            else:
-                logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])
+            logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])
             return 'The admitted turn failed.', 'failed'
 
     async def _drain(self, ref):
-        """Drain the FIFO. A claimed row's selected-attempt token is held through execution and settlement
-        and released when that row's iteration ends (next loop, return or raise)."""
-        from agent import local_work_agent
-        attempts = []
-        try:
-            return await self._drain_rows(ref, attempts)
-        finally:
-            for held in attempts:
-                local_work_agent.release(held)
-
-    async def _drain_rows(self, ref, attempts):
-        from agent import local_work_agent
         from gateway.session_managed_worker import ManagedExecutionUnknown
         live = self.sessions[ref.session_id]
         while True:
-            for held in attempts:  # previous row fully settled (or abandoned) before the next selection
-                local_work_agent.release(held)
-            attempts.clear()
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:
                 return
-            taken = getattr(self, '_attempt_work', {}).pop(ref.session_id, None)
-            if taken is not None:
-                attempts.append(taken)
             row, first = claimed
             if row is False:
                 continue
@@ -1560,12 +1478,16 @@ class SessionAuthority:
                 with admission_turn_scope(self, ref, live, row):
                     response, outcome = await self._execute_claimed(ref, live, row)
                 if outcome == 'settled_unknown':
+                    if (idx := self.__dict__.get('_admission_sessions')) is not None:
+                        idx.pop(admission_id, None)
                     self.deferred_resets.pop(live.route, None)  # no settlement follows, as below
                     continue
             except BaseException as exc:
                 # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
                 # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),
                 # never left to fire after a later settled turn with a stale entry.
+                if (idx := self.__dict__.get('_admission_sessions')) is not None:
+                    idx.pop(admission_id, None)
                 self.deferred_resets.pop(live.route, None)
                 from gateway.session_ingress import fire_post_delivery
                 await fire_post_delivery(self, admission_id)  # cancelled mid-turn: as an adapter task's finally
@@ -1574,10 +1496,7 @@ class SessionAuthority:
                 raise
             from gateway.session_runtime_workers import track_mutation
             from gateway.session_settlement_recovery import settle_and_deliver
-            from gateway.session_update_pause import paused_result, park_or_interrupt
-            operation = (park_or_interrupt(self, live, ref, row) if paused_result(self, row)
-                         else settle_and_deliver(self, live, ref, row, response, outcome))
-            delivery = track_mutation(self, operation)
+            delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
             try:
                 advance = await asyncio.shield(delivery)
             except asyncio.CancelledError:
@@ -1613,6 +1532,8 @@ class SessionAuthority:
         released = None
         if adopter is not None and getattr(adopter, '_gateway_active_turn_token', None):
             released = adopter._gateway_marker_released = asyncio.Event()
+        if (idx := self.__dict__.get('_admission_sessions')) is not None:
+            idx.pop(admission_id, None)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
             return
@@ -1622,74 +1543,78 @@ class SessionAuthority:
                 await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
 
 
-def backfill_legacy_session_owners(db):
+def backfill_legacy_session_owners(store):
     """Stamp this store's own profile onto pre-ownership NULL rows (#94724).
 
     The owner is the only writer while it holds the profile, so the offline REST backfill is
     refused for as long as it runs; doing it here is what migrates an upgraded install. Idempotent
     and never overwrites an owner, so every start runs it. A store outside the profile tree has
-    no derivable owner and keeps NULL.
+    no derivable owner and keeps NULL. *store* is the profile's storage interface handle.
     """
     import logging
-    stamp = db._own_profile_name()
+    from persistence_assembly import store_location
+    stamp = store.sessions.store_owner()
     if not stamp:
         return 0
     try:
-        stamped = db.backfill_null_session_profiles(stamp)
+        stamped = store.sessions.backfill_session_owners(stamp=stamp)
     except Exception:
-        logging.getLogger(__name__).warning('Legacy session owner backfill failed for %s', db.db_path, exc_info=True)
+        logging.getLogger(__name__).warning('Legacy session owner backfill failed for %s', store_location(store.scope),
+                                            exc_info=True)
         return 0
     if stamped:
         logging.getLogger(__name__).info('Stamped %d legacy session row(s) with owner profile %r', stamped, stamp)
     return stamped
 
 
-def backfill_compression_created_sources(db):
+def backfill_compression_created_sources(store):
     """List conversations compressed before write-time stamping under their surface again: a chain
     root without a created_source takes its nearest stamped continuation's. Idempotent and never
     overwrites a known value, so every start runs it, like the owner backfill above."""
     import logging
+    from persistence_assembly import store_location
     try:
-        stamped = db.stamp_legacy_compression_chains()
+        stamped = store.lineage.stamp_legacy_compression_chains()
     except Exception:
-        logging.getLogger(__name__).warning('Compression created_source repair failed for %s', db.db_path, exc_info=True)
+        logging.getLogger(__name__).warning('Compression created_source repair failed for %s',
+                                            store_location(store.scope), exc_info=True)
         return 0
     if stamped:
         logging.getLogger(__name__).info('Stamped created_source on %d compressed session row(s)', stamped)
     return stamped
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, db=None, register=True):
+async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
     """Call after exclusive profile ownership, before connecting adapters/API.
 
     ``register=False`` builds a served secondary's authority without making it the runner's
     launch authority (``runner.session_authority``); the per-home registry owns the lookup.
+    ``persistence`` is the profile's storage interface handle; without one the authority takes the handle
+    the runner's session store resolves for the active scope, and refuses to start without one.
     """
-    if db is None:
-        db = getattr(runner._session_db, '_db', runner._session_db)
-    # Resolved off-loop before any state is published: the rest of the bring-up runs without
-    # yielding, so no other task observes a half-registered authority.
-    from pathlib import Path
-    db_key = await asyncio.to_thread(Path(db.db_path).resolve)
-    epoch = await asyncio.to_thread(begin_runtime_epoch, db, instance_id=instance_id)
+    if persistence is None:
+        persistence = runner.session_store._scoped_persistence()
+    if persistence is None:
+        from persistence import StoreUnavailable
+        raise StoreUnavailable('the session store has no storage interface handle')
+    store_key = persistence.scope.hermes_home_key
+    epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=instance_id)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
-    await asyncio.to_thread(recover_session_inputs, db, epoch=epoch)
-    from gateway.session_usage_recovery import recover_required_usage
-    await asyncio.to_thread(recover_required_usage, db, epoch)
+    await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
-    await asyncio.to_thread(settle_recovered_unattended, db, epoch)
-    await asyncio.to_thread(backfill_legacy_session_owners, db)
-    await asyncio.to_thread(backfill_compression_created_sources, db)
+    await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
+    await asyncio.to_thread(backfill_legacy_session_owners, persistence)
+    await asyncio.to_thread(backfill_compression_created_sources, persistence)
     from gateway.session_local_recovery import release_handed_off_receipts
-    await asyncio.to_thread(release_handed_off_receipts, db, epoch=epoch)
+    await asyncio.to_thread(release_handed_off_receipts, persistence, epoch=epoch)
     from gateway.session_bot import release_superseded_bot_chat_at_boot
-    await asyncio.to_thread(release_superseded_bot_chat_at_boot, db, runner.session_store)
-    authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, db=db, epoch=epoch)
-    # A receipt's compression catch-up (#140060) writes: it commits off the loop too, before the
-    # authority is published, so the recovery below only reads.
-    from gateway.session_local_adoption import adopt_local_compressions
-    await adopt_local_compressions(authority)
+    await asyncio.to_thread(release_superseded_bot_chat_at_boot, persistence, runner.session_store)
+    authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, epoch=epoch,
+                                 persistence=persistence)
+    # Prepare while private; publish and register in one loop step, with no intervening await.
+    from gateway.session_local_startup import recover_local_sessions_async
+    await recover_local_sessions_async(authority, initial=True)
     if register:
         runner.session_authority = authority
     from gateway.session_cron import bind_owner
@@ -1701,12 +1626,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     epochs = getattr(store, '_local_authority_epochs', None)
     if epochs is None:
         epochs = store._local_authority_epochs = {}
-    epochs[db_key] = epoch
+    epochs[store_key] = epoch
     from gateway.session_detached import watch_routes
     watch_routes(runner, store)
-    from gateway.session_local_recovery import recover_local_sessions
-    recover_local_sessions(authority)
-    # [daveey] Redeliveries of automated wakes a held quota wall refused, planned before a restart.
-    from gateway.session_wall_replay import arm_pending
-    await arm_pending(authority)
     return authority

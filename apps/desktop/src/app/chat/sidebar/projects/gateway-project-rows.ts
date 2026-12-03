@@ -32,37 +32,14 @@ const profileOf = (session: SessionInfo): string => (session.profile || '').trim
 export const sessionIdentityKey = (owner: string, session: SessionInfo): string =>
   JSON.stringify([owner, profileOf(session), session.id])
 
-const projectRows = (node: SidebarProjectTree): SessionInfo[] => [
-  ...(node.previewSessions ?? []),
-  ...node.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions))
-]
-
-/** Complete profile-scoped overview membership survives limited previews and unhydrated lanes.
- * Legacy single-profile nodes still use their declared owner/profile for bare ids. */
-export function projectMembership(node: SidebarProjectTree, ownerOf: (s: SessionInfo) => string): string[] {
-  const keys = projectRows(node).map(session => sessionIdentityKey(ownerOf(session), session))
-  const owner = node.connectionId ?? node.remoteProject?.connectionId
-
-  keys.push(
-    ...(node.sessionMembership ?? []).map(ref =>
-      JSON.stringify([ref.connection_id || owner || '', ref.profile, ref.id])
-    )
-  )
-
-  if (owner && !node.sessionMembership) {
-    keys.push(...(node.sessionIds ?? []).map(id => JSON.stringify([owner, node.profile || 'default', id])))
-  }
-
-  return keys
-}
-
-/** Merge by owner, profile and durable id, including rows already in the project snapshot. */
+/** Add another gateway's rows to a window-gateway node. They never repeat the node's own rows
+ *  (those belong to the window's gateway, even under the same id), only each other. */
 function addToNode(
   node: SidebarProjectTree,
   rows: SessionInfo[],
   ownerOf: (s: SessionInfo) => string
 ): SidebarProjectTree {
-  const seen = new Set(projectMembership(node, ownerOf))
+  const seen = new Set<string>()
 
   const fresh = rows.filter(session => {
     const key = sessionIdentityKey(ownerOf(session), session)
@@ -81,19 +58,7 @@ function addToNode(
     lastActive: Math.max(node.lastActive ?? 0, ...fresh.map(sessionRecency)),
     previewSessions: [...(node.previewSessions ?? []), ...fresh],
     sessionCount: node.sessionCount + fresh.length,
-    sessionIds: [...known, ...fresh.map(session => session.id)],
-    ...(node.sessionMembership
-      ? {
-          sessionMembership: [
-            ...node.sessionMembership,
-            ...fresh.map(session => ({
-              id: session.id,
-              profile: profileOf(session),
-              connection_id: ownerOf(session)
-            }))
-          ]
-        }
-      : {})
+    sessionIds: [...known, ...fresh.map(session => session.id)]
   }
 }
 
@@ -131,14 +96,14 @@ function gatewayProjectNode(connectionId: string, path: string, rows: SessionInf
  * The project tree is served by ONE backend (the window's gateway), so it only knows that gateway's
  * rows. Rows another gateway owns (All profiles across gateways) would otherwise match no project and
  * vanish from Project grouping. File them the way that backend files its own: a folder-less row goes
- * to Home, a row with a folder to a project for that folder on its gateway. Same-named projects keep
- * the bare name: the overview presents them as one group (`presentation-groups.ts`).
+ * to Home, a row with a folder to a project for that folder on its gateway. A project name two
+ * sources share gets the gateway in its label.
  */
 export function withGatewayProjectRows(
   tree: SidebarProjectTree[],
   live: SessionInfo[],
   foreignOwner: (session: SessionInfo) => null | string,
-  _gatewayLabel?: (connectionId: string) => string
+  gatewayLabel: (connectionId: string) => string
 ): SidebarProjectTree[] {
   const home: SessionInfo[] = []
   const byFolder = new Map<string, { connectionId: string; path: string; rows: SessionInfo[] }>()
@@ -188,44 +153,26 @@ export function withGatewayProjectRows(
         ]
   }
 
-  // Merged nodes may retain authoritative rows but no usable folder path.
-  const claimed = new Set(tree.flatMap(node => projectMembership(node, ownerOf)))
+  const added = [...byFolder.values()].map(({ connectionId, path, rows }) =>
+    gatewayProjectNode(connectionId, path, rows)
+  )
 
-  for (const { connectionId, path, rows } of byFolder.values()) {
-    const existing = next.find(node => {
-      const owner = node.connectionId ?? node.remoteProject?.connectionId
+  const labelCount = new Map<string, number>()
 
-      return (
-        owner === connectionId &&
-        (node.path === path ||
-          node.repos.some(repo => repo.path === path) ||
-          projectRows(node).some(session => rowAnchor(session) === path))
-      )
-    })
-
-    if (existing) {
-      next = next.map(node =>
-        node === existing
-          ? addToNode(
-              node,
-              rows.filter(session => !claimed.has(sessionIdentityKey(connectionId, session))),
-              ownerOf
-            )
-          : node
-      )
-
-      continue
-    }
-
-    const fresh = rows.filter(session => !claimed.has(sessionIdentityKey(connectionId, session)))
-    const unique = [...new Map(fresh.map(session => [sessionIdentityKey(connectionId, session), session])).values()]
-
-    if (unique.length) {
-      next = [...next, gatewayProjectNode(connectionId, path, unique)]
+  for (const node of [...next, ...added]) {
+    if (!node.isNoProject) {
+      labelCount.set(node.label, (labelCount.get(node.label) ?? 0) + 1)
     }
   }
 
-  return next
+  return [
+    ...next,
+    ...added.map(node =>
+      (labelCount.get(node.label) ?? 0) > 1
+        ? { ...node, label: `${node.label} · ${gatewayLabel(node.connectionId!)}` }
+        : node
+    )
+  ]
 }
 
 /** The route a new chat in `project` is created on: the owning gateway profile of a project that

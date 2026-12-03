@@ -7,8 +7,6 @@ import re
 
 from .method_ctx import bind_module
 from agent.prompt_builder import STEER_DISPLAY_KIND
-# [daveey] The note's producer owns the prefix; update_pause loads only the stdlib, so this import is cheap.
-from tui_gateway.update_pause import PAUSE_REPLAY_NOTE_PREFIX as _PAUSE_REPLAY_NOTE_PREFIX
 
 # Discord routing note (gateway/run_inbound.py::discord_triggering_note) persisted as user
 # ``content`` by gateways before the authored-text fix; presentation-only heal for those rows.
@@ -194,7 +192,7 @@ def _user_image_display_text(content: Any) -> str | None:
     if len(image_parts) != len(paths) or len(content) not in (1 + len(paths), 2 + len(paths)):
         return None
     if len(content) > 1 + len(paths):
-        from agent.memory_context import sanitize_context
+        from session_rules.turns import sanitize_context
         memory = content[-1]
         if not isinstance(memory, dict) or memory.get("type") != "text" or not isinstance(memory.get("text"), str) or sanitize_context(memory["text"]).strip():
             return None
@@ -261,8 +259,6 @@ def _expand_skill_invocation_for_replay(text: str, task_id: str) -> str:
 # Opening of the crash-recovery note synthesized by _auto_continue_note; matched (not just built) for
 # rows persisted before display typing existed and for the messaging gateway's twin note.
 _AUTO_CONTINUE_NOTE_PREFIX = "[System note: Your previous turn was interrupted mid-run"
-# [daveey] A paused request continued after later turns ran over it, or forwarded to the gateway that owns the chat
-# (which persists it untyped): update_pause.PAUSE_REPLAY_NOTE_PREFIX, imported at the top (one definition).
 
 
 def _legacy_display_kind(role: str, text: str) -> str | None:
@@ -273,8 +269,7 @@ def _legacy_display_kind(role: str, text: str) -> str | None:
 
     if failed_turn := untyped_failed_turn_display_kind(role, text):
         return failed_turn
-    return ("auto_continue" if role == "user" and text.lstrip().startswith(
-        (_AUTO_CONTINUE_NOTE_PREFIX, _PAUSE_REPLAY_NOTE_PREFIX)) else None)
+    return "auto_continue" if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX) else None
 
 
 _HISTORY_ASSISTANT_DETAIL_KEYS = (
@@ -303,7 +298,7 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
-    from agent.message_metadata import withheld_prompt_text
+    from session_rules.turns import withheld_prompt_text
 
     messages = []
     tool_call_args = {}
@@ -342,9 +337,9 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
             labels = _bridged_tool_labels(name, args)
             messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit cards need the original result; other tool outputs
-                             # remain omitted from this compact display projection.
-                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage"} else {}),
+                             # Edit cards and settled clarify cards need the original result; other
+                             # tool outputs remain omitted from this compact display projection.
+                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage", "clarify"} else {}),
                              **{key: m[key] for key in ("tool_call_id", "timestamp", "display_metadata")
                                 if m.get(key) is not None},
                              **({"args": args} if args else {}), **({"labels": labels} if labels else {})})
@@ -443,9 +438,6 @@ def _record_inflight_correction(session: dict, text: Any) -> None:
 
 
 def _clear_inflight_turn(session: dict) -> None:
-    from tui_gateway.turn_admission import settle
-    if not settle(session):
-        return
     session["inflight_turn"] = None
     # A turn that never reached the agent (cancelled/refused before ready) leaves its submit-time row
     # as the durable record of the send; a later turn must not adopt it as its own input.
@@ -456,9 +448,6 @@ def _fail_inflight_turn(session: dict, error: Any, error_surface: Optional[dict]
     """Mark the in-flight turn terminal-error but keep it replayable: a failure's terminal frame can be lost on
     WS disconnect and the turn may never have been committed, so the snapshot lets ``session.resume`` replay
     prompt, partial text and error. Lives until the next turn starts or the session closes. Caller holds history_lock."""
-    from tui_gateway.turn_admission import settle
-    if not settle(session):
-        return
     message = str(error) if not isinstance(error, BaseException) else (str(error) or type(error).__name__)
     now = time.time()
     turn = session.get("inflight_turn")
@@ -477,63 +466,6 @@ def _fail_inflight_turn(session: dict, error: Any, error_surface: Optional[dict]
     # The turn is over (build failed, agent missing, prologue raised): the submit-time row stays as the
     # durable record of the send, but a later turn must not adopt it as its own input.
     session.pop("_submit_user_row", None)
-
-
-# A durable user message with no reply and no turn running: prompt.submit accepted and saved it, then the
-# turn ended before the agent ran (build failure, a cancel, a backend death the crash marker did not cover)
-# and the frame saying so went to a socket that was gone. Projected on resume as a retained failed turn so the
-# composer shows it as not sent with the error card's Retry, instead of a chat that idles as if it were fine.
-# [daveey]
-_UNANSWERED_TURN_ERROR = "Not sent: this message never reached the assistant. Retry to send it again."
-_UNANSWERED_TURN_SURFACE = {"layer": "runtime", "code": "turn_not_started", "retryable": True}
-
-
-def _unanswered_tail_text(row: dict | None) -> str:
-    """Display text of ``row`` when it is a plain user message (the newest transcript row), else ``""``."""
-    if not isinstance(row, dict) or row.get("role") != "user" or row.get("display_kind"):
-        return ""
-    return _content_display_text(row.get("content")).strip()
-
-
-def _unanswered_turn_inflight(session: dict, history: list | None = None, db=None) -> dict | None:
-    """The retained-failure ``inflight`` snapshot for an unanswered newest user row, or None.
-
-    ``history`` is the transcript the caller already holds (live record / cold restore); without one, the
-    newest durable row is read from ``db`` (deferred resume, whose transcript is still hydrating). Never
-    fires while a turn could still answer: this record is running, holds an in-flight or queued turn, is a
-    lazy watch window, or any live process holds the session's turn lease (a sibling backend mid-turn).
-    Fails closed to None."""
-    with session["history_lock"]:
-        if (session.get("running") or session.get("inflight_turn") or session.get("queued_prompt")
-                or session.get("queued_prompts") or session.get("lazy")):
-            return None
-    key = str(session.get("session_key") or "")
-    try:
-        if history:
-            tail = next((m for m in reversed(history) if isinstance(m, dict)
-                         and m.get("role") not in ("session_meta", "system")), None)
-        elif db is not None and callable(getattr(db, "latest_conversation_tail", None)):
-            tail = db.latest_conversation_tail(key)
-        else:
-            return None
-        text = _unanswered_tail_text(tail)
-        if not text:
-            return None
-        if key and db is not None and callable(lease_owner := getattr(db, "session_turn_lease_owner", None)):
-            if lease_owner(key):
-                return None
-        from tui_gateway.turn_marker import read_turn_marker
-        if key and read_turn_marker(_session_home(session), key) is not None:
-            return None  # a crash marker: auto-continue (or its live writer) owns this turn
-    except Exception:
-        logger.debug("unanswered-turn check failed for %s", key, exc_info=True)
-        return None
-    if session.get("_unanswered_logged") != text:  # once per message: reattaches repaint often
-        logger.info("session %s: newest user message has no reply and no turn is running; shown as not sent",
-                    key)
-    session["_unanswered_logged"] = text
-    return {"assistant": "", "user": text, "streaming": False, "error": _UNANSWERED_TURN_ERROR,
-            "status": "error", "recoverable": True, "error_surface": dict(_UNANSWERED_TURN_SURFACE)}
 
 
 _TURN_FAILURE_DETAIL_LIMIT = 240

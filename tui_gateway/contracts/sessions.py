@@ -5,59 +5,13 @@ listing/browsing stored rows, spawn-tree snapshots, event replay and the statele
 
 from __future__ import annotations
 
-from typing import Literal
-
 from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
-from .common import (OpenModel, PendingApproval, ProfileParams, QueuedReason, SessionLiveInfo, SessionParams,
-                     TranscriptMessage, UndoRollbackHint, Usage)
+from .common import (OpenModel, PendingApproval, ProfileParams, SessionLiveInfo, SessionParams, TranscriptMessage,
+                     UndoRollbackHint, Usage)
 from .connectors_operation import ConnectionRequestPayload
 from .registry import method
-
-
-# ── durable plugin-authorized starts ─────────────────────────────────────────
-
-
-class SessionStartRequestParams(Params):
-    profile: str = Field(min_length=1, max_length=256)
-    namespace: str = Field(min_length=1, max_length=256)
-    start_request_id: str = Field(min_length=1, max_length=256)
-
-
-class FirstTurnState(WireEnum):
-    queued = "queued"
-    running = "running"
-    completed = "completed"
-    failed = "failed"
-    cancelled = "cancelled"
-
-
-class StartReconciliation(WireEnum):
-    queued = "queued"
-    running = "running"
-    completed = "completed"
-    failed = "failed"
-    cancelled = "cancelled"
-    unknown_outcome = "unknown_outcome"
-
-
-class SessionStartRequestResult(Result):
-    gateway_id: str
-    profile: str
-    stored_session_id: str
-    resolved_session_id: str
-    first_turn_id: str
-    first_turn_state: FirstTurnState
-    exists: bool
-    archived: bool
-    active_turn: bool
-    reconciliation: StartReconciliation
-    metadata: dict[str, str] = Field(default_factory=dict)
-    toolsets: list[str] = Field(default_factory=list)
-
-
-method("session.start_request", params=SessionStartRequestParams, result=SessionStartRequestResult)
 
 
 # ── shared live-session snapshot ──────────────────────────────────────────────────────────────
@@ -72,25 +26,11 @@ class OpenRequestEntry(Result):
     params: dict[str, JsonValue]
 
 
-class SegmentStamp(Result):
-    """``gateway.session_events.SessionEvents.live_span``: where an ``InflightTurn.assistant`` snapshot sits in
-    the turn's stamped reply (``tui_gateway/stream_segments.py``); offsets count UTF-16 code units."""
-
-    turn_id: str
-    segment: int
-    offset: int
-    end: int
-
-
 class InflightTurn(Result):
     """``session_auto_continue._inflight_snapshot``: the live (or retained failed) turn a reconnecting
     client rebuilds its bubbles from."""
 
     assistant: str = ""
-    # Canonical producers snapshot only the current segment; legacy producers omit this discriminator.
-    segment_only: Literal[True] | None = None
-    # The snapshot's span in the stamped stream: a client merges it with deltas it already received by offset.
-    segment_stamp: SegmentStamp | None = None
     streaming: bool = False
     user: str = ""
     display_kind: str | None = None
@@ -104,11 +44,7 @@ class InflightTurn(Result):
 
 
 class QueuedPrompt(Result):
-    """The queued next-turn prompt; the reason fields mirror the ``prompt.submit`` reply that queued it."""
-
     user: str
-    queued_reason: QueuedReason | None = None
-    queued_started_at: float | None = None
 
 
 class TodoState(Result):
@@ -385,23 +321,6 @@ method("session.title", params=SessionTitleParams, result=SessionTitleResult,
        doc="Read or set a live session's title; a title set before the row exists is queued.")
 
 
-class SessionTitleSuggestParams(Params):
-    """``session_key`` (stored) or ``session_id`` (live runtime id first, else stored id / key)."""
-
-    session_id: str | None = None
-    session_key: str | None = None
-    profile: str | None = None
-
-
-class SessionTitleSuggestResult(Result):
-    session_key: str
-    title: str | None = None  # None: nothing could be suggested
-
-
-method("session.title.suggest", params=SessionTitleSuggestParams, result=SessionTitleSuggestResult,
-       doc="Suggest a short (2-4 lowercase words) name from the transcript; read-only (Desktop rename pre-fill).")
-
-
 class SessionSetHiddenParams(Params):
     """``session_id`` is a live runtime id first, else a stored id / key / title."""
 
@@ -590,6 +509,8 @@ class SessionUsageParams(SessionParams):
 class SessionUsageResult(Usage):
     credits_lines: list[str] | None = None
     credits_usage_window: bool | None = None
+    # The route is Nous inference: the /billing topup CTA applies (the balance shows whenever Nous is signed in).
+    nous_route: bool | None = None
 
 
 method("session.usage", params=SessionUsageParams, result=SessionUsageResult,
@@ -618,6 +539,28 @@ class ContextFileSource(Result):
     status: str
 
 
+class PromptCacheWindow(Result):
+    """``agent.prompt_cache_clock.cache_window``: until when the session's cached prompt prefix is warm.
+    ``guaranteed_until``: the whole prefix is warm before it (a documented minimum or a proven tier);
+    ``estimated_until``: certainly gone after it; between the two it may still be warm. ``coverage``
+    maps each cached tier to its deadline. ``confidence`` is ``proven`` | ``declared`` | ``assumed`` |
+    ``unknown``; times are epoch seconds."""
+
+    guaranteed_until: float | None
+    estimated_until: float | None
+    tier: str | None
+    confidence: str
+    reason: str
+    refreshed_at: float | None = None
+    coverage: dict[str, float] = {}
+    #: Keep-alives missed on this route (two real misses in a row): nothing is warmed again this session.
+    warming_off: bool = False
+    #: ``cache_ttl: auto`` on a person's chat still on 5m: it moves to 1h at its first pause over 5 minutes.
+    tier_pending: bool = False
+    #: A rule learned from this route's own usage (``no-cache`` | ``write-on-hit`` | ``short-lived``).
+    learned: str | None = None
+
+
 class SessionContextBreakdownResult(Result):
     """``agent.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds)
     plus the per-file context manifest (empty until the agent exists)."""
@@ -631,6 +574,7 @@ class SessionContextBreakdownResult(Result):
     context_source: str
     model: str
     context_files: list[ContextFileSource] = []
+    prompt_cache: PromptCacheWindow | None = None
 
 
 method("session.context_breakdown", params=SessionContextBreakdownParams, result=SessionContextBreakdownResult,
@@ -687,9 +631,9 @@ method("session.compress", params=SessionCompressParams, result=SessionCompressR
 
 class SessionInterruptParams(SessionParams):
     expected_hosted_task_id: str | None = None  # only interrupt if this hosted task is the running one
-    # [daveey] the client gesture that sent the Stop (stop_button, esc, tile, slash, delete, plugin:<id>); logged
-    # and kept in the turn_stopped notice. Free-form: an unknown value is accepted.
-    origin: str | None = None
+    #: The caller pauses the turn and continues it itself (a hidden ``prompt.submit``): its ``message.complete``
+    #: says ``paused``. A plain interrupt (the user's Stop) for the same turn wins.
+    resume: bool | None = None
 
 
 class InterruptStatus(WireEnum):
@@ -701,34 +645,10 @@ class SessionInterruptResult(Result):
     status: InterruptStatus
     interrupted: bool | None = None
     turn_isolation: bool | None = None
-    # [daveey] The Stop took the chat over from this host's gateway, ending the turn Hermes started there.
-    background_turn: bool | None = None
 
 
 method("session.interrupt", params=SessionInterruptParams, result=SessionInterruptResult,
        doc="Stop the running turn (and streaming TTS); retires the crash-recovery marker.")
-
-
-class TakeOverStatus(WireEnum):
-    taken_over = "taken_over"
-    already_owner = "already_owner"
-
-
-class SessionPreviousOwner(Result):
-    surface: str
-    pid: int | None = None
-    started_at: float | None = None
-
-
-class SessionTakeOverResult(Result):
-    status: TakeOverStatus
-    previous_owner: SessionPreviousOwner | None = None
-    acknowledged: bool
-
-
-method("session.take_over", params=SessionParams, result=SessionTakeOverResult,
-       doc="Move this chat's active-session lease here from another Hermes window/process; the old owner "
-           "stops its turn and acknowledges (``acknowledged`` false when it did not within the timeout).")
 
 
 class CorrectionStatus(WireEnum):

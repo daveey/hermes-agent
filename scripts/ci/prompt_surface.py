@@ -13,7 +13,6 @@ both through the production code into ``tests/fixtures/prompt_surface/``, which 
 * a repository ruleset requires a hermes-agent-core approval for that directory.
 
     python scripts/ci/prompt_surface.py render            # regenerate the committed snapshot
-    python scripts/ci/prompt_surface.py check             # exit 1 when the committed snapshot is stale
     python scripts/ci/prompt_surface.py diff BASE HEAD --output FILE   # Markdown summary
 
 ``render`` runs in a throwaway ``HERMES_HOME`` (stock config, bundled skills synced) with the clock,
@@ -28,6 +27,7 @@ import difflib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -80,13 +80,12 @@ def _pin_environment() -> None:
     socket.socket.connect = refuse  # type: ignore[method-assign]
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
-    # Modules that pick their implementation from sys.platform at import load here, under the
-    # host's real platform, before the override: on macOS sysconfig (zoneinfo's first call) would
-    # look up `_sysconfigdata__linux_darwin` and psutil would load its Linux extension.
-    import sysconfig
-    import zoneinfo
-    sysconfig.get_config_vars()
+    # Third-party packages pick a native backend at import time from ``sys.platform``
+    # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
     import psutil
+    import sysconfig
+
+    sysconfig.get_config_vars()  # initialize Darwin/host sysconfig before spoofing sys.platform
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -98,25 +97,18 @@ def _pin_environment() -> None:
     from agent import skill_utils
     skill_utils._ENV_DETECT_CACHE.update({"docker": False, "s6": False})
     # The toolchain probe line reports the host's python/node/pip; it is environment, not code.
-    from tools import env_probe
+    from agent import environment_probe as env_probe
     env_probe.get_environment_probe_line = lambda **_k: ""  # type: ignore[assignment]
-    _bound_workspace_discovery()
-
-
-def _bound_workspace_discovery() -> None:
-    """Workspace discovery must stop at the throwaway home. It walks up from the cwd looking for a
-    ``.git`` or a project marker (AGENTS.md, Makefile...), and a caller whose TMPDIR sits under a
-    real directory with one (hub: ``~/.hermes/cache/scratch`` under ``~/AGENTS.md``) would otherwise
-    render its own checkout's workspace into the snapshot."""
+    # Workspace detection walks up from the cwd; the throwaway home sits under the host's temp
+    # dir, whose ancestors (on Windows the real user profile, which may hold a package.json or
+    # a git repo) are the host's, not the code's. Only roots inside the throwaway home count.
     from agent import coding_context
     home = Path(os.environ["HOME"]).resolve()
-    git_root, marker_root = coding_context._git_root, coding_context._marker_root
-
-    def inside(path: Path | None) -> Path | None:
-        return path if path is not None and (path == home or home in path.parents) else None
-
-    coding_context._git_root = lambda cwd: inside(git_root(cwd))  # type: ignore[assignment]
-    coding_context._marker_root = lambda cwd: inside(marker_root(cwd))  # type: ignore[assignment]
+    for name in ("_marker_root", "_git_root"):
+        def inside_home(cwd, _find=getattr(coding_context, name)):
+            root = _find(cwd)
+            return root if root is not None and root.is_relative_to(home) else None
+        setattr(coding_context, name, inside_home)
 
 
 class _ImportFailures(logging.Handler):
@@ -138,7 +130,20 @@ def _scrub(text: str, home: Path) -> str:
         f"{_platform.system()} ({_platform.release()})": "<HOST_OS>",
     }.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(raw, token)
-    return text
+    # A scrubbed path's tail uses the host separator; render it POSIX so every host matches.
+    return re.sub(r"<(?:HERMES_HOME|HOME)>[^\s\"'`]*", lambda m: m.group(0).replace("\\", "/"), text)
+
+
+def _scrub_obj(obj, home: Path):
+    """``_scrub`` every string in a JSON value (a path inside ``json.dumps`` output has its
+    Windows backslashes escaped, so scrubbing the serialized text would miss it)."""
+    if isinstance(obj, str):
+        return _scrub(obj, home)
+    if isinstance(obj, list):
+        return [_scrub_obj(v, home) for v in obj]
+    if isinstance(obj, dict):
+        return {_scrub_obj(k, home): _scrub_obj(v, home) for k, v in obj.items()}
+    return obj
 
 
 def _enabled_toolsets(platform: str) -> list[str]:
@@ -146,7 +151,7 @@ def _enabled_toolsets(platform: str) -> list[str]:
         from tui_gateway.server import _load_enabled_toolsets
         return list(_load_enabled_toolsets(platform) or [])
     from hermes_cli.config import load_config
-    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import _get_platform_tools
     return sorted(_get_platform_tools(load_config(), platform))
 
 
@@ -166,7 +171,7 @@ def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[
         session_id=SESSION_ID, enabled_toolsets=_enabled_toolsets(platform),
     )
     tiers = {tier: _scrub(text, home) for tier, text in build_system_prompt_parts(agent).items()}
-    tools = json.loads(_scrub(json.dumps(agent.tools), home))
+    tools = _scrub_obj(json.loads(json.dumps(agent.tools)), home)
     return tiers, {t["function"]["name"]: t["function"] for t in tools}
 
 
@@ -201,7 +206,7 @@ def _write_snapshot(out: Path, prompts: dict[str, dict[str, str]], tools_by_surf
     manifest: dict[str, dict] = {}
     for surface, tiers in prompts.items():
         text = "\n\n".join(f"===== {tier} =====\n{tiers[tier]}" for tier in ("stable", "context", "volatile"))
-        (out / "prompts" / f"{surface}.txt").write_text(text + "\n", encoding="utf-8")
+        (out / "prompts" / f"{surface}.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
         tools = tools_by_surface[surface]
         manifest[surface] = {
             "prompt_tokens": {tier: len(tiers[tier]) // CHARS_PER_TOKEN for tier in tiers},
@@ -212,30 +217,27 @@ def _write_snapshot(out: Path, prompts: dict[str, dict[str, str]], tools_by_surf
         variants = {s: json.dumps(t[name], indent=2, sort_keys=True, ensure_ascii=False) + "\n"
                     for s, t in tools_by_surface.items() if name in t}
         common = Counter(variants.values()).most_common(1)[0][0]
-        (out / "tools" / f"{name}.json").write_text(common, encoding="utf-8")
+        (out / "tools" / f"{name}.json").write_text(common, encoding="utf-8", newline="\n")
         for surface, text in variants.items():
             if text != common:
-                (out / "tools" / f"{name}.{surface}.json").write_text(text, encoding="utf-8")
-    (out / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                (out / "tools" / f"{name}.{surface}.json").write_text(text, encoding="utf-8", newline="\n")
+    (out / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
 def render(out: Path) -> int:
     """Render into *out* from a fresh child process and home, so nothing from the caller's
     environment, config or imported modules reaches the bytes."""
     with tempfile.TemporaryDirectory(prefix="prompt-surface-") as tmp:
-        # Resolved: macOS's /var/folders is a symlink to /private/var/folders, and the child
-        # scrubs the resolved HOME out of text that would otherwise carry the unresolved one.
-        tmp = str(Path(tmp).resolve())
+        tmp = str(Path(tmp).resolve())  # the child scrubs the resolved home; macOS temp dirs sit behind a symlink
         home = Path(tmp) / "home"
         home.mkdir()
         staging = Path(tmp) / "out"
         env = {
             "PATH": os.environ.get("PATH", ""), "HOME": str(home), "HERMES_HOME": str(home / ".hermes"),
-            "TZ": "UTC", "LANG": "C.UTF-8", "PYTHONHASHSEED": "0",
-            # ROOT first; the caller's entries after it, because pm-managed installs (the Macs)
-            # carry the dependencies' site-packages on PYTHONPATH rather than in a venv.
-            "PYTHONPATH": os.pathsep.join([str(ROOT), *filter(None, [os.environ.get("PYTHONPATH")])]),
+            "TZ": "UTC", "LANG": "C.UTF-8", "PYTHONHASHSEED": "0", "PYTHONPATH": str(ROOT),
             "TMPDIR": tmp, "PYTHONDONTWRITEBYTECODE": "1",
+            # Windows resolves ``Path.home()`` from USERPROFILE, never HOME.
+            "USERPROFILE": str(home),
         }
         for key in ("HERMES_RUNTIME_DIR", "SYSTEMROOT"):
             if os.environ.get(key):
@@ -251,39 +253,6 @@ def render(out: Path) -> int:
             shutil.rmtree(out)
         shutil.copytree(staging, out)
     print(f"rendered {len(SURFACES)} surfaces into {out}")
-    return 0
-
-
-def tree_differences(committed: Path, rendered: Path) -> list[str]:
-    """Paths that differ between two snapshot trees, byte for byte."""
-    out: list[str] = []
-    names = {p.relative_to(d).as_posix() for d in (committed, rendered) for p in d.rglob("*") if p.is_file()}
-    for name in sorted(names):
-        left, right = committed / name, rendered / name
-        if not left.exists():
-            out.append(f"not committed: {name}")
-        elif not right.exists():
-            out.append(f"only in committed: {name}")
-        elif left.read_bytes() != right.read_bytes():
-            out.append(f"stale: {name}")
-    return out
-
-
-REGENERATE = "scripts/run-in-hermes-env python scripts/ci/prompt_surface.py render"
-
-
-def check(snapshot: Path = SNAPSHOT) -> int:
-    """Exit 1 (naming the stale files) when *snapshot* is not what this checkout renders."""
-    with tempfile.TemporaryDirectory(prefix="prompt-surface-check-") as tmp:
-        rendered = Path(tmp) / "prompt_surface"
-        if (code := render(rendered)) != 0:
-            return code
-        differences = tree_differences(snapshot, rendered)
-    if differences:
-        print("prompt surface is stale: the system prompt or tool schemas changed without the snapshot.\n"
-              f"Regenerate and commit it:\n    {REGENERATE}\n" + "\n".join(differences[:20]))
-        return 1
-    print("prompt surface: snapshot is current")
     return 0
 
 
@@ -395,7 +364,6 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("render", help="regenerate the committed snapshot (default) or --out DIR")
     r.add_argument("--out", type=Path, default=SNAPSHOT)
-    sub.add_parser("check", help="fail when the committed snapshot is stale")
     d = sub.add_parser("diff", help="Markdown summary of two snapshot directories")
     d.add_argument("base", type=Path)
     d.add_argument("head", type=Path)
@@ -405,8 +373,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "render":
         return render(args.out.resolve())
-    if args.cmd == "check":
-        return check()
     if args.cmd == "_child":
         return _render_child(args.out)
     text = summarize(args.base, args.head)

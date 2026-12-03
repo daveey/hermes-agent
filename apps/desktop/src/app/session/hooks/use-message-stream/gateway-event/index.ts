@@ -14,19 +14,20 @@ import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { replayPendingApproval } from '@/store/prompts'
 import { setSessionProviderWait } from '@/store/provider-wait'
 import { isSessionGone } from '@/store/session-gone-latch'
-import { disproveNoReplyNotice, noteSessionEvent } from '@/store/session-states'
+import { noteSessionEvent } from '@/store/session-states'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
 
-import { handleAdmittedMessageEvent } from './admitted-message'
 import { handleDeferredPickEvent } from './deferred-pick'
 import { handleDesktopBridgeEvent } from './desktop-bridge'
 import { handleFreeTierEvent } from './free-tier'
 import { handleInputRequestEvent } from './input-requests'
+import { recordStreamedItems } from './library-items'
 import { handleLifecycleEvent } from './lifecycle'
 import { handleMessageStreamEvent } from './message-stream'
 import { handleOnboardingEvent } from './onboarding'
+import { handlePluginCardEvent } from './plugin-card'
 import { handleControlEvent } from './session-control'
-import { handleSessionInfoEvent } from './session-info'
+import { handleSessionInfoEvent, handleSessionUpdatedEvent } from './session-info'
 import { handleStatusEvent } from './status'
 import { handleToolEvent, handleToolProgressEvent, retireTurnToolProgress } from './tools'
 import type { GatewayEventContext, GatewayEventDeps, GatewayEventHandler } from './types'
@@ -53,26 +54,6 @@ const DRAFT_SUPERSEDING_EVENT_TYPES = new Set([
   'tool.complete',
   'tool.start'
 ])
-
-// The turn producing NEW output: any of these after a "turn ended without a
-// reply" stamp proves that stamp wrong (store/session-states disproveNoReplyNotice).
-// Closing frames (message.complete, tool.complete) are left out: a late or
-// replayed one says nothing about a turn that really ended without a reply.
-const TURN_OUTPUT_EVENT_TYPES = new Set([
-  'message.delta',
-  'message.interim',
-  'message.start',
-  'reasoning.delta',
-  'thinking.delta',
-  'tool.generating',
-  'tool.start'
-])
-
-function disproveNoticeOnOutput(sessionId: string, eventType: string) {
-  if (TURN_OUTPUT_EVENT_TYPES.has(eventType)) {
-    disproveNoReplyNotice(sessionId)
-  }
-}
 
 const COMPACTION_RESUME_EVENT_TYPES = new Set([
   'message.delta',
@@ -110,13 +91,14 @@ const HANDLERS: GatewayEventHandler[] = [
   handleOnboardingEvent,
   handleSessionInfoEvent,
   handleDeferredPickEvent,
+  handleSessionUpdatedEvent,
   handleControlEvent,
-  handleAdmittedMessageEvent,
   handleMessageStreamEvent,
   handleToolProgressEvent,
   handleToolEvent,
   handleInputRequestEvent,
   handleDesktopBridgeEvent,
+  handlePluginCardEvent,
   handleStatusEvent
 ]
 
@@ -333,10 +315,9 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // state — proves this session is still producing. Silence after the
         // last one force-settles a dead turn, partial payload included.
         if (sessionId) {
-          disproveNoticeOnOutput(sessionId, event.type)
-
           noteSessionEvent(sessionId)
           retireTurnToolProgress(event.type, sessionId)
+          recordStreamedItems(ctx)
         }
       }
     },

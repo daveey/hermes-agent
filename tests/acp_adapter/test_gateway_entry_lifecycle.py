@@ -1,9 +1,8 @@
 """The ACP transport owns neither MCP discovery nor a surviving client socket."""
 import asyncio
 
-import pytest
-pytest.importorskip("acp", reason="optional 'acp' extra not installed")
 import acp
+import pytest
 
 from acp_adapter import entry
 from acp_adapter.gateway_server import GatewayACPAgent

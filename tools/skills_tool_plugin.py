@@ -3,9 +3,7 @@ file-serving helpers shared with the local-skill path. Helpers tests patch on th
 (``_is_skill_disabled``, ``_parse_frontmatter``, ``skill_matches_platform``) resolve lazily."""
 
 import json
-import os
 import logging
-import re
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, List
@@ -44,68 +42,12 @@ def _truncate_description(description: str) -> str:
     return description[: MAX_DESCRIPTION_LENGTH - 3] + "..."
 
 
-_FRONTMATTER_CACHE: dict = {}
-_FRONTMATTER_CACHE_MAX = 4096
-
-
 def _safe_frontmatter(path: Path | None = None, *, content: str | None = None) -> dict[str, Any]:
     """Frontmatter of *path* (or of *content*), ``{}`` on any read/parse failure.
-    Parses via ``tools.skills_tool._parse_frontmatter``; replacing that callable invalidates cached entries.
-
-    Path parses are memoized per process, keyed on the file's identity and stat
-    (path, dev, ino, size, mtime_ns, ctime_ns) plus the parser in use, so a catalog scan that
-    resolves many skills parses each unchanged SKILL.md once; any edit, replace or deletion
-    changes the key (or the stat fails) and re-parses. Callers get a private deep copy."""
-    import copy
+    Parses via ``tools.skills_tool._parse_frontmatter`` so test patches are honored."""
     from tools import skills_tool as _st
-    parser = _st._parse_frontmatter
-
-    def _ident(p) -> tuple:
-        s = Path(p).stat()
-        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-
-    key = before = text = None
-    persisted_home = None
-    if content is None and path is not None:
-        with suppress(Exception):
-            before = _ident(path)
-            hit = _FRONTMATTER_CACHE.get((str(path), *before))
-            if hit is not None and hit[0] is parser:  # entry holds the parser, so no id() reuse
-                return copy.deepcopy(hit[1])
-        # [daveey] Cross-process tier (tools.skill_frontmatter_index): same identity rule, parses
-        # made by an earlier process with the same parser code; the stock parser only.
-        with suppress(Exception):
-            from tools import skill_frontmatter_index as _index
-            if before is not None and _index.default_parser_in_use(parser):
-                from hermes_constants import get_hermes_home
-                persisted_home = get_hermes_home()
-                stored = _index.lookup(persisted_home, str(path), before)
-                if stored is not None:
-                    if len(_FRONTMATTER_CACHE) >= _FRONTMATTER_CACHE_MAX:
-                        _FRONTMATTER_CACHE.clear()
-                    _FRONTMATTER_CACHE[(str(path), *before)] = (parser, copy.deepcopy(stored))
-                    return stored
-        with suppress(Exception):
-            # Bind the bytes parsed to the identity they are cached under: fstat the very
-            # descriptor that is read, so a symlink retargeted mid-lookup files the content
-            # under the identity of what was really read (a later lookup of the old target misses).
-            with open(path, encoding="utf-8-sig", errors="replace") as fh:
-                s = os.fstat(fh.fileno())
-                text = fh.read()
-            key = (str(path), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
     with suppress(Exception):
-        if text is None:
-            text = _read_skill_text(path) if content is None else content
-        result = parser(text)[0]
-        if key is not None and isinstance(result, dict):
-            if len(_FRONTMATTER_CACHE) >= _FRONTMATTER_CACHE_MAX:
-                _FRONTMATTER_CACHE.clear()
-            _FRONTMATTER_CACHE[key] = (parser, copy.deepcopy(result))
-            if persisted_home is not None:
-                with suppress(Exception):
-                    from tools import skill_frontmatter_index as _index
-                    _index.store(persisted_home, key[0], key[1:], result)
-        return result
+        return _st._parse_frontmatter(_read_skill_text(path) if content is None else content)[0]
     return {}
 
 
@@ -123,57 +65,6 @@ def _available_skill_files(skill_dir: Path) -> dict[str, list[str]]:
     return {k: groups[k] for k in (*_SUPPORT_DIRS, "other") if k in groups}
 
 
-def _inline_reference(skill_root: Path, file_path: str, label: str, mark_read: bool) -> str | None:
-    """Recover a section citation mistaken for a reference path; never guess a file.
-
-    Only exact heading/leading-bold slugs (optionally qualified with ``for ...``)
-    qualify. Serve the whole source so surrounding rules are not silently omitted.
-    """
-    from tools.path_security import validate_within_dir
-
-    requested = re.fullmatch(r"references/([a-z0-9]+(?:-[a-z0-9]+)+)\.md", file_path)
-    source = skill_root / "SKILL.md"
-    if not requested or validate_within_dir(source, skill_root) or not source.is_file():
-        return None
-    try:
-        content = _read_skill_text(source)
-    except OSError:
-        return None
-    slug = requested[1]
-    matches = []
-    fence = ""
-    frontmatter = content.startswith("---\n")
-    for index, line in enumerate(content.splitlines()):
-        if frontmatter:
-            if index and line.strip() == "---":
-                frontmatter = False
-            continue
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if fence:
-            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + r"{" + str(len(fence)) + r",}\s*", line):
-                fence = ""
-            continue
-        if marker:
-            fence = marker[1]
-            continue
-        heading = re.match(r"^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$", line)
-        bold = re.match(r"^\*\*([^*]+)\*\*(?:[.:]|\s*$)", line)
-        if not (section := heading or bold):
-            continue
-        title = section[1].strip()
-        title_slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-        if title_slug == slug or title_slug.startswith(slug + "-for-"):
-            matches.append(title)
-    if len(matches) != 1:
-        return None
-    if mark_read:
-        _mark_background_review_read(source)
-    return _json({
-        "success": True, "name": label, "file": "SKILL.md", "file_type": ".md",
-        "requested_file": file_path, "inline_section": matches[0], "content": content,
-        "hint": "The requested file does not exist; this section is inline in SKILL.md. Full source returned."})
-
-
 def _serve_skill_file(
     skill_root: Path, file_path: str, label: str, *, hint: str | None = None,
     list_available: bool = False, read_error_prefix: bool = False, mark_read: bool = False) -> str:
@@ -181,7 +72,7 @@ def _serve_skill_file(
     decorates traversal/containment errors; ``list_available`` adds the available-files listing
     on not-found (local); ``read_error_prefix`` wraps non-decode read errors (plugin) instead
     of propagating to the caller's handler."""
-    from tools.path_security import has_traversal_component, validate_within_dir
+    from utils.path_safety import has_traversal_component, validate_within_dir
     extra = {"hint": hint} if hint else {}
     if has_traversal_component(file_path):
         return _fail("Path traversal ('..') is not allowed.", **extra)
@@ -190,8 +81,6 @@ def _serve_skill_file(
         return _fail(path_error, **extra)
     # is_file(), not exists(): a bare directory must take the not-found branch.
     if not target.is_file():
-        if not target.exists() and (recovered := _inline_reference(skill_root, file_path, label, mark_read)):
-            return recovered
         listing = {} if not list_available else {
             "available_files": _available_skill_files(skill_root),
             "hint": "Use one of the available file paths listed above"}
@@ -274,7 +163,7 @@ def _serve_plugin_skill(
 
 
 def _plugin_skill_linked_files(skill_root: Path) -> dict[str, list[str]] | None:
-    from tools.path_security import validate_within_dir
+    from utils.path_safety import validate_within_dir
     linked: dict[str, list[str]] = {}
     for category in _SUPPORT_DIRS:
         files = [

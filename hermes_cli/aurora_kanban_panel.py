@@ -1229,7 +1229,7 @@ def _resolve_gateway_profile() -> tuple[str, str]:
             _log.debug("aurora_kanban: kanban_db_sync gateway lookup unavailable", exc_info=True)
     if not gw:
         try:
-            mail_cfg = Path(os.environ.get("HERMES_MAIL_CONFIG") or Path.home() / ".config" / "hermes-mail" / "config.json")
+            mail_cfg = Path(os.environ.get("HERMES_MAIL_CONFIG") or Path.home() / ".config" / "hermes-mail" / "config.json")  # health: allow HX002 -- explicit hermes-mail config path override from main
             if mail_cfg.is_file():
                 cand = json.loads(mail_cfg.read_text(encoding="utf-8-sig")).get("gateway")
                 if isinstance(cand, str) and cand.strip():
@@ -1692,10 +1692,12 @@ def _annotate_single_row(
 def annotate_kanban_activity_aurora(
     rows: list[dict[str, Any]],
     *,
+    display: bool = True,
     client: AuroraKanbanClient | None = None,
     gateway: str | None = None,
     profile: str | None = None,
 ) -> list[dict[str, Any]]:
+    del display
     """Stamp Aurora-backed ``needs_you``, ``kanban_*``, and ``outcome.status`` on session rows (zero SQLite)."""
     if not rows:
         return rows

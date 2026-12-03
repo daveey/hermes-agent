@@ -15,7 +15,6 @@ lost attempt:
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
 
@@ -26,15 +25,12 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_owner_recovery
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_admission, seed_session
 
 NOW = int(time.time())
 HOST = kb._claimer_id().split(":", 1)[0]
-# Fork: the fork's dead-worker sweep books a worker whose spawn fingerprint names an EARLIER boot as
-# ``host_reboot`` (uncounted; hermes_cli/kanban_host_reboot.py). These cases are crashes on a live
-# host, so the fingerprint names this boot (the upstream literal named a foreign boot id).
-from hermes_cli.kanban_host_reboot import current_boot as _current_boot
-
-FINGERPRINT = f"{_current_boot() or '6a232414-2dbf-40ab-a534-d9b71db05658'}:116|4162240"
+FINGERPRINT = "6a232414-2dbf-40ab-a534-d9b71db05658:116|4162240"
 CLAIM_LAPSED = -1800  # claim_expires_in for a claim that expired half an hour ago
 
 
@@ -56,20 +52,17 @@ def board(tmp_path, monkeypatch):
     kb.init_db()
     conn = kbc.connect()
     ledger = tmp_path / "state.db"
-    with sqlite3.connect(ledger) as store:
-        store.execute(
-            "CREATE TABLE session_admissions "
-            "(target_session_id TEXT, request_id TEXT, status TEXT, outcome TEXT)"
-        )
-    scratch = _Board(conn, ledger)
-    yield scratch
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
+        seed_session(store, "sess-1", "cli")
+        yield _Board(conn, ledger, store)
     conn.close()
 
 
 class _Board:
-    def __init__(self, conn, ledger: Path):
+    def __init__(self, conn, ledger: Path, store):
         self.conn = conn
         self.ledger = ledger
+        self.store = store
 
     # --- seeding ----------------------------------------------------------------------
     def running(
@@ -105,9 +98,7 @@ class _Board:
                        {"db": str(self.ledger), "session_id": "sess-1", "pid": owner_pid or _absent_pid(base=3_950_000),
                         "request_id": request_id}, started + 3)
             if admission:
-                with sqlite3.connect(self.ledger) as store:
-                    store.execute("INSERT INTO session_admissions VALUES ('sess-1', ?, ?, ?)",
-                                  (request_id, admission[0], admission[1]))
+                seed_admission(self.store, "sess-1", request_id, *admission)
         if worker_lost:
             self.event(tid, run_id, "worker_lost",
                        {"reason": worker_lost, "claim_lock": lock, "run_id": run_id,
@@ -164,9 +155,7 @@ def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
     board.conn.commit()
     board.tick()
     row = board.state("t_killed")
-    # Fork: automatic stop paths (the failure-limit breaker included) park the card in agent
-    # ``triage``, not the human ``blocked`` inbox (faa4f93b50a, kanban_block_routing).
-    assert row["status"] == "triage"
+    assert row["status"] == "blocked"
     assert row["consecutive_failures"] == kbd.DEFAULT_FAILURE_LIMIT
     kinds = [r["kind"] for r in board.conn.execute(
         "SELECT kind FROM task_events WHERE task_id = 't_killed' ORDER BY id")]
@@ -178,11 +167,11 @@ def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
     run_id = board.running("t_clean", claim_expires_in=900, heartbeat_age=30,
                            worker_lost="managed_worker_failed")
     # The worker's own exit trailer says rc=0 (the CLI's epilogue after a lost turn).
+    log = kb.worker_log_path("t_clean")
+    log.parent.mkdir(parents=True, exist_ok=True)
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
-    task = kb.get_task(board.conn, 't_clean')
-    assert task is not None
-    with kbd._open_worker_log(task, None) as log:
-        log.write(f"I fixed the protocol violation from the last run.\n{KANBAN_WORKER_EXIT_TRAILER}0\n".encode())
+    log.write_text(f"I fixed the protocol violation from the last run.\n{KANBAN_WORKER_EXIT_TRAILER}0\n",
+                   encoding="utf-8")
     board.tick(failure_limit=2)
     run = board.run(run_id)
     assert run["outcome"] == "crashed"
@@ -203,11 +192,11 @@ def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
 def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
     """The streak's text match reads our own error head, never the worker's quoted output."""
     run_id = board.running("t_quote", claim_expires_in=900, heartbeat_age=30, owner=False)
+    log = kb.worker_log_path("t_quote")
+    log.parent.mkdir(parents=True, exist_ok=True)
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
-    task = kb.get_task(board.conn, 't_quote')
-    assert task is not None
-    with kbd._open_worker_log(task, None) as log:
-        log.write(f"Retrying after the earlier protocol violation.\n{KANBAN_WORKER_EXIT_TRAILER}1\n".encode())
+    log.write_text(f"Retrying after the earlier protocol violation.\n{KANBAN_WORKER_EXIT_TRAILER}1\n",
+                   encoding="utf-8")
     board.tick(failure_limit=5)
     run = board.run(run_id)
     assert run["outcome"] == "crashed" and "protocol violation" in run["error"]

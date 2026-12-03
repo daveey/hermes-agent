@@ -1,28 +1,26 @@
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 
-import { backendReadinessTimeout } from '../../shared/src/backend-readiness-timeout'
-
 import { profileCollectionRoute, profileRouteSuffix } from './profile-routes'
+import { mountFreeEnv } from './relaunch-target'
 import { hiddenWindowsChildOptions, windowsShellCommand } from './windows-child-options'
 
 // `hermes gateway ensure` answers with a protocol verdict (ready, or `starting: deadline`) within
-// its own startup deadline: `--timeout` defaults to 330 s (hermes_cli/subcommands/gateway.py):
-// the adaptive cold-start ceiling (300 s) plus the supervised dashboard barrier (30 s).
-// The client is killed only after that deadline plus interpreter start
+// its own startup deadline: `--timeout` defaults to 60 s (hermes_cli/gateway_runtime.py
+// DEFAULT_ENSURE_TIMEOUT). The client is killed only after that deadline plus interpreter start
 // and verdict output, so a slow-but-valid cold start is never reported as "produced no result".
-const GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS = 330_000
+const GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS = 60_000
 const GATEWAY_ENSURE_CLIENT_GRACE_MS = 15_000
 
 /** Run one bounded `hermes ... gateway <verb>` client (`ensure` by default; `restart` for a stale owner). */
 export function runGatewayEnsure(
   backend, cwd: string, home: string, parentEnv: NodeJS.ProcessEnv = process.env,
-  { timeoutMs = GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS + GATEWAY_ENSURE_CLIENT_GRACE_MS, label = 'hermes gateway ensure' }: { timeoutMs?: number; label?: string } = {}
+  { timeoutMs = GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS + GATEWAY_ENSURE_CLIENT_GRACE_MS, label = 'hermes gateway ensure', execPath = process.execPath }: { timeoutMs?: number; label?: string; execPath?: string } = {}
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     // The gateway this starts outlives a dev session and Desktop reaches it without an Origin
     // (main-process HTTP, Origin-stripped socket dials): it never trusts the dev renderer.
-    const { HERMES_DESKTOP_DEV_SERVER: _devServer, ...env } = { ...parentEnv, HERMES_HOME: home, ...backend.env }
+    const { HERMES_DESKTOP_DEV_SERVER: _devServer, ...env } = mountFreeEnv({ ...parentEnv, HERMES_HOME: home, ...backend.env }, backend.command, execPath)
     // shell: true hands cmd.exe one command line it cuts at the first unquoted space,
     // so an install under `C:\Users\John Doe\...` must arrive quoted (#74064).
     const child = spawn(windowsShellCommand(backend.command, Boolean(backend.shell)), backend.args, hiddenWindowsChildOptions({ cwd, env, shell: backend.shell, stdio: ['ignore', 'pipe', 'pipe'] }))
@@ -104,40 +102,6 @@ export async function runGatewayOwnerRestart(
   const result = await run([...args, '--detach'])
 
   return result.code === 2 && /unrecognized arguments:.*--detach/.test(result.stderr) ? run(args) : result
-}
-
-const GATEWAY_RESTART_FAILURE_TAIL_LINES = 20
-
-function tailLines(text: string, count: number): string[] {
-  return String(text ?? '').split(/\r?\n/).filter(line => line.trim()).slice(-count)
-}
-
-/** The Desktop log line(s) for one `hermes gateway restart` of a stale owner. Success stays one line
- *  (the CLI's last word). A failure keeps the last 20 stdout and last 20 stderr lines SEPARATELY: the
- *  reason sits above a trailing hint on stdout (`✗ Gateway service restart failed.` + fix advice), and
- *  the combined last line dropped it. Desktop restarts a stale owner once (createStaleGatewayRestarter),
- *  so the line says who owes the next attempt. */
-export function formatGatewayRestartLog(ownerProfile: string, result: { code: number; stdout: string; stderr: string }): string {
-  const head = `[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}`
-
-  if (result.code === 0) {
-    const reason = tailLines(`${result.stdout}\n${result.stderr}`, 1)[0]?.trim()
-
-    return reason ? `${head}: ${reason}` : head
-  }
-
-  const section = (name: string, text: string) => {
-    const lines = tailLines(text, GATEWAY_RESTART_FAILURE_TAIL_LINES)
-    const title = `[gateway] restart ${name} (last ${GATEWAY_RESTART_FAILURE_TAIL_LINES} lines):`
-
-    return lines.length ? [title, ...lines.map(line => `  ${line}`)] : [`${title} (empty)`]
-  }
-
-  return [
-    `${head}; Desktop does not retry a stale-owner restart, so hermes-sync owes the restart`,
-    ...section('stdout', result.stdout),
-    ...section('stderr', result.stderr)
-  ].join('\n')
 }
 
 /** One restart per (owner process, stale gateway, client) per Desktop process. An owner a restart cannot move
@@ -282,9 +246,7 @@ export async function ensureLocalGateway(
     const detail = typeof payload.detail === 'string' && payload.detail.trim() ? ` ${payload.detail.trim().split(/\r?\n/)[0]}.` : ''
     const recovery = payload.reason_code === 'update_paused' ? 'restart' : 'status'
 
-    const message = `Gateway ${payload.state || 'inaccessible'} (${payload.reason_code || 'ensure_failed'}).${detail} Use hermes gateway ${recovery} for recovery.`
-
-    throw payload.state === 'starting' && payload.reason_code === 'deadline' ? backendReadinessTimeout(message) : new Error(message)
+    throw new Error(`Gateway ${payload.state || 'inaccessible'} (${payload.reason_code || 'ensure_failed'}).${detail} Use hermes gateway ${recovery} for recovery.`)
   }
 
   const endpoint: GatewayEndpoint = payload.endpoint
@@ -685,64 +647,26 @@ export async function mintLocalGatewayTicket(endpoint: GatewayEndpoint, purpose:
 
   if (groupWritable.length) {return mintGroupWritableHome(endpoint, purpose, groupWritable)}
 
-  const controlSocket = async () => {
-    try { return await resolveControlSocket(controlHome) } catch (error) {
-      // `gateway stop` unlinks both the socket and its pointer: the owner is gone,
-      // which the redial must treat as stale rather than as a raw filesystem error.
-      if (isMissingNodeError(error)) {throw new Error('Gateway ticket control socket missing')}
-      throw error
-    }
+  let socketPath: string
+
+  try { socketPath = await resolveControlSocket(controlHome) } catch (error) {
+    // `gateway stop` unlinks both the socket and its pointer: the owner is gone,
+    // which the redial must treat as stale rather than as a raw filesystem error.
+    if (isMissingNodeError(error)) {throw new Error('Gateway ticket control socket missing')}
+    throw error
   }
 
-  const request = { profile_id: home, instance_id: endpoint.instance_id, purpose, ...ticketScope(purpose) }
-
-  try {
-    return await requestGatewayTicket(await controlSocket(), request, endpoint.instance_id, home)
-  } catch (error) {
-    if (!TRANSIENT_TICKET_FAILURES.has((error as GatewayTicketError)?.code ?? '')) {throw error}
-  }
-
-  // One retry for a listener that was momentarily full or stalled (load spikes on the Mac):
-  // a single stall otherwise fails every caller sharing this mint. A socket that vanished
-  // meanwhile is a stopped owner, reported as missing without a second dial.
-  await new Promise(resolve => setTimeout(resolve, gatewayTicketTiming.retryDelayMs))
-
-  return requestGatewayTicket(await controlSocket(), request, endpoint.instance_id, home)
-}
-
-/** Timing knobs for the control-socket ticket dial; tests shorten them. */
-export const gatewayTicketTiming = { deadlineMs: 5000, retryDelayMs: 300 }
-
-/** Connect failures worth one more dial: a full/stalled listener or a reply that missed the deadline. */
-const TRANSIENT_TICKET_FAILURES = new Set(['ECONNREFUSED', 'EAGAIN', 'deadline'])
-
-export type GatewayTicketError = Error & { code?: string }
-
-/** `Gateway ticket bootstrap failed (<cause>)` with `code` = the errno or 'deadline', so the log
- *  tells a stalled gateway loop from a dead socket. The prefix stays what callers match on. */
-function ticketBootstrapFailure(code: string, detail = code): GatewayTicketError {
-  return Object.assign(new Error(`Gateway ticket bootstrap failed (${detail})`), { code })
-}
-
-function requestGatewayTicket(socketPath: string, params: Record<string, unknown>, instanceId: string, home: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath)
-    const deadlineMs = gatewayTicketTiming.deadlineMs
     let buffer = ''
-
-    const deadline = setTimeout(() => socket.destroy(ticketBootstrapFailure('deadline', `deadline ${deadlineMs}ms`)), deadlineMs)
-
-    socket.on('error', error => {
-      const code = (error as GatewayTicketError).code
-
-      reject(error.message.startsWith('Gateway ticket bootstrap failed') ? error : ticketBootstrapFailure(code || 'unknown', code || error.message || 'unknown'))
-    })
+    const deadline = setTimeout(() => socket.destroy(new Error('Gateway ticket deadline')), 5000)
+    socket.on('error', () => reject(new Error('Gateway ticket bootstrap failed')))
     socket.on('close', () => { clearTimeout(deadline); reject(new Error('Gateway ticket connection closed')) })
-    socket.on('connect', () => socket.write(JSON.stringify({ protocol: 1, id: 1, verb: 'session-ticket', params }) + '\n'))
+    socket.on('connect', () => socket.write(JSON.stringify({ protocol: 1, id: 1, verb: 'session-ticket', params: { profile_id: home, instance_id: endpoint.instance_id, purpose, ...ticketScope(purpose) } }) + '\n'))
     socket.on('data', chunk => {
       buffer += chunk.toString()
 
-      if (buffer.length > 65536) {return socket.destroy(ticketBootstrapFailure('oversized', 'oversized response'))}
+      if (buffer.length > 65536) {return socket.destroy(new Error('Oversized gateway ticket response'))}
 
       if (!buffer.includes('\n')) {return}
 
@@ -750,7 +674,7 @@ function requestGatewayTicket(socketPath: string, params: Record<string, unknown
         const reply = JSON.parse(buffer.split('\n')[0])
         const grant = reply.result
 
-        if (!reply.ok || reply.protocol !== 1 || reply.id !== 1 || grant?.instance_id !== instanceId || grant?.profile_id !== home || typeof grant?.ticket !== 'string') {throw new Error('Invalid gateway ticket')}
+        if (!reply.ok || reply.protocol !== 1 || reply.id !== 1 || grant?.instance_id !== endpoint.instance_id || grant?.profile_id !== home || typeof grant?.ticket !== 'string') {throw new Error('Invalid gateway ticket')}
         resolve(grant.ticket)
       } catch { reject(new Error('Invalid gateway ticket response')) }
 

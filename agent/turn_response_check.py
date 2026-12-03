@@ -13,8 +13,9 @@ import logging
 import time
 from typing import Any, Dict, Optional
 
+from agent.credential_auth_recovery import end_auth_episodes
 from agent.error_classifier import FailoverReason
-from agent.context_usage import mark_turn_context_incomplete, note_request_features
+from agent.prompt_cache_lifecycle import start_prompt_cache_warming
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
@@ -42,7 +43,6 @@ class ResponseCheckVerdict:
     _preflight_compression_blocked: Any
     _last_preflight_pressure: Any
     api_duration: Any
-    conversation_history: Any
     result: Optional[dict[str, Any]] = None
 
 
@@ -98,7 +98,7 @@ def check_api_response(
     max_compression_attempts: Any, length_continue_retries: Any, truncated_response_parts: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
-    _preflight_compression_blocked: Any, _last_preflight_pressure: Any, system_message: Any = None,
+    _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
 ) -> ResponseCheckVerdict:
     """Verify ``response`` in the original order. The retry buffer is NOT cleared on success
     (bytes back != usable content); ``_preflight_compression_blocked``/``_last_preflight_pressure``
@@ -115,7 +115,6 @@ def check_api_response(
             truncated_tool_call_retries=truncated_tool_call_retries,
             _preflight_compression_blocked=_preflight_compression_blocked,
             _last_preflight_pressure=_last_preflight_pressure, api_duration=api_duration,
-            conversation_history=conversation_history,
             result=result,
         )
 
@@ -133,10 +132,6 @@ def check_api_response(
 
     response_invalid, error_details = validate_response_shape(agent, response)
     if response_invalid:
-        if response is not None:
-            # A provider reply that is never measured (retried or terminal) leaves the turn's
-            # per-response context accounting incomplete.
-            mark_turn_context_incomplete(agent, "invalid provider response not measured")
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
             thinking_spinner=thinking_spinner, messages=messages, api_messages=api_messages,
@@ -155,6 +150,7 @@ def check_api_response(
             return _verdict(_iv.action, _iv.result)
 
     agent._turn_received_provider_response = True
+    end_auth_episodes(agent)
     # Every row this response becomes (truncation fragments and Codex incomplete interims are built
     # before record_response_usage runs) is stamped with THIS response's reasoning count, never a
     # previous response's.
@@ -166,7 +162,6 @@ def check_api_response(
 
     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
     if finish_reason == "content_filter":
-        mark_turn_context_incomplete(agent, "content-filter response diverted before measurement")
         _rv = handle_content_policy_refusal(
             agent, response, _retry, thinking_spinner=thinking_spinner, messages=messages,
             api_messages=api_messages, api_kwargs=api_kwargs,
@@ -174,15 +169,11 @@ def check_api_response(
             api_call_count=api_call_count, effective_task_id=effective_task_id, turn_id=turn_id,
             api_request_id=api_request_id, api_start_time=api_start_time, retry_count=retry_count,
             max_retries=max_retries, current_turn_user_idx=current_turn_user_idx,
-            system_message=system_message,
         )
         thinking_spinner = None
         active_system_prompt = _rv.active_system_prompt
         if _rv.action == "return":
             return _verdict("return", _rv.result)
-        if _rv.messages is not None:
-            # History-triggered refusal: compacted history armed restart_with_compressed_messages.
-            messages, conversation_history = _rv.messages, _rv.conversation_history
         retry_count = 0
         compression_attempts = 0
         return _verdict("break")
@@ -205,21 +196,22 @@ def check_api_response(
         retry_count = _tv.retry_count
         compression_attempts = _tv.compression_attempts
         if _tv.action in ("return", "break", "continue"):
-            mark_turn_context_incomplete(agent, "truncated response diverted before measurement")
             return _verdict(_tv.action, _tv.result)
 
-    _context_measurable = note_request_features(agent, api_kwargs)
     # Fold provider usage into compressor / anchors / session counters / state.db
     # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
     _usage_outcome = record_response_usage(
         agent, response, messages=messages, api_call_count=api_call_count,
         api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts, context_measurable=_context_measurable,
+        max_compression_attempts=max_compression_attempts,
     )
     compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:
         _preflight_compression_blocked = False
         _last_preflight_pressure = None
+    # Arm a bounded replay (smallest output cap) of THIS request before the clock's guaranteed window
+    # ends, so a tool round longer than the TTL does not turn the next request into a full-price cache write.
+    start_prompt_cache_warming(agent, api_kwargs, response)
 
     _retry.has_retried_429 = False
     # Clearing Nous rate-limit state proves the limit reset so other sessions may resume.

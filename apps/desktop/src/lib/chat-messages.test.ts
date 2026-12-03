@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 
-import { toRuntimeMessage } from '@/lib/chat-runtime'
 import { toolResultRecord } from '@/lib/tool-result-metadata'
 import type { SessionMessage } from '@/types/hermes'
 
@@ -556,100 +555,6 @@ describe('toChatMessages', () => {
     ])
   })
 
-  it('renders a client Stop notice as a system line naming who stopped the turn', () => {
-    // [daveey] The gateway persists `turn_stopped` (role=user, like model_switch) when a client's Stop
-    // ends a turn, so a chat stopped from the Redde iPhone app says so instead of just going quiet.
-    const messages = toChatMessages([
-      { role: 'user', content: 'investigate', timestamp: 1 },
-      {
-        role: 'user',
-        content: '[Turn stopped by redde before it finished.]',
-        display_kind: 'turn_stopped',
-        display_metadata: { display_text: 'Stopped by redde' },
-        timestamp: 2
-      },
-      {
-        role: 'user',
-        content: '[Turn stopped by Desktop before it finished.]',
-        display_kind: 'turn_stopped',
-        timestamp: 3
-      }
-    ])
-
-    expect(messages.map(message => message.role)).toEqual(['user', 'system', 'system'])
-    expect(messages.map(chatMessageText)).toEqual(['investigate', 'Stopped by redde', 'turn stopped'])
-  })
-
-  it('renders a persisted kanban result as a system line, not a user bubble', () => {
-    // [daveey] The gateway writes `kanban_notice` into a chat no backend had loaded when its card finished.
-    const messages = toChatMessages([
-      { role: 'user', content: 'start the cards', timestamp: 1 },
-      {
-        role: 'user',
-        content: '✔ Kanban t_1 done — shipped',
-        display_kind: 'kanban_notice',
-        display_metadata: { display_text: '✔ Kanban t_1 done — shipped' },
-        timestamp: 2
-      }
-    ])
-
-    expect(messages.map(message => message.role)).toEqual(['user', 'system'])
-    expect(chatMessageText(messages[1])).toBe('✔ Kanban t_1 done — shipped')
-  })
-
-  it('renders a /loop slash tick prompt as its loop line, not a user bubble', () => {
-    // [daveey] hermes_cli/loops.py loop_tick_display: the expanded command is the loop's, not the user's words.
-    const messages = toChatMessages([
-      { role: 'user', content: 'start the loop', timestamp: 1 },
-      {
-        role: 'user',
-        content: 'Run the recap skill now',
-        display_kind: 'loop_tick',
-        display_metadata: { display_text: '↻ /loop /recap' },
-        timestamp: 2
-      },
-      { role: 'user', content: 'Run it again', display_kind: 'loop_tick', timestamp: 3 }
-    ])
-
-    expect(messages.map(message => message.role)).toEqual(['user', 'system', 'system'])
-    expect(chatMessageText(messages[1])).toBe('↻ /loop /recap')
-    expect(chatMessageText(messages[2])).toBe('↻ /loop')
-  })
-
-  // [daveey] session-outcome: the backend marks a blocked notice `stale` once its card leaves `blocked`.
-  it('flags a kanban notice the backend marked stale, and only that one', () => {
-    const messages = toChatMessages([
-      { role: 'user', content: 'start the cards', timestamp: 1 },
-      {
-        role: 'user',
-        content: '⏸ Kanban t_1 blocked',
-        display_kind: 'kanban_notice',
-        display_metadata: { display_text: '⏸ Kanban t_1 blocked', stale: true },
-        timestamp: 2
-      },
-      {
-        role: 'user',
-        content: '⏸ Kanban t_2 blocked',
-        display_kind: 'kanban_notice',
-        // An older backend serves display_metadata as raw JSON text.
-        display_metadata: JSON.stringify({ display_text: '⏸ Kanban t_2 blocked', stale: true }),
-        timestamp: 3
-      },
-      {
-        role: 'user',
-        content: '✔ Kanban t_3 done',
-        display_kind: 'kanban_notice',
-        display_metadata: { display_text: '✔ Kanban t_3 done' },
-        timestamp: 4
-      }
-    ])
-
-    expect(messages.map(message => message.role)).toEqual(['user', 'system', 'system', 'system'])
-    expect(messages.map(message => message.staleNotice === true)).toEqual([false, true, true, false])
-    expect(toRuntimeMessage(messages[1]).metadata.custom).toMatchObject({ staleNotice: true })
-    expect(toRuntimeMessage(messages[3]).metadata.custom).not.toHaveProperty('staleNotice')
-  })
-
   it('never paints a background-process heartbeat wake as a user bubble', () => {
     // Current backends type the wake `display_kind: 'hidden'`; a row persisted by an older
     // backend arrives untyped and must disappear the same way — the user never wrote it.
@@ -707,30 +612,6 @@ describe('toChatMessages', () => {
       errorSurface: { code: 'timeout', layer: 'provider', provider: 'opencode-go' },
       serverRowSpan: 0
     })
-    expect(chatMessageText(messages[2])).toBe('Your request was not processed.')
-  })
-
-  it('redraws a pinned route wall from the boundary row with its own sentence', () => {
-    // gateway/session_settlement_recovery.py gateway_refusal_boundary: the route refusal's card rides
-    // the boundary, whose own copy drops the "Send it again" advice.
-    const held = '⚠️ openai-codex/gpt-6-astra subscription quota is out until Tue 11-17 21:59 PT. Use /model to switch.'
-
-    const messages = toChatMessages([
-      { role: 'user', content: 'whats left', timestamp: 1 },
-      {
-        role: 'assistant',
-        content: 'Your request was not processed.',
-        display_kind: 'failed_turn',
-        display_metadata: {
-          error: 'Subscription quota unavailable for openai-codex/gpt-6-astra; resets at 1794981540.0',
-          error_surface: { code: 'route_refused', layer: 'gateway', message: held, retryable: false }
-        },
-        timestamp: 2
-      }
-    ])
-
-    expect(messages.map(message => message.role)).toEqual(['user', 'assistant', 'system'])
-    expect(messages[1].errorSurface).toMatchObject({ code: 'route_refused', message: held, retryable: false })
     expect(chatMessageText(messages[2])).toBe('Your request was not processed.')
   })
 

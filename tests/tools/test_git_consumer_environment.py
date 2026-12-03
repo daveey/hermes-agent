@@ -1,13 +1,13 @@
 """Git consumers use the selected package environment without owning its layout."""
 import importlib
-import json
 import shutil
 import subprocess
 
 import pytest
 
 import pm
-from tools import checkpoint_manager, working_diff
+from agent.checkpoints import manager as checkpoint_manager
+from hermes_cli import working_diff
 
 
 @pytest.mark.platforms("posix")
@@ -42,7 +42,6 @@ def test_checkpoint_and_diff_follow_selected_git_environment(tmp_path, monkeypat
 
     monkeypatch.setattr(pm, "ensure", selected_git)
     monkeypatch.setenv("PATH", str(tmp_path / "missing-path"))
-    monkeypatch.setattr(checkpoint_manager, "CHECKPOINT_BASE", tmp_path / "checkpoints")
     manager = checkpoint_manager.CheckpointManager(enabled=True)
     assert manager.ensure_checkpoint(str(repo)) is True
     result = working_diff.collect_working_diff(str(repo))
@@ -59,40 +58,28 @@ def test_checkpoint_and_diff_follow_selected_git_environment(tmp_path, monkeypat
     assert manager.ensure_checkpoint(str(repo)) is False
 
 
-@pytest.mark.parametrize("runtime_state", ["checkout", "missing-packaged-runtime"])
 @pytest.mark.parametrize("consumer", ["checkpoint", "diff"])
 @pytest.mark.parametrize("failure", ["unsupported-target", "acquisition"])
-def test_git_consumers_fall_back_to_system_git(tmp_path, monkeypatch, consumer, failure, runtime_state):
-    if runtime_state == "missing-packaged-runtime":
-        stamp = tmp_path / "install.json"
-        stamp.write_text(json.dumps({
-            "distribution": "docker", "pmRuntime": str(tmp_path / "missing-runtime"),
-        }), encoding="utf-8")
-        monkeypatch.setattr(importlib.import_module("pm.paths"), "install_stamp_path", lambda project: stamp)
-        # This preflight refusal precedes both old private injection points.
-        with pytest.raises(pm.InstallError, match="packaged PM runtime is missing or invalid"):
-            pm.ensure("git")
-
+def test_git_consumers_fall_back_to_system_git(tmp_path, monkeypatch, consumer, failure):
     git = shutil.which("git")
     assert git is not None
     repo = tmp_path / "repo"
     subprocess.run([git, "init", str(repo)], check=True, capture_output=True)
     (repo / "new.txt").write_text("system git content\n", encoding="utf-8")
 
-    # These are consumer contracts: inject where selected_git_env reads PM,
-    # not behind runtime discovery, target-gap checks, or lazy-install policy.
+    # Fail at the PM boundary reached by both ensure and env_for, without
+    # pretending this interpreter is running on a different host OS/CPU.
+    resolver = importlib.import_module("pm.install")
     calls = []
 
-    def unavailable(name, *, base_env):
-        assert name == "git"
-        assert "PATH" in base_env
-        calls.append(name)
+    def unavailable(*args, **kwargs):
+        calls.append(True)
         if failure == "unsupported-target":
             raise RuntimeError("unsupported architecture")
         raise pm.InstallError("git", "managed Git unavailable")
 
-    monkeypatch.setattr(pm, "ensure", unavailable)
-    monkeypatch.setattr(checkpoint_manager, "CHECKPOINT_BASE", tmp_path / "checkpoints")
+    boundary = "current_target" if failure == "unsupported-target" else "_installed_location"
+    monkeypatch.setattr(resolver, boundary, unavailable)
     if consumer == "checkpoint":
         manager = checkpoint_manager.CheckpointManager(enabled=True)
         assert manager.ensure_checkpoint(str(repo)) is True

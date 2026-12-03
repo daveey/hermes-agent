@@ -15,14 +15,10 @@ _STATUS_ICONS = {c.key: c.icon for c in kanban_workflow.DEFAULT_WORKFLOW} | {kan
 
 _TASK_DICT_FIELDS = (
     "id", "title", "body", "assignee", "status", "priority", "tenant",
-    "human_request", "current_run_id",
     "workspace_kind", "workspace_path", "branch_name", "project_id",
     "created_by", "created_at", "started_at", "completed_at", "result",
-    "skills", "max_runtime_seconds", "max_retries", "goal_mode", "goal_max_turns", "review_required",
-    "model_override", "provider_override",
+    "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
-    # Consumers that create with --idempotency-key (ci flaky intake, deflake owner match) read it back.
-    "idempotency_key",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",
@@ -61,21 +57,15 @@ def _err(msg: str, rc: int = 1) -> int:
 
 
 def _bulk_apply(ids: Iterable[str], op: Callable[[str], Any],
-                ok_msg: Callable[[str], str], fail_msg: Callable[[str], str], *, conn: Any = None) -> int:
-    """Run ``op(tid) -> bool`` per id, print ok/fail lines, exit 1 if any failed. With ``conn`` (the board the
-    writes went to), a write the stopped Board sync keeps local says so (``kanban_board_delivery``). [daveey]"""
-    failed = wrote = False
+                ok_msg: Callable[[str], str], fail_msg: Callable[[str], str]) -> int:
+    """Run ``op(tid) -> bool`` per id, print ok/fail lines, exit 1 if any failed."""
+    failed = False
     for tid in ids:
         if op(tid):
-            wrote = True
             print(ok_msg(tid))
         else:
             failed = True
             print(fail_msg(tid), file=sys.stderr)
-    if wrote and conn is not None:
-        from hermes_cli.kanban_board_delivery import cli_lines
-        for line in cli_lines(conn):
-            print(line)
     return 1 if failed else 0
 
 

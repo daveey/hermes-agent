@@ -218,17 +218,11 @@ class _Relay:
 _EXPORT_WORKER = "hermes-shared-metrics-flush"
 
 
-# Generous bounds: CI runners can be heavily loaded (load ~77). They only cap a
-# hang; tests release/join explicitly, so healthy runs return immediately.
-_WORKER_JOIN_TIMEOUT_S = 120
-_PARK_TIMEOUT_S = 120
-
-
 def _join_export_workers() -> None:
     """Task/session exports run on a background worker; wait for it before reading the store."""
     while workers := [t for t in threading.enumerate() if t.name == _EXPORT_WORKER]:
         for worker in workers:
-            worker.join(timeout=_WORKER_JOIN_TIMEOUT_S)
+            worker.join(timeout=10)
             assert not worker.is_alive()
 
 
@@ -823,9 +817,9 @@ def test_real_binding_correlates_plugin_approval_denial_to_tool_metric(
     monkeypatch,
 ):
     from hermes_cli.observability.shared_metrics import SharedMetricsStore
-    from tools import approval
-    from tools import approval_prompt
-    from tools import approval_context
+    from approval import gate as approval
+    from approval import prompt as approval_prompt
+    from approval import context as approval_context
 
     assert real_binding_runtime._native is not None
     base = {
@@ -2366,10 +2360,10 @@ def test_tool_category_comes_from_runtime_registry_metadata(
     direct_runtime,
     monkeypatch,
 ):
-    import model_tools
+    from tools import schemas as tool_schemas
 
     monkeypatch.setattr(
-        model_tools,
+        tool_schemas,
         "get_toolset_for_tool",
         lambda name: "terminal" if name == "runtime_only_tool" else None,
     )
@@ -2545,7 +2539,7 @@ def parked_flush(direct_runtime, monkeypatch):
     def parked() -> None:
         state.attempts += 1
         state.entered.set()
-        state.release.wait(_PARK_TIMEOUT_S)
+        state.release.wait(3)
 
     direct_runtime.subscribers.flush = parked
     yield state
@@ -2557,7 +2551,7 @@ def test_task_ends_do_not_wait_on_the_process_wide_flush_barrier(parked_flush, t
     _finish_desktop_task("s1", "t1")
 
     # The turn thread is back while the barrier is still parked, so nothing is exported yet.
-    assert parked_flush.entered.wait(_PARK_TIMEOUT_S)
+    assert parked_flush.entered.wait(3)
     outbox = tmp_path / "hermes-home" / "telemetry" / "shared_metrics" / "outbox"
     assert list(outbox.glob("*.json")) == []
 
@@ -2863,8 +2857,8 @@ def test_install_snapshot_is_daily_and_carries_only_bucketed_counts(
     lifecycle.invoke_hook("pre_llm_call", **event)
     lifecycle.finalize_session(session_id="t3")
 
-    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]
-    assert snapshot == {
+    [snapshot] = _stored_counters(tmp_path)["hermes.install.snapshot"]  # group chats, hosting: own files
+    assert {k: v for k, v in snapshot.items() if not k.startswith(("group_chat_", "hosting"))} == {
         "cron_job_count_bucket": "0", "display_language": "en", "install_age_bucket": snapshot["install_age_bucket"],
         "main_provider": "none", "mcp_server_count_bucket": "1", "memory_provider": "plugin",
         "messaging_platform_count_bucket": "0", "plugin_count_bucket": "3_to_5",

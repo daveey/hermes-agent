@@ -12,13 +12,14 @@ keeps resolving.
 import functools
 import json
 import logging
+import os
 import re
 import shlex
 import stat
 from pathlib import Path
 from typing import Any, Optional
 
-from tools.shell_heredoc import strip_inert_heredoc_bodies
+from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -398,13 +399,6 @@ def _starts_long_lived_server(unquoted: str) -> bool:
         return True
     return any(_names_a_server(text) and not command.excused(index) for index, text in enumerate(command.texts))
 
-# Every refusal below rejects the WHOLE command before anything runs. Saying so stops the resend
-# that keeps only the refused tail: a dropped `cat > x.sh <<EOF` setup then runs another session's
-# stale x.sh from the shared scratch dir instead of failing "not found".
-_NOTHING_RAN = (
-    " Nothing in this command ran (no file writes, heredocs, cd or setup steps). Re-send all of it: "
-    "put setup in a foreground call first, or the whole script in the background call."
-)
 
 # Ordered (predicate on the unquoted command, guidance) — first hit wins.
 _FOREGROUND_GUIDANCE = (
@@ -413,19 +407,19 @@ _FOREGROUND_GUIDANCE = (
         "Foreground command uses shell-level background wrappers (nohup/disown/setsid). "
         "Re-send WITHOUT the wrapper as terminal(command=\"<cmd>\", background=true, "
         "notify_on_complete=true) so Hermes tracks the process, then run readiness "
-        "checks and tests in separate commands." + _NOTHING_RAN,
+        "checks and tests in separate commands.",
     ),
     (
         lambda s: _INLINE_BACKGROUND_AMP_RE.search(s) or _TRAILING_BACKGROUND_AMP_RE.search(s),
         "Foreground command uses '&' backgrounding. Re-send WITHOUT the '&' as "
         "terminal(command=\"<cmd>\", background=true) — add notify_on_complete=true "
-        "for bounded jobs — then run health checks and tests in follow-up terminal calls." + _NOTHING_RAN,
+        "for bounded jobs — then run health checks and tests in follow-up terminal calls.",
     ),
     (
         _starts_long_lived_server,
         "This foreground command appears to start a long-lived server/watch process. "
         "Run it with background=true, verify readiness (health endpoint/log signal), "
-        "then execute tests in a separate command." + _NOTHING_RAN,
+        "then execute tests in a separate command.",
     ),
 )
 
@@ -477,14 +471,17 @@ def _strip_trailing_amp(command: str) -> str:
 
 
 def _approval_identity(command: str) -> tuple:
-    """Everything the approval path keys a decision on for *command*: hardline verdict, the
-    dangerous pattern key/description (what session/permanent approvals are stored under), the
-    sudo-stdin floor, runtime self-delete, the user's deny rules and the permanent allowlist."""
+    """Everything the approval path keys a decision on for *command*: hardline verdict and whether
+    that scan finished (an unfinished one asks for a one-shot approval), the dangerous pattern
+    key/description (what session/permanent approvals are stored under), the sudo-stdin floor,
+    runtime self-delete, the user's deny rules and the permanent allowlist."""
     from agent.runtime_self_protection import command_deletes_runtime
-    from tools.approval import _command_matches_permanent_allowlist, _match_user_deny_rule
-    from tools.approval_detection import _check_sudo_stdin_guard, detect_dangerous_command, detect_hardline_command
+    from approval.gate import _command_matches_permanent_allowlist, _match_user_deny_rule
+    from approval.detection.patterns import (
+        _check_sudo_stdin_guard, detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete)
     return (
         tuple(detect_hardline_command(command)),
+        hardline_scan_incomplete(command),
         tuple(detect_dangerous_command(command)),
         tuple(_check_sudo_stdin_guard(command)),
         command_deletes_runtime(command),
@@ -561,56 +558,6 @@ def _read_script_for_guard(env: Any, guard_cwd: str, script_path: str, max_bytes
     return None
 
 
-def _session_aliases_for_guard(env: Any) -> Optional[frozenset[str]]:
-    """Alias names the backend's command shell holds before the command runs (its login
-    snapshot turns ``expand_aliases`` on); ``None`` = unknown. Looked up on the class so a test
-    double's auto-attributes (``MagicMock``) never stand in for a backend's answer; a backend
-    without the hook has no snapshot."""
-    hook = getattr(type(env), "lifecycle_guard_session_aliases", None)
-    if hook is None:
-        return frozenset()
-    try:
-        names = hook(env)
-    except (AttributeError, TypeError, ValueError, OSError):  # a half-built backend: unknown
-        return None
-    if names is None or isinstance(names, frozenset):
-        return names
-    return None
-
-
-# hermes-sync can idle-restart the gateway it runs under, so the guard refuses it inside the
-# gateway (by lifecycle content, or because the script is over the scan budget). The generic
-# "separate shell" advice made agents wrap it in systemd-run/nohup; name the sanctioned route.
-_HERMES_SYNC = "hermes-sync"
-
-
-def _runs_hermes_sync(command: str) -> bool:
-    """Whether *command* EXECUTES hermes-sync (a mere mention such as ``grep x hermes-sync`` does
-    not count); see ``cron.lifecycle_guard.executes_command_named``."""
-    from cron.lifecycle_guard import executes_command_named
-
-    return executes_command_named(command, _HERMES_SYNC)
-
-
-def _refusal_hint(command: str) -> str:
-    if not _runs_hermes_sync(command):
-        return ""
-    from hermes_constants import display_hermes_home, get_default_hermes_root, get_hermes_home
-
-    # hermes-sync logs under its own home (the root ~/.hermes), not a profile gateway's home.
-    root = get_default_hermes_root(home=get_hermes_home())
-    sync_log = f"{display_hermes_home(root)}/logs/hermes-sync.log"
-    return (
-        " hermes-sync runs only from its scheduled cron/systemd pass, never from a gateway chat. "
-        "To deploy a pushed hermes-mods commit from here, run "
-        "`git -C ~/code/hermes-mods fetch -q origin && git -C ~/code/hermes-mods merge --ff-only origin/main`, "
-        "then wait for the next scheduled "
-        f"sync pass and read its `mods-reload:` line in {sync_log}. "
-        "Do not wrap hermes-sync in systemd-run, nohup, setsid or a background shell to get past "
-        "this refusal."
-    )
-
-
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -633,8 +580,8 @@ def gateway_lifecycle_block(
     a self-restart into a respawn loop, so it passes too.
     Returns the JSON error string when blocked, else None.
     """
-    from tools.environments.sandbox_scope import hosted_scope
-    from tools.process_registry import _is_supervised_gateway_process
+    from terminal_backends.hosted_scope import hosted_scope
+    from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
 
     # A hosted command runs in the agent's remote sandbox, which cannot reach this gateway; the
@@ -646,7 +593,6 @@ def gateway_lifecycle_block(
         HOST_INTERPRETER_KILL_REJECTION,
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
-        lifecycle_scan_budget_summary,
         lifecycle_scan_root_within_budget,
         scan_gateway_lifecycle,
     )
@@ -671,17 +617,13 @@ def gateway_lifecycle_block(
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
-    # A local backend shares this host's disk: a path the scan cannot find here cannot run there
-    # either, so a backend read would repeat the miss and spend the remote-read cap (a large tool
-    # script naming ~100 non-file words once failed closed on "remote reads").
-    read_remote_script = None if env_type == "local" else (
-        lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES)
-    )
     unsafe, refusal = scan_gateway_lifecycle(
         command,
         cwd=guard_cwd,
-        read_remote_script=read_remote_script,
-        session_aliases=_session_aliases_for_guard(env),
+        # Local backend only: the command shares this process's PID namespace, and the probe above
+        # proved this process IS the supervised gateway (#149944).
+        gateway_pid=os.getpid() if env_type == "local" else None,
+        read_remote_script=lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES),
     )
     if unsafe and refusal:
         # Not a lifecycle command: a script the command EXECUTES could not be scanned (budget,
@@ -690,9 +632,8 @@ def gateway_lifecycle_block(
         return _blocked_json(
             f"Blocked: the lifecycle guard could not scan this command or referenced script: {refusal}. "
             "Nothing in the command is known to contain a gateway lifecycle command, but a "
-            "script the command executes must be scannable (a regular text file "
-            f"{lifecycle_scan_budget_summary()}) before it can run inside the gateway process."
-            + _refusal_hint(command),
+            "script the command executes must be scannable (a regular text file under 1 MiB) "
+            "before it can run inside the gateway process.",
             "error",
         )
     if unsafe:
@@ -705,115 +646,9 @@ def gateway_lifecycle_block(
             "uninstall the gateway from inside the gateway process. The gateway would "
             "kill this command before it could complete (SIGTERM propagates "
             "to child processes). Run `hermes gateway restart` from a "
-            "separate shell outside the running gateway." + _refusal_hint(command),
+            "separate shell outside the running gateway.",
             "error",
         )
-    return None
-
-
-# This is an origin-footgun guard, not a shell sandbox. Reuse the existing
-# command-position scanner: quoted documentation/queries are not invocations.
-# Scripts, substitutions, remote SSH payloads and generated argv are deliberately
-# not interpreted here. Do not turn this into a blanket worker-CLI prohibition.
-_HERMES_VALUE_OPTIONS = frozenset({
-    "--profile", "-p", "--model", "-m", "--provider", "--reasoning",
-    "--skills", "-s", "--toolsets", "-t", "--query", "-q", "--query-file",
-    "--image", "--format", "--resume", "-r", "--in", "--max-turns",
-    "--run-budget", "--source",
-})
-
-
-def _is_titled_chat_upsert(argv: list[str]) -> bool:
-    """Recognize literal CLI options without mistaking option values for flags."""
-    chat = named_continue = create = False
-    i = 0
-    while i < len(argv):
-        token = argv[i]
-        if token == "--":
-            break
-        option, equals, value = token.partition("=")
-        if option in {"--help", "-h", "--version"}:
-            return False
-        if option in {"--continue", "-c"}:
-            if not equals and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
-                i += 1
-                value = argv[i]
-            named_continue = bool(value)
-        elif token == "--create-if-missing":
-            create = True
-        elif option in _HERMES_VALUE_OPTIONS:
-            if not equals:
-                i += 1
-        elif not token.startswith("-"):
-            # First positional must be the chat subcommand; other Hermes
-            # subcommands (including help text/search) must never match.
-            if not chat:
-                if token != "chat":
-                    return False
-                chat = True
-        i += 1
-    return chat and named_continue and create
-
-
-def background_user_chat_block(command: str, *, background: bool) -> Optional[str]:
-    """Reject agent background titled-chat upserts before acquiring any backend.
-
-    PTY/persistence/approval do not make a child CLI a Desktop-owned runtime.
-    Ordinary workers (-q, --query-file, --resume) remain supported. Foreground
-    CLI invocations remain unchanged. This also covers timeout promotion.
-    """
-    if not background:
-        return None
-    from cron.lifecycle_guard_substitutions import SubstitutionNestingLimit
-
-    try:
-        return _background_user_chat_block(command)
-    except SubstitutionNestingLimit:
-        return _blocked_json("Blocked: the substitution nesting limit was reached.", "blocked")
-
-
-def _background_user_chat_block(command: str) -> Optional[str]:
-    """Walk background commands; the public boundary converts parser exhaustion to refusal."""
-    from cron.lifecycle_guard import (
-        _executed_command_index, _iter_command_segments, _iter_shell_command_payloads,
-    )
-
-    pending = [(strip_inert_heredoc_bodies(command), 0)]
-    while pending:
-        text, depth = pending.pop()
-        for segment in _iter_command_segments(text):
-            index = _executed_command_index(segment)
-            if index is None:
-                continue
-            name = Path(segment[index]).name
-            argv = segment[index + 1:]
-            # The lifecycle helper recognizes -c/--command, but not the
-            # common combined spelling -lc used by terminal launchers.
-            if depth < 4 and name in {"sh", "bash", "zsh", "dash", "ksh"}:
-                for j, flag in enumerate(argv[:-1]):
-                    if re.fullmatch(r"-[a-zA-Z]+", flag) and "c" in flag and flag != "-c":
-                        pending.append((argv[j + 1], depth + 1))
-                        break
-            if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name) and argv[:2] == ["-m", "hermes_cli.main"]:
-                argv = argv[2:]
-            elif name not in {"hermes", "hermes.exe"}:
-                continue
-            if _is_titled_chat_upsert(argv):
-                return _blocked_json(
-                    "Blocked: a background `hermes chat --continue TITLE --create-if-missing` "
-                    "creates or takes over a named chat in an unattended CLI, not an interactive "
-                    "Desktop conversation. For an existing Desktop chat, use cross_session "
-                    "action=list then action=send with its exact target. For a new chat, create "
-                    "it in Desktop (the routed gateway API is session.create followed by "
-                    "prompt.submit on the returned session_id, on the same gateway/profile). "
-                    "If no Desktop creation route is available, ask the user to create the chat; "
-                    "do not substitute a detached CLI. For an independent worker, use "
-                    "`hermes chat -q ... --source tool` without the titled-chat upsert flags "
-                    "and report it as a worker, not a Desktop conversation.",
-                    "blocked",
-                )
-        if depth < 4:
-            pending.extend((payload, depth + 1) for payload in _iter_shell_command_payloads(text))
     return None
 
 
@@ -832,7 +667,7 @@ def self_repo_block(
     backends cannot reach that checkout. Returns the JSON error string when
     blocked, else None.
     """
-    from tools.self_repo_guard import detect_self_repo_git_mutation, guard_active
+    from approval.detection.self_repo_guard import detect_self_repo_git_mutation, guard_active
     from tools.terminal_tool import _resolve_command_cwd
 
     if not guard_active():

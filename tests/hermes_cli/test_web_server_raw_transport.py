@@ -1,7 +1,24 @@
 """Transport observation must precede Uvicorn's trusted proxy rewrite, not replace it."""
+import logging
+
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+
+
+@pytest.fixture(autouse=True)
+def _restore_uvicorn_loggers():
+    names = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+    saved = {n: (lg.level, lg.propagate, list(lg.handlers)) for n in names for lg in (logging.getLogger(n),)}
+    yield
+    for n, (level, propagate, handlers) in saved.items():
+        lg = logging.getLogger(n)
+        for h in lg.handlers:
+            if h not in handlers:
+                h.close()
+        lg.handlers[:] = handlers
+        lg.setLevel(level)
+        lg.propagate = propagate
 
 
 @pytest.mark.parametrize("builder", ["listener", "dashboard"])

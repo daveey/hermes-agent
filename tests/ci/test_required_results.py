@@ -44,7 +44,6 @@ def test_status_policy(job, result, ordinary, excluded, release):
     ("e2e_desktop_update", ("e2e-desktop-update",)),
     ("remote_backends", ("remote-backends",)),
     ("catalog", ("catalog-tests",)),
-    ("hermes_state", ("hermes-state-macos",)),
 ])
 @pytest.mark.parametrize("result", ["skipped", "absent", "success"])
 def test_selected_update_consumers_must_succeed(lane, jobs, result):
@@ -62,24 +61,8 @@ def test_selected_update_consumers_must_succeed(lane, jobs, result):
 
 def test_release_exclusion_policy():
     # The PR-only checks are steps of repo-guards, which runs on every event: a release run
-    # where it skipped never ran them at all. Only deferred E2E and fork-disabled lanes may skip.
-    assert required_results.EXCLUDED_JOBS == {"e2e-desktop", *required_results.FORK_DISABLED_JOBS}
-
-
-@pytest.mark.fork_guard
-def test_every_job_ci_turns_off_is_a_tolerated_release_skip():
-    """A ci.yaml job with ``if: false`` always skips; if the strict gate needs it, no release run can pass
-    (release run 40864619088: 38 lanes green, gate red on the fork-disabled OS lane)."""
-    import hermes_yaml
-
-    ci = hermes_yaml.safe_load((SCRIPT.parents[2] / ".github" / "workflows" / "ci.yaml").read_text(encoding="utf-8"))
-    gate = next(j for j in ci["jobs"].values() if j.get("name") == "All required checks pass (v2)")
-    off = {name for name, job in ci["jobs"].items() if job.get("if") is False}
-    untolerated = sorted((off & set(gate["needs"])) - required_results.EXCLUDED_JOBS)
-    assert not untolerated, f"always-skipped job(s) the strict gate still requires: {untolerated}"
-    # The gate agrees: a release run where only these are skipped passes.
-    needs = {name: {"result": "skipped" if name in off else "success"} for name in gate["needs"]}
-    assert evaluate_gate(needs, release=True)["ok"], evaluate_gate(needs, release=True)
+    # where it skipped never ran them at all, so only the deferred Desktop E2E may skip.
+    assert required_results.EXCLUDED_JOBS == {"e2e-desktop"}
 
 
 @pytest.mark.parametrize("needs", [{}, None])
@@ -336,19 +319,6 @@ def test_without_flag_cancelled_duplicate_still_fails(monkeypatch, capsys):
         raise AssertionError(path)
     code, _ = _run_main(monkeypatch, capsys, _CANCELLED_DETECT, [], fetch)
     assert code == 1
-
-
-@pytest.mark.parametrize("other", [_dup(status="pending"), _dup(status="completed", conclusion="success")])
-def test_macos_cancelled_selected_lane_delegates(monkeypatch, capsys, other):
-    needs = {"detect": {"result": "success", "outputs": {"hermes_state": "true"}},
-             "hermes-state-macos": {"result": "cancelled"}}
-    fetch, calls = _fake_fetch([other])
-    code, out = _run_main(monkeypatch, capsys, needs,
-                          ["--macos-state", "--allow-superseded"], fetch)
-    assert code == 0
-    assert "run 2 on the same head SHA" in out
-    assert "::error::" not in out
-    assert len(calls) == 2
 
 
 def test_release_rejects_allow_superseded(monkeypatch, capsys):

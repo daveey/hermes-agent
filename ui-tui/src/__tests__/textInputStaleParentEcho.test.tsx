@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events'
 
 import { renderSync } from '@hermes/ink'
-import React, { act, useState } from 'react'
+import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { TextInput } from '../components/textInput.js'
@@ -159,59 +159,43 @@ describe('stale parent own-echo during deferred key-burst flush', () => {
     const snapshotRef = useRefBridge()
     const setValueRef: React.MutableRefObject<((next: string) => void) | null> = { current: null }
 
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    let instance!: ReturnType<typeof renderSync>
+    const instance = renderSync(
+      React.createElement(Harness, { onValue: v => values.push(v), setValueRef, snapshotRef }),
+      {
+        patchConsole: false,
+        stderr: stderr as unknown as NodeJS.WriteStream,
+        stdin: stdin as unknown as NodeJS.ReadStream,
+        stdout: stdout as unknown as NodeJS.WriteStream
+      }
+    )
 
     try {
-      await act(async () => {
-        instance = renderSync(
-          React.createElement(Harness, { onValue: v => values.push(v), setValueRef, snapshotRef }),
-          {
-            patchConsole: false,
-            stderr: stderr as unknown as NodeJS.WriteStream,
-            stdin: stdin as unknown as NodeJS.ReadStream,
-            stdout: stdout as unknown as NodeJS.WriteStream
-          }
-        )
-      })
+      await tick()
 
       for (const ch of ['a', 'b', 'c']) {
-        await act(async () => {
-          stdin.send(ch)
-        })
+        stdin.send(ch)
+        await tick()
       }
 
-      await act(async () => {
-        vi.advanceTimersByTime(16)
-      })
-      expect(values).toEqual(['a', 'abc'])
+      vi.advanceTimersByTime(16)
+      await tick()
+      await tick()
 
       // "d" arms a new deferred flush; history navigation then replaces the
       // draft before that flush fires.
-      await act(async () => {
-        stdin.send('d')
-      })
-      expect(values).toEqual(['a', 'abc'])
-
-      // Force React's real scheduler past its yield budget. Two setImmediate
-      // ticks are not a commit barrier on a busy runner; act drains the external
-      // replacement and its value-sync effect before we advance the burst clock.
-      let schedulerTime = performance.now()
-      vi.spyOn(performance, 'now').mockImplementation(() => (schedulerTime += 10))
-      await act(async () => {
-        setValueRef.current!('history draft')
-      })
+      stdin.send('d')
+      await tick()
+      setValueRef.current?.('history draft')
+      await tick()
+      await tick()
 
       // The stale burst must not be handed to the parent 16ms later.
-      await act(async () => {
-        vi.advanceTimersByTime(16)
-      })
+      vi.advanceTimersByTime(16)
+      await tick()
+      await tick()
     } finally {
-      await act(async () => {
-        instance?.unmount()
-        instance?.cleanup()
-      })
-      vi.unstubAllGlobals()
+      instance.unmount()
+      instance.cleanup()
     }
 
     expect(values).toEqual(['a', 'abc'])

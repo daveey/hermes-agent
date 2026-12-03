@@ -6,14 +6,14 @@ agent resource finalizer stops returning after the model turn has ended.
 
 from __future__ import annotations
 
-import contextvars
 import threading
+import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from cron.scheduler import _run_cron_cleanup_with_timeout, _teardown_cron_agent, run_job
+from cron.scheduler import _teardown_cron_agent, run_job
 from cron.scheduler_detached_worker import defer_teardown_to_running_worker
 
 
@@ -28,26 +28,30 @@ _RUNTIME = {
 @contextmanager
 def _owner_execution(db, job, execution_id=None):
     from gateway import session_cron
-    owner = SimpleNamespace(db=db)
+    from persistence_assembly import profile_scope
+    owner = SimpleNamespace(persistence=MagicMock(scope=profile_scope(home=db.db_path.parent),
+                                                  sessions=db.sessions))
     token = session_cron._execution.set((owner, "cleanup-session", job["id"], execution_id))
     try:
         yield
     finally:
         session_cron._execution.reset(token)
+        owner.persistence.close.assert_not_called()
 
 
-class HangingSessionDB:
+class HangingStore:
+    """A storage interface handle whose lineage read hangs."""
+
     def __init__(self, release: threading.Event):
         self.release = release
         self.entered = threading.Event()
-        self.finished = threading.Event()
+        self.sessions = self.lineage = self
 
-    def get_compression_tip(self, _session_id):
+    def tip(self, _session_id):
         self.entered.set()
         self.release.wait()
-        self.finished.set()
 
-    def end_session(self, *_args, **_kwargs):
+    def end(self, *_args, **_kwargs):
         return None
 
     def close(self):
@@ -58,88 +62,140 @@ class HangingAgent:
     def __init__(self, release: threading.Event):
         self.release = release
         self.entered = threading.Event()
-        self.finished = threading.Event()
 
     def close(self):
         self.entered.set()
         self.release.wait()
-        self.finished.set()
 
 
-def _run_while_cleanup_blocked(operation, cleanup):
-    """Check ordering, not speed: the operation must return before cleanup is released.
+class TitleHangingStore:
+    """A storage interface handle whose title write outlives the cleanup timeout."""
 
-    Imports and runner descheduling can exceed a short wall-clock budget without
-    violating that contract. The generous waits here only guard against deadlocks.
-    """
-    result = Future()
+    def __init__(self, release: threading.Event):
+        self.release = release
+        self.entered = threading.Event()
+        self.sessions = self.lineage = self
 
-    def run():
-        try:
-            result.set_result(operation())
-        except BaseException as exc:
-            result.set_exception(exc)
+    def tip(self, _session_id):
+        return None
 
-    # Carry contextvars (the owner execution set by _owner_execution) into the worker thread.
-    worker = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True)
-    worker.start()
+    def set_title(self, _session_id, _title):
+        self.entered.set()
+        self.release.wait()
+
+    def next_title_in_lineage(self, base):
+        return f"{base} #2"
+
+    def close(self):
+        return None
+
+
+def test_run_job_survives_title_timeout_disabling_finalization(tmp_path):
+    """#138160: once the title write times out and latches the bounded proxy disabled, the
+    lineage-title fallback raises; that must not escape run_job as an unhandled RuntimeError."""
+    release = threading.Event()
+    fake_db = TitleHangingStore(release)
+    fake_db.db_path = tmp_path / "state.db"
+    job = {"id": "cleanup-title-hang", "name": "test", "prompt": "hello"}
+
     try:
-        assert cleanup.entered.wait(timeout=30.0), "cleanup was never entered"
-        value = result.result(timeout=30.0)
-        assert not cleanup.finished.is_set(), "cleanup was not held until the operation returned"
-        return value
+        with _owner_execution(fake_db, job), \
+             patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=_RUNTIME), \
+             patch("run_agent.AIAgent") as mock_agent_cls, \
+             patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.02):
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, _output, final_response, error = run_job(job)
+
+        assert fake_db.entered.wait(timeout=2.0)
+        assert (success, final_response, error) == (True, "ok", None)
     finally:
-        # Unblock even a regressed, synchronous finalizer, and keep patches alive
-        # until the operation has finished unwinding.
-        cleanup.release.set()
-        worker.join(timeout=30.0)
-        assert not worker.is_alive(), "operation did not finish after releasing cleanup"
-        if cleanup.entered.is_set():
-            assert cleanup.finished.wait(timeout=30.0), "released cleanup did not finish"
+        release.set()
 
 
 def test_run_job_bounds_sessiondb_finalization(tmp_path):
     release = threading.Event()
-    fake_db = HangingSessionDB(release)
+    fake_db = HangingStore(release)
     fake_db.db_path = tmp_path / "state.db"
     job = {"id": "cleanup-sessiondb-hang", "name": "test", "prompt": "hello"}
 
+    try:
+        with _owner_execution(fake_db, job), \
+             patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
+             patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=_RUNTIME), \
+             patch("run_agent.AIAgent") as mock_agent_cls, \
+             patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.02):
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            started = time.monotonic()
+            success, _output, final_response, error = run_job(job)
+            elapsed = time.monotonic() - started
+
+        assert fake_db.entered.wait(timeout=2.0)
+        assert elapsed < 5.0
+        assert success is True
+        assert final_response == "ok"
+        assert error is None
+    finally:
+        release.set()
+
+
+def test_monitor_suppressed_tick_ends_owner_session_row(tmp_path):
+    """Gateway-owned admissions commit the run's session row BEFORE run_job's gates run.
+
+    A no-change monitor tick must end that pre-committed row (cron_suppressed); the old
+    early return skipped finalization entirely, leaving one never-active, never-ended
+    ``local-*`` row per suppressed tick (hundreds per day on a 5m monitor job).
+    """
+    fake_db = MagicMock()
+    fake_db.db_path = tmp_path / "state.db"
+    job = {"id": "vm-monitor", "name": "worker VM monitor", "prompt": "check",
+           "monitor_script": "echo same"}
+    outcome = SimpleNamespace(ok=True, changed=False, first_run=False, context_block=None, error=None)
+
     with _owner_execution(fake_db, job), \
          patch("cron.scheduler._hermes_home", tmp_path), \
-         patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
-         patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("hermes_state_registry.acquire", return_value=fake_db), \
-         patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=_RUNTIME), \
-         patch("run_agent.AIAgent") as mock_agent_cls, \
-         patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.02) as cleanup_timeout:
-        mock_agent = MagicMock()
-        mock_agent.run_conversation.return_value = {"final_response": "ok"}
-        mock_agent_cls.return_value = mock_agent
-
-        success, _output, final_response, error = _run_while_cleanup_blocked(
-            lambda: run_job(job), fake_db)
-        cleanup_timeout.assert_called_with()
+         patch("persistence_assembly.open_persistence", return_value=fake_db), \
+         patch("cron.monitor.check_monitor", return_value=outcome):
+        success, _output, final_response, error = run_job(job)
 
     assert success is True
-    assert final_response == "ok"
     assert error is None
+    assert final_response == "[SILENT]"
+    fake_db.sessions.end.assert_called_once_with("cleanup-session", "cron_suppressed")
 
 
 def test_agent_teardown_is_bounded():
     release = threading.Event()
     agent = HangingAgent(release)
 
-    with patch("cron.scheduler._run_cron_cleanup_with_timeout",
-               wraps=_run_cron_cleanup_with_timeout) as bounded_cleanup:
-        _run_while_cleanup_blocked(
-            lambda: _teardown_cron_agent(agent, "cleanup-agent-hang", timeout_seconds=0.02), agent)
-        bounded_cleanup.assert_called_once()
-        assert bounded_cleanup.call_args.kwargs["timeout_seconds"] == 0.02
+    try:
+        started = time.monotonic()
+        _teardown_cron_agent(agent, "cleanup-agent-hang", timeout_seconds=0.02)
+        elapsed = time.monotonic() - started
+
+        assert agent.entered.wait(timeout=2.0)
+        assert elapsed < 5.0
+    finally:
+        release.set()
 
 
 def test_detached_worker_teardown_waits_for_future():
-    """A timed-out worker keeps its agent and SessionDB until its Future completes."""
+    """A timed-out worker keeps its agent and store until its Future completes."""
     future = Future()
     fake_db = MagicMock()
     agent = MagicMock()
@@ -165,7 +221,7 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
     import cron.scheduler as sched
 
     release = threading.Event()
-    fake_db = HangingSessionDB(release)
+    fake_db = HangingStore(release)
     fake_db.db_path = tmp_path / "state.db"
     job = {
         "id": "cleanup-guard-hang",
@@ -194,7 +250,7 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=_RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls, \
              patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.02), \
@@ -217,3 +273,42 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
         release.set()
         sched._running_job_ids.discard(sched._inflight_key("cleanup-guard-hang"))
         sched._shutdown_parallel_pool()
+
+
+def test_title_timeout_leaves_one_finalizer_behind_the_outstanding_write(tmp_path, monkeypatch):
+    """Review of #138160's fix: behind a timed-out title write, the real AIAgent's close() must
+    not end the row itself ("agent_close" raced the write and won); the scheduler ends it with
+    the cron outcome and releases the handle only after the outstanding write settles."""
+    import run_agent
+    from cron.scheduler import _finalize_cron_session
+    from tests.fixtures.storage_seed import seed_session
+    from tests.gateway.fixtures.storage_handles import storage_handle
+
+    store = storage_handle(tmp_path)
+    seed_session(store, "title-hang", "cron")
+    events, release = [], threading.Event()
+    real_set_title, real_end, real_close = store.sessions.set_title, store.sessions.end, store.close
+
+    def blocked_set_title(session_id, title):
+        release.wait(5)
+        events.append("title")
+        return real_set_title(session_id, title)
+
+    monkeypatch.setattr(store.sessions, "set_title", blocked_set_title)
+    monkeypatch.setattr(store.sessions, "end", lambda sid, reason: (events.append(reason), real_end(sid, reason))[1])
+    monkeypatch.setattr(store, "close", lambda: (events.append("close"), real_close())[1])
+    agent = run_agent.AIAgent(
+        model="local-model", provider="custom", base_url="http://127.0.0.1:9/v1", api_key="x",
+        quiet_mode=True, skip_context_files=True, skip_memory=True, platform="cron",
+        session_id="title-hang", session_db=store, persistence=store)
+    with patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.05):
+        _finalize_cron_session(store, agent, "job-hang", "hang", "title-hang")
+        _teardown_cron_agent(agent, "job-hang")
+    release.set()
+    deadline = time.monotonic() + 5
+    while "close" not in events and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert events[:1] == ["title"], events  # nothing else wrote while the title write was blocked
+    # The scheduler's own verdict for a row with no assistant reply, never "agent_close".
+    assert events[-2:] == ["cron_incomplete_no_output", "close"], events
+    assert storage_handle(tmp_path).sessions.get("title-hang").end_reason == "cron_incomplete_no_output"

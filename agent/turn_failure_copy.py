@@ -15,16 +15,19 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 from agent.error_classifier import FailoverReason
 from agent.stream_max_lifetime import StreamLifetimeExceeded
 from hermes_constants import display_hermes_home
+from persistence.conversation.messages import (
+    CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_METADATA_KEY, CONTENT_REFUSED_NOTICE,
+)
 
 # Failure codes minted by loop sites that are not provider verdicts (see module docstring).
 SITE_FAILURE_CODES = frozenset({
     "context_overflow", "truncated", "invalid_response", "empty_response", "loop_error",
-    "interpreter_shutdown", "session_busy", "gateway_connection", "host_error", "pre_final_gate_unresolved",
+    "interpreter_shutdown", "session_busy", "gateway_connection", "host_error",
 })
 
 
 def launch_credentials_copy(error: Any) -> str:
-    """The refusal for a session whose own launch/route API key changed or is gone (``RuntimeStoreError``
+    """The refusal for a session whose own launch/route API key changed or is gone (``AuthorityRefusal``
     or an RPC refusal carrying ``field``/``detail``). A session never sends a different key than it
     started with, so /retry repeats the refusal: the copy names /new on every surface."""
     from agent.i18n import t
@@ -48,8 +51,8 @@ def stamp_failure(result: dict[str, Any], reason: str, retryable: bool) -> dict[
 
 # ---- failed-turn transcript boundary ----------------------------------------------------------
 # The Hermes-authored assistant row that closes a durable turn which ended without one. A
-# transcript boundary, NOT the model's answer: only a validated refusal category is interpolated;
-# raw provider prose stays in ``final_response``. Owned here so the core closer
+# transcript boundary, NOT the model's answer: no provider/model error or refusal detail is
+# ever interpolated (that rides ``final_response``). Owned here so the core closer
 # (``agent/conversation_loop.py::run_conversation``) and the gateway's own writer
 # (``gateway/run_turn.py::_hmwa_close_failed_turn``) say the same thing.
 
@@ -59,17 +62,6 @@ FAILED_TURN_NOTICE = (
 PARTIAL_FAILED_TURN_NOTICE = (
     "This turn did not complete. Some actions may already have run; verify their effects "
     "before resending."
-)
-# [daveey] The router refused the chat's own route before anything ran (a pinned subscription wall): a
-# resend repeats the refusal until the reset, so the boundary drops the "Send it again" advice. The
-# error card beside it carries the reset and the way out (/model).
-ROUTE_REFUSED_TURN_NOTICE = "Your request was not processed."
-# [daveey] A backend restart (``backend_exit``) stopped the turn before any tool ran: restart recovery
-# continues it (auto-continue / the boot sweep), and a For-you decision has no button left to press, so
-# "Send it again" would be wrong advice (self-heal desktop-3a6213ce74).
-RESTART_FAILED_TURN_NOTICE = (
-    "Hermes restarted before this turn finished. It continues automatically once the backend is back; "
-    "send it again only if nothing happens within a few minutes."
 )
 # A turn no person sent (a cron run, a process completion, a webhook delivery) lost across a gateway
 # restart, or fenced inside the running owner (a lost managed worker): it settles interrupted and is
@@ -93,96 +85,28 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 # SEEING their message: the user row is retained in the DISPLAY projection (never the model read)
 # and tagged with this display_kind, while the raw tool rounds + refusal detail collapse into
 # CONTENT_REFUSED_NOTICE. Rendered cross-surface (Desktop, CLI/TUI, ACP) as a greyed block.
-CONTENT_REFUSED_DISPLAY_KIND = "content_refused"
-CONTENT_REFUSED_NOTICE = (
-    "This message was refused by the model's safety filter — try a different query."
-)
-# messages.display_metadata key carrying the stored notice, so every surface renders one copy.
-CONTENT_REFUSED_METADATA_KEY = "content_refused"
-# [daveey] A refused turn may have run tools before the filter tripped: erasing it from the model's
-# context does not undo their effects, so the notice must not read as "nothing happened".
-REFUSED_TURN_ACTIONS_WARNING = "Some actions may already have run; verify their effects."
-
-
-def safe_refusal_category(category: Any) -> Optional[str]:
-    """[daveey] A provider refusal category fit for display: a short ASCII machine identifier, never
-    provider prose, markup or reasoning (``None`` otherwise)."""
-    if (isinstance(category, str) and 0 < len(category) <= 80
-            and all(c.isascii() and (c.isalnum() or c in "_-") for c in category)):
-        return category
-    return None
-
-
-def turn_ran_actions(turn_messages: Any) -> bool:
-    """True when the turn's rows show a tool call or result (a side effect may already have happened)."""
-    return any(
-        isinstance(row, dict) and (
-            row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
-        ) for row in turn_messages or ()
-    )
-
-
-def content_refused_notice(category: Any = None, *, ran_actions: bool = False) -> str:
-    """[daveey] The ``content_refused`` display notice: upstream's copy, plus the validated provider
-    category and the possible-side-effect warning. Display-only — never part of the model's context."""
-    safe = safe_refusal_category(category)
-    notice = (CONTENT_REFUSED_NOTICE if safe is None else
-              f"This message was refused by the model's safety filter (category: {safe}) — try a different query.")
-    return f"{notice} {REFUSED_TURN_ACTIONS_WARNING}" if ran_actions else notice
-
-
-def content_policy_blocked_result(
-    messages: list[dict], api_call_count: int, *, final_response: str, error_detail: str,
-    refusal_category: Any = None, boundary_row_id: Optional[int] = None,
-    ran_actions: bool = False,
-) -> dict[str, Any]:
-    """Terminal refusal result shared by HTTP-200 and exception paths. ``messages`` is clean
-    pre-refusal history; the category and possible-side-effect warning stay display-only.
-    ``boundary_row_id`` identifies the exact durable turn for owner-side retention."""
-    ran_actions = ran_actions is True
-    if ran_actions:
-        final_response = f"{final_response}\n\n{REFUSED_TURN_ACTIONS_WARNING}"
-    result = {
-        "final_response": final_response, "messages": messages, "api_calls": api_call_count,
-        "completed": False, "failed": True, "error": f"content_policy_blocked: {error_detail}",
-        "failure_reason": "content_policy_blocked", "failure_retryable": False,
-        "refusal_category": refusal_category,
-        "refused_turn_ran_actions": ran_actions,
-        "refused_turn_notice": content_refused_notice(refusal_category, ran_actions=ran_actions),
-    }
-    if boundary_row_id is not None:
-        result["refused_turn_boundary_row_id"] = boundary_row_id
-    return result
-
-
-def refused_turn_display_notice(result: Any) -> str:
-    """[daveey] Owner side: the notice to retain for a refused turn's result. Rebuilt from the result's
-    typed fields (re-validated, since a managed worker's result crosses a process boundary), never a
-    free-text field."""
-    if not isinstance(result, dict):
-        return CONTENT_REFUSED_NOTICE
-    return content_refused_notice(
-        result.get("refusal_category"), ran_actions=result.get("refused_turn_ran_actions") is True)
+# The kind, the notice and the display_metadata key are the stored row shape the store's retention
+# and open-time repair write, so they are defined once, in the transcript contract (imported above).
 
 
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
     if role == "assistant" and isinstance(content, str) and content.strip() in (
-        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, RESTART_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
 
 
-def failed_turn_notice(turn_messages: Any, *, restarted: bool = False) -> str:
-    """Boundary copy for a failed turn: never claim "not processed" when a tool may have run. ``restarted``:
-    the turn was stopped by a backend restart, whose recovery continues a turn that ran no tool. A
-    content-policy refusal never gets this boundary (it is retained as ``content_refused`` instead:
-    ``content_refused_notice``)."""
-    if turn_ran_actions(turn_messages):
-        return PARTIAL_FAILED_TURN_NOTICE
-    return RESTART_FAILED_TURN_NOTICE if restarted else FAILED_TURN_NOTICE
+def failed_turn_notice(turn_messages: Any) -> str:
+    """Boundary copy for a failed turn: never claim "not processed" when a tool may have run."""
+    for row in turn_messages or ():
+        if isinstance(row, dict) and (
+            row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
+        ):
+            return PARTIAL_FAILED_TURN_NOTICE
+    return FAILED_TURN_NOTICE
 
 
 def provider_label_for(provider: Any) -> str:
@@ -302,6 +226,10 @@ _EXHAUSTED_FIRST_ATTEMPT_LEADS: dict[str, str] = {
 
 # Terminal copy for a non-retryable provider rejection, keyed by classifier reason.
 _NONRETRYABLE_COPY: dict[str, str] = {
+    FailoverReason.reasoning_configuration.value: (
+        "{label} rejected the configured reasoning level for {model}. Choose an available reasoning effort "
+        "in the session/model settings or the relevant auxiliary task's reasoning_effort setting."
+    ),
     FailoverReason.model_not_found.value: (
         "Model '{model}' isn't available on {label}. Pick a different model with /model "
         "(or `hermes model` in a terminal).{prefix_hint}"
@@ -336,6 +264,18 @@ _NONRETRYABLE_COPY: dict[str, str] = {
         "A firewall/CDN in front of {label} blocked the request before it reached the model, so "
         "your key is probably fine. Set a custom User-Agent via the provider's extra_headers, check "
         "the proxy/WAF rules, or switch providers with /model."
+    ),
+    FailoverReason.region_blocked.value: (
+        "{label} doesn't serve requests from the region this one came from, so '{model}' can't "
+        "be reached from here; your key is fine. Switch to a provider that serves your region "
+        "with /model (or route through one that does)."
+    ),
+    FailoverReason.guardrail_blocked.value: (
+        "{label}'s prompt-injection guardrail rejected this request before it reached any model, so "
+        "the key is fine — a scanner judged the request payload (tool output is scanned too, not "
+        "just what you type), and retrying won't help. On OpenRouter: Workspaces → Guardrails → set "
+        "Prompt injection detection to Redact or Flag, or allowlist the phrase under Settings → "
+        "Privacy; the matched pattern names are in the error details."
     ),
 }
 _NONRETRYABLE_DEFAULT_COPY = (
@@ -374,6 +314,11 @@ FAILURE_CAUSE_GLOSS: dict[str, str] = {
     FailoverReason.auth.value: "the AI model service rejected the sign-in",
     FailoverReason.auth_permanent.value: "the AI model service rejected the sign-in",
     FailoverReason.upstream_blocked.value: "a firewall/CDN in front of the AI model service blocked the request",
+    FailoverReason.region_blocked.value: "the AI model service does not serve requests from this region",
+    FailoverReason.reasoning_configuration.value: (
+        "the AI model service does not allow the configured reasoning level for this model"
+    ),
+    FailoverReason.guardrail_blocked.value: "the AI model service's prompt-injection guardrail rejected the request",
     FailoverReason.model_not_found.value: "the model {subject} uses was not found at the AI model service",
     FailoverReason.content_policy_blocked.value: "the AI model service's safety filter rejected the request",
     FailoverReason.provider_policy_blocked.value: (
@@ -435,9 +380,8 @@ _ONE_OFF_COPY: dict[str, str] = {
         "your settings (compression.enabled). Run /compress to shrink it now, /new to start "
         "fresh, or pick a model with a bigger context window."
     ),
-    # Wording deliberately avoids the overflow phrases gateway/run_turn.py matches on
-    # (``_CONTEXT_OVERFLOW_ERROR_PHRASES``): this failure is transient, so the user's
-    # message must stay in the transcript and the session must not be auto-reset.
+    # Transient: stamped ``server_error`` (agent/turn_overflow.py), so the gateway keeps the user's
+    # message in the transcript and does not auto-reset the session.
     "server_context_rejection": (
         "The model server rejected this request as too large, but this conversation is only "
         "about {tokens:,} tokens — well under the {window:,}-token window Hermes knows for "
@@ -537,10 +481,67 @@ def oauth_relogin_command(provider: Any) -> str:
     slug = str(provider or "").strip().lower()
     if slug == "nous":
         return f"hermes {profile_cli_selector()}portal"
-    if _login_owned_by_external_cli(slug):
-        # `auth add` refuses a plugin with no auth_handler; the model flow runs the vendor CLI's login.
+    if slug == QWEN_OAUTH_PROVIDER:
+        # `auth add` only re-reads the discontinued login's token file; `hermes model` picks a replacement.
         return f"hermes {profile_cli_selector()}model"
+    if _login_owned_by_external_cli(slug):
+        # `auth add` refuses a plugin with no auth_handler. The plugin's own CLI login comes first:
+        # `hermes model` runs it too, but then saves the provider as the default.
+        from hermes_cli.auth_plugin_providers import plugin_profile
+
+        return declared_login_command(plugin_profile(slug)) or f"hermes {profile_cli_selector()}model"
     return f"hermes {profile_cli_selector()}auth add {slug} --type oauth"
+
+
+# Qwen OAuth was discontinued upstream (2026-04-15): no sign-in renews its token, so every
+# surface names one remedy, an API-key Qwen provider picked in `hermes model` (#161244).
+QWEN_OAUTH_PROVIDER = "qwen-oauth"
+_QWEN_API_KEY_PROVIDERS = ("alibaba-token-plan", "alibaba-coding-plan", "alibaba")
+_DISCONTINUED_LOGIN_COPY = "{label} rejected your saved sign-in, so the model can't be reached. {remedy}"
+
+
+def discontinued_login_remedy(provider: Any, *, command: str = "") -> str:
+    """The switch-provider sentence for a provider whose sign-in can no longer be renewed, else "".
+    ``command`` names the setting the failing run actually reads when it is not ``model.provider``
+    (``hermes model`` writes only that), e.g. ``cron.model_provider`` for an unpinned cron job."""
+    if str(provider or "").strip().lower() != QWEN_OAUTH_PROVIDER:
+        return ""
+    # A config key takes the slug, not the label: name both when the remedy is a `config set`.
+    *rest, last = (provider_label_for(slug) + (f" (`{slug}`)" if command else "") for slug in _QWEN_API_KEY_PROVIDERS)
+    return (
+        "Qwen OAuth sign-in was discontinued, so Hermes can't sign you in again: switch to an "
+        f"API-key Qwen provider with `{command or oauth_relogin_command(provider)}`: {', '.join(rest)} or {last}."
+    )
+
+
+def declared_login_command(profile: Any) -> str:
+    """The shell command for a plugin CLI's own sign-in: its resolved binary plus ``login_args``, or "".
+
+    Built from the profile's declaration and a PATH lookup only: hints are rendered on the gateway's
+    event loop, and a plugin's ``setup_status()`` can run its CLI (``claude auth status``) for seconds."""
+    login_args = tuple(getattr(profile, "login_args", ()) or ())
+    if profile is None or not login_args:
+        return ""
+    from hermes_cli.auth_external_process import external_process_command, resolve_external_process_command
+
+    command = external_process_command(profile)
+    binary = resolve_external_process_command(command) or command
+    return render_login_command([binary, *(str(part) for part in login_args)]) if binary else ""
+
+
+def render_login_command(argv: list[str]) -> str:
+    """``argv`` as one line a user can paste into their shell, or "" when no single line would run."""
+    import sys
+
+    if sys.platform == "win32":
+        # No POSIX quotes on Windows, and a quoted path runs in cmd.exe but not PowerShell (it needs `&`): keep the fallback.
+        import subprocess
+
+        line = subprocess.list2cmdline(argv)
+        return "" if line.startswith('"') else line
+    import shlex
+
+    return shlex.join(argv)
 
 
 def _login_owned_by_external_cli(slug: str) -> bool:
@@ -549,32 +550,42 @@ def _login_owned_by_external_cli(slug: str) -> bool:
     return getattr(plugin_profile(slug), "auth_type", "") == "external_process" and plugin_auth_handler(slug) is None
 
 
-def relogin_command_hint(provider: Any) -> str:
-    """Re-sign-in command for a rejected credential on surfaces that may not know the provider:
-    the exact OAuth command for a known OAuth slug, ``hermes auth add <slug>`` for a known API-key
-    slug, and the ``<provider>`` placeholder when the slug is unknown — always carrying the
-    ``-p <profile>`` selector so a profile user never re-signs the ROOT store (#114012)."""
+def auth_add_command(slug: str, *, auth_type: Optional[str] = None) -> str:
+    """``hermes [-p <profile> ]auth add <slug>[ --type <auth_type>]`` for the active profile's store."""
     from hermes_constants import profile_cli_selector
 
+    return f"hermes {profile_cli_selector()}auth add {slug}" + (f" --type {auth_type}" if auth_type else "")
+
+
+def relogin_command_hint(provider: Any, agent: Any = None) -> str:
+    """Re-sign-in command for a rejected credential on surfaces that may not know the provider:
+    the exact OAuth command for a known OAuth slug (or when ``agent``'s live credential is a sign-in),
+    ``hermes auth add <slug>`` for a known API-key slug, and the ``<provider>`` placeholder when the
+    slug is unknown — always carrying the ``-p <profile>`` selector so a profile user never re-signs
+    the ROOT store (#114012)."""
     slug = str(provider or "").strip().lower()
     if not slug:
-        return f"hermes {profile_cli_selector()}auth add <provider>"
+        return auth_add_command("<provider>")
     from agent.error_surface import auth_kind
 
-    if _login_owned_by_external_cli(slug) or auth_kind(slug) == "oauth":
+    if _login_owned_by_external_cli(slug) or auth_kind(slug, agent) == "oauth":
         return oauth_relogin_command(slug)
-    return f"hermes {profile_cli_selector()}auth add {slug}"
+    return auth_add_command(slug)
 
 
 def nonretryable_copy(
     classified: Any, *, provider: Any, model: Any, summary: str, prefix_suggestion: Optional[str] = None,
+    agent: Any = None,
 ) -> str:
-    """Chat copy for a terminal non-retryable rejection (auth, model missing, TLS, generic 4xx)."""
+    """Chat copy for a terminal non-retryable rejection (auth, model missing, TLS, generic 4xx).
+
+    ``agent`` is the turn's agent: a sign-in it sent (a Claude Code login on Anthropic) gets the
+    re-login copy even when the provider sits on the API-keys tab (#158828)."""
     label = provider_label_for(provider)
     if getattr(classified, "is_auth", False):
         from agent.error_surface import auth_kind
 
-        template = _AUTH_COPY[auth_kind(str(provider or ""))]
+        template = _AUTH_COPY[auth_kind(str(provider or ""), agent)]
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
     prefix_hint = (
@@ -582,8 +593,12 @@ def nonretryable_copy(
         f"'{prefix_suggestion}'?"
         if prefix_suggestion else ""
     )
+    remedy = discontinued_login_remedy(provider) if getattr(classified, "is_auth", False) else ""
+    if remedy:
+        template = _DISCONTINUED_LOGIN_COPY
+    relogin = oauth_relogin_command(provider) if "{relogin}" in template else ""
     body = template.format(label=label, model=model, home=display_hermes_home(), prefix_hint=prefix_hint,
-                           relogin=oauth_relogin_command(provider))
+                           relogin=relogin, remedy=remedy)
     return f"{body}\n\nProvider said: {summary}"
 
 
@@ -604,3 +619,19 @@ def short_detail(exc: Any, limit: int = 200) -> str:
 class _Defaults(dict):
     def __missing__(self, key: str) -> str:
         return ""
+
+
+# Terminal status label per non-retryable reason (default names the HTTP status).
+_NONRETRYABLE_LABELS = {
+    FailoverReason.reasoning_configuration: "Reasoning configuration rejected; configure an available reasoning effort",
+    FailoverReason.content_policy_blocked: "The provider's safety filter refused this request",
+    FailoverReason.upstream_blocked: "A firewall/CDN in front of the provider blocked this request",
+    FailoverReason.region_blocked: "The provider does not serve requests from your region",
+    FailoverReason.guardrail_blocked: "The provider's prompt-injection guardrail rejected this request",
+    FailoverReason.ssl_cert_verification: "The provider's security certificate could not be verified",
+    # Only reached after the one-shot image shrink ran (recover_after_classification sets the flag first).
+    FailoverReason.image_too_large: "Request still exceeded the provider's size limit after shrinking images",
+}
+_REASON_EXTRA_LINES = {FailoverReason.region_blocked: (  # Extra guidance without branching the ladder below.
+    "   💡 The provider doesn't serve this region for this model — the key itself was accepted.",
+    "      Switch providers (or egress from a supported region) with /model.")}

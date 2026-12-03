@@ -138,12 +138,13 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     if room_plumbing or (_row_follows_profile(row) and not composer_profile_matches):
         return {}
     overrides: dict = {}
-    model = str(row.get("model") or model_config.get("model") or "").strip()
-    # Canonical route reader shared with CLI --resume: nested ``gateway_runtime`` (the route the messaging
-    # gateway last ran) before the TUI's top-level keys, then a routable ``billing_provider`` (#125942).
-    from hermes_state import SessionDB
-    route = SessionDB.session_gateway_runtime(row)
-    provider, base_url, api_mode = (str(route.get(k) or "").strip() for k in ("provider", "base_url", "api_mode"))
+    # Canonical model + route readers shared with CLI --resume: the pick, not a fallback that rewrote the
+    # billing column; then nested ``gateway_runtime`` before the TUI's top-level keys, then a routable
+    # ``billing_provider`` (#125942).
+    from persistence.gateway.routing import resume_route
+    model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
+                                billing_base_url=row.get("billing_base_url"))
+    provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint
@@ -178,8 +179,7 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
         overrides["reasoning_config_override"] = reasoning_config
     if service_tier:  # None = "inherit the profile" at _make_agent; "" = real override "no priority tier"
         overrides["service_tier_override"] = "" if service_tier.lower() == "normal" else service_tier
-    from tui_gateway.class_routing import restore_class_overrides
-    return restore_class_overrides(model, model_config, overrides, session_id=row.get("id"))
+    return overrides
 
 
 def _scoped_session_provider(agent, session: dict) -> str:
@@ -189,14 +189,46 @@ def _scoped_session_provider(agent, session: dict) -> str:
         return _runtime_model_config(agent).get("provider") or "custom"
 
 
+def _session_route_view(agent):
+    """The agent as the SESSION's own route: a voice turn's route and a turn-scoped provider fallback both
+    leave the live fields on another model until the next turn restores the primary, so a settings save in
+    between must persist the primary snapshot, never the route standing in for it."""
+    from agent.voice_turn_route import _SessionRuntimeView, session_runtime_view
+    view = session_runtime_view(agent)
+    primary = getattr(agent, "_primary_runtime", None)
+    if getattr(agent, "_provider_fallback_active", False) is True and isinstance(primary, dict) and primary.get("model"):
+        view = _SessionRuntimeView(view, {"snapshot": primary, "reasoning_config": getattr(view, "reasoning_config", None)})
+    return view
+
+
 def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     """Merge the agent's CURRENT runtime identity onto the row's persisted ``model_config``. Falsy agent
     attributes DELETE the key rather than skip the write: resume reads provider/endpoint from this JSON
     (model column written separately), so a stale provider would route the resumed chat to the wrong endpoint."""
-    # [daveey] Also persists the class-routing policy (``model_routing``); see tui_gateway.class_routing.
-    from agent.voice_turn_route import session_runtime_view
-    from tui_gateway.class_routing import runtime_model_config
-    return runtime_model_config(agent, existing, session_runtime_view, logger)
+    config = dict(existing or {})
+    agent = _session_route_view(agent)
+    attr = lambda k: str(getattr(agent, k, "") or "").strip()
+    model, base_url = attr("model"), attr("base_url")
+    from hermes_cli.runtime_provider_custom import session_provider_identity
+    provider = session_provider_identity(attr("provider"), attr("requested_provider"), base_url, model)
+    reasoning_config = getattr(agent, "reasoning_config", None)
+    live = {
+        "model": model, "provider": provider, "base_url": base_url, "api_mode": attr("api_mode"),
+        # An empty dict is still a real (present) reasoning config.
+        "reasoning_config": reasoning_config if isinstance(reasoning_config, dict) else None,
+        "service_tier": getattr(agent, "service_tier", None),
+    }
+    for key, value in live.items():
+        if value or isinstance(value, dict):
+            config[key] = value
+        else:
+            config.pop(key, None)
+    if isinstance(nested := config.get("gateway_runtime"), dict) and nested.get("provider"):
+        # Resume reads the nested route first, and its model before the top-level pick: an older CLI or
+        # gateway route left in place would undo this pick on reopen, so it takes the live pair too.
+        config["gateway_runtime"] = {k: v for k, v in (
+            ("provider", provider), ("base_url", base_url), ("api_mode", attr("api_mode")), ("model", model)) if v}
+    return config
 
 
 def _persist_live_session_runtime(session: dict | None) -> None:
@@ -205,28 +237,27 @@ def _persist_live_session_runtime(session: dict | None) -> None:
     if live is None:
         return
     agent, session_key, db = live
+    from persistence.conversation.sessions import ReplaceSessionConfig
     try:
-        row = db.get_session(session_key) or {}
-        model_config = _runtime_model_config(agent, _parse_model_config(row.get("model_config")))
-        if isinstance(composer_profile := session.get("composer_override_profile"), dict):
-            model_config["composer_override_profile"] = composer_profile
-        elif "composer_override_profile" in session:
-            model_config.pop("composer_override_profile", None)
-        if (tier_override := session.get("create_service_tier_override")) is not None:
-            # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
-            model_config["service_tier"] = tier_override or "normal"
-        model = str(model_config.get("model") or "").strip()
-        if hasattr(db, "update_session_meta"):
-            db.update_session_meta(session_key, json.dumps(model_config), model or None)
-        elif model and hasattr(db, "update_session_model"):
-            db.update_session_model(session_key, model)
+        with _persistence_for(db) as persistence:
+            row = persistence.sessions.get(session_key)
+            model_config = _runtime_model_config(agent, row.model_config if row is not None else None)
+            if isinstance(composer_profile := session.get("composer_override_profile"), dict):
+                model_config["composer_override_profile"] = composer_profile
+            elif "composer_override_profile" in session:
+                model_config.pop("composer_override_profile", None)
+            if (tier_override := session.get("create_service_tier_override")) is not None:
+                # agent.service_tier is None for explicit normal; without this the distinction is erased on every persist.
+                model_config["service_tier"] = tier_override or "normal"
+            model = str(model_config.get("model") or "").strip()
+            persistence.sessions.replace_session_config(session_key, ReplaceSessionConfig(model_config, model or None))
     except Exception:
         logger.debug("failed to persist live session runtime", exc_info=True)
 
 def _load_approval_mode() -> str:
     """Effective ``approvals.mode`` via the gate's own ``_get_approval_mode`` (a raw re-read missed the
     managed overlay and ``${VAR}`` expansion)."""
-    from tools.approval_context import _get_approval_mode
+    from approval.context import _get_approval_mode
     mode = _get_approval_mode()
     return mode if mode in _APPROVAL_MODES else "manual"
 
@@ -310,7 +341,7 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     """Toolsets that exist because of the CLIENT (off ``_HERMES_CORE_TOOLS``; this is the one gate).
     ``platform`` is the SESSION's source, never a process env var: the desktop may drive a URL/cloud
     backend where ``HERMES_DESKTOP`` is unset (AGENTS.md surface rule)."""
-    from toolsets import CLIENT_SURFACE_TOOLSETS
+    from tools.toolsets import CLIENT_SURFACE_TOOLSETS
     return set(CLIENT_SURFACE_TOOLSETS) if platform == "desktop" else {"project"}
 
 
@@ -354,7 +385,7 @@ def _resolve_explicit_toolsets(explicit: list[str], validate_toolset) -> list[st
         return built_in
     try:  # (enabled, disabled) MCP server names from raw config; both empty on any failure
         from hermes_cli.config import read_raw_config
-        from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp.common import mcp_server_enabled
         raw_cfg = read_raw_config()
         mcp_servers = raw_cfg.get("mcp_servers") if isinstance(raw_cfg.get("mcp_servers"), dict) else {}
         mcp_names, mcp_disabled = set(), set()
@@ -391,7 +422,7 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
             if selection is not None:
                 return sorted(_with_session_toolsets(selection, session_platform))
     try:
-        from toolsets import validate_toolset
+        from tools.toolsets import validate_toolset
     except Exception:
         validate_toolset = None
     if explicit and validate_toolset is not None:
@@ -402,7 +433,8 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
         fallback_notice = "[tui] no valid HERMES_TUI_TOOLSETS entries; using configured CLI toolsets"
     try:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools, _platform_toolsets_explicitly_saved
+        from hermes_cli.tools_config import _platform_toolsets_explicitly_saved
+        from tools.toolsets import _get_platform_tools
         cfg = load_config()
         # include_default_mcp_servers=True is the runtime variant (the agent must be able to call
         # default MCP servers); the config-editing variant would silently drop MCP tools from the TUI.
@@ -500,10 +532,6 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
     try:
         return _RuntimeFallbackResolution(resolve_runtime_provider(**(resolve_kwargs or {})), None, False)
     except AuthError as primary_exc:
-        from hermes_cli.fallback_errors import ProviderFallbackError
-        kwargs = resolve_kwargs or {}
-        failures = [(kwargs.get("requested") or primary_exc.provider,
-                     kwargs.get("target_model") or "", primary_exc)]
         for entry in _load_fallback_model() or []:
             fb_provider = str(entry.get("provider") or "").strip() if isinstance(entry, dict) else ""
             fb_model = str(entry.get("model") or "").strip() if isinstance(entry, dict) else ""
@@ -520,48 +548,12 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                     "Primary %s (%s), falling back to %s model %s",
                     primary_failure_wording(primary_exc)[0], primary_exc, fb_provider, fb_model)
                 return _RuntimeFallbackResolution(runtime, fb_model, True)
-            except Exception as fb_exc:
-                # A logger bound by name: health's BLE001 recognises `<name>.warning(..., exc_info=True)`. [daveey]
-                logger = logging.getLogger(__name__)
-                logger.warning(
-                    "Fallback %s model %s failed: %s: %s",
-                    fb_provider, fb_model, type(fb_exc).__name__, fb_exc, exc_info=True)
-                failures.append((fb_provider, fb_model, fb_exc))
-        if len(failures) > 1:
-            raise ProviderFallbackError(failures) from primary_exc
+            except Exception:
+                continue
         raise
 
 
-def _resolve_runtime_or_defer_wall(resolve_kwargs, model, provider, overrides, session_id) -> _RuntimeFallbackResolution:
-    """[daveey] The primary runtime, or a deferral when the session's router-picked model is behind a far
-    subscription quota wall.
-
-    Desktop chats 20261031_222913_405ade and 20261031_064851_d0f106 (hub, 11-13): the router had put both on
-    openai-codex/gpt-6-astra; when the Codex subscription walled until 11-17 every turn failed at agent build
-    ("Subscription quota unavailable ... gpt-6-astra", 187 times) although claude-opus-5-5 and claude-fable-5-2
-    in the same class were available. The reroute for that case (agent/model_routing_walls.py) was wired into
-    the messaging gateway's pre-build lookup only; this resolver has no session identity, so the wall was
-    final here. A session's own key or foreign endpoint is never deferred; the provider's own base_url and an
-    api_mode a resumed row persisted override nothing (``overrides_endpoint``, the gateway's predicate). On a
-    deferral *overrides* is cleared: the row's endpoint and wire belong to the walled route, not the new one."""
-    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
-    try:
-        return _resolve_runtime_with_fallback(resolve_kwargs)
-    except SubscriptionQuotaUnavailable as wall:
-        from agent.model_routing_managed import overrides_endpoint
-        from agent.model_routing_walls import log_not_deferred
-        from tui_gateway.class_routing import walled_pin_deferral
-        if overrides.get("api_key") or overrides_endpoint(provider, overrides.get("base_url"), _load_cfg()):
-            log_not_deferred(wall, "key" if overrides.get("api_key") else "endpoint")
-            raise
-        deferred = walled_pin_deferral(wall, model, provider, session_id)
-        if deferred is None:
-            raise
-        overrides.clear()
-        return _RuntimeFallbackResolution(deferred, None, False)
-
-
-def _resolve_agent_model_runtime(model_override, provider_override, routing_session_id=None) -> tuple[str, dict]:
+def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str, dict]:
     """(model, runtime) for a new agent; a per-session override (/model switch or a resumed row's persisted
     runtime) wins over global config/env. Older rows stored the resolved provider "custom" (no named entry
     matches) — recover the identity from the persisted base_url or the rebuild fails "No LLM provider
@@ -572,13 +564,14 @@ def _resolve_agent_model_runtime(model_override, provider_override, routing_sess
         override_base_url = model_override.get("base_url")
         resolve_kwargs = {}
         provider_norm = str(requested_provider or "").strip().lower()
-        # A bare ``custom`` or empty provider is re-derived before the pin is judged, by the function the
-        # managed-pin gate shares; an empty one names no route either, and once the main slot targets another
-        # model it 404s (#132648).
-        from hermes_cli.runtime_provider_custom import rederived_override_provider
-        requested_provider = rederived_override_provider(
-            model, requested_provider, override_base_url,
-            config_model="" if provider_norm else _config_model_target()[0])
+        # An empty provider names no route either; once the main slot targets another model it 404s (#132648).
+        if provider_norm == "custom":
+            from hermes_cli.runtime_provider import canonical_custom_identity
+            if recovered := canonical_custom_identity(base_url=override_base_url or None, model=model or None):
+                requested_provider = recovered
+        elif not provider_norm and _config_model_target()[0] != model:
+            from hermes_cli.runtime_provider_custom import empty_provider_identity
+            requested_provider = empty_provider_identity(override_base_url, model) or requested_provider
         if provider_norm == "custom" and override_base_url:
             # Failing identity recovery, still hand base_url to the direct-alias branch so pool/env credentials resolve.
             resolve_kwargs["explicit_base_url"] = override_base_url
@@ -595,10 +588,7 @@ def _resolve_agent_model_runtime(model_override, provider_override, routing_sess
             requested_provider = provider_override
         resolve_kwargs = {"requested": requested_provider, "target_model": model or None}
         overrides = {}
-    from tui_gateway.class_routing import deferred_runtime
-    if (deferred := deferred_runtime(model, requested_provider, _load_cfg())) is not None:
-        return model, deferred
-    resolution = _resolve_runtime_or_defer_wall(resolve_kwargs, model, requested_provider, overrides, routing_session_id)
+    resolution = _resolve_runtime_with_fallback(resolve_kwargs)
     if resolution.used_fallback:
         if not resolution.selected_model:
             raise RuntimeError("Auth fallback resolved without a model")
@@ -612,9 +602,16 @@ def _resolve_agent_model_runtime(model_override, provider_override, routing_sess
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
-    if resolution.runtime.get("source") == "local-runtime":
-        # Live supervisor beat any persisted loopback URL for this identity.
+    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+    alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
+    if alias or resolution.runtime.get("source") == "local-runtime":
+        # The alias names the server that serves it now: the live supervisor's, or a configured
+        # ``providers.llamacpp`` entry's. A row's loopback URL from an earlier boot never replaces it.
         overrides.pop("base_url", None)
+    if alias:
+        # A pick's key belongs to the address the pick resolved; the server that serves the alias
+        # now is called with the key resolved for it.
+        overrides.pop("api_key", None)
     resolution.runtime.update({k: v for k, v in overrides.items() if v})
     if any(overrides.values()):
         _rederive_per_model_route(model, resolution.runtime)
@@ -661,7 +658,7 @@ def _make_agent(
     model_override: dict | str | None = None, provider_override: str | None = None,
     reasoning_config_override: dict | None = None, service_tier_override: str | None = None,
     platform_override: str | None = None, context_cwd_is_launch_artifact: bool | None = None,
-    cwd_override: str | None = None, auth_user_id: str | None = None):
+    cwd_override: str | None = None, auth_user_id: str | None = None, persistence=None):
     # AC-4 test seam: dead unless armed by the isolated certify harness.
     from tui_gateway.synthetic_turn import maybe_build_synthetic_agent
     synthetic = maybe_build_synthetic_agent(session_id or key, model_override)
@@ -674,28 +671,18 @@ def _make_agent(
     for _mod in ("hermes_cli.mcp_startup", "tui_gateway.entry"):
         with contextlib.suppress(Exception):
             importlib.import_module(_mod).wait_for_mcp_discovery()
-    # [daveey] A plugin enabled after this process booted (hermes plugins enable reaches neither a
-    # per-profile ``serve --isolated`` backend nor ``_discovered``'s early return) loads here, at a
-    # session boundary, before the agent snapshots its tools; a no-op stat check when nothing changed.
-    from hermes_cli.plugins_refresh import refresh_plugins_for_new_session
-    refresh_plugins_for_new_session()
     cfg = _load_cfg()
     # Load hooks alongside the same profile config used to construct this agent.
     from agent.shell_hooks import register_from_config
     register_from_config(cfg)
     system_prompt = _startup_system_prompt(cfg, session_id or key)
-    model, runtime = _resolve_agent_model_runtime(model_override, provider_override, session_id or key)
+    model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
     with _sessions_lock:
         session = _sessions.get(sid)
-    # [daveey] A start that pinned a closed toolset allowlist keeps it for the whole lineage (resume, compression,
-    # branch). A failed lookup raises: never build a wider agent than the start allowed.
-    _build_db = session_db if session_db is not None else _get_db()
-    from tui_gateway.session_start_requests import StartStore
-    toolset_pin = StartStore.session_toolsets_for(_build_db, session_id or key)
     agent = AIAgent(
         model=model, max_iterations=_cfg_max_turns(cfg), provider=runtime.get("provider"),
         requested_provider=runtime.get("requested_provider"),
@@ -706,8 +693,9 @@ def _make_agent(
         reasoning_config=(
             reasoning_config_override if reasoning_config_override is not None else _load_reasoning_config(str(model or ""))),
         service_tier=service_tier_override if service_tier_override is not None else _load_service_tier(),
-        enabled_toolsets=list(toolset_pin) if toolset_pin else onboarding_toolsets(
-            _load_enabled_toolsets(platform), _build_db, session_id or key),
+        enabled_toolsets=onboarding_toolsets(_load_enabled_toolsets(platform),
+                                             session_db if session_db is not None else _get_db(), session_id or key,
+                                             persistence=persistence if session_db is not None else _launch_persistence()),
         disabled_toolsets=_load_disabled_toolsets(),
         # OpenRouter provider_routing prefs (gateway + CLI parity).
         providers_allowed=_pr.get("only"), providers_ignored=_pr.get("ignore"), providers_order=_pr.get("order"),
@@ -717,7 +705,9 @@ def _make_agent(
         # The dashboard login identity reaches memory providers as the runtime user, like a gateway user id.
         # Builds that run before the record exists (branch, eager resume, compute host) pass it explicitly.
         user_id=auth_user_id if auth_user_id is not None else _session_auth_user_id(session),
-        session_db=_build_db, ephemeral_system_prompt=system_prompt or None,
+        session_db=session_db if session_db is not None else _get_db(),
+        persistence=persistence if session_db is not None else _launch_persistence(),
+        ephemeral_system_prompt=system_prompt or None,
         checkpoints_enabled=_resolve_checkpoints_enabled(cfg),
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
         skip_context_files=ignore_rules, skip_memory=ignore_rules, fallback_model=_load_fallback_model(),
@@ -727,9 +717,8 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
-    agent._toolset_pin = toolset_pin
     if fallback_notice:
-        # Emitted once on the first successful reply via _emit_pending_fallback_notice -> status_callback.
+        # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
     return agent
 

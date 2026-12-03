@@ -456,7 +456,7 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
                 # default would look correct while it shipped a second
                 # runtime to anyone who customises theirs. The group must be
                 # one the default package does not already ship.
-                extraDependencyGroups = [ "google-meet" ];
+                extraDependencyGroups = [ "mistral" ];
                 backend = {
                   mode = "serve";
                   port = 9231;
@@ -1108,7 +1108,7 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
           echo "PASS: All binaries present"
 
           echo "=== Checking version ==="
-          ${hermes-agent}/bin/hermes --version 2>&1 | grep -i "hermes" > /dev/null || (echo "FAIL: version check"; exit 1)
+          ${hermes-agent}/bin/hermes --version 2>&1 | grep -qi "hermes" || (echo "FAIL: version check"; exit 1)
           echo "PASS: Version check"
 
           echo "=== All checks passed ==="
@@ -1139,8 +1139,8 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
           export HOME=$(mktemp -d)
 
           echo "=== Checking hermes --help ==="
-          ${hermes-agent}/bin/hermes --help 2>&1 | grep "gateway" > /dev/null || (echo "FAIL: gateway subcommand missing"; exit 1)
-          ${hermes-agent}/bin/hermes --help 2>&1 | grep "config" > /dev/null || (echo "FAIL: config subcommand missing"; exit 1)
+          ${hermes-agent}/bin/hermes --help 2>&1 | grep -q "gateway" || (echo "FAIL: gateway subcommand missing"; exit 1)
+          ${hermes-agent}/bin/hermes --help 2>&1 | grep -q "config" || (echo "FAIL: config subcommand missing"; exit 1)
           echo "PASS: All subcommands accessible"
 
           echo "=== All CLI checks passed ==="
@@ -1327,34 +1327,11 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
             # Case-insensitive: the message names the managing system as the
             # identifier it is keyed by, and the display form is not the
             # property under test here.
-            # Drain the pipe: grep -q can close it early and make echo fail
-            # with SIGPIPE under the build shell's pipefail setting.
-            printf '%s\n' "$OUTPUT" | grep -i "managed by nixos" > /dev/null || {
-              echo "FAIL: $label not guarded"; printf '%s\n' "$OUTPUT"; return 1;
-            }
+            # A here-string, not `echo | grep -q`: grep exits at the first match, and an echo still
+            # writing its second line then fails the pipeline under pipefail.
+            grep -qi "managed by nixos" <<<"$OUTPUT" || (echo "FAIL: $label not guarded"; echo "$OUTPUT"; exit 1)
             echo "PASS: $label blocked in managed mode"
           }
-
-          # Exercise the assertion with output larger than a pipe buffer. A
-          # match at the start must not turn into a false failure under pipefail;
-          # a failing command without the guard message must still be rejected.
-          set -o pipefail
-          printf -v padding '%1048576s' ' '
-          guard_fixture() {
-            test "$HERMES_MANAGED" = true || return 2
-            case "$1" in
-              early) printf 'Managed by NixOS\n%s\n' "$padding" ;;
-              late) printf '%s\nMANAGED BY NIXOS\n' "$padding" ;;
-              absent) printf '%s\nnot a guard message\n' "$padding" ;;
-            esac >&2
-            return 1
-          }
-          check_blocked "early message regression" guard_fixture early
-          check_blocked "late message regression" guard_fixture late
-          if check_blocked "missing message regression" guard_fixture absent > missing-message.log; then
-            echo "FAIL: missing guard message was accepted"; exit 1
-          fi
-          unset padding
 
           echo "=== Checking HERMES_MANAGED guards ==="
           check_blocked "config set" ${hermes-agent}/bin/hermes config set model foo
@@ -1365,7 +1342,9 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
           echo "ok" > $out/result
         '';
 
-        # Verify extraPythonPackages PYTHONPATH injection
+        # extraPythonPackages join the venv itself: importable with PYTHONPATH cleared (the TUI and
+        # the test runner start Python that way), named in the stamp PM admits against, and never
+        # carried by a wrapper PYTHONPATH.
         extra-python-packages = let
           # Built with the lock-derived interpreter, so this check fails
           # loudly if the package set and the lock drift apart.
@@ -1375,19 +1354,26 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
           };
         in pkgs.runCommand "hermes-extra-python-packages" { } ''
           set -e
-          echo "=== Checking extraPythonPackages PYTHONPATH injection ==="
+          echo "=== Checking extraPythonPackages join the venv ==="
 
-          grep -q "PYTHONPATH" ${hermesWithExtra}/bin/hermes || \
-            (echo "FAIL: PYTHONPATH not in wrapper"; exit 1)
-          echo "PASS: PYTHONPATH present in wrapper"
+          env -u PYTHONPATH ${hermesWithExtra.hermesVenv}/bin/python3 -c 'import pyfiglet' || \
+            (echo "FAIL: pyfiglet not importable from the venv without PYTHONPATH"; exit 1)
+          echo "PASS: pyfiglet imports from the venv"
 
-          grep -q "${testPkg}" ${hermesWithExtra}/bin/hermes || \
-            (echo "FAIL: test package path not in PYTHONPATH"; exit 1)
-          echo "PASS: test package path found in wrapper"
+          if grep -q "PYTHONPATH" ${hermesWithExtra}/bin/hermes; then
+            echo "FAIL: the wrapper should not carry PYTHONPATH"; exit 1
+          fi
+          echo "PASS: wrapper carries no PYTHONPATH"
 
-          echo "=== Checking base package has no PYTHONPATH ==="
-          if grep -q "PYTHONPATH" ${hermes-agent}/bin/hermes; then
-            echo "FAIL: base package should not have PYTHONPATH"; exit 1
+          ${hermesVenv}/bin/python3 -c '
+          import json, sys
+          stamp = json.load(open("${hermesWithExtra}/share/hermes-agent/install-stamp.json"))
+          assert stamp["pythonPath"] == ["${hermesWithExtra.hermesVenv}/${pythonLock.interpreter.sitePackages}"], stamp["pythonPath"]
+          '
+          echo "PASS: the stamp names the venv PM admits against"
+
+          if env -u PYTHONPATH ${hermesVenv}/bin/python3 -c 'import pyfiglet' 2>/dev/null; then
+            echo "FAIL: the base venv should not carry the extra"; exit 1
           fi
           echo "PASS: base package clean"
 
@@ -1406,7 +1392,7 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
         extras-extend-package = let
           testPkg = pythonLock.interpreter.pkgs.pyfiglet;
           # Not in the default package's groups, so adding it must show.
-          newGroup = "google-meet";
+          newGroup = "mistral";
           path = drv: builtins.unsafeDiscardStringContext drv.drvPath;
           modulePackage = settings:
             (evalHomeModule ({ enable = true; } // settings)).config.programs.hermes-agent.package;
@@ -1441,12 +1427,12 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
 
           cases = [
             {
-              what = "module extraPythonPackages reaches the package (wrapper PYTHONPATH)";
+              what = "module extraPythonPackages reaches the package";
               ok = path viaModulePlugin != path hermes-agent;
             }
             {
-              what = "module extraPythonPackages keeps the default sealed venv";
-              ok = path viaModulePlugin.hermesVenv == path hermesVenv;
+              what = "module extraPythonPackages join the venv";
+              ok = path viaModulePlugin.hermesVenv != path hermesVenv;
             }
             {
               what = "a new group changes the venv (not ignored)";

@@ -22,6 +22,7 @@ _TURN_ERROR_CODE_COPY: dict[str, tuple[str, str]] = {
     "rate_limit": ("The model provider is rate-limiting requests", "Wait a moment, then /retry."),
     "upstream_rate_limit": ("The model provider is rate-limiting requests", "Wait a moment, then /retry."),
     "upstream_blocked": ("A firewall/CDN in front of the model provider blocked the request", "Set a User-Agent via the provider's extra_headers, or switch with /model."),
+    "region_blocked": ("The model provider does not serve requests from your region", "Switch provider or model with /model."),
     "overloaded": ("The model provider is overloaded", "Wait a moment, then /retry."),
     "server_error": ("The model provider had an internal error", "Wait a moment, then /retry."),
     "timeout": ("The model provider did not answer in time", "Try /retry; if it keeps happening, switch with /model."),
@@ -30,27 +31,14 @@ _TURN_ERROR_CODE_COPY: dict[str, tuple[str, str]] = {
     "model_not_found": ("The model provider does not know this model", "Pick another model with /model."),
     "content_policy_blocked": ("The model provider refused this request (content policy)", "Rephrase and send again."),
     "provider_policy_blocked": ("The model provider refused this request (account policy)", "Switch with /model."),
+    "guardrail_blocked": ("The model provider's prompt-injection guardrail blocked the request (not your key)",
+                          "Change the guardrail to Redact or Flag in the provider's settings, or switch with /model."),
     "format_error": ("The model provider rejected the request format", "Try /retry; if it persists, switch with /model."),
     # The managed local model server (llama.cpp) is down: starting, or switched off.
     "local_runtime_unavailable": ("The local model server is not running",
                                   "Try /retry once it is up, or switch with /model."),
     "ssl_cert_verification": ("The connection to the model provider could not be verified (TLS)",
                               "Check the endpoint's certificate, then /retry."),
-    # [daveey] Not a provider verdict: the turn's session lease was lost (another owner claimed it).
-    "session_turn_lease_lost": ("Hermes stopped this turn because it lost ownership of the session",
-                                "Send /retry to run it again."),
-    # [daveey] Not a provider verdict: a forced core update stopped a turn that does not continue on its own.
-    "core_update_forced_stop": ("Hermes stopped this turn for a forced update",
-                                "Send your message again (or /retry) to continue."),
-    # [daveey] Admission refusals: another live process (often another device's Desktop) holds the chat.
-    # They fell through to the gateway layer's "internal error" copy, which reads like a crash.
-    "SESSION_NOT_OWNED": ("This chat is open in another Hermes window or device",
-                          "Use it there, or start a new chat with /new."),
-    "SESSION_COORDINATION_UNAVAILABLE": ("Hermes could not check whether this chat is open somewhere else",
-                                         "Send /retry; type /logs for the trace."),
-    # [daveey] The chat's pinned route refused before any model ran (a subscription quota wall): /retry
-    # repeats the refusal until the reset, so the way out is another model.
-    "route_refused": ("This chat's model is unavailable", "Use /model to switch, or resend after the reset."),
 }
 
 _TURN_ERROR_LAYER_COPY: dict[str, tuple[str, str]] = {
@@ -70,10 +58,6 @@ _TURN_ERROR_NO_RETRY_HINT: dict[str, str] = {
     "local_runtime_unavailable": ("Start the local model server (Hermes desktop app, or `hermes model` → "
                                   "Local models), or switch with /model."),
 }
-
-# [daveey] Codes whose descriptor ``message`` is already the whole user-facing sentence (what happened, the reset,
-# /model): it is the turn text, as on the gateway path (``agent/error_surface.py`` ``_OWN_SENTENCE_REASONS``).
-_OWN_SENTENCE_CODES = {"route_refused"}
 
 _TURN_ERROR_DEFAULT = ("The request failed", "Send /retry, or switch with /model.")
 
@@ -105,11 +89,7 @@ def turn_error_hint(surface: dict | None, recoverable: bool = True) -> str:
 
 def turn_error_text(error: Any, surface: dict | None = None, *, recoverable: bool = True) -> str:
     """The assistant-slot text for a turn that produced no reply: title, what it means for the
-    user, the raw provider detail on its own dimmed-able line, and the next step. A code in
-    ``_OWN_SENTENCE_CODES`` whose descriptor carries ``message`` reads as that sentence alone."""
-    if isinstance(surface, dict) and surface.get("code") in _OWN_SENTENCE_CODES:
-        if isinstance(own := surface.get("message"), str) and own.strip():
-            return own.strip()
+    user, the raw provider detail on its own dimmed-able line, and the next step."""
     detail = " ".join(str(error or "").split())
     if len(detail) > _DETAIL_LIMIT:
         detail = detail[:_DETAIL_LIMIT - 1] + "…"
@@ -143,13 +123,7 @@ _AUTH_LOCK_TIMEOUT_PREFIXES = (
 )
 
 
-def agent_init_failed_message(exc: Any, pin_model: str | None = None, now: float | None = None) -> str:
-    # [daveey] A build refused by the pinned route's subscription quota wall: the reset in PT and /model, the
-    # same sentence as the pre-build refusal (``held_reply``), not a raw epoch and `hermes setup` advice.
-    from agent.model_routing_unavailable import quota_refusal_walls
-    if (walls := quota_refusal_walls(exc, pin_model, now)) is not None:
-        from agent.model_routing_walls import walled_reply
-        return walled_reply(walls)
+def agent_init_failed_message(exc: Any) -> str:
     detail = str(exc).rstrip(". ")  # resolver messages end in a sentence; no ".." before the hint
     if any(prefix in detail for prefix in _AUTH_LOCK_TIMEOUT_PREFIXES):
         return (f"Hermes could not start the assistant for this session. Details: {detail}. "

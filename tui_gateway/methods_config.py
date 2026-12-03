@@ -70,12 +70,7 @@ def _projects_handler(name: str):
     def deco(fn):
         def handler(rid, params: dict) -> dict:
             try:
-                from contextlib import nullcontext
-                from hermes_cli import projects_fact_routes
-                pin = (projects_fact_routes.request(params.get("profile"))
-                       if name in ("projects.tree", "projects.project_sessions") else nullcontext())
-                with pin:
-                    return fn(rid, params)
+                return fn(rid, params)
             except Exception as e:
                 return _err(rid, 5061, str(e))
         return method(name)(_profile_scoped(handler))
@@ -144,29 +139,14 @@ def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
     flat set of session ids claimed by any project (excluded from flat Recents). Lanes carry no
     session rows; drill-in uses ``projects.project_sessions``."""
-    from hermes_cli import projects_fact_routes
-    selector = {"surface": "native", "profile": params.get("profile"),
-                "preview_limit": int(params.get("preview_limit") or 3),
-                "session_limit": int(params.get("session_limit") or 2000)}
-    fact_result = projects_fact_routes.read("tree", selector, decoded=True)
-    if fact_result is not None:
-        return _ok(rid, fact_result)
-    def build() -> dict:
-        with projects_fact_routes.legacy(params.get("profile")), _profile_db(params) as db:
-            if db is None:
-                return {"projects": [], "active_id": None, "scoped_session_ids": []}
-            tree, active_id = _stamped_project_tree(
-                db, params, preview_limit=selector["preview_limit"], hydrate=False,
-                session_limit=selector["session_limit"], include_discovered=True)
-            return {"projects": tree["projects"], "active_id": active_id,
-                    "scoped_session_ids": tree["scoped_session_ids"]}
-
-    # Identical overlapping requests share one build begun after each of them asked (never a stale one).
-    from hermes_constants import get_hermes_home
-    from tui_gateway.coalesced_build import project_tree
-    key = (str(get_hermes_home()), _response_profile_name(params.get("profile")),
-           selector["preview_limit"], selector["session_limit"])
-    return _ok(rid, dict(project_tree.run(key, build)))
+    with _profile_db(params) as db:
+        if db is None:
+            return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
+        tree, active_id = _stamped_project_tree(
+            db, params, preview_limit=int(params.get("preview_limit") or 3), hydrate=False,
+            session_limit=int(params.get("session_limit") or 2000), include_discovered=True)
+        return _ok(rid, {"projects": tree["projects"], "active_id": active_id,
+                         "scoped_session_ids": tree["scoped_session_ids"]})
 
 
 @_projects_handler("projects.project_sessions")
@@ -175,13 +155,7 @@ def _(rid, params: dict) -> dict:
     project_id = str(params.get("project_id") or "")
     if not project_id:
         return _err(rid, 5063, "project_id required")
-    from hermes_cli import projects_fact_routes
-    selector = {"surface": "native", "profile": params.get("profile"), "project_id": project_id,
-                "session_limit": int(params.get("session_limit") or 5000)}
-    fact_result = projects_fact_routes.read("project_sessions", selector, decoded=True)
-    if fact_result is not None:
-        return _ok(rid, fact_result)
-    with projects_fact_routes.legacy(params.get("profile")), _profile_db(params) as db:
+    with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"project": None})
         # Drill-in only needs the entered project: skip the zero-session discovery tier.
@@ -466,27 +440,12 @@ def _(rid, params: dict) -> dict:
         requested = str(params.get("provider") or "").strip() or None
 
         def probe(profile, scoped):
-            from tui_gateway.credential_failure import credential_failure_fields
             startup_model, startup_provider = _resolve_startup_runtime()
-            cfg_model = _load_cfg().get("model")
-            pinned = (requested or startup_provider
-                      or (str(cfg_model.get("provider") or "").strip() if isinstance(cfg_model, dict) else ""))
-            from agent.model_routing import is_class_selector
-            try:
-                if requested:
-                    model, runtime = startup_model, resolve_runtime_provider(
-                        requested=requested, target_model=None if is_class_selector(startup_model) else startup_model or None)
-                else:
-                    model, runtime = _resolve_agent_model_runtime(None, None)
-                    from tui_gateway.class_routing import probe_class_runtime
-                    if is_class_selector(model):
-                        model, runtime = probe_class_runtime(model, runtime.get("provider"), _load_cfg())
-            except Exception as exc:
-                # Still inside the probe's profile/secret scope, including on the readiness worker.
-                provider = pinned or getattr(exc, "provider", "") or ""
-                from tui_gateway.credential_failure import readiness_failure_fields
-                fields = readiness_failure_fields(exc, provider)
-                return {"ok": False, "model": startup_model, "error": str(exc), **fields, **scoped}
+            if requested:
+                model, runtime = startup_model, resolve_runtime_provider(
+                    requested=requested, target_model=startup_model or None)
+            else:
+                model, runtime = _resolve_agent_model_runtime(None, None)
             provider_configured = bool(_has_any_provider_configured(strict_profile_scope=bool(profile)))
             provider = runtime.get("provider") or "provider"
             source = str(runtime.get("source") or "")
@@ -494,11 +453,14 @@ def _(rid, params: dict) -> dict:
             # configured fallback chain; when the chain only resolves at its tail, ``runtime``
             # stops there and the failure blames a provider the user never pinned (#124939).
             # Attribute failures to the pin (startup pin, else the config model pin).
+            cfg_model = _load_cfg().get("model")
+            pinned = (requested or startup_provider
+                      or (str(cfg_model.get("provider") or "").strip() if isinstance(cfg_model, dict) else ""))
             blamed = pinned or provider
 
             def fail(error, src):
                 return {"ok": False, "provider": blamed, "model": model,
-                        "source": src, "error": error, **credential_failure_fields(blamed), **scoped}
+                        "source": src, "error": error, **scoped}
             if (not provider_configured and provider == "bedrock"
                     and source in {"iam-role", "aws-sdk-default-chain"}):
                 return fail("No Hermes provider is configured.", source)
@@ -512,17 +474,11 @@ def _(rid, params: dict) -> dict:
                     "source": runtime.get("source"),
                     "free_tier_route": provider == "nous" and route_is_welcome_host(runtime.get("base_url")),
                     **scoped}
-        response = _readiness_check(rid, params, probe, probe_key=f"runtime:{requested or ''}",
-                                    wait_seconds=_READINESS_SHARE_WAIT_SECONDS)
-        result = response.get("result", {})
-        if result.get("ok") is False and "failure_kind" not in result:
-            result.update(failure_kind="auth_missing", provider=requested or "", reset_at=None)
-        return response
+        return _readiness_check(rid, params, probe, probe_key=f"runtime:{requested or ''}",
+                                wait_seconds=_READINESS_SHARE_WAIT_SECONDS)
     except Exception as e:
         from hermes_cli.runtime_readiness import readiness_failure
-        failure = readiness_failure(e)
-        failure.update(failure_kind="auth_missing", provider=str(params.get("provider") or ""), reset_at=None)
-        return _ok(rid, failure)
+        return _ok(rid, readiness_failure(e))
 
 
 def _redact_client_text(text: str, cap: int) -> str:
@@ -543,17 +499,6 @@ def _safe_client_label(label: str) -> str:
     while ".." in safe:
         safe = safe.replace("..", ".")
     return safe.lstrip(".").strip()
-
-
-@method("diagnostics.account_usage_cache")
-@_profile_scoped
-def _(rid, params: dict) -> dict:
-    """Read-only snapshot of this process's subscription-usage cache for the scoped home: refresh
-    claims inflight and their ages, last-try and snapshot ages per slot. Confirms a wedged claim
-    behind pooled accounts rendering ``unknown`` without restarting the backend. [daveey]"""
-    from agent.account_usage_cache import account_usage_cache_diagnostics
-
-    return _ok(rid, account_usage_cache_diagnostics())
 
 
 @method("diagnostics.share_nous")

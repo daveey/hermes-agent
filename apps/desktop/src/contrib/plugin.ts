@@ -23,15 +23,10 @@ import {
   type PluginRunActionResult,
   runPluginAppAction
 } from '@/lib/keybinds/plugin-actions'
-import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { readKey, writeKey } from '@/lib/storage'
-import { type ArchiveGuard, registerArchiveGuard } from '@/store/archive-guards'
-import { type ArchiveHotkeyHandler, openNextSessionFrom, registerArchiveHotkeyHandler } from '@/store/archive-hotkey'
 import { dispatchPluginNativeNotification, type PluginNativeNotificationInput } from '@/store/native-notifications'
 import { $petActive } from '@/store/pet'
 import { clearPetMessages, type PetSayOptions, sayPetMessage } from '@/store/pet-plugin-messages'
-import { openPreview } from '@/store/preview'
-import { $focusedWorkspaceCwd } from '@/store/session-states'
 
 import { type GatewayEventListener, onGatewayEvent } from './events'
 import { createPluginFiles, type PluginFiles } from './plugin-files'
@@ -48,7 +43,6 @@ export type { PluginSettingsPage, PluginSettingsSubpage } from './settings-pages
 export type { PluginRestOptions } from '@/hermes'
 export type { HermesOpenTarget } from '@/lib/hermes-open-target'
 export type { PluginAppActionId, PluginAppActionInfo, PluginRunActionResult } from '@/lib/keybinds/plugin-actions'
-export type { ArchiveGuard, ArchiveGuardContext, ArchiveLinkedItem } from '@/store/archive-guards'
 export type { PluginNativeNotificationInput, PluginNotificationAction } from '@/store/native-notifications'
 export type { PetMessageTone, PetSayOptions } from '@/store/pet-plugin-messages'
 
@@ -119,8 +113,6 @@ export interface PluginFileDialogOptions {
 }
 
 export interface PluginContext {
-  /** Optional on older hosts; usable once, only during this activation's synchronous register. */
-  bindSessionTasksDiagnostic?: (surface: object) => void
   /** The resolved plugin source tag, e.g. `'plugin:cost-meter'`. */
   readonly source: string
   /** Register one contribution (id namespaced, source stamped). */
@@ -131,31 +123,6 @@ export interface PluginContext {
    *  Removed with the plugin on disable/unload. Feature-detect on older hosts:
    *  `ctx.registerSettingsPage?.(...)`. */
   registerSettingsPage: (page: PluginSettingsPage) => () => void
-  /** [daveey] Report work still linked to a chat (rented machines, jobs, …)
-   *  before the user archives it. The guard gets the chat's ids, row, profile
-   *  and owning connection and resolves `{label, value}` lines; any line makes
-   *  the archive ask for confirmation first. Capped at ~2.5 s and skipped on
-   *  error, so it can never block archiving. Removed on unload. Feature-detect
-   *  on older hosts: `ctx.registerArchiveGuard?.(...)`. */
-  registerArchiveGuard: (guard: ArchiveGuard) => () => void
-  /** [daveey] Take over the ⌘⇧A archive-and-advance hotkey for sessions this
-   *  plugin owns (e.g. Inbox messages). The handler gets the target id,
-   *  whether it is the open chat, and `openNextSession()` (core's own next
-   *  step); return true when handled, false to let core archive as usual.
-   *  Removed on unload. Feature-detect: `ctx.registerArchiveHotkeyHandler?.(...)`. */
-  registerArchiveHotkeyHandler: (handler: ArchiveHotkeyHandler) => () => void
-  /** [daveey] Step from `fromId` to the session ⌘⇧A would open after
-   *  archiving it (next status-striped sidebar row, else the plain
-   *  neighbour). For plugins that close their own session from a button.
-   *  False when there is none. Feature-detect: `ctx.openNextSession?.(id)`. */
-  openNextSession: (fromId: string) => boolean
-  /** [daveey] Open a local file path (or http(s) URL) in the app's preview
-   *  pane — the right-rail tab where Markdown renders, same pipeline as the
-   *  file tree. `~` and relative paths resolve against `cwd`, else the focused
-   *  workspace. Resolves false when the target can't be previewed (missing
-   *  file, directory, no Electron shell) so the caller can fall back to
-   *  `os.openExternal`. Feature-detect: `ctx.openPreview?.(path)`. */
-  openPreview: (target: string, options?: { cwd?: string }) => Promise<boolean>
   /** Register an arbitrary cleanup to run on unload/disable — for side effects
    *  that aren't contributions or sockets (store subscriptions, timers). Runs
    *  alongside every other disposer when the plugin deactivates. */
@@ -394,30 +361,6 @@ function createPluginLifetime(track: (dispose: () => void) => () => void) {
   }
 }
 
-// [daveey] The preview door: resolve through the same main-process normalizer
-// the file tree uses, then open the tab. Never throws; false = not previewable.
-async function openPluginPreview(target: string, cwd?: string): Promise<boolean> {
-  try {
-    const raw = String(target || '').trim()
-
-    if (!raw) {
-      return false
-    }
-
-    const preview = await normalizeOrLocalPreviewTarget(raw, cwd || $focusedWorkspaceCwd.get() || undefined)
-
-    if (!preview) {
-      return false
-    }
-
-    openPreview(preview)
-
-    return true
-  } catch {
-    return false
-  }
-}
-
 /** The declared capabilities of a plugin export, strings only. */
 export function declaredCapabilities(plugin: Pick<HermesPlugin, 'capabilities'>): string[] {
   return Array.isArray(plugin.capabilities)
@@ -431,8 +374,7 @@ export function declaredCapabilities(plugin: Pick<HermesPlugin, 'capabilities'>)
 export function createPluginContext(
   pluginId: string,
   onDispose?: (dispose: () => void) => void,
-  capabilities: readonly string[] = [],
-  bindSessionTasksDiagnostic: (surface: object) => void = () => { throw new Error('No runtime activation owns this binding') }
+  capabilities: readonly string[] = []
 ): PluginContext {
   const source = `plugin:${pluginId}`
   const scope = (c: PluginContribution): Contribution => ({ ...c, id: `${pluginId}:${c.id}`, source })
@@ -445,14 +387,9 @@ export function createPluginContext(
 
   return {
     source,
-    bindSessionTasksDiagnostic,
     register: c => track(registry.register(scope(c))),
     registerMany: cs => track(registry.registerMany(cs.map(scope))),
     registerSettingsPage: page => track(registry.register(scope(settingsPageContribution(page)))),
-    registerArchiveGuard: guard => track(registerArchiveGuard(source, guard)),
-    registerArchiveHotkeyHandler: handler => track(registerArchiveHotkeyHandler(source, handler)),
-    openNextSession: fromId => openNextSessionFrom(fromId),
-    openPreview: (target, options) => openPluginPreview(target, options?.cwd),
     onDispose: fn => void track(fn),
     onEvent: (type, listener) => track(onGatewayEvent(type, listener)),
     ...createPluginLifetime(track),

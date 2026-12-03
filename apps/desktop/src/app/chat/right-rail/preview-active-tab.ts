@@ -12,10 +12,9 @@
 import { findGroup } from '@/components/pane-shell/tree/model'
 import { $activeTreeGroup, $hoveredTreeGroup, $layoutTree } from '@/components/pane-shell/tree/store'
 import { $rightRailActiveTabId } from '@/store/layout'
-import { $visiblePreviewTabs, type PreviewTab, previewTabsFor, rememberedPreviewTabId } from '@/store/preview'
+import { type PreviewTab, previewTabsFor } from '@/store/preview'
 import { explicitOpenBlocksZone, PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
-import { ownerIdentity, type PreviewOwner } from '@/store/preview-ownership'
-import { isBrowserWindow } from '@/store/windows'
+import type { PreviewOwner } from '@/store/preview-ownership'
 
 function tabIdFromPreviewPane(paneId: string | undefined): null | string {
   if (!paneId?.startsWith(`${PREVIEW_TILE_PREFIX}:`)) {
@@ -70,40 +69,8 @@ export function resolveActivePreviewTab(tabs: readonly PreviewTab[] = previewTab
   return tabs.find(tab => tab.id === $rightRailActiveTabId.get()) ?? tabs[0] ?? null
 }
 
-/**
- * The page a HIDDEN session's agent works in: one of that session's OWN tabs
- * while none of them is on screen (the user switched chats; the guest stays
- * mounted, parked and inert — see parked-panes.ts). Never a pinned tab: pins
- * render in every session, so the user may be looking at one. Null when the
- * owner's tabs are on screen (normal focus/hover resolution applies), when it
- * owns no tab, or in a popped-out Browser window (it answers for its one tab).
- * Prefers the tab the session last had in front, then its first web page.
- */
-export function backgroundPreviewTabFor(owner: PreviewOwner | undefined): null | PreviewTab {
-  if (owner === undefined || isBrowserWindow()) {
-    return null
-  }
-
-  const own = previewTabsFor(owner).filter(tab => !tab.pinned)
-
-  if (own.length === 0) {
-    return null
-  }
-
-  const onScreen = new Set($visiblePreviewTabs.get().map(tab => tab.id))
-
-  if (own.some(tab => onScreen.has(tab.id))) {
-    return null
-  }
-
-  const remembered = rememberedPreviewTabId(ownerIdentity(owner).sessionId)
-
-  return own.find(tab => tab.id === remembered) ?? own.find(tab => tab.target.kind === 'url') ?? own[0] ?? null
-}
-
 /** The active preview among the tabs `owner` (a stored id; null = a session
- *  with none yet; omitted = the focused session) may see. A hidden session
- *  resolves to its own parked page (backgroundPreviewTabFor). */
+ *  with none yet; omitted = the focused session) may see. */
 export function activePreviewTabFor(owner?: PreviewOwner): null | PreviewTab {
-  return backgroundPreviewTabFor(owner) ?? resolveActivePreviewTab(previewTabsFor(owner))
+  return resolveActivePreviewTab(previewTabsFor(owner))
 }

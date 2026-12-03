@@ -15,7 +15,6 @@ from pathlib import Path
 import stat
 import threading
 import time
-from typing import Any
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -147,23 +146,23 @@ def _still_names(path: Path, fd: int) -> bool:
         return False
 
 
-def _membership_registry():
-    """The bootstrap-installed local-work registry, or None (CLI, tests, older trees)."""
-    try:
-        from hermes_cli import local_work
-    except Exception:  # health: allow BLE001 -- membership bookkeeping must never fail an ownership change
-        return None
-    return local_work._registry
+# Homes whose gateway.lock a ProfileOwnership in THIS process holds right now, with the pid that
+# took it. A forked child answers False here, but it shares the flock's open file description and
+# the inherited process_ownership, so runtime_lock_held_elsewhere() still answers False for it too.
+_held_here: dict[Path, int] = {}
+_held_here_mutex = threading.Lock()
+
+
+def held_by_this_process(home: Path) -> bool:
+    """Whether a reservation in this process (any :class:`ProfileOwnership`: the gateway, a served
+    secondary, a maintenance reservation) holds *home*'s ``gateway.lock`` now. Unlike the lock
+    record, which outlives :meth:`ProfileOwnership.release`, this is cleared on release."""
+    with _held_here_mutex:
+        return _held_here.get(canonical_home(home)) == os.getpid()
 
 
 class ProfileOwnership:
-    """``track_membership``: the process reservation (``process_ownership``) is the authority on
-    which homes this process serves, so it seeds the local-work registry membership: a home joins
-    (``add`` -> ``ready``) around its lock acquisition and leaves (``retire`` -> ``removed``) around
-    its release. Maintenance reservations are separate instances and never touch membership."""
-
-    def __init__(self, *, track_membership: bool = False):
-        self._track_membership = track_membership
+    def __init__(self):
         self._handles: dict[Path, object] = {}
         self._writers: list[threading.Thread] = []
         self._mutex = threading.RLock()
@@ -183,52 +182,32 @@ class ProfileOwnership:
                 for home in sorted({canonical_home(p) for p in homes}):
                     if home in self._handles:
                         continue
-                    transition = self._membership_begin(home, 'add')
+                    make_user_dir(home, mode=0o700, parents=True, exist_ok=True)
+                    path = home / 'gateway.lock'
+                    fd = _open_lock(path)
+                    handle = os.fdopen(fd, 'r+', encoding='utf-8')  # windows-footgun: ok — write-only
                     try:
-                        make_user_dir(home, mode=0o700, parents=True, exist_ok=True)
-                        path = home / 'gateway.lock'
-                        fd = _open_lock(path)
-                        handle = os.fdopen(fd, 'r+', encoding='utf-8')  # windows-footgun: ok — write-only
-                        try:
-                            if not _try_acquire_file_lock(handle) or not _still_names(path, handle.fileno()):
-                                raise OwnershipConflict(f'Gateway runtime already owns profile {home}')
-                            record = {**_build_pid_record(), 'hermes_home': str(home)}
-                            if purpose:
-                                record['purpose'] = purpose
-                            handle.seek(0)
-                            handle.truncate()
-                            json.dump(record, handle)
-                            handle.flush()
-                            os.fsync(handle.fileno())
-                        except BaseException:
-                            handle.close()
-                            raise
+                        if not _try_acquire_file_lock(handle) or not _still_names(path, handle.fileno()):
+                            raise OwnershipConflict(f'Gateway runtime already owns profile {home}')
+                        record = {**_build_pid_record(), 'hermes_home': str(home)}
+                        if purpose:
+                            record['purpose'] = purpose
+                        handle.seek(0)
+                        handle.truncate()
+                        json.dump(record, handle)
+                        handle.flush()
+                        os.fsync(handle.fileno())
                     except BaseException:
-                        self._membership_commit(transition, 'removed')
+                        handle.close()
                         raise
                     self._handles[home] = handle
+                    with _held_here_mutex:
+                        _held_here[home] = os.getpid()
                     added.append(home)
-                    self._membership_commit(transition, 'ready')
             except BaseException:
                 for home in reversed(added):
-                    # Unpublish before letting go: a rolled-back attempt's record would otherwise
-                    # name this live process as the owner of a lock it no longer holds, and a
-                    # contender that then loses the flock to a client probe refuses at once.
-                    self._unpublish(home)
                     self.release(home)
                 raise
-
-    def _unpublish(self, home: Path) -> None:
-        with self._mutex:
-            handle: Any = self._handles.get(canonical_home(home))
-            if handle is None:
-                return
-            try:
-                handle.seek(0)
-                handle.truncate()
-                handle.flush()
-            except OSError:
-                pass  # best effort: the flock, not the record, is the authority
 
     def owns(self, home: Path) -> bool:
         with self._mutex:
@@ -237,36 +216,12 @@ class ProfileOwnership:
     def release(self, home: Path) -> None:
         from gateway.status import _release_file_lock
         with self._mutex:
-            home = canonical_home(home)
-            handle: Any = self._handles.pop(home, None)
+            handle = self._handles.pop(canonical_home(home), None)
             if handle is not None:
-                transition = self._membership_begin(home, 'retire')
-                try:
-                    _release_file_lock(handle)
-                    handle.close()
-                finally:
-                    self._membership_commit(transition, 'removed')
-
-    def _membership_begin(self, home: Path, transition: str):
-        """Open a registry membership transition BEFORE the ownership change; None when untracked."""
-        registry = _membership_registry() if self._track_membership else None
-        if registry is None:
-            return None
-        try:
-            return registry, registry.membership_begin(str(home), role='owned', transition=transition)
-        except Exception:  # health: allow BLE001 -- a bookkeeping failure latches unknown coverage, never blocks ownership
-            registry.mark_unknown('membership-seed-failed')
-            return None
-
-    @staticmethod
-    def _membership_commit(transition, state: str) -> None:
-        if transition is None:
-            return
-        registry, token = transition
-        try:
-            registry.membership_commit(token, state=state)
-        except Exception:  # health: allow BLE001 -- a bookkeeping failure latches unknown coverage, never blocks ownership
-            registry.mark_unknown('membership-seed-failed')
+                with _held_here_mutex:
+                    _held_here.pop(canonical_home(home), None)
+                _release_file_lock(handle)
+                handle.close()
 
     def start_writer(self, thread: threading.Thread) -> None:
         """Register before starting so partial startup cannot forget a live writer."""
@@ -285,7 +240,7 @@ class ProfileOwnership:
                 self.release(home)
 
 
-process_ownership = ProfileOwnership(track_membership=True)
+process_ownership = ProfileOwnership()
 _maintenance = threading.local()
 
 
@@ -331,26 +286,6 @@ def lock_record_unpublished(home: Path) -> bool:
     return not record or _live_pid_from_record(record) in (None, os.getpid())
 
 
-def live_gateway_lock_holder(home: Path) -> int | None:
-    """PID of the live gateway whose published ``gateway.lock`` record holds *home*, else None.
-
-    [daveey] A start that loses the reservation race to a gateway booting at the same moment (its
-    flock is taken before it writes ``gateway.pid``) was refused, not crashed, so the boot names
-    that holder (mini 10-30, gateway-0a890988a6). Maintenance (``purpose``), the caller itself, a
-    dead or recycled pid, and a live process that is not this home's gateway all read None.
-    Advisory only, never grants the lock."""
-    from gateway.status import (_live_pid_from_record, _read_gateway_lock_record,
-                                _record_matches_live_gateway_pid)
-    home = canonical_home(home)
-    record = _read_gateway_lock_record(home / 'gateway.lock')
-    if not record or record.get('purpose'):
-        return None
-    pid = _live_pid_from_record(record)
-    if pid is None or pid == os.getpid():
-        return None
-    return pid if _record_matches_live_gateway_pid(record, pid, expected_home=home) else None
-
-
 # A client's discovery probe (gateway.status._probe_lock_file) holds a gateway.lock flock for an
 # instant; the next attempt after this pause normally finds it gone.
 PROBE_RETRY_BACKOFF_S = 0.015
@@ -360,21 +295,16 @@ TRANSIENT_HOLDER_POLL_S = 0.1
 def _conflicting_homes(homes):
     """The homes whose gateway.lock another holder has right now: each probed alone with its own open
     file description and released at once (the all-or-nothing reserve does not say which failed).
-    A home freed meanwhile is simply not listed; the next reserve attempt takes it.
-
-    A pure flock probe, never a reserve: a reserve writes this process's record into the lock, and
-    a contender that loses the flock to that probe reads the record as a live owner and refuses
-    at once, so two concurrent starts of the same host both exit (C7 two-tenant cron fire)."""
-    from gateway.status import _probe_lock_file
+    A home freed meanwhile is simply not listed; the next reserve attempt takes it."""
     conflicting = []
     for home in homes:
+        probe = ProfileOwnership()
         try:
-            fd = _open_lock(canonical_home(home) / 'gateway.lock')
-        except FileNotFoundError:
-            continue  # no home directory yet: nobody can hold its lock
-        handle = os.fdopen(fd, 'r+', encoding='utf-8')  # windows-footgun: ok — probe only, never written
-        if _probe_lock_file(handle):
+            probe.reserve([home])
+        except OwnershipConflict:
             conflicting.append(home)
+        finally:
+            probe.close()
     return conflicting
 
 
@@ -389,7 +319,7 @@ def reserve_waiting_out_transient_holders(ownership, homes, *, wait_s: float,
     *cancel* set (a worker thread's caller gave up) ends the wait at once and releases a grant
     that landed meanwhile, raising :class:`ReservationCancelled`: the caller may already have run
     its ownership cleanup, so nobody would ever release a home taken after it."""
-    from hermes_state_reconcile import BROWSE_RECONCILE_PURPOSE
+    from persistence.core.admin import BROWSE_RECONCILE_PURPOSE
     cancel = threading.Event() if cancel is None else cancel
     deadline = time.monotonic() + wait_s
     logged = False

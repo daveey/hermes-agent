@@ -14,7 +14,6 @@ from __future__ import annotations
 import fcntl
 import os
 import re
-import shutil
 import signal
 import sqlite3
 import struct
@@ -28,6 +27,7 @@ from typing import Callable
 
 from tests.e2e.core.terminal._vt import Screen
 from tests.fakes.fake_llm_provider import FakeLLMServer, write_hermes_home
+from tests.fixtures.child_env import hermes_child_env, prebuilt_tui_env
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -57,26 +57,6 @@ def poll(fn: Callable[[], object], *, timeout: float, what: str, interval: float
         if time.monotonic() >= deadline:
             raise AssertionError(f"timed out after {timeout:.0f}s waiting for {what}")
         time.sleep(interval)
-
-
-def _gateway_runtime_members(pids: set[int]) -> set[int]:
-    """Only live gateways and their exact, still-parented owner-death supervisor may survive /exit."""
-    import shlex
-    import psutil
-    from gateway.status import looks_like_gateway_command_line
-    from hermes_cli.process_identity import _POSIX_SH, _SUPERVISOR_SCRIPT
-
-    gateways = {pid for pid in pids if looks_like_gateway_command_line(cmdline(pid))}
-    allowed = set(gateways)
-    for pid in pids - gateways:
-        try:
-            parent = psutil.Process(pid).ppid()
-            if parent in gateways and shlex.split(cmdline(pid)) == [
-                    _POSIX_SH, str(_SUPERVISOR_SCRIPT), str(os.getpgid(parent))]:
-                allowed.add(pid)
-        except (psutil.NoSuchProcess, ProcessLookupError):
-            pass
-    return allowed
 
 
 def _operator_home() -> Path:
@@ -113,6 +93,20 @@ def session_members(sid: int) -> list[int]:
     return out
 
 
+def _argv(pid: int) -> list[str]:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+    except OSError:
+        return []
+
+
+def _pgid_of(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
 def cmdline(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
@@ -133,14 +127,18 @@ class PtyHermes:
         assert operator not in (self.hermes_home.resolve(), *self.hermes_home.resolve().parents), (
             f"sandbox {self.hermes_home} sits inside the operator's Hermes home")
         if llm is not None:
-            write_hermes_home(self.hermes_home, llm.base_url, extra_config=extra_config)
+            # No passive update check (the tui_pty sandbox's rule): on an official checkout the
+            # CLI and its attached gateway both resolve the stable release against real GitHub,
+            # and the gateway, which outlives /exit, is mid `git ls-remote` whenever GitHub is slow.
+            write_hermes_home(self.hermes_home, llm.base_url,
+                              extra_config="updates:\n  check: false\n" + extra_config)
         self.llm = llm
         self.screen = Screen(rows, cols)
         self.raw = bytearray()
         self._lock = threading.Lock()
         (root / "tmp").mkdir(parents=True, exist_ok=True)
         (root / "work").mkdir(parents=True, exist_ok=True)
-        env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
+        env = hermes_child_env(("PATH", "LANG", "LC_ALL"))
         env.update(
             HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
             TMPDIR=str(root / "tmp"), TERM="xterm-256color", COLORTERM="truecolor",
@@ -152,10 +150,7 @@ class PtyHermes:
             # store, so it rebuilds from source and lazily downloads python/node/pnpm before the UI
             # can take the terminal (on CI that download stalled past wait_ready's 120s).
             from tests.e2e.core.tui_pty._helpers import private_tui_dir
-            env["HERMES_TUI_DIR"] = str(private_tui_dir(root))
-            node = shutil.which("node")
-            if node:  # the runner's node, so the launcher never lazily installs one into the sandbox
-                env["HERMES_NODE"] = node
+            env.update(prebuilt_tui_env(private_tui_dir(root)))
         master, slave = os.openpty()
         self._set_winsize(master, rows, cols)
         self.master = master
@@ -263,12 +258,8 @@ class PtyHermes:
         deadline = time.monotonic() + timeout
         while True:
             remaining = max(1.0, deadline - time.monotonic())
-            try:
-                poll(lambda: self._dead() or self._raw_mode(), timeout=remaining,
-                     what="the UI to take the terminal (raw mode)")
-            except AssertionError as exc:
-                members = {pid: cmdline(pid) for pid in session_members(self.sid)}
-                raise AssertionError(f"{exc}\n--- screen ---\n{self.dump()}\n--- processes ---\n{members}") from None
+            poll(lambda: self._dead() or self._raw_mode(), timeout=remaining,
+                 what="the UI to take the terminal (raw mode)")
             assert self.proc.poll() is None, f"hermes exited ({self.proc.returncode}) during startup\n{self.dump()}"
             self.wait_quiet(1.0, timeout=max(1.0, deadline - time.monotonic()))
             if self._raw_mode():
@@ -317,34 +308,29 @@ class PtyHermes:
             raise AssertionError(f"hermes did not exit within {timeout:.0f}s of {command}\n{self.dump()}")
         return self.proc.returncode
 
-    def stop_gateway(self) -> None:
-        """End this sandbox's shared runtime after its viewer exits.
+    def leftover_processes(self, timeout: float = 15.0) -> list[str]:
+        """Processes still alive in the child's session, or seen as its descendants, after exit.
 
-        /exit closes a viewer, not the gateway or its owner-death supervisor: ``hermes chat``
-        attaches to the profile's ``gateway run``, which keeps serving (cron, messaging, the next
-        client), and its supervisor stays for an idle grace on purpose (``_SUPERVISOR_IDLE_EXIT_S``).
-        End the actual owner before asserting that its whole tree exited; never exempt the
-        supervisor or kill it directly, since it must remain alive to reap registered groups.
-        """
+        The profile's ``gateway run`` is not a leftover: ``hermes chat`` attaches to it and it
+        keeps serving (cron, messaging, the next client) after the client exits; ``close()`` still
+        tears it down with the rest of this harness's tree. Neither is that gateway's owner-death
+        supervisor while the gateway lives: it belongs to the gateway, and after the gateway's last
+        owned command it stays for an idle grace on purpose (``_SUPERVISOR_IDLE_EXIT_S``)."""
         from gateway.status import looks_like_gateway_command_line
+        from hermes_cli.process_identity import is_owner_death_supervisor
 
-        assert self.proc.poll() is not None, "stop the viewer before its sandbox gateway"
-        for pid, started in self.seen_members:
-            if _start_time(pid) == started and looks_like_gateway_command_line(cmdline(pid)):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-
-    def leftover_processes(self, timeout: float = 15.0, *, runtime_alive: bool = False) -> list[str]:
-        """After /exit only the shared runtime may remain; after its shutdown nothing may remain."""
         def alive() -> list[int]:
             pids = set(session_members(self.sid))
             # Same pid AND same start time: a recycled pid is not our leftover.
             pids |= {pid for pid, started in self.seen_members if _start_time(pid) == started}
-            if runtime_alive:
-                pids -= _gateway_runtime_members(pids)
-            return sorted(pids)
+            gateways = {pid for pid in pids if looks_like_gateway_command_line(cmdline(pid))}
+            gateway_pgids = {str(pgid) for pgid in map(_pgid_of, gateways) if pgid is not None}
+
+            def gateway_supervisor(pid: int) -> bool:
+                argv = _argv(pid)
+                return is_owner_death_supervisor(argv) and len(argv) > 2 and argv[2] in gateway_pgids
+
+            return sorted(pid for pid in pids - gateways if not gateway_supervisor(pid))
         try:
             poll(lambda: not alive(), timeout=timeout, what="the PTY session to empty")
         except AssertionError:

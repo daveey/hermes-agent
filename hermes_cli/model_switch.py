@@ -18,7 +18,7 @@ from hermes_cli.providers import (
     host_mandated_api_mode, is_aggregator, normalize_provider, resolve_provider_full)
 from hermes_cli.model_normalize import normalize_model_for_provider
 from agent.models_dev import (
-    ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models, models_dev_network_scope)
+    ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
@@ -458,9 +458,6 @@ class ModelSwitchResult:
     request_overrides: Optional[dict] = None
     error_message: str = ""
     warning_message: str = ""
-    # Window plans only: the Large-model warning (display only, never a confirm). Empty for every other
-    # account and model, so their switch output is unchanged.
-    usage_notice: str = ""
     provider_label: str = ""
     resolved_via_alias: str = ""
     capabilities: Optional[ModelCapabilities] = None
@@ -1780,8 +1777,6 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     model_info = get_model_info(st.target_provider, st.new_model, allow_network=True)
 
     warnings = [w for w in (st.validation.get("message"), _check_hermes_model_warning(st.new_model)) if w]
-    from hermes_cli.model_picker_usage import large_model_notice
-    usage_notice = large_model_notice(st.new_model, st.target_provider, fetch=True) or ""
 
     # Carry the switched provider's request_overrides (custom_providers ``extra_body`` such as
     # chat_template_kwargs) so the gateway applies them like the default-provider path does.
@@ -1796,7 +1791,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         success=True, new_model=st.new_model, target_provider=st.target_provider,
         provider_changed=st.provider_changed, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode,
         request_overrides=dict(request_overrides or {}), warning_message=" | ".join(warnings) if warnings else "",
-        usage_notice=usage_notice, provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
+        provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
         runtime_capabilities={
             k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
         model_info=model_info, is_global=st.is_global, alias_endpoint_applied=st.alias_endpoint_applied)
@@ -1805,27 +1800,24 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str = "",
-    user_providers: dict | None = None, custom_providers: list | None = None,
-    *, allow_network: bool = True) -> ModelSwitchResult:
+    user_providers: dict | None = None, custom_providers: list | None = None) -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
 
-    Route (PATH A with ``--provider``, else B) -> managed-pin verdict -> credentials -> validation -> result;
-    a step's failure :class:`ModelSwitchResult` stops the chain. ``user_providers`` / ``custom_providers``
-    are config.yaml's ``providers:`` / ``custom_providers:``; ``allow_network=False`` makes models.dev
-    lookups (provider and alias resolution included) cache-only; endpoint validation is unchanged."""
-    from hermes_cli.model_switch_managed import refuse_unregistered_pin
+    Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
+    step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
+    ``user_providers`` / ``custom_providers`` are the config.yaml ``providers:`` dict and
+    ``custom_providers:`` list."""
     st = _Switch(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,
         explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
         new_model=raw_input.strip(), target_provider=current_provider)
     route = _route_explicit_provider if explicit_provider else _route_from_model_input
-    with models_dev_network_scope(allow_network=allow_network):
-        for step in (route, refuse_unregistered_pin, _resolve_switch_credentials, _validate_switch):
-            fail = step(st)
-            if fail is not None:
-                return fail
-        return _build_switch_result(st)
+    for step in (route, _resolve_switch_credentials, _validate_switch):
+        fail = step(st)
+        if fail is not None:
+            return fail
+    return _build_switch_result(st)
 
 
 def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg: Any) -> dict[str, Any]:

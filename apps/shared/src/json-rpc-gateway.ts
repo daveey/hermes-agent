@@ -1,3 +1,4 @@
+import type { CanonicalClientIdentity } from './gateway-contract.generated.js'
 import type { GatewayEvent, GatewayEventName } from './gateway-events.js'
 import {
   DEFAULT_HEARTBEAT_DEADLINE_MS,
@@ -41,7 +42,7 @@ export interface GatewayClientOptions {
 const ANY = '*'
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 // `approval.respond` rides the SAME deadline the backend grants the user to
-// answer: tools/approval_context.py reads `approvals.timeout` (default 300s —
+// answer: approval/context.py reads `approvals.timeout` (default 300s —
 // gateway push notifications may not be seen for minutes). A shorter client
 // timeout races that window: answer at t=130s and the frontend has already
 // rejected its own RPC while the backend happily applies the decision — the
@@ -57,9 +58,7 @@ const REPLAY_REQUEST_TIMEOUT_MS = 10_000
 // A reconnect after sleep/wake must not hang forever in 'connecting' (which
 // keeps the composer disabled and stuck on "Starting Hermes..."). If the open
 // handshake doesn't land in this window, fail to 'error' so callers can retry.
-export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
-/** `code` of the error a dial rejects with when no WebSocket opened within its connect limit. */
-export const GATEWAY_CONNECT_TIMEOUT_CODE = 'GATEWAY_CONNECT_TIMEOUT'
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 
 /** True for a `ws://` / `wss://` URL string — the only thing `JsonRpcGatewayClient.connect()` will dial. */
 export function isGatewayWebSocketUrl(value: unknown): value is string {
@@ -118,7 +117,16 @@ export class GatewayEventHub {
  * child's stdin in the TUI. Kept separate from the socket so the channel never
  * holds a reference to a specific socket generation.
  */
-const socketTransport = (socket: WebSocketLike): JsonRpcTransport => ({ send: text => socket.send(text) })
+const socketTransport = (socket: WebSocketLike): JsonRpcTransport => ({
+  send: text => {
+    // A closing socket's `send` drops the frame without a word; say so, so the channel can tell.
+    if (socket.readyState !== WebSocket.OPEN) {
+      throw new Error('socket is not open')
+    }
+
+    socket.send(text)
+  }
+})
 
 interface SessionReplay {
   events: GatewayEvent[]
@@ -180,6 +188,11 @@ export class JsonRpcGatewayClient {
     return false
   }
 
+  /** Which client this is, announced once per connection on its first `gateway.ready` (`JsonRpcRequestChannelOptions.clientIdentity`); none by default. */
+  protected clientIdentity(): CanonicalClientIdentity | null | Promise<CanonicalClientIdentity | null> {
+    return null
+  }
+
   constructor(options: GatewayClientOptions = {}) {
     this.options = {
       closedErrorMessage: options.closedErrorMessage ?? 'WebSocket closed',
@@ -199,6 +212,7 @@ export class JsonRpcGatewayClient {
       socketFactory: options.socketFactory
     }
     this.channel = new JsonRpcRequestChannel({
+      clientIdentity: () => this.clientIdentity(),
       createRequestId: this.options.createRequestId,
       desktopLocal: () => this.isDesktopLocal(),
       heartbeatDeadlineMs: this.options.heartbeatDeadlineMs,
@@ -225,21 +239,12 @@ export class JsonRpcGatewayClient {
     return this.channel.clarifyBatch
   }
 
-  protected get backendCanonicalTurnLatency(): boolean {
-    return this.channel.canonicalTurnLatency
+  /** The connected backend keeps `client.activity` reports (`client.capabilities`); send none otherwise. */
+  get clientActivity(): boolean {
+    return this.channel.clientActivity
   }
 
-  protected get backendTurnLatency(): boolean {
-    return this.channel.turnLatency
-  }
-
-  /**
-   * `connectTimeoutMs` overrides the constructor's limit for this one dial (Desktop stretches it while a remote
-   * backend's link is slow). A dial that hits the limit rejects with `GATEWAY_CONNECT_TIMEOUT_CODE` as `code`.
-   */
-  async connect(wsUrl: string, dial: { connectTimeoutMs?: number } = {}): Promise<void> {
-    const connectTimeoutMs = dial.connectTimeoutMs ?? this.options.connectTimeoutMs
-
+  async connect(wsUrl: string): Promise<void> {
     // Refuse garbage; WebSocket coerces non-strings into
     // `ws://<origin>/[object%20Object]` (#68250 stale-emit boot loop).
     const invalidUrl = () => {
@@ -258,17 +263,7 @@ export class JsonRpcGatewayClient {
 
     this.setState('connecting')
 
-    let socket: WebSocketLike
-
-    try {
-      socket = this.options.socketFactory?.(wsUrl) ?? new WebSocket(wsUrl)
-    } catch (error) {
-      // No handshake listeners/timer exist yet. Leave a failed construction
-      // recoverable so the connection owner can retry with fresh credentials.
-      this.dropSocket(error instanceof Error ? error : new Error(String(error)))
-      throw error
-    }
-
+    const socket = this.options.socketFactory?.(wsUrl) ?? new WebSocket(wsUrl)
     const transport = socketTransport(socket)
     this.socket = socket
     this.channel.stopHeartbeat()
@@ -372,7 +367,7 @@ export class JsonRpcGatewayClient {
       socket.addEventListener('error', onError, { once: true })
       socket.addEventListener('close', onClose, { once: true })
 
-      if (connectTimeoutMs > 0) {
+      if (this.options.connectTimeoutMs > 0) {
         timer = setTimeout(() => {
           if (settled) {
             return
@@ -394,12 +389,8 @@ export class JsonRpcGatewayClient {
             this.setState('error')
           }
 
-          reject(
-            Object.assign(this.connectFailure(`no WebSocket open within ${connectTimeoutMs} ms`), {
-              code: GATEWAY_CONNECT_TIMEOUT_CODE
-            })
-          )
-        }, connectTimeoutMs)
+          reject(this.connectFailure(`no WebSocket open within ${this.options.connectTimeoutMs} ms`))
+        }, this.options.connectTimeoutMs)
       }
     })
   }
@@ -690,17 +681,10 @@ export class JsonRpcGatewayClient {
       }
     } finally {
       if (this.replayGeneration === replayGeneration) {
-        try {
-          await this.restoreReplaySubscription(sid, this.replayEpochBySession.get(sid))
-        } finally {
-          if (this.replayGeneration === replayGeneration) { this.flushReplayHold(sid, replayGeneration) }
-        }
+        this.flushReplayHold(sid, replayGeneration)
       }
     }
   }
-
-  /** Canonical viewers must reattach the new transport after replaying its cursor. */
-  protected async restoreReplaySubscription(_sid: string, _epoch?: string): Promise<void> {}
 
   /** Adopt the replay answer's epoch identity; true when the window must not be dispatched. */
   private applyReplayEpochs(

@@ -5,9 +5,7 @@ rebound onto server.py's globals at install time (method_ctx.bind_module)."""
 from __future__ import annotations
 
 import itertools
-import os
 from pathlib import Path
-import time
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -190,196 +188,96 @@ def _pet_changed_payload() -> dict:
     return {"enabled": False}
 
 
-# last_activity_at / _description are left out on purpose: the session activity heartbeat restamps
-# them mid-turn and on idle ticks, so hashing them re-fired sessions.changed every heartbeat window
-# (#98005). Liveness comes from session.active_list, and a real turn still moves message_count.
-from hermes_state_projection import SESSION_SIGNATURE_FIELDS as _SESSION_SIGNATURE_FIELDS
-# path -> (published SQLite commit key, session-table digest). A retained observer
-# avoids reopening unchanged stores and sees WAL commits after their frames publish.
-_sessions_db_sig_cache: dict[str, tuple[object, tuple | None]] = {}
-# A busy fleet commits to state.db continuously, so the mtime guard alone re-digests every
-# session row (thousands) on nearly every 0.5 s pass. Re-digest a moved db at most this often;
-# the cached mtime stays stale in between, so the change is still seen on the trailing edge.
-SESSION_DIGEST_MIN_S = 3.0
-_sessions_digest_at: dict[str, float] = {}
-_sessions_db_identity: dict[str, tuple[int, int]] = {}
+# path -> ((file identity, database/WAL mtime), signature, whether that is a fallback). The
+# mtime guard keeps the normal 0.5 s watch pass stat-only; the store is read only after another process
+# actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
+_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 
 
 _MTIME_FALLBACK = "mtime-fallback"
 
 
-def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None):
-    """``read(conn, key)`` over the store's kept read-only connection (``tui_gateway.watch_store``), cached behind
-    its commit key (file identity + ``PRAGMA data_version``) so a watch pass is one PRAGMA until a commit
-    publishes. Card J (t_01a1d563324d7e8e): reopening the store on every DB/WAL mtime move cost a schema parse and
-    a tracked open/close on nearly every 0.5 s pass. ``read`` returns ``(signature, is_fallback)``. A failed read
-    after a good answer keeps it and leaves the cached key stale so the next pass re-reads (answer -> fallback ->
-    answer would broadcast twice); otherwise the answer is ``fallback(DB/WAL mtime)``. Session stores use
-    :func:`_session_db_content_sig` (projection revision + digest throttle) instead. [daveey]"""
-    from hermes_cli.aurora_sessions import is_aurora_primary_enabled, is_sqlite_session_db_path
-    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
+def _db_identity(db_path: Path):
+    """The database file's ``(st_dev, st_ino)``, None when it is gone: a store swapped in by rename is a
+    different cache key even when its mtime matches."""
+    try:
+        info = db_path.stat()
+    except OSError:
         return None
-    from tui_gateway import watch_store
+    return info.st_dev, info.st_ino
+
+
+def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None):
+    """``read(db_path, mtime)``, cached behind the DB's identity and DB/WAL mtime so a watch pass stays stat-only
+    until another process commits or replaces the file. ``read`` returns ``(signature, is_fallback)``. A failed
+    read after a good answer keeps it and leaves the cached stamp stale so the next pass re-reads (answer ->
+    fallback -> answer would broadcast twice); otherwise the answer is ``fallback(mtime)``."""
+    identity = _db_identity(db_path)
+    mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
     cache_key = str(db_path)
     cached = cache.get(cache_key)
-    if not db_path.exists():
-        watch_store.forget(db_path)
-        cache[cache_key] = (_RACY_MTIME, None, True)
+    if cached is not None and cached[0] == (identity, mtime):
+        return cached[1]
+    if identity is None:
+        cache[cache_key] = ((identity, mtime), None, True)
         return None
+    # Judge the tick before reading: a same-tick commit may be absent from the
+    # read's snapshot even if the timestamp has settled by the time it returns.
+    settled = _settled_mtime(mtime)
     try:
-        with watch_store.observed(db_path) as (key, conn):
-            if key is not watch_store.TRANSIENT and cached is not None and cached[0] == key:
-                return cached[1]
-            signature, is_fallback = read(conn, key)
+        signature, is_fallback = read(db_path, mtime)
     except Exception:  # health: allow BLE001 -- any failed read (busy, locked, foreign schema) falls back like a busy one
         if cached is not None and not cached[2]:
             return cached[1]
-        key = _RACY_MTIME  # never equal: the next pass reads again
-        signature, is_fallback = fallback(_newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))), True
-    cache[cache_key] = (key, signature, is_fallback)
+        signature, is_fallback = fallback(mtime), True
+    cache[cache_key] = ((identity, settled), signature, is_fallback)
     return signature
 
 
-def _session_digest(conn, available: set, mtime) -> tuple:
-    """The legacy content digest of a store without the projection triggers (every session row)."""
-    import hashlib
-    fields = tuple(field for field in _SESSION_SIGNATURE_FIELDS if field in available)
-    if not fields:
-        from tui_gateway import watch_store
-        if mtime is watch_store.TRANSIENT:
-            # No durable revision and no sessions to digest. Only this foreign-schema
-            # fallback scans the full image, within the caller's snapshot and throttle.
-            # Connection generations churn; fresh data_version counters miss commits.
-            mtime = hashlib.blake2b(conn.serialize(), digest_size=32).digest()
-        return ("mtime-fallback", mtime)
-    order = " ORDER BY id" if "id" in available else ""
-    digest = hashlib.blake2b(digest_size=16)
-    for row in conn.execute(f"SELECT {', '.join(fields)} FROM sessions{order}"):
-        digest.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
-        digest.update(b"\0")
-    return (fields, digest.digest())
+def _session_rows_sig(db_path: Path, mtime):
+    from persistence_assembly import open_persistence_reader
 
-
-def _aurora_session_sig_rows(rows) -> tuple:
-    """Stable Aurora session signature rows.
-
-    ``last_active`` / ``last_activity_at`` is omitted and rows are sorted by id
-    (same invariant as ``_SESSION_SIGNATURE_FIELDS``): heartbeat restamps that
-    reorder ``last_activity_at`` must not re-fire ``sessions.changed`` (#98005).
-    """
-    return tuple(
-        sorted(
-            (
-                str(r.get("id") or ""),
-                str(r.get("profile_name") or r.get("profile") or "default"),
-                int(r.get("message_count") or 0),
-                str(r.get("title") or ""),
-                bool(r.get("archived")),
-                bool(r.get("pinned")),
-                bool(r.get("hidden")),
-            )
-            for r in (rows or ())
-        )
-    )
+    with open_persistence_reader(db_path) as persistence:
+        revision = persistence.maintenance.session_projection_revision(busy_timeout_s=0.05)
+        if revision is not None:
+            # A revision counts commits, not content: a restored or swapped-in store can tie it, so the
+            # file's identity is part of what it means.
+            return ("revision", _db_identity(db_path), revision), False
+        projection = persistence.maintenance.session_projection_digest(busy_timeout_s=0.05)
+    if projection is None:
+        # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
+        # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
+        return (_MTIME_FALLBACK, mtime), True
+    return projection, False
 
 
 def _session_db_content_sig(db_path: Path):
-    """Read the transactional projection revision, or digest a legacy store.
+    """Identify changes to the session projection, excluding unrelated writes.
 
-    Upgraded stores use bounded schema/meta probes after writes, independent of
-    the legacy digest throttle. An unchanged store costs one ``PRAGMA data_version``
-    on its kept connection (``tui_gateway.watch_store``; card J). The file
-    identity distinguishes replacements whose counters happen to be equal.
-    Stores without the complete trigger capability retain the content fallback.
+    ``gateway_heartbeats`` shares state.db and writes every minute. Using the
+    database mtime directly therefore emits sessions.changed while no session
+    changed (#98005). Cache behind the DB/WAL mtime, then inspect only the
+    sessions columns that drive Desktop projections. Legacy stores safely use
+    the subset of columns they have. A failed read after a good digest keeps it:
+    digest -> mtime -> digest would broadcast twice.
     """
-    from hermes_cli.aurora_read_cache import poller_reads
-    from hermes_cli.aurora_sessions import (
-        is_aurora_primary_enabled,
-        is_sqlite_session_db_path,
-        list_sessions,
-        profile_name_for_state_path,
-    )
-    if is_aurora_primary_enabled() and is_sqlite_session_db_path(db_path):
-        profile = profile_name_for_state_path(db_path)
-        cache_key = f"aurora:{profile}"
-        cached = _sessions_db_sig_cache.get(cache_key)
-        now = time.monotonic()
-        if (
-            cached is not None
-            and cached[1] is not None
-            and SESSION_DIGEST_MIN_S > 0
-            and now - _sessions_digest_at.get(cache_key, -SESSION_DIGEST_MIN_S) < SESSION_DIGEST_MIN_S
-        ):
-            return cached[1]
-        try:
-            with poller_reads():
-                res = list_sessions(profile_name=profile, limit=5, order="last_activity", archived="all")
-            sig = (
-                "aurora",
-                profile,
-                int((res or {}).get("total") or 0),
-                _aurora_session_sig_rows((res or {}).get("sessions") or ()),
-            )
-            _sessions_db_sig_cache[cache_key] = ("aurora", sig)
-            _sessions_digest_at[cache_key] = now
-            return sig
-        except (RuntimeError, OSError, ValueError, TypeError):
-            logger.debug("aurora session sig failed profile=%s", profile, exc_info=True)
-            if cached is not None and cached[1] is not None:
-                return cached[1]
-            return None
-    from tui_gateway import watch_store
-
-    cache_key = str(db_path)
-    cached = _sessions_db_sig_cache.get(cache_key)
-    try:
-        stat = db_path.stat()
-        identity = (stat.st_dev, stat.st_ino)
-    except OSError:
-        _sessions_db_sig_cache.pop(cache_key, None)
-        watch_store.forget(db_path)
-        return None
-    previous_identity = _sessions_db_identity.get(cache_key)
-    if previous_identity != identity:
-        cached = None
-        _sessions_db_sig_cache.pop(cache_key, None)
-    _sessions_db_identity[cache_key] = identity
-    revision_cached = cached is not None and cached[1] is not None and cached[1][0] == "revision"
-    now = time.monotonic()
-    key = None
-    try:
-        with watch_store.observed(db_path) as (key, conn):
-            if key is not watch_store.TRANSIENT and cached is not None and cached[0] == key:
-                return cached[1]
-            if (not revision_cached and cached is not None and cached[1] is not None
-                    and now - _sessions_digest_at.get(cache_key, -SESSION_DIGEST_MIN_S) < SESSION_DIGEST_MIN_S):
-                return cached[1]  # cached key stays stale: the change is still seen on the trailing edge
-            from hermes_state_projection import session_projection_revision
-            conn.execute("BEGIN")
-            try:
-                revision = session_projection_revision(conn)
-                if revision is not None:
-                    signature = ("revision", identity, revision)
-                    _sessions_db_sig_cache[cache_key] = (key, signature)
-                    return signature
-                available = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-                signature = _session_digest(conn, available, key)
-            finally:
-                conn.execute("COMMIT")
-    except Exception:  # health: allow BLE001 -- busy/locked/foreign store: fall back like a busy read
-        # A busy/locked read after a good one keeps the last digest and leaves the cached key
-        # stale so the next pass re-reads: digest -> mtime -> digest would broadcast twice.
-        if cached is not None and cached[1] is not None and cached[1][0] != "mtime-fallback":
-            return cached[1]
-        key = None
-        signature = ("mtime-fallback", _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal"))))
-    _sessions_db_sig_cache[cache_key] = (key, signature)
-    _sessions_digest_at[cache_key] = now
-    return signature
+    return _db_content_sig(
+        db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
 
 
-# A cache key no commit key equals: a store that was missing or failed to read is read again next pass.
+# Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and
+# SQLite commits in place, so a commit landing in the tick of a read leaves the DB/WAL mtime unchanged.
+# A digest read while the mtime is that fresh must not become a cache hit ("racily clean", as in git's
+# index): it is cached under a key no mtime equals, so the next tick re-reads the rows.
 _RACY_MTIME = object()
+
+
+def _settled_mtime(mtime):
+    """``mtime`` when it is old enough to trust as a cache key, else a never-matching sentinel."""
+    from utils import mtime_is_racy  # function-local: bodies are rebound onto server.py's globals
+    if mtime is None or mtime_is_racy(mtime):
+        return _RACY_MTIME
+    return mtime
 
 
 def _watched_homes() -> tuple[Path, ...]:
@@ -395,10 +293,9 @@ def _sessions_sig():
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
     """
-    return tuple(
-        _session_db_content_sig(root / "state.db")
-        for root in _watched_homes()
-    )
+    from persistence_assembly import profile_scope, store_location
+    locations = (store_location(profile_scope(home=root)) for root in _watched_homes())
+    return tuple(None if location is None else _session_db_content_sig(location) for location in locations)
 
 
 def _projects_sig():
@@ -412,16 +309,6 @@ def _projects_sig():
         for name in ("projects.db", "projects.db-wal"))
 
 
-def _watcher_entries(root: Path) -> tuple:
-    """Cache membership only; the signature still stats files for in-place edits."""
-    from utils_directory_snapshot import directory_snapshot
-    try:
-        _mtime, entries = directory_snapshot(root)
-        return tuple(root / name for name, _is_dir in entries)
-    except OSError:
-        return ()
-
-
 def _pairing_sig():
     """Per-file stat signature of every profile's pairing ledgers (legacy ``pairing/`` and
     ``platforms/pairing/``): the gateway process writes pending codes, so the files are the only
@@ -431,7 +318,7 @@ def _pairing_sig():
         with contextlib.suppress(OSError):
             # Only the ledgers: _rate_limits.json moves on every unauthorized DM.
             entries += [
-                e for e in _watcher_entries(root) if e.name.endswith(("-pending.json", "-approved.json"))]
+                e for e in root.iterdir() if e.name.endswith(("-pending.json", "-approved.json"))]
     return _files_sig(entries)
 
 
@@ -469,7 +356,7 @@ def _bot_relay_outbox_sig():
     """Newest mtime across pending bot-relay outbox envelopes (monotone). Written by the AGENT
     process, so the files are the only shared signal; the Desktop reacts with a debounced drain.
 
-    Envelopes are written by the AGENT process (``message_agent`` → ``tools.bot_relay.enqueue_envelope``) —
+    Envelopes are written by the AGENT process (``message_agent`` → ``bots.relay.enqueue_envelope``) —
     a different process that never touches this gateway's transports — so the files are the only shared
     signal, exactly like the pairing store. See #92760, #93091.
     """
@@ -477,40 +364,25 @@ def _bot_relay_outbox_sig():
     home = _watcher_home()
     root = home.parent.parent if home.parent.name == "profiles" else home
     with contextlib.suppress(OSError):
-        for entry in _watcher_entries(root / "bot_relay" / "outbox"):
+        for entry in (root / "bot_relay" / "outbox").iterdir():
             if entry.name.endswith(".json"):
                 _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
     return _bot_relay_outbox_seen or None
 
 
-def _room_rows_sig(conn, _mtime) -> dict:
-    """Per live room in one store: what ``groups.log`` and ``groups.state`` read from it."""
+def _room_rows_sig(target, placement, _path, _mtime) -> dict:
+    """Per live room in one store: what ``groups.log`` and ``groups.state`` read from it. ``target`` is a live
+    store handle, or the ``state.db`` a read-only handle opens."""
     from gateway.hosted_room_driver import room_change_rows
-    return room_change_rows(conn), False
+    if not isinstance(target, Path):
+        return room_change_rows(target, placement=placement), False
+    from persistence_assembly import open_persistence_reader
+
+    with open_persistence_reader(target) as persistence:
+        return room_change_rows(persistence, placement=placement), False
 
 
 _room_store_sig_cache: dict[str, tuple[object, dict | None, bool]] = {}
-# str(path) -> ((dev, ino), Path.resolve()). Resolving every store each 0.5 s pass was an lstat per path component
-# (a fifth of the groups watch on the hub, card J); one stat proves the path still names the same file.
-_resolved_paths: dict[str, tuple[tuple[int, int], Path]] = {}
-
-
-def _resolved(path) -> Path:
-    """``Path(path).resolve()``, reused while ``path`` still names the same file (dev, ino)."""
-    key = str(path)
-    try:
-        st = os.stat(key)
-    except OSError:
-        return Path(key).resolve()
-    ident = (st.st_dev, st.st_ino)
-    hit = _resolved_paths.get(key)
-    if hit is not None and hit[0] == ident:
-        return hit[1]
-    real = Path(key).resolve()
-    if len(_resolved_paths) >= 256:
-        _resolved_paths.clear()
-    _resolved_paths[key] = (ident, real)
-    return real
 
 
 def _groups_sig() -> dict:
@@ -520,15 +392,23 @@ def _groups_sig() -> dict:
     member progress (``live_progress``: tool, live confirmation, progress), signed once. Key ``""`` is
     process-wide (a worker started or stopped). Cron, the CLI and other gateways append to
     these stores from their own processes, so the files are the shared signal."""
+    from functools import partial
+
     from gateway.hosted_rooms import default_db_path
+    from persistence_assembly import profile_scope, store_location
     from tui_gateway.hosted_room_service import live_room_services
     services = live_room_services()
-    stores = {_resolved(path): None for path in (
-        *(root / "state.db" for root in _watched_homes()), default_db_path(),
-        *(service.db_path for service in services))}
+    # Each file with how it is read: a served home's own store, the install's shared room store through the
+    # active home, and each room service's store through its own handle; a store with no file is skipped.
+    stores = {Path(path).resolve(): reader for path, reader in (
+        *((location, (location, "profile"))
+          for location in (store_location(profile_scope(home=root)) for root in _watched_homes())),
+        (default_db_path(), (store_location(profile_scope()), "shared")),
+        *((service.db_path, (service.store, service.placement)) for service in services)) if reader[0] is not None}
     rooms: dict[str, list] = {}
-    for store in stores:
-        for room_id, part in (_db_content_sig(store, _room_store_sig_cache, _room_rows_sig) or {}).items():
+    for store, (target, placement) in stores.items():
+        read = partial(_room_rows_sig, target, placement)
+        for room_id, part in (_db_content_sig(store, _room_store_sig_cache, read) or {}).items():
             rooms.setdefault(room_id, []).append((str(store), part))
     for service in services:
         with contextlib.suppress(Exception):  # health: allow BLE001 -- one broken service must not blind the rest
@@ -553,14 +433,16 @@ def _wake_room_drivers() -> None:
     pass, at most one per watch tick); ``wakeup`` only sets an event. Reads the store signatures the
     groups watch already cached: no store access of its own."""
     from tui_gateway.hosted_room_service import live_room_services
-    heads = {store: {room_id: part.next_seq for room_id, part in rows.items()}
-             for store, (_mtime, rows, _fallback) in _room_store_sig_cache.items() if rows}
+    # An empty store is kept as {}: the first room another process creates there is a move, which an
+    # idle driver (backed off toward a minute) must see now. A store first seen is the baseline.
+    heads = {store: {room_id: part.next_seq for room_id, part in (rows or {}).items()}
+             for store, (_mtime, rows, _fallback) in _room_store_sig_cache.items()}
     moved = {store for store, rooms in heads.items() if _groups_woken_heads.get(store, rooms) != rooms}
     _groups_woken_heads.clear()
     _groups_woken_heads.update(heads)
     for service in live_room_services():
         with contextlib.suppress(Exception):  # health: allow BLE001 -- a stopped service must not stop the watcher
-            if str(_resolved(service.db_path)) in moved:
+            if str(Path(service.db_path).resolve()) in moved:
                 service.wakeup()
 
 
@@ -580,122 +462,11 @@ def _groups_changed_payload(before: dict, after: dict) -> dict:
     return {**scope, "broadcast_id": f"{replay_epoch()}:{next(_groups_broadcast_count)}"}
 
 
-# [daveey] ``sessions.moved``: which sessions got new message rows, so the Desktop extends its cached transcript
-# tails by push instead of polling the hub listing. The signature is each watched store's highest message id (one
-# indexed MAX behind the kept observer's commit key: an unchanged store costs one PRAGMA); the payload reads the
-# rows between the last broadcast's cursor and this one, so a floored window loses nothing.
-_sessions_moved_cursor_cache: dict[str, tuple[object, object, bool]] = {}
-# One frame names at most this many sessions (the newest movers); a longer burst is the listing's job.
-SESSIONS_MOVED_MAX = 500
-
-
-def _messages_cursor(conn, _key):
-    row = conn.execute("SELECT MAX(id) FROM messages").fetchone()
-    return int(row[0] or 0) if row is not None else 0, False
-
-
-def _sessions_moved_sig() -> tuple:
-    """``((home, highest message id | None), ...)`` across the watched stores."""
-    return tuple((str(root), _db_content_sig(root / "state.db", _sessions_moved_cursor_cache, _messages_cursor))
-                 for root in _watched_homes())
-
-
-def _home_profile_name(home: Path) -> str:
-    with contextlib.suppress(Exception):  # health: allow BLE001 -- a profile probe must not cost the frame
-        from gateway.host_attach import profile_name_for_home
-        return profile_name_for_home(home)
-    return home.name if home.parent.name == "profiles" else "default"
-
-
-def _moved_sessions(home: Path, start: int, end: int) -> list[dict]:
-    """The sessions of ``home``'s store with message rows in ``(start, end]``, newest mover first:
-    ``{id, profile, message_count, activity, last_message_id, parent_session_id}``. ``activity`` is the hub
-    listing's own definition (``COALESCE(last_activity_at, started_at)``) so a cache stamped from a push and the
-    listing agree."""
-    from hermes_cli.aurora_sessions import is_aurora_primary_enabled
-    if is_aurora_primary_enabled():
-        return []
-    from tui_gateway import watch_store
-    with watch_store.observed(home / "state.db") as (_key, conn):
-        conn.execute("BEGIN")
-        try:
-            moved = conn.execute(
-                "SELECT session_id, MAX(id) AS last_id FROM messages WHERE id > ? AND id <= ? "
-                "GROUP BY session_id ORDER BY last_id DESC LIMIT ?", (start, end, SESSIONS_MOVED_MAX)).fetchall()
-            if not moved:
-                return []
-            have = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-
-            def pick(col: str, alt: str = "NULL") -> str:
-                return col if col in have else alt
-            activity = ("COALESCE(last_activity_at, started_at)" if {"last_activity_at", "started_at"} <= have
-                        else pick("started_at"))
-            internal = ("json_extract(CASE WHEN json_valid(model_config) THEN model_config END, '$._delegate_from') "
-                        "IS NOT NULL" if "model_config" in have else "0")
-            ids = [row[0] for row in moved]
-            rows = {row[0]: row for row in conn.execute(
-                f"SELECT id, {pick('message_count')}, {activity}, {pick('profile_name')}, "
-                f"{pick('parent_session_id')}, {pick('hidden', '0')}, LOWER(COALESCE({pick('source')}, '')), "
-                f"{internal} FROM sessions WHERE id IN ({', '.join('?' for _ in ids)})", ids)}
-        finally:
-            conn.execute("COMMIT")
-    fallback_profile = _home_profile_name(home)
-    out = []
-    for session_id, last_id in moved:
-        row = rows.get(session_id)
-        if row is None or _not_listed(row):
-            continue
-        out.append({
-            "id": session_id, "profile": (row[3] if row is not None and row[3] else fallback_profile),
-            "message_count": row[1] if row is not None else None,
-            "activity": row[2] if row is not None else None,
-            "last_message_id": int(last_id),
-            "parent_session_id": row[4] if row is not None else None})
-    return out
-
-
-# Sources the session listings never show (a tool-run or subagent transcript): a push about one widens the
-# broadcast past what any client lists. Hidden rows and delegate children are dropped the same way.
-_UNLISTED_SOURCES = frozenset({"tool", "subagent"})
-
-
-def _not_listed(row) -> bool:
-    return bool(row[5]) or row[6] in _UNLISTED_SOURCES or bool(row[7])
-
-
-class _SettledSig:
-    """A 4th-slot result that also names the signature to remember: a part it could not read stays at its old
-    value, so the next pass reads that range again instead of skipping it."""
-
-    __slots__ = ("payload", "sig")
-
-    def __init__(self, payload, sig):
-        self.payload, self.sig = payload, sig
-
-
-def _sessions_moved_payload(before: tuple, after: tuple) -> _SettledSig:
-    """``{"sessions": [...]}`` for every store whose cursor advanced (None payload, no frame, when none did; a
-    store seen for the first time, replaced or restored to a lower id seeds its cursor silently). A store whose
-    cursor read or row read failed keeps its previous cursor in the settled signature, so its rows go out on a
-    later pass rather than never."""
-    prior = dict(before or ())
-    moved: list[dict] = []
-    settled = []
-    for home, cursor in after:
-        start = prior.get(home)
-        if start is not None and cursor is None:
-            settled.append((home, start))  # unreadable now: keep the range for the next pass
-            continue
-        settled.append((home, cursor))
-        if start is None or cursor <= start:
-            continue
-        try:
-            moved += _moved_sessions(Path(home), start, cursor)
-        except Exception:  # health: allow BLE001 -- busy/foreign store: retried from the same cursor next pass
-            logger.debug("sessions.moved read failed home=%s", home, exc_info=True)
-            settled[-1] = (home, start)
-    moved.sort(key=lambda entry: entry["last_message_id"], reverse=True)
-    return _SettledSig({"sessions": moved[:SESSIONS_MOVED_MAX]} if moved else None, tuple(settled))
+def _platforms_sig():
+    """What the Messaging page lists moved (:func:`hermes_cli.catalog_platform_listing.platform_list_signature`;
+    the dashboard polls the same digest)."""
+    from hermes_cli.catalog_platform_listing import platform_list_signature
+    return platform_list_signature(_watcher_home())
 
 
 def _skills_sig():
@@ -719,7 +490,7 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
-    "platforms.changed": (2.0, lambda: _home_mtime_ns("gateway_state.json"), dict),
+    "platforms.changed": (2.0, _platforms_sig, dict),
     "projects.changed": (2.0, _projects_sig, dict),
     "pairing.changed": (2.0, _pairing_sig, dict),
     "skills.changed": (2.0, _skills_sig, dict),
@@ -727,16 +498,12 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     "bot_relay.outbox.pending": (1.0, _bot_relay_outbox_sig, dict),
     # An open room view re-reads its log delta + status on this; its slow poll is only the backstop.
     # Its payload names what moved: an optional 4th slot, ``fn(previous broadcast signature, current one)``.
-    "groups.changed": (0.5, _groups_sig, dict, _groups_changed_payload),
-    # The sessions whose message rows moved since the last frame (ids, counts, newest row id): the Desktop's
-    # transcript cache fetches just those rows. A 4th-slot payload of None sends nothing.
-    "sessions.moved": (0.5, _sessions_moved_sig, dict, _sessions_moved_payload)}
+    "groups.changed": (0.5, _groups_sig, dict, _groups_changed_payload)}
 
 # state.db moves on every append of a streaming turn and gateway_state.json on
 # in-flight bookkeeping; the floor coalesces bursts to one broadcast per window,
 # trailing edge included (a floored change keeps its old signature, re-fires later).
-_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0, "groups.changed": 1.0,
-                             "sessions.moved": 1.0}
+_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0, "groups.changed": 1.0}
 
 _change_sigs: dict[str, Any] = {}
 _change_checked_at: dict[str, float] = {}
@@ -745,17 +512,14 @@ _change_broadcast_at: dict[str, float] = {}
 
 def _broadcast_watched_changes(now: float | None = None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
-    First sighting seeds silently so a gateway boot never fires a refresh storm. Each signature read is a
-    ``change_watcher/<event>`` pass (loop_accounting)."""
-    from hermes_cli import loop_accounting
+    First sighting seeds silently so a gateway boot never fires a refresh storm."""
     now = time.monotonic() if now is None else now
     for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
         if now - _change_checked_at.get(event, -interval) < interval:
             continue
         _change_checked_at[event] = now
         try:
-            with loop_accounting.pass_(f"change_watcher/{event}"):
-                sig = sig_fn()
+            sig = sig_fn()
         except Exception:
             continue
         if event not in _change_sigs:
@@ -767,14 +531,9 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
         if floor and now - _change_broadcast_at.get(event, -floor) < floor:
             continue  # floored: old signature stays so it re-fires when the window opens
         before, _change_sigs[event] = _change_sigs[event], sig
+        _change_broadcast_at[event] = now
         with contextlib.suppress(Exception):
-            payload = diff_fn[0](before, sig) if diff_fn else payload_fn()
-            if isinstance(payload, _SettledSig):
-                _change_sigs[event], payload = payload.sig, payload.payload
-            if payload is None:
-                continue  # the move carried nothing to tell (sessions.moved: no rows in range)
-            _change_broadcast_at[event] = now
-            _broadcast_global_event(event, payload)
+            _broadcast_global_event(event, diff_fn[0](before, sig) if diff_fn else payload_fn())
 
 
 _skin_watcher_started = False
@@ -790,12 +549,10 @@ def _ensure_skin_watcher() -> None:
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:
-        from hermes_cli import loop_accounting
         while True:
             time.sleep(0.5)
-            with loop_accounting.pass_("change_watcher.pass"):
-                _broadcast_skin_if_changed()
-                _broadcast_watched_changes()
+            _broadcast_skin_if_changed()
+            _broadcast_watched_changes()
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()

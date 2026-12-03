@@ -28,9 +28,26 @@
 import crypto from 'node:crypto'
 import os from 'node:os'
 
-import { READY_IN_MERGED_OUTPUT_RE } from './backend-ready'
 import { parseRemoteProfileListing } from './connection-registry'
 import { backendProfileArg } from './profile-id-guard'
+import {
+  ALWAYS_ON_DIR,
+  ALWAYS_ON_RESTART_WAIT_MS,
+  type AlwaysOnContext,
+  connectAlwaysOnWith,
+  readAlwaysOnStateWith
+} from './remote-lifecycle-always-on'
+import {
+  DEFAULT_READY_TIMEOUT_MS,
+  expandRemotePath,
+  MIN_READY_TIMEOUT_MS,
+  READY_POLL_INTERVAL_MS,
+  READY_RE,
+  resolveReadyTimeoutMs,
+  scrapeReadyPort,
+  shq,
+  validateRemotePath
+} from './remote-lifecycle-ready'
 import { fingerprintToken, logReuseMiss } from './remote-lifecycle-reuse-miss'
 import { REMOTE_MARKER_GATE_PY } from './remote-update-marker-programs'
 import { REMOTE_UPDATE_PAUSED_PHRASE } from './remote-update-refusal'
@@ -41,20 +58,8 @@ const LOCKFILE_SCHEMA_VERSION = 2
 // an old running dashboard unsafe to reattach to (token handling, readiness/spawn
 // args, served-token reconciliation). A mismatch forces a clean respawn.
 const PROTOCOL_VERSION = 1
-const READY_RE = READY_IN_MERGED_OUTPUT_RE // the remote log is `>> log 2>&1`: merged, not line-accurate
 const REMOTE_LOCK_DIR = '~/.hermes/desktop-ssh'
 const SUPPORTED_REMOTE_OS = new Set(['Linux', 'Darwin'])
-// On a busy remote host a healthy cold boot can take 60-150s before the
-// freshly spawned `hermes serve --isolated` prints its READY line (event-loop
-// stalls of 5-27s each during spawn storms are routine). The historical 45s
-// budget gave up milliseconds before a healthy backend announced ready and
-// surfaced a timeout toast (issue #94642). A roomier default absorbs the
-// cold-start cost; a warm start still announces in well under a second.
-const DEFAULT_READY_TIMEOUT_MS = 120_000
-// Never trust a deadline tighter than the warm-start path needs; floor at 45s
-// (the historical default) so a malformed override can't reintroduce the loop.
-const MIN_READY_TIMEOUT_MS = 45_000
-const READY_POLL_INTERVAL_MS = 750
 // macOS sshd starts non-interactive shells with a 256-FD soft limit even when
 // the hard limit is unlimited. A Desktop backend can legitimately exceed that
 // while serving several profiles/tools, so raise only the child process limit.
@@ -68,22 +73,6 @@ function classifySshReuseProof(proof, spawnNonce) {
     proof.runtimeIntact !== false
     ? 'authenticated-ok'
     : 'authenticated-stale'
-}
-
-/**
- * Resolve the remote ready-port deadline. Honors the
- * HERMES_DESKTOP_REMOTE_READY_TIMEOUT_MS env override (for users on busy
- * hosts whose cold boots routinely exceed the default), clamped to a sane
- * floor so a bad value can't make boot flakier than the default.
- */
-function resolveReadyTimeoutMs(env = process.env) {
-  const parsed = Number(env.HERMES_DESKTOP_REMOTE_READY_TIMEOUT_MS)
-
-  if (Number.isFinite(parsed) && parsed > 0) {
-    return Math.max(MIN_READY_TIMEOUT_MS, Math.round(parsed))
-  }
-
-  return DEFAULT_READY_TIMEOUT_MS
 }
 
 function mintToken() {
@@ -144,44 +133,6 @@ function spawnLogPath(ownershipId, spawnNonce) {
 
 function spawnTokenPath(ownershipId, spawnNonce) {
   return `${ownershipDirectory(ownershipId)}/${validateSpawnNonce(spawnNonce)}.token`
-}
-
-// shell-single-quote a value for safe interpolation into a remote command.
-function shq(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`
-}
-
-function validateRemotePath(p) {
-  const s = String(p || '')
-
-  if (!s) {
-    throw new Error('Remote path must not be empty.')
-  }
-
-  // eslint-disable-next-line no-control-regex -- deliberately reject NUL in remote paths
-  if (/[\x00\n\r]/.test(s)) {
-    throw new Error('Unsafe remote path: contains NUL or newline.')
-  }
-
-  if (s === '~' || s.startsWith('~/') || s.startsWith('/')) {
-    return
-  }
-
-  throw new Error(`Remote path must be absolute or start with ~/: "${s}"`)
-}
-
-function expandRemotePath(p) {
-  validateRemotePath(p)
-
-  if (p === '~') {
-    return '"$HOME"'
-  }
-
-  if (p.startsWith('~/')) {
-    return '"$HOME"' + shq(p.slice(1))
-  }
-
-  return shq(p)
 }
 
 // Resolve the remote hermes executable. An EXPLICIT path is honored strictly
@@ -1276,70 +1227,6 @@ async function remoteSupportsSshOwnership(ssh, hermesPath) {
     .endsWith('YES')
 }
 
-function remoteProfileMissingError(output) {
-  const match = String(output || '').match(
-    /Error: Profile ['"]([^'"]+)['"] does not exist\.?(?: Create it with: ([^\n]+))?/i
-  )
-
-  if (!match) {
-    return null
-  }
-
-  const profile = match[1]
-  const createCommand = match[2]?.trim()
-
-  const err: any = new Error(
-    `The remote Hermes profile '${profile}' does not exist. ` +
-      `Select an existing remote profile${createCommand ? ` or create it with: ${createCommand}` : '.'}`
-  )
-
-  err.kind = 'remote-profile-missing'
-  err.profile = profile
-
-  return err
-}
-
-async function scrapeReadyPort(ssh, logPath, { timeoutMs = resolveReadyTimeoutMs(), isAlive, signal }: any = {}) {
-  const deadline = Date.now() + timeoutMs
-  const remoteLog = expandRemotePath(logPath)
-
-  while (Date.now() < deadline) {
-    assertBootstrapNotSuperseded(signal)
-
-    let tail
-
-    try {
-      tail = await ssh.exec(`cat ${remoteLog} 2>/dev/null || true`)
-    } catch {
-      tail = ''
-    }
-
-    if (isAlive && !(await isAlive())) {
-      const cause = remoteProfileMissingError(tail)
-
-      if (cause) {
-        throw cause
-      }
-
-      const err: any = new Error('Remote dashboard process exited before announcing its port.')
-      err.kind = 'spawn-failed'
-      throw err
-    }
-
-    const m = READY_RE.exec(String(tail || ''))
-
-    if (m) {
-      return parseInt(m[1], 10)
-    }
-
-    await new Promise(r => setTimeout(r, READY_POLL_INTERVAL_MS))
-  }
-
-  const err: any = new Error(`Timed out waiting for the remote dashboard to announce its port (${timeoutMs}ms).`)
-  err.kind = 'ready-timeout'
-  throw err
-}
-
 async function spawnRemoteDashboard(
   ssh,
   {
@@ -1515,162 +1402,11 @@ async function openForward(deps, remotePort, attempts = 3) {
   throw lastError
 }
 
-// Always-on remote dashboard (hermes_cli/always_on_dashboard.py): one launchd/systemd-supervised `serve` per host
-// with a persisted token, a fixed port and no idle exit. Desktop never owns it: it is reused when it proves itself
-// with the token it publishes, and never reaped, terminated or given a lockfile here.
-const ALWAYS_ON_DIR = '~/.hermes/desktop-ssh/always-on'
-const ALWAYS_ON_RECORD_SCHEMA = 1
-// A supervisor restart (code-skew retirement after an update, a crash) takes a few seconds; wait that out instead
-// of spawning a second backend next to it.
-const ALWAYS_ON_RESTART_WAIT_MS = 20_000
-const ALWAYS_ON_POLL_MS = 1_000
-
-// One remote command: is it installed, is the recorded pid alive, the record, the token. NONE = not installed.
-async function readAlwaysOnState(ssh) {
-  const dir = expandRemotePath(ALWAYS_ON_DIR)
-
-  const raw = await ssh.exec(
-    `d=${dir}; [ -f "$d/token" ] && [ -f "$d/record.json" ] || { echo NONE; exit 0; }; ` +
-      `rec=$(cat "$d/record.json"); pid=$(printf '%s' "$rec" | sed -n 's/.*"pid": *\\([0-9][0-9]*\\).*/\\1/p'); ` +
-      `if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo ALIVE; else echo DEAD; fi; ` +
-      `printf '%s\\n' "$rec"; cat "$d/token"`
-  )
-
-  const [state = '', recordLine = '', tokenLine = ''] = String(raw || '').trim().split('\n')
-
-  if (state.trim() === 'NONE' || !state.trim()) {
-    return null
-  }
-
-  let record
-
-  try {
-    record = JSON.parse(recordLine)
-  } catch {
-    return { installed: true, alive: false, record: null, token: '' }
-  }
-
-  const token = tokenLine.trim()
-
-  const valid =
-    record?.schemaVersion === ALWAYS_ON_RECORD_SCHEMA &&
-    Number.isInteger(record.pid) &&
-    Number.isInteger(record.port) &&
-    record.port > 0 &&
-    /^[0-9a-f]{16}$/.test(String(record.spawnNonce || '')) &&
-    /^[0-9a-f]{64}$/.test(token)
-
-  return valid
-    ? { installed: true, alive: state.trim() === 'ALIVE', record, token }
-    : { installed: true, alive: false, record: null, token: '' }
-}
-
-async function connectAlwaysOn(deps, { ssh, platform, hermesPath, hermesVersion, hermesHome, log, signal }) {
-  const { probeReuseProof, adoptServedToken, ownershipId } = deps
-  const waitMs = deps.alwaysOnRestartWaitMs ?? ALWAYS_ON_RESTART_WAIT_MS
-  const pollMs = deps.alwaysOnPollMs ?? ALWAYS_ON_POLL_MS
-  const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
-  const now = deps.now ?? Date.now
-  const deadline = now() + waitMs
-  let lastReason = ''
-
-  for (;;) {
-    assertBootstrapNotSuperseded(signal)
-    const state = await readAlwaysOnState(ssh)
-
-    if (!state) {
-      return null
-    }
-
-    if (!state.record) {
-      // The supervisor writes the record atomically; an unusable one will not fix itself while we wait.
-      log('always-on dashboard record or token is malformed; not reusing it')
-
-      return null
-    }
-
-    let reason = ''
-
-    if (state.record.hermesHome && state.record.hermesHome !== hermesHome) {
-      log(`always-on dashboard serves ${state.record.hermesHome}, not ${hermesHome}; not reusing it`)
-
-      return null
-    }
-
-    if (!state.alive) {
-      reason = `pid ${state.record.pid} not running`
-    } else {
-      const { pid, port, spawnNonce } = state.record
-      const localPort = await openForward(deps, port)
-      const baseUrl = `http://127.0.0.1:${localPort}`
-      let classification = ''
-
-      try {
-        classification = await probeReuseProof(baseUrl, state.token, spawnNonce)
-      } catch {
-        classification = 'unreachable'
-      }
-
-      if (classification === 'authenticated-ok') {
-        try {
-          const token = await adoptOwnedServedToken(
-            adoptServedToken,
-            baseUrl,
-            state.token,
-            ssh,
-            pid,
-            'always-on remote dashboard'
-          )
-
-          assertBootstrapNotSuperseded(signal)
-          log(`reusing always-on remote dashboard pid=${pid} port=${port}`)
-
-          return {
-            baseUrl,
-            token,
-            tokenFingerprint: fingerprintToken(token),
-            remotePort: port,
-            localPort,
-            pid,
-            reused: true,
-            alwaysOn: true,
-            platform,
-            hermesPath,
-            hermesVersion,
-            ownershipId,
-            spawnNonce,
-            logPath: '',
-            hermesHome,
-            startedAt: state.record.startedAt || '',
-            creationTime: ''
-          }
-        } catch (error) {
-          await cancelForwardSafe(deps, localPort, port)
-          throw error
-        }
-      }
-
-      await cancelForwardSafe(deps, localPort, port)
-      reason =
-        classification === 'authenticated-stale'
-          ? `pid ${pid} runs a replaced runtime (stale after an update)`
-          : `pid ${pid} not answering on port ${port}`
-    }
-
-    if (now() >= deadline) {
-      log(`always-on dashboard unavailable (${reason}) after ${waitMs} ms; falling back to an owned backend`)
-
-      return null
-    }
-
-    if (reason !== lastReason) {
-      log(`always-on dashboard ${reason}; waiting for its supervisor restart`)
-      lastReason = reason
-    }
-
-    await sleep(pollMs)
-  }
-}
+// Always-on remote dashboard reuse lives in remote-lifecycle-always-on.ts (this file's size cap); these bind it to
+// the forward/adoption helpers defined here.
+const alwaysOnHelpers = { adoptOwnedServedToken, cancelForwardSafe, expandRemotePath, openForward }
+const readAlwaysOnState = ssh => readAlwaysOnStateWith(ssh, expandRemotePath)
+const connectAlwaysOn = (deps, ctx: AlwaysOnContext) => connectAlwaysOnWith(deps, ctx, alwaysOnHelpers)
 
 /**
  * Establish (or reuse) a remote dashboard and a tunnel to it. `deps` injects the
@@ -1729,6 +1465,145 @@ function lockServesConnect(lock, { profile, reuseToken, hermesPath, hermesHome, 
     lock.hermesHome === hermesHome &&
     (lock.devServer ?? '') === devServer
   )
+}
+
+async function tryReuseLockedDashboard(
+  deps,
+  ctx: {
+    ssh
+    lock
+    ownershipId: string
+    profile: string
+    reuseToken: string
+    hermesPath: string
+    hermesVersion: string
+    hermesHome: string
+    devServer: string
+    platform
+    signal
+    probeReuseProof
+    adoptServedToken
+    log: (msg: string) => void
+  }
+) {
+  const {
+    ssh,
+    lock,
+    ownershipId,
+    profile,
+    reuseToken,
+    hermesPath,
+    hermesVersion,
+    hermesHome,
+    devServer,
+    platform,
+    signal,
+    probeReuseProof,
+    adoptServedToken,
+    log
+  } = ctx
+
+  const pidAlive = await remotePidAlive(ssh, lock.pid)
+
+  const owned =
+    pidAlive &&
+    (await pidIsOurDashboard(
+      ssh,
+      lock.pid,
+      lock.spawnNonce,
+      lock.hermesPath,
+      lock.hermesHome,
+      ownershipId,
+      lock.profile
+    ))
+
+  const reusable =
+    pidAlive && owned && lockServesConnect(lock, { profile, reuseToken, hermesPath, hermesHome, devServer })
+
+  logReuseMiss(log, lock, { reusable, pidAlive, owned, profile, reuseToken, hermesPath, hermesHome })
+
+  if (!reusable) {
+    assertBootstrapNotSuperseded(signal)
+    await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
+    await cleanupStale(ssh, ownershipId, lock, pidAlive)
+
+    return null
+  }
+
+  const creationTime = lock.creationTime || (await remoteProcessCreationTime(ssh, lock.pid))
+
+  if (creationTime && !lock.creationTime) {
+    await writeLockfile(ssh, ownershipId, { ...lock, creationTime })
+    lock.creationTime = creationTime
+  }
+
+  assertBootstrapNotSuperseded(signal)
+  await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
+  const localPort = await openForward(deps, lock.port)
+
+  try {
+    const baseUrl = `http://127.0.0.1:${localPort}`
+    let reuseClassification
+
+    try {
+      reuseClassification = await probeReuseProof(baseUrl, reuseToken, lock.spawnNonce)
+    } catch (cause) {
+      const error: any = new Error('Could not verify the existing SSH backend.')
+      error.kind = 'transient-transport-error'
+      error.cause = cause
+      throw error
+    }
+
+    if (reuseClassification === 'authenticated-stale') {
+      log(`reuse miss: pid ${lock.pid} runs a replaced runtime (stale after an update)`)
+      assertBootstrapNotSuperseded(signal)
+      await cancelForwardSafe(deps, localPort, lock.port)
+      await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
+      await cleanupStale(ssh, ownershipId, lock)
+
+      return null
+    }
+
+    if (reuseClassification === 'authenticated-ok') {
+      const token = await adoptOwnedServedToken(
+        adoptServedToken,
+        baseUrl,
+        reuseToken,
+        ssh,
+        lock.pid,
+        'reused remote dashboard'
+      )
+
+      assertBootstrapNotSuperseded(signal)
+      log(`reusing remote dashboard pid=${lock.pid} port=${lock.port}`)
+
+      return {
+        baseUrl,
+        token,
+        tokenFingerprint: fingerprintToken(token),
+        remotePort: lock.port,
+        localPort,
+        pid: lock.pid,
+        reused: true,
+        platform,
+        hermesPath,
+        hermesVersion,
+        ownershipId,
+        spawnNonce: lock.spawnNonce,
+        logPath: lock.logPath,
+        hermesHome,
+        startedAt: lock.startedAt,
+        creationTime: lock.creationTime || ''
+      }
+    }
+
+    const error: any = new Error('SSH reuse proof returned an invalid classification.')
+    error.kind = 'transient-transport-error'
+    throw error
+  } catch (error) {
+    await cancelForwardSafe(deps, localPort, lock.port)
+    throw error
+  }
 }
 
 async function connect(deps) {
@@ -1803,100 +1678,25 @@ async function connect(deps) {
   }
 
   if (lock) {
-    const pidAlive = await remotePidAlive(ssh, lock.pid)
+    const reused = await tryReuseLockedDashboard(deps, {
+      ssh,
+      lock,
+      ownershipId,
+      profile,
+      reuseToken,
+      hermesPath,
+      hermesVersion,
+      hermesHome,
+      devServer,
+      platform,
+      signal,
+      probeReuseProof,
+      adoptServedToken,
+      log
+    })
 
-    const owned =
-      pidAlive &&
-      (await pidIsOurDashboard(
-        ssh,
-        lock.pid,
-        lock.spawnNonce,
-        lock.hermesPath,
-        lock.hermesHome,
-        ownershipId,
-        lock.profile
-      ))
-
-    const reusable =
-      pidAlive && owned && lockServesConnect(lock, { profile, reuseToken, hermesPath, hermesHome, devServer })
-
-    logReuseMiss(log, lock, { reusable, pidAlive, owned, profile, reuseToken, hermesPath, hermesHome })
-
-    if (reusable) {
-      const creationTime = lock.creationTime || (await remoteProcessCreationTime(ssh, lock.pid))
-
-      if (creationTime && !lock.creationTime) {
-        await writeLockfile(ssh, ownershipId, { ...lock, creationTime })
-        lock.creationTime = creationTime
-      }
-
-      assertBootstrapNotSuperseded(signal)
-      await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
-      const localPort = await openForward(deps, lock.port)
-
-      try {
-        const baseUrl = `http://127.0.0.1:${localPort}`
-        let reuseClassification
-
-        try {
-          reuseClassification = await probeReuseProof(baseUrl, reuseToken, lock.spawnNonce)
-        } catch (cause) {
-          const error: any = new Error('Could not verify the existing SSH backend.')
-          error.kind = 'transient-transport-error'
-          error.cause = cause
-          throw error
-        }
-
-        if (reuseClassification === 'authenticated-stale') {
-          log(`reuse miss: pid ${lock.pid} runs a replaced runtime (stale after an update)`)
-          assertBootstrapNotSuperseded(signal)
-          await cancelForwardSafe(deps, localPort, lock.port)
-          await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
-          await cleanupStale(ssh, ownershipId, lock)
-        } else if (reuseClassification === 'authenticated-ok') {
-          const token = await adoptOwnedServedToken(
-            adoptServedToken,
-            baseUrl,
-            reuseToken,
-            ssh,
-            lock.pid,
-            'reused remote dashboard'
-          )
-
-          assertBootstrapNotSuperseded(signal)
-          log(`reusing remote dashboard pid=${lock.pid} port=${lock.port}`)
-
-          return {
-            baseUrl,
-            token,
-            tokenFingerprint: fingerprintToken(token),
-            remotePort: lock.port,
-            localPort,
-            pid: lock.pid,
-            reused: true,
-            platform,
-            hermesPath,
-            hermesVersion,
-            ownershipId,
-            spawnNonce: lock.spawnNonce,
-            logPath: lock.logPath,
-            hermesHome,
-            startedAt: lock.startedAt,
-            creationTime: lock.creationTime || ''
-          }
-        } else {
-          const error: any = new Error('SSH reuse proof returned an invalid classification.')
-          error.kind = 'transient-transport-error'
-          throw error
-        }
-      } catch (error) {
-        await cancelForwardSafe(deps, localPort, lock.port)
-        throw error
-      }
-    } else {
-      assertBootstrapNotSuperseded(signal)
-      await assertRemoteInstallUpdateClear(ssh, hermesHome, hermesPath)
-      await cleanupStale(ssh, ownershipId, lock, pidAlive)
+    if (reused) {
+      return reused
     }
   }
 

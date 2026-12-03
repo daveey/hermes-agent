@@ -3,8 +3,9 @@
 Extends the exit-code semantics table in ``terminal_tool`` with a bounded scan of failed-command
 output mapped to ONE short, actionable recovery hint. Rules: only fires on non-zero exit; first
 match wins, patterns ordered by observed production frequency; scans only the first
-``_SCAN_CHARS`` so hints key on error headers, not deep context; hints state the *next action*
-in 1-2 sentences; pure function, no I/O or config reads.
+``_SCAN_CHARS`` so hints key on error headers, not deep context (the one exception, the
+wrapper's own failed ``cd``, reads the last line of the final ``_SCAN_CHARS``); hints state the
+*next action* in 1-2 sentences; pure function, no I/O or config reads.
 """
 
 from __future__ import annotations
@@ -75,9 +76,25 @@ _OUTPUT_HINTS: list[Callable[[str, str], Optional[str]]] = [
 # cover per-command. Checked after output patterns.
 _EXIT_CODE_HINTS: dict[int, str] = {
     126: "Exit 126: the file was found but is not executable — `chmod +x` it or invoke it via its interpreter (e.g. `bash script.sh`).",
-    137: "Exit 137: the process was SIGKILLed — usually out-of-memory or an external kill. Reduce memory use or check `dmesg | tail` before retrying.",
     124: "Exit 124: the command hit its timeout. Raise timeout= (foreground max 600s) or run it with background=true and notify_on_complete=true.",
 }
+
+# The per-command wrapper runs ``builtin cd -- <cwd> || exit 126`` before the command when it
+# may not fall back (an explicit workdir; terminal_backends/environment_session_env.py), so a 126 whose last line is bash's error
+# for that ``cd`` means the command never ran: the working directory is the problem, and the
+# chmod hint above sends the model after the wrong file. The shell path may start with a drive
+# letter, and bash localizes "line N: " ("Zeile 2: ", "ligne 2 : ").
+_WRAPPER_CD_FAILURE = re.compile(r"(?:[A-Za-z]:)?[^:\n]*: (?:[^:\n]+ \d+ ?: )?cd: (.+): ([^:\n]+)")
+
+
+def _wrapper_cd_hint(output: str) -> Optional[str]:
+    last_line = (output or "")[-_SCAN_CHARS:].rstrip().rsplit("\n", 1)[-1]
+    m = _WRAPPER_CD_FAILURE.fullmatch(last_line)
+    if not m:
+        return None
+    return (f"The command never ran: Hermes could not enter its working directory {m.group(1)} "
+            f"({m.group(2)}) before running it, so a `cd` inside the command cannot help. Pass "
+            "`workdir` set to an accessible directory (on each call while this one stays unusable).")
 
 
 # Masked-success detection: `cargo build 2>&1 | tail -20` exits with tail's 0
@@ -104,35 +121,7 @@ _MASKING_SHAPES: list[tuple[re.Pattern[str], str]] = [
      "exit_code 0 here is the status of the `||` fallback (echo/true), NOT of the command before "
      "it — and the output contains failure indicators. Treat this run as FAILED until proven "
      "otherwise: re-run the command bare to get its real exit code."),
-    # `cmd; true` / `cmd; :` as the last statement: exit status is always 0.
-    (re.compile(r"(?:;|\n)\s*(?:true|:)\s*;?\s*$"),
-     "exit_code 0 here is the status of the trailing `; true`, NOT of the command before it — and "
-     "the output contains failure indicators. Treat this run as FAILED until proven otherwise: "
-     "re-run the command bare to get its real exit code."),
 ]
-
-# Status-echo wrapper: `cmd > log 2>&1; echo EXIT=$?` (or `printf 'rc=%s' $?`) as the LAST
-# statement makes the exit code echo's 0, while the wrapped command's real status is printed.
-# Incident agent-1e03ea6be2: a background `hermes chat -q ...; echo EXIT=$?` printed EXIT=1 and
-# the completion notice said "completed normally (exit code 0)".
-_STATUS_ECHO = re.compile(r"(?:;|\n)\s*(?:echo|printf)\b[^;&|\n]*\$\{?\?[^;&|\n]*;?\s*$")
-# A whole line that is a printed status: EXIT=1, exit=2, rc=1, exit code: 3, STATUS=127.
-_PRINTED_STATUS = re.compile(
-    r"(?im)^[ \t]*[\"']?(?:exit(?:[ _-]?(?:code|status))?|rc|status|ret(?:urn)?[ _-]?code)"
-    r"[ \t]*[=:][ \t]*(\d+)[ \t]*[\"']?[ \t]*$")
-
-
-def _status_echo_note(status: int) -> str:
-    return (f"exit_code 0 here is the status of the trailing `echo ...$?`, NOT of the command it "
-            f"wraps — that command printed status {status}. Treat this run as FAILED (status "
-            f"{status}); read its output/log for the cause before reporting success.")
-
-
-def _printed_nonzero_status(output: str) -> Optional[int]:
-    """The LAST printed status line in the output's tail (the echo runs last), if nonzero."""
-    found = _PRINTED_STATUS.findall(output[-_SCAN_CHARS:])
-    status = int(found[-1]) if found else 0
-    return status or None
 
 _READONLY_HEADS = frozenset({
     "grep", "rg", "ag", "find", "ls", "cat", "head", "tail", "jq", "awk",
@@ -153,18 +142,6 @@ _FAILURE_SHAPES = re.compile(
     r"|BUILD FAILED|Build FAILED"             # gradle/msbuild/echoed fallbacks
     r"|FAILED: "                              # ninja
     r"|(?m:^make(?:\[\d+\])?: \*\*\*)"        # make
-    # A missing command: the shell's own message, or a wrapper (timeout/env/nice/...) that
-    # could not exec it. Behind `| tail` the run "passed" without running at all
-    # (agent-dab059c232). A tool's own file argument (`cat: x: No such file`) is not matched.
-    # Both anchored to a `<program>: ` line head, so quoted content carrying the message (a diff
-    # or source line behind `git show | tail`) does not match.
-    # The command name may hold spaces (`./my script.sh`); the line-head anchor does the rejecting.
-    r"|(?m:^[\w./-]+:(?: line \d+:)? [^:\n]+: command not found$)"
-    r"|(?m:^[\w./-]+: failed to run command "
-    r"[\u2018'\"][^\u2019'\"\n]+[\u2019'\"]: No such file or directory)"
-    # The wrapper may be named by path: a `#!/usr/bin/env x` shebang prints `/usr/bin/env: 'x': ...`.
-    r"|(?m:^(?:[\w.-]*/)*(?:env|nice|nohup|stdbuf|xargs|timeout|sudo|ionice|setsid|chrt|taskset): "
-    r"[\u2018'\"][^\u2019'\"\n]+[\u2019'\"]: No such file or directory)"
     r")")
 
 
@@ -179,12 +156,9 @@ def _first_token(command: str) -> str:
 def annotate_masked_success(command: str, output: str) -> Optional[str]:
     """Warning note when an exit-0 result likely masks a failure (caller gates on exit 0)."""
     cmd = command or ""
-    if not cmd or not output or _first_token(cmd) in _READONLY_HEADS:
-        return None
-    if _STATUS_ECHO.search(cmd) and (status := _printed_nonzero_status(output)):
-        return _status_echo_note(status)
-    window = output[:_SCAN_CHARS]
-    if not _FAILURE_SHAPES.search(window):
+    window = (output or "")[:_SCAN_CHARS]
+    if (not cmd or not window or _first_token(cmd) in _READONLY_HEADS
+            or not _FAILURE_SHAPES.search(window)):
         return None
     return next((note for rx, note in _MASKING_SHAPES if rx.search(cmd)), None)
 
@@ -193,6 +167,8 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
     """Return one short recovery hint for a failed command, or None (exit 0)."""
     if exit_code == 0:
         return None
+    if exit_code == 126 and (hint := _wrapper_cd_hint(output)):
+        return hint
     window = (output or "")[:_SCAN_CHARS]
     for fn in _OUTPUT_HINTS if window else ():
         try:

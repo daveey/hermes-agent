@@ -35,8 +35,6 @@ export const enProjects: Translations['sidebar']['projects'] = {
   moveNoFolder: 'That project has no folder to move into',
   moveBusy: 'Stop the running turn, then move the chat',
   moveNoProjects: 'No other projects',
-  movePlaceholder: title => `Move “${title}” to…`,
-  createAndMove: name => `Create project “${name}”`,
   reveal: 'Reveal in folder',
   copyPath: 'Copy path',
   removeFromSidebar: 'Hide from sidebar',

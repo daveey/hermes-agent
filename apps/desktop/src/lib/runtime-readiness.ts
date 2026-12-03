@@ -1,5 +1,3 @@
-import { translateNow } from '@/i18n'
-
 export interface SetupStatusSnapshot {
   provider_configured?: boolean
   /** Additive launch-profile fields (newer backends only; absent on older
@@ -19,13 +17,7 @@ export interface SetupStatusSnapshot {
   retry_after?: number
 }
 
-export interface CredentialFailureMetadata {
-  failure_kind?: 'exhausted' | 'auth_missing' | null
-  provider?: string | null
-  reset_at?: number | null
-}
-
-export interface RuntimeCheckSnapshot extends CredentialFailureMetadata {
+export interface RuntimeCheckSnapshot {
   error?: string
   /** Why the check failed, when the backend names it (`local_runtime_unavailable`: the managed
    *  local model server is down). Absent on older backends and for unclassified failures. */
@@ -51,7 +43,7 @@ export interface RuntimeReadinessOptions {
   unknownReady?: boolean
 }
 
-export interface RuntimeReadinessResult extends CredentialFailureMetadata {
+export interface RuntimeReadinessResult {
   checksDisagree: boolean
   /** Passed through from `setup.runtime_check.error_code`. */
   errorCode?: string
@@ -155,14 +147,7 @@ export function interpretRuntimeReadiness(
   signals: RuntimeReadinessSignals,
   options: RuntimeReadinessOptions = {}
 ): RuntimeReadinessResult {
-  const defaultReason =
-    signals.runtime?.failure_kind === 'exhausted'
-      ? translateNow(
-          'onboarding.exhaustedTitle',
-          signals.runtime.provider || translateNow('onboarding.exhaustedProvider')
-        )
-      : (options.defaultReason ?? DEFAULT_NOT_READY_REASON)
-
+  const defaultReason = options.defaultReason ?? DEFAULT_NOT_READY_REASON
   const unknownReady = options.unknownReady ?? false
 
   const setupConfigured =
@@ -175,9 +160,6 @@ export function interpretRuntimeReadiness(
   // (free-tier chrome) don't have to re-issue setup.runtime_check. Left
   // undefined when the check said nothing — "absent" and "false" differ.
   const route = {
-    failure_kind: signals.runtime?.failure_kind,
-    provider: signals.runtime?.provider,
-    reset_at: signals.runtime?.reset_at,
     errorCode: normalizeMessage(signals.runtime?.error_code) ?? undefined,
     freeTier: typeof signals.runtime?.free_tier_route === 'boolean' ? signals.runtime.free_tier_route : undefined,
     model: normalizeMessage(signals.runtime?.model) ?? undefined
@@ -237,7 +219,7 @@ export function runtimeReadinessDisplay(status: RuntimeReadinessResult | null): 
   // Credentials exist but runtime resolution failed. Calling that "needs
   // setup" sends users back through onboarding for provider/quota failures
   // that setup cannot repair; the reason tooltip carries the specific cause.
-  return status.failure_kind === 'exhausted' || status.checksDisagree ? 'unavailable' : 'needs_setup'
+  return status.checksDisagree ? 'unavailable' : 'needs_setup'
 }
 
 export async function evaluateRuntimeReadiness(

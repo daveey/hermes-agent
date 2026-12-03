@@ -2,7 +2,7 @@
 
 ``gateway/session_bot.py`` admits a Bot Chat delivery into the authority FIFO. When that admission
 SETTLES ``failed`` with a committed result whose error classifies transient
-(``tools.bot_failure_reasons.result_retry_action``), one retry is admitted under the derived
+(``bots.failure_reasons.result_retry_action``), one retry is admitted under the derived
 identity ``bot:<id>:retry``; the delivery's receipt follows it. A repeated ``deliver`` of the same
 id or an owner restart (``recover_bot_deliveries``) re-reads that admission instead of minting
 another, and an unknown/non-transient admission is never replayed.
@@ -12,14 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
 
+from gateway.session_authority import admission_row
 from gateway.session_contract import SessionActor
-from hermes_state_runtime import list_session_admissions
-
-from tests.gateway import bot_retry_interleaving
-
-receipt_interleaving = bot_retry_interleaving.receipt_interleaving
+from tests.fixtures.storage_seed import seed_messages
 
 KEY = 'c' * 32
 
@@ -32,13 +28,11 @@ async def bot(tmp_path, monkeypatch):
     from gateway.session_authority import initialize_session_authority
     from gateway.session_local import create_local_session
     from gateway.session_local_title import title_new_session
-    from hermes_state import SessionDB
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / 'state.db')
-    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
                              _evict_cached_agent=lambda route: None)
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='fixture')
@@ -61,11 +55,11 @@ async def bot(tmp_path, monkeypatch):
         yield SimpleNamespace(authority=authority, chat=chat.session_id, errors=errors, home=tmp_path,
                               connection=SimpleNamespace(authority=authority, actor=owner))
     finally:
-        store._db.close()
+        store.close_all_db_handles()
 
 
 def _admissions(bot):
-    return list_session_admissions(bot.authority.db, session_id=bot.chat, pending_only=False)
+    return [admission_row(r) for r in bot.authority.persistence.admissions.list(session_id=bot.chat, pending_only=False)]
 
 
 def _quiet(bot):
@@ -83,7 +77,7 @@ async def _settle_quietly(bot):
 
 async def _settled(bot, count):
     from gateway.session_bot import _result
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     for _ in range(200):
         await asyncio.sleep(0.02)
         rows = _admissions(bot)
@@ -137,19 +131,19 @@ async def test_retry_that_fails_again_and_non_transient_failures_are_never_repla
     await _settle_quietly(bot)
     assert [r['request_id'] for r in _admissions(bot)][2:] == ['bot:' + other]
     from gateway.session_bot import _result
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     auth = _result(bot.authority, (await asyncio.to_thread(read_delivery_result, bot.home, other)))
     assert (auth['status'], auth['reason']) == ('failed', 'provider_auth_or_access'), auth
 
 
 @pytest.mark.asyncio
-async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_open_tail(bot, receipt_interleaving):
+async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_open_tail(bot):
     """Main re-ran an overflowed delivery once (compress-then-resume: the re-run's own preflight
     compaction does the compress). The owner retry keeps that for an overflow that left no open DM
     row, and refuses (recorded, typed) when the DM is still the durable tail: the owner execution has
     no adoption seam, and a second copy would merge into the unanswered one."""
     from gateway.session_bot import deliver
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     bot.errors[:] = ["This model's maximum context length is 200000 tokens"]
     await deliver(bot.connection, dict(id=KEY, profile='default', message='ping'))
     receipt = await _settled(bot, 2)
@@ -157,18 +151,13 @@ async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_op
 
     other = 'e' * 32
     bot.errors[:] = ["This model's maximum context length is 200000 tokens"]
-    bot.authority.db.append_message(bot.chat, 'user', content='overflowed dm')
+    seed_messages(bot.authority.persistence, bot.chat, {'role': 'user', 'content': 'overflowed dm'})
     await deliver(bot.connection, dict(id=other, profile='default', message='overflowed dm'))
-    from tests.waiting import async_wait_until
-
-    async def complete_refusal():
-        record = await asyncio.to_thread(read_delivery_result, bot.home, other)
-        # Refusal is published before refresh_receipt's terminal projection. It can still
-        # carry the earlier queued/claimed status and no failure reason at that boundary.
-        return record if (record and (record.get('retry') or {}).get('refused')
-                          and record.get('status') == 'failed' and 'reason' in record) else None
-
-    record = await async_wait_until(complete_refusal, what='the complete overflow refusal receipt')
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        record = (await asyncio.to_thread(read_delivery_result, bot.home, other))
+        if (record.get('retry') or {}).get('refused'):
+            break
     assert record['retry']['refused'] == 'open_user_tail' and len(_admissions(bot)) == 3
     assert (record['status'], record['reason']) == ('failed', 'context_overflow'), record
 
@@ -226,7 +215,7 @@ async def test_receipt_file_stays_pending_while_a_draining_owner_leaves_the_retr
     transiently while the owner drains is interim there (``claimed``), never the final ``failed``:
     the restarted owner's recovery admits the one retry and the same wait gets its answer."""
     from gateway.session_bot import deliver, recover_bot_deliveries
-    from tools.bot_live_delivery import await_delivery_async
+    from bots.live_delivery import await_delivery_async
     import gateway.session_finite as finite
     started, gate = asyncio.Event(), asyncio.Event()
     execute = finite.execute_finite_admission
@@ -271,7 +260,7 @@ async def test_mailbox_file_lock_held_elsewhere_never_stalls_the_owner_loop(bot)
     import time
     from gateway.session_bot import deliver
     from hermes_cli.active_sessions import _FileLock
-    from tools.bot_live_delivery import _locked, _root
+    from bots.live_delivery import _locked, _root
     with _locked(bot.home):
         pass
     from tests.waiting import async_wait_until

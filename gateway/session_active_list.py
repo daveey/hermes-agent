@@ -9,7 +9,7 @@ turn that was still running. Rows keep ``server._session_live_item``'s shape; ``
 """
 from __future__ import annotations
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 
 def _status(live, handle, pending) -> str:
@@ -26,11 +26,11 @@ def _status(live, handle, pending) -> str:
 
 async def active_list(connection, ref, params):
     if set(params) - {'profile', 'current_session_id'}:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     if 'session:read' not in connection.actor.capabilities:
-        raise RuntimeStoreError('permission_denied')
+        raise AuthorityRefusal('permission_denied')
     from gateway.session_live_listing import live_entries
-    from hermes_state_sessions import INTERNAL_LISTING_SOURCES
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
     current = str(params.get('current_session_id') or '')
     rows = []
     for entry in await live_entries(connection.authority, connection.actor):
@@ -40,12 +40,8 @@ async def active_list(connection, ref, params):
         if row.get('source') in INTERNAL_LISTING_SOURCES or entry.closed:
             continue
         sid, started = entry.session_id, float(row.get('started_at') or 0)
-        # [daveey] The freshest activity, not the session start: Desktop paints a working row stalled
-        # (red) once ``last_active`` is 5+ min old, so ``started_at`` turned every turn in a chat older
-        # than that into a days-quiet stall. Heartbeats land every <=60 s while a tool runs.
-        last = max(float(row.get('ended_at') or 0), float(row.get('last_active') or 0)) or started
         rows.append({'current': sid == current, 'id': sid, 'session_key': sid,
-                     'last_active': last, 'started_at': started,
+                     'last_active': float(row.get('ended_at') or started), 'started_at': started,
                      'message_count': int(row.get('message_count') or 0),
                      'model': str(row.get('model') or ''), 'preview': '', 'title': row.get('title') or '',
                      'source': row.get('source'), 'status': _status(entry.live, entry.handle, entry.pending)})

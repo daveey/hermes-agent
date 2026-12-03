@@ -25,23 +25,8 @@ def _dir_holds_board(d: Path) -> bool:
     return (d / "board.json").exists()
 
 
-def named_board_db_files() -> list[tuple[str, Path]]:
-    """``(slug, boards/<slug>/kanban.db)`` for every named board on disk, sorted. [daveey]
-
-    The ONE real-board enumerator over ``boards/``: only folders whose name is a
-    valid board slug count (``_archived/`` holds archived boards, and a stray
-    ``sqlite3 boards/*/kanban.db`` glob creates an empty db there). A slug board
-    whose file can't be read is still returned, so its callers fail closed.
-    """
-    root = _kb.boards_root()
-    if not root.is_dir():
-        return []
-    return [(child.name, child / "kanban.db") for child in sorted(root.iterdir(), key=lambda p: p.name)
-            if _kb._BOARD_SLUG_RE.match(child.name) and (child / "kanban.db").is_file()]
-
-
 def board_metadata_path(board: Optional[str] = None) -> Path:
-    """Display/discovery metadata stays at its original board-local path."""
+    """``board.json`` path — display metadata only; the directory slug is the identity."""
     return _kb.board_dir(_kb._slug_or_default(board)) / "board.json"
 
 
@@ -81,20 +66,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     return meta
 
 
-def write_board_metadata(board: Optional[str], **changes) -> dict:
-    """Serialize display edits with dispatch/ownership changes; preserve owner."""
-    from hermes_cli.kanban_db_connect import _dispatch_tick_lock
-    slug = _kb._slug_or_default(board)
-    # Metadata operations name a board, independent of worker DB env pins.
-    db_path = (_kb.kanban_home() / "kanban.db" if slug == _kb.DEFAULT_BOARD
-               else _kb.board_dir(slug) / "kanban.db").resolve()
-    with _dispatch_tick_lock(db_path) as held:
-        if not held:
-            raise RuntimeError("board dispatcher is busy; retry metadata change")
-        return _write_board_metadata_locked(board, **changes)
-
-
-def _write_board_metadata_locked(
+def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
@@ -103,12 +75,8 @@ def _write_board_metadata_locked(
     set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
     "" = clear (``project_id`` is not validated here)."""
     _kb._assert_not_delegated_child_mutation()
-    from hermes_cli.kanban_dispatch_owner import read_metadata, atomic_metadata_write
     slug = _kb._slug_or_default(board)
-    raw = read_metadata(board_metadata_path(slug))
     meta = read_board_metadata(slug)
-    meta.update(raw)
-    meta["slug"] = slug
     # db_path is derived on every read; never persist it into board.json.
     meta.pop("db_path", None)
     if name is not None:
@@ -125,7 +93,9 @@ def _write_board_metadata_locked(
         meta["created_at"] = int(time.time())
     path = board_metadata_path(slug)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_metadata_write(path, meta)
+    path.write_text(
+        json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+    )
     meta["db_path"] = str(_kb.kanban_db_path(slug))
     return meta
 
@@ -174,34 +144,6 @@ def list_boards(*, include_archived: bool = True) -> list[dict]:
 
 
 def remove_board(slug: str, *, archive: bool = True) -> dict:
-    """Refuse busy boards before moving anything, including the current pointer."""
-    from hermes_cli.kanban_db_connect import _dispatch_tick_lock
-    _kb._assert_not_delegated_child_mutation()
-    normed = _kb._require_slug(slug)
-    if normed == _kb.DEFAULT_BOARD:
-        raise ValueError("the 'default' board cannot be removed")
-    if not _kb.board_dir(normed).exists():
-        raise ValueError(f"board {normed!r} does not exist")
-    path = (_kb.board_dir(normed) / "kanban.db").resolve()
-    with _dispatch_tick_lock(path, create_parent=False) as held:
-        if not held:
-            raise ValueError("board dispatcher is busy; retry removal")
-        # Lock order is dispatch -> generation. Observers only take generation,
-        # so a stalled dispatcher never prevents independent result closure.
-        key = path.with_name(path.name + '.generation')
-        with _dispatch_tick_lock(key, create_parent=False) as generation_held:
-            if not generation_held:
-                raise ValueError("board generation is busy; retry removal")
-            return _remove_board_locked(normed, archive=archive)
-
-
-def _remove_board_locked(slug: str, *, archive: bool = True) -> dict:
-    from hermes_cli.worker_account_boards import removing
-    with removing(_kb.board_dir(slug) / "kanban.db"):
-        return _remove_board_files_locked(slug, archive=archive)
-
-
-def _remove_board_files_locked(slug: str, *, archive: bool = True) -> dict:
     """Archive (to ``boards/_archived/<slug>-<ts>/``) or delete a board;
     ``default`` cannot be removed. Returns ``{"slug", "action", "new_path"}``."""
     _kb._assert_not_delegated_child_mutation()
@@ -237,7 +179,7 @@ def _remove_board_files_locked(slug: str, *, archive: bool = True) -> dict:
         # tabs / gateway pollers can keep calling connect(board=slug) after the
         # archive; without a marker the resurrect-guard cannot tell an archived
         # slug from a brand-new one and an empty board would reappear (#43243).
-        _write_board_metadata_locked(
+        write_board_metadata(
             normed,
             name=prior_meta.get("name"),
             description=prior_meta.get("description"),

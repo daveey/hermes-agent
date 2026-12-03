@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils import atomic_write_text
-from tools.threat_patterns import first_threat_message as _first_threat_message
+from approval.threat_patterns import first_threat_message as _first_threat_message
 
 logger = logging.getLogger("tools.memory_tool")
 
@@ -130,44 +130,6 @@ def _over_limit(new_total: int, limit: int) -> str:
     return f"would put memory at {new_total:,}/{limit:,} chars: free at least {new_total - limit:,} chars"
 
 
-# Stores used to sit at 97-99% full: every overflow retry freed just enough to fit, so the next
-# save overflowed again and burned a round trip each time. Consolidations should leave this much
-# of the limit free, and the system-prompt header calls out the free count once below it.
-HEADROOM_FRACTION = 0.10
-
-
-def _headroom_floor(limit: int) -> int:
-    return int(limit * (1 - HEADROOM_FRACTION))
-
-
-def _headroom_hint(new_total: int, limit: int) -> str:
-    """Sentence telling an over-limit write how much to free so the NEXT save fits too."""
-    target = new_total - _headroom_floor(limit)
-    return (f" Free ~{target:,} chars instead to leave {int(HEADROOM_FRACTION * 100)}% headroom, "
-            f"or the next save will overflow again.")
-
-
-def _low_headroom_note(current: int, limit: int) -> str:
-    """Header suffix once free space drops under the headroom floor ("" otherwise)."""
-    if limit <= 0 or current <= _headroom_floor(limit):
-        return ""
-    free = max(0, limit - current)
-    return (f" — only {free:,} chars free: a write that adds text must put removes or shortening "
-            f"patches of stale entries in the SAME batch")
-
-
-# An unattended background review may only append: its patch/remove ops are staged for
-# approval (#105921). The generic over-budget advice ("add removes to the same batch")
-# cannot land a save there, so reviews at the cap overflowed, then staged a proposal no one
-# approved, every time. Both the review prompt and over-budget errors say this instead.
-UNATTENDED_REVIEW_FULL_HINT = (
-    "This is an unattended background review: 'patch'/'remove' are staged for the user's "
-    "approval, not applied, so only a plain add that fits the free space lands now. If the fact "
-    "does not fit, skip it (or record it in the relevant skill instead); do not retry a bare add. "
-    "Only if the fact clearly matters, send ONE batch with the removes/patches AND the add — the "
-    "whole batch is staged as a single proposal for approval.")
-
-
 # Patch content cannot be empty, and 'remove' would drop the sibling facts in the entry.
 PATCH_DROP_HINT = "To drop text inside an entry, patch a longer span that contains it; 'remove' deletes the whole entry."
 
@@ -263,8 +225,8 @@ class MemoryStore:
         Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
         live lists keep the raw text so the user can see and remove poisoned entries
         (dropping them silently would hide the attack)."""
-        from tools.threat_patterns import scan_for_threats
-        from tools.hosted_tool_policy import host_feature_enabled
+        from approval.threat_patterns import scan_for_threats
+        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
 
@@ -375,8 +337,7 @@ class MemoryStore:
             f"Memory at {self._char_count(target):,}/{limit:,} chars; adding this entry ({len(content)} chars) "
             f"would exceed the limit by {over:,} chars. Retry as ONE 'operations' batch that "
             f"removes or shortens (patch) stale entries from current_entries below to free at least "
-            f"{over:,} chars AND adds this entry — the limit is checked only on the batch result."
-            + _headroom_hint(over + limit, limit)))  # [daveey] free enough that the NEXT save fits too
+            f"{over:,} chars AND adds this entry — the limit is checked only on the batch result."))
 
     def _batch_failure(self, target: str, message: str, failure_class: str,
                        closest_entries: Optional[list[str]] = None) -> dict[str, Any]:
@@ -400,7 +361,7 @@ class MemoryStore:
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
         success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``)."""
-        from tools.hosted_tool_policy import host_feature_enabled
+        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
         path = self._path_for(target)
@@ -501,7 +462,7 @@ class MemoryStore:
                 return self._failure_with_entries(target, (
                     f"Patch would put memory at {new_total:,}/{limit:,} chars. Shorten the new "
                     f"text, or 'remove' other stale or less important entries to make room "
-                    f"(see current_entries below), then retry — all in this turn." + _headroom_hint(new_total, limit)))
+                    f"(see current_entries below), then retry — all in this turn."))
             return patched, "Entry patched.", {
                 "patched_entry_before": before, "patched_entry_after": after}
         return self._mutate(target, _apply)
@@ -552,8 +513,7 @@ class MemoryStore:
                 return self._failure_with_entries(target, (
                     f"Replacement {_over_limit(new_total, limit)}. Shorten the new content, or retry as ONE "
                     f"'operations' batch with this replace plus removes/shortenings of other stale entries "
-                    f"(see current_entries below) — the limit is checked only on the batch result."
-                    + _headroom_hint(new_total, limit)))
+                    f"(see current_entries below) — the limit is checked only on the batch result."))
             return replaced, "Entry replaced.", {"replaced_entry": entries[idx]}
         return self._mutate(target, _apply)
 
@@ -671,8 +631,7 @@ class MemoryStore:
                     return self._add_overflow(target, (ops[0].get("content") or ops[0].get("new_text") or "").strip(), limit)
                 return self._batch_failure(target, (
                     f"Applying all {len(operations)} operations {_over_limit(new_total, limit)} more. Add "
-                    f"removes or shortening patches of other stale entries to the same batch, then retry."
-                    + _headroom_hint(new_total, limit)),
+                    f"removes or shortening patches of other stale entries to the same batch, then retry."),
                     "over_budget")
             if not commit:
                 return {"success": True, "matched_entries": matched}
@@ -692,29 +651,6 @@ class MemoryStore:
                 replaced_fields["removed_entries"] = removed
             return working, f"Applied {len(operations)} operation(s).", replaced_fields
         return self._mutate(target, _apply, skip_drift=not commit)
-
-    def live_usage(self, target: str) -> tuple[int, int]:
-        """``(used, limit)`` chars read from disk NOW. The system-prompt header is frozen at
-        session start, and other sessions keep writing, so a long-lived session's header (and
-        every review fork replaying it) can be days stale."""
-        entries = list(dict.fromkeys(self._read_file(self._path_for(target))))
-        return len(ENTRY_DELIMITER.join(entries)), self._char_limit(target)
-
-    def review_budget_note(self) -> str:
-        """Live free-space block for an unattended background-review prompt ("" if no store)."""
-        lines = []
-        for target, label in (("memory", "MEMORY.md (target='memory')"), ("user", "USER.md (target='user')")):
-            if not self.target_enabled(target):
-                continue
-            used, limit = self.live_usage(target)
-            free = max(0, limit - used)
-            # Each extra entry also costs the delimiter, so the usable add size is smaller.
-            fits = max(0, free - len(ENTRY_DELIMITER)) if used else free
-            lines.append(f"  • {label}: {used:,}/{limit:,} chars — a new entry of at most {fits:,} chars fits")
-        if not lines:
-            return ""
-        return ("Live memory budget (read just now; the usage in the system prompt header was frozen "
-                "at session start and may be stale):\n" + "\n".join(lines) + "\n" + UNATTENDED_REVIEW_FULL_HINT)
 
     def format_for_system_prompt(self, target: str) -> Optional[str]:
         """Frozen load-time snapshot (NOT live state — mid-session writes don't touch
@@ -742,8 +678,7 @@ class MemoryStore:
             return ""
         content, sep = ENTRY_DELIMITER.join(entries), "═" * 46
         title = MEMORY_BLOCK_HEADERS["user" if target == "user" else "memory"]
-        note = _low_headroom_note(len(content), self._char_limit(target))
-        return f"{sep}\n{title} [{self._usage_pct(target, len(content))}]{note}\n{sep}\n{content}"
+        return f"{sep}\n{title} [{self._usage_pct(target, len(content))}]\n{sep}\n{content}"
 
     @staticmethod
     def _read_raw_checked(path: Path) -> tuple[str, bool]:

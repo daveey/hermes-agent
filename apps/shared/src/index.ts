@@ -1,6 +1,4 @@
 export { hasAnsi, sanitizeAnsiForRender, stripAnsi } from './ansi'
-export { backendReadinessTimeout, isBackendReadinessTimeout, unwrapStartupConnection } from './backend-readiness-timeout'
-export type { StartupConnectionResult } from './backend-readiness-timeout'
 export { backendScopeKey, backendScopePrefix, LOCAL_CONNECTION_ID, registryBackendScopeKey } from './backend-scope'
 export {
   BILLING_REFUSAL_POLICY,
@@ -102,8 +100,6 @@ export {
 export {
   APPROVAL_RESPOND_TIMEOUT_MS,
   type ConnectionState,
-  DEFAULT_CONNECT_TIMEOUT_MS,
-  GATEWAY_CONNECT_TIMEOUT_CODE,
   type GatewayClientOptions,
   GatewayEventHub,
   isGatewayWebSocketUrl,
@@ -112,18 +108,24 @@ export {
 } from './json-rpc-gateway'
 export { modelSearchText } from './model-search-text'
 export {
+  formatUsageMultiplier,
   gaugeScope,
   gaugeTitle,
-  hasTopTier,
+  isPlanFree,
   PAYMENT_PAUSE_REASON,
   planBlocks,
   planLimit,
+  providerUsageBasis,
   sectionAt,
   splitRecommended,
-  type UsageLevel,
-  usageLevel,
-  usageTag
+  type UsageBasis,
+  usageBasis,
+  type UsageChip,
+  usageChip,
+  type UsageTone,
+  usageTone
 } from './plan-usage'
+export { PORTAL_SHELL_RELEASE_ENABLED } from './portal-shell-flag'
 export {
   DEFAULT_REASONING_EFFORT,
   isReasoningEffort,
@@ -153,11 +155,14 @@ export {
   type AliasCommandDispatchResponse,
   type CommandDispatchResponse,
   type ExecCommandDispatchResponse,
+  hyphenatedSlashName,
   looksLikeSlashCommand,
+  lookupSlashName,
   parseCommandDispatch,
   type ParsedSlashCommand,
   parseSlashCommand,
   type PrefillCommandDispatchResponse,
+  registeredSlashKey,
   type SendCommandDispatchResponse,
   type SkillCommandDispatchResponse,
   SLASH_COMMAND_RE
@@ -203,7 +208,14 @@ export {
 } from './translucency'
 
 export { type UpdateDebt, updateDebt, type UpdateDebtReceipt, type UpdateDebtStep } from './update-debt'
-export { mergeUsage, usageFromTick, type UsageTickPayload } from './usage-tick'
+export {
+  mergeUsage,
+  promptCacheLive,
+  promptCacheNextChangeMs,
+  promptCacheTimeLeft,
+  usageFromTick,
+  type UsageTickPayload
+} from './usage-tick'
 export {
   BROWSER_NATIVE_DIAL,
   buildHermesWebSocketUrl,

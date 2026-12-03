@@ -382,8 +382,9 @@ def resolve_httpx_verify(
     2. explicit ``ca_bundle`` (the provider's ``ssl_ca_cert``) — that
        bundle INSTEAD of the platform store, for an endpoint whose chain
        the machine has no reason to trust
-    3. ``SSL_CERT_FILE``/``SSL_CERT_DIR`` exported — ``platform_ssl_context()``:
-       an existing ``SSL_CERT_FILE`` bundle ON TOP of the platform store
+    3. an exported ``SSL_CERT_FILE``/``SSL_CERT_DIR`` — the platform context,
+       with an existing ``SSL_CERT_FILE`` bundle trusted on top of it
+       (``platform_ssl_context()``)
     4. ``True`` — the platform store, via the process-wide install, or the
        platform context when the certifi bundle this process resolved at
        import no longer exists (a replaced install environment)
@@ -411,11 +412,11 @@ def resolve_httpx_verify(
             effective_ca,
         )
     # HTTPX reads CA env vars before the injected verifier gets control. Pass
-    # the shared context directly so stale paths cannot break construction;
-    # proxy environment handling remains enabled. An existing SSL_CERT_FILE
-    # bundle is trusted on top of the platform store (platform_ssl_context):
-    # macOS's Security.framework never reads SSL_CERT_FILE itself, so the
-    # platform-only context rejected a private CA exported that way.
+    # the platform context directly so stale paths cannot break construction;
+    # proxy environment handling remains enabled. The exported bundle rides that
+    # context ON TOP of the platform store (platform_ssl_context()'s contract):
+    # a store-backed verifier (macOS, Windows) only ever sees the anchors loaded
+    # on the context, never OpenSSL's env paths.
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
         return platform_ssl_context()
     return _default_verify()

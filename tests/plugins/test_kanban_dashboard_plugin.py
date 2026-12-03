@@ -54,70 +54,14 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 @pytest.fixture
-def imported_dashboard():
-    from tests._fixtures.board_mount import imported_dashboard_lifecycles
-
-    with imported_dashboard_lifecycles():
-        yield
-
-
-@pytest.fixture
 def client(kanban_home):
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     return TestClient(app)
 
-@pytest.mark.parametrize("bulk", [False, True])
-def test_dashboard_scheduled_park_needs_a_wake_reason(client, bulk):
-    """A dashboard drag into Scheduled names what ends the wait (kanban_awaiting no_wake_reason)."""
-    with kbc.connect_closing() as conn:
-        tid = kb.create_task(conn, title="park", assignee="worker")
-    payload = {"status": "scheduled", "clock_only": True}
-    if bulk:
-        outcome = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [tid], **payload}).json()["results"][0]
-        assert outcome["ok"] is False and "no_wake_reason" in outcome["error"], outcome
-    else:
-        response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json=payload)
-        assert response.status_code == 400 and "no_wake_reason" in response.text, response.text
-    with kbc.connect_closing() as conn:
-        assert kb.get_task(conn, tid).status == "ready"
-        response = client.patch(f"/api/plugins/kanban/tasks/{tid}",
-                                json={**payload, "awaiting": {"kind": "clock", "why": "release slot"}})
-        assert response.status_code == 200, response.text
-        assert kb.list_events(conn, tid)[-1].payload["awaiting"]["why"] == "release slot"
-
-
 # ---------------------------------------------------------------------------
 # GET /board on an empty DB
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("bulk", [False, True])
-@pytest.mark.parametrize("options", [{}, {"clock_only": True, "awaiting": {"kind": "clock", "why": "release slot"}},
-                                     {"wake_check": "exit 1", "check_every": 120}])
-def test_dashboard_scheduled_park_guard(client, bulk, options):
-    from hermes_cli import kanban_wake_check as kwc
-
-    with kbc.connect_closing() as conn:
-        tid = kb.create_task(conn, title="park", assignee="worker")
-    payload = {"status": "scheduled", **options}
-    if bulk:
-        response = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [tid], **payload})
-        assert response.status_code == 200
-        outcome = response.json()["results"][0]
-        assert outcome["ok"] == bool(options), outcome
-        if not options:
-            assert "wake_check" in outcome["error"]
-    else:
-        response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json=payload)
-        assert response.status_code == (200 if options else 400), response.text
-    with kbc.connect_closing() as conn:
-        assert kb.get_task(conn, tid).status == ("scheduled" if options else "ready")
-        if "wake_check" in options:
-            state = kwc.get_state(conn, tid)
-            assert state["cmd"] == "exit 1" and state["every"] == 120
-        if options.get("clock_only"):
-            assert kb.list_events(conn, tid)[-1].payload["clock_only"] is True
-
 
 def test_board_empty(client):
     r = client.get("/api/plugins/kanban/board")
@@ -578,6 +522,7 @@ def test_ws_events_rejects_when_token_required(tmp_path, monkeypatch):
     stub = types.SimpleNamespace(
         _SESSION_TOKEN="secret-xyz",
         _ws_auth_ok=_fake_ws_auth_ok,
+        _ws_request_is_allowed=lambda ws: True,
     )
     monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", stub)
     monkeypatch.setattr(hermes_cli, "web_server_chat", stub, raising=False)
@@ -608,6 +553,36 @@ def test_ws_events_rejects_when_token_required(tmp_path, monkeypatch):
     # The bug symptom was a traceback; we don't assert on stderr because
     # capturing asyncio's internal "exception was never retrieved" logging
     # is flaky. The assertion that matters is: no CancelledError escaped.
+
+def test_ws_events_applies_the_dashboard_host_origin_guard(kanban_home, monkeypatch):
+    """The route runs ``_ws_request_is_allowed`` itself after the credential check. In the
+    dashboard ``PluginApiWebSocketGate`` already refuses a foreign Origin before routing; this
+    bare app has no middleware, so it pins the route's own check (defence in depth)."""
+    from starlette.websockets import WebSocketDisconnect
+
+    from hermes_cli import web_server, web_server_chat
+
+    monkeypatch.setattr(web_server_chat, "_ws_auth_ok", lambda ws: True)
+    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    c = TestClient(app)
+
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with c.websocket_connect(
+            "/api/plugins/kanban/events",
+            headers={"host": "127.0.0.1:9119", "origin": "http://evil.example"},
+        ):
+            pass
+    assert exc.value.code == 1008
+
+    with c.websocket_connect(
+        "/api/plugins/kanban/events",
+        headers={"host": "127.0.0.1:9119", "origin": "http://127.0.0.1:9119"},
+    ) as ws:
+        assert ws is not None
+
 
 # ---------------------------------------------------------------------------
 # Bulk actions
@@ -1023,6 +998,80 @@ def test_reassign_endpoint_switches_profile(client):
 # Diagnostics endpoint (/api/plugins/kanban/diagnostics)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("analyze", [False, True])
+def test_board_read_cost_does_not_grow_with_heartbeat_history(client, monkeypatch, analyze):
+    api = sys.modules["hermes_dashboard_plugin_kanban_test"]
+    with contextlib.closing(kbc.connect()) as conn:
+        task = kb.create_task(conn, title="Completed card")
+        kb.complete_task(conn, task, summary="Finished follow-up t_ffff00001234")
+
+    instructions = 0
+    open_board = api._board_conn
+
+    def count_steps():
+        nonlocal instructions
+        instructions += 100
+        return 0
+
+    @contextlib.contextmanager
+    def measured_board(board):
+        with open_board(board) as (slug, conn):
+            conn.set_progress_handler(count_steps, 100)
+            try:
+                yield slug, conn
+            finally:
+                conn.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(api, "_board_conn", measured_board)
+
+    def read_card():
+        nonlocal instructions
+        instructions = 0
+        data = client.get("/api/plugins/kanban/board").json()
+        done = next(col for col in data["columns"] if col["name"] == "done")
+        assert done["tasks"][0]["diagnostics"][0]["data"]["phantom_refs"] == ["t_ffff00001234"]
+        return data["latest_event_id"], instructions
+
+    tail_before, steps_before = read_card()
+    with contextlib.closing(kbc.connect()) as conn:
+        with kb.write_txn(conn):
+            conn.executemany(
+                "INSERT INTO task_events(task_id, kind, created_at) VALUES (?, 'heartbeat', 1)",
+                [(task,)] * 5000,
+            )
+        if analyze:
+            conn.execute("ANALYZE")
+
+    tail_after, steps_after = read_card()
+    assert tail_after == tail_before + 5000
+    # Count SQLite VM work, independent of the machine's speed. Even one
+    # instruction per historical heartbeat would exceed this margin.
+    assert steps_after <= steps_before + 1000, (steps_before, steps_after)
+
+
+def test_board_clears_only_warnings_that_arrived_before_an_edit(client):
+    old_phantom = "t_aaaa00000001"
+    new_phantom = "t_bbbb00000002"
+    with contextlib.closing(kbc.connect()) as conn:
+        task_id = kb.create_task(conn, title="Check completion references")
+        # IDs follow insertion order even when the clock moves backwards.
+        with kb.write_txn(conn):
+            conn.executemany(
+                "INSERT INTO task_events(task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+                [
+                    (task_id, "completion_blocked_hallucination", json.dumps({"phantom_cards": [old_phantom]}), 300),
+                    (task_id, "edited", None, 200),
+                    (task_id, "completion_blocked_hallucination", json.dumps({"phantom_cards": [new_phantom]}), 100),
+                ],
+            )
+
+    response = client.get("/api/plugins/kanban/board")
+    assert response.status_code == 200
+    card = next(card for col in response.json()["columns"] for card in col["tasks"] if card["id"] == task_id)
+    warnings = [d["data"]["phantom_ids"] for d in card["diagnostics"] if d["kind"] == "hallucinated_cards"]
+    assert warnings == [[new_phantom]]
+
+
 def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     conn = kbc.connect()
     try:
@@ -1101,7 +1150,7 @@ def test_specify_happy_path(client, monkeypatch):
 # Aux-LLM endpoints under multiplexed hosting — profile secret scope (#123372)
 # ---------------------------------------------------------------------------
 
-def test_specify_resolves_each_profiles_key_under_multiplex(kanban_home, tmp_path, monkeypatch, imported_dashboard):
+def test_specify_resolves_each_profiles_key_under_multiplex(kanban_home, tmp_path, monkeypatch):
     """Specify / Decompose / Estimate reach the aux client with no agent turn, so under
     multi-profile hosting an unscoped provider-key read fails closed (``LLM error:
     UnscopedSecretError``). The plugin router is mounted the way ``_mount_plugin_api_routes``
@@ -1121,8 +1170,6 @@ def test_specify_resolves_each_profiles_key_under_multiplex(kanban_home, tmp_pat
     monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: kanban_home)
     monkeypatch.setattr(profiles, "_get_profiles_root", lambda: profiles_root)
 
-    from plugins.kanban.dashboard import board_fact_views
-    installed_before = board_fact_views._installed
     seen: list = []
 
     def fake_call_llm(**kwargs):
@@ -1152,23 +1199,9 @@ def test_specify_resolves_each_profiles_key_under_multiplex(kanban_home, tmp_pat
             body = _specify(profile)
             assert body["ok"] is True, body
     finally:
-        # A secondary-profile request lazily imports web_server and mounts its
-        # bundled board runtime, even though this fixture serves a bare router.
-        # Drain the provider this test installed before its temporary home goes
-        # away. Never reset the global or relax the foreign-home refusal.
-        installed = board_fact_views._installed
-        try:
-            if installed is not installed_before:
-                assert installed is not None
-                assert Path(installed[0].home).is_relative_to(tmp_path)
-                installed[0].close()
-        finally:
-            ss.set_multiplex_active(was_active)
-            launch_profile_policy._snapshot = snapshot
+        ss.set_multiplex_active(was_active)
+        launch_profile_policy._snapshot = snapshot
     assert seen == ["key-of-launch-a", "key-of-worker-b", "key-of-launch-a"]
-    # This bare-router test must not leave a mounted provider for its temporary
-    # home behind: the next test has a different authenticated home.
-    assert board_fact_views._installed is installed_before
 
 
 # ---------------------------------------------------------------------------
@@ -1203,68 +1236,6 @@ def test_touch_card_tap_opens_instead_of_dragging():
 
 # Run clock: current run start, not first-ever start
 # ---------------------------------------------------------------------------
-
-
-def test_imported_dashboard_drains_only_its_new_mounts(kanban_home, monkeypatch):
-    """Force mount -> foreign-home lookup -> drain, without scheduler timing.
-
-    The specify test imports web_server, which mounts a second app's provider.
-    A bare router's TestClient does not own that app's lifespan.
-    """
-    from types import SimpleNamespace
-    from hermes_cli.fact_plugin_mount import lifecycles
-    from plugins.kanban.dashboard import board_fact_views
-    from tests._fixtures.board_mount import imported_dashboard_lifecycles
-
-    # This regression exercises the native runtime even on macOS/flag-off hosts.
-    monkeypatch.setattr(sys, 'platform', 'linux')
-    monkeypatch.setenv('HERMES_FACTS_BOARD', '1')
-    app = FastAPI()
-    registry = lifecycles(app)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server', SimpleNamespace(app=app))
-    previous = board_fact_views._installed
-    # A preexisting handle is not ours, even when it shares the same registry.
-    preserved = SimpleNamespace(close=lambda: pytest.fail('closed borrowed handle'))
-    borrowed = Path('/borrowed/plugin_api.py')
-    registry._handles[borrowed] = preserved
-    _load_plugin_router()
-    module = sys.modules['hermes_dashboard_plugin_kanban_test']
-    assert module.__file__ is not None
-    api_path = Path(module.__file__)
-    with imported_dashboard_lifecycles():
-        registry.start(api_path, module)
-        runtime = registry._handles[api_path.resolve()]
-        assert board_fact_views._installed[0] is runtime
-        with monkeypatch.context() as changed:
-            changed.setenv('HERMES_HOME', str(kanban_home / 'next-test'))
-            result = runtime.provider('default')
-            assert result.reason == 'board_scope_unavailable'
-    assert runtime._drained
-    assert board_fact_views._installed is previous
-    assert registry._handles == {borrowed: preserved}
-    registry._handles.pop(borrowed)
-
-
-def test_imported_dashboard_drains_replacement_registry(kanban_home, monkeypatch):
-    """An app imported in the block can reuse an old registry's path key."""
-    from types import SimpleNamespace
-    from hermes_cli.fact_plugin_mount import lifecycles
-    from tests._fixtures.board_mount import imported_dashboard_lifecycles
-
-    old_app, new_app = FastAPI(), FastAPI()
-    old_registry, new_registry = lifecycles(old_app), lifecycles(new_app)
-    shared_key = (kanban_home / 'plugin_api.py').resolve()
-    closed = []
-    old_handle = SimpleNamespace(close=lambda: pytest.fail('closed borrowed registry'))
-    old_registry._handles[shared_key] = old_handle
-    new_registry._handles[shared_key] = SimpleNamespace(close=lambda: closed.append(shared_key))
-    server = SimpleNamespace(app=old_app)
-    monkeypatch.setitem(sys.modules, 'hermes_cli.web_server', server)
-    with imported_dashboard_lifecycles():
-        server.app = new_app
-    assert closed == [shared_key]
-    assert new_registry._handles == {}
-    assert old_registry._handles == {shared_key: old_handle}
 
 
 def test_board_card_exposes_current_run_start(client):
@@ -1329,7 +1300,8 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
     def _fake_ws_auth_ok(ws):
         return ws.query_params.get("token", "") == "secret-xyz"
 
-    stub = types.SimpleNamespace(_SESSION_TOKEN="secret-xyz", _ws_auth_ok=_fake_ws_auth_ok)
+    stub = types.SimpleNamespace(
+        _SESSION_TOKEN="secret-xyz", _ws_auth_ok=_fake_ws_auth_ok, _ws_request_is_allowed=lambda ws: True)
     monkeypatch.setitem(sys.modules, "hermes_cli.web_server_chat", stub)
     monkeypatch.setattr(hermes_cli, "web_server_chat", stub, raising=False)
 
@@ -1393,46 +1365,3 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
         "/api/plugins/kanban/events?token=secret-xyz&board=alive"
     ) as ws:
         assert ws is not None
-
-
-@pytest.mark.parametrize("bulk_case", ["test_bulk_status_ready", "test_bulk_status_running_rejected", "test_bulk_archive"])
-def test_bulk_board_after_imported_dashboard(kanban_home, tmp_path, monkeypatch, bulk_case):
-    """A previous bare app's mount must not serve the next bulk test's home.
-
-    The historical host-origin websocket case imported web_server before these
-    three tests; its own TestClient did not own web_server.app's lifecycle.
-    Exercise each original bulk oracle after that real native mount is drained.
-    """
-    from hermes_cli.fact_plugin_mount import lifecycles
-    from tests._fixtures.board_mount import imported_dashboard_lifecycles
-
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("HERMES_FACTS_BOARD", "1")
-    runtime = None
-    registry = None
-    api_path = None
-    from types import SimpleNamespace
-    imported_app = FastAPI()
-    monkeypatch.setitem(sys.modules, "hermes_cli.web_server", SimpleNamespace(app=imported_app))
-    try:
-        with imported_dashboard_lifecycles():
-            registry = lifecycles(imported_app)
-            _load_plugin_router()
-            api = sys.modules["hermes_dashboard_plugin_kanban_test"]
-            api_path = Path(api.__file__).resolve()
-            assert api_path not in registry._handles
-            registry.start(api_path, api)
-            runtime = registry._handles[api_path]
-        next_home = tmp_path / "next-bulk-home"
-        next_home.mkdir()
-        monkeypatch.setenv("HERMES_HOME", str(next_home))
-        kb.init_db()
-        app = FastAPI()
-        app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
-        with TestClient(app) as next_client:
-            globals()[bulk_case](next_client)
-        assert runtime._drained
-    finally:
-        # Failure cleanup must not leak the removed-custody mutation's runtime.
-        if registry is not None and api_path is not None:
-            registry.stop(api_path)

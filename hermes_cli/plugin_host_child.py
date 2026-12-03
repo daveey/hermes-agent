@@ -29,9 +29,6 @@ import types
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from hermes_cli.serve_producer_admission import supported_launch as _producer_launch
-_producer_launch('plugin_host')
-
 from hermes_cli.plugin_host_wire import (
     Channel, Opaque, PROTOCOL_VERSION, PluginHostUnsupported, bind_serving_request, declared_member, decode,
     describe_signature, encode, is_async_callable, restore_arguments, serving_request,
@@ -45,14 +42,6 @@ _ENTRY_POINTS_GROUP = "hermes_agent.plugins"
 # request, so it follows that code onto the host loop's tasks; a thread the plugin starts itself has none.
 _EXECUTING_PLUGIN: contextvars.ContextVar[tuple[str, Optional[int]]] = contextvars.ContextVar(
     "plugin_host_executing", default=("", None))
-
-
-def _evict_modules(module_name: str) -> None:
-    """Drop ``module_name`` and its submodules from ``sys.modules``, iterating a copy: the host runs plugin
-    code on several threads, and walking the live dict while one of them imports raises RuntimeError."""
-    prefix = module_name + "."
-    for name in [m for m in sys.modules.copy() if m == module_name or m.startswith(prefix)]:
-        sys.modules.pop(name, None)
 
 
 class RemoteRegistration:
@@ -120,7 +109,8 @@ class RemotePluginContext:
         if name in HOST_UNSUPPORTED_CTX_METHODS:
             def unsupported(*_args: Any, **_kwargs: Any) -> Any:
                 raise PluginHostUnsupported(
-                    f"ctx.{name}() cannot run in the plugin host: {HOST_UNSUPPORTED_CTX_METHODS[name]}")
+                    f"ctx.{name}() cannot run in the plugin host: {HOST_UNSUPPORTED_CTX_METHODS[name]}; "
+                    "the plugin loads only with plugins.isolation: in_process")
             return unsupported
         if name in HOST_SKIPPED_CTX_METHODS:
             def skipped(*_args: Any, **_kwargs: Any) -> None:
@@ -137,6 +127,10 @@ class RemotePluginContext:
         if not callable(callback):
             raise TypeError("on_unload() callback must be callable")
         self._runtime.unload_callbacks.setdefault(self._plugin_key, []).append(callback)
+
+    def cron_delivery_platforms(self, job_id: Optional[str] = None) -> Optional[tuple[str, ...]]:
+        result = self._runtime.ctx_call(self._plugin_key, "cron_delivery_platforms", job_id)
+        return None if result is None else tuple(result)
 
     def spawn_task(self, coro: Any, *, name: Optional[str] = None) -> Any:
         return self._runtime.spawn(coro, name=name)
@@ -368,9 +362,7 @@ class HostRuntime:
             return {"status": response.status_code, "headers": list(response.headers.multi_items()),
                     "body": response.content}
 
-        from hermes_cli.kanban_annotation_mutation import request_context
-        with request_context(str(params['plugin']), str(params['method']), str(params['path'])):
-            return encode(self._run(request()))
+        return encode(self._run(request()))
 
     def op_invoke(self, params: dict[str, Any]) -> Any:
         ref = int(params["ref"])
@@ -442,7 +434,8 @@ class HostRuntime:
         self.loads.pop(plugin_key, None)
         module_name = self.modules.pop(plugin_key, "")
         if module_name:
-            _evict_modules(module_name)
+            for name in [m for m in sys.modules if m == module_name or m.startswith(module_name + ".")]:
+                sys.modules.pop(name, None)
         return {"errors": errors}
 
     def op_shutdown(self, _params: dict[str, Any]) -> None:
@@ -544,7 +537,8 @@ def _import_plugin(params: dict[str, Any]) -> Any:
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        _evict_modules(module_name)
+        for name in [m for m in sys.modules if m == module_name or m.startswith(module_name + ".")]:
+            sys.modules.pop(name, None)
         raise
     return module
 

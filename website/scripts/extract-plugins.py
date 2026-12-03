@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract plugin-catalog entries into website/static/api/plugins.json.
 
-Feeds the Plugin Catalog page at /docs/plugins (website/src/pages/plugins/).
+Feeds /docs/api/plugins.json, which the Hermes Marketplace, Desktop and the CLI read.
 
 Data source: ``plugin-catalog/*.yaml`` at the repo root — one YAML file per
 catalog entry (see plugin-catalog/README.md for the entry schema), plus
@@ -88,7 +88,7 @@ def _cosmetic(value, accept, file_name: str, entry: str, key: str) -> str:
 
 
 def maintainer_slug(maintainer: str) -> str:
-    """URL segment for the author page (/docs/plugins/by/<slug>); shared by every entry of one maintainer."""
+    """URL segment for the Marketplace author page (/marketplace/by/<slug>); shared by every entry of one maintainer."""
     return _SLUG_RE.sub("-", maintainer.strip().lower()).strip("-") or "unknown"
 
 
@@ -168,7 +168,7 @@ def load_git_dates(catalog_dir: Path) -> dict[str, dict[str, str]]:
             _log("shallow checkout: skipping addedAt/updatedAt (need fetch-depth: 0)")
             return {}
         log = subprocess.run(
-            ["git", "log", "--format=%x00%ct", "--name-status", "--relative", "-M", "--", "."],
+            ["git", "log", "--format=%x00%cI", "--name-status", "--relative", "-M", "--", "."],
             cwd=catalog_dir, capture_output=True, text=True, check=True, timeout=120,
         ).stdout
     except (OSError, subprocess.SubprocessError) as e:
@@ -189,11 +189,7 @@ def load_git_dates(catalog_dir: Path) -> dict[str, dict[str, str]]:
     when = ""
     for line in log.splitlines():
         if line.startswith("\x00"):
-            # Epoch -> UTC "Z" ourselves: git's %cI prints "+00:00" or "Z" for UTC depending on version.
-            try:
-                when = datetime.fromtimestamp(int(line[1:].strip()), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                when = ""
+            when = line[1:].strip()
             continue
         parts = line.split("\t")
         if len(parts) < 2 or not when:

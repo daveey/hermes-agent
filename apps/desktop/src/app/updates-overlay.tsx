@@ -21,7 +21,6 @@ import { Progress } from '@/components/ui/progress'
 import { UpdateStatusCard, VersionHero } from '@/components/update-status'
 import { VersionDetails } from '@/components/version-details'
 import type {
-  DesktopUpdateBackupProgress,
   DesktopUpdateCommit,
   DesktopUpdateStage,
   DesktopUpdateStatus,
@@ -35,6 +34,7 @@ import { AlertCircle, Check, Copy, ExternalLink, Terminal } from '@/lib/icons'
 import { resolveUpdateCopy, rollbackRelease, type UpdateTarget } from '@/lib/update-copy'
 import { fetchUpdateNoteItems, updateNotesSource, updateNotesUrl, updateReleaseTag } from '@/lib/update-notes'
 import { cn } from '@/lib/utils'
+import { usePortalShell } from '@/store/shell-variant'
 import {
   $backendUpdateApply,
   $backendUpdateChecking,
@@ -58,6 +58,7 @@ import {
 
 import { DiscontinuedNotice } from './retirement-view'
 import { UpdateErrorReport } from './update-error-report'
+import { PortalUpdateApplying, PortalUpdatePitch, updatesDialogClass } from './updates-portal-views'
 
 function totalItems(groups: readonly CommitGroup[]) {
   return groups.reduce((sum, g) => sum + g.items.length, 0)
@@ -169,11 +170,8 @@ function UpdateChangeList({
   )
 }
 
-/** Terminal stages a close resets, so reopening starts from the idle view. */
-const RESET_ON_CLOSE: ReadonlySet<string> = new Set(['error', 'restart', 'manual', 'guiSkew', 'synced'])
-
-function overlayPhase(apply: UpdateApplyState): 'idle' | 'applying' | 'manual' | 'guiSkew' | 'synced' | 'error' {
-  if (apply.stage === 'manual' || apply.stage === 'guiSkew' || apply.stage === 'synced') {
+function overlayPhase(apply: UpdateApplyState): 'idle' | 'applying' | 'manual' | 'guiSkew' | 'error' {
+  if (apply.stage === 'manual' || apply.stage === 'guiSkew') {
     return apply.stage
   }
 
@@ -213,7 +211,9 @@ export function UpdatesOverlay() {
   const updateAvailable = status?.updateAvailable || behind > 0
 
   const phase = overlayPhase(apply)
-  const MessageView = MESSAGE_VIEWS[phase]
+  const portal = usePortalShell()
+
+  const dialogClassName = updatesDialogClass(portal, phase, status, updateAvailable, isBackend)
 
   const handleClose = (next: boolean) => {
     if (phase === 'applying') {
@@ -222,7 +222,10 @@ export function UpdatesOverlay() {
 
     setUpdateOverlayOpen(next)
 
-    if (!next && RESET_ON_CLOSE.has(apply.stage)) {
+    if (
+      !next &&
+      (apply.stage === 'error' || apply.stage === 'restart' || apply.stage === 'manual' || apply.stage === 'guiSkew')
+    ) {
       resetUpdateApplyState()
     }
   }
@@ -239,7 +242,7 @@ export function UpdatesOverlay() {
         // The error box grows (output, inline report notice): let the body
         // scroll there so short windows still reach Upload.
         bodyClassName={cn('p-0 gap-0', phase !== 'error' && 'overflow-hidden')}
-        className="max-w-sm"
+        className={dialogClassName}
         onOpenAutoFocus={preventCloseButtonAutoFocus}
         showCloseButton={phase !== 'applying'}
       >
@@ -256,7 +259,7 @@ export function UpdatesOverlay() {
           />
         )}
 
-        {MessageView && <MessageView message={apply.message} onDone={() => handleClose(false)} />}
+        {phase === 'guiSkew' && <GuiSkewView message={apply.message} onDone={() => handleClose(false)} />}
 
         {phase === 'error' ? (
           <ErrorView
@@ -323,6 +326,7 @@ function IdleView({
   const { t } = useI18n()
   const u = t.updates
   const notes = useUpdateNotes(status, updateAvailable)
+  const portal = usePortalShell()
 
   if (!status && checking) {
     return (
@@ -448,6 +452,20 @@ function IdleView({
       })
 
   const handleCopyFullLog = () => formatFullChangelogText(commits, behind, status.branch)
+
+  if (portal) {
+    return (
+      <PortalUpdatePitch
+        body={body}
+        changelog={groups.flatMap(group => group.items)}
+        notes={notes}
+        onInstall={onInstall}
+        onLater={onLater}
+        rollbackTag={rollbackTag}
+        title={title}
+      />
+    )
+  }
 
   return (
     <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
@@ -602,59 +620,6 @@ function GuiSkewView({ message, onDone }: { message?: string; onDone: () => void
   )
 }
 
-/** [daveey] Update handed to hermes-sync, which applies it on this host while chats keep running. */
-function SyncedView({ message, onDone }: { message?: string; onDone: () => void }) {
-  const { t } = useI18n()
-  const copy = t.shell.statusbar.forceUpdate
-
-  return (
-    <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
-      <div className="flex flex-col items-center gap-3 text-center">
-        <DialogTitle className="text-center text-xl">{copy.syncedTitle}</DialogTitle>
-        <DialogDescription className="max-w-prose text-center text-sm leading-5 text-muted-foreground">
-          {message || copy.syncedApplying}
-        </DialogDescription>
-      </div>
-
-      <Button className="font-semibold" onClick={onDone} size="lg" variant="secondary">
-        {t.updates.done}
-      </Button>
-    </div>
-  )
-}
-
-/** Message-only terminal views: the dialog says what happened and closes. */
-const MESSAGE_VIEWS: Partial<
-  Record<ReturnType<typeof overlayPhase>, (props: { message?: string; onDone: () => void }) => React.ReactElement>
-> = { guiSkew: GuiSkewView, synced: SyncedView }
-
-const BYTE_UNITS: readonly [string, number][] = [
-  ['GB', 1024 ** 3],
-  ['MB', 1024 ** 2],
-  ['KB', 1024]
-]
-
-/** "12.3" and "21.7 GB": both sizes in the total's unit, one decimal. */
-export function backupSizes(doneBytes: number, totalBytes: number): { done: string; total: string } {
-  const [unit, size] = BYTE_UNITS.find(([, bytes]) => totalBytes >= bytes) ?? BYTE_UNITS[BYTE_UNITS.length - 1]!
-
-  return { done: (doneBytes / size).toFixed(1), total: `${(totalBytes / size).toFixed(1)} ${unit}` }
-}
-
-function backupMessage(backup: DesktopUpdateBackupProgress, u: ReturnType<typeof useI18n>['t']['updates']): string {
-  if (backup.phase === 'check') {
-    return u.backupChecking
-  }
-
-  if (backup.phase === 'start') {
-    return ''
-  }
-
-  const { done, total } = backupSizes(backup.doneBytes, backup.totalBytes)
-
-  return u.backupProgress(done, total)
-}
-
 function ApplyingView({
   apply,
   isBackend,
@@ -666,21 +631,23 @@ function ApplyingView({
 }) {
   const { t } = useI18n()
   const u = t.updates
+  const portal = usePortalShell()
   const label = u.stages[apply.stage as DesktopUpdateStage] ?? u.stages.idle
   const isWindowsPackage = statusMechanism === 'app-installer' || statusMechanism === 'microsoft-store'
 
   const body = isWindowsPackage ? u.applyingBodyAppInstaller : isBackend ? u.applyingBodyBackend : u.applyingBody
 
-  const backup = apply.stage === 'backup' ? apply.backup : null
-  const currentMessage = backup ? backupMessage(backup, u) : apply.message.trim()
+  const currentMessage = apply.message.trim()
   const recentLog = apply.log.slice(-4)
 
   const percent =
-    backup && backup.phase !== 'copy'
-      ? null
-      : typeof apply.percent === 'number' && Number.isFinite(apply.percent)
-        ? Math.max(2, Math.min(100, Math.round(apply.percent)))
-        : null
+    typeof apply.percent === 'number' && Number.isFinite(apply.percent)
+      ? Math.max(2, Math.min(100, Math.round(apply.percent)))
+      : null
+
+  if (portal) {
+    return <PortalUpdateApplying apply={apply} body={body} closeNote={u.applyingClose} label={u.stages.update} />
+  }
 
   return (
     <div className="grid gap-5 px-6 pb-6 pt-7">

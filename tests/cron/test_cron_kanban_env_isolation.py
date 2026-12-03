@@ -16,7 +16,7 @@ The isolation is a **ContextVar**, deliberately not an ``os.environ`` clear:
 ``os.environ`` is process-global and shared with
 
   * the worker's own claim heartbeat (``run_agent._touch_activity`` ->
-    ``heartbeat_in_background`` -> ``heartbeat_current_worker_from_env``), which would starve and let the
+    ``heartbeat_current_worker_from_env``), which would starve and let the
     dispatcher reclaim a task whose worker is still alive;
   * the gateway's kanban watchers, which do their own board save/restore;
   * concurrent cron jobs on the parallel pool, which take a *shared* read lock
@@ -185,11 +185,11 @@ class TestKanbanGatesRespectContext:
 
     def test_toolset_force_add_suppressed(self, worker_env):
         from agent.delegation_context import non_dispatcher_owned_context
-        import model_tools
+        from tools import toolsets
 
-        assert model_tools._is_dispatcher_owned_worker() is True
+        assert toolsets._is_dispatcher_owned_worker() is True
         with non_dispatcher_owned_context():
-            assert model_tools._is_dispatcher_owned_worker() is False
+            assert toolsets._is_dispatcher_owned_worker() is False
 
 
 # ---------------------------------------------------------------------------

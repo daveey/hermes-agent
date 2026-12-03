@@ -264,7 +264,7 @@ describe('main.ts wiring', () => {
 
   it('prewarms registry SSH connections through ensureRegistryBackend with a forced keepalive probe', () => {
     // Upstream retired spawn priorities with the local-backend pool (c63d465dbc2).
-    expect(main).toMatch(/ensureRegistryBackend\(connectionId, profile, '', \{ forceProbe, revalidationTrigger: 'prewarm' \}\)/)
+    expect(main).toMatch(/ensureRegistryBackend\(connectionId, profile, '', \{ forceProbe \}\)/)
     expect(main).toMatch(/createRemoteWarmSet\(\{[^}]*readRegistry: readDesktopConnectionsRegistry,/)
     expect(main).toMatch(/new RemotePrewarmer\(\{\n\s+listTargets: remoteWarmSet\.listTargets,/)
     expect(warmSet).toMatch(/connection\.kind === 'ssh'/)
@@ -280,10 +280,10 @@ describe('main.ts wiring', () => {
 
   it('pooled dispatch skips the probe from the shared answer ledger unless forced', () => {
     expect(main).toMatch(/answers: remoteAnswerLedger,\n\s+skipWindowMs: opts\.forceProbe \? 0 : DISPATCH_PROBE_SKIP_WINDOW_MS/)
-    // noteRemoteAnswer moved to slow-link.ts (main.ts is over its line cap); fetchJsonForBackend still calls it on
-    // every answer, and it still feeds the shared ledger first.
-    expect(main.match(/noteRemoteAnswer\(descriptor\.baseUrl, path, Date\.now\(\) - startedAt, rememberLog\)/g)).toHaveLength(2)
-    expect(readFileSync(join(__dirname, 'slow-link.ts'), 'utf8')).toMatch(
+    // noteRemoteAnswer lives in remote-timing.ts (main.ts is at its line cap); fetchJsonForBackend taps every answer
+    // through withRemoteAnswer, and it still feeds the shared ledger first.
+    expect(main.match(/return withRemoteAnswer\(descriptor\.baseUrl, path, rememberLog, request\)/g)).toHaveLength(2)
+    expect(readFileSync(join(__dirname, 'remote-timing.ts'), 'utf8')).toMatch(
       /export function noteRemoteAnswer\(.*\): void \{\n\s+remoteAnswerLedger\.recordAnswer\(baseUrl\)/
     )
   })

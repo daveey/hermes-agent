@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-from tools.bot_relay import DeliveryAuthor
+from bots.relay import DeliveryAuthor
 from tui_gateway import server as srv
 
 AUTHOR = {"id": "bot:coder", "name": "coder", "is_bot": True}
@@ -50,9 +50,6 @@ class _InlineThread:
 @pytest.fixture()
 def turn_env(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.threading, "Thread", _InlineThread)
-    # Inline turn execution must not inline the process-lifetime ledger daemon.
-    from hermes_cli import kanban_session_activity as activity
-    monkeypatch.setattr(activity, "_refresh_links_in_background", lambda scope: None)
     for name in ("_emit", "_wire_callbacks", "_sync_agent_model_with_config", "_register_session_cwd",
                  "_tts_stream_begin", "_sync_session_key_after_compress"):
         monkeypatch.setattr(srv, name, lambda *a, **k: None)
@@ -61,7 +58,7 @@ def turn_env(monkeypatch, tmp_path):
 
 
 def test_live_relay_forwards_sender_to_canonical_authority(tmp_path, monkeypatch):
-    from tools import bot_live_delivery
+    from bots import live_delivery as bot_live_delivery
 
     home = tmp_path / ".hermes"
     (home / "profiles" / "ops").mkdir(parents=True)

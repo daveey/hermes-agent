@@ -17,9 +17,9 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urlencode
 
 from fastapi.responses import JSONResponse, Response
@@ -38,9 +38,8 @@ _GATEWAY_CREDENTIAL_HEADERS = frozenset({
 # the display bridge, the PTY reattach key) and the profile selector; compared after URL-decoding.
 _GATEWAY_QUERY_KEYS = frozenset({"token", "ticket", "internal", "display_ticket", "attach", "profile"})
 
-_profile_plugins: dict[str, list] = {}
-# Per home: the cached list last proven current (plugin dirs present) and when (monotonic).
-_profile_plugins_checked: dict[str, tuple] = {}
+# Each list with the home it was scanned through: its paths lead through that name.
+_profile_plugins: dict[str, tuple[Path, list]] = {}
 # Bumped by each explicit rescan of a profile: a scan begun before it publishes neither its list nor a miss.
 _profile_rescans: dict[str, int] = {}
 # Guards these module dicts only; disk scans run without it, so a scan never blocks another caller.
@@ -58,6 +57,8 @@ _hosted_executors: dict[str, ThreadPoolExecutor] = {}
 # for this long, so 404 probes can't force a disk scan per request. An explicit rescan clears it.
 _UNKNOWN_PLUGIN_RESCAN_SECS = 10.0
 _unknown_plugins: dict[tuple[str, str], float] = {}
+# ``(home key, plugin)`` pairs already logged for a dropped ``Set-Cookie``: one warning each.
+_cookie_droppers: set[tuple[str, str]] = set()
 
 
 def secondary_profile_home() -> Optional[Path]:
@@ -81,49 +82,32 @@ def _scan_profile_plugins(home: Path) -> list:
         [(d, "user") for d in dirs] + [(bundled / "memory", "bundled"), (bundled, "bundled")])
 
 
-def _published(key: str, rescans: int, plugins: list) -> list:
-    """Cache ``plugins`` for ``key`` unless an explicit rescan began after this scan did; return them."""
+def _published(key: str, rescans: int, home: Path, plugins: list) -> list:
+    """Cache ``plugins``, scanned through ``home``, for ``key`` unless an explicit rescan began after this scan
+    did; return them."""
     with _profile_plugins_lock:
         if _profile_rescans.get(key, 0) == rescans:
-            _profile_plugins[key] = plugins
+            _profile_plugins[key] = (Path(home), plugins)
     return plugins
-
-
-def fresh_profile_dashboard_plugins(home: Path) -> Optional[list]:
-    """``home``'s cached list when its plugin dirs were proven present within the launch list's
-    stale-check window (``web_server.DASHBOARD_PLUGINS_STALE_CHECK_SECS``), else None. No disk access."""
-    from hermes_cli.web_server import DASHBOARD_PLUGINS_STALE_CHECK_SECS
-    from hermes_constants import hermes_home_key
-    key = hermes_home_key(home)
-    with _profile_plugins_lock:
-        cached = _profile_plugins.get(key)
-        checked, at = _profile_plugins_checked.get(key, (None, 0.0))
-    if cached is not None and checked is cached and time.monotonic() - at < DASHBOARD_PLUGINS_STALE_CHECK_SECS:
-        return cached
-    return None
 
 
 def profile_dashboard_plugins(home: Path, force_rescan: bool = False) -> list:
     """Dashboard plugins of the profile at ``home`` (:func:`_scan_profile_plugins`), cached per home
-    like the launch profile's list (its plugin dirs re-checked at most once per stale-check window).
-    An explicit rescan also forgets the profile's cached misses."""
+    like the launch profile's list. An explicit rescan also forgets the profile's cached misses."""
+    from hermes_cli.plugin_isolation import home_moved_refusal
     from hermes_constants import hermes_home_key
-    if not force_rescan:
-        fresh = fresh_profile_dashboard_plugins(home)
-        if fresh is not None:
-            return fresh
     key = hermes_home_key(home)
     with _profile_plugins_lock:
         if force_rescan:
             _profile_rescans[key] = _profile_rescans.get(key, 0) + 1
             for unknown in [k for k in _unknown_plugins if k[0] == key]:
                 del _unknown_plugins[unknown]
-        cached, rescans = _profile_plugins.get(key), _profile_rescans.get(key, 0)
+        entry, rescans = _profile_plugins.get(key), _profile_rescans.get(key, 0)
+    # A list scanned through a name that now leads elsewhere (the profile renamed, its old name reused) holds
+    # another directory's plugin paths under this key.
+    cached = entry[1] if entry is not None and home_moved_refusal(entry[0]) is None else None
     if cached is None or force_rescan or any(not Path(p["_dir"]).is_dir() for p in cached):
-        cached = _published(key, rescans, _scan_profile_plugins(home))
-    with _profile_plugins_lock:
-        if _profile_plugins.get(key) is cached:
-            _profile_plugins_checked[key] = (cached, time.monotonic())
+        cached = _published(key, rescans, home, _scan_profile_plugins(home))
     return cached
 
 
@@ -144,7 +128,7 @@ def rescanned_plugin(home: Path, name: str) -> Optional[dict]:
         rescans = _profile_rescans.get(home_key, 0)
     # Not an explicit rescan: other names' unexpired misses survive it, so probes alternating names
     # can't defeat them.
-    plugin = _named(_published(home_key, rescans, _scan_profile_plugins(home)), name)
+    plugin = _named(_published(home_key, rescans, home, _scan_profile_plugins(home)), name)
     with _profile_plugins_lock:
         for expired in [k for k, until in _unknown_plugins.items() if until <= now]:
             del _unknown_plugins[expired]
@@ -220,30 +204,31 @@ def plugin_request_scope(scope) -> Iterator[None]:
         yield
 
 
-@asynccontextmanager
-async def plugin_request_scope_async(scope) -> AsyncIterator[None]:
-    """:func:`plugin_request_scope` for the event loop: the profile resolution and secret-scope
-    preparation (``YAML_ENV_LOCK`` waits included) run on a worker thread, while the home/secret
-    scope is bound and reset in the calling task."""
-    from fastapi import HTTPException
-    from hermes_cli.web_server_profiles import _is_current_profile, config_profile_scope_async
-    profile = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("profile")
-    async with AsyncExitStack() as stack:
-        if not _is_current_profile(profile):
-            try:
-                await stack.enter_async_context(config_profile_scope_async(profile))
-            except HTTPException as exc:
-                _log.debug("Plugin request for profile %r left unscoped: %s", profile, exc.detail)
-        yield
-
-
-def hosted_response(result: dict[str, Any]) -> Response:
-    """A plugin host's buffered ``asgi`` answer as a response."""
+def hosted_response(result: dict[str, Any], home: Path, name: str) -> Response:
+    """A plugin host's buffered ``asgi`` answer as a response, without ``Set-Cookie``: the answer is
+    served from the gateway's own origin, so a cookie would land on the dashboard's site (#140051)."""
     response = Response(content=result["body"], status_code=int(result["status"]))
-    for key, value in result["headers"]:  # a list, so repeated headers (Set-Cookie) all survive
-        if key.lower() not in {"content-length", "transfer-encoding", "connection"}:
+    dropped = False
+    for key, value in result["headers"]:  # a list, so repeated headers all survive
+        lowered = key.lower()
+        if lowered in {"set-cookie", "set-cookie2"}:
+            dropped = True
+        elif lowered not in {"content-length", "transfer-encoding", "connection"}:
             response.headers.append(key, value)
+    if dropped:
+        _note_dropped_cookie(home, name)
     return response
+
+
+def _note_dropped_cookie(home: Path, name: str) -> None:
+    from hermes_constants import hermes_home_key
+    key = (hermes_home_key(home), name)
+    with _profile_plugins_lock:
+        if key in _cookie_droppers:
+            return
+        _cookie_droppers.add(key)
+    _log.warning("Plugin %s (profile home %s): dropped Set-Cookie from its plugin host's answer; hosted "
+                 "plugins cannot set cookies on the gateway's site", name, home)
 
 
 def _hosted_executor(home: Path) -> ThreadPoolExecutor:
@@ -266,7 +251,7 @@ async def run_hosted_request(home: Path, name: str, call: Callable[[float], dict
     job = asyncio.get_running_loop().run_in_executor(
         _hosted_executor(home), context.run, lambda: call(max(deadline - time.monotonic(), 0.01)))
     try:
-        return hosted_response(await asyncio.wait_for(job, timeout))
+        return hosted_response(await asyncio.wait_for(job, timeout), home, name)
     except TimeoutError:
         _log.warning("Plugin %s: its plugin host did not answer within %gs", name, timeout)
         return JSONResponse({"detail": f"plugin {name!r} did not answer within {timeout:g}s"}, status_code=504)
@@ -291,8 +276,8 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     authenticated = admitted_for_sensitive_route(request)
 
     def call(timeout: float) -> dict[str, Any]:
-        from hermes_cli.plugins import get_plugin_manager
-        host = get_plugin_manager()._plugin_host()  # the active (secondary) profile's own host
+        from hermes_cli.plugin_isolation import requested_plugin_host
+        host = requested_plugin_host()  # the active (secondary) profile's own host
         return host.asgi_request(name, str(plugin["_dir"]), str(plugin["_api_file"]), request.method, path,
                                  query, headers, body, timeout=timeout, authenticated=authenticated)
 

@@ -4,35 +4,24 @@ Reuse upstream authority-only value shapes; these overrides do not widen METHODS
 """
 from typing import Literal
 
-from pydantic import Field, RootModel
+from pydantic import RootModel
 
 from .base import JsonValue, Params, Result
-from .common import ProfileParams, TranscriptMessage
+from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage
 from .connectors_operation import ConnectionRequestPayload
-from .sessions import InflightTurn, OpenRequestEntry, TodoState
+from .sessions import OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
 from .registry import canonical_method
-from .turn_latency import TurnLatencyTrace
 
 
 class CanonicalSessionParams(ProfileParams):
     session_id: str
 
 
-class CanonicalClientIdentity(Params):
-    """A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64
-    printable ASCII without spaces. Attribution only (owners advertising ``session-client-v1``)."""
-
-    name: str
-    version: str | None = None
-
-
 class CanonicalCreateParams(ProfileParams):
     request_id: str | None = None
-    # A surface (cli, tui, gui, acp, tool, oneshot) or a free integration tag (``bb-reviewer``, ``peer-mail``)
-    # that runs as ``tool`` under its own stored label [daveey]; gateway.session_policy.surface_label decides.
-    source: str = Field('cli', pattern=r'^[a-z0-9][a-z0-9._-]{0,63}$')
+    source: Literal['cli', 'tui', 'gui', 'acp', 'tool', 'oneshot'] = 'cli'
     cwd: str | None = None
     # The sessions-row ``cwd`` when it differs from the execution ``cwd`` (the classic CLI records
     # main's stamp: the launch dir, ``""`` = none); ``cwd`` stays where the tools run.
@@ -55,8 +44,6 @@ class CanonicalCreateParams(ProfileParams):
     editor: dict[str, JsonValue] | None = None
     title: str | None = None
     hidden: bool = False
-    # CLI ancestry attribution, not an authorization or source override.
-    agent_cli: bool = False
     follow_profile_config: bool | None = None
     service_tier: str | None = None
     cwd_explicit: bool | None = None
@@ -109,6 +96,13 @@ class CanonicalPendingAdmission(AdmissionStatus):
     # until that turn settles it, but it returns to ``queued`` if its text never reached the turn, so a
     # client keeps it at its queued rank. Absent from an owner that predates it.
     steering: bool | None = None
+    # The label the submitting connection announced (attribution only), and whether the gateway admitted
+    # it for an automation: a viewer that did not send the turn shows where it came from. Absent from an
+    # owner that predates them.
+    client: CanonicalClientLabel | None = None
+    automation: bool | None = None
+    #: ``hidden``: model-facing text (a widget intent, a goal control) no client shows as a user bubble.
+    display_kind: Literal['hidden'] | None = None
 
 
 class CanonicalPendingPrompt(Result):
@@ -179,8 +173,6 @@ class CanonicalSnapshot(Result):
     todo_state: TodoState | None = None
     # The owner's server→client requests still unanswered (``session_server_requests.open_requests``).
     open_requests: list[OpenRequestEntry] | None = None
-    # The streaming assistant segment so far, snapshotted with ``last_sequence`` (null between segments).
-    inflight: InflightTurn | None = None
 
 
 class CanonicalListParams(ProfileParams):
@@ -189,7 +181,7 @@ class CanonicalListParams(ProfileParams):
     title: str | None = None
     include_hidden: bool = False
     # Only conversations of this folder, judged on each conversation's first row by the classic CLI's
-    # ``hermes -c`` rule (``hermes_state_sessions.workspace_key``): its git repo root equals this, or
+    # ``hermes -c`` rule (``persistence.conversation.sessions.workspace_key``): its git repo root equals this, or
     # (no root recorded) its cwd is this folder or under it. Pass the caller's repo root (else its cwd).
     workspace: str | None = None
     # Each row also carries the picker fields below (off by default: a live-list poll does not pay for them).
@@ -279,7 +271,6 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
     # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.
     clarify_batch: bool = False
-    latency_trace: TurnLatencyTrace | None = None
 
 
 class CanonicalVoiceStopped(Result):

@@ -13,7 +13,6 @@ import collections
 import errno
 import math
 import os
-import socket
 import stat
 import threading
 import time
@@ -157,37 +156,12 @@ def _is_same_writer(entry: dict[str, Any], metadata: Optional[dict[str, Any]]) -
     return bool(existing_live and incoming_live) and existing_live == incoming_live
 
 
-# Set by the Desktop on the backends it launches over SSH: the Mac whose window drives this
-# process, which is not the machine the process runs on.
-DESKTOP_CLIENT_HOST_ENV = "HERMES_DESKTOP_CLIENT_HOST"
-
-
-def _short_host(name: str) -> str:
-    name = name.strip()
-    return name[: -len(".local")] if name.lower().endswith(".local") else name
-
-
-def owner_host() -> str:
-    """The machine a person would walk to in order to use this process's chat window: the
-    Desktop client for an SSH-launched backend, else this machine. Recorded on every lease so a
-    refusal can say WHERE the chat is open, not just that it is."""
-    client = os.environ.get(DESKTOP_CLIENT_HOST_ENV, "")
-    if client.strip():
-        return _short_host(client)
-    with suppress(OSError):
-        return _short_host(socket.gethostname())
-    return ""
-
-
 def session_owner_details(session_id: str, entry: dict[str, Any]) -> str:
-    """The ``Details:`` line shared by every owner-refusal message. Its shape
-    (``opened by <surface>[ on <host>][ <age> ago].``) is parsed by the Desktop error card."""
+    """The ``Details:`` line shared by every owner-refusal message."""
     surface = str(entry.get("surface") or "another surface")
-    host = str(entry.get("host") or "").strip()
-    where = f" on {host}" if host else ""
     started = _optional_float(entry.get("started_at"))
     age = f" {format_age(time.time() - started)} ago" if started else ""
-    return f"Details: session {session_id} opened by {surface}{where}{age}."
+    return f"Details: session {session_id} opened by {surface}{age}."
 
 
 def session_already_owned_message(session_id: str, entry: dict[str, Any]) -> str:
@@ -305,7 +279,6 @@ def _read_entries(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
             (lambda: not _nonblank_str(entry.get("session_id")), "an invalid session id"),
             (lambda: _registry_pid(entry.get("pid")) <= 0, "an invalid pid"),
             (lambda: not _optional_isinstance(entry.get("surface"), str), "an invalid surface"),
-            (lambda: not _optional_isinstance(entry.get("host"), str), "an invalid host"),
             (lambda: not _optional_isinstance(entry.get("track_liveness"), bool), "an invalid liveness marker"),
             (lambda: not _optional_isinstance(entry.get("metadata"), dict), "invalid metadata"),
             (lambda: not _valid_process_start(entry.get("process_start_time")), "an invalid process start time"),
@@ -585,7 +558,6 @@ def _lease_entry(
         "surface": str(surface),
         "pid": os.getpid(),
         "process_start_time": _own_start_time(),
-        "host": owner_host(),
         "started_at": now,
         "updated_at": now,
     }
@@ -652,11 +624,7 @@ def try_acquire_active_session(
             logger.info("Pruned %d stale active session lease(s)", pruned)
 
         def refuse(message: str, reason: str, log: str, *args) -> tuple[None, ActiveSessionRefusal]:
-            # Persist a prune even when refusing, but never rewrite an unchanged
-            # registry: each write fsyncs under the exclusive lock, so a no-op write
-            # per refusal serializes every contender behind the disk.
-            if pruned:
-                _write_entries(state_path, entries)
+            _write_entries(state_path, entries)  # persist the prune even when refusing
             logger.info(log, *args)
             return None, ActiveSessionRefusal(message, reason)
 
@@ -675,19 +643,11 @@ def try_acquire_active_session(
                     entries[index] = entry
                     _write_entries(state_path, entries)
                     return lease, None
-                _, refusal = refuse(
+                return refuse(
                     session_already_owned_message(key, existing), SESSION_NOT_OWNED,
                     "Refused active session %s: already held by pid=%s surface=%s",
                     key, existing.get("pid"), existing.get("surface"),
                 )
-                # Carry the recorded incarnation, never a newly observed birth for a bare PID.
-                refusal.holder_pid = existing.get("pid")
-                refusal.holder_remote = bool(existing.get("host") and str(existing["host"]) != owner_host())
-                refusal.holder_start_time = existing.get("process_start_time")
-                if (refusal.holder_start_time is not None
-                        and _pid_liveness(refusal.holder_pid, refusal.holder_start_time) is True):
-                    refusal.ownership_cause = "lease_foreign"
-                return None, refusal
 
         # Capacity second, and only when an operator asked for one.
         if max_sessions is not None and len(entries) >= max_sessions:
@@ -701,170 +661,6 @@ def try_acquire_active_session(
         _write_entries(state_path, entries)
 
     return lease, None
-
-
-def take_over_active_session(
-    *, session_id: str, surface: str, metadata: Optional[dict[str, Any]] = None,
-    registry_home: str | Path | None = None, track_liveness: bool = False, config: Any = None,
-) -> tuple[Optional[ActiveSessionLease], list[dict[str, Any]], Optional[ActiveSessionRefusal]]:
-    """Explicit user takeover: ``(lease, removed_entries, None)`` or ``(None, [], refusal)``.
-
-    Same lock and same strict live read as :func:`try_acquire_active_session`, so an unreadable
-    registry still fails CLOSED. Every live entry for ``session_id`` is replaced by one for this
-    process whose metadata names the displaced leases (``took_over_from``); the displaced owners
-    notice via :func:`find_takeover_of` and stop writing. The capacity cap does not apply when an
-    entry was displaced (net slot count is unchanged); with nothing to displace this is a normal
-    acquire, cap included. A same-writer entry is re-entrant and displaces nothing.
-    """
-    key = str(session_id or "")
-    if not key:
-        lease, refusal = try_acquire_active_session(
-            session_id=key, surface=surface, config=config, metadata=metadata,
-            registry_home=registry_home, track_liveness=track_liveness)
-        return lease, [], refusal  # type: ignore[return-value]
-    lease_id = uuid.uuid4().hex
-    state_path, lock_path = _lease_paths(registry_home=registry_home)
-    lease = ActiveSessionLease(
-        lease_id=lease_id, session_id=key, surface=str(surface), state_path=state_path,
-        lock_path=lock_path, track_liveness=track_liveness,
-    )
-    with _FileLock(lock_path):
-        try:
-            loaded = _read_live_entries(
-                state_path, track_liveness=track_liveness,
-                warn="Active-session registry is unavailable; refusing the takeover rather than "
-                     "risking a concurrent writer",
-                target_session_id=key,
-            )
-        except ActiveSessionRegistryError:
-            logger.warning("Active-session registry is unavailable; refusing the takeover of %s", key)
-            loaded = None
-        if loaded is None:
-            return None, [], ActiveSessionRefusal(
-                "Hermes could not read the active-session registry at "
-                f"{state_path}, so it cannot safely move this session here. Fix or remove that "
-                "file and try again.",
-                SESSION_COORDINATION_UNAVAILABLE,
-            )
-        entries = loaded[1]
-        held = [e for e in entries if str(e.get("session_id") or "") == key]
-        # The same writer is not a previous owner (re-entrancy, exactly as in try_acquire).
-        owned = [e for e in held if not _is_same_writer(e, metadata)]
-        if held and not owned:
-            entry = _lease_entry(lease_id=lease_id, session_id=key, surface=str(surface),
-                                 metadata=metadata, track_liveness=track_liveness)
-            kept = [e for e in entries if str(e.get("session_id") or "") != key]
-            _write_entries(state_path, [*kept, entry])
-            return lease, [], None
-        if not held:
-            max_sessions = resolve_max_concurrent_sessions(config)
-            if max_sessions is not None and len(entries) >= max_sessions:
-                _write_entries(state_path, entries)
-                return None, [], ActiveSessionRefusal(
-                    active_session_limit_message(len(entries), max_sessions, entries),
-                    MAX_CONCURRENT_SESSIONS)
-        took_over_from = [str(e.get("lease_id") or "") for e in owned]
-        md = dict(metadata or {})
-        if owned:
-            md.update(took_over_from=took_over_from, took_over_at=time.time())
-        entry = _lease_entry(lease_id=lease_id, session_id=key, surface=str(surface),
-                             metadata=md or None, track_liveness=track_liveness)
-        kept = [e for e in entries if str(e.get("session_id") or "") != key]
-        kept.append(entry)
-        _write_entries(state_path, kept)
-    if owned:
-        logger.info("Session %s taken over by pid=%s from lease(s) %s", key, os.getpid(), took_over_from)
-    return lease, owned, None
-
-
-def turn_handoff_is_current(lease: ActiveSessionLease, holder: str) -> bool:
-    """Read back the exact requester, not a successor that replaced its registry slot."""
-    if lease.released or not lease.enabled:
-        return False
-    state_path, lock_path = _lease_paths(lease)
-    with _FileLock(lock_path):
-        entries = _read_entries(state_path, strict=True)
-        return any(e.get("lease_id") == lease.lease_id
-                   and holder in (e.get("metadata") or {}).get("took_over_from", [])
-                   for e in entries)
-
-
-def request_turn_handoff(lease: ActiveSessionLease, holder: str) -> bool:
-    """Ask one exact durable turn to stand down through the existing takeover metadata."""
-    state_path, lock_path = _lease_paths(lease)
-    with _FileLock(lock_path):
-        entries = _read_entries(state_path, strict=True)
-        own = next((e for e in entries if e.get("lease_id") == lease.lease_id), None)
-        if own is None:
-            return False
-        md = own.setdefault("metadata", {})
-        targets = md.setdefault("took_over_from", [])
-        if holder not in targets:
-            targets.append(holder)
-        md["took_over_at"] = time.time()
-        _write_entries(state_path, entries)
-        return True
-
-
-def _registry_state_path(registry_home: str | Path | None, state_path: str | Path | None) -> Path:
-    return Path(state_path) if state_path is not None else _state_path(registry_home)
-
-
-def find_takeover_of(
-    lease_id: str, *, registry_home: str | Path | None = None, state_path: str | Path | None = None,
-) -> Optional[dict[str, Any]]:
-    """The entry that displaced ``lease_id`` (its ``metadata.took_over_from`` names it), else None.
-    Lock-free, tolerant read: a polling watcher must never block writers or crash on a torn file."""
-    target = str(lease_id or "")
-    if not target:
-        return None
-    for entry in _read_entries(_registry_state_path(registry_home, state_path)):
-        taken = (entry.get("metadata") or {}).get("took_over_from") if isinstance(entry.get("metadata"), dict) else None
-        if isinstance(taken, list) and target in taken:
-            return entry
-    return None
-
-
-def acknowledge_takeover(
-    old_lease_id: str, *, registry_home: str | Path | None = None, state_path: str | Path | None = None,
-) -> bool:
-    """Record (under the registry lock) that the displaced owner of ``old_lease_id`` has stopped:
-    appends it to the new entry's ``metadata.handoff_acked``. False when no entry names it."""
-    path = _registry_state_path(registry_home, state_path)
-    target = str(old_lease_id or "")
-    with _FileLock(path.parent / "active_sessions.lock"):
-        try:
-            entries = _read_entries(path, strict=True)
-        except ActiveSessionRegistryError:
-            logger.warning("Active-session registry unreadable; cannot acknowledge takeover of %s", target)
-            return False
-        for entry in entries:
-            md = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else None
-            if md is None or target not in (md.get("took_over_from") or []):
-                continue
-            acked = [str(x) for x in (md.get("handoff_acked") or [])]
-            if target not in acked:
-                acked.append(target)
-                md["handoff_acked"] = acked
-                entry["updated_at"] = time.time()
-                _write_entries(path, entries)
-            return True
-    return False
-
-
-def takeover_acknowledged(new_lease: ActiveSessionLease, old_entries: list[dict[str, Any]]) -> bool:
-    """True when every displaced lease acked the handoff, or its owner process is gone."""
-    if not old_entries:
-        return True
-    own = next((e for e in _read_entries(_registry_state_path(None, new_lease.state_path))
-                if str(e.get("lease_id") or "") == new_lease.lease_id), None)
-    md = (own or {}).get("metadata")
-    acked = set((md.get("handoff_acked") or []) if isinstance(md, dict) else [])
-    return all(
-        str(old.get("lease_id") or "") in acked
-        or _pid_liveness(old.get("pid"), old.get("process_start_time"), lenient=True) is False
-        for old in old_entries
-    )
 
 
 def release_active_session(lease: ActiveSessionLease) -> None:

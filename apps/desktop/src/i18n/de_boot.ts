@@ -11,16 +11,20 @@ export const deBoot = {
       loadingSessions: 'Letzte Sessions werden geladen',
       retryingRemoteBackend: 'Wird mit dem Remote-Hermes-Backend neu verbunden…',
       startingDesktopConnection: 'Desktop-Verbindung wird gestartet',
-      startingHermesDesktop: 'Hermes Desktop wird gestartet…',
-      waitingForRemoteUpdate: 'Warten, bis das Update des Remote-Hermes abgeschlossen ist…'
+      startingHermesDesktop: 'Hermes Desktop wird gestartet…'
+    },
+    // Die Boot-Texte der Webapp: ein Browser-Tab nennt nicht die Desktop-App (lib/boot-copy).
+    webapp: {
+      ready: 'Hermes ist bereit',
+      steps: {
+        startingConnection: 'Verbindung wird gestartet',
+        startingHermes: 'Hermes wird gestartet…'
+      }
     },
     errors: {
       backgroundExited: 'Der Hermes-Hintergrundprozess wurde beendet.',
       backgroundExitedDuringStartup: 'Der Hermes-Hintergrundprozess wurde während des Starts beendet.',
       backendStopped: 'Backend gestoppt',
-      backendUpdating: 'Hermes wird aktualisiert…',
-      backendUpdatingMessage:
-        'Hermes startet neu, um ein Update abzuschließen. Deine Chats verbinden sich von selbst wieder.',
       restartHermes: 'Hermes neu starten',
       openLogs: 'Logs öffnen',
       desktopBootFailed: 'Desktop-Start fehlgeschlagen',

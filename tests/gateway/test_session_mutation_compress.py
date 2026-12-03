@@ -44,12 +44,6 @@ def test_compress_preserves_configured_history_and_admission_owner(tmp_path, mod
     run_compress_case(tmp_path, mode, in_place)
 
 
-# A hang bound, not a delay: the poll returns as soon as the admission is terminal. A managed turn
-# spawns a fresh agent.managed_worker interpreter, which is CPU-bound: ~7-14 s per turn on a loaded
-# hub, 25-28 s when the tree only gets 25% of the CPU, so a 30 s bound flaked on throttled runners.
-TURN_DEADLINE = 180
-
-
 def run_compress_case(tmp_path, mode, in_place):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
@@ -84,6 +78,9 @@ def run_compress_case(tmp_path, mode, in_place):
             sid = (await call('session.create', source='cli', request_id='owner', toolsets=[],
                               model='original', provider='custom', base_url=url,
                               safe_mode=mode == 'safe'))['session_id']
+            created = await call('session.resume', session_id=sid)
+            await call('session.mutate', session_id=sid, request_id='name', operation='rename',
+                       payload={'title': 'Named chat'}, expected_revision=created['revision'])
             physical = sid
             if in_place is True:
                 initial = await call('session.resume', session_id=sid)
@@ -98,7 +95,7 @@ def run_compress_case(tmp_path, mode, in_place):
                     with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
                         row = db.execute('SELECT status FROM session_admissions WHERE request_id=?', (text,)).fetchone()
                     return row and row[0] == 'terminal'
-                await async_wait_until(terminal, timeout=TURN_DEADLINE, what=f'{text} terminal')
+                await async_wait_until(terminal, timeout=30, what=f'{text} terminal')
                 return await call('session.resume', session_id=sid)
             history_count = 16
             for i in range(history_count):
@@ -153,6 +150,11 @@ def run_compress_case(tmp_path, mode, in_place):
                                   (branch['branched_session_id'],)).fetchall() == [(result['target_session_id'],)]
                 archived = db.execute('SELECT count(*) FROM messages WHERE session_id=? AND active=0 AND compacted=1', (physical,)).fetchone()[0]
                 assert (archived > 0) is effective_in_place
+                # A rotation moves the conversation's name onto its live segment, as automatic
+                # compression does (the in-place row reset first, so it never carried one).
+                if not effective_in_place:
+                    titled = db.execute('SELECT id FROM sessions WHERE title=?', ('Named chat',)).fetchall()
+                    assert titled == [(result['target_session_id'],)]
                 if mode != 'normal':
                     assert not db.execute("SELECT execution_id FROM worker_executions WHERE status!='terminal'").fetchall()
                     journals = list((home / 'worker-outboxes').rglob('pending.json'))

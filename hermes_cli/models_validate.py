@@ -229,33 +229,6 @@ def _whitespace_allowed(req: _Request) -> bool:
     return provider_allows_model_whitespace(req.provider or req.normalized, req.base_url)
 
 
-def _normalized_provider(provider: Optional[str], base_url: Optional[str]) -> str:
-    """``validate_requested_model``'s provider normalization (OpenRouter on a foreign URL is custom)."""
-    from hermes_cli import models as _m
-
-    normalized = _m.normalize_provider(provider)
-    if normalized == "openrouter" and base_url and not base_url_host_matches(base_url, "openrouter.ai"):
-        normalized = "custom"
-    return normalized
-
-
-def model_whitespace_error(
-    model: Optional[str], provider: Optional[str], base_url: Optional[str] = None,
-) -> Optional[str]:
-    """The ``/model`` whitespace rule for any other entry point (startup ``-m``, Kanban pins) [daveey].
-
-    Returns the refusal message, or None when the id is fine for this provider/base_url. Same
-    exemptions as ``/model``: self-hosted providers and a user-configured base_url keep spaced ids.
-    """
-    requested = (model or "").strip()
-    if not requested or not any(ch.isspace() for ch in requested):
-        return None
-    req = _Request(requested, requested, provider, _normalized_provider(provider, base_url),
-                   None, base_url, None, None)
-    verdict = _reject_whitespace(req)
-    return verdict["message"] if verdict else None
-
-
 def offered_model_ids(models, provider: Optional[str], base_url: Optional[str] = None) -> list:
     """Ids a picker may show. Drops whitespace the validator will refuse; keeps the rest."""
     ids = list(models or [])
@@ -458,7 +431,7 @@ def static_model_provider_conflict(model_name: str, provider: Optional[str], *, 
 
     requested = (model_name or "").strip()
     normalized = _m.normalize_provider(provider)
-    catalog = list(_m._PROVIDER_MODELS.get(normalized, ()))
+    catalog = list(_m.static_catalog(normalized))
     if not requested or not catalog or normalized == "moa" or normalized in _m._AGGREGATOR_PROVIDERS:
         return None
     if _m._model_in_provider_catalog(requested.lower(), _m._provider_keys(normalized)):
@@ -775,19 +748,25 @@ def _is_custom(req: _Request) -> bool:
     return req.normalized == "custom" or req.normalized.startswith("custom:")
 
 
+def _is_openrouter_host(req: _Request) -> bool:
+    """Native OpenRouter, or a custom provider pointed at openrouter.ai: its account-scoped presets are
+    absent from /v1/models either way, so probing one only yields a false "not found" note (#97907)."""
+    return req.normalized == "openrouter" or bool(req.base_url and base_url_host_matches(req.base_url, "openrouter.ai"))
+
+
 def _for(*providers: str) -> Callable[[_Request], bool]:
     return lambda req: req.normalized in providers
 
 
 # (gate, branch): the branch runs when the gate passes; the first non-None verdict wins. ORDER IS
 # BEHAVIOR: moa → whitespace (skipped only for self-hosted providers and a user-configured
-# base_url) → OpenRouter preset parse → LM Studio → Ollama native → custom →
+# base_url) → OpenRouter preset parse (native or openrouter.ai host) → LM Studio → Ollama native → custom →
 # codex/xai static → MiniMax → managed local (staged library) → Anthropic native →
 # Anthropic Messages → external process → live listing → Bedrock → curated-catalog fallback (always decides).
 _LADDER: tuple[tuple[Callable[[_Request], bool], Callable[[_Request], Optional[dict[str, Any]]]], ...] = (
     (_for("moa"), _validate_moa),
     (lambda req: True, _reject_whitespace),
-    (_for("openrouter"), _parse_openrouter_preset),
+    (_is_openrouter_host, _parse_openrouter_preset),
     (_for("lmstudio"), _validate_lmstudio),
     (lambda req: True, _validate_ollama_native),
     (_is_custom, _validate_custom),
@@ -817,9 +796,12 @@ def validate_requested_model(
     ``persist`` (safe to save to config), ``recognized`` (matched a known provider catalog),
     ``message`` (optional warning / guidance). The requested id is never rewritten: what the user
     selected is what the wire sees."""
+    from hermes_cli import models as _m
 
     requested = (model_name or "").strip()
-    normalized = _normalized_provider(provider, base_url)
+    normalized = _m.normalize_provider(provider)
+    if normalized == "openrouter" and base_url and not base_url_host_matches(base_url, "openrouter.ai"):
+        normalized = "custom"
     from providers import get_provider_profile
     profile = get_provider_profile(normalized) if normalized else None
     lookup = (profile.normalize_model_id(requested, api_key=api_key or "") if profile is not None else None) or requested

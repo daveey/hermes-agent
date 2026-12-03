@@ -7,7 +7,7 @@ import json
 import pytest
 
 from tools.terminal_tool import _get_env_config, _resolve_container_task_id, terminal_tool
-from tools.terminal_tool_lifecycle import cleanup_vm
+from terminal_backends.lifecycle import cleanup_vm
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -34,7 +34,7 @@ def test_local_persistent_controls_exports_but_cwd_always_carries(monkeypatch, t
 
 
 def test_local_persistent_defaults_on_and_reaches_the_environment(monkeypatch, tmp_path):
-    from tools.terminal_tool_lifecycle import _create_configured_env
+    from terminal_backends.lifecycle import _create_configured_env
 
     monkeypatch.delenv("TERMINAL_LOCAL_PERSISTENT", raising=False)
     config = _get_env_config()
@@ -73,23 +73,3 @@ def test_profile_functions_survive_only_with_persistence_off(monkeypatch, tmp_pa
         assert run(probe) == later
     finally:
         cleanup_vm(_resolve_container_task_id(task_id))
-
-
-@pytest.mark.platforms("linux", "macos")
-def test_exports_carry_when_the_session_sets_noclobber(monkeypatch, tmp_path):
-    """A ``set -C`` startup (here BASH_ENV) must not stop the env re-dump: it writes into the file
-    mktemp just created, which noclobber refuses for a plain ``>``. Every export was lost that way."""
-    from tools.environments.local import LocalEnvironment
-
-    startup = tmp_path / "bash-env"
-    startup.write_text("set -C\n", encoding="utf-8")
-    temp = tmp_path / "tmp"
-    temp.mkdir()
-    monkeypatch.setenv("TERMINAL_TEMP_DIR", str(temp))
-    env = LocalEnvironment(cwd=str(tmp_path), timeout=10, env={"TMPDIR": str(temp), "BASH_ENV": str(startup)})
-    try:
-        assert env.execute("export HERMES_LP_NOCLOBBER=carried")["returncode"] == 0
-        result = env.execute("echo ${HERMES_LP_NOCLOBBER:-lost}")
-    finally:
-        env.cleanup()
-    assert result["output"].strip() == "carried", result

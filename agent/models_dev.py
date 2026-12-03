@@ -8,19 +8,17 @@ pass ``allow_network=False`` and never do I/O. A corrupt/empty disk cache is
 quarantined, never served as ``{}``. ``models_dev.url`` in config.yaml = mirror."""
 
 import contextlib
+import copy
 import json
 import logging
 import re
 import threading
 import time
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils import atomic_json_write, atomic_write_text
-
-from agent.pass_memo import PassMemo
 
 from hermes_constants import openrouter_variant_base
 
@@ -38,22 +36,6 @@ _models_dev_retry_after: float = 0
 _models_dev_fetch_lock = threading.Lock()
 _models_dev_refresh_lock = threading.Lock()
 _models_dev_refresh_in_flight = False
-_models_dev_cache_only: ContextVar[bool] = ContextVar("models_dev_cache_only", default=False)
-
-
-@contextlib.contextmanager
-def models_dev_network_scope(*, allow_network: bool):
-    """Bound an operation's indirect catalog lookups without changing other requests.
-
-    Nested callers cannot re-enable network inside a cache-only operation. In
-    particular, dashboard config writers must not wait for the singleflight fetch
-    lock while holding their config lock, even through provider/alias helpers.
-    """
-    token = _models_dev_cache_only.set(_models_dev_cache_only.get() or not allow_network)
-    try:
-        yield
-    finally:
-        _models_dev_cache_only.reset(token)
 _models_dev_download_slot = threading.Lock()  # held by the one live download, abandoned or not
 
 
@@ -154,20 +136,9 @@ PROVIDER_TO_MODELS_DEV: dict[str, str] = {
 _MODELS_DEV_TO_PROVIDER: Optional[dict[str, list[str]]] = None
 
 
-# A picker pass asks for the profile id map ~430 times (every capability probe). Inside
-# ``profile_ids_scope()`` it is read once; the memo is dropped on exit, so the next pass sees any
-# registration, plugin install or home change (no cross-pass cache to invalidate).
-_PROFILE_IDS_MEMO = PassMemo("models_dev_profile_ids")
-profile_ids_scope = _PROFILE_IDS_MEMO.scope
-
-
 def _profile_models_dev_ids() -> dict[str, str]:
     """``{name: models_dev_id}`` declared by registered provider profiles the static map lacks.
-    Read at lookup time (never merged into ``PROVIDER_TO_MODELS_DEV``). Callers get a fresh dict."""
-    return dict(_PROFILE_IDS_MEMO.get("ids", _read_profile_models_dev_ids))
-
-
-def _read_profile_models_dev_ids() -> dict[str, str]:
+    Read at lookup time (never merged into ``PROVIDER_TO_MODELS_DEV``)."""
     from providers import list_providers
     return {p.name: p.models_dev_id for p in list_providers()
             if p.models_dev_id and p.name not in PROVIDER_TO_MODELS_DEV}
@@ -527,7 +498,7 @@ def fetch_models_dev(force_refresh: bool = False, *, allow_network: bool = True)
     ``force_refresh=True`` bypasses the cache fast paths and the backoff, falling back to cached data
     only if the call fails. ``allow_network=False`` returns any memory/disk cache and never makes a request."""
     global _models_dev_cache, _models_dev_cache_time, _models_dev_retry_after
-    if not allow_network or _models_dev_cache_only.get():
+    if not allow_network:
         if not _models_dev_cache and (disk_data := _load_disk_cache()):
             _models_dev_cache = disk_data
             disk_age = _disk_cache_age_seconds()
@@ -719,6 +690,13 @@ _DEEPSEEK_FLASH_VISION: dict[str, Any] = {
 }
 
 _BUILTIN_MODEL_METADATA: dict[tuple[str, str], dict[str, Any]] = {
+    # https://developers.openai.com/api/docs/models/gpt-6.2-astra (Sol shares these limits).
+    **{("openai", slug): {
+        "limit": {"context": 1_050_000, "input": 922_000, "output": 128_000},
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "tool_call": True, "reasoning": True, "structured_output": True,
+        "temperature": False, "family": "gpt-6",
+    } for slug in ("gpt-6.2-astra", "gpt-6.2-sol")},
     ("openai", "gpt-6-astra"): {
         "limit": {"context": 1_050_000, "output": 128_000},
         "modalities": {"input": ["text", "image"], "output": ["text"]},
@@ -737,16 +715,35 @@ _BUILTIN_MODEL_METADATA: dict[tuple[str, str], dict[str, Any]] = {
 }
 
 
+_worker_overrides_lock = threading.Lock()
+_worker_overrides_policy = None
+_worker_overrides_cache: dict[str, Any] = {}
+
+
 def _load_model_overrides(*, config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """The ``model_overrides`` config section ({} on any failure). Deliberately not memoized:
-    ``load_config_readonly()`` is already (mtime, size)-cached upstream, and an ``id(cfg)``-keyed
-    layer can serve stale overrides after a reload when CPython reuses the dict address."""
-    overrides = (
-        _cfg_get("model_overrides", default={}, config=config)
-        if config is not None
-        else _cfg_get("model_overrides", default={})
-    )
-    return _dict_or_empty(overrides)
+    """Load live overrides, or memoize a detached section for a bound frozen worker."""
+    if config is not None:
+        return _dict_or_empty(_cfg_get("model_overrides", default={}, config=config))
+
+    try:
+        from agent.safe_worker_policy import _current_policy
+        policy = _current_policy()  # raises for a policy inherited across fork
+    except Exception:  # health: allow BLE001 -- the live loader also returns {} here
+        return {}
+    if policy is None:
+        return _dict_or_empty(_cfg_get("model_overrides", default={}))
+
+    global _worker_overrides_policy, _worker_overrides_cache
+    with _worker_overrides_lock:
+        if _worker_overrides_policy is not policy:
+            try:
+                from hermes_cli.config import cfg_get, load_config_readonly
+                overrides = cfg_get(load_config_readonly(), "model_overrides", default={})
+                _worker_overrides_cache = copy.deepcopy(_dict_or_empty(overrides))
+                _worker_overrides_policy = policy
+            except Exception:  # health: allow BLE001 -- match _cfg_get fallback without caching failures
+                return {}
+        return copy.deepcopy(_worker_overrides_cache)
 
 
 def _provider_override_section(provider: str, *, config: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
@@ -774,7 +771,7 @@ def _explicit_model_override(provider: str, model: str, *, config: Optional[dict
     if isinstance(entry, dict):
         return entry
     model_lower = model_key.lower()
-    return next((mdata for mid, mdata in section.items() if mid != "_default" and mid.lower() == model_lower and isinstance(mdata, dict)), None)
+    return next((mdata for mid, mdata in section.items() if isinstance(mid, str) and mid != "_default" and mid.lower() == model_lower and isinstance(mdata, dict)), None)
 
 
 def _default_model_override(provider: str, *, config: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:

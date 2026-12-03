@@ -1,8 +1,3 @@
-/** Only hydration timeouts belong to the retry/diagnostic path, not arbitrary wake failures. */
-export function isBotWakeTimeout(error: unknown): error is Error {
-  return error instanceof Error && error.message.startsWith('Timed out loading ')
-}
-
 /** Electron flattens console arguments, so keep wake fields in the message itself.
  * The renderer console capture persists only this warning namespace to desktop.log. */
 export function logBotWake(

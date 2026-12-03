@@ -93,7 +93,8 @@ async def _attach_while_loading(tmp_path, monkeypatch, *, during_load, purpose='
 
     tickets = TicketStore('owner', [str(tmp_path)])
     ticket = tickets.mint(profile_id=str(tmp_path), subject='human', purpose=purpose)
-    authority = SimpleNamespace(db=SimpleNamespace(db_path=tmp_path / 'state.db'), profile_id=str(tmp_path), runner=None)
+    authority = SimpleNamespace(persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path.resolve())),
+                                profile_id=str(tmp_path), runner=None)
     runner = SimpleNamespace(_draining=False, session_runtime_descriptor={'state': 'ready'},
                              session_authority=authority, session_ticket_store=tickets)
     handled, sent = [], []
@@ -129,11 +130,10 @@ async def test_an_attach_counts_as_a_client_while_its_handler_is_still_loading(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('purpose', ['interactive', 'prompt-receipt'])
-async def test_a_drain_that_began_while_the_handler_loaded_refuses_the_attach(tmp_path, monkeypatch, purpose):
+async def test_a_drain_that_began_while_the_handler_loaded_refuses_the_attach(tmp_path, monkeypatch):
     """Admission is re-checked after the fetch: an interactive client is refused (1013) by a drain
     that started while the handler loaded, exactly as if it had arrived after the drain."""
     def drain(runner):
         runner._draining = True
-    handled, sent = await _attach_while_loading(tmp_path, monkeypatch, during_load=drain, purpose=purpose)
+    handled, sent = await _attach_while_loading(tmp_path, monkeypatch, during_load=drain)
     assert not handled and sent[-1] == {'type': 'websocket.close', 'code': 1013, 'reason': ''}

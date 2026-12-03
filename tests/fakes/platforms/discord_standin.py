@@ -30,8 +30,6 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import pytest
-pytest.importorskip("aiohttp.test_utils", reason="aiohttp not installed (optional 'messaging' extra)")
 from aiohttp import WSMsgType, web
 
 from tests.fakes.platforms._standin import StandinServer, Visible
@@ -269,14 +267,9 @@ class DiscordStandin(StandinServer):
             self.record(name, {**params, "_error": repr(exc)}, body, faulted=True)
             return _json(body, status=500)
         self.record(name, params, result, faulted=status >= 400)
-        # An immediately replenished bucket keeps this stand-in unthrottled while
-        # giving discord.py an expiry. Without it, cancelling a progress request
-        # during bucket release leaves the next request in its 30s fallback wait.
-        headers = {"X-RateLimit-Limit": "1", "X-RateLimit-Remaining": "0",
-                   "X-RateLimit-Reset-After": "0"}
         if status == 204:
-            return web.Response(status=204, headers=headers)
-        return _json(result, status=status, headers=limited[1] if limited else headers)
+            return web.Response(status=204)
+        return _json(result, status=status, headers=limited[1] if limited else None)
 
     def _bucket_headers(self, name: str, params: dict[str, Any]) -> Optional[tuple[Optional[float], dict[str, str]]]:
         """``(retry_after or None, X-RateLimit headers)`` for a ``create_message`` under ``message_bucket``."""

@@ -18,9 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from gateway.exit_deadline import TAIL_RESERVE_S
-
-from gateway.restart import DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, resolve_systemd_timeout_stop_sec
+from gateway.restart import DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, launchd_job_label, resolve_systemd_timeout_stop_sec
 import contextlib
 
 _SIGNAL_NAME_BY_NUM: dict[int, str] = {
@@ -86,12 +84,16 @@ def snapshot_shutdown_context(received_signal: Any = None) -> dict[str, Any]:
         "signal_num": int(received_signal) if received_signal is not None else None,
         "pid": pid, "ppid": ppid, "parent": _proc_summary(ppid), "self": _proc_summary(pid),
     }
-    # INVOCATION_ID is set by systemd units; ppid==1 also suggests systemd forwarded the SIGTERM.
     for ctx_key, env_key in (("systemd_invocation_id", "INVOCATION_ID"),
                              ("systemd_journal_stream", "JOURNAL_STREAM")):
         if os.environ.get(env_key):
             ctx[ctx_key] = os.environ[env_key]
-    ctx["under_systemd"] = bool(os.environ.get("INVOCATION_ID")) or ppid == 1
+    # Supervision is read from what the supervisor stamps (systemd: INVOCATION_ID; our launchd
+    # plist: the ai.hermes job label), never from ppid==1: on macOS every orphan (a Desktop- or
+    # terminal-started gateway whose parent quit) is reparented to launchd, pid 1, so ppid==1 read
+    # "under_systemd=yes" on a gateway nothing would revive (#103236).
+    ctx["under_systemd"] = bool(os.environ.get("INVOCATION_ID"))
+    ctx["supervisor"] = "systemd" if ctx["under_systemd"] else ("launchd" if launchd_job_label() else "none")
     # High load points at "something crushing the box" rather than an external killer.
     with contextlib.suppress(OSError, AttributeError):
         ctx["loadavg_1m"] = os.getloadavg()[0]
@@ -187,6 +189,7 @@ def format_context_for_log(ctx: dict[str, Any]) -> str:
     extras_str = (" " + " ".join(extras)) if extras else ""
     return (
         f"signal={ctx.get('signal', '?')} under_systemd={'yes' if ctx.get('under_systemd') else 'no'} "
+        f"supervisor={ctx.get('supervisor') or '?'} "
         f"parent_pid={parent.get('pid') or '?'} parent_name={parent.get('name') or '?'} "
         f"loadavg_1m={load_str}{extras_str}"
     )
@@ -200,61 +203,32 @@ def context_as_json(ctx: dict[str, Any]) -> str:
         return "{}"
 
 
-def current_systemd_unit() -> Optional[str]:
-    """The ``*.service`` unit this process runs in, or ``None`` when not under systemd."""
+def check_systemd_timing_alignment(
+    drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT
+) -> Optional[dict[str, Any]]:
+    """At startup, sanity-check that systemd's TimeoutStopSec covers stop. A stale unit file
+    (upgraded without re-running ``hermes setup``) can have ``TimeoutStopSec`` below the stop
+    budget, so systemd SIGKILLs the cgroup mid-drain (a phantom ``code=killed status=9`` in the
+    journal). ``None`` when aligned OR undeterminable (not under systemd, no ``systemctl``);
+    otherwise a dict with ``timeout_stop_sec``/``drain_timeout``/``expected_min``/``mismatch``.
+    """
     if not os.environ.get("INVOCATION_ID"):
         return None  # Not running under systemd (or at least not directly)
     # /proc/self/cgroup: "0::/user.slice/.../hermes-gateway.service"
+    unit_name: Optional[str] = None
     with contextlib.suppress(OSError), open("/proc/self/cgroup", encoding="utf-8") as fh:
         for line in fh:
             parts = reversed(line.strip().split("/"))
             unit_name = next((p for p in parts if p.endswith(".service")), None)
             if unit_name:
-                return unit_name
-    return None
-
-
-def current_systemd_timeout_stop_s() -> Optional[float]:
-    """Live ``TimeoutStopSec`` (seconds) of this process's unit; ``None`` when undeterminable.
-    Runs ``systemctl`` (up to ~4s): never call it on the event loop."""
-    unit_name = current_systemd_unit()
-    if (timeout_us := _systemd_timeout_stop_us(unit_name) if unit_name else None) is None:
-        return None
-    return timeout_us / 1_000_000.0
-
-
-# Worst-case work after stop() returns: MCP shutdown + the exit funnel. The cron/housekeeping
-# waits are clamped to the exit deadline, so they are not part of the envelope.
-SHUTDOWN_TAIL_RESERVE_S = TAIL_RESERVE_S
-
-
-def check_systemd_timing_alignment(
-    drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT,
-    *, stop_leash_s: Optional[float] = None, tail_s: float = SHUTDOWN_TAIL_RESERVE_S,
-) -> Optional[dict[str, Any]]:
-    """At startup, sanity-check that systemd's TimeoutStopSec covers stop. A stale unit file
-    (upgraded without re-running ``hermes setup``) can have ``TimeoutStopSec`` below the stop
-    budget, so systemd SIGKILLs the cgroup mid-drain (a phantom ``code=killed status=9`` in the
-    journal). ``None`` when undeterminable (not under systemd, no ``systemctl``); otherwise a
-    dict with ``timeout_stop_sec``/``drain_timeout``/``expected_min``/``mismatch``.
-
-    ``stop_leash_s`` (the stop() watchdog leash) adds the tail check: the leash plus the
-    post-stop() tail must also fit, or a stop that uses its whole leash is SIGKILLed in the tail
-    (``tail_mismatch``). The exit deadline then cuts it, but the drain was sized wrong.
-    """
-    unit_name = current_systemd_unit()
+                break
     if (timeout_us := _systemd_timeout_stop_us(unit_name) if unit_name else None) is None:
         return None
     timeout_stop_sec = timeout_us / 1_000_000.0
     expected = float(resolve_systemd_timeout_stop_sec(drain_timeout, cron_drain_timeout))
-    result: dict[str, Any] = {
-        "unit": unit_name, "timeout_stop_sec": timeout_stop_sec, "drain_timeout": drain_timeout,
-        "cron_drain_timeout": cron_drain_timeout, "expected_min": expected,
-        "mismatch": timeout_stop_sec < expected, "tail_mismatch": False}
-    if stop_leash_s is not None:
-        envelope = float(stop_leash_s) + float(tail_s)
-        result.update(stop_envelope_s=envelope, tail_mismatch=envelope > timeout_stop_sec)
-    return result
+    return {"unit": unit_name, "timeout_stop_sec": timeout_stop_sec, "drain_timeout": drain_timeout,
+            "cron_drain_timeout": cron_drain_timeout, "expected_min": expected,
+            "mismatch": timeout_stop_sec < expected}
 
 
 def _systemd_timeout_stop_us(unit_name: str) -> Optional[int]:

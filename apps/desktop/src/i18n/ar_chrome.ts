@@ -73,9 +73,10 @@ export const arChrome = {
       'nav.artifacts': 'فتح العناصر',
       'nav.cron': 'فتح المهام المجدولة',
       'nav.agents': 'فتح الوكلاء',
+      'nav.back': 'رجوع',
+      'nav.forward': 'تقدّم',
       'session.new': 'جلسة جديدة',
       'session.newTab': 'علامة تبويب جلسة جديدة',
-      'session.newSameGateway': 'جلسة جديدة على البوابة الحالية',
       'session.newWindow': 'جلسة جديدة في نافذة',
       'session.next': 'الجلسة التالية',
       'session.prev': 'الجلسة السابقة',
@@ -90,15 +91,6 @@ export const arChrome = {
       'session.slot.9': 'الانتقال إلى الجلسة الأخيرة 9',
       'session.focusSearch': 'البحث في الجلسات',
       'session.togglePin': 'تثبيت / إلغاء تثبيت الجلسة الحالية',
-      'session.toggleBlocked': 'وضع علامة محظورة على الجلسة / إزالتها',
-      'session.resume': 'إرسال "resume" إلى الدردشة الحالية',
-      'app.reloadAll': 'إعادة تشغيل الخادم وإعادة تحميل النافذة',
-      'session.nextNeedsYou': 'الجلسة التالية التي تحتاجك',
-      'session.prevNeedsYou': 'الجلسة السابقة التي تحتاجك',
-      'session.nextSession': 'الجلسة التالية',
-      'session.prevSession': 'الجلسة السابقة',
-      'session.rename': 'إعادة تسمية الجلسة الحالية…',
-      'session.moveToProject': 'نقل الجلسة الحالية إلى مشروع…',
       'conversation.scrollPageUp': 'تمرير المحادثة صفحة إلى الأعلى',
       'conversation.scrollPageDown': 'تمرير المحادثة صفحة إلى الأسفل',
       'workspace.newWorktree': 'worktree جديد',
@@ -145,6 +137,7 @@ export const arChrome = {
       'profile.prev': 'الملف الشخصي السابق',
       'profile.toggleAll': 'تبديل عرض كل الملفات الشخصية',
       'profile.create': 'إنشاء ملف شخصي',
+      'agents.new': 'ملف شخصي جديد (صفحة الملفات الشخصية)',
       'composer.send': 'إرسال الرسالة',
       'composer.newline': 'إدراج سطر جديد',
       'composer.steer': 'توجيه الدور الجاري',
@@ -160,9 +153,6 @@ export const arChrome = {
     profileRail: 'شريط الملفات الشخصية',
     markAllRead: 'وضع علامة مقروء على الكل',
     filter: {
-      gateways: 'البوابات',
-      gatewayColor: (name: string) => `لون ${name}`,
-      noColor: 'بلا لون',
       grouping: 'تجميع',
       ordering: 'ترتيب',
       show: 'إظهار',
@@ -172,7 +162,6 @@ export const arChrome = {
       profile: 'الملف الشخصي',
       project: 'المشروع',
       archived: 'مؤرشف',
-      automated: 'إظهار الجلسات الآلية والتجريبية',
       resetToDefaults: 'إعادة تعيين إلى الافتراضي',
       expandAll: 'توسيع الكل',
       collapseAll: 'طي الكل',
@@ -210,16 +199,15 @@ export const arChrome = {
       capabilities: 'المهارات',
       messaging: 'المراسلة',
       artifacts: 'العناصر',
-      cron: 'المهام المجدولة'
+      cron: 'المهام المجدولة',
+      inbox: 'صندوق الوارد'
     },
     searchAria: 'البحث في الجلسات',
     searchPlaceholder: 'البحث في الجلسات...',
     clearSearch: 'مسح البحث',
-    searchFailedRetry: 'فشل البحث، أعد المحاولة',
     noMatch: query => `لا توجد جلسات تطابق "${query}"`,
     results: 'النتائج',
     pinned: 'المثبتة',
-    background: 'الخلفية',
     sessions: 'الجلسات',
     terminal: 'الطرفية',
     files: 'الملفات',
@@ -271,7 +259,8 @@ export const arChrome = {
       reveal: 'إظهار في المجلد',
       copyPath: 'نسخ المسار',
       removeFromSidebar: 'إخفاء من الشريط الجانبي',
-      createdInPreviousContext: 'أُنشئ المشروع على الاتصال أو الملف الشخصي السابق. عُد إليه؛ لم يُكتب ملف IDEA.md.',
+      createdInPreviousContext:
+        'أُنشئ المشروع على الاتصال أو الملف الشخصي السابق. عُد إليه؛ لم يُكتب ملف IDEA.md.',
       hiddenFromSidebar: 'أُخفي من الشريط الجانبي',
       undoHide: 'تراجع',
       createFailed: 'تعذّر إنشاء المشروع',
@@ -316,14 +305,6 @@ export const arChrome = {
     loadMore: 'تحميل المزيد',
     loadCount: step => `تحميل ${step} أخرى`,
     row: {
-      backgroundUnknown: 'عمل مفتوح، حالته الحالية غير معروفة',
-      backgroundWaiting: 'عمل مفتوح، قيد الانتظار',
-      backgroundExternal: 'يعمل على خدمة خارجية',
-      backgroundExternalDown: 'خدمة خارجية متوقفة',
-      kanbanExternalRunning: 'يعمل خارجياً',
-      kanbanExternalDown: 'تعطل خارجي',
-      kanbanUnknown: count => `${count} من عناصر العمل حالتها الحالية غير معروفة: الأدلة مفقودة أو منتهية الصلاحية أو غير متحقق منها. هذا لا يعني الاكتمال؛ لم يُطلب فحص جديد.`,
-      pausedQueue: 'قد لا تكون رسالة وُضعت في قائمة الانتظار قبل إعادة التشغيل قد أُرسلت: أرسلها مجددًا أو تجاهلها',
       pin: 'تثبيت',
       unpin: 'إلغاء التثبيت',
       markUnread: 'وضع علامة كغير مقروء',
@@ -346,7 +327,6 @@ export const arChrome = {
       backgroundRunning: 'تعمل في الخلفية',
       draftSession: 'مسودة — لم تُرسل بعد',
       finishedUnread: 'اكتملت وفيها جديد',
-      unreadNotDone: (outcome: string) => `غير مقروءة — ${outcome}`,
       hideTabBar: 'إخفاء شريط التبويبات',
       openInNewTab: 'فتح في تبويب جديد',
       openInSplit: 'فتح في تقسيم',
@@ -358,7 +338,6 @@ export const arChrome = {
       renameTitle: 'إعادة تسمية الجلسة',
       renameDesc: '',
       untitledPlaceholder: 'جلسة بلا عنوان',
-      suggestingName: 'جارٍ اقتراح اسم…',
       deleteTitle: 'حذف الجلسة؟',
       deleteDesc: title => `سيتم حذف «${title}» نهائيًا. لا يمكن التراجع عن هذا الإجراء.`,
       deleting: 'جارٍ الحذف…',
@@ -433,6 +412,8 @@ export const arChrome = {
       daybreakFailed: 'فشل تحديث Daybreak'
     },
     gatewayMenu: {
+      connectionLabel: 'الاتصال',
+      inferenceLabel: 'الاستدلال',
       gateway: 'البوابة',
       connected: 'متصل',
       connecting: 'جار الاتصال',
@@ -446,7 +427,17 @@ export const arChrome = {
       connection: label => `الاتصال: ${label}`,
       recentActivity: 'النشاط الأخير',
       viewAllLogs: 'عرض كل السجلات',
-      messagingPlatforms: 'منصات المراسلة'
+      messagingPlatforms: 'منصات المراسلة',
+      machineStatus: (machine, status) => `حالة ${machine}: ${status}`,
+      checkAgain: 'تحقّق مجددًا',
+      switchToMachine: 'التبديل إلى هذه البوابة',
+      machineSettings: 'البوابات',
+      restartTitle: 'إعادة تشغيل البوابة؟',
+      restartBody: 'ستتوقف الردود الجارية على هذه البوابة. ستعود خلال ثوانٍ وتعيد الاتصال تلقائيًا.'
+    },
+    approvalMode: {
+      perProfile: 'حسب الملف الشخصي',
+      perProfileDescription: 'يُضبط وضع الموافقة لكل ملف شخصي على حدة. افتح بوتًا أو ملفًا شخصيًا لتغيير وضعه.'
     },
     statusbar: {
       unknown: 'غير معروف',
@@ -464,6 +455,12 @@ export const arChrome = {
       closeCommandCenter: 'إغلاق مركز الأوامر',
       openCommandCenter: 'فتح مركز الأوامر',
       showTerminal: 'إظهار الطرفية',
+      promptCacheLive: 'الذاكرة المؤقتة نشطة',
+      promptCacheCold: 'الذاكرة المؤقتة باردة',
+      promptCacheLiveTitle: until =>
+        `تبقى ذاكرة الموجّه المؤقتة نشطة حتى ${until} — رسالتك التالية تعيد استخدامها فتكلّف أقل وتبدأ أسرع`,
+      promptCacheColdTitle: 'ذاكرة الموجّه المؤقتة باردة — رسالتك التالية ستعيد معالجة الموجّه كاملًا بالسعر الكامل',
+      togglePromptCache: 'ذاكرة الموجّه المؤقتة',
       hideTerminal: 'إخفاء الطرفية',
       gateway: 'البوابة',
       backend: 'الخلفية',
@@ -508,7 +505,6 @@ export const arChrome = {
       switchModel: 'تبديل النموذج',
       openModelPicker: 'فتح اختيار النموذج',
       modelPinned: 'النموذج مثبت',
-      modelLoading: model => `${model} · جارٍ تحميل نموذج هذه المحادثة…`,
       modelTitle: (provider, model) => `${provider}: ${model}`,
       providerModelTitle: (provider, model) => `${provider}: ${model}`
     }
@@ -561,8 +557,7 @@ export const arChrome = {
       'حُذفت البوابة التي كانت تعمل عليها هذه الطرفية، لذا لا يمكن إعادة فتحها. أغلق علامة التبويب هذه.',
     terminalGatewayNoShellBody:
       'لا توفر هذه البوابة وصولاً إلى الصدفة، لذا لا يمكن إعادة فتح هذه الطرفية. أغلق علامة التبويب هذه.',
-    terminalDisconnectedBody:
-      'انقطع اتصال الطرفية. اضغط Enter لبدء صدفة جديدة؛ يُحفظ سجل التمرير.',
+    terminalDisconnectedBody: 'انقطع اتصال الطرفية. اضغط Enter لبدء صدفة جديدة؛ يُحفظ سجل التمرير.',
     addToChat: 'إضافة للمحادثة'
   },
   zones: {
@@ -572,6 +567,7 @@ export const arChrome = {
     hideStripTab: title => `إخفاء ${title}`,
     zoneMenuLabel: title => `خيارات المنطقة لـ ${title}`,
     lastTabKeptTitle: 'يبقى آخر تبويب',
+    resizePanes: 'تغيير حجم الأجزاء',
     lastTabKeptBody:
       'تحتاج هذه المنطقة إلى تبويب مرئي واحد على الأقل. أظهر تبويبا آخر أولا، أو اطو الشريط الجانبي بأكمله.',
     toggleStripTab: title => `تبديل تبويب ${title}`,

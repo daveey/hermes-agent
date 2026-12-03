@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -56,7 +55,6 @@ Output a single JSON object with this exact shape:
         "title": "<concrete task title, imperative voice, <= 80 chars>",
         "body":  "<detailed spec for the worker on this child task>",
         "assignee": "<profile name from the roster, or null for default>",
-        "requires": ["<terminal, file, git, or host_repo when needed>"],
         "parents": [<int>, ...]
       },
       ...
@@ -74,10 +72,6 @@ Rules:
   - Pick assignees from the roster by matching the task to the profile's
     DESCRIPTION (not just the name). When nothing matches well, use null
     and the system will route to the default_assignee.
-  - Declare explicit "requires" for every child: terminal for shell work, file for
-    filesystem editing, git for git operations, host_repo for dispatcher-host repo
-    access. Use [] only when none apply. The system validates the profile's actual
-    configured tools/backend; descriptions do not prove capability.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
 
@@ -167,9 +161,6 @@ def _build_roster() -> tuple[list[dict], set[str]]:
     except Exception as exc:
         logger.warning("decompose: failed to list profiles: %s", exc)
         return [], set()
-    from hermes_cli.kanban_gate_only import gate_only_assignees
-    gate_only = set(gate_only_assignees())  # only their admission gate assigns them, never the decomposer [daveey]
-    all_profiles = [p for p in all_profiles if p.name not in gate_only]
     roster = []
     for p in all_profiles:
         desc = (p.description or "").strip()
@@ -181,18 +172,13 @@ def _build_roster() -> tuple[list[dict], set[str]]:
     return roster, {p.name for p in all_profiles}
 
 
-def _format_roster(roster: list[dict], card_names: Optional[set[str]] = None) -> str:
-    """``card_names`` (None = all): profiles that may own the card itself; the others are marked children-only."""
+def _format_roster(roster: list[dict]) -> str:
     if not roster:
         return "  (no profiles installed — decomposer cannot route work)"
     return "\n".join(
-        f"  - {entry['name']}{'' if entry['has_description'] else ' ⚠ undescribed'}"
-        f"{'' if card_names is None or entry['name'] in card_names else _CHILD_ONLY}: {entry['description']}"
+        f"  - {entry['name']}{'' if entry['has_description'] else ' ⚠ undescribed'}: {entry['description']}"
         for entry in roster
     )
-
-
-_CHILD_ONLY = " ⚠ no pool worker runs it: fanout children only, never this task itself"
 
 
 def _normalize_assignee_choice(assignee: object, *, default_assignee: str, valid_names: set[str]) -> str:
@@ -213,22 +199,9 @@ class _Routing:
     auto_promote: bool
     roster: list[dict]
     valid_names: set[str]
-    # Profiles that may own the card ITSELF (single-task assignee, root after fan-out). Its placement is fixed
-    # at creation, so an enrolled worker-first card keeps only profiles a pool worker runs; ``card_default``
-    # is None when default_assignee is not one of them (keep the card's assignee). Fan-out children are inserted
-    # unenrolled and run on this gateway, so they keep the whole roster. [daveey]
-    card_names: Optional[set[str]] = None
-    card_default: Optional[str] = None
-    card_root: Optional[str] = None  # the root's owner after fan-out: orchestrator, else card_default
-
-    def __post_init__(self) -> None:
-        if self.card_names is None:  # built without a card: every profile may own it
-            self.card_names = set(self.valid_names)
-            self.card_default = self.default_assignee
-            self.card_root = self.orchestrator
 
 
-def _load_routing(*, root_assignee: Optional[str] = None, task: object = None) -> _Routing:
+def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
     from hermes_cli.config import load_config_readonly
     try:
         cfg = load_config_readonly()
@@ -236,31 +209,13 @@ def _load_routing(*, root_assignee: Optional[str] = None, task: object = None) -
         cfg = {}
     kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
     roster, valid_names = _build_roster()
-    routing = _Routing(
+    return _Routing(
         orchestrator=_resolve_profile_from_cfg(cfg, "orchestrator_profile", fallback=root_assignee),
         default_assignee=_resolve_profile_from_cfg(cfg, "default_assignee", fallback=root_assignee),
         auto_promote=bool(kanban_cfg.get("auto_promote_children", True)),
         roster=roster,
         valid_names=valid_names,
     )
-    from hermes_cli.kanban_profile_runnable import runnable_for
-    routing.card_names = {n for n in valid_names if runnable_for(n, task)}
-    routing.card_default = routing.default_assignee if runnable_for(routing.default_assignee, task) else None
-    routing.card_root = routing.orchestrator if runnable_for(routing.orchestrator, task) else routing.card_default
-    return routing
-
-
-def _card_assignee(task_id: str, choice: object, routing: _Routing) -> Optional[str]:
-    """The card's own new assignee: ``choice`` when it may own the card, else ``card_default``
-    (None = leave the card's assignee unchanged)."""
-    chosen = _normalize_assignee_choice(
-        choice, default_assignee=routing.card_default or "", valid_names=routing.card_names or set(),
-    )
-    picked = choice.strip() if isinstance(choice, str) else ""
-    if picked in routing.valid_names and picked not in (routing.card_names or set()):
-        logger.info("decompose: task %s: no pool worker runs %r; assignee %r instead",
-                    task_id, picked, chosen or "(unchanged)")
-    return chosen or None
 
 
 def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
@@ -268,16 +223,15 @@ def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -
     title_val, body_val = _title_body(parsed)
     assignee_val = None
     if not task.assignee:
-        assignee_val = _card_assignee(task.id, parsed.get("assignee"), routing)
+        assignee_val = _normalize_assignee_choice(
+            parsed.get("assignee"), default_assignee=routing.default_assignee, valid_names=routing.valid_names,
+        )
     if title_val is None and body_val is None:
         return DecomposeOutcome(task.id, False, "decomposer returned fanout=false with no title/body")
-    try:
-        with kbc.connect_closing() as conn:
-            ok = kb.specify_triage_task(
-                conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
-            )
-    except ValueError as exc:
-        return DecomposeOutcome(task.id, False, f"DB rejected assignment: {exc}")
+    with kbc.connect_closing() as conn:
+        ok = kb.specify_triage_task(
+            conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
+        )
     if not ok:
         return DecomposeOutcome(task.id, False, "task moved out of triage before promotion")
     return DecomposeOutcome(task.id, True, "single task (no fanout)", fanout=False, new_title=title_val)
@@ -311,7 +265,6 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
             "title": title.strip()[:200],
             "body": body.strip() if isinstance(body, str) else "",
             "assignee": chosen,
-            "requires": entry.get("requires"),
             # Drop non-int, out-of-range and self parent indices.
             "parents": [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx],
         })
@@ -325,20 +278,16 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
     children, reason = _clean_children(task_id, raw_tasks, routing)
     if reason:
         return DecomposeOutcome(task_id, False, reason)
-    from hermes_cli.kanban_capabilities import RequiresDeclarationMissing, declaration_required
     try:
         with kbc.connect_closing() as conn:
             child_ids = decompose_triage_task(
                 conn,
                 task_id,
-                root_assignee=routing.card_root,
+                root_assignee=routing.orchestrator,
                 children=children,
                 author=author,
                 auto_promote=routing.auto_promote,
-                require_declaration=declaration_required(),
             )
-    except RequiresDeclarationMissing as exc:
-        return DecomposeOutcome(task_id, False, f"{exc.code}: {exc}")
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
     except Exception as exc:
@@ -356,80 +305,39 @@ def decompose_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
-    force: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``. A card that already ran or was escalated by a block loop
-    is refused (:func:`kanban_db.decomposition_refusal`) unless ``force``. A card held at an enforced lane
-    gate is refused even with ``force``: its exit is ``hermes kanban lanes admit``."""
+    as ``ok=False``."""
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
-    from hermes_cli.kanban_lanes import gate_refusal
-    from hermes_cli.kanban_containment_connections import refusal as containment_refusal
-    with kbc.connect_closing() as conn:
-        if held := (containment_refusal(conn, task_id) or gate_refusal(conn, task_id)):
-            return DecomposeOutcome(task_id, False, held)
-    if not force:
-        with kbc.connect_closing() as conn:
-            refusal = kb.decomposition_refusal(conn, task_id)
-        if refusal:
-            return DecomposeOutcome(task_id, False, refusal)
 
-    routing = _load_routing(root_assignee=task.assignee, task=task)
-    user_prompt = _USER_TEMPLATE.format(
-        **_task_prompt_fields(task),
-        roster=_format_roster(routing.roster, routing.card_names),
-        default_assignee=routing.default_assignee,
+    routing = _load_routing(root_assignee=task.assignee)
+    raw, reason = _call_aux(
+        "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
+        user=_USER_TEMPLATE.format(
+            **_task_prompt_fields(task),
+            roster=_format_roster(routing.roster),
+            default_assignee=routing.default_assignee,
+        ),
+        max_tokens=4000, timeout=timeout or 180, log=logger,
     )
+    if raw is None:
+        return DecomposeOutcome(task_id, False, reason)
+
+    parsed = _extract_json_blob(raw, _FENCE_RE)
+    if parsed is None:
+        return DecomposeOutcome(task_id, False, "LLM returned malformed JSON")
+
     audit_author = author or _profile_author()
-    outcome = DecomposeOutcome(task_id, False, "decomposer made no attempt")
-    # One corrective re-ask when the graph was refused for an omitted ``requires``: the decomposer
-    # is the agent that can correct it, so the error goes back to it, never to a human. [daveey]
-    for attempt in range(2):
-        raw, reason = _call_aux(
-            "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
-            user=user_prompt, max_tokens=4000, timeout=timeout or 180, log=logger,
-        )
-        if raw is None:
-            return DecomposeOutcome(task_id, False, reason)
-
-        parsed = _extract_json_blob(raw, _FENCE_RE)
-        if parsed is None:
-            return DecomposeOutcome(task_id, False, "LLM returned malformed JSON")
-
-        if not parsed.get("fanout"):
-            return _apply_single(task, parsed, routing, audit_author)
-        outcome = _apply_fanout(task_id, parsed, routing, audit_author)
-        if outcome.ok or attempt or not str(outcome.reason).startswith("requires_declaration_missing"):
-            return outcome
-        user_prompt = (f"{user_prompt}\n\nYour previous answer was refused and nothing was created: "
-                       f"{outcome.reason}\nReturn the complete JSON object again, with an explicit "
-                       "\"requires\" list on EVERY child ([] only when none apply).")
-    return outcome
+    if not parsed.get("fanout"):
+        return _apply_single(task, parsed, routing, audit_author)
+    return _apply_fanout(task_id, parsed, routing, audit_author)
 
 
-def list_triage_ids(*, tenant: Optional[str] = None, skip_awaiting_human: bool = False,
-                    min_age_seconds: int = 0, now: Optional[float] = None) -> list[str]:
-    """Return the triage task ids that are decomposition candidates.
-
-    Every sweep (the dispatcher's auto-decompose and ``decompose --all``) drops
-    cards that already ran or that ``block_loop_detected`` escalated, even after
-    a human comments on them (:func:`kanban_db.decomposition_refusal`); those wait
-    for ``promote``/``unblock``. ``skip_awaiting_human`` is kept for callers and
-    is now implied. ``min_age_seconds`` drops cards created less than that long
-    ago (the dispatcher's ``kanban.auto_decompose_min_age_seconds`` grace window,
-    so a creator can still ``kanban_schedule`` a triage hold); 0 keeps all. [daveey]
-    """
-    del skip_awaiting_human
-    cutoff = (time.time() if now is None else now) - max(int(min_age_seconds or 0), 0)
-    # Read-only, every dispatcher tick per board: a kept connection, not an open per call (design t_01a1d563 I).
-    from hermes_cli.kanban_kept_reader import reading
-    with reading() as conn:
+def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
+    """Return task ids currently in the triage column."""
+    with kbc.connect_closing() as conn:
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-        if min_age_seconds:
-            # An unparseable stamp (None) stays a candidate: excluding it would strand the card.
-            rows = [row for row in rows if row.created_at is None or row.created_at <= cutoff]
-        rows = [row for row in rows if kb.decomposition_refusal(conn, row.id) is None]
     return [row.id for row in rows]

@@ -13,8 +13,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import automatic_compaction_status_message
-from agent.update_pause_cancel import compression_yield_requested
 from agent.conversation_compression import (
     PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
     compression_skipped_due_to_lock, context_compression_timed_out, conversation_history_after_compression,
@@ -150,13 +150,6 @@ def run_preflight_compression(
             v.messages, system_message, approx_tokens=request_pressure_tokens,
             task_id=effective_task_id, trigger="pre_api",
         )
-        if v.messages is _pre_api_input and compression_yield_requested(agent):
-            # A discarded summary did not spend recovery budget. Re-enter the loop
-            # so the boundary hook can pause (or decline if the hold was released).
-            v.compression_attempts -= 1
-            v._last_preflight_pressure = None
-            v.api_call_count = _refund_api_call(agent, v.api_call_count)
-            return _done("continue")
         if context_compression_timed_out(agent):
             # Progress-aware timeout: never reached the provider — refund the
             # call/budget and stop; an overflow retry would only re-compress.
@@ -324,10 +317,7 @@ def compress_after_tool_results(
         messages, active_system_prompt = agent._compress_context(
             messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
         )
-        if messages is _post_tool_input and compression_yield_requested(agent):
-            # The summary was discarded for a pause, not a failed compression.
-            compression_attempts -= 1
-        elif messages is _post_tool_input and compression_skipped_due_to_lock(agent):
+        if messages is _post_tool_input and compression_skipped_due_to_lock(agent):
             # Lock-skip no-op is a temporary defer, not evidence about compressibility:
             # refund so a lock-loser loop doesn't burn the budget toward exhausted.
             # #69870 lock-skip / #97488 transient-block: this pass no-oped for a TEMPORARY reason (another
@@ -382,17 +372,16 @@ def compress_after_tool_results(
             agent._warn_context_overflow_blocked(
                 _block_reason, _real_tokens, int(getattr(_compressor, "threshold_tokens", 0) or 0)
             )
-        _pruned_msgs = _proactive_tool_result_prune(agent, _compressor, messages, _real_tokens)
-        if _pruned_msgs is not messages:
-            messages = _pruned_msgs
-            # A committed prune is a content-loss boundary like compaction: demoted skill_view /
-            # read_file bodies survive only as one-line markers, so the repeat-read dedup must
-            # stop answering "unchanged" for them or the reload the marker asks for is refused.
-            _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
+        messages = _proactive_tool_result_prune(
+            agent, _compressor, messages, _real_tokens, turn_start=current_turn_user_idx,
+            effective_task_id=effective_task_id)
     return _verdict(False)
 
 
-def _proactive_tool_result_prune(agent: Any, compressor: Any, messages: list, current_tokens: int) -> list:
+def _proactive_tool_result_prune(
+    agent: Any, compressor: Any, messages: list, current_tokens: int, *, turn_start: int | None = None,
+    effective_task_id: Any = None,
+) -> list:
     """Proactive tool-result prune (deterministic, no LLM, keeps tail): the pruned list when one
     committed, else the same ``messages`` object. No-op unless proactive_prune_tokens is exceeded;
     commits only past proactive_prune_min_reclaim_tokens so cache breaks stay episodic.
@@ -413,8 +402,20 @@ def _proactive_tool_result_prune(agent: Any, compressor: Any, messages: list, cu
     prune = getattr(compressor, "prune_tool_results_only", None)
     if not callable(prune):
         return messages
+    # The built-in prunes only a session with a store row; it opts in to that gate, so a plugin engine
+    # that keeps its own originals is never held to the built-in's private fields.
+    if getattr(compressor, "prune_needs_session_store", False) and not (
+            getattr(compressor, "_session_db", None) is not None and getattr(compressor, "_session_id", "")):
+        return messages
+    kwargs: dict[str, Any] = {"current_tokens": current_tokens}
+    if accepts_keyword_argument(prune, "cold_cache"):  # older plugin engines keep their signature
+        from agent.prompt_cache_clock import prompt_cache_is_cold
+
+        kwargs["cold_cache"] = prompt_cache_is_cold(agent)
+    if isinstance(turn_start, int) and accepts_keyword_argument(prune, "turn_start"):
+        kwargs["turn_start"] = turn_start  # the running turn is never shortened
     try:
-        pruned_msgs, pruned_n = prune(messages, current_tokens=current_tokens)
+        pruned_msgs, pruned_n = prune(messages, **kwargs)
     except Exception:
         logger.debug("proactive tool-result prune failed; skipping", exc_info=True)
         return messages
@@ -426,4 +427,9 @@ def _proactive_tool_result_prune(agent: Any, compressor: Any, messages: list, cu
     from agent.compaction_events import publish_prune
 
     publish_prune(agent, messages, pruned_msgs, pruned_n)
+    if effective_task_id is not None:
+        # A committed prune is a content-loss boundary like compaction: demoted skill_view / read_file
+        # bodies survive only as one-line markers, so the repeat-read dedup must stop answering
+        # "unchanged" for them or the reload the marker asks for is refused.
+        _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
     return pruned_msgs

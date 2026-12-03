@@ -28,12 +28,12 @@ from urllib.parse import urlsplit
 
 import pytest
 from websockets.asyncio.client import connect
-from tests.child_log import ChildLog
+from tests.fixtures.child_env import hermes_child_env
 
 ROOT = Path(__file__).resolve().parents[2]
 # Windows children need the system environment (Winsock, temp, PATHEXT) that the
 # hermetic test process still carries; POSIX only ever uses the first three.
-_CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'TMPDIR', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
+_CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
                    'PATHEXT', 'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS',
                    'PROCESSOR_ARCHITECTURE')
 
@@ -165,7 +165,7 @@ def planned_stop(home, proc, desc):
 @contextmanager
 def daemon(home, env, log_name, *, fixture=None, expect_ready=True):
     command = [sys.executable, str(ROOT / 'tests/gateway/fixtures' / fixture)] if fixture else [sys.executable, '-m', 'gateway.run']
-    with ChildLog(home.parent / log_name) as log:
+    with (home.parent / log_name).open('w+', encoding='utf-8', errors='replace') as log:
         proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             desc = {}
@@ -179,6 +179,7 @@ def daemon(home, env, log_name, *, fixture=None, expect_ready=True):
                     pass
                 time.sleep(.1)
             if expect_ready:
+                log.flush(); log.seek(0)
                 detail = {name: (home / 'logs' / name).read_text(encoding='utf-8', errors='replace')[-6000:]
                           for name in ('gateway.log',) if (home / 'logs' / name).exists()}
                 stacks = home / 'logs' / 'stacks.txt'
@@ -188,7 +189,7 @@ def daemon(home, env, log_name, *, fixture=None, expect_ready=True):
                     artifacts.mkdir(parents=True, exist_ok=True)
                     (artifacts / f'stacks-{proc.pid}.txt').write_text(stacks.read_text(encoding='utf-8', errors='replace'), encoding='utf-8')
                     detail['stacks.txt'] = stacks.read_text(encoding='utf-8', errors='replace')
-                assert desc.get('state') == 'ready', (json.dumps(desc, default=str), proc.poll(), log.text()[-3000:], detail)
+                assert desc.get('state') == 'ready', (json.dumps(desc, default=str), proc.poll(), log.read()[-3000:], detail)
             yield proc, desc, log
         finally:
             if proc.poll() is None:
@@ -284,11 +285,9 @@ def harness(tmp_path, peer):
         "    if type(obj) is dict and obj.get('type') == 'error' and 'reason' in obj:\n"
         "        record('worker_error', reason=obj.get('reason'), traceback=traceback.format_exc())\n"
         "    return _dumps(obj, *a, **kw)\n"
-        "_json.dumps = _dumps_witness\n"
-        "from tests.gateway.fixtures.managed_worker_witness import install\n"
-        "install(__file__)\n", encoding='utf-8')
-    env = {k: os.environ[k] for k in _CHILD_ENV_KEYS if k in os.environ}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONUNBUFFERED='1', PYTHONFAULTHANDLER='1',
+        "_json.dumps = _dumps_witness\n", encoding='utf-8')
+    env = hermes_child_env(_CHILD_ENV_KEYS)
+    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONUNBUFFERED='1',
                PYTHONPATH=os.pathsep.join([str(site), str(ROOT)]),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     return {'home': home, 'work': work, 'env': env, 'url': url, 'audit': audit, 'peer': peer}
@@ -384,7 +383,7 @@ def test_native_gateway_runtime_live(harness):
         with pytest.raises(OwnershipConflict):
             with exclusive_maintenance([home]):
                 pass
-        with ChildLog(home.parent / 'second.log') as log:
+        with (home.parent / 'second.log').open('w+', encoding='utf-8', errors='replace') as log:
             second = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=ROOT, env=env,
                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             try:
@@ -392,7 +391,8 @@ def test_native_gateway_runtime_live(harness):
             except subprocess.TimeoutExpired:
                 second.kill(); second.wait(timeout=20)
                 raise AssertionError('second gateway did not refuse while the first owns gateway.lock')
-            text = log.text()
+            log.flush(); log.seek(0)
+            text = log.read()
         # One gateway per host: a second `gateway run` for a profile the live owner already serves
         # ATTACHES (exit 0, spawns nothing) rather than starting a second process; only a launch the
         # owner cannot serve is refused non-zero. Either way the owner keeps the lock and its identity.

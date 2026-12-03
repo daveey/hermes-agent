@@ -4,9 +4,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerTerminalContextMenu } from '@/app/right-sidebar/terminal/terminal-context-menu'
 import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { adoptNewSessionDraft, beginFreshChatSend, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { adoptNewSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { $confirmRequest, runConfirm, settleConfirm } from '@/store/confirm'
-import { keepRoute, keptRouteOpened } from '@/store/gateway-kept-routes'
+import { $fleetRoster } from '@/store/fleet-roster'
+import {
+  $hydratingSecondaryConnections,
+  clearSecondaryConnectionsHydrating,
+  keepRoute,
+  keptRouteOpened,
+  secondaryRouteOpened
+} from '@/store/gateway-kept-routes'
 import { $hubInstalledOverride } from '@/store/hub-actions'
 import { requestMcpInstallFromDeepLink } from '@/store/mcp-deeplink-install'
 import { requestPluginCatalogInstallFromDeepLink } from '@/store/plugin-catalog-install'
@@ -219,88 +226,6 @@ describe('useDesktopIntegrations', () => {
       // The composer's scope swap may only carry the draft when the restore announced this key.
       expect(adoptNewSessionDraft('remembered-session')).toBe(true)
       expect(takeSessionDraft('remembered-session').text).toBe('typed while booting')
-    })
-
-    it('does not restore over a send already in flight from the fresh chat', () => {
-      window.localStorage.setItem('hermes.desktop.lastRoute.profile.default', '/remembered-session')
-      // Enter on the fresh chat as soon as the composer enabled; the session list lands mid-create.
-      const endSend = beginFreshChatSend()
-      const result = render({ profileReady: true, sessions: [] })
-
-      try {
-        result.rerender({
-          activeProfile: 'default',
-          locationPathname: '/',
-          profileReady: true,
-          resumeExhaustedSessionId: null,
-          resumeLastSession: true,
-          routedSessionId: null,
-          sessions: [session({ id: 'remembered-session', profile: 'default' })]
-        })
-
-        expect(navigate).not.toHaveBeenCalled()
-      } finally {
-        endSend()
-      }
-
-      // The latch is spent: a later list refresh never yanks the user off the chat they sent in.
-      result.rerender({
-        activeProfile: 'default',
-        locationPathname: '/',
-        profileReady: true,
-        resumeExhaustedSessionId: null,
-        resumeLastSession: true,
-        routedSessionId: null,
-        sessions: [session({ id: 'remembered-session', profile: 'default', title: 'again' })]
-      })
-      expect(navigate).not.toHaveBeenCalled()
-    })
-
-    it('does not restore over a draft typed into the fresh chat this launch', () => {
-      window.localStorage.setItem('hermes.desktop.lastRoute.profile.default', '/remembered-session')
-      const result = render({ profileReady: true, sessions: [] })
-
-      // Typed while the session list was still loading (Enter not yet accepted).
-      stashSessionDraft(null, 'typed before the list arrived', [])
-
-      try {
-        result.rerender({
-          activeProfile: 'default',
-          locationPathname: '/',
-          profileReady: true,
-          resumeExhaustedSessionId: null,
-          resumeLastSession: true,
-          routedSessionId: null,
-          sessions: [session({ id: 'remembered-session', profile: 'default' })]
-        })
-
-        expect(navigate).not.toHaveBeenCalled()
-        expect(takeSessionDraft(null).text).toBe('typed before the list arrived')
-      } finally {
-        stashSessionDraft(null, '', [])
-      }
-    })
-
-    it('still restores over a fresh draft left from an earlier launch (control)', () => {
-      window.localStorage.setItem('hermes.desktop.lastRoute.profile.default', '/remembered-session')
-      stashSessionDraft(null, 'left over from last week', [])
-
-      try {
-        render({ profileReady: true, sessions: [session({ id: 'remembered-session', profile: 'default' })] })
-
-        expect(navigate).toHaveBeenCalledWith('/remembered-session', { replace: true })
-      } finally {
-        stashSessionDraft(null, '', [])
-      }
-    })
-
-    it('still restores once a fresh-chat send has settled (control)', () => {
-      window.localStorage.setItem('hermes.desktop.lastRoute.profile.default', '/remembered-session')
-      beginFreshChatSend()()
-
-      render({ profileReady: true, sessions: [session({ id: 'remembered-session', profile: 'default' })] })
-
-      expect(navigate).toHaveBeenCalledWith('/remembered-session', { replace: true })
     })
 
     it('waits for sessions before validating a remembered session route', () => {
@@ -1140,8 +1065,9 @@ describe('useDesktopIntegrations', () => {
   describe('kept gateway opens', () => {
     afterEach(() => {
       vi.useRealTimers()
+      $fleetRoster.set(null)
+      clearSecondaryConnectionsHydrating()
     })
-
     it('folds the launch burst of kept-route opens into one sessions refresh, and drops a pending one on unmount', () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const refreshSessions = vi.fn()
@@ -1181,6 +1107,87 @@ describe('useDesktopIntegrations', () => {
         expect(refreshSessions).toHaveBeenCalledTimes(1)
       } finally {
         releases.forEach(release => release())
+      }
+    })
+
+    it('HADESK-234: refreshes sessions once when a secondary gateway becomes reachable in $fleetRoster or opens, marks it hydrating, and does not loop on steady roster polls', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      let resolveRefresh!: () => void
+      const refreshSessions = vi.fn(
+        () =>
+          new Promise<void>(resolve => {
+            resolveRefresh = resolve
+          })
+      )
+
+      const { unmount } = renderHook(() =>
+        useDesktopIntegrations({
+          activeProfile: 'default',
+          chatOpen: false,
+          hasPreview: false,
+          locationPathname: '/',
+          navigate,
+          profileReady: false,
+          refreshSessions,
+          resumeExhaustedSessionId: null,
+          resumeLastSession: false,
+          routedSessionId: null,
+          runtimeIdByStoredSessionId: { current: new Map() },
+          sessions: []
+        })
+      )
+
+      try {
+        // Primary-only roster: no secondary refresh yet.
+        $fleetRoster.set({
+          agents: [],
+          primaryConnectionId: 'causal-premise',
+          sources: [{ connectionId: 'causal-premise', kind: 'remote', label: 'Cloud', reachable: true }]
+        })
+        vi.advanceTimersByTime(1_000)
+        expect(refreshSessions).not.toHaveBeenCalled()
+
+        // Secondary gateway ham-sdhost-cc becomes reachable after cold boot -> schedules coalesced refresh & marks hydrating.
+        $fleetRoster.set({
+          agents: [],
+          primaryConnectionId: 'causal-premise',
+          sources: [
+            { connectionId: 'causal-premise', kind: 'remote', label: 'Cloud', reachable: true },
+            { connectionId: 'ham-sdhost-cc', kind: 'ssh', label: 'ham.sdhost.cc', reachable: true }
+          ]
+        })
+        expect($hydratingSecondaryConnections.get().has('ham-sdhost-cc')).toBe(true)
+
+        vi.advanceTimersByTime(500)
+        expect(refreshSessions).toHaveBeenCalledTimes(1)
+
+        resolveRefresh()
+        await Promise.resolve()
+        expect($hydratingSecondaryConnections.get().has('ham-sdhost-cc')).toBe(false)
+
+        // Steady-state roster poll with identical reachable sources must NOT trigger another refresh.
+        $fleetRoster.set({
+          agents: [],
+          primaryConnectionId: 'causal-premise',
+          sources: [
+            { connectionId: 'causal-premise', kind: 'remote', label: 'Cloud', reachable: true },
+            { connectionId: 'ham-sdhost-cc', kind: 'ssh', label: 'ham.sdhost.cc', reachable: true }
+          ]
+        })
+        vi.advanceTimersByTime(1_000)
+        expect(refreshSessions).toHaveBeenCalledTimes(1)
+
+        // Multiple profiles opening on another secondary ('local') fold into ONE refresh.
+        secondaryRouteOpened('local')
+        secondaryRouteOpened('local')
+        expect($hydratingSecondaryConnections.get().has('local')).toBe(true)
+        vi.advanceTimersByTime(500)
+        expect(refreshSessions).toHaveBeenCalledTimes(2)
+        resolveRefresh()
+        await Promise.resolve()
+        expect($hydratingSecondaryConnections.get().has('local')).toBe(false)
+      } finally {
+        unmount()
       }
     })
   })

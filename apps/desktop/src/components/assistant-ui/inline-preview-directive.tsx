@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useMemo, useState } from 'react'
 
 import { requestComposerSubmit } from '@/app/chat/composer/focus'
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
@@ -51,12 +52,7 @@ import { localPreviewTarget } from '@/lib/local-preview'
  */
 
 const MIN_HEIGHT = 120
-/** Tall enough for a whole design board or report: a frame that clamps
- *  shorter hides everything below the fold behind an inner scrollbar, which
- *  reads as "only the first section rendered". Viewport-coupled pages (a
- *  `100vh` body plus margin) would chase any cap, so growth that repeats the
- *  same step is stopped by `nextFrameHeight` instead of by a low ceiling. */
-const MAX_HEIGHT = 16000
+const MAX_HEIGHT = 1200
 const DEFAULT_HEIGHT = 280
 /** The frame fills the column up to this many pixels. Kept under
  *  MAX_HEIGHT so a square graphic drawn at full width still fits the height
@@ -186,32 +182,6 @@ export function evaluateIntent(
 /** The ack posted back into the frame for intent `id`. */
 export function intentAckMessage(token: string, id: number, ack: IntentAck) {
   return { ack, id, token, type: INTENT_ACK_MESSAGE_TYPE }
-}
-
-/** The line shown UNDER the frame when an intent was refused, or null.
- *  The ack tells only the page, and a page that ignores it fails silently
- *  while the user keeps entering data (desktop-13785ebc41: 333 ratings sent
- *  as one over-length intent, all lost). Throttled is left to the page: a
- *  well-built widget retries it after `retryAfterMs`, so a notice would be
- *  noise. */
-export function intentRejectNotice(ack: IntentAck): string | null {
-  if (ack.ok) {
-    return null
-  }
-
-  switch (ack.error) {
-    case 'too_long':
-      return `Widget message not sent: longer than ${ack.maxLength ?? MAX_INTENT_LENGTH} characters. Ask the agent to send it in smaller pieces.`
-
-    case 'invalid':
-      return 'Widget message not sent: it was empty.'
-
-    case 'undelivered':
-      return 'Widget message not sent: no chat composer took it.'
-
-    default:
-      return null
-  }
 }
 
 /** Semantic tokens handed into the frame, resolved to concrete values from
@@ -352,47 +322,7 @@ export function frameSizeFromMessage(data: unknown, token: string): FrameSizeRep
   return { height: Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.round(message.height))) }
 }
 
-/** The frame's next height for a size report, or `prev` to stay put.
- *  Ignores rounding churn (RESIZE_TOLERANCE), and stops a viewport-coupled
- *  page from growing without end: such a page answers every resize with
- *  "frame + k px", so two consecutive grows by the same step (±2 px) are a
- *  feedback loop, not content. `lastGrow` is the previous grow step (0 when
- *  the last change was not a grow). */
-export function nextFrameHeight(
-  prev: number,
-  reported: number,
-  lastGrow: number
-): { height: number; grow: number } {
-  if (Math.abs(reported - prev) <= RESIZE_TOLERANCE) {
-    return { height: prev, grow: lastGrow }
-  }
-
-  const grow = reported > prev ? reported - prev : 0
-
-  if (grow > 0 && lastGrow > 0 && Math.abs(grow - lastGrow) <= 2) {
-    return { height: prev, grow: lastGrow }
-  }
-
-  return { height: reported, grow }
-}
-
 const HTML_FILE_RE = /\.(?:html?|xhtml)$/i
-
-/** The whole document for the frame, or null (render the card instead).
- *  A FULL read: the preview read stops at 512 KiB, and a cut document renders
- *  as garbage (the cut lands inside an inlined image's data URI, so the
- *  injected chrome script is parsed as attribute text and every section after
- *  it is gone). An older shell ignores `full`; a result it still marks
- *  truncated falls back to the card rather than a broken frame. */
-export async function readInlineDoc(path: string): Promise<string | null> {
-  const result = await readDesktopFileText(path, { full: true })
-
-  if (!result || isReadFileErrorResult(result) || result.binary || !result.text || result.truncated) {
-    return null
-  }
-
-  return result.text
-}
 
 export function InlinePreviewDirective({
   attrs,
@@ -425,7 +355,11 @@ function InlineHtmlFrame({
   initialHeight: number | null
   streaming: boolean
 }) {
-  const cwd = useStore(useSessionView().$cwd)
+  const view = useSessionView()
+  const cwd = useStore(view.$cwd)
+  // The widget belongs to THIS transcript's chat: a tile's widget must send to
+  // its own composer, never to whichever sibling chat the bus calls active.
+  const composerTarget = useComposerScope().target
   const themeEpoch = useThemeEpoch()
   // vars/font/colorScheme come from one collectThemeBridge() call so they can
   // never disagree with each other, even while this lags a repaint behind
@@ -436,13 +370,7 @@ function InlineHtmlFrame({
 
   const [doc, setDoc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
-  // Measured height plus the last grow step (nextFrameHeight's loop check),
-  // in one state so the updater stays pure under a double-invoke.
-  const [sizing, setSizing] = useState<{ grow: number; measured: number | null }>({ grow: 0, measured: null })
-  const measured = sizing.measured
-  // The last refused intent, shown under the frame (cleared by the next
-  // accepted one) so a refusal the page ignores still reaches the user.
-  const [rejectNotice, setRejectNotice] = useState<string | null>(null)
+  const [measured, setMeasured] = useState<number | null>(null)
 
   // One token per mount: the message listener only trusts reports from the
   // document THIS mount injected, so two previews in one transcript (or a
@@ -462,16 +390,22 @@ function InlineHtmlFrame({
 
     let alive = true
 
-    void readInlineDoc(path)
-      .then(text => {
+    void Promise.resolve(readDesktopFileText(path))
+      .then(result => {
         if (!alive) {
           return
         }
 
-        if (text === null) {
+        if (!result || isReadFileErrorResult(result)) {
+          setFailed(true)
+
+          return
+        }
+
+        if (result.binary || !result.text) {
           setFailed(true)
         } else {
-          setDoc(text)
+          setDoc(result.text)
         }
       })
       .catch(() => alive && setFailed(true))
@@ -501,15 +435,9 @@ function InlineHtmlFrame({
           // but the row is typed hidden — no bubble, no UI space. The widget
           // updating IS the visible response. `false` means no visible
           // composer surface took it; the widget is told instead of assuming.
-          ack = requestComposerSubmit(decision.prompt, { target: 'active', displayKind: 'hidden' })
+          ack = requestComposerSubmit(decision.prompt, { displayKind: 'hidden', target: composerTarget })
             ? { ok: true }
             : { error: 'undelivered', ok: false }
-        }
-
-        const notice = intentRejectNotice(ack)
-
-        if (notice !== null || ack.ok) {
-          setRejectNotice(notice)
         }
 
         // Reply only to the sender that proved it holds this mount's token.
@@ -534,22 +462,15 @@ function InlineHtmlFrame({
       // shadow ref: same-value sets bail out in React, and the tolerance
       // keeps a vh-sized page (which measures what it's given) from
       // oscillating.
-      setSizing(prev => {
-        const current = prev.measured ?? initialHeight ?? DEFAULT_HEIGHT
-        const step = nextFrameHeight(current, next.height, prev.grow)
-
-        if (step.height === current && step.grow === prev.grow) {
-          return prev
-        }
-
-        return { grow: step.grow, measured: step.height === current ? prev.measured : step.height }
-      })
+      setMeasured(prev =>
+        Math.abs(next.height - (prev ?? initialHeight ?? DEFAULT_HEIGHT)) > RESIZE_TOLERANCE ? next.height : prev
+      )
     }
 
     window.addEventListener('message', onMessage)
 
     return () => window.removeEventListener('message', onMessage)
-  }, [initialHeight, token])
+  }, [composerTarget, initialHeight, token])
 
   const { vars, font, colorScheme } = bridge
 
@@ -587,11 +508,6 @@ function InlineHtmlFrame({
             style={{ colorScheme }}
             title={file}
           />
-        </span>
-      )}
-      {rejectNotice !== null && (
-        <span className="mt-1 block text-xs text-destructive" role="status">
-          {rejectNotice}
         </span>
       )}
     </span>

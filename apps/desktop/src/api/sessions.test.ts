@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { SessionInfo } from '@/hermes'
+import { deferred } from '@/test/deferred'
+import { makeSessionInfo } from '@/test/session-info'
+
 import type { SidebarSessionsResponse } from './sessions'
 
-vi.mock('@/lib/gateway-rpc', () => ({ isMissingRestEndpoint: () => false, isUnroutedRestPath: vi.fn(() => false) }))
-const gatewayRpc = await import('@/lib/gateway-rpc')
+vi.mock('@/lib/gateway-rpc', () => ({ isMissingRestEndpoint: () => false }))
 vi.mock('@/store/transcript-tail', () => ({ pageHonorsLatestOrder: () => true, recordTranscriptTail: vi.fn() }))
 vi.mock('./client', () => ({
   ambientOwnerConnectionId: vi.fn(() => 'prometheus'),
@@ -28,13 +31,15 @@ const {
   setSessionPinnedRemote,
   setSessionUnreadRemote,
   listSidebarSessions,
-  listAllProfileSessions
+  listAllProfileSessions,
+  listSessions
 } = await import('./sessions')
 
 const hermesApi = vi.mocked(client.hermesApi)
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(client.ambientOwnerConnectionId).mockReturnValue('prometheus')
   vi.mocked(client.getApiRequestConnection).mockReturnValue('prometheus')
   vi.mocked(client.getApiRequestProfile).mockReturnValue(null)
   // Session writes scope through the same helper as reads: a named owner is
@@ -44,91 +49,50 @@ beforeEach(() => {
   )
 })
 
-describe('session write reconnect safety', () => {
-  it('does not replay an identity-less legacy DELETE after losing its reply', async () => {
-    vi.useFakeTimers()
-    const missing = new Error('404: Not Found')
-    const lostReply = new Error('socket hang up')
-    vi.mocked(gatewayRpc.isUnroutedRestPath).mockImplementation(error => error === missing)
-    hermesApi.mockImplementation(async request => {
-      if (!request.method) { throw missing }
-      throw lostReply
-    })
+describe('immutable list source ownership', () => {
+  it.each([listSessions, listAllProfileSessions])('stamps a delayed list with the source it was sent to', async list => {
+    const pending = deferred<{ sessions: SessionInfo[] }>()
+    vi.mocked(client.getApiRequestConnection).mockReturnValue('remote-a')
+    hermesApi.mockReturnValueOnce(pending.promise as never)
+    const request = list()
+    vi.mocked(client.getApiRequestConnection).mockReturnValue('remote-b')
+    pending.resolve({ sessions: [makeSessionInfo({ id: 'same', profile: 'default' })] })
 
-    try {
-      const result = deleteSession('legacy-lost-reply').catch(error => error)
-      await vi.runAllTimersAsync()
-      expect(await result).toMatchObject({ message: lostReply.message, cause: lostReply })
-      const writes = hermesApi.mock.calls.filter(([request]) => request.method === 'DELETE')
-      expect(writes).toHaveLength(1)
-      expect(writes[0][0].path).not.toContain('request_id')
-    } finally {
-      vi.mocked(gatewayRpc.isUnroutedRestPath).mockReturnValue(false)
-      vi.useRealTimers()
-    }
+    expect((await request).sessions[0].connection_id).toBe('remote-a')
   })
 
-  it.each(['PATCH', 'DELETE'])('subtracts snapshot time and backoff from each %s timeout', async method => {
-    vi.useFakeTimers()
-    let writes = 0
-    hermesApi.mockImplementation(async request => {
-      if (!request.method) {
-        await new Promise(resolve => setTimeout(resolve, 25_000))
+  it('stamps every sidebar slice before foreground changes and preserves explicit owners', async () => {
+    const pending = deferred<SidebarSessionsResponse>()
+    vi.mocked(client.getApiRequestConnection).mockReturnValue('remote-a')
+    hermesApi.mockReturnValueOnce(pending.promise as never)
 
-        return { exists: true, runtime_revision: 7, runtime_generation: 3 } as never
-      }
-
-      writes += 1
-      await new Promise(resolve => setTimeout(resolve, request.timeoutMs ?? 30_000))
-      throw new Error('socket hang up')
+    const request = listSidebarSessions({
+      recentsProfile: 'all',
+      recentsLimit: 50,
+      recentsExclude: [],
+      cronLimit: 50,
+      messagingLimit: 100,
+      messagingExclude: []
     })
 
-    try {
-      const write = method === 'PATCH'
-        ? setSessionArchived(`budget-snapshot-${method}`, true)
-        : deleteSession(`budget-snapshot-${method}`)
-
-      const result = write.catch(error => error)
-      await vi.runAllTimersAsync()
-      expect(await result).toBeInstanceOf(Error)
-      expect(writes).toBe(2)
-      expect(hermesApi.mock.calls.map(([request]) => request.timeoutMs)).toEqual([30_000, 30_000, 4_000])
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('does not send a write when the snapshot consumes the remaining deadline', async () => {
-    vi.useFakeTimers()
-    hermesApi.mockImplementation(async () => {
-      await new Promise(resolve => setTimeout(resolve, 60_000))
-
-      return { exists: true, runtime_revision: 7, runtime_generation: 3 } as never
+    vi.mocked(client.getApiRequestConnection).mockReturnValue('remote-b')
+    const served = makeSessionInfo({ id: 'same' })
+    const spliced = makeSessionInfo({ id: 'same', connection_id: 'remote-c' })
+    pending.resolve({
+      recents: { sessions: [served, spliced] },
+      cron: { sessions: [{ ...served, source: 'cron' }] },
+      messaging: { sessions: [{ ...served, source: 'telegram' }] }
     })
-
-    try {
-      const result = setSessionArchived('snapshot-deadline', true).catch(error => error)
-      await vi.runAllTimersAsync()
-      expect(await result).toBeInstanceOf(Error)
-      expect(hermesApi).toHaveBeenCalledOnce()
-    } finally {
-      vi.useRealTimers()
-    }
+    const result = await request
+    expect(result.recents.sessions.map(row => row.connection_id)).toEqual(['remote-a', 'remote-c'])
+    expect(result.cron.sessions[0].connection_id).toBe('remote-a')
+    expect(result.messaging.sessions[0].connection_id).toBe('remote-a')
   })
-})
 
-describe('listAllProfileSessions automated rows', () => {
-  it('asks the backend to leave automated rows out only when told to', async () => {
-    hermesApi.mockResolvedValue({ sessions: [], total: 0 })
-
-    await listAllProfileSessions(500, 0, 'only', 'recent', 'all', { automated: 'exclude' }, 500)
-    await listAllProfileSessions(500, 0, 'only', 'recent', 'all', {}, 0)
-
-    const paths = hermesApi.mock.calls.map(([request]) => request.path)
-
-    expect(paths[0]).toContain('archived=only')
-    expect(paths[0]).toContain('&automated=exclude')
-    expect(paths[1]).not.toContain('automated')
+  it('keeps connectionless primary lists on their profile-only route', async () => {
+    vi.mocked(client.getApiRequestConnection).mockReturnValue(null)
+    hermesApi.mockResolvedValueOnce({ sessions: [makeSessionInfo({ id: 'legacy' })] })
+    expect((await listSessions()).sessions[0].connection_id).toBeUndefined()
   })
 })
 
@@ -247,99 +211,6 @@ describe('setSessionArchived profile scoping', () => {
     })
   })
 
-  it('routes an object owner to ITS connection (All-Gateways row on another gateway)', async () => {
-    // Regression: archiving a mac-mini row from the MacBook sidebar sent the
-    // PATCH to the active (local) backend, which 404'd; the row reappeared.
-    // Fork: archive mutations read a runtime snapshot first.
-    hermesApi.mockResolvedValue({ ok: true, exists: true, runtime_revision: 5, runtime_generation: 2 } as never)
-    vi.mocked(client.capabilityScoped).mockReturnValue({ profile: 'default', connectionId: 'mac-mini' })
-
-    await setSessionArchived('sess-remote', true, { connectionId: 'mac-mini', profile: 'default' })
-
-    expect(hermesApi.mock.calls.filter(([request]) => request.method)[0][0]).toMatchObject({
-      connectionId: 'mac-mini',
-      method: 'PATCH',
-      path: '/api/sessions/sess-remote',
-      profile: 'default',
-      body: { archived: true, profile: 'default' }
-    })
-  })
-
-  it('sends a remote row\'s archive with the fence identity, read from ITS connection', async () => {
-    // Regression (hub row 20261028_224631_5ff53d): a pre-fence client PATCHed with no
-    // request_id/expected_revision and the hub answered 409 client_upgrade_required, so
-    // the archive never landed. The snapshot read and the PATCH must share the row's
-    // connection, and the PATCH must carry the identity the snapshot returned.
-    hermesApi.mockResolvedValue({ ok: true, exists: true, runtime_revision: 7, runtime_generation: 3 } as never)
-    vi.mocked(client.capabilityScoped).mockReturnValue({ profile: 'default', connectionId: 'hermes-hub' })
-
-    await setSessionArchived('sess-hub', true, { connectionId: 'hermes-hub', profile: 'default' })
-
-    const calls = hermesApi.mock.calls.map(([request]) => request as Record<string, any>)
-    const read = calls.find(request => String(request.path).includes('/mutation-snapshot'))
-    const patch = calls.find(request => request.method === 'PATCH')!
-
-    expect(read).toMatchObject({ connectionId: 'hermes-hub', path: expect.stringContaining('/api/sessions/sess-hub/mutation-snapshot') })
-    expect(patch).toMatchObject({ connectionId: 'hermes-hub', method: 'PATCH', path: '/api/sessions/sess-hub' })
-    expect(patch.body).toMatchObject({ archived: true, pinned: false, expected_revision: 7 })
-    expect(typeof patch.body.request_id).toBe('string')
-    expect(patch.body.request_id).not.toBe('')
-  })
-
-  it('replays a hub archive that hit a reconnect with the SAME identity, without a user retry', async () => {
-    // Regression (MacBook 2026-11-12, hub chat 20261111_091916_d2d36a): the hub PATCH died with
-    // "socket hang up", then the down gate failed the next tries fast ("reconnect in progress"), and
-    // the user had to click Archive again. The write now waits out the reconnect and replays the
-    // retained request_id/expected_revision, so an owner that already committed it answers from its receipt.
-    vi.useFakeTimers()
-
-    try {
-      vi.mocked(client.capabilityScoped).mockReturnValue({ profile: 'default', connectionId: 'hermes-hub' })
-      let patches = 0
-      hermesApi.mockImplementation((async (request: { method?: string }) => {
-        if (request.method !== 'PATCH') {
-          return { exists: true, runtime_revision: 7, runtime_generation: 3 }
-        }
-
-        patches += 1
-
-        if (patches === 1) {
-          throw new Error("Error invoking remote method 'hermes:api': Error: socket hang up")
-        }
-
-        if (patches === 2) {
-          throw new Error('Remote backend "conn:hermes-hub::default" is down (socket hang up, 3s ago); reconnect in progress. Failing fast instead of waiting for a timeout.')
-        }
-
-        return { ok: true }
-      }) as never)
-
-      const archived = setSessionArchived('sess-reconnect', true, { connectionId: 'hermes-hub', profile: 'default' })
-      await vi.advanceTimersByTimeAsync(5_000)
-
-      await expect(archived).resolves.toEqual({ ok: true })
-      const sent = hermesApi.mock.calls.map(([request]) => request as Record<string, any>).filter(request => request.method === 'PATCH')
-      expect(sent).toHaveLength(3)
-      expect(new Set(sent.map(request => request.body.request_id)).size).toBe(1)
-      expect(sent.every(request => request.connectionId === 'hermes-hub' && request.body.expected_revision === 7)).toBe(true)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('does not replay a definitive refusal (client_upgrade_required)', async () => {
-    hermesApi.mockImplementation((async (request: { method?: string }) => {
-      if (request.method !== 'PATCH') {
-        return { exists: true, runtime_revision: 7, runtime_generation: 3 }
-      }
-
-      throw new Error('409: {"detail":"client_upgrade_required: this app is out of sync (different versions) with the Hermes backend; update the app to edit sessions"}')
-    }) as never)
-
-    await expect(setSessionArchived('sess-refused', true, 'default')).rejects.toThrow(/client_upgrade_required/)
-    expect(hermesApi.mock.calls.filter(([request]) => request.method === 'PATCH')).toHaveLength(1)
-  })
-
   it('omits the profile from the body only when there is no active profile at all', async () => {
     hermesApi.mockResolvedValue({ ok: true, exists: true, runtime_revision: 5, runtime_generation: 2 } as never)
 
@@ -453,27 +324,6 @@ describe('listSidebarSessions remote ownership', () => {
     })
 
     expect(result.recents.sessions[0]).toMatchObject({ connection_id: 'prometheus', id: 'remote-session' })
-  })
-
-  it("an explicit connection is asked directly and its rows never wear the window's connection", async () => {
-    hermesApi.mockResolvedValue({
-      cron: { sessions: [] },
-      messaging: { sessions: [] },
-      recents: { sessions: [{ id: 'own-session', profile: 'default', source: 'desktop', title: 'Own chat' }] }
-    } as never)
-
-    const result = await listSidebarSessions({
-      connectionId: 'local',
-      recentsProfile: 'default',
-      recentsLimit: 40,
-      recentsExclude: [],
-      cronLimit: 20,
-      messagingLimit: 40,
-      messagingExclude: []
-    })
-
-    expect(hermesApi.mock.calls[0][0]).toMatchObject({ connectionId: 'local' })
-    expect(result.recents.sessions[0].connection_id).toBeUndefined()
   })
 })
 

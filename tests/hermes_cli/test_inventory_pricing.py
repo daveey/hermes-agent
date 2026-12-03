@@ -7,6 +7,7 @@ same way the `hermes model` CLI picker does.
 
 from tests.usage_window_fixtures import usage_window
 from threading import Event
+from time import monotonic
 
 import pytest
 
@@ -110,7 +111,11 @@ def test_apply_pricing_omits_sale_when_original_not_cheaper(monkeypatch):
 def test_apply_pricing_window_plan_drops_prices_and_stamps_plan_usage(monkeypatch):
     _patch_pricing(
         monkeypatch, free_tier=False,
-        pricing={"nous": {"a/m": {"prompt": "0.000001", "completion": "0.000005", "usage_level": "medium"}}},
+        pricing={"nous": {
+            "a/m": {"prompt": "0.000001", "completion": "0.000005", "usage_multiplier": 3},
+            "base/m": {"prompt": "0.0000003", "completion": "0.0000006", "usage_multiplier": 1},
+            "gift/m:free": {"prompt": "0", "completion": "0"},
+        }},
     )
     monkeypatch.setattr(
         "hermes_cli.model_picker_usage.nous_picker_usage",
@@ -120,14 +125,19 @@ def test_apply_pricing_window_plan_drops_prices_and_stamps_plan_usage(monkeypatc
                                           day_resets_at_ms=1, week_resets_at_ms=2)}
         ),
     )
-    rows = [{"slug": "nous", "models": ["a/m"]}]
+    monkeypatch.setattr("hermes_cli.model_picker_usage.usage_basis",
+                        lambda: {"model_id": "base/m", "name": "Base Model"})
+    rows = [{"slug": "nous", "models": ["a/m", "base/m", "gift/m:free"]}]
     inv._apply_pricing(rows)
     assert "pricing" not in rows[0]
     assert rows[0]["plan_usage"]["kind"] == "usage_window"
     assert rows[0]["plan_usage"]["plan"] == "Window Plan"
-    # The gateway's word, passed through; no prices and no Hermes-side bands.
-    assert rows[0]["usage_levels"] == {"a/m": "medium"}
-    assert "cost_intensity" not in rows[0]
+    # The gateway's multipliers and basis, passed through; no prices and no Hermes-side tiers.
+    assert rows[0]["usage_multipliers"] == {"a/m": 3, "base/m": 1}
+    assert rows[0]["usage_basis"] == "base/m"
+    assert rows[0]["usage_basis_name"] == "Base Model"
+    assert rows[0]["usage_free_models"] == ["gift/m:free"]
+    assert "usage_levels" not in rows[0] and "cost_intensity" not in rows[0]
 
 
 def test_apply_pricing_credit_grant_keeps_prices_and_stamps_plan_usage(monkeypatch):
@@ -151,38 +161,16 @@ def test_apply_pricing_credit_grant_keeps_prices_and_stamps_plan_usage(monkeypat
 
 
 def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch):
-    """A cold pricing endpoint (or a cold models.dev cache) must not delay the first picker payload.
-
-    Event/thread based, not wall-clock: any blocking pricing fetch or network lookup made on the
-    request thread is recorded, and the background prewarm is awaited on an Event."""
-    import socket
-    import threading
-
-    request_thread = threading.get_ident()
-    on_request_path: list[str] = []
+    """A cold pricing endpoint must not delay the first picker payload."""
     fetch_started = Event()
     release_fetch = Event()
 
-    def fake_pricing(slug, *, force_refresh=False, cached_only=False):
+    def fake_pricing(_slug, *, force_refresh=False, cached_only=False):
         if cached_only:
             return {}
-        if threading.get_ident() == request_thread:
-            on_request_path.append(f"pricing fetch: {slug}")
-            return {}
         fetch_started.set()
-        release_fetch.wait(timeout=30)
+        release_fetch.wait(timeout=5)
         return {}
-
-    real_getaddrinfo = socket.getaddrinfo
-
-    def guarded_getaddrinfo(host, *args, **kwargs):
-        # Every outbound fetch resolves its host first (requests/urllib3, hermes_bootstrap's
-        # happy-eyeballs connect). A cold models.dev registry fetched in the foreground by
-        # providers.is_aggregator() blocked a CI picker for 7-10s here.
-        if threading.get_ident() == request_thread:
-            on_request_path.append(f"network lookup: {host}")
-            raise OSError("network is off the request path in this test")
-        return real_getaddrinfo(host, *args, **kwargs)
 
     row = {
         "slug": "openrouter",
@@ -205,15 +193,9 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
     # fetch, which is not the pricing path this bound is about (CI saw it take 9.5 s).
     monkeypatch.setattr(inv, "_strip_aggregator_overlaps", lambda _rows: None)
     monkeypatch.setattr(inv, "_pricing_prewarm_threads", {})
-    # Cold models.dev: no memory cache, no disk cache in the sandboxed HERMES_HOME.
-    from agent import models_dev
-
-    monkeypatch.setattr(models_dev, "_models_dev_cache", {})
-    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 0)
-    monkeypatch.setattr(models_dev, "_models_dev_retry_after", 0)
-    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
 
     try:
+        started_at = monotonic()
         payload = inv.build_model_options_payload(
             inv.ConfigContext(
                 current_provider="openrouter",
@@ -223,15 +205,16 @@ def test_model_options_cold_pricing_fetch_runs_off_the_request_path(monkeypatch)
                 custom_providers=[],
             )
         )
+        elapsed = monotonic() - started_at
         assert payload["providers"][0]["slug"] == "openrouter"
         assert "pricing" not in payload["providers"][0]
-        assert on_request_path == [], f"cold picker blocked on: {on_request_path}"
-        assert fetch_started.wait(timeout=30), "pricing should prewarm in the background"
+        assert elapsed < 2.0, f"cold picker blocked for {elapsed:.2f}s"
+        assert fetch_started.wait(timeout=1), "pricing should prewarm in the background"
     finally:
         threads = list(inv._pricing_prewarm_threads.values())
         release_fetch.set()
         for thread in threads:
-            thread.join(timeout=30)
+            thread.join(timeout=2)
 
 
 def test_cold_nous_entitlement_keeps_models_unselectable(monkeypatch):

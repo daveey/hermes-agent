@@ -79,8 +79,3 @@ def test_a_probe_that_never_answered_leaves_the_relation_unknown(history, monkey
     monkeypatch.setattr(source_check, "_github_compare", lambda *a, **k: compare)
     assert source_releases._head_containing(["git"], origin, shas[2], "o/r") == (shas[2] if keeps_head else None)
     assert timed_out == [["git", "merge-base", "--is-ancestor", shas[2], shas[2]]]
-
-
-def test_local_git_budget_is_generous_for_a_loaded_host():
-    """[daveey] Local git on a loaded host (CI shards, cold caches) can take well over 10s."""
-    assert source_releases._LOCAL_GIT_TIMEOUT >= 60

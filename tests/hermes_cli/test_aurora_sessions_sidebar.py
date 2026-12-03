@@ -7,6 +7,7 @@ import pytest
 
 from hermes_cli import aurora_sessions
 from hermes_cli.web_routers import profiles as profiles_router
+from tui_gateway import server as gateway_server
 from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane, _sample_cp_session
 
 
@@ -180,7 +181,6 @@ def test_projects_tree_aurora_primary_stamps_automated_and_excludes_synthetic_so
 ):
     """Aurora-primary /api/profiles/projects/tree excludes synthetic sources by default
     and stamps ``automated`` per profile policy."""
-    from tui_gateway import server as gateway_server
 
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     default_home = tmp_path / ".hermes"
@@ -334,3 +334,73 @@ def test_web_router_sidebar_aurora_subagents_do_not_starve_limit_or_inflate_trun
     # None of default's 5 newer subagent rows (09:00..09:04) leaked or starved default's chats!
     assert ids == ["worker-sub", "def-desk-2", "def-desk-1"]
     assert payload["recents"]["profiles_truncated"] == {"default": False, "worker": False}
+
+
+def test_aurora_outcome_muted_stamps_and_endpoints_parity(fake_cp, monkeypatch, tmp_path):
+    """Sidebar, project tree, stamps, outcome, and mute routes preserve Aurora outcome and muted."""
+    import asyncio
+    from hermes_cli.web_models import SessionMute
+    from hermes_cli.web_routers import sessions as sessions_router
+
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    default_home = tmp_path / ".hermes"
+    default_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+    monkeypatch.setattr(gateway_server, "_annotate_tree_activity", lambda rows: rows)
+    (default_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+
+    done_outcome = {"status": {"kind": "done"}, "status_version": 4}
+    decision_outcome = {"status": {"kind": "decision"}, "status_version": 7}
+
+    row_done = _sample_cp_session("chat-done", profile_name="default", source="desktop")
+    row_done["cwd"] = None
+    row_done["outcome"] = done_outcome
+    row_done.setdefault("metadata", {})["outcome"] = done_outcome
+    row_done["muted"] = False
+    fake_cp.sessions["chat-done"] = row_done
+
+    row_dec = _sample_cp_session("chat-dec", profile_name="default", source="desktop")
+    row_dec["cwd"] = None
+    row_dec["outcome"] = decision_outcome
+    row_dec.setdefault("metadata", {})["outcome"] = decision_outcome
+    row_dec["muted"] = True
+    fake_cp.sessions["chat-dec"] = row_dec
+
+    monkeypatch.setattr(profiles_router, "_SIDEBAR_CACHE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(
+        profiles_router, "_profile_targets", lambda _label: [("default", default_home)],
+    )
+    _stub_profiles_annotations(monkeypatch)
+
+    sidebar = profiles_router.get_profiles_sessions_sidebar(recents_profile="all")
+    by_id = {r["id"]: r for r in sidebar["recents"]["sessions"]}
+    assert by_id["chat-done"]["outcome"] == done_outcome
+    assert by_id["chat-done"]["muted"] is False
+    assert by_id["chat-dec"]["outcome"] == decision_outcome
+    assert by_id["chat-dec"]["muted"] is True
+
+    tree = profiles_router.get_profiles_projects_tree(preview_limit=20)
+    tree_by_id = {
+        s["id"]: s for p in tree["projects"] for s in (p.get("previewSessions") or [])
+    }
+    assert tree_by_id["chat-done"]["outcome"] == done_outcome
+    assert tree_by_id["chat-done"]["muted"] is False
+    assert tree_by_id["chat-dec"]["outcome"] == decision_outcome
+    assert tree_by_id["chat-dec"]["muted"] is True
+
+    stamps = profiles_router.get_profiles_session_stamps(ids="chat-done,chat-dec", profile="default")
+    stamps_by_id = {r["id"]: r for r in stamps["sessions"]}
+    assert stamps_by_id["chat-done"]["outcome"] == done_outcome
+    assert stamps_by_id["chat-done"]["muted"] is False
+    assert stamps_by_id["chat-dec"]["outcome"] == decision_outcome
+    assert stamps_by_id["chat-dec"]["muted"] is True
+
+    out_resp = asyncio.run(sessions_router.get_session_outcome_endpoint("chat-done", profile="default"))
+    assert out_resp == {"session_id": "chat-done", "outcome": done_outcome}
+
+    mute_resp = asyncio.run(
+        sessions_router.mute_session_endpoint("chat-done", SessionMute(muted=True, profile="default"), None)
+    )
+    assert mute_resp["ok"] is True
+    assert mute_resp["muted"] is True
+    assert mute_resp["outcome"]["kind"] == "muted"

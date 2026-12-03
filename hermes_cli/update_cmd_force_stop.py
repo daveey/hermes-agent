@@ -12,7 +12,7 @@ the path that carries the privilege (``sudo -n``) a system unit needs. A bare ga
 force contract (``pause-for-update {"force": true}``) when it answers it, else the planned-stop
 marker + SIGTERM. Either way the gateway enters ``stop()`` at once: running turns are interrupted,
 tool and background processes killed (``process_registry.kill_all``) and background delegations
-interrupted as resumable (``async_delegation.interrupt_all``). Gateways are stopped concurrently,
+interrupted as resumable (``agent.subagents.background.interrupt_all``). Gateways are stopped concurrently,
 each against its own deadline measured from its own stop request.
 
 A gateway that had to be killed never ran that ``kill_all``: its background processes live in
@@ -60,10 +60,10 @@ def _checkpoint_homes(entry: dict) -> list[Path]:
 
 def _kill_scope(unit: str) -> None:
     """SIGKILL every process in a worker scope: what a timed-out ``systemctl stop`` left (a detached
-    child ignoring SIGTERM). Same user bus and client as ``process_registry._stop_systemd_unit``."""
+    child ignoring SIGTERM). Same user bus and client as ``systemd_scope._stop_systemd_unit``."""
     import subprocess
     from hermes_platform.resolver import locate_command
-    from tools.process_registry import systemd_user_bus_env
+    from gateway.systemd_scope import systemd_user_bus_env
     if not (found := locate_command("systemctl").command):
         return
     with suppress(OSError, subprocess.TimeoutExpired):
@@ -75,7 +75,8 @@ def _sweep_one(record: dict) -> tuple[bool, str | None]:
     """Stop one checkpointed process (its tree, then its scope): ``(stopped, leftover)``. *stopped*:
     it was ours and is gone; *leftover*: its scope that is still not stopped after SIGKILL.
     A PID whose start time does not match the recorded one was recycled and is never signalled."""
-    from tools.process_registry import ProcessRegistry, _stop_systemd_unit
+    from gateway.systemd_scope import _stop_systemd_unit
+    from terminal_backends.process_registry import ProcessRegistry
     pid, born = record.get("pid"), record.get("host_start_time")
     ours = isinstance(pid, int) and born is not None and ProcessRegistry._host_pid_is_ours(pid, born)
     if ours:
@@ -173,7 +174,7 @@ def _stop_one(token: dict, entry: dict, lock: threading.Lock) -> tuple[bool, str
     """Stop *entry* within its own deadline. ``None`` when it is gone (and, if supervised, its
     supervisor is stopped), else ``(unsettled, why)``: *unsettled* when its stop is still running."""
     from hermes_cli import update_pause_record as pause_record
-    from hermes_cli.update_cmd_posix_pause import _names, _stop_job, _stop_unit, _wait_gone
+    from hermes_cli.update_cmd_posix_pause import _names, _stop_at_once, _wait_gone
     work = _live_work(entry)
     homes = _checkpoint_homes(entry)
     with lock:  # the pause record is one file shared by every entry
@@ -182,13 +183,7 @@ def _stop_one(token: dict, entry: dict, lock: threading.Lock) -> tuple[bool, str
     if entry.get("kind"):
         def _supervisor_stop() -> None:
             try:
-                # The waiting stops (as _disarm uses): this thread stays alive until the supervisor's stop is
-                # done, which is what the kill and StopUnsettled checks below read. A failed launchd bootout
-                # that left a respawned gateway raises PauseRefused, reported as this entry's refusal.
-                if entry.get("kind") == "systemd":
-                    _stop_unit(entry)
-                else:
-                    _stop_job(entry)
+                _stop_at_once(entry)
             except Exception as exc:  # health: allow BLE001 -- reported as this entry's refusal below
                 failed.append(str(exc))
         supervisor = threading.Thread(target=_supervisor_stop, name=f"force-stop-{entry['pid']}", daemon=True)

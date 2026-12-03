@@ -8,7 +8,6 @@ import { getLatestSessionMessages, getSession } from '@/hermes'
 import { en } from '@/i18n/en'
 import { textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { clearAsleepOpen, markAsleepOpen } from '@/store/asleep-session'
 import { $compactingSessions, setSessionCompacting } from '@/store/compaction'
 import { $composerAttachments, $composerDraft, type ComposerAttachment, setComposerDraft } from '@/store/composer'
 import { $queuedPromptsBySession, getQueuedPrompts } from '@/store/composer-queue'
@@ -51,8 +50,6 @@ beforeEach(() => {
 })
 
 vi.mock('@/hermes', () => ({
-  getApiRequestConnection: () => null,
-  getApiRequestProfile: () => null,
   getLatestSessionMessages: vi.fn(async () => ({ messages: [], session_id: 'session' })),
   getProfiles: vi.fn(async () => ({ profiles: [] })),
   getSession: vi.fn(),
@@ -194,6 +191,32 @@ describe('durable submit acknowledgement', () => {
       expect.any(Number)
     )
   })
+
+  it('a legacy backend refusing submission_id as version skew (4000) gets one identityless retry', async () => {
+    // `hermes serve` validates params against a strict contract: an unknown key is refused
+    // as 4000 before any handler ran (surfaced by the remote-topology E2E as "Session unavailable").
+    const submits: Array<Record<string, unknown>> = []
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method !== 'prompt.submit') {return {} as never}
+      submits.push(params!)
+
+      if ('submission_id' in params!) {
+        throw Object.assign(new Error('invalid params for prompt.submit: submission_id: Extra inputs are not permitted — the client and the Hermes backend are out of sync (different versions)'), { code: 4000 })
+      }
+
+      return { status: 'streaming' } as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness onReady={h => (handle = h)} rawAdmissionReceipts refreshSessions={async () => undefined} requestGateway={requestGateway} />
+    )
+    expect(await handle!.submitText('hi remote')).toBe(true)
+    expect(submits).toHaveLength(2)
+    expect(submits[1]).not.toHaveProperty('submission_id')
+    expect(submits[1]).toMatchObject({ text: 'hi remote' })
+  })
 })
 
 describe('submit timeout admission fences', () => {
@@ -253,9 +276,7 @@ describe('submit timeout admission fences', () => {
     const shown = $notifications.get().map(n => n.message)
     // The restored draft keeps its identity; pressing Enter again after the notice sends it.
     expect(await handle!.submitText('hello there', { submission_id: 'legacy-lost' })).toBe(true)
-    // One request, not a refused identified one plus the resend: this backend's refusal is remembered.
-    expect(submits).toHaveLength(3)
-    expect(submits[2]).not.toHaveProperty('submission_id')
+    expect(submits).toHaveLength(4)
     expect(shown).toContain(en.promptNotices.legacySendUnconfirmed)
   })
 
@@ -506,7 +527,7 @@ describe('usePromptActions /stop', () => {
     await handle!.submitText('/stop', { sessionId: 'rt-target-session' })
 
     expect(calls).toEqual([
-      { method: 'session.interrupt', params: { origin: 'slash', session_id: 'rt-target-session' } },
+      { method: 'session.interrupt', params: { session_id: 'rt-target-session' } },
       { method: 'process.stop', params: { session_id: 'rt-target-session' } }
     ])
     expect(requestGateway).not.toHaveBeenCalledWith('slash.exec', expect.anything())
@@ -533,7 +554,7 @@ describe('usePromptActions /stop', () => {
 
     await handle!.submitText('/stop')
 
-    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { origin: 'slash', session_id: RUNTIME_SESSION_ID })
+    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { session_id: RUNTIME_SESSION_ID })
     expect(requestGateway).toHaveBeenCalledWith('process.stop', { session_id: RUNTIME_SESSION_ID })
   })
 })
@@ -602,7 +623,7 @@ describe('usePromptActions slash session targeting', () => {
 
   it('runs /goal status against the ROUTED stored session instead of minting a new one', async () => {
     // Teknium's report: start a goal in the desktop app, then `/goal status`
-    // says there is no goal. `/goal` state lives per-session in SessionDB
+    // says there is no goal. `/goal` state lives per-session in the store's state_meta
     // (`goal:<session_id>`), and slash.ts used to resolve its target with a
     // bare `hint || activeRef || createSession()`. With the runtime binding
     // momentarily absent (profile swap / reconnect / orphan-reap / timeout) it
@@ -1585,7 +1606,7 @@ describe('usePromptActions slash.exec dispatch payloads', () => {
     expect(calls[1]?.params).toEqual({
       session_id: RUNTIME_SESSION_ID,
       submission_id: expect.any(String),
-      text: 'write the implementation plan', latency_trace: { trace_id: expect.stringMatching(/^[0-9a-f]{32}$/), root_span_id: expect.stringMatching(/^[0-9a-f]{16}$/) }
+      text: 'write the implementation plan'
     })
 
     const renderedText = states
@@ -2284,7 +2305,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
     expect(await handle!.submitText('continue remotely')).toBe(true)
     expect(ambientRequest).toHaveBeenCalledWith(
       'prompt.submit',
-      { submission_id: expect.any(String), session_id: 'runtime-remote', text: 'continue remotely', latency_trace: expect.any(Object) },
+      { submission_id: expect.any(String), session_id: 'runtime-remote', text: 'continue remotely' },
       1_800_000
     )
     expect(requestGatewayForAgent).not.toHaveBeenCalled()
@@ -2316,7 +2337,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'hello after a stop', latency_trace: expect.any(Object)
+        text: 'hello after a stop'
       },
       1_800_000
     )
@@ -2393,7 +2414,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'stop! rude interruption', latency_trace: expect.any(Object),
+        text: 'stop! rude interruption',
         interrupted: true
       },
       1_800_000
@@ -2405,7 +2426,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: RUNTIME_SESSION_ID,
         submission_id: expect.any(String),
-        text: 'follow-up without a barge', latency_trace: expect.any(Object)
+        text: 'follow-up without a barge'
       },
       1_800_000
     )
@@ -2709,7 +2730,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
       {
         session_id: 'rt-tab',
         submission_id: expect.any(String),
-        text: 'kickoff for the tab', latency_trace: expect.any(Object)
+        text: 'kickoff for the tab'
       },
       1_800_000
     )
@@ -3252,7 +3273,7 @@ describe('usePromptActions restoreToMessage', () => {
 
     await handle!.restoreToMessage('u1')
 
-    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { origin: 'rewind', session_id: RUNTIME_SESSION_ID })
+    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { session_id: RUNTIME_SESSION_ID })
     expect(submitAttempts).toBe(2)
     expect(requestGateway).toHaveBeenCalledWith(
       'prompt.submit',
@@ -3445,7 +3466,7 @@ describe('usePromptActions file attachment sync', () => {
     expect(calls[1]?.params).toEqual({
       session_id: RUNTIME_SESSION_ID,
       submission_id: expect.any(String),
-      text: '@file:.hermes/desktop-attachments/report.txt\n\nconvert this to epub', latency_trace: expect.any(Object)
+      text: '@file:.hermes/desktop-attachments/report.txt\n\nconvert this to epub'
     })
   })
 
@@ -3502,7 +3523,7 @@ describe('usePromptActions file attachment sync', () => {
       params: {
         submission_id: expect.any(String),
         session_id: RUNTIME_SESSION_ID,
-        text: '@file:.hermes/desktop-attachments/report.txt\n\nsummarize', latency_trace: expect.any(Object)
+        text: '@file:.hermes/desktop-attachments/report.txt\n\nsummarize'
       }
     })
   })
@@ -3844,7 +3865,7 @@ describe('usePromptActions file attachment sync', () => {
       params: {
         submission_id: expect.any(String),
         session_id: RUNTIME_SESSION_ID,
-        text: '@file:data/report.txt\n\nsummarize', latency_trace: expect.any(Object)
+        text: '@file:data/report.txt\n\nsummarize'
       }
     })
   })
@@ -4342,7 +4363,7 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
     expect(calls).toEqual([
       {
         method: 'prompt.submit',
-        params: { submission_id: expect.any(String), session_id: NEW_RUNTIME_ID, text: 'first message of a new chat', latency_trace: expect.any(Object) }
+        params: { submission_id: expect.any(String), session_id: NEW_RUNTIME_ID, text: 'first message of a new chat' }
       }
     ])
   })
@@ -4401,7 +4422,7 @@ describe('usePromptActions new-chat first-send delivery (#63078)', () => {
       {
         session_id: NEW_RUNTIME_ID,
         submission_id: expect.any(String),
-        text: 'hello', latency_trace: expect.any(Object)
+        text: 'hello'
       },
       1_800_000
     )
@@ -4699,7 +4720,7 @@ describe('usePromptActions busy-gateway churn tolerance (#64327)', () => {
         params: {
           submission_id: expect.any(String),
           session_id: RESUMED_RUNTIME_ID,
-          text: 'deliver despite lagging local publication', latency_trace: expect.any(Object)
+          text: 'deliver despite lagging local publication'
         }
       }
     ])
@@ -5875,66 +5896,5 @@ describe('usePromptActions cron run write gate (#88443)', () => {
       expect.objectContaining({ text: 'still running' }),
       1_800_000
     )
-  })
-})
-
-describe('[daveey] send into a chat opened read-only from an asleep gateway', () => {
-  const storedId = 'asleep-chat'
-
-  afterEach(() => {
-    cleanup()
-    $notifications.set([])
-    clearAsleepOpen()
-  })
-
-  it('refuses the send with the asleep notice and never dials the gateway', async () => {
-    markAsleepOpen(
-      sessionInfo({
-        connection_id: 'mac-mini',
-        id: storedId,
-        offline_cached: true,
-        offline_gateway: 'mini',
-        offline_synced_at: Date.now() / 1000 - 600,
-        profile: 'default'
-      })
-    )
-
-    const requestGateway = vi.fn(async () => ({}) as never)
-    let handle: HarnessHandle | null = null
-    await actRender(
-      <Harness
-        onReady={h => (handle = h)}
-        refreshSessions={async () => undefined}
-        requestGateway={requestGateway as never}
-        storedSessionId={storedId}
-      />
-    )
-
-    expect(await handle!.submitText('hello sleepy mini')).toBe(false)
-    expect(requestGateway).not.toHaveBeenCalled()
-    expect(requestGatewayForAgent).not.toHaveBeenCalled()
-
-    const note = $notifications.get().at(-1)
-    expect(note?.kind).toBe('warning')
-    expect(note?.message).toContain('mini is asleep')
-    expect(note?.message).toContain('synced 10m ago')
-  })
-
-  it('sends normally once the open is no longer an asleep one', async () => {
-    markAsleepOpen(sessionInfo({ connection_id: 'mac-mini', id: 'some-other-chat', offline_cached: true }))
-
-    const requestGateway = vi.fn(async () => ({}) as never)
-    let handle: HarnessHandle | null = null
-    await actRender(
-      <Harness
-        onReady={h => (handle = h)}
-        refreshSessions={async () => undefined}
-        requestGateway={requestGateway as never}
-        storedSessionId={storedId}
-      />
-    )
-
-    await handle!.submitText('hello')
-    expect($notifications.get().some(note => String(note.message).includes('asleep'))).toBe(false)
   })
 })

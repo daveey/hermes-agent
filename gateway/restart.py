@@ -39,12 +39,6 @@ EXTERNAL_GATEWAY_SUPERVISOR_ENV = "HERMES_GATEWAY_EXTERNAL_SUPERVISOR"
 # Forwarded by the stderr-timestamp launchd wrapper (hermes_cli/stderr_timestamp.py) to the gateway
 # grandchild, which sees ``XPC_SERVICE_NAME=0``. Read only via :func:`launchd_job_label`.
 LAUNCHD_LABEL_ENV = "HERMES_LAUNCHD_LABEL"
-# [daveey] Live ExitTimeOut the unsandboxed hermes-gateway-launcher read with ``launchctl print`` for this job
-# (gateway-64b702b67e): a gateway under sandbox-exec cannot exec launchctl itself.
-LAUNCHD_EXIT_TIMEOUT_ENV = "HERMES_LAUNCHD_EXIT_TIMEOUT_S"
-# launchd's app-coalition service names (``application.<bundle>.<n>``) leak into IDE integrated terminals;
-# they never name a gateway job.
-LAUNCHD_APP_COALITION_PREFIX = "application."
 
 DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT = float(DEFAULT_CONFIG["agent"]["restart_drain_timeout"])
 DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT = float(DEFAULT_CONFIG["gateway"]["signal_interrupt_grace_timeout"])
@@ -80,8 +74,8 @@ SYSTEMD_TIMEOUT_STOP_SEC_FLOOR = 60.0
 LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S = 60
 LAUNCHD_STOP_CLEANUP_RESERVE_S = 10.0
 # How far before launchd's SIGKILL the thread watchdog must fire so its
-# faulthandler dump + os._exit actually land (the dump is sub-second; the
-# margin covers a slow disk).
+# stack dump + os._exit actually land. The dump is normally sub-second; the
+# margin covers a slow disk, not a stderr pipe nobody reads (that blocks it).
 LAUNCHD_WATCHDOG_DUMP_MARGIN_S = 2.0
 
 _LAUNCHD_EXIT_TIMEOUT_RE = re.compile(r"^\s*exit timeout\s*=\s*(\d+)\s*$", re.MULTILINE)
@@ -96,27 +90,21 @@ def parse_launchd_exit_timeout(print_output: object) -> float | None:
 
 
 def launchd_job_label(environ: Mapping[str, str] | None = None) -> str | None:
-    """This process's launchd job label in *environ*, or ``None`` (no darwin gate).
+    """The ``ai.hermes.*`` launchd job label in *environ*, or ``None`` (no darwin gate).
 
-    launchd stamps ``XPC_SERVICE_NAME`` only on the job process it spawns, so a gateway below a
-    wrapper reads ``XPC_SERVICE_NAME=0`` and finds its job only in ``HERMES_LAUNCHD_LABEL`` (set in
-    the plist's ``EnvironmentVariables`` or re-exported by the stderr-timestamp wrapper).
-    ``XPC_SERVICE_NAME`` counts only with the ``ai.hermes`` prefix: launchd also exports
-    app-coalition names (``application.<bundle>…``) there into IDE integrated terminals, and those
-    are not our job. [daveey] An explicit ``HERMES_LAUNCHD_LABEL`` is an operator assertion and
-    counts whatever its prefix (hand-written plists such as ``com.daveey.babybear.*`` name their own
-    job there, gateway-64b702b67e), except an app-coalition name, which is never a job identity in
-    either variable. ONE seam for every reader of launchd identity (drain cap, restart route,
-    control-socket supervisor declaration).
+    launchd stamps ``XPC_SERVICE_NAME`` only on the job process it spawns. The generated plist
+    runs the stderr-timestamp wrapper there, so the gateway grandchild reads ``XPC_SERVICE_NAME=0``
+    and finds its label only in the wrapper's re-export, ``HERMES_LAUNCHD_LABEL``. Both go through
+    the same ``ai.hermes`` predicate: app-coalition labels (``application.<bundle>…``, exported
+    into IDE integrated terminals) are not our job. ONE seam for every reader of launchd identity
+    (drain cap, restart route, control-socket supervisor declaration).
     """
     env = os.environ if environ is None else environ
-    xpc = str(env.get("XPC_SERVICE_NAME", "") or "").strip()
-    if xpc.startswith("ai.hermes"):
-        return xpc
-    explicit = str(env.get(LAUNCHD_LABEL_ENV, "") or "").strip()
-    if not explicit or explicit == "0" or explicit.startswith(LAUNCHD_APP_COALITION_PREFIX):
-        return None
-    return explicit
+    for var in ("XPC_SERVICE_NAME", LAUNCHD_LABEL_ENV):
+        label = str(env.get(var, "") or "").strip()
+        if label.startswith("ai.hermes"):
+            return label
+    return None
 
 
 def launchd_service_label(environ: Mapping[str, str] | None = None, *, platform: str = sys.platform) -> str | None:
@@ -146,53 +134,10 @@ def read_launchd_exit_timeout_s(
     is not launchd-owned (non-darwin, or no ``ai.hermes`` job label — see :func:`launchd_job_label`), ``launchctl`` is missing
     or fails, or the print output carries no ``exit timeout`` line. Callers
     must treat ``None`` as fail-open: the configured drain stands unchanged.
-    [daveey] When the probe fails for a known job, the launcher's ``HERMES_LAUNCHD_EXIT_TIMEOUT_S`` is used
-    (see :func:`read_launchd_exit_timeout_with_source`).
-    """
-    return read_launchd_exit_timeout_with_source(label, environ=environ, uid=uid, run=run, platform=platform)[0]
-
-
-def launcher_exit_timeout_s(environ: Mapping[str, str] | None = None) -> float | None:
-    """[daveey] ``HERMES_LAUNCHD_EXIT_TIMEOUT_S`` as a positive integer number of seconds, else ``None``."""
-    env = os.environ if environ is None else environ
-    raw = str(env.get(LAUNCHD_EXIT_TIMEOUT_ENV, "") or "").strip()
-    if not raw.isdigit() or int(raw) <= 0:
-        return None
-    return float(int(raw))
-
-
-def read_launchd_exit_timeout_with_source(
-    label: str | None = None,
-    *,
-    environ: Mapping[str, str] | None = None,
-    uid: int | None = None,
-    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-    platform: str = sys.platform,
-) -> tuple[float | None, str | None]:
-    """``(exit_timeout_s, source)`` with ``source`` ``"launchctl"``, ``"launcher"`` or ``None``.
-
-    [daveey] A gateway under ``sandbox-exec`` is denied ``launchctl`` (deliberate escape guard on the mini's
-    ``com.daveey.babybear.hermes-*`` jobs), so its own probe always fails. The unsandboxed
-    ``hermes-gateway-launcher`` probes once and exports ``HERMES_LAUNCHD_EXIT_TIMEOUT_S``; that value is used
-    only when this process's probe fails or finds no ``exit timeout`` line AND a job label is known
-    (gateway-64b702b67e). A working live probe always wins.
     """
     label = label or launchd_service_label(environ, platform=platform)
     if not label:
-        return None, None
-    live = _probe_launchd_exit_timeout(label, uid=uid, run=run)
-    if live is not None:
-        return live, "launchctl"
-    fallback = launcher_exit_timeout_s(environ)
-    return (fallback, "launcher") if fallback is not None else (None, None)
-
-
-def _probe_launchd_exit_timeout(
-    label: str,
-    *,
-    uid: int | None,
-    run: Callable[..., subprocess.CompletedProcess[str]],
-) -> float | None:
+        return None
     if uid is None:
         getuid = getattr(os, "getuid", None)  # absent on Windows; label is None there anyway
         if getuid is None:
@@ -250,44 +195,10 @@ def effective_stop_drain_timeout(runner: object) -> float:
     getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl``
     from bare doubles that are not ``GatewayRunner`` instances.
     """
-    if getattr(runner, "_stop_kanban_leash_s", None) is not None:
-        return 0.0  # the update's Kanban grace was already spent in the after-turn wait
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
     return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
-
-
-def checkpoint_cron_grace_spent(runner: object) -> bool:
-    """Do not restore the cron floor after an instant checkpoint spent its grace.
-
-    The stop-entry snapshot already required a live intent and only cuttable work.
-    Re-read the intent to preserve withdrawal, ordinary updates and Mac policy;
-    this narrows an accepted stop, never authorizes a checkpoint or tree mutation.
-    """
-    import json
-
-    if getattr(runner, "_stop_kanban_leash_s", None) is None:
-        return False
-    path = getattr(runner, "_restart_update_intent", None)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig")) if path is not None else None
-        return (isinstance(data, dict) and data.get("kind") == "unfenced"
-                and data.get("checkpoint") is True and data.get("cron_cut") is True)
-    except (OSError, ValueError, TypeError):
-        return False
-
-
-def stop_cron_drain_budget(runner: object, timeout: float, cron_timeout: float, elapsed: float, *, api: int) -> float:
-    """The real stop-phase budget, including its already-spent checkpoint grace."""
-    from gateway.shutdown_watchdog import resolve_shutdown_watchdog_delay
-
-    if not api and checkpoint_cron_grace_spent(runner):
-        return timeout
-    # Under launchd the real leash is its exit timeout. ``timeout`` is already
-    # launchd-capped: use the same leash as the watchdog, including dump margin.
-    leash = effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(timeout))
-    return resolve_cron_drain_budget(timeout, cron_timeout, watchdog_delay=leash, elapsed=elapsed)
 
 
 def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> float:
@@ -302,9 +213,6 @@ def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> floa
     duck-typing / fail-open rules as :func:`effective_stop_drain_timeout`.
     """
     leash = _seconds(watchdog_delay)
-    fixed = getattr(runner, "_stop_kanban_leash_s", None)
-    if fixed is not None:
-        leash = min(leash, _seconds(fixed))  # stop-relative: callers subtract ctx.elapsed()
     if not getattr(runner, "_stop_requested_by_signal", False):
         return leash
     return resolve_launchd_capped_drain(
@@ -329,6 +237,21 @@ def is_global_startup_conflict(error_code: str | None) -> bool:
     """
     code = (error_code or "").strip().lower()
     return bool(code) and (code == "lock_conflict" or code.endswith("_lock"))
+
+
+def is_foreign_startup_conflict(adapter: object) -> bool:
+    """True when an adapter's current fatal is a global startup conflict that is NOT stamped as a
+    lock held on this home: the ownership conflict that exits 78 at startup or parks a secondary
+    (#83183). Unknown provenance (no stamp) counts as foreign.
+
+    A ``{scope}_lock`` held on this process's launch home is excluded (#131875). A supervised
+    restart (launchd ``kickstart -k``, systemd, s6) can start the replacement while the old
+    gateway still drains and holds the platform lock, and exit 78 there means no gateway runs at
+    all. The adapter keeps its retry and the reconnect watcher takes the lock once it is
+    released. ``_acquire_platform_lock`` stamps the exact fatal code it set, so a later,
+    different fatal never inherits an old stamp."""
+    code = getattr(adapter, "fatal_error_code", None)
+    return is_global_startup_conflict(code) and code != getattr(adapter, "_platform_lock_own_home_code", None)
 
 
 def is_gateway_supervisor_process(environ: Mapping[str, str] | None = None) -> bool:

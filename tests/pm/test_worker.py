@@ -445,22 +445,6 @@ def _patch_worker_apply(client, monkeypatch, isolated_python, body):
     monkeypatch.setattr(client, "runtime_command", lambda path, **kwargs: [str(isolated_python), "-I", "-B", "-c", script])
 
 
-def test_permission_error_survives_worker_with_denied_path(client, tmp_path, monkeypatch, isolated_python):
-    import errno
-    from pm.environments import install_state_dir, install_state_permission_message
-
-    repo = _current_environment(tmp_path, monkeypatch, [])
-    denied = install_state_dir(repo) / "pm-runtime" / ".prepare.lock"
-    (repo / "uv.lock").write_text("version = 2\n")
-    _patch_worker_apply(client, monkeypatch, isolated_python,
-                        f"raise PermissionError({errno.EACCES}, 'Permission denied', {str(denied)!r})")
-    with pytest.raises(PermissionError) as caught:
-        client.sync_venv([], explicit=True, plugins=Members([]))
-    assert caught.value.errno == errno.EACCES
-    assert caught.value.filename == str(denied)
-    assert install_state_permission_message(repo, caught.value) is not None
-
-
 def test_resolution_conflict_survives_worker_and_receipt(client, tmp_path, monkeypatch, isolated_python, capfd):
     from pm import receipt
     from pm.workspace import ResolutionConflict
@@ -514,17 +498,8 @@ def test_invalid_arguments_keep_the_engine_exception_type(client):
         client.ensure("no-such-package", explicit=True)
 
 
-@pytest.mark.parametrize("exits_before_request", [False, True], ids=["natural", "exits-before-request"])
-def test_worker_death_reports_transport_failure(client, monkeypatch, isolated_python, exits_before_request):
+def test_worker_death_reports_transport_failure(client, monkeypatch, isolated_python):
     monkeypatch.setattr(client, "runtime_command", lambda path, **kwargs: [str(isolated_python), "-I", "-c", "import os; os._exit(7)"])
-    if exits_before_request:
-        # A starved caller can reach its first write after the worker is gone (EPIPE).
-        class ExitedFirst(subprocess.Popen):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.wait(timeout=120)
-
-        monkeypatch.setattr(subprocess, "Popen", ExitedFirst)
     with pytest.raises(InstallError, match="worker.*result"):
         client.ensure("node", explicit=True)
 
@@ -557,7 +532,6 @@ def test_foreign_checkout_sync_uses_its_own_pm_generation(client, tmp_path, monk
 def test_cold_manager_build_does_not_bootstrap_a_worker(client, tmp_path, monkeypatch, locked_wheelhouse):
     import pm
 
-    monkeypatch.setenv("HERMES_PM_ACCOUNT_SEED", "0")
     wheels, _ = locked_wheelhouse
 
     uv = shutil.which("uv")
@@ -632,3 +606,49 @@ def test_unknown_worker_operation_is_not_dispatched(client, monkeypatch, tmp_pat
         assert response["error"]["type"] == "KeyError", response
         assert operation in response["error"]["message"]
     assert not paths.facts_path().exists()
+
+
+def test_one_worker_replaces_a_dead_worker_and_a_concurrent_request_gets_its_own(client, tmp_path, monkeypatch,
+                                                                                isolated_python):
+    """Inside ``one_worker()`` requests share a worker; one that dies mid-request is replaced for the next, and a
+    request made while the shared worker is busy (another thread in the same block) runs in a worker of its own."""
+    import contextvars
+    import threading
+    import time
+    from tests.pm._fixtures import worker_toolchain
+
+    worker_toolchain(client, monkeypatch, isolated_python,
+        "import os, time\nfrom pm import build_operations\n"
+        "def probe(cache, ci=False):\n"
+        "    if cache.endswith('die'):\n        os._exit(3)\n"
+        "    if cache.endswith('hold'):\n"
+        "        open(cache + '.started', 'w').close()\n"
+        "        while not os.path.exists(cache + '.go'):\n            time.sleep(0.01)\n"
+        "    return os.getpid()\n"
+        "build_operations.prune_cache = probe\n")
+    monkeypatch.setattr(client, "is_runtime", lambda: False)
+
+    def worker_pid(name):
+        return client._python_operation("prune_cache", {"cache": tmp_path / name})
+
+    with client.one_worker():
+        first = worker_pid("a")
+        assert worker_pid("b") == first, "a second request started a new worker"
+        with pytest.raises(InstallError, match="without a result"):
+            worker_pid("die")
+        replacement = worker_pid("c")
+        assert replacement != first
+
+        held: list = []
+        busy = threading.Thread(target=contextvars.copy_context().run, args=(lambda: held.append(worker_pid("hold")),))
+        busy.start()
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "hold.started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "hold.started").exists(), "the held request never reached the shared worker"
+        concurrent = worker_pid("d")
+        (tmp_path / "hold.go").touch()
+        busy.join(timeout=30)
+
+    assert held == [replacement], "the held request did not run in the shared worker"
+    assert concurrent not in (first, replacement), "a request ran in a worker busy with another"

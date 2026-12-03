@@ -79,13 +79,14 @@ def discover_owner(home: Path):
 async def connect_owner(home: Path, endpoint, *, scope=None, max_size: int | None = None):
     """A ``GatewayClient`` on ``endpoint``, the ready gateway serving ``home``; ``scope``: the
     ticket's profile scope (``"host"``: the one native Desktop holds); ``max_size``: the largest
-    answer frame accepted. [daveey] Uncapped by default: the relay's ``session.resume`` answer carries
-    the chat's whole history (1.2-1.75 MB on long hub chats), and websockets' 1 MiB default closed the
-    socket (1009), so every Desktop send to that busy chat was refused. The owner is this host's own
-    loopback gateway."""
+    answer frame accepted (the client path's bound: a forwarded prompt's answer carries the
+    session's whole resume snapshot, which passes websockets' 1 MiB default on a long chat)."""
+    from hermes_cli import gateway_client
     from hermes_cli.gateway_client import GATEWAY_WS_PROTOCOL, GatewayClient, _session_ticket, gateway_ws_target
     from websockets.asyncio.client import connect
 
+    if max_size is None:
+        max_size = gateway_client.DEFAULT_MAX_FRAME_BYTES
     ticket = await asyncio.to_thread(_session_ticket, home, endpoint, scope=scope)
     url, protocols = gateway_ws_target(endpoint, ticket)
     # Loopback owner dial: never through HTTP(S)_PROXY (websockets>=14 honours it by default).
@@ -100,11 +101,6 @@ def forwardable(refusal: Any, session: dict, text: Any, params: dict) -> bool:
     """Whether a ledger refusal of this ``prompt.submit`` can go to the owner instead."""
     if getattr(refusal, "ledger_status", None) not in FORWARDABLE_LEDGER_STATES:
         return False
-    return prompt_forwardable(session, text, params)
-
-
-def prompt_forwardable(session: dict, text: Any, params: dict) -> bool:
-    """Whether this ``prompt.submit`` can join an owner's FIFO at all: plain text, no staged image, no rewind."""
     return (isinstance(text, str) and bool(text.strip()) and not session.get("attached_images")
             and not any(params.get(key) is not None for key in (
                 "truncate_before_user_ordinal", "truncate_before_row_id", "truncate_before_message_id")))
@@ -145,9 +141,8 @@ class _Relay:
 
     async def _run(self) -> None:
         async with connect_owner(self.home, self.endpoint) as client:
-            # This relay consumes only admission events, never the attached transcript.
-            # Loading a long lineage here can exhaust the receipt deadline before submit,
-            # returning OwnerUnconfirmed even though the relay later queues the prompt.
+            # History is not used: only session_id. A stored transcript past the frame cap
+            # (8 MiB) closed the socket before prompt.submit (#145215, kvnloo).
             attached = await client.rpc("session.resume", session_id=self.key, omit_messages=True)
             target = str(attached.get("session_id") or self.key)
             receipt = await self._submit(client, target)
@@ -157,12 +152,7 @@ class _Relay:
                 self.admitted.set_result(receipt)
                 return
             admission_id = receipt.get("admission_id")
-            if receipt.get("status") not in ("queued", "started", "terminal"):
-                if isinstance(admission_id, str):  # a named admission is a durable row there: a resend doubles it
-                    raise OwnerUnconfirmed(f"the gateway recorded it (admission {admission_id}) but did not "
-                                           f"confirm it queued (status {receipt.get('status')!r})")
-                raise OwnerUnavailable("the gateway did not admit it")
-            if not isinstance(admission_id, str):
+            if not isinstance(admission_id, str) or receipt.get("status") not in ("queued", "started", "terminal"):
                 raise OwnerUnavailable("the gateway did not admit it")
             self.admitted.set_result(receipt)
             logger.info("forwarded Desktop prompt for %s to the owner FIFO: admission=%s",
@@ -248,21 +238,18 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict) -> Any:
     return asyncio.run(call())
 
 
-def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None,
-                   endpoint=None) -> dict:
-    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt. ``endpoint``: the owner the
-    caller already discovered (and proved, e.g. ``gateway_background_holder``), dialled instead of a new lookup.
+def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None) -> dict:
+    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
     client's refusal) when the owner did not take it, and ``OwnerUnconfirmed`` when the prompt may
-    be queued there: the receipt timed out, named an admission in no confirmed state, or the owner was lost
-    or failed after the request was sent."""
+    be queued there: the receipt timed out, or the owner was lost or failed after the request was sent."""
     from tui_gateway import server
     key = str(session.get("session_key") or "")
     if not key:
         raise OwnerUnavailable("the chat has no stored session yet")
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
-    relay = _Relay(sid, session, key, home, endpoint or discover_owner(home), text, emit or server._emit)
+    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit)
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:

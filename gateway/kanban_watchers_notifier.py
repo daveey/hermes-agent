@@ -10,8 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import sqlite3
-import time
 from functools import partial
 from pathlib import Path
 import weakref
@@ -19,11 +17,8 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
-from gateway.kanban_watchers_common import _to_thread_process_service, logger
-from gateway.kanban_notification_schedule import PassReport
-from hermes_cli import loop_accounting as _la
+from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
-from hermes_cli.kanban_block_notice import coalesce_superseded_blocks
 
 
 def _kbc():
@@ -49,27 +44,15 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-# ``quota_episode_notice`` (third consecutive quota requeue) is a passive notice: it never wakes the origin,
-# whose own turn would land on the same exhausted provider. ``worker_repin_notice`` (no pool worker can run the
-# card; hermes_cli.kanban_repin_notice) is passive too: it tells the creator the repin command, never runs it.
-# ``dependency_parent_unclaimed`` (hermes_cli.kanban_parent_unclaimed) wakes the waiting chat: it must act on the
-# parent that cannot start (bump, re-place, do it here), not answer "ready but not started" when asked. [daveey]
-# ``chat_wait_unclaimed`` (hermes_cli.kanban_chat_wait) does the same for a card the chat waits on directly.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "quota_episode_notice", "worker_repin_notice", "dependency_parent_unclaimed", "chat_wait_unclaimed", "request_withdrawn", "resolved_check_broken", "resolved_check_lost")
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
-_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected", "dependency_parent_unclaimed", "chat_wait_unclaimed", "request_withdrawn", "failure_finalized", "resolved_check_broken", "resolved_check_lost")
-TERMINAL_KINDS = (*TERMINAL_KINDS, "failure_finalized", "spend_budget_decision_ready", "park_progress_notice")
-_WAKE_KINDS = (*_WAKE_KINDS, "park_progress_notice")
-_WAKE_KINDS = (*_WAKE_KINDS, "spend_budget_decision_ready")
-# ``decision_requested`` (hermes_cli.kanban_decision_ask): a card parked on its orchestrator's answer.
-TERMINAL_KINDS = (*TERMINAL_KINDS, "parent_held", "decision_requested", "wake_probe_unproven_notice")
-_WAKE_KINDS = (*_WAKE_KINDS, "parent_held", "decision_requested")
+_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
 
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
-    if ev.kind in {"failure_finalized", "crashed", "timed_out", "gave_up", "quota_episode_notice"}:
+    if ev.kind in {"crashed", "timed_out", "gave_up"}:
         return True
     if ev.kind in {"blocked", "block_loop_detected"}:
         return (ev.payload or {}).get("kind") != "needs_input"
@@ -269,7 +252,6 @@ class _Collector:
         self.gc_due = gc_due
         self.gc_retention_days = gc_retention_days
         self.deliveries: list[dict] = []
-        self.report = PassReport()
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
         self.profile_adapters = getattr(runner, "_profile_adapters", {})
         self.notifier_profiles = {notifier_profile}
@@ -285,16 +267,9 @@ class _Collector:
         # and again at delivery, rewinding if the route or adapter changed.
         self.active_platforms = _platform_names(runner.adapters).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
-        # Legacy Desktop ``tui`` rows of chats this gateway's LOCAL route now owns (gateway/kanban_tui_owner.py):
-        # only the ones the legacy backend must refuse are claimed; the rest stay with it. [daveey]
-        from gateway.kanban_tui_owner import TUI
-        self.claim_platforms = (self.active_platforms | {TUI}
-                                if "local" in _platform_names(runner.adapters) else self.active_platforms)
-        self.serving_key = _serving_key(runner, self)
 
     def collect(self) -> list[dict]:
         if not self.active_platforms:
-            self.report.retry()
             logger.debug("kanban notifier: no connected adapters; skipping tick")
             return self.deliveries
         # Poll each resolved DB path once: several slugs can map to one DB when
@@ -304,50 +279,34 @@ class _Collector:
         kb = self.kb
         with _pin_first():
             seen_db_paths: set[str] = set()
-            for board_meta in self._boards():
+            for board_meta in _list_boards(kb):
                 slug = board_meta.get("slug") or kb.DEFAULT_BOARD
                 db_path = board_meta.get("db_path")
                 try:
                     resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(kb.kanban_db_path(slug).resolve())
                 except Exception:
-                    self.report.retry()
                     resolved_db_path = f"slug:{slug}"
                 if resolved_db_path in seen_db_paths:
                     logger.debug("kanban notifier: skipping duplicate board slug %s for DB %s", slug, resolved_db_path)
                     continue
                 seen_db_paths.add(resolved_db_path)
-                with _la.pass_(f"notifier.collect_board/{slug}") as acct:  # rows = deliveries claimed [daveey]
-                    before = len(self.deliveries)
-                    if self.collect_board(slug) is _SKIPPED:
-                        acct.skip()
-                    acct.rows(len(self.deliveries) - before)
+                self.collect_board(slug)
         return self.deliveries
 
-    def _boards(self) -> list:
-        """Default-board fallback preserves delivery, not a complete census."""
+    def _board_has_subs(self, slug: str) -> bool:
+        """Cheap read-only probe before the writable connect() (schema init, WAL
+        sidecars, checkpoints); a probe failure falls back to the writable open."""
         try:
-            return self.kb.list_boards(include_archived=False)
-        except Exception:  # health: allow BLE001 -- same fallback, with an explicit retry obligation
-            self.report.retry()
-            logger.debug("kanban notifier: board census failed", exc_info=True)
-            return [self.kb.read_board_metadata(self.kb.DEFAULT_BOARD)]
-
-    def _probe_board(self, slug: str) -> tuple[bool, int, Optional[tuple]]:
-        """``(has owned subs, in-flight rows, gate key)`` from one cheap read-only probe before the writable
-        connect() (schema init, WAL sidecars, checkpoints). A probe failure falls back to the writable open with
-        no key, so the pass runs."""
-        try:
-            count, inflight, key = _kbn().notify_gate_probe(
+            count = _kbn().count_notify_subs(
                 board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
-        # unreadable DB / bad slug / Path.resolve symlink loop (RuntimeError before 3.13): the writable open decides
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
                          "for board %s (%s); falling back to writable open", slug, exc)
-            return True, 0, None
+            return True
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
                          slug, sorted(self.notifier_profiles))
-        return count != 0, inflight, key
+        return count != 0
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
         """Best-effort stale-sub sweep: a failed sweep never blocks delivery; the next hourly gate retries."""
@@ -363,9 +322,6 @@ class _Collector:
         """Claim one subscription's unseen events; None when skipped or nothing new."""
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
-        from gateway import kanban_tui_owner
-        if platform == kanban_tui_owner.TUI and platform in self.claim_platforms:
-            return kanban_tui_owner.claim(self, conn, slug, sub)
         if platform not in self.active_platforms:
             logger.debug("kanban notifier: subscription for %s on %s skipped; adapter not connected",
                          sub.get("task_id"), platform or "<missing>")
@@ -376,70 +332,33 @@ class _Collector:
             return None
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, durable=True,
+            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
         if not events:
             return None
-        events = coalesce_superseded_blocks(events)  # cursor range stays whole; only the render is coalesced
         task = self.kb.get_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        from gateway.kanban_wake_sibling import tui_sibling_floor
-        sub = kanban_tui_owner.with_tip_chats(self, conn, sub)  # its tui rows sit on the chat's compression tips
-        tui_floor = tui_sibling_floor(conn, sub)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
-                "tui_notice": tui_floor is not None, "tui_floor": tui_floor}
+        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
 
-    def collect_board(self, slug: str) -> Any:
-        """Claim events on one board, appending delivery dicts to ``deliveries``. Returns :data:`_SKIPPED` when
-        the board's gate key proves the pass would claim, recover and sweep nothing (:func:`_gate_skips`)."""
-        has_subs, inflight, board_key = self._probe_board(slug)
-        if inflight or board_key is None:
-            self.report.retry()
-        gate = _gate_state(self.runner)
-        if not has_subs:
-            gate.pop(slug, None)
-            return None
-        key = None if board_key is None else (board_key, self.serving_key)
-        now = time.monotonic()
-        if _gate_skips(gate.get(slug), key, inflight=inflight, gc_due=self.gc_due, now=now):
-            return _SKIPPED
-        gate.pop(slug, None)
+    def collect_board(self, slug: str) -> None:
+        """Claim events on one board, appending delivery dicts to ``deliveries``."""
+        if not self._board_has_subs(slug):
+            return
         try:
             conn = _kbc().connect(board=slug)
         except Exception as exc:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
-            self.report.retry()
-            return None
+            return
         try:
             if self.gc_due:
                 self._gc_stale_subs(conn, slug)
-            # A claim whose holder died between claim and send is rewound before this tick claims again.
-            # Messaging has no transcript row to dedupe against, so a crash after a successful send and before
-            # the ack can deliver twice; that is the at-least-once trade the tui path already makes. [daveey]
-            try:
-                _kbn().recover_orphaned_notify_claims(conn)
-            except Exception:  # health: allow BLE001 -- retain the existing recovery retry after a swallowed failure
-                self.report.retry()
-                logger.debug("kanban notifier: claim recovery failed for %s", slug, exc_info=True)
             # No explicit init_db(): connect() already runs the migration once per
             # process, and init_db() would re-run it on a second connection racing
             # the first.
-            subs = _kbn().list_notify_subs(
-                conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned,
-                platforms=self.claim_platforms, pending_only=True, pending_kinds=self._pending_kinds(),
-            )
-            if subs:
-                # Claims, refused routes and successful sends all require a later
-                # structural settlement check; an empty delivery list is not proof.
-                self.report.retry()
+            subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
             if not subs:
                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
-                # Nothing pending, in flight or unclaimed: the next pass is due only when the key moves (C10: a
-                # pass that left a pending sub unclaimed, for want of an adapter, an anchor or a TUI owner, is
-                # never recorded, so the next tick runs it again).
-                if key is not None and inflight == 0:
-                    gate[slug] = (key, now)
             for sub in subs:
                 try:
                     claimed = self._claim_for_sub(conn, slug, sub)
@@ -451,78 +370,18 @@ class _Collector:
                                    sub.get("task_id"), slug, sub_exc)
         finally:
             conn.close()
-        return None
-
-    def _pending_kinds(self) -> dict:
-        """The kinds each listed row's claim reads (:func:`list_notify_subs` ``pending_kinds``): a row whose only
-        unseen events are kinds its claim never takes would be listed every tick to claim nothing."""
-        from gateway import kanban_tui_owner
-        kinds = {"": TERMINAL_KINDS}
-        if kanban_tui_owner.TUI in self.claim_platforms:
-            kinds[kanban_tui_owner.TUI] = tuple(kanban_tui_owner.notify_kinds())
-        return kinds
 
 
-# --- Per-board skip gate (card H1, t_01a1d563324d7e8e design §3 / review R4, C10) [daveey] ---
-# A board's pass is skipped only when its key matches the key read before the last FULL pass, that pass listed no
-# pending subscription (so it left nothing unclaimed), and nothing is due: no in-flight claim on the board (orphan
-# and stale-claim recovery are due on time, NOTIFY_CLAIM_STALE_S, not on a write), no hourly GC, and the last full
-# pass is younger than _GATE_FLOOR_S. The key is the board's activity revision, a digest of the subscription
-# bookkeeping columns the revision ignores (kanban_db_notify.notify_gate_probe), and what this gateway serves
-# (_serving_key): an adapter (re)connecting or a route appearing re-runs every board.
-_SKIPPED = object()
-_GATE_FLOOR_S = 60.0
-
-
-def _gate_state(runner: Any) -> dict:
-    """slug -> ``(key, monotonic time of the full pass it was read before)``, kept on the runner across ticks."""
-    state = getattr(runner, "_kanban_notifier_gate", None)
-    if state is None:
-        state = {}
-        with contextlib.suppress(Exception):
-            runner._kanban_notifier_gate = state
-    return state
-
-
-def _gate_skips(recorded: Optional[tuple], key: Optional[tuple], *, inflight: int, gc_due: bool, now: float) -> bool:
-    if recorded is None or key is None or inflight or gc_due:
-        return False
-    return recorded[0] == key and now - recorded[1] < _GATE_FLOOR_S
-
-
-def _serving_key(runner: Any, collector: _Collector) -> tuple:
-    """What decides which rows this gateway lists and can claim: the platforms and profiles it serves, the
-    dispatcher-lock legacy-row ownership, each adapter object (a reconnect that swaps it re-runs) and the routes
-    that anchor a subscription to a profile."""
-    def adapters(mapping: Any) -> tuple:
-        return tuple(sorted((getattr(p, "value", str(p)).lower(), id(a)) for p, a in (mapping or {}).items()))
-    config = getattr(runner, "config", None)
-    profile_adapters = getattr(runner, "_profile_adapters", {}) or {}
-    return (
-        tuple(sorted(collector.active_platforms)), tuple(sorted(collector.claim_platforms)),
-        tuple(sorted(str(p) for p in collector.notifier_profiles)), bool(collector.include_unowned),
-        adapters(getattr(runner, "adapters", None)),
-        tuple(sorted((str(name), adapters(m)) for name, m in profile_adapters.items())),
-        bool(getattr(config, "multiplex_profiles", False)),
-        tuple(repr(route) for route in (getattr(config, "profile_routes", None) or [])),
-    )
-
-
-@_la.accounted("notifier.collect", rows=True)
-def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool,
-                      gc_retention_days: int, report: Optional[PassReport] = None) -> list[dict]:
+def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], gc_due: bool, gc_retention_days: int) -> list[dict]:
     """Claim unseen terminal events for every owned subscription on every board.
 
     Each gateway polls only subscriptions owned by profiles whose adapters it
     hosts; legacy rows without a profile stamp are visible only to the process
     holding the singleton dispatcher lock.
     """
-    collector = _Collector(
+    return _Collector(
         runner, kb, notifier_profile=notifier_profile, gc_due=gc_due, gc_retention_days=gc_retention_days,
-    )
-    if report is not None:
-        collector.report = report
-    return collector.collect()
+    ).collect()
 
 
 # --- Per-event message formatting: kind -> (msg, wake_handoff, wake_review_detail) ---
@@ -556,14 +415,7 @@ def _fmt_completed(ev, n) -> tuple:
     if payload_summary:
         wake_handoff = _first_line(str(payload_summary), 200)
     elif n.task and n.task.result:
-        from hermes_cli.kanban_final_send import public_summary
-        wake_handoff = _first_line(public_summary(n.task.result), 160)
-    from hermes_cli.kanban_pr_landing import left_open_notice
-    if disposition := left_open_notice(ev.payload):
-        wake_handoff = f"{wake_handoff}\n{disposition}" if wake_handoff else disposition
-    from hermes_cli.kanban_artifact_receipt import format_receipt
-    if custody := format_receipt(ev.payload):
-        wake_handoff = (wake_handoff or "") + custody
+        wake_handoff = _first_line(n.task.result, 160)
     handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
@@ -616,133 +468,39 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
     return msg, None, None
 
 
-def _own_ask_amend(ev, chat_id) -> bool:
-    """A metadata-only ask amendment made by the subscriber chat itself."""
-    from hermes_cli.kanban_block_notice import actor_is_chat, is_metadata_only
-    return ev.kind == "blocked" and is_metadata_only(ev.payload) and actor_is_chat(ev.payload.get("actor"), chat_id)
-
-
-def _fmt_blocked(ev, n) -> tuple:
-    from hermes_cli.kanban_block_notice import ask_update_notice, block_notice, is_metadata_only
-    if is_metadata_only(ev.payload):
-        # An ask amendment on a card already parked, not a new block. [daveey]
-        chat_id = (getattr(n, "sub", None) or {}).get("chat_id")
-        body = ask_update_notice(n.task, n.task_id, n.board_slug, ev.payload, chat_id=chat_id)
-        return (f"⏸ {n.head} {body}", body, None) if body is not None else (None, None, None)
-    body = block_notice(n.task, n.task_id, n.board_slug, reason=str(_payload(ev, "reason") or ""), actor=str(_payload(ev, "actor") or ""))
-    return f"⏸ {n.head} {body}", body, None
-
-
-def _fmt_failure(kind: str):
-    """gave_up / crashed notice via the shared classifier: real cause, recorded retry state, no
-    unsupported promises. [daveey]"""
-    def fmt(ev, n) -> tuple:
-        from hermes_cli.kanban_failure_summary import describe_failure
-        body = describe_failure(kind, n.title, ev.payload or {})
-        return f"✖ {n.head}{body}\nLogs: `hermes kanban log {n.task_id}`.", None, None
-    return fmt
-
-
-def _fmt_quota_episode(ev, n) -> tuple:
-    from hermes_cli.kanban_quota_episode import notice_text
-    return f"⏳ {n.head}{notice_text(ev.payload)}", None, None
-
-
-def _fmt_repin_notice(ev, n) -> tuple:
-    from hermes_cli.kanban_repin_notice import notice_text
-    return f"⚠ {n.head}: {notice_text(ev.payload)}", None, None
-
-
-def _fmt_unproven_notice(ev, n) -> tuple:
-    from hermes_cli.kanban_wake_unproven import notice_text
-    return f"⚠ {n.head}: {notice_text(ev.payload)}", None, None
-
-
-def _fmt_parent_held(ev, n) -> tuple:
-    from hermes_cli.kanban_parent_held import text
-    body = text(ev.payload or {})
-    return f"⏸ {n.head}: {body}", body, None
-
-
-def _fmt_parent_unclaimed(ev, n) -> tuple:
-    from hermes_cli.kanban_parent_unclaimed import notice_text
-    return f"⏳ {n.head}: {notice_text(ev.payload)}", None, None
-
-
-def _fmt_park_progress(ev, n) -> tuple:
-    from hermes_cli.kanban_done_tail import notice_text
-    body = notice_text(ev.payload)
-    return f"ℹ {n.head}: {body}", body, None
-
-
-def _fmt_decision_requested(ev, n) -> tuple:
-    from hermes_cli.kanban_decision_ask import notice_text
-    body = notice_text(ev.payload)
-    return f"\u2753 {n.head}: {body}", body, None
-
-
-def _fmt_chat_wait(ev, n) -> tuple:
-    from hermes_cli.kanban_chat_wait import notice_text
-    return f"⏳ {n.head}: {notice_text(ev.payload)}", None, None
+def _fmt_gave_up(ev, n) -> tuple:
+    # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
+    # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
+    failures = _payload(ev, "failures")
+    count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
+             else t("gateway.kanban.ping.kept_failing"))
+    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
+    return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
 def _fmt_timed_out(ev, n) -> tuple:
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
-    from hermes_cli.kanban_failure_summary import retry_promised
-    if not retry_promised(ev.payload or {}):
-        # The localized notice promises an automatic retry; only the recorded retry policy may.
-        return f"⏱ {n.head} ran past {span} and was stopped; retry state was not recorded.", None, None
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
-
-
-def _fmt_resolved_check_drop(ev, n) -> tuple:
-    """The ask's probe was dropped (resolved_check_broken/_lost): the block notice plus the loss of automatic
-    detection, delivered once per drop event through the subscription cursor. [daveey]"""
-    from hermes_cli.kanban_block_notice import block_notice
-    body = block_notice(n.task, n.task_id, n.board_slug, reason=str(_payload(ev, "reason") or ""), drop_event=ev.kind)
-    return f"⏸ {n.head} {body}", body, None
-
-
-def _fmt_spend_budget(ev, n):
-    from hermes_cli.kanban_spend_decision import notice
-    body = notice({**(ev.payload or {}), "task_id": getattr(n, "task_id", None)})
-    return f"⏸ {n.head} {body}", body, None
-
-
-def _fmt_request_withdrawn(ev, n):
-    detail = ("the card was archived. No answer is needed for this request; "
-              "this is not approval and not proof of completion.")
-    return f"ℹ {n.head} request withdrawn: {detail}", f"Request withdrawn: {detail}", None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
 # intentionally silent (no formatter), and excluded from _WAKE_KINDS so they
 # never wake the creator.
 _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
-    "park_progress_notice": _fmt_park_progress,
-    "decision_requested": _fmt_decision_requested,
-    "request_withdrawn": _fmt_request_withdrawn,
-    "resolved_check_broken": _fmt_resolved_check_drop,
-    "resolved_check_lost": _fmt_resolved_check_drop,
     "completed": _fmt_completed,
-    "blocked": _fmt_blocked,
-    "failure_finalized": _fmt_failure("failure_finalized"),
-    "gave_up": _fmt_failure("gave_up"),
-    "crashed": _fmt_failure("crashed"),
+    "blocked": lambda ev, n: (
+        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
+        None, None,
+    ),
+    "gave_up": _fmt_gave_up,
+    "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
     "timed_out": _fmt_timed_out,
     "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,
-    "quota_episode_notice": _fmt_quota_episode,
-    "worker_repin_notice": _fmt_repin_notice,
-    "wake_probe_unproven_notice": _fmt_unproven_notice,
-    "parent_held": _fmt_parent_held,
-    "dependency_parent_unclaimed": _fmt_parent_unclaimed,
-    "spend_budget_decision_ready": _fmt_spend_budget,
-    "chat_wait_unclaimed": _fmt_chat_wait,
 }
 
 
@@ -763,10 +521,6 @@ class _KanbanNotification:
         self.platform_cls = platform_cls
         self.sub_fail_counts = sub_fail_counts
         self.sub = sub = d["sub"]
-        # The chat that amended an ask metadata-only already knows it: no ping and no wake for it,
-        # while the claimed cursor still passes the event. [daveey]
-        if any(_own_ask_amend(ev, sub.get("chat_id")) for ev in d["events"]):
-            self.d = d = {**d, "events": [ev for ev in d["events"] if not _own_ask_amend(ev, sub.get("chat_id"))]}
         self.task = task = d["task"]
         self.board_slug = d.get("board")
         self.platform_str = (sub["platform"] or "").lower()
@@ -789,7 +543,6 @@ class _KanbanNotification:
         self.adapter: Any = None
         self.is_push_adapter = True
         self.wake_kinds: set = set()
-        self.wake_card: Optional[dict] = None
 
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
@@ -812,17 +565,12 @@ class _KanbanNotification:
         fails = self.sub_fail_counts.get(self.sub_key, 0) + 1
         self.sub_fail_counts[self.sub_key] = fails
         logger.warning(fmt, *prefix, fails, MAX_SEND_FAILURES, exc, exc_info=exc_info)
-        # Withdrawal is a durable revocation receipt, not a disposable ping.
-        has_withdrawal = any(ev.kind == "request_withdrawn" for ev in self.d["events"])
-        if fails >= MAX_SEND_FAILURES and not has_withdrawal:
+        if fails >= MAX_SEND_FAILURES:
             logger.warning(drop_fmt, self.task_id, self.platform_str, fails)
-            await _to_thread_process_service(
-                self.runner._kanban_drop_failed, self.sub, self.d.get("old_cursor", 0), self.board_slug,
-            )
+            await self.unsub()
             self.clear_failures()
-        # A withdrawal may have committed while an older batch was being sent.
-        # The transactional drop guard retains it; rewind that older claim.
-        await self.rewind()
+        else:
+            await self.rewind()
 
     async def _wake_failed(self, fmt: str, exc: Exception) -> None:
         drop_fmt = "kanban notifier: dropping subscription %s on %s after %d consecutive wake failures"
@@ -832,9 +580,6 @@ class _KanbanNotification:
 
     def format_event(self, ev: Any) -> Optional[str]:
         """Render one event; accumulates wake handoff/review detail. None → silent kind."""
-        from hermes_cli.kanban_failure_notice import provisional_failure
-        if provisional_failure(ev):
-            return None
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
@@ -848,9 +593,7 @@ class _KanbanNotification:
     def build_wake_text(self) -> None:
         """Set ``wake_kinds`` / ``session_key`` / ``synth`` for the wake paths."""
         task, sub = self.task, self.sub
-        from hermes_cli.kanban_failure_notice import provisional_failure
-        self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS
-                           and not provisional_failure(ev)} if self.wake_agent else set()
+        self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
         self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
         if not self.wake_kinds:
             return
@@ -862,13 +605,7 @@ class _KanbanNotification:
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        from hermes_cli.kanban_spend_decision import NOTICE as _SPEND, wake_status
-        _parts = [wake_status([ev.payload for ev in self.d["events"] if ev.kind == _SPEND]) if k == _SPEND
-                  else t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS
-                  if k in self.wake_kinds and k != "failure_finalized"]
-        from hermes_cli.kanban_failure_summary import describe_failure
-        _parts.extend(describe_failure(ev.kind, self.title, ev.payload or {})
-                      for ev in self.d["events"] if ev.kind == "failure_finalized")
+        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
@@ -881,19 +618,7 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
-        lines = []
-        if self.d.get("tui_notice"):
-            # The chat's tui row stays silent for these events (kanban_wake_sibling): this turn shows its notice.
-            from gateway.kanban_wake_sibling import notice_lines
-            if lines := notice_lines(sub, task, self.d["events"], self.board_slug, self.d.get("tui_floor")):
-                synth += "\n" + "\n".join(lines)
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
-        # What a later wake for the same chat folds from while this one still waits (kanban_wake_fold). The
-        # notices survive a fold that replaces this card: the tui row was settled past them.
-        self.wake_card = {"task_id": sub["task_id"], "board": self.board_slug or "",
-                          "kinds": [k for k in _WAKE_KINDS if k in self.wake_kinds], "text": synth}
-        if lines:
-            self.wake_card["notices"] = list(lines)
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
@@ -922,51 +647,17 @@ class _KanbanNotification:
         source = SessionSource(platform=self.plat, chat_id=self.sub["chat_id"], profile=served_profile)
         return _async_profile_runtime_scope(runner._resolve_profile_home_for_source(source))
 
-    def _try_interactive_sideband_wake(self) -> bool:
-        """Route interactive desktop/TUI/local Kanban wakes into ``session_events`` instead of ``role='user'``."""
-        try:
-            from tui_gateway.kanban_unloaded import find_session_db
-
-            candidates = [self.session_key, self.sub.get("chat_id") or ""]
-            for cid in candidates:
-                if not cid:
-                    continue
-                with find_session_db(cid) as (db, tip):
-                    target = tip or cid
-                    if db is None or not getattr(db, "should_route_notice_to_sideband", lambda _id: False)(target):
-                        continue
-                    keys = [f"{self.board_slug}:{int(ev.id)}" for ev in (self.d.get("events") or ())
-                            if getattr(ev, "id", None) is not None]
-                    meta: dict[str, Any] = {
-                        "display_text": self.synth,
-                        "task_id": self.task_id,
-                        "board": self.board_slug,
-                    }
-                    if keys:
-                        meta["kanban_event_keys"] = keys
-                    if self.wake_diagnostic:
-                        meta["notification_category"] = "diagnostic"
-                    db.append_session_event(target, "kanban_notice", self.synth, meta)
-                    return True
-        except (OSError, RuntimeError, ValueError, TypeError):
-            logger.debug("kanban notifier sideband lookup failed for %s", self.task_id, exc_info=True)
-        return False
-
     async def wake(self) -> None:
         """Wake the creator session (raises on failure): push adapters get a full SessionSource, non-push a raw self-post."""
         from gateway.wake import deliver_wake
         sub = self.sub
         if not self.is_push_adapter:
-            if await asyncio.to_thread(self._try_interactive_sideband_wake):
-                self._log_woke()
-                return
             # A served profile's raw-session wake runs in THAT profile's scope, in-process: the
             # shared listener's /p/<profile>/ self-post would need the profile's own
             # API_SERVER_KEY, which a route-only profile legitimately does not have, and an
             # unprefixed self-post would resume the session in the DEFAULT profile's store.
             async with self._owner_scope():
                 await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key,
-                                   core_update_notifier=True,
                                    profile=self._served_wake_profile(),
                                    notification_category="diagnostic" if self.wake_diagnostic else "result")
             self._log_woke()
@@ -997,9 +688,8 @@ class _KanbanNotification:
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
-                               core_update_notifier=True,
                                notification_category="diagnostic" if self.wake_diagnostic else "result",
-                               kanban_card=self.wake_card)
+                               display_text=self.synth.partition("\n")[0])
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
@@ -1032,27 +722,11 @@ class _KanbanNotification:
             try:
                 await self.runner._deliver_kanban_artifacts(
                     adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
-                    event_payload=getattr(ev, "payload", None), task=self.task, board=self.board_slug,
+                    event_payload=getattr(ev, "payload", None), task=self.task,
                 )
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)
         return True
-
-    async def _settle_tui_sibling(self) -> None:
-        """Record this wake on the chat's tui row too (kanban_wake_sibling.settle_tui_sibling); never fails delivery."""
-        from gateway.kanban_wake_sibling import carried_ids, settle_tui_sibling
-        carried = carried_ids(self.d["events"], self.d.get("tui_floor"))  # their lines rode this wake turn
-        try:
-            await _to_thread_process_service(partial(settle_tui_sibling, self.board_slug, self.sub,
-                                                     int(self.d["cursor"]), carried))
-        except Exception:  # health: allow BLE001 -- the wake is delivered; the tui row's claim-time check still covers it
-            logger.warning("kanban notifier: settling the tui sibling of %s failed", self.task_id, exc_info=True)
-
-    async def failure_receipts(self, lane, run_uids=()):
-        return await _to_thread_process_service(partial(
-            self.runner._kanban_sub_op, self.board_slug, "notify_failure_receipts", self.sub,
-            lane=lane, run_uids=run_uids,
-        ))
 
     async def _send_pings(self) -> bool:
         """Send every text ping; False when a send failed (claim already rewound/dropped)."""
@@ -1076,14 +750,8 @@ class _KanbanNotification:
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
-                from hermes_cli.kanban_failure_notice import failure_uid
-                uid = failure_uid(ev)
-                if uid and uid in await self.failure_receipts("ping"):
-                    continue
                 if await self._send_event(ev, msg) is False:
                     continue
-                if uid:
-                    await self.failure_receipts("ping", [uid])
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
                     event_id=ev.id,
@@ -1098,16 +766,6 @@ class _KanbanNotification:
         return True
 
     async def deliver(self) -> None:
-        if self.d.get("tui_owner"):
-            if (self.d.get("events") or ()) and await asyncio.to_thread(self._try_interactive_sideband_wake):
-                await self.advance()
-                self.clear_failures()
-                return
-            # A legacy tui row this gateway claimed for its LOCAL route: FIFO wake or rewind, never
-            # Platform("tui") (no such member: the ValueError branch below would advance past it). [daveey]
-            from gateway.kanban_tui_owner import deliver as deliver_tui
-            await deliver_tui(self)
-            return
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:
@@ -1129,27 +787,31 @@ class _KanbanNotification:
 
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
-        async with self._owner_scope():
-            from gateway.session_notifier_drain import held_noted
-            if self.wake_agent and held_noted():
-                # Decide once before any delivery. Refusing a later chunk on a new
-                # hold would rewind and replay earlier accepted chunks. An admitted
-                # batch settles; the next tick waits with its cursor retained.
+        from gateway.profile_routing import ProfileRouteRejected
+        try:
+            owner_scope = self._owner_scope()
+        except ProfileRouteRejected as exc:
+            # Never ping/wake under the launch profile. A parked profile may be served again; a
+            # deleted one counts as a failure so its subscription is eventually dropped.
+            from hermes_cli.profiles import profile_exists
+            if profile_exists(self.sub_profile):
                 await self.rewind()
-                return
+            else:
+                await self.delivery_failed(
+                    "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
+                    (self.task_id, self.platform_str),
+                    "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
+            return
+        async with owner_scope:
             if not await self._send_pings():
                 return
             # All text pings delivered (or skipped for non-push / wake-only).
             original_events = self.d["events"]
-            from hermes_cli.kanban_failure_notice import failure_uid, fresh_events
-            wake_events = original_events
-            if any(failure_uid(ev) for ev in original_events):
-                wake_events = fresh_events(original_events, await self.failure_receipts("wake"))
             from gateway.warning_notifications import warning_notifications_enabled
             split = not warning_notifications_enabled(self.platform_str)
-            wake_groups = ([wake_events] if not split else [
-                [ev for ev in wake_events if diagnostic_event(ev)],
-                [ev for ev in wake_events if not diagnostic_event(ev)],
+            wake_groups = ([original_events] if not split else [
+                [ev for ev in original_events if diagnostic_event(ev)],
+                [ev for ev in original_events if not diagnostic_event(ev)],
             ])
             wake_payloads = []
             for events in wake_groups:
@@ -1161,8 +823,7 @@ class _KanbanNotification:
                     self.format_event(ev)
                 self.build_wake_text()
                 if self.wake_kinds:
-                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds,
-                                          [failure_uid(ev) for ev in events if failure_uid(ev)]))
+                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
@@ -1170,10 +831,8 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             try:
-                for self.synth, self.wake_diagnostic, self.wake_kinds, run_uids in wake_payloads:
+                for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
-                    if run_uids:
-                        await self.failure_receipts("wake", run_uids)
                 self.clear_failures()
             except WakeNotAccepted:
                 # Startup / full queue is not a dead destination. Keep the durable
@@ -1189,9 +848,9 @@ class _KanbanNotification:
                 return
 
         # Delivery complete: advance the cursor (the dedup mechanism).
-        if wake_payloads and self.d.get("tui_notice"):
-            await self._settle_tui_sibling()
         await self.advance()
         if not is_push:
             self.clear_failures()
-        # advance/ack removes archived subscriptions only after all events drain.
+        # Unsubscribe only on archive; ``done`` is reversible.
+        if self.task and self.task.status == "archived":
+            await self.unsub()

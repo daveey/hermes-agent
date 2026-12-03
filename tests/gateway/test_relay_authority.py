@@ -12,17 +12,10 @@ import sys
 import time
 
 
-# Hang watchdogs, not latency assertions: shared runners can deschedule both
-# the websocket reader and database executor. Conditions still return at once.
-PROGRESS_TIMEOUT = 60
-MODEL_GATE_TIMEOUT = 2 * PROGRESS_TIMEOUT
-PROBE_TIMEOUT = 5 * PROGRESS_TIMEOUT
-
-
 def test_authenticated_relay_uses_canonical_admission(tmp_path):
     env = dict(os.environ, HOME=str(tmp_path), HERMES_HOME=str(tmp_path), PYTHONUNBUFFERED='1')
     result = subprocess.run([sys.executable, __file__, 'peer'], env=env,
-                            capture_output=True, text=True, timeout=PROBE_TIMEOUT, check=False)
+                            capture_output=True, text=True, timeout=100, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     receipt = json.loads((tmp_path / 'relay-receipt.json').read_text())
     assert receipt['same_agent'] and receipt['negative_controls']
@@ -39,9 +32,10 @@ async def probe(peer):
     from gateway.run_api import start_gateway_api, stop_gateway_api
     from gateway.session_authority import initialize_session_authority
     from gateway.session_contract import SessionRef
-    from gateway.session_envelope import prepare_native, restore_native, restore_native_source
+    from gateway.session_envelope import prepare_native, restore_native
     from hermes_cli import web_server
-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+    from persistence.core.errors import AuthorityRefusal
+    from tests.fixtures.storage_holder import raw_holder
     from tests.waiting import async_wait_until
 
     sockets, outgoing, frames = [], [], []
@@ -89,27 +83,27 @@ async def probe(peer):
         runner._wire_adapter_handlers(adapter)
         api = await start_gateway_api(runner)
         assert await adapter.connect()
-        connector_ws = await asyncio.wait_for(ready.get(), PROGRESS_TIMEOUT)
+        connector_ws = await asyncio.wait_for(ready.get(), 5)
         raw = {'text': 'MESSAGING_WARM', 'message_id': 'relay-1', 'source': {
             'platform': 'telegram', 'chat_id': 'relay-chat', 'chat_type': 'dm', 'user_id': 'relay-user'}}
 
         async def send(raw_event):
             await connector_ws.send(json.dumps({'type': 'inbound', 'event': raw_event,
                                                'bufferId': raw_event['message_id']}) + '\n')
-            deadline = time.monotonic() + PROGRESS_TIMEOUT
-            async with asyncio.timeout(PROGRESS_TIMEOUT):
+            deadline = time.monotonic() + 25
+            async with asyncio.timeout(25):
                 while time.monotonic() < deadline:
                     entries = list(authority.sessions.values())
-                    rows = list_session_admissions(authority.db, session_id=next(iter(authority.sessions)),
+                    rows = authority.persistence.admissions.list(session_id=next(iter(authority.sessions)),
                         pending_only=False) if entries else []
-                    settled = [r for r in rows if r['request_id'] == raw_event['message_id'] and r['status'] == 'terminal']
+                    settled = [r for r in rows if r.request_id == raw_event['message_id'] and r.status == 'terminal']
                     if settled:
                         # The drain hands the reply to the adapter only AFTER the terminal commit
                         # (deliver_settled); the entry leaves pending_deliveries once that send
                         # returned. Closing the connector before then drops the final mid-send.
                         await async_wait_until(lambda: not adapter._active_sessions
-                                               and settled[0]['admission_id'] not in authority.pending_deliveries,
-                                               timeout=PROGRESS_TIMEOUT, what='the settled reply handed to the connector')
+                                               and settled[0].admission_id not in authority.pending_deliveries,
+                                               timeout=25, what='the settled reply handed to the connector')
                         assert any(f.get('type') == 'inbound_ack' and f.get('bufferId') == raw_event['message_id']
                                    for f in outgoing), outgoing
                         return rows
@@ -121,17 +115,17 @@ async def probe(peer):
 
         try:
             failed_insert = asyncio.Event()
-            authority.db._execute_write(lambda conn: conn.create_function(
+            raw_holder(authority.persistence)._execute_write(lambda conn: conn.create_function(
                 'ingress_failure_witness', 0, lambda: failed_insert.set() or 1))
-            authority.db._execute_write(lambda conn: conn.execute("CREATE TRIGGER fail_relay BEFORE INSERT ON session_admissions BEGIN SELECT ingress_failure_witness(); SELECT RAISE(ABORT, 'owned storage failure'); END"))
+            raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute("CREATE TRIGGER fail_relay BEFORE INSERT ON session_admissions BEGIN SELECT ingress_failure_witness(); SELECT RAISE(ABORT, 'owned storage failure'); END"))
             await connector_ws.send(json.dumps({'type': 'inbound', 'event': raw,
                                                'bufferId': 'durable-buffer-1'}) + '\n')
-            await asyncio.wait_for(failed_insert.wait(), PROGRESS_TIMEOUT)
+            await asyncio.wait_for(failed_insert.wait(), 10)
             await connector_ws.close()
-            connector_ws = await asyncio.wait_for(ready.get(), PROGRESS_TIMEOUT)
+            connector_ws = await asyncio.wait_for(ready.get(), 5)
             assert not any(f.get('type') == 'inbound_ack' for f in outgoing), outgoing
             assert not peer.requests
-            authority.db._execute_write(lambda conn: conn.execute('DROP TRIGGER fail_relay'))
+            raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute('DROP TRIGGER fail_relay'))
             rows = await send(raw)
             sid = next(iter(authority.sessions))
             warm_agent = authority.agent(SessionRef('default', sid))
@@ -140,7 +134,7 @@ async def probe(peer):
             async with websockets.connect(f'ws://127.0.0.1:{port}/api/ws?token={web_server._SESSION_TOKEN}') as ws:
                 async def rpc(method, **params):
                     await ws.send(json.dumps({'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params}))
-                    async with asyncio.timeout(PROGRESS_TIMEOUT):
+                    async with asyncio.timeout(20):
                         while True:
                             frame = json.loads(await ws.recv())
                             frames.append(frame)
@@ -149,7 +143,7 @@ async def probe(peer):
                 resumed = await rpc('session.resume', session_id=sid)
                 assert 'result' in resumed, resumed
                 await connector_ws.close()
-                connector_ws = await asyncio.wait_for(ready.get(), PROGRESS_TIMEOUT)
+                connector_ws = await asyncio.wait_for(ready.get(), 5)
                 # Replayed delivery must not infer or produce another final.
                 await connector_ws.send(json.dumps({'type': 'inbound', 'event': raw}) + '\n')
                 second = deepcopy(raw)
@@ -157,19 +151,19 @@ async def probe(peer):
                 rows = await send(second)
                 # Settlement and an RPC reply do not drain the fanout writer.
                 # Observe this admission's terminal event before taking a snapshot.
-                admission_id = next(r['admission_id'] for r in rows if r['request_id'] == 'relay-2')
-                async with asyncio.timeout(PROGRESS_TIMEOUT):
+                admission_id = next(r.admission_id for r in rows if r.request_id == 'relay-2')
+                async with asyncio.timeout(10):
                     while not any(f.get('params', {}).get('type') == 'message.complete'
                                   and f['params'].get('admission_id') == admission_id for f in frames):
                         frames.append(json.loads(await ws.recv()))
                 snapshot = await rpc('session.resume', session_id=sid)
                 assert 'LOCAL_ACK_WS_SHARED' in json.dumps(snapshot), snapshot
-                assert [r['request_id'] for r in rows] == ['relay-1', 'relay-2'], rows
+                assert [r.request_id for r in rows] == ['relay-1', 'relay-2'], rows
                 assert len(peer.requests) == 2, peer.requests
                 assert authority.agent(SessionRef('default', sid)) is warm_agent
                 # Public authority transport cannot submit private/trusted source fields.
                 for extra in ({'internal': True}, {'source': raw['source']}, {'profile': 'foreign'},
-                              {'native_text_v1': rows[0]['payload']['native_text_v1']}):
+                              {'native_text_v1': rows[0].payload['native_text_v1']}):
                     denied = await rpc('prompt.submit', session_id=sid, input_id='forged', text='forged', **extra)
                     assert 'error' in denied, denied
                 # A busy relay callback must not block the same reader that receives
@@ -177,35 +171,28 @@ async def probe(peer):
                 blocked = deepcopy(raw)
                 blocked.update(message_id='relay-3', text='BLOCK_FIFO')
                 await connector_ws.send(json.dumps({'type': 'inbound', 'event': blocked}) + '\n')
-                assert await asyncio.to_thread(peer.blocked.wait, PROGRESS_TIMEOUT)
-                # The model thread can enter before the loop publishes its agent.
-                # Exercise busy routing with the real agent, not the startup sentinel
-                # (which bypasses redirect/steer regardless of the configured mode).
-                key = runner._session_key_for_source(restore_native_source(rows[0]['payload']))
-                await async_wait_until(lambda: (state := runner._peek_session_state(key)) is not None
-                                       and state.turn.agent is warm_agent,
-                                       timeout=PROGRESS_TIMEOUT, what='the blocked agent published for busy routing')
+                assert await asyncio.to_thread(peer.blocked.wait, 5)
                 queued = deepcopy(raw)
                 queued.update(message_id='relay-4', text='QUEUED_AFTER_BLOCK')
                 await connector_ws.send(json.dumps({'type': 'inbound', 'event': queued}) + '\n')
                 try:
-                    await async_wait_until(lambda: any(r['request_id'] == 'relay-4' for r in list_session_admissions(
-                        authority.db, session_id=sid, pending_only=False)), timeout=PROGRESS_TIMEOUT, what='relay-4 admitted')
+                    await async_wait_until(lambda: any(r.request_id == 'relay-4' for r in authority.persistence.admissions.list(
+                        session_id=sid, pending_only=False)), timeout=5, what='relay-4 admitted')
                     assert not adapter._pending_messages
                 finally:
                     peer.release.set()
                 await async_wait_until(lambda: not (any(not task.done() for task in adapter._background_tasks) or any(
-                    r['status'] != 'terminal' for r in list_session_admissions(authority.db, session_id=sid, pending_only=False))
-                    or authority.pending_deliveries), timeout=PROGRESS_TIMEOUT, what='every relay admission settled and delivered')
-                rows = list_session_admissions(authority.db, session_id=sid, pending_only=False)
+                    r.status != 'terminal' for r in authority.persistence.admissions.list(session_id=sid, pending_only=False))
+                    or authority.pending_deliveries), timeout=10, what='every relay admission settled and delivered')
+                rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
                 assert len(peer.requests) == 4, peer.requests
-                payload = rows[0]['payload']
+                payload = rows[0].payload
                 for mutate in ('user_id', 'profile', 'platform'):
                     forged = deepcopy(payload)
                     forged['native_text_v1']['source'][mutate] = 'foreign'
                     try:
                         restore_native(forged, runner)
-                    except (RuntimeStoreError, ValueError):
+                    except (AuthorityRefusal, ValueError):
                         pass
                     else:
                         raise AssertionError('forged source accepted: ' + mutate)
@@ -215,7 +202,7 @@ async def probe(peer):
                 forged_proof = dict(payload['native_text_v1']['provenance'], relay='forged')
                 try:
                     restore_provenance(runner, untrusted, forged_proof)
-                except RuntimeStoreError:
+                except AuthorityRefusal:
                     pass
                 else:
                     raise AssertionError('forged seal accepted')
@@ -225,7 +212,7 @@ async def probe(peer):
                     event.internal = internal
                     try:
                         await prepare_native(runner, event)
-                    except RuntimeStoreError:
+                    except AuthorityRefusal:
                         pass
                     else:
                         raise AssertionError('unproven relay accepted')
@@ -237,10 +224,10 @@ async def probe(peer):
                 runner._wire_adapter_handlers(replacement)
                 try:
                     assert await replacement.connect()
-                    await asyncio.wait_for(ready.get(), PROGRESS_TIMEOUT)
+                    await asyncio.wait_for(ready.get(), 5)
                     try:
                         restore_native(payload, runner)
-                    except RuntimeStoreError:
+                    except AuthorityRefusal:
                         pass
                     else:
                         raise AssertionError('stale connector replay accepted')
@@ -252,10 +239,10 @@ async def probe(peer):
                 # 4401 must revoke queued provenance, not grant on a cached descriptor.
                 revoke = True
                 await connector_ws.close(code=4401, reason='revoked')
-                await async_wait_until(lambda: transport.auth_revoked, timeout=PROGRESS_TIMEOUT, what='the connector auth revoked')
+                await async_wait_until(lambda: transport.auth_revoked, timeout=5, what='the connector auth revoked')
                 try:
                     restore_native(payload, runner)
-                except RuntimeStoreError:
+                except AuthorityRefusal:
                     pass
                 else:
                     raise AssertionError('revoked connector replay accepted')
@@ -264,7 +251,7 @@ async def probe(peer):
                           and 'LOCAL_ACK_' in f.get('action', {}).get('content', '')]
                 assert len(finals) == 4, outgoing
                 receipt = {'same_agent': True, 'negative_controls': True,
-                    'admissions': [r['admission_id'] for r in rows], 'model_requests': len(peer.requests),
+                    'admissions': [r.admission_id for r in rows], 'model_requests': len(peer.requests),
                     'finals': finals, 'observer_complete': True, 'reconnect_dedupe': True,
                     'busy_fifo': True, 'replacement_rejected': True, 'ws_revocation_rejected': True}
                 Path(os.environ['HERMES_HOME'], 'relay-receipt.json').write_text(json.dumps(receipt))
@@ -282,14 +269,11 @@ def main():
     peer = ThreadingHTTPServer(('127.0.0.1', 0), ModelPeer)
     peer.requests, peer.metadata_requests = [], []
     peer.blocked, peer.release = threading.Event(), threading.Event()
-    peer.release_timeout = MODEL_GATE_TIMEOUT
     threading.Thread(target=peer.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     os.environ.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     Path(os.environ['HERMES_HOME'], 'config.yaml').write_text(
         f'model:\n  default: local-wire-stub\n  provider: custom\n  base_url: {url}\n'
-        # This scenario asserts separate FIFO turns, not live-turn redirect/steer.
-        'display:\n  busy_input_mode: queue\n'
         'streaming:\n  enabled: false\nauxiliary:\n  title_generation:\n    enabled: false\n')
     try:
         asyncio.run(probe(peer))

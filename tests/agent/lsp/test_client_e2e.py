@@ -171,37 +171,6 @@ async def test_reader_exit_at_end_of_initialization_retires_client(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_cleanup_kill_carries_the_spawn_stamp(tmp_path, monkeypatch):
-    """Hard-kill must name the incarnation captured at spawn, not whatever owns the PID later."""
-    calls: list[tuple] = []
-
-    def record(pid, sig=None, create_time=None):
-        calls.append((pid, create_time))
-        return True
-
-    monkeypatch.setattr("agent.deadline.kill_process_tree", record)
-    client = _client(tmp_path, "slow")
-    start = asyncio.create_task(client.start())
-    while client._proc is None:
-        await asyncio.sleep(0)
-    proc = client._proc
-    pid = proc.pid
-    born = client._proc_born
-    assert born is not None
-    try:
-        await client._cleanup_process()
-        assert calls == [(pid, born)]
-    finally:
-        if not start.done():
-            start.cancel()
-            await asyncio.gather(start, return_exceptions=True)
-        if proc.returncode is None:
-            proc.kill()
-            with contextlib.suppress(ProcessLookupError, asyncio.TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=5)
-
-
-@pytest.mark.asyncio
 async def test_cancelled_start_terminates_spawned_server(tmp_path: Path):
     """An outer startup budget may cancel initialize before the manager registers the client."""
     client = _client(tmp_path, "slow")
@@ -219,9 +188,6 @@ async def test_cancelled_start_terminates_spawned_server(tmp_path: Path):
     assert client._proc is None
 
 
-# This test deliberately signals a descendant after its launcher exits and it
-# is reparented outside pytest's subtree. Keep the exception local to this test.
-@pytest.mark.live_system_guard_bypass
 @pytest.mark.platforms("linux")
 @pytest.mark.asyncio
 async def test_cancelled_start_hard_kills_sigterm_ignoring_descendant(tmp_path: Path):
@@ -246,12 +212,9 @@ async def test_cancelled_start_hard_kills_sigterm_ignoring_descendant(tmp_path: 
             await asyncio.wait_for(start, timeout=0.05)
 
         deadline = asyncio.get_running_loop().time() + 15.0
-        # Reaping can race status() even after is_running() returned True.
-        # Either a zombie or a vanished process proves that hard-kill succeeded.
-        with contextlib.suppress(psutil.NoSuchProcess):
-            while child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
-                assert asyncio.get_running_loop().time() < deadline
-                await asyncio.sleep(0.01)
+        while child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
         assert client.state == "error"
         assert client._proc is None
     finally:

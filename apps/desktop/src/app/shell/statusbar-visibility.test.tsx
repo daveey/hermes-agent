@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { StatusbarControls, type StatusbarItem } from '@/app/shell/statusbar-controls'
+import { $shellChoice } from '@/store/shell-variant'
 import {
   $statusbarHiddenIds,
   $statusbarVisible,
@@ -16,8 +17,12 @@ beforeAll(() => {
   stubMenuDomApis()
 })
 
+// The strip exists only in the classic shell (the redesign has none), so these cases pin it.
+beforeEach(() => $shellChoice.set(false))
+
 afterEach(() => {
   cleanup()
+  $shellChoice.set(null)
   $statusbarHiddenIds.set([...STATUSBAR_HIDDEN_BY_DEFAULT])
   $statusbarVisible.set(true)
 })
@@ -61,7 +66,7 @@ describe('statusbar item visibility', () => {
     expect(within(statusbar).getByText('Cron')).toBeTruthy()
   })
 
-  it('never lets the user hide the locked Command Center recovery entry', async () => {
+  it('never lets the user hide a locked item (system icon / update pill)', async () => {
     const statusbar = bar([item('command-center', 'Command Center', { lockedVisible: true })])
 
     openContextMenu(statusbar)
@@ -71,11 +76,11 @@ describe('statusbar item visibility', () => {
     expect(row.getAttribute('aria-checked')).toBe('true')
   })
 
-  it('honours hidden preferences for older contributions without toggle metadata', () => {
+  it('leaves items that never opted into the menu alone', () => {
     $statusbarHiddenIds.set(['plugin-thing'])
     bar([{ id: 'plugin-thing', label: 'Plugin thing', variant: 'action' }])
 
-    expect(screen.queryByText('Plugin thing')).toBeNull()
+    expect(screen.getByText('Plugin thing')).toBeTruthy()
   })
 })
 
@@ -154,12 +159,18 @@ describe('whole-bar visibility', () => {
     expect($statusbarVisible.get()).toBe(true)
   })
 
-  it('gives older contributions a checkbox without requiring opt-in metadata', async () => {
+  it('leaves the classic preference untouched when toggled from the redesign, which has no strip', () => {
+    $shellChoice.set(null)
+    toggleStatusbarVisible()
+    expect($statusbarVisible.get()).toBe(true)
+  })
+
+  it('offers the hide row even when no item opted into the show/hide list', async () => {
     const statusbar = bar([{ id: 'plugin-thing', label: 'Plugin thing', variant: 'action' }])
 
     openContextMenu(statusbar)
 
     expect(await screen.findByRole('menuitem', { name: /hide status bar/i })).toBeTruthy()
-    expect(screen.getByRole('menuitemcheckbox', { name: 'Plugin thing' })).toBeTruthy()
+    expect(screen.queryByRole('menuitemcheckbox')).toBeNull()
   })
 })

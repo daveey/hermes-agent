@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import active_sessions
-from tests.waiting import wait_until
 
 
 
@@ -54,56 +53,6 @@ def test_resolve_max_concurrent_sessions_values():
 
 
 
-# Hang guard for the whole cross-process cohort, not a latency bound: every wait
-# below is on an observable event (a ready/result file, process exit). Each
-# contender's attempt holds the registry's exclusive lock across an fsync'd write,
-# so on a busy CI disk the attempts serialize for seconds; per-phase 10s bounds
-# turned that into TimeoutExpired flakes.
-_COHORT_TIMEOUT = 120.0
-
-_CONTENDER_SCRIPT = (
-    "import os, time\n"
-    "from pathlib import Path\n"
-    "from hermes_cli.active_sessions import try_acquire_active_session\n"
-    "idx = os.environ['WORKER_INDEX']\n"
-    "worker_count = int(os.environ['WORKER_COUNT'])\n"
-    "late_worker = os.environ.get('LATE_WORKER_INDEX')\n"
-    "ready_dir = Path(os.environ['READY_DIR'])\n"
-    "results_dir = Path(os.environ['RESULTS_DIR'])\n"
-    "go_file = Path(os.environ['GO_FILE'])\n"
-    "deadline = float(os.environ['COHORT_DEADLINE'])\n"
-    "def wait_for(cond, what):\n"
-    "    while not cond():\n"
-    "        if time.time() > deadline:\n"
-    "            raise RuntimeError('timed out waiting for ' + what)\n"
-    "        time.sleep(0.01)\n"
-    "def results():\n"
-    "    # Only published results: a '.N.tmp' staging file listed by iterdir()\n"
-    "    # can be renamed away before it is read (FileNotFoundError).\n"
-    "    return [p for p in results_dir.iterdir() if not p.name.startswith('.')]\n"
-    "(ready_dir / idx).write_text('ready', encoding='utf-8')\n"
-    "wait_for(go_file.exists, 'go file')\n"
-    "if idx == late_worker:\n"
-    "    # Attempt only once another process provably holds the last slot.\n"
-    "    wait_for(lambda: any(p.read_text(encoding='utf-8') == 'OK'\n"
-    "                         for p in results()), 'a holder')\n"
-    "lease, message = try_acquire_active_session(\n"
-    "    session_id=f'process-{idx}',\n"
-    "    surface='cli',\n"
-    "    config={'max_concurrent_sessions': 1},\n"
-    ")\n"
-    "outcome = 'BLOCK' if lease is None else 'OK'\n"
-    "tmp = results_dir / f'.{idx}.tmp'\n"
-    "tmp.write_text(outcome, encoding='utf-8')\n"
-    "tmp.replace(results_dir / idx)\n"
-    "print(outcome, flush=True)\n"
-    "if lease is not None:\n"
-    "    wait_for(lambda: len(results()) >= worker_count,\n"
-    "             'all workers to attempt acquire')\n"
-    "    lease.release()\n"
-)
-
-
 def test_cross_process_acquire_claims_only_one_last_slot(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -113,24 +62,58 @@ def test_cross_process_acquire_claims_only_one_last_slot(tmp_path, monkeypatch):
     results_dir = tmp_path / "results"
     results_dir.mkdir()
     go_file = tmp_path / "go"
-    deadline = time.monotonic() + _COHORT_TIMEOUT
     env = os.environ.copy()
     env["HERMES_HOME"] = str(home)
     env["PYTHONPATH"] = str(repo_root)
-    env["COHORT_DEADLINE"] = str(time.time() + _COHORT_TIMEOUT)
+    script = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from hermes_cli.active_sessions import try_acquire_active_session\n"
+        "idx = os.environ['WORKER_INDEX']\n"
+        "worker_count = int(os.environ['WORKER_COUNT'])\n"
+        "delayed_worker = os.environ.get('DELAYED_WORKER_INDEX')\n"
+        "ready_dir = Path(os.environ['READY_DIR'])\n"
+        "results_dir = Path(os.environ['RESULTS_DIR'])\n"
+        "go_file = Path(os.environ['GO_FILE'])\n"
+        "(ready_dir / idx).write_text('ready', encoding='utf-8')\n"
+        "deadline = time.time() + 10\n"
+        "while not go_file.exists():\n"
+        "    if time.time() > deadline:\n"
+        "        raise RuntimeError('timed out waiting for go file')\n"
+        "    time.sleep(0.01)\n"
+        "if idx == delayed_worker:\n"
+        "    time.sleep(2.5)\n"
+        "lease, message = try_acquire_active_session(\n"
+        "    session_id=f'process-{idx}',\n"
+        "    surface='cli',\n"
+        "    config={'max_concurrent_sessions': 1},\n"
+        ")\n"
+        "if lease is None:\n"
+        "    (results_dir / idx).write_text('BLOCK', encoding='utf-8')\n"
+        "    print('BLOCK', flush=True)\n"
+        "else:\n"
+        "    (results_dir / idx).write_text('OK', encoding='utf-8')\n"
+        "    print('OK', flush=True)\n"
+        "    deadline = time.time() + 10\n"
+        "    while len(list(results_dir.iterdir())) < worker_count:\n"
+        "        if time.time() > deadline:\n"
+        "            raise RuntimeError('timed out waiting for all workers to attempt acquire')\n"
+        "        time.sleep(0.01)\n"
+        "    lease.release()\n"
+    )
     workers: list[subprocess.Popen[str]] = []
     try:
         for index in range(6):
             worker_env = env.copy()
             worker_env["WORKER_INDEX"] = str(index)
             worker_env["WORKER_COUNT"] = "6"
-            worker_env["LATE_WORKER_INDEX"] = "5"
+            worker_env["DELAYED_WORKER_INDEX"] = "5"
             worker_env["READY_DIR"] = str(ready_dir)
             worker_env["RESULTS_DIR"] = str(results_dir)
             worker_env["GO_FILE"] = str(go_file)
             workers.append(
                 subprocess.Popen(
-                    [sys.executable, "-c", _CONTENDER_SCRIPT],
+                    [sys.executable, "-c", script],
                     env=worker_env,
                     text=True,
                     stdout=subprocess.PIPE,
@@ -138,33 +121,18 @@ def test_cross_process_acquire_claims_only_one_last_slot(tmp_path, monkeypatch):
                 )
             )
 
-        wait_until(
-            lambda: len(list(ready_dir.iterdir())) >= len(workers)
-            or any(w.poll() is not None for w in workers),
-            timeout=max(0.0, deadline - time.monotonic()),
-            what="every contender to become ready",
-        )
+        deadline = time.time() + 10
+        while len(list(ready_dir.iterdir())) < len(workers):
+            if time.time() > deadline:
+                raise AssertionError("workers did not become ready")
+            time.sleep(0.01)
         go_file.write_text("go", encoding="utf-8")
 
-        # The holder waits for every other contender's result, so a crashed
-        # contender would hold it (and a sequential communicate()) until the
-        # hang guard. Stop as soon as all exit or any one fails.
-        wait_until(
-            lambda: all(w.poll() is not None for w in workers)
-            or any(w.poll() not in (None, 0) for w in workers),
-            timeout=max(0.0, deadline - time.monotonic()),
-            what="every contender to exit",
-        )
-        failed = [w for w in workers if w.poll() not in (None, 0)]
+        outputs = []
         for worker in workers:
-            if worker.poll() is None:
-                worker.kill()
-        finished = [worker.communicate() for worker in workers]
-        assert not failed, [
-            stderr for worker, (_, stderr) in zip(workers, finished)
-            if worker in failed
-        ]
-        outputs = [stdout.strip() for stdout, _ in finished]
+            stdout, stderr = worker.communicate(timeout=10)
+            assert worker.returncode == 0, stderr
+            outputs.append(stdout.strip())
     finally:
         for worker in workers:
             if worker.poll() is None:
@@ -176,31 +144,6 @@ def test_cross_process_acquire_claims_only_one_last_slot(tmp_path, monkeypatch):
     assert active_sessions.active_session_registry_snapshot() == []
 
 
-def test_refusal_without_prune_leaves_registry_file_untouched(tmp_path, monkeypatch):
-    """A refused claim that pruned nothing must not rewrite the registry.
-
-    Every registry write fsyncs while holding the exclusive lock, so a no-op
-    rewrite per refusal made N contenders queue behind N disk flushes.
-    """
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    cfg = {"max_concurrent_sessions": 1}
-    holder, _ = active_sessions.try_acquire_active_session(
-        session_id="holder", surface="cli", config=cfg
-    )
-    assert holder is not None
-    state_path = active_sessions._state_path()
-    before = state_path.stat()
-
-    # Both refusal kinds: over the cap, and a second writer for a held session.
-    for session_id in ("over-cap", "holder"):
-        lease, refusal = active_sessions.try_acquire_active_session(
-            session_id=session_id, surface="desktop", config=cfg
-        )
-        assert lease is None and refusal is not None
-
-    after = state_path.stat()
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    holder.release()
 
 
 def test_release_orphaned_leases_reclaims_only_unowned_own_pid_entries(tmp_path, monkeypatch):
@@ -832,32 +775,3 @@ def test_snapshot_prunes_after_lock_release_and_keeps_concurrent_lease(tmp_path,
     assert [e["lease_id"] for e in live] == ["live-1"]
     persisted = active_sessions._read_entries(state_path, strict=True)
     assert sorted(e["lease_id"] for e in persisted) == ["live-1", "new-1"]
-
-
-def test_owner_refusal_names_the_holding_machine(tmp_path, monkeypatch):
-    """A refusal says WHERE the chat is open: the SSH Desktop client when one launched this backend."""
-    from hermes_cli import active_sessions as a
-
-    monkeypatch.setenv(a.DESKTOP_CLIENT_HOST_ENV, "MacBook-Pro-177.local")
-    lease, refusal = a.try_acquire_active_session(
-        session_id="s-host", surface="desktop", config={}, registry_home=tmp_path)
-    assert lease is not None and refusal is None
-    entry = a.active_session_registry_snapshot(tmp_path)[0]
-    assert entry["host"] == "MacBook-Pro-177"
-    details = a.session_owner_details("s-host", entry)
-    assert details.startswith("Details: session s-host opened by desktop on MacBook-Pro-177 ")
-    assert details.endswith(" ago.")
-
-
-def test_owner_host_defaults_to_this_machine(monkeypatch):
-    from hermes_cli import active_sessions as a
-
-    monkeypatch.delenv(a.DESKTOP_CLIENT_HOST_ENV, raising=False)
-    monkeypatch.setattr(a.socket, "gethostname", lambda: "davids-mac-mini-1.local")
-    assert a.owner_host() == "davids-mac-mini-1"
-
-
-def test_owner_details_without_host_keeps_old_shape():
-    from hermes_cli import active_sessions as a
-
-    assert a.session_owner_details("s1", {"surface": "cli"}) == "Details: session s1 opened by cli."

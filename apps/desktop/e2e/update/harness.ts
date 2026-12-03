@@ -276,22 +276,18 @@ function exeOf(pid: number): string {
 }
 
 /**
- * Live Desktop main processes of this install: the packaged exe itself, not its zygote/renderer/gpu children
- * (`--type=`) and not the other binaries shipped beside it. `chrome_crashpad_handler` runs from the same
- * directory with no `--type=`; an app's handler outlives its main by a moment (re-parented to init), so a
- * directory-only match took the pre-update app's handler for the relaunched app and SIGTERMed the wrong pid.
- * A child between fork and exec still shows the main's exe and argv, so a candidate whose parent is itself a
- * candidate is that child, not a second app.
+ * Live Desktop main processes of this install (the packaged exe, not its zygote/renderer/gpu
+ * children). A child between fork and exec still shows the main's exe and argv, so a candidate
+ * whose parent is itself a candidate is that child, not a second app. Only the packaged exe
+ * counts: Crashpad's handler runs from the same dir with no `--type=`, is reparented to init, and
+ * can outlive the app it served, so the release dir alone would take it for a relaunched app.
  */
 export function desktopMainProcesses(facts: InstallFacts): ProcInfo[] {
-  const exeName = path.basename(fs.realpathSync(packagedExe(facts)))
+  const app = fs.realpathSync(packagedExe(facts))
 
-  const candidates = processesRunningFrom(releaseDir(facts)).filter(proc => {
-    // A main still running from a binary the update replaced reads as "<path> (deleted)".
-    const own = exeOf(proc.pid).replace(/ \(deleted\)$/, '')
-
-    return path.basename(own) === exeName && !/--type=/.test(proc.cmdline)
-  })
+  const candidates = processesRunningFrom(releaseDir(facts)).filter(
+    proc => exeOf(proc.pid) === app && !/--type=/.test(proc.cmdline)
+  )
 
   const pids = new Set(candidates.map(proc => proc.pid))
 

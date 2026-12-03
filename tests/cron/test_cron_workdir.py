@@ -18,21 +18,22 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _run_owned_job(job, tmp_path):
     """Exercise the production owner bridge with an isolated canonical store."""
     from gateway.session_contract import SessionRef
     from gateway.session_cron import current_execution, execute
-    from hermes_state_registry import acquire, release
+    from tests.fixtures.storage_seed import seed_session
 
     ref = SessionRef("test-profile", "cron-owner-session")
     admission_id = "cron-owner-admission"
     request_id = "cron-owner-request"
-    db = acquire(tmp_path / "state.db")
-    db.create_session(ref.session_id, source="cron")
+    persistence = storage_handle(tmp_path)
+    seed_session(persistence, ref.session_id, "cron")
     authority = SimpleNamespace(
-        db=db,
+        persistence=persistence,
         sessions={ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))},
         pending_results={},
     )
@@ -58,10 +59,7 @@ def _run_owned_job(job, tmp_path):
         assert authority._cron_cancellations == {}
         return tuple(authority.pending_results[admission_id]["result"]["cron_result"])
 
-    try:
-        return asyncio.run(run())
-    finally:
-        release(db)
+    return asyncio.run(run())
 
 
 @pytest.fixture()
@@ -401,8 +399,8 @@ def test_build_job_prompt_inline_script_receives_configured_workdir(monkeypatch,
     workdir.mkdir()
     observed: dict = {}
 
-    def run_script(script_path, workdir=None, cancel_event=None, interpreter=None, job_id=None):
-        observed["script_workdir"], observed["job_id"] = workdir, job_id
+    def run_script(script_path, workdir=None, cancel_event=None, interpreter=None):
+        observed["script_workdir"] = workdir
         return True, "collected data"
 
     monkeypatch.setattr(scheduler_script, "_run_job_script", run_script)
@@ -411,5 +409,4 @@ def test_build_job_prompt_inline_script_receives_configured_workdir(monkeypatch,
          "workdir": str(workdir)})
 
     assert observed["script_workdir"] == str(workdir)
-    assert observed["job_id"] == "inline"  # cards the script creates are owned by this job's owner chat
     assert "collected data" in prompt

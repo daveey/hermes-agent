@@ -57,14 +57,10 @@ class Archive:
     staged: str = ""  # staged_state() of exactly the index this archive captured
 
 
-def _env(cwd, index: Optional[str] = None, *, budget=None) -> dict:
+def _env(cwd, index: Optional[str] = None) -> dict:
     from hermes_cli._subprocess_compat import noninteractive_repo_git_env
-    env = noninteractive_repo_git_env(cwd, budget=budget)
+    env = noninteractive_repo_git_env(cwd)
     if env is None:
-        if budget is not None:  # a budgeted scan reports the tree unchecked (hermes_cli.git_budget)
-            from hermes_cli.git_budget import NO_FILTER_ENV, GitUnchecked, ensure_left
-            ensure_left(budget)
-            raise GitUnchecked(NO_FILTER_ENV)
         raise ArchiveError("git filter discovery failed")
     env.update(_IDENTITY)
     start = int(env["GIT_CONFIG_COUNT"])
@@ -78,7 +74,7 @@ def _env(cwd, index: Optional[str] = None, *, budget=None) -> dict:
 
 
 def _run(args, cwd, env, timeout: float = 300, stdin_text: Optional[str] = None):
-    return subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True,
+    return subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True, text=True,  # windows-footgun: ok -- encoding passed on the next line
                           encoding="utf-8", errors="surrogateescape", timeout=timeout,
                           input=stdin_text, stdin=None if stdin_text is not None else subprocess.DEVNULL,
                           check=False)

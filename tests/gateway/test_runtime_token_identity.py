@@ -14,14 +14,15 @@ import time
 import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
-from tests.child_log import ChildLog
+from tests.fixtures.child_env import hermes_child_env
 
 
 @pytest.mark.asyncio
 async def test_authenticated_token_can_create_without_identityless_permissions(tmp_path):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from gateway.run_runtime import initialize_gateway_runtime, start_gateway_runtime_api, publish_gateway_runtime_ready
+    from gateway.run_runtime import initialize_gateway_runtime, publish_gateway_runtime_ready
+    from gateway.run_runtime_listener import start_gateway_runtime_api
     from gateway.runtime_ownership import process_ownership
     from gateway.session_controls import AuthorityConnection
     from hermes_constants import get_hermes_home
@@ -104,8 +105,6 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
         user.mkdir()
         (home / 'config.yaml').write_text(json.dumps({
             'gateway': {'multiplex_profiles': False},
-            # A detached plugin installer otherwise outlives the daemon and races cleanup.
-            'security': {'allow_lazy_installs': False},
             'model': {'provider': 'custom', 'default': 'local-wire-stub',
                       'base_url': 'http://127.0.0.1:1/v1'},
             'terminal': {'cwd': str(tmp_path)},
@@ -114,14 +113,14 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
         }))
         root = Path(__file__).resolve().parents[2]
         token = secrets.token_urlsafe(32)
-        env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TZ') if key in os.environ}
+        env = hermes_child_env(('PATH', 'LANG', 'TZ'))
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                    PYTHONPATH=str(root), PYTHONUNBUFFERED='1', HERMES_DASHBOARD_SESSION_TOKEN=token)
         if layout == 'long-temp':
             temp = tmp_path / ('t' * 120)
             temp.mkdir()
             env['TMPDIR'] = str(temp)
-        with ChildLog(tmp_path / 'daemon.log') as log:
+        with (tmp_path / 'daemon.log').open('w+') as log:
             process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
                                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             control_path = None
@@ -133,7 +132,8 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
                     if descriptor.get('state') == 'ready':
                         break
                     time.sleep(.05)
-                assert descriptor.get('state') == 'ready', (descriptor, log.text())
+                log.seek(0)
+                assert descriptor.get('state') == 'ready', (descriptor, log.read())
                 assert descriptor['pid'] == process.pid
                 control_path = resolve_client_socket_path(home)
                 assert control_path is not None
@@ -164,8 +164,6 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
                 process.send_signal(signal.SIGINT)
                 assert process.wait(timeout=20) == 0
                 assert not control_path.exists()
-                if control_path.parent != home:  # the fallback dir the gateway made goes with it
-                    assert not control_path.parent.exists()
                 assert not (home / 'gateway.sock.path').exists()
                 if port:
                     with socket.socket() as peer:
@@ -181,5 +179,5 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
-                if control_path is not None and control_path.parent != home and control_path.parent.exists():
+                if control_path is not None and control_path.parent != home:
                     control_path.parent.rmdir()

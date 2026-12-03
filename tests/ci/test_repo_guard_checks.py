@@ -27,7 +27,7 @@ def _git_env(name: str = "Main", email: str = "teknium@example.com") -> dict[str
 
 def git(repo: Path, *args: str, author: tuple[str, str] = ("Main", "teknium@example.com")) -> str:
     return subprocess.run(["git", *args], cwd=repo, env=_git_env(*author), capture_output=True,
-                          text=True, check=True, stdin=subprocess.DEVNULL, timeout=60).stdout
+                          text=True, encoding="utf-8", check=True, stdin=subprocess.DEVNULL, timeout=60).stdout
 
 
 def commit(repo: Path, files: dict[str, str | bytes], author=("Main", "teknium@example.com")) -> str:
@@ -109,6 +109,51 @@ def test_unrelated_history_fails_and_publishes_the_history_artifact(repo, step):
     assert step.artifact("history-check")[0]["source"] == "unrelated histories"
 
 
+
+def _merge_ref_checkout(repo: Path, branch: str) -> str:
+    """Check out what a pull_request run checks out: main merged with the PR head (refs/pull/N/merge)."""
+    head = git(repo, "rev-parse", branch).strip()
+    git(repo, "checkout", "-q", "--detach", "origin/main")
+    git(repo, "merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "merge", head)
+    return head
+
+
+def test_orphan_pr_fails_even_when_the_checkout_is_the_merge_ref(repo, step):
+    git(repo, "checkout", "-q", "--orphan", "orphan")
+    commit(repo, {"b": "2"})
+    head = _merge_ref_checkout(repo, "orphan")
+    failed = step.run(repo, "check_common_ancestor.py", _HERMES_PR_HEAD_SHA=head)
+    assert failed.returncode == 1, failed.stdout
+    assert "::error::This PR has no common ancestor with main." in failed.stdout
+
+
+def test_pr_that_merged_an_unrelated_root_fails(repo, step):
+    git(repo, "checkout", "-q", "--orphan", "orphan")
+    commit(repo, {"b": "2"})
+    git(repo, "checkout", "-q", "-b", "graft", "main")
+    git(repo, "merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "graft", "orphan")
+    orphan_root = git(repo, "rev-parse", "orphan").strip()
+    head = _merge_ref_checkout(repo, "graft")
+    failed = step.run(repo, "check_common_ancestor.py", _HERMES_PR_HEAD_SHA=head)
+    assert failed.returncode == 1, failed.stdout
+    [status] = step.artifact("history-check")
+    assert status["results"][0]["title"] == "Unrelated history merged into this PR"
+    assert status["results"][0]["detail"] == orphan_root
+
+
+def test_related_pr_passes_and_an_unresolvable_head_fails_closed(repo, step):
+    git(repo, "checkout", "-q", "-b", "feature")
+    commit(repo, {"a": "1"})
+    head = _merge_ref_checkout(repo, "feature")
+    passed = step.run(repo, "check_common_ancestor.py", _HERMES_PR_HEAD_SHA=head)
+    assert passed.returncode == 0, passed.stdout
+    assert step.artifact("history-check") == []
+
+    for missing in ("", "0" * 40):
+        failed = step.run(repo, "check_common_ancestor.py", _HERMES_PR_HEAD_SHA=missing)
+        assert failed.returncode == 1, failed.stdout
+        assert step.artifact("history-check")[0]["results"][0]["title"] == "PR head unavailable"
+
 def test_only_unmapped_human_emails_fail_the_contributor_check(repo, step):
     commit(repo, {"contributors/emails/mapped@x.org": "alice\n",
                   "scripts/releases/authors_legacy.py": 'AUTHOR_MAP = {"legacy@y.org": "bob"}\n'})
@@ -124,6 +169,21 @@ def test_only_unmapped_human_emails_fail_the_contributor_check(repo, step):
     assert "python3 scripts/add_contributor.py zoe@example.net <github-username>" in failed.stdout
     [status] = step.artifact("contributor-check")
     assert status["results"][0]["detail"] == "zoe@example.net (Zoë New)"
+
+
+def test_contributor_check_matches_a_mapping_whatever_case_the_commit_uses(repo, step):
+    # The directory cannot hold two case variants of one email (case-collision guard),
+    # so a commit stamped `Mapped@` must pass through the `mapped@` file.
+    commit(repo, {"contributors/emails/mapped@x.org": "alice\n",
+                  "scripts/releases/authors_legacy.py": 'AUTHOR_MAP = {"legacy@y.org": "bob"}\n'})
+    for email in ("Mapped@X.org", "LEGACY@y.org"):
+        commit(repo, {email: "x"}, author=("Known", email))
+    assert step.run(repo, "check_contributor_emails.py").returncode == 0
+
+    # A folder named like the email is not a mapping: release notes read files only.
+    commit(repo, {"contributors/emails/jane@example.com/login.txt": "jane\n"})
+    commit(repo, {"j": "1"}, author=("Jane", "Jane@example.com"))
+    assert step.run(repo, "check_contributor_emails.py").returncode == 1
 
 
 def test_supply_chain_scan_flags_payload_lines_but_not_lockfiles(repo, step):
@@ -172,6 +232,12 @@ def test_supply_chain_scan_passes_a_moved_file_whose_old_path_keeps_a_forwarding
     assert _scan_pr(repo, step, base, {"new/pkg/mod.py": module, "pkg/mod.py": FORWARD}) == "false"
 
 
+def test_supply_chain_scan_passes_a_move_into_a_folder_git_quotes(repo, step):
+    module, _ = _module_with_payload()
+    base = commit(repo, {"pkg/mod.py": module})
+    assert _scan_pr(repo, step, base, {"n\u00e9w/pkg/mod.py": module, "pkg/mod.py": FORWARD}) == "false"
+
+
 def test_supply_chain_scan_flags_a_payload_line_added_to_a_moved_or_new_file(repo, step):
     module, new_payload = _module_with_payload()
     base = commit(repo, {"pkg/mod.py": module})
@@ -192,7 +258,7 @@ def test_supply_chain_scan_flags_a_payload_line_copied_from_a_file_that_keeps_it
 def test_supply_chain_scan_flags_the_second_copy_of_a_moved_file(repo, step):
     module, _ = _module_with_payload()
     base = commit(repo, {"pkg/mod.py": module})
-    twice = {"new/a.py": module, "new/b.py": module, "pkg/mod.py": FORWARD}
+    twice = {"new/a/mod.py": module, "new/b/mod.py": module, "pkg/mod.py": FORWARD}
     assert _scan_pr(repo, step, base, twice) == "true"
 
 
@@ -214,64 +280,6 @@ def test_dependency_bounds_report_lists_only_floor_only_specs(repo, step):
     assert report == '"loose>=2.1"\n'
 
 
-def _drop_object(repo: Path, rev: str) -> None:
-    """Delete ``rev``'s loose object, as a partial clone that lost its promisor would lack it."""
-    sha = git(repo, "rev-parse", rev).strip()
-    (repo / ".git" / "objects" / sha[:2] / sha[2:]).unlink()
-
-
-@pytest.mark.parametrize("scan", ["patterns", "dependency-bounds"])
-@pytest.mark.parametrize("broken", ["nonexistent base", "unreadable base tree"])
-def test_supply_chain_scans_fail_when_git_cannot_diff_the_pr(repo, step, scan, broken):
-    base = commit(repo, {"pyproject.toml": 'deps = ["old>=1,<2"]\n', "pkg/a.py": "x = 1\n"})
-    head = commit(repo, {"pyproject.toml": 'deps = ["loose>=2"]\n', "pkg/a.py": "x = 2\n"})
-    if broken == "nonexistent base":
-        base = "0" * 40
-    else:
-        _drop_object(repo, f"{base}^{{tree}}")
-    failed = step.run(repo, "scan_supply_chain.py", scan, _HERMES_PR_BASE_SHA=base,
-                      _HERMES_PR_HEAD_SHA=head)
-    assert failed.returncode == 2, failed.stdout + failed.stderr
-    assert f"::error::Could not diff this PR, so the {scan} scan did not run: git diff {base}...{head} exited 128" \
-        in failed.stdout
-    assert "fatal:" in failed.stdout
-    assert "found" not in step.outputs()
-
-
-@pytest.mark.parametrize("scan", ["patterns", "dependency-bounds"])
-def test_supply_chain_scans_pass_a_pr_that_changes_nothing(repo, step, scan):
-    head = git(repo, "rev-parse", "HEAD").strip()
-    passed = step.run(repo, "scan_supply_chain.py", scan, _HERMES_PR_BASE_SHA=head, _HERMES_PR_HEAD_SHA=head)
-    assert passed.returncode == 0, passed.stdout + passed.stderr
-    assert step.outputs()["found"] == "false"
-
-
-def _pr_diff_report(monkeypatch, repo: Path):
-    monkeypatch.chdir(repo)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.syspath_prepend(str(SCRIPTS))
-    import pr_diff_report
-    return pr_diff_report
-
-
-def test_base_snapshot_extraction_tells_a_missing_snapshot_from_an_unreadable_base(repo, tmp_path, monkeypatch):
-    report = _pr_diff_report(monkeypatch, repo)
-    snapshot = report.PROMPT_SURFACE_SNAPSHOT
-    without = git(repo, "rev-parse", "HEAD").strip()
-    report.extract_base_snapshot(without, tmp_path / "none")
-    assert not (tmp_path / "none" / snapshot).exists()
-
-    with_snapshot = commit(repo, {f"{snapshot}/tool.json": "{}\n"})
-    report.extract_base_snapshot(with_snapshot, tmp_path / "some")
-    assert (tmp_path / "some" / snapshot / "tool.json").read_text(encoding="utf-8") == "{}\n"
-
-    _drop_object(repo, f"{with_snapshot}:tests")
-    with pytest.raises(subprocess.CalledProcessError):
-        report.extract_base_snapshot(with_snapshot, tmp_path / "unreadable")
-    with pytest.raises(subprocess.CalledProcessError):
-        report.extract_base_snapshot("0" * 40, tmp_path / "bad-sha")
-
-
 def test_emit_publishes_the_report_only_when_the_flag_is_true(repo, step):
     (step.runner_temp / "supply-chain-unbounded.txt").write_text('"loose>=2.1"\n', encoding="utf-8")
     step.run(repo, "review_status.py", "emit", "dependency-bounds", FOUND="false")
@@ -281,36 +289,6 @@ def test_emit_publishes_the_report_only_when_the_flag_is_true(repo, step):
     step.run(repo, "review_status.py", "emit", "dependency-bounds", FOUND="true")
     [status] = step.review_status()
     assert status["results"][0]["detail"] == '"loose>=2.1"\n'
-
-
-@pytest.mark.parametrize(("check", "title"), [
-    ("supply-chain-scan", "The supply-chain pattern scan did not run"),
-    ("dependency-bounds", "The dependency-bounds scan did not run"),
-])
-@pytest.mark.parametrize(("found", "shown"), [(None, "unset"), ("", "empty"), ("TRUE", "`TRUE`")])
-def test_emit_reports_a_check_that_wrote_no_verdict_as_not_run(repo, step, check, title, found, shown):
-    """A failed scan writes no found=, so the workflow hands emit FOUND='': that is no clean scan."""
-    env = {} if found is None else {"FOUND": found}
-    assert step.run(repo, "review_status.py", "emit", check, **env).returncode == 0
-    assert step.review_status() == [{"source": "supply chain", "results": [{
-        "kind": "action_required", "title": title,
-        "summary": f"The step that runs the {title.removeprefix('The ').removesuffix(' did not run')} "
-                   f"wrote no verdict (FOUND is {shown}), so this PR was not checked. "
-                   "This is not a clean result.",
-        "how_to_fix": "See the failing step in the job log (for a supply-chain scan: git could not "
-                      "diff the PR), fix the cause and rerun the job."}]}]
-
-
-def test_a_scan_with_no_verdict_survives_the_supply_chain_merge(repo, step):
-    """Emit then merge, as repo-guards.yml runs them, with the patterns scan's FOUND empty."""
-    step.run(repo, "review_status.py", "emit", "supply-chain-scan", FOUND="")
-    scan_status = step.outputs()["review_status"]
-    step.output.unlink()
-    step.run(repo, "review_status.py", "emit", "dependency-bounds", FOUND="false")
-    step.run(repo, "review_status.py", "merge", "supply-chain", "SCAN", "DEPS",
-             SCAN=scan_status, DEPS=step.outputs()["review_status"])
-    [status] = step.artifact("supply-chain")
-    assert [r["title"] for r in status["results"]] == ["The supply-chain pattern scan did not run"]
 
 
 def test_merge_concatenates_the_supply_chain_statuses_and_skips_malformed_ones(repo, step):
@@ -376,3 +354,30 @@ def test_uv_lock_retries_only_registry_failures(tmp_path, monkeypatch, capsys, p
     assert out.count("::warning::") == len(sleeps)
     if verdict == "timed-out":
         assert "Resolving dependencies" in out  # the stopped attempt's log is still shown
+
+
+def test_pr_head_counts_a_head_that_only_the_last_fetch_brings_in(repo, tmp_path, monkeypatch):
+    sys.path.insert(0, str(SCRIPTS.parents[1]))
+    from scripts.ci import check_common_ancestor as guard
+
+    remote = tmp_path / "remote"
+    git(tmp_path, "clone", "-q", str(repo), str(remote))
+    head = commit(remote, {"pr": "1"})
+    git(repo, "remote", "add", "origin", str(remote))
+    real_git, fetches = guard._git, []
+
+    def flaky_git(*args: str) -> subprocess.CompletedProcess:
+        if args[0] == "fetch":
+            fetches.append(args)
+            if len(fetches) < guard.FETCH_ATTEMPTS:
+                return subprocess.CompletedProcess(("git", *args), 128, "", "transient")
+        return real_git(*args)
+
+    for key in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(guard, "_git", flaky_git)
+    monkeypatch.setattr(guard.time, "sleep", lambda _s: None)
+    monkeypatch.setenv("_HERMES_PR_HEAD_SHA", head)
+    assert guard.pr_head() == head
+    assert len(fetches) == guard.FETCH_ATTEMPTS

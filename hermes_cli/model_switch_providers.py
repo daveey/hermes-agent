@@ -11,8 +11,6 @@ import http.client
 import os
 import time
 import threading as _threading
-import contextlib
-import contextvars as _contextvars
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 from agent.command_token_source import build_command_token_provider, materialize_probe_api_key
@@ -166,29 +164,6 @@ def _fetch_picker_live_models(
 _picker_prewarm_done = _threading.Event()
 
 
-# [daveey] One picker build asks about the same pool from several sections (raw-pool, overlay,
-# canonical rows): ~2 full ``load_pool`` reads per provider, about half of a ``model.options``
-# call (design t_01a1d563 card J). The answer is memoized for the duration of ONE build only,
-# never across calls, so a credential added or exhausted is seen by the next build.
-_POOL_STATE_MEMO: _contextvars.ContextVar[Optional[dict]] = _contextvars.ContextVar(
-    "picker_pool_state_memo", default=None)
-_AUTH_STORE_MEMO_KEY = ("auth.json",)  # tuple: never collides with a provider-slug key
-
-
-def _picker_pool(provider: str):
-    """``load_pool(provider)``, shared while a picker build is running (see
-    ``_POOL_STATE_MEMO``); outside a build every call loads afresh."""
-    memo = _POOL_STATE_MEMO.get()
-    key = (provider or "").strip().lower()
-    if memo is not None and key in memo:
-        return memo[key]
-    from agent.credential_pool import load_pool
-    pool = load_pool(provider)  # a load error propagates (not memoized): the caller's except handles it
-    if memo is not None:
-        memo[key] = pool
-    return pool
-
-
 def _credential_pool_is_usable(provider: str, *, raw_pool_present: bool = False, for_picker: bool = False) -> bool:
     """Whether *provider* has a credential that can be selected now.
 
@@ -198,27 +173,13 @@ def _credential_pool_is_usable(provider: str, *, raw_pool_present: bool = False,
     accepts a pool whose entries are all in cooldown: a rate-limited provider is not a signed-out
     one, and limits are per-model for many providers, so another model may still work."""
     try:
-        pool = _picker_pool(provider)
+        from agent.credential_pool import load_pool
+        pool = load_pool(provider)
         if pool.has_credentials():
             return for_picker or pool.has_available()
     except Exception:
         pass
     return raw_pool_present
-
-
-@contextlib.contextmanager
-def picker_build_scope():
-    """Share pool reads across one picker build; nested scopes reuse the outer one."""
-    if _POOL_STATE_MEMO.get() is not None:
-        yield
-        return
-    from hermes_cli.auth_pool_read_scope import auth_pool_read_scope
-    token = _POOL_STATE_MEMO.set({})
-    try:
-        with auth_pool_read_scope():
-            yield
-    finally:
-        _POOL_STATE_MEMO.reset(token)
 
 
 def prewarm_picker_cache_async() -> Optional[_threading.Thread]:
@@ -340,34 +301,11 @@ def _iter_builtin_candidates(models_dev_data: dict, excluded: set, seen: set):
             yield hermes_id, mdev_id, pconfig, env_vars
 
 
-def _picker_auth_store() -> dict:
-    """``_load_auth_store()`` for the READ-ONLY checks below. Inside a picker build the parse is
-    shared while the file's version is unchanged (a ``load_pool`` seed that persists mid-build
-    changes it, and the next check re-reads); callers must not mutate the result."""
-    from hermes_cli.auth import _auth_file_path, _load_auth_store
-    memo = _POOL_STATE_MEMO.get()
-    if memo is None:
-        return _load_auth_store()
-    from utils import file_cache_version
-    path = _auth_file_path()
-    try:
-        version = (str(path), file_cache_version(path))
-    except OSError:
-        # A missing/unstatable file must retain the loader's normal fallback behavior.
-        # Without a trustworthy version, do not memoize that fallback.
-        return _load_auth_store()
-    cached = memo.get(_AUTH_STORE_MEMO_KEY)
-    if cached is not None and cached[0] == version:
-        return cached[1]
-    store = _load_auth_store()
-    memo[_AUTH_STORE_MEMO_KEY] = (version, store)
-    return store
-
-
 def _auth_store_has_provider(*keys: str) -> bool:
     """True when ``auth.json`` has a ``providers`` entry under any of *keys*."""
     try:
-        store = _picker_auth_store()
+        from hermes_cli.auth import _load_auth_store
+        store = _load_auth_store()
         providers_store = store.get("providers", {})
         return bool(store and any(k in providers_store for k in keys))
     except Exception as exc:
@@ -378,7 +316,8 @@ def _auth_store_has_provider(*keys: str) -> bool:
 def _raw_pool_usable(hermes_id: str, *, for_picker: bool = False) -> bool:
     """Section-1 pool check: only consult the pool when auth.json lists a raw entry."""
     try:
-        store = _picker_auth_store()
+        from hermes_cli.auth import _load_auth_store
+        store = _load_auth_store()
         if store and store.get("credential_pool", {}).get(hermes_id):
             return _credential_pool_is_usable(hermes_id, raw_pool_present=True, for_picker=for_picker)
     except Exception:
@@ -1127,8 +1066,8 @@ def _lap_bare_custom_row(b: _PickerBuild, custom_providers: list | None) -> None
         default_model = b.current_model
     else:
         try:
-            from hermes_cli.config import load_config_readonly
-            cfg_model = load_config_readonly().get("model")
+            from hermes_cli.config import load_config
+            cfg_model = load_config().get("model")
         except Exception:  # health: allow BLE001 -- config.yaml may be user-edited or mid-migration; a read failure must degrade to "no row", never crash the picker
             cfg_model = None
         # config.model can be a bare string in older configs (see load_picker_context);
@@ -1290,7 +1229,6 @@ def _build_curated_lists(current_provider: str, current_base_url: str, current_m
     return curated
 
 
-@picker_build_scope()
 def list_authenticated_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, *, force_fresh_nous_tier: bool = False,
@@ -1402,9 +1340,12 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
                 continue
             models = row.get("models") or []
             if current_model not in models:
+                from hermes_cli.model_retirement import model_retirement
                 from hermes_cli.models import _model_requires_account_discovery
 
-                if _model_requires_account_discovery(row.get("slug"), current_model):
+                # A retired saved model is not re-offered; a live catalog that lists it still does.
+                if (_model_requires_account_discovery(row.get("slug"), current_model)
+                        or model_retirement(str(row.get("slug") or ""), current_model)):
                     break
                 row["models"] = [current_model, *models]
                 row["total_models"] = row.get("total_models", len(models)) + 1
@@ -1431,6 +1372,23 @@ def _prepend_moa_picker_provider(providers: list[dict], current_provider: str = 
         return providers
 
 
+def _with_local_runtime_row(providers: list[dict], current_provider: str, current_base_url: str,
+                            current_model: str, *, max_models: int | None = None,
+                            excluded_providers: list | None = None) -> list[dict]:
+    """The managed llama.cpp runtime's Local row, built by the same inventory helper the
+    desktop/CLI payload uses (#152473); the row reads the current selection, honours
+    ``excluded_providers`` and caps its models like every other row (``total_models`` stays full)."""
+    from hermes_cli.inventory import ConfigContext, inject_local_runtime_row
+    ctx = ConfigContext(current_provider=current_provider or "", current_model=current_model or "",
+                        current_base_url=current_base_url or "", user_providers={}, custom_providers=[],
+                        excluded_providers=list(excluded_providers or []))
+    rows, local_row = inject_local_runtime_row(providers, ctx)
+    if local_row is not None:
+        local_row["models"] = _cap_models(list(local_row["models"]), max_models, str(local_row.get("slug") or ""))
+    rows.sort(key=lambda r: not r.get("is_current"))  # stable: a current Local row leads, like the rest
+    return rows
+
+
 def list_picker_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, max_models: int | None = None, current_model: str = "",
@@ -1452,6 +1410,8 @@ def list_picker_providers(
         current_model=current_model, for_picker=True, excluded_providers=excluded_providers,
         non_blocking_catalogs=non_blocking_catalogs, probe_custom_providers=probe_custom_providers,
         probe_current_custom_provider=probe_current_custom_provider)
+    providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
+                                        max_models=max_models, excluded_providers=excluded_providers)
     if include_moa:
         providers = _prepend_moa_picker_provider(providers, current_provider=current_provider)
 
@@ -1478,7 +1438,8 @@ def list_picker_providers(
 
 def _attach_window_model_notes(providers: list[dict]) -> None:
     """Nous on a usage-window plan, for the messaging pickers (same words as the CLI/TUI/desktop pickers):
-    ``model_labels`` {id: "Large" | "Free"} (plan shape, any-age snapshot; other levels carry no tag), and
+    ``model_labels`` {id: "3×" | "0.4×" | "<0.1×" | "Free"} (the gateway's multiplier as sent; plan shape, any-age
+    snapshot; rows without one carry no chip), and
     from a fresh snapshot only (a stale percent would mislabel it) ``plan_line`` (the limit line: "Weekly
     limit reached · resets in 21h · paid models now use your credits (pay as you go)").
     Every field is omitted when empty and for any account not on a window plan. Never raises."""
@@ -1486,7 +1447,7 @@ def _attach_window_model_notes(providers: list[dict]) -> None:
         nous = next((p for p in providers if str(p.get("slug", "")).lower() == "nous"), None)
         if nous is None:
             return
-        from hermes_cli.model_picker_usage import nous_picker_usage, usage_level_label, usage_tag_levels
+        from hermes_cli.model_picker_usage import nous_picker_usage, usage_chip_label
         fresh = nous_picker_usage()
         usage = fresh or nous_picker_usage(any_age=True)
         if usage is None:
@@ -1494,8 +1455,8 @@ def _attach_window_model_notes(providers: list[dict]) -> None:
         from agent.plan_limits import cached_pricing
         pricing = cached_pricing()  # this profile's catalog only (cache-only, no credential refresh)
         models = [str(m) for m in nous.get("models", [])]
-        # Subscription-billed rows carry no tag (usage_tag_levels).
-        labels = {m: label for m, lv in usage_tag_levels(models, pricing).items() if (label := usage_level_label(lv))}
+        # Subscription-billed rows carry no chip (usage_chip_label).
+        labels = {m: label for m in models if (label := usage_chip_label(m, pricing))}
         if labels:
             nous["model_labels"] = labels
         if fresh is None:

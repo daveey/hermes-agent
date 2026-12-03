@@ -84,7 +84,7 @@ canonical_method("prompt.resolve_unknown", params=PromptResolveUnknownParams, re
 
 
 class SessionMutateParams(Params):
-    """``operation`` + ``payload`` are validated by ``hermes_state_mutations.validate_action``;
+    """``operation`` + ``payload`` are validated by ``persistence.authority.runtime.parse_mutation``;
     ``expected_generation`` is required for delete/rewind/reset/branch/model/compress/reasoning/workspace.
     ``reasoning`` (``{effort}``) and ``workspace`` (``{cwd}``, refused ``session_busy`` mid-turn) rewrite
     the session's frozen policy: session-scope ``/reasoning`` and Desktop's Move to project. ``edit_policy``
@@ -114,7 +114,7 @@ canonical_method("session.mutate", params=SessionMutateParams, result=SessionMut
 
 
 class SessionPruneParams(Params):
-    """Exactly one of ``filters`` (``SessionDB.prune_sessions`` keyword filters, as
+    """Exactly one of ``filters`` (``older_than_days``, ``source`` and ``PruneCriteria`` fields, as
     ``hermes sessions prune`` builds them) or ``never_active_days`` (``--never-active``)."""
 
     filters: dict[str, JsonValue] | None = None
@@ -176,17 +176,15 @@ class SessionInventoryFields(Result):
     unknown_toolsets: list[str] | None = None  # main's "Unknown toolsets" warning, judged by the gateway
     # The resident agent's status-bar usage (``gateway/session_usage.py::snapshot_usage``); absent agentless.
     usage: Usage | None = None
-    # A create / resume reply that went out before its inventory was built (a loaded gateway, or a
-    # ``oneshot`` / ``tool`` client that renders no banner): the inventory fields above are empty.
-    # A later ``session.info`` event carries the built inventory with ``inventory_pending: false``.
-    inventory_pending: bool | None = None
 
 
 class CanonicalClientLabel(Result):
-    """The client a session's creator declared itself as (``session.create`` ``client``)."""
+    """The client a session's creator declared itself as (``session.create`` ``client``); ``kind`` only
+    when it named one this owner knows."""
 
     name: str
     version: str | None = None
+    kind: str | None = None
 
 
 class CanonicalSessionInfo(SessionInventoryFields, OpenModel):
@@ -258,10 +256,57 @@ class SessionStats(Result):
     provider: str
     fallback_model: str | None = None
     plan_gauge: PlanGauge | None = None
+    # ``agent/prompt_cache_clock.py::prompt_cache_warm_until``: epoch seconds; absent = unknown.
+    prompt_cache_warm_until: float | None = None
 
 
 canonical_method("session.stats", params=SessionStatsParams, result=SessionStats,
                  doc="The session.usage dict on demand: what main's classic CLI read off its agent.")
+
+
+class SessionAccountUsageParams(Params):
+    session_id: str
+
+
+class NousUsageBar(Result):
+    """``agent.billing_usage.UsageBar``: one dollar bar (``topup`` has no cap, so total == remaining)."""
+
+    kind: Literal["plan", "topup"]
+    remaining_usd: float
+    total_usd: float
+    spent_usd: float = 0.0
+
+
+class NousUsageDollars(Result):
+    """``agent.billing_usage.UsageModel`` in numbers: the classic CLI's two-bar Nous balance block."""
+
+    available: bool
+    status: str = "free"
+    plan_name: str | None = None
+    renews_at: str | None = None
+    renews_display: str | None = None
+    subscription_remaining_usd: float | None = None
+    topup_remaining_usd: float | None = None
+    total_spendable_usd: float | None = None
+    plan_bar: NousUsageBar | None = None
+    topup_bar: NousUsageBar | None = None
+
+
+class SessionAccountUsage(Result):
+    """``gateway/session_usage.py::account_usage``: the account blocks of ``/usage``. ``lines``: the
+    route's provider plan limits. ``nous_lines``: the Nous balance whenever Nous is signed in on the
+    profile, after them (headed as a separate account off a Nous route). ``nous_route``: the route is
+    Nous inference, so the ``/topup`` CTA applies. ``nous_usage``: on a Nous route, the same account
+    read's dollar model, so the CLI draws its two bars without reading the account again."""
+
+    lines: list[str]
+    nous_lines: list[str] = []
+    nous_route: bool
+    nous_usage: NousUsageDollars | None = None
+
+
+canonical_method("session.account_usage", params=SessionAccountUsageParams, result=SessionAccountUsage,
+                 doc="The /usage account blocks for this session's route: provider plan limits, then the Nous balance.")
 
 
 class RollbackSessionDiffParams(Params):
@@ -459,6 +504,48 @@ canonical_method("cron.cancel", params=CronAdmissionParams, result=CronCancelRes
                  doc="Cancel a queued cron admission or latch cancellation on a started one.")
 
 
+# ── inbox (gateway/session_inbox.py) ──────────────────────────────────────────────────────────
+
+
+class InboxListParams(ProfileParams):
+    limit: int = 50
+
+
+class InboxItem(Result):
+    """A scheduled job's finished (or still running) run session filed into the profile's Inbox."""
+
+    session_id: str
+    job_id: str
+    job_name: str
+    delivered_at: float
+    preview: str
+    unread: bool
+    running: bool
+
+
+class InboxListResult(Result):
+    items: list[InboxItem]
+    unread_count: int
+
+
+canonical_method("inbox.list", params=InboxListParams, result=InboxListResult,
+                 doc="The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first.")
+
+
+class InboxReadParams(ProfileParams):
+    session_id: str
+    read: bool = True
+
+
+class InboxReadResult(Result):
+    session_id: str
+    unread: bool
+
+
+canonical_method("inbox.read", params=InboxReadParams, result=InboxReadResult,
+                 doc="Mark one Inbox item read (or unread): the session's shared last_read_at watermark.")
+
+
 class KanbanRunParams(Params):
     board: str
     task_id: str
@@ -529,67 +616,6 @@ canonical_method("worker.register", params=WorkerRegisterParams, result=WorkerEx
                  doc="Register a compute worker execution on an idle session.")
 canonical_method("worker.adopt", params=WorkerScopeParams, result=WorkerExecution,
                  doc="Adopt a registered execution after verifying the live producer claim.")
-
-
-class WorkerCredentialsParams(WorkerScopeParams):
-    epoch: int
-
-
-class WorkerCredentialsResult(Result):
-    api_key: str | None
-    environment: dict[str, str]
-    entries: list[list[JsonValue]]
-
-
-canonical_method("worker.credentials", params=WorkerCredentialsParams, result=WorkerCredentialsResult,
-                 doc="Resolve private launch material for the live exact adopted execution.")
-
-
-class WorkerTurnLeaseParams(WorkerScopeParams):
-    epoch: int
-    holder: str
-
-
-class WorkerSessionContextParams(WorkerScopeParams):
-    epoch: int
-    target: str
-
-
-class WorkerSessionContextResult(Result):
-    session: dict[str, JsonValue]
-
-
-canonical_method("worker.sessionContext", params=WorkerSessionContextParams, result=WorkerSessionContextResult,
-                 doc="Fresh owner-fenced lineage session context, without write receipts or sequence changes.")
-
-
-class WorkerTurnLeaseResult(Result):
-    expires_at: float | None
-
-
-canonical_method("worker.turnLease", params=WorkerTurnLeaseParams, result=WorkerTurnLeaseResult,
-                 doc="Fresh owner-fenced exact-holder turn lease expiry; never a persistence receipt.")
-
-
-class WorkerNativeOriginParams(WorkerTurnLeaseParams):
-    pass
-
-
-class NativeOwnerInput(Result):
-    message_id: int
-    at: float
-    message_uid: str
-    directive: str
-
-
-class WorkerNativeOriginResult(WorkerTurnLeaseResult):
-    source: str | None
-    assignment_lineage: list[str]
-    owner_input: NativeOwnerInput | None = None
-
-
-canonical_method("worker.nativeOrigin", params=WorkerNativeOriginParams, result=WorkerNativeOriginResult,
-                 doc="Fresh owner-fenced lease, consistent creation source and execution publication lineage.")
 
 
 class WorkerPersistParams(WorkerScopeParams):

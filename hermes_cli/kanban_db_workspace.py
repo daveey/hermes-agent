@@ -7,11 +7,9 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
-from hermes_cli import kanban_lockguard as _kanban_lockguard
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
 import time
 import unicodedata
@@ -21,7 +19,7 @@ from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
-from hermes_cli.kanban_workspace_jobs import defer_owned_job_cleanup
+from utils.git import run_git
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -65,15 +63,7 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    return run_git(["-C", str(repo_root), *args], cwd=None, env=env, timeout=timeout)
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -118,8 +108,7 @@ def _conn_uses_path(
             other_key = _path_key(Path(other).expanduser().resolve(strict=False))
         except OSError:
             continue
-        if (Path(other_key).is_relative_to(Path(key))
-                or Path(key).is_relative_to(Path(other_key))):
+        if other_key == key:
             return True
     return False
 
@@ -137,8 +126,11 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
     current_file = _main_db_file(conn)
     current = Path(current_file).resolve() if current_file else None
     candidates = [_kb.kanban_home() / "kanban.db"]
-    from hermes_cli import kanban_db_boards as _kdb_boards  # late: import cycle
-    candidates += [path for _slug, path in _kdb_boards.named_board_db_files()]
+    root = _kb.boards_root()
+    if root.is_dir():
+        for child in root.iterdir():
+            if child.is_dir():
+                candidates.append(child / "kanban.db")
     found: list[Path] = []
     seen: set[Path] = set()
     for path in candidates:
@@ -156,7 +148,7 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
 
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
     uri = db_file.as_uri() + "?mode=ro"
-    other = _kanban_lockguard.connect(uri, uri=True, timeout=1.0)
+    other = sqlite3.connect(uri, uri=True, timeout=1.0)
     try:
         other.row_factory = sqlite3.Row
         return _conn_uses_path(other, task_id, key, exclude_task_id=False)
@@ -203,11 +195,6 @@ def _workspace_in_use_by_other(
         except (OSError, sqlite3.Error) as exc:
             _kb._log.warning(
                 "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
-            )
-            from hermes_cli import kanban_gc_alert  # late: kanban_db imports this module
-            kanban_gc_alert.report(
-                conn, str(db_file),
-                f"workspace cleanup for {task_id} deferred (cannot tell whether another task still uses it): {exc!r}",
             )
             return "unknown"
     return None
@@ -365,55 +352,10 @@ def _is_managed_scratch_path(p: Path) -> bool:
     return _managed_scratch_path_info(p)[0]
 
 
-def _scratch_tree_removable(path: Path) -> bool:
-    """Only remove scratch proven free of Git metadata and scan uncertainty.
-
-    Managed storage is not proof that its contents are disposable: workers can
-    clone repositories or create linked worktrees anywhere below it. Preserve
-    the WHOLE scratch tree, even for clean/pushed repositories; repository-aware
-    teardown belongs to their owner, not generic scratch cleanup. Never follow
-    symlinks or execute Git/config/hooks while inspecting untrusted contents.
-    """
-    pending = [path]
-    try:
-        while pending:
-            directory = pending.pop()
-            if not stat.S_ISDIR(directory.lstat().st_mode):
-                return False
-            with os.scandir(directory) as entries:
-                names = set()
-                for entry in entries:
-                    names.add(entry.name)
-                    if entry.name == ".git" or entry.is_symlink():
-                        return False
-                    mode = entry.stat(follow_symlinks=False).st_mode
-                    if stat.S_ISDIR(mode):
-                        pending.append(Path(entry.path))
-                # Bare repositories (including reftable storage) have no .git.
-                # Names alone deliberately err towards preserving uncertain data.
-                if {"HEAD", "objects"} <= names and names & {"refs", "reftable"}:
-                    return False
-    except OSError:
-        return False
-    return True
-
-
-def _log_scratch_removal(conn: sqlite3.Connection, task_id: str, wp: Path, what: str) -> None:
-    """INFO line naming who removed a scratch workspace, so an agent that later
-    finds its cwd gone (checkpoint 'working directory not found') can be traced
-    to the run whose completion deleted it."""
-    row = conn.execute(
-        "SELECT id, status FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    run = f"run {row['id']} ({row['status']})" if row else "no run"
-    _kb._log.info("Removed %s for task %s, last %s, by pid %d: %s", what, task_id, run, os.getpid(), wp)
-
-
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` after the transaction commits; best-effort
-    so cleanup never blocks completion. ``scratch`` is removed only when its
-    entire tree is free of Git metadata and scan uncertainty; ``worktree``
+    so cleanup never blocks completion. ``scratch`` is removed; ``worktree``
     only when provably free of work (clean tree, every commit reachable from a
     remote-tracking ref); ``dir`` is intentionally preserved."""
     try:
@@ -453,13 +395,10 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # See #28818. Containment runs first so an unmanaged dir that is
             # never removed does not pay for (or log) the shared-use scan.
             if _is_managed_scratch_path(wp):
-                if not _scratch_tree_removable(wp):
-                    _kb._log.info("Preserving scratch workspace with Git metadata or scan uncertainty: %s", wp)
-                elif (not _defer_shared_workspace_cleanup(conn, task_id, path)
-                      and not defer_owned_job_cleanup(task_id, wp)):
+                if not _defer_shared_workspace_cleanup(conn, task_id, path):
                     release_lsp_clients(str(wp))
                     shutil.rmtree(wp, ignore_errors=True)
-                    _log_scratch_removal(conn, task_id, wp, "scratch workspace")
+                    _kb._log.debug("Removed scratch workspace: %s", wp)
             else:
                 _kb._log.warning(
                     "Refusing to remove out-of-scratch workspace for task %s: %s "
@@ -478,16 +417,14 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
 
 
 def _cleanup_worktree_workspace(
-    task_id: str, path: str, branch_name: Optional[str] = None,
-    *, archive_unpushed: bool = False,
+    task_id: str, path: str, branch_name: Optional[str] = None
 ) -> None:
     """Remove a finished task's linked git worktree when it holds no work.
     Mirrors the CLI startup pruner (``cli._prune_stale_worktrees``): removal
     requires a clean tree AND every commit reachable from a remote-tracking
     ref; any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
     it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
-    branches are kept. Retention GC may opt into archive_unpushed: first save
-    HEAD to a verified recovery ref, then remove without --force. Best-effort."""
+    branches are kept. Best-effort."""
     try:
         from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
     except Exception:
@@ -502,28 +439,12 @@ def _cleanup_worktree_workspace(
         repo_root = common.parent
         if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
             return  # never remove the main checkout
-        archived_head = None
-        if _worktree_is_dirty(str(wp), str(repo_root)) or (
-            not archive_unpushed and _worktree_has_unpushed_commits(str(wp))
-        ):
+        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
             _kb._log.info(
                 "Preserving worktree for task %s: dirty or unpushed work at %s",
                 task_id, wp,
             )
             return
-        if archive_unpushed:
-            # Keep the entire history reachable even after ordinary Git GC. The
-            # object id in the ref name makes retries/non-fast-forward runs safe.
-            head = _git(wp, "rev-parse", "--verify", "HEAD^{commit}", timeout=10)
-            if head.returncode != 0:
-                return
-            archived_head = head.stdout.strip()
-            ref = f"refs/hermes/kanban-archive/{task_id}/{archived_head}"
-            saved = _git(repo_root, "update-ref", ref, archived_head, timeout=10)
-            verified = _git(repo_root, "rev-parse", "--verify", ref, timeout=10)
-            if saved.returncode or verified.returncode or verified.stdout.strip() != archived_head:
-                return  # archive failure MUST preserve both tree and branch
-            _kb._log.info("Archived worktree %s at %s", wp, ref)
         # Windows cannot delete a directory while this process has its current
         # directory inside it. Completed workers normally run from their own
         # linked worktree, so move this process back to the main checkout
@@ -563,11 +484,7 @@ def _cleanup_worktree_workspace(
         _kb._log.debug("Removed worktree workspace: %s", wp)
         branch = (branch_name or "").strip() or f"wt/{task_id}"
         if branch.startswith("wt/"):
-            if archived_head:
-                # Compare-and-delete: never drop a branch advanced since archival.
-                _git(repo_root, "update-ref", "-d", f"refs/heads/{branch}", archived_head, timeout=30)
-            else:
-                _git(repo_root, "branch", "-D", branch, timeout=30)
+            _git(repo_root, "branch", "-D", branch, timeout=30)
     except Exception:
         pass  # best-effort — never block completion
 
@@ -604,16 +521,11 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             if not wp.is_dir():
                 continue
             if _is_managed_scratch_path(wp):
-                if not _scratch_tree_removable(wp):
-                    _kb._log.info("Preserving parent scratch workspace with Git metadata or scan uncertainty: %s", wp)
-                    continue
                 if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
-                    continue
-                if defer_owned_job_cleanup(parent_id, wp):
                     continue
                 release_lsp_clients(str(wp))
                 shutil.rmtree(wp, ignore_errors=True)
-                _log_scratch_removal(conn, parent_id, wp, f"deferred parent scratch workspace (child {task_id} done)")
+                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:
         pass  # best-effort
 
@@ -702,78 +614,6 @@ def _maybe_emit_scratch_tip(
 # ---------------------------------------------------------------------------
 # Workspace resolution
 # ---------------------------------------------------------------------------
-
-class WorktreeWorkspaceConfigError(ValueError):
-    """A ``worktree`` workspace that can never resolve as configured (no repo to
-    anchor it on, relative path, board without ``default_workdir``). Retrying the
-    spawn cannot fix it, so the dispatcher blocks on the first occurrence and
-    ``create_task(validate_workspace=True)`` rejects it up front. [daveey]"""
-
-
-def _sibling_repo_hint(requested: Path) -> Optional[Path]:
-    """For a sibling-worktree name like ``~/code/<repo>-<slug>``, the ``<repo>``
-    root it most likely meant (longest matching sibling that is a repo root)."""
-    parent = _nearest_existing_path(requested.parent)
-    if parent != requested.parent:
-        return None
-    best: Optional[Path] = None
-    try:
-        siblings = [p for p in parent.iterdir() if p.is_dir()]
-    except OSError:
-        return None
-    for sib in siblings:
-        if not requested.name.startswith(sib.name + "-"):
-            continue
-        if best is not None and len(sib.name) <= len(best.name):
-            continue
-        top = _git_toplevel(sib)
-        if top is not None and _path_key(top) == _path_key(sib.resolve(strict=False)):
-            best = sib
-    return best
-
-
-def worktree_workspace_problem(
-    workspace_path: Optional[str], *, board: Optional[str] = None,
-) -> Optional[str]:
-    """Why a ``worktree`` workspace with this path would fail to resolve at
-    spawn, or ``None`` when it resolves. Same acceptance rules as
-    :func:`_resolve_worktree_workspace`, without creating anything: an existing
-    linked worktree, a repo root, or a path whose parent is inside a repo; no
-    path -> the board's ``default_workdir`` must be an absolute path in a repo."""
-    if not workspace_path:
-        board_slug = board if board else _kb.get_current_board()
-        board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
-        if not board_default:
-            return (
-                f"workspace_kind=worktree with no workspace_path needs a board default_workdir, "
-                f"and board {board_slug!r} has none. Pass workspace_path=<absolute git repo root> "
-                "(the dispatcher then creates <repo>/.worktrees/<task-id>)."
-            )
-        anchor = Path(board_default).expanduser()
-        if not anchor.is_absolute() or _git_toplevel(anchor) is None:
-            return (
-                f"board {board_slug!r} default_workdir {board_default!r} is not an absolute path "
-                "inside a git repo. Pass workspace_path=<absolute git repo root> instead."
-            )
-        return None
-    requested = Path(workspace_path).expanduser()
-    if not requested.is_absolute():
-        return f"worktree workspace_path {workspace_path!r} is not absolute; use an absolute path"
-    if requested.exists() and _is_linked_worktree_checkout(requested):
-        return None
-    if _git_toplevel(requested) is not None:
-        return None
-    if _repo_root_for_worktree_target(requested.parent) is not None:
-        return None
-    hint = _sibling_repo_hint(requested)
-    repo = str(hint) if hint is not None else "<repo root>"
-    return (
-        f"worktree path {workspace_path!r} is not inside a git repo and does not point at a "
-        f"git repo root. Fix: use workspace_path={repo!r} (the dispatcher creates "
-        f"<repo>/.worktrees/<task-id>), or first run: "
-        f"git -C {repo} worktree add {workspace_path} -b <branch>"
-    )
-
 
 def _git_toplevel(path: Path) -> Optional[Path]:
     """Return the git toplevel containing ``path``, or ``None`` if not in a repo."""
@@ -865,66 +705,18 @@ def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple
     return target, branch_name
 
 
-_RESTORE_SCAN_LIMIT = 200
-
-
-def _restore_repo_for_missing_worktree(
-    requested: Path, branch_name: str, *, board: Optional[str] = None,
-) -> Optional[Path]:
-    """The one repo that can re-add the deleted worktree *requested* on its existing
-    *branch_name*: the repo of any git checkout next to it (main checkout or a
-    sibling linked worktree, via its common dir) or the board ``default_workdir``.
-    Never guesses: no repo with the branch, or several different ones -> None.
-    [daveey]"""
-    candidates: list[Path] = []
-    board_slug = board if board else _kb.get_current_board()
-    try:
-        default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
-    except (OSError, ValueError, AttributeError):
-        default = ""
-    if default and Path(default).expanduser().is_absolute():
-        candidates.append(Path(default).expanduser())
-    parent = requested.parent
-    try:
-        siblings = sorted(p for p in parent.iterdir() if p.is_dir() and p != requested)
-    except OSError:
-        siblings = []
-    candidates += siblings[:_RESTORE_SCAN_LIMIT]
-    repos: dict[str, Path] = {}
-    for cand in candidates:
-        common = _git_common_dir(cand)
-        if common is None:
-            continue
-        key = _path_key(common)
-        if key in repos:
-            continue
-        root = common.parent if common.name == ".git" else None
-        if root is None or _git_toplevel(root) is None:
-            continue
-        if _git_branch_exists(root, branch_name):
-            repos[key] = root
-    return next(iter(repos.values())) if len(repos) == 1 else None
-
-
-def _resolve_worktree_workspace(
-    task: Task, *, board: Optional[str] = None, restored: Optional[list] = None,
-) -> tuple[Path, str]:
+def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
     """Resolve + materialize a linked git worktree for ``task``. With no
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
     every worktree lands under a board-owned repo (``<repo>/.worktrees/<id>``)
     instead of the dispatcher's incidental CWD (whatever dir the gateway was
-    launched from); with no anchor configured we fail loudly rather than guess.
-
-    A concrete path that is gone while the card's ``branch_name`` still exists in
-    a repo next to it (or the board ``default_workdir``) is re-added on that
-    branch and reported through *restored* (the dispatcher logs a
-    ``worktree_restored`` event) instead of failing as a config error. [daveey]"""
+    launched from); with no anchor configured we fail loudly rather than guess."""
     branch_name = (task.branch_name or "").strip() or f"wt/{task.id}"
     if not task.workspace_path:
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
-            raise WorktreeWorkspaceConfigError(
+            raise ValueError(
                 f"task {task.id} has workspace_kind=worktree but no workspace_path, "
                 f"and board {board_slug!r} has no default_workdir set. Set a board "
                 "default workdir (a git repo) or create the task with "
@@ -932,13 +724,13 @@ def _resolve_worktree_workspace(
             )
         anchor = Path(board_default).expanduser()
         if not anchor.is_absolute():
-            raise WorktreeWorkspaceConfigError(
+            raise ValueError(
                 f"board {board_slug!r} default_workdir {board_default!r} is not "
                 "absolute; use an absolute path to a git repo"
             )
         repo_root = _git_toplevel(anchor)
         if repo_root is None:
-            raise WorktreeWorkspaceConfigError(
+            raise ValueError(
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
@@ -946,7 +738,7 @@ def _resolve_worktree_workspace(
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
-        raise WorktreeWorkspaceConfigError(
+        raise ValueError(
             f"task {task.id} has non-absolute worktree path "
             f"{task.workspace_path!r}; use an absolute path"
         )
@@ -976,51 +768,13 @@ def _resolve_worktree_workspace(
         return _anchored_worktree(repo_root, task.id, branch_name)
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
-    if repo_root is None and not requested.exists() and (task.branch_name or "").strip():
-        # A sibling-layout tree (``~/code/bb-dev/bb-1175`` of ``~/code/bb-dev/babybear``)
-        # that ran before and was deleted since: re-add it from the card's own branch.
-        repo_root = _restore_repo_for_missing_worktree(requested, branch_name, board=board)
-        if repo_root is None:
-            raise WorktreeWorkspaceConfigError(
-                f"task {task.id} worktree {task.workspace_path!r} was deleted after the card ran (or was created) "
-                f"(on branch {branch_name!r}), and no repo next to it or in the board default_workdir "
-                f"has that branch any more. Re-add it from the repo that has the work: "
-                f"git -C <repo> worktree add {task.workspace_path} <branch>"
-            )
-        _git(repo_root, "worktree", "prune", timeout=60)  # a stale registration blocks the re-add
-        _ensure_git_worktree(repo_root, requested, branch_name)
-        _kb._log.warning(
-            "kanban: restored deleted worktree %s for task %s from %s (branch %s)",
-            requested, task.id, repo_root, branch_name,
-        )
-        if restored is not None:
-            restored.append({"path": str(requested), "repo": str(repo_root), "branch": branch_name})
-        return requested, branch_name
     if repo_root is None:
-        raise WorktreeWorkspaceConfigError(
-            f"task {task.id} "
-            + (worktree_workspace_problem(task.workspace_path, board=board)
-               or f"worktree path {task.workspace_path!r} is not inside a git repo "
-                  "and does not point at a git repo root")
+        raise ValueError(
+            f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
+            "and does not point at a git repo root"
         )
     _ensure_git_worktree(repo_root, requested, branch_name)
     return requested, branch_name
-
-
-def resolve_worktree_for_dispatch(
-    conn: sqlite3.Connection, task: Task, *, board: Optional[str] = None,
-) -> tuple[Path, str]:
-    """:func:`_resolve_worktree_workspace` for the dispatcher: a working copy deleted
-    after the card ran and re-added from its branch gets a ``worktree_restored``
-    event (path, repo, branch, restored_at), so the next deletion can be matched
-    against GC/cleanup logs. [daveey]"""
-    restored: list = []
-    out = _resolve_worktree_workspace(task, board=board, restored=restored)
-    for info in restored:
-        with _kb.write_txn(conn):
-            _kb._append_event(conn, task.id, "worktree_restored",
-                              dict(info, restored_at=int(time.time())), run_id=task.current_run_id)
-    return out
 
 
 def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
@@ -1065,9 +819,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
 
 
 def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:
-    from hermes_cli.kanban_workspace_source import fence
     with _kb.write_txn(conn):
-        fence(conn, task_id, column, value)  # R4c: kind/branch are fenced on a card with a workspace source
         conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
 
 

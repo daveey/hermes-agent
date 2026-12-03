@@ -319,11 +319,8 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
               help="Skip auto-injection of AGENTS.md, SOUL.md, .cursorrules, memory, and preloaded skills. Combine with --ignore-user-config for a fully isolated run.")
     inherited(chat_parser, "--safe-mode", action="store_true", default=SUPPRESS,
               help="Troubleshooting mode: disable ALL customizations — user config, AGENTS.md/memory injection, plugins, and MCP servers (implies --ignore-user-config and --ignore-rules). Use to isolate whether a problem comes from your setup or from Hermes itself.")
-    add("--visible", action="store_true", help="Keep an agent-started chat visible in session lists (or HERMES_CHAT_VISIBLE=1)")
     add("--source", default=None,
-        help="Session source tag (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists; any other lowercase tag (e.g. 'peer-mail') runs as 'tool' and is stored under its own name for --source filters and sessions.sidebar_exclude_sources. Messaging platform names are refused.")
-    add("--origin-session", default=None,
-        help="This session works for a chat on ANOTHER gateway (@session:<profile>@<gateway>/<id>): it gets the kanban tools and every card it creates shows in that chat's task list. Exits 2 with a typed error if the binding could never be read back there.")
+        help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists.")
     inherited(chat_parser, "--tui", action="store_true", default=SUPPRESS,
               help="Launch the modern TUI instead of the classic REPL")
     inherited(chat_parser, "--native", "--tui-native", dest="tui_native", action="store_true", default=SUPPRESS,
@@ -402,11 +399,6 @@ def build_top_level_parser():
     return parser, subparsers, _build_chat_parser(subparsers)
 
 
-# Pre-parse of `-p`/`--profile` (main._apply_profile_override); shared with the container boot
-# reconciler, which reads the container CMD without importing the side-effectful CLI entry point.
-_PROFILE_NAME_RE = r"^[a-z0-9][a-z0-9_-]{0,63}$"  # mirrors hermes_cli.profiles._PROFILE_ID_RE
-
-
 def _inside_mcp_add_args(argv: list, index: int) -> bool:
     """True once argv reaches `hermes mcp add ... --args <command argv>`.
 
@@ -459,6 +451,8 @@ def scan_profile_flag(argv: list) -> tuple:
     plugin (`hermes kanban ... -p 8080`), and option-looking values (``no:xdist``,
     ``--flag``) are always a silent skip.
     """
+    from hermes_constants import PROFILE_ID_RE
+
     value_flags, optional_value_flags = top_level_value_flag_sets()
     i = 0
     saw_subcommand = False
@@ -469,7 +463,7 @@ def scan_profile_flag(argv: list) -> tuple:
         if arg in {"--profile", "-p"} and i + 1 < len(argv):
             raw = argv[i + 1]
             value = raw.strip().casefold()
-            if re.match(_PROFILE_NAME_RE, value):
+            if PROFILE_ID_RE.match(value):
                 return value, 2, i
             if not saw_subcommand and not _looks_like_option_value(raw) and _looks_like_hermes_invocation():
                 _exit_invalid_profile_name(raw)

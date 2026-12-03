@@ -68,7 +68,11 @@ def _runner(tmp_path, monkeypatch):
         runner._profile_adapters.setdefault(profile_name, {})[Platform.DISCORD] = _Adapter(token)
         return 1
 
+    async def _prepare(profile_name, profile_home, claimed, batch):  # the boot sweep's per-profile step
+        await runner._start_one_profile_adapters(profile_name, profile_home, claimed)
+
     runner._start_one_profile_adapters = _start
+    runner._prepare_one_profile_adapters = _prepare
     runner._adapter_credential_fingerprint = lambda adapter: getattr(adapter, "token", None)
     runner._started = started
     # The control socket's identify verb reads the runtime descriptor + ticket store that
@@ -109,44 +113,8 @@ def _mkprofile(home, name, env=""):
 
 
 def _served_record(home):
-    # Persistence is asynchronous; the production flush budget is too short on
-    # throttled CI workers. Wait for completion, not just submission, before reading.
-    assert flush_runtime_status(timeout=30), "runtime status did not persist"
+    flush_runtime_status()
     return json.loads((home / "gateway_state.json").read_text(encoding="utf-8")).get("served_profiles")
-
-
-def test_served_record_waits_for_slow_status_persistence(tmp_path, monkeypatch):
-    from gateway import status
-
-    _, home = _runner(tmp_path, monkeypatch)
-    released = threading.Event()
-    real_write = status._write_json_file
-
-    def slow_write(path, payload):
-        assert released.wait(timeout=30)
-        real_write(path, payload)
-
-    writer = status._RuntimeStatusWriter(write_fn=slow_write)
-    monkeypatch.setattr(status, "_runtime_status_writer", writer)
-    status.publish_runtime_status(served_profiles=["default", "alpha"])
-    # Model filesystem/scheduling delay beyond flush_runtime_status's production
-    # default. This is failure injection, not a sleep used to synchronize a test.
-    release = threading.Timer(3.0, released.set)
-    release.start()
-    try:
-        assert _served_record(home) == ["default", "alpha"]
-    finally:
-        released.set()
-        release.cancel()
-        release.join(timeout=30)
-        assert writer.flush(timeout=30)
-
-
-def test_served_record_reports_failed_persistence_before_reading(tmp_path, monkeypatch):
-    _, home = _runner(tmp_path, monkeypatch)
-    monkeypatch.setattr(f"{__name__}.flush_runtime_status", lambda **kwargs: False)
-    with pytest.raises(AssertionError, match="runtime status did not persist"):
-        _served_record(home)
 
 
 @pytest.mark.asyncio
@@ -241,7 +209,7 @@ async def test_parked_profile_boot_and_reconcile(tmp_path, monkeypatch, caplog):
     marker = secondary / "gateway.parked"
     marker.touch()
     # Boot uses the real directory enumerator and config loaders, no bot/network.
-    del runner._start_one_profile_adapters
+    del runner._start_one_profile_adapters, runner._prepare_one_profile_adapters
     runner._register_config_hooks = lambda *a, **kw: None
     caplog.set_level("INFO")
     with patch("hermes_cli.profiles.get_active_profile_name", return_value="default"):
@@ -282,28 +250,6 @@ async def test_profile_control_verbs_round_trip_and_refusals(tmp_path, monkeypat
         assert answer["served"] == "worker"
         assert answer["served_profiles"] == _served_record(home) == ["default", "worker"]
         assert runner._profile_adapters["worker"][Platform.DISCORD].token.endswith("new-worker-token\n")
-
-
-@pytest.mark.asyncio
-async def test_profile_verb_waits_out_a_slow_apply(tmp_path, monkeypatch):
-    """``future.result(timeout=5)`` is wall clock. A throttled loop misses it and
-    the verb returns ``pending`` with no ``unserved`` key (SIGSTOP duty cycle).
-    """
-    from gateway import run_profile_reconcile as verbs
-
-    runner, home = _runner(tmp_path, monkeypatch)
-    _mkprofile(home, "worker", "DISCORD_BOT_TOKEN=worker-token\n")
-    with patch("hermes_cli.profiles.get_active_profile_name", return_value="default"):
-        await runner._start_secondary_profile_adapters()
-        real = runner._unserve_profile
-
-        async def slow_unserve(name, home):
-            await asyncio.sleep(6)
-            await real(name, home)
-
-        runner._unserve_profile = slow_unserve
-        answer = await asyncio.to_thread(verbs.unserve_profile_verb(runner), {"name": "worker"})
-    assert answer.get("unserved") == "worker", answer
 
 
 @pytest.mark.platforms("linux")
@@ -439,7 +385,7 @@ async def test_unserve_releases_gateway_held_log_and_mcp_handles(tmp_path, monke
 
     shutdowns = []
     monkeypatch.setattr(
-        "tools.mcp_tool_lifecycle.shutdown_mcp_servers",
+        "tools.mcp.lifecycle.shutdown_mcp_servers",
         lambda **kw: shutdowns.append(kw.get("scope")),
     )
     hermes_logging._reset_queued_handlers()  # a prior test's routers would route to stale homes
@@ -564,7 +510,7 @@ async def test_transient_secret_hydrate_failure_retries_through_real_start_path(
     from types import SimpleNamespace
 
     runner, home = _runner(tmp_path, monkeypatch)
-    del runner._start_one_profile_adapters  # instance stub off: exercise the real method
+    del runner._start_one_profile_adapters, runner._prepare_one_profile_adapters  # exercise the real methods
     runner._register_config_hooks = lambda *a, **kw: None
     runner._configure_profile_adapter = lambda *a: None
     runner._sync_voice_mode_state_to_adapter = lambda *a: None

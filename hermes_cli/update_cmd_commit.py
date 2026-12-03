@@ -86,24 +86,22 @@ POST_MOVE_MODULES = (
     "agent.terminal_env_registry",
     "gateway.bridged_env",
     "gateway.config_loader",
-    "gateway.kanban_singleton",
     "gateway.platform_registry",
     "gateway.runtime_ownership",
     "gateway.session_context",
     "gateway.shutdown_forensics",
     "gateway.status",
+    "hermes_cli.config_backups",
     "hermes_cli.gateway",
     "hermes_cli.gateway_runtime_start",
     "hermes_cli.gateway_windows",
     "hermes_cli.github_api",
-    "hermes_cli.kanban_comment_writer",  # [daveey] tools.environments.local stamps the ssh agent marker
     "hermes_cli.plugins_session_env",
     "hermes_cli.source_check",
     "hermes_cli.update_cmd_fleet_unit_budget",
     "hermes_cli.update_serve_obligations",
-    "hermes_cli.update_ref_lock_alert",
     "pm.lock",
-    "tools.environments.local",
+    "terminal_backends.local",
 )
 
 
@@ -238,8 +236,6 @@ def arm_commit_point(git_cmd, root: Path, expected_sha: str, **move) -> str | No
     from hermes_cli.update_cmd_posix_pause import pause_at_commit_point
     if refused := pause_at_commit_point():
         return refused
-    from hermes_cli.update_precommit import before_checkout_write
-    before_checkout_write()  # expiry after pause must refuse BEFORE durable commit obligations
     try:
         arm_commit_obligations(root, expected_sha)
         arm_tree_move(git_cmd, root, **move)

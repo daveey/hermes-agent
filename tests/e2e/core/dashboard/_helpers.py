@@ -282,9 +282,7 @@ class Dashboard:
         assert self.port > 0, f"hermes dashboard exited rc={self.proc.returncode}:\n{self.log_tail()}"
         self.base = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.base, timeout=60.0, trust_env=False)
-        from tests.e2e.core._service_readiness import service_response
-
-        index = service_response(self.http, "/")
+        index = self.http.get("/")
         m = _TOKEN_RE.search(index.text)
         assert index.status_code == 200 and m, f"index.html carried no session token: {index.status_code}"
         self.token = m.group(1)
@@ -354,14 +352,15 @@ def run_py(sb: Sandbox, code: str, *args: str, hermes_home: Path | None = None,
 
 SEED_SESSIONS = """
 import sys
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
 prefix, n = sys.argv[1], int(sys.argv[2])
-db = SessionDB()
+db = open_persistence(profile_scope())
 for i in range(n):
     sid = f"{prefix}-{i:04d}"
-    db.create_session(sid, source="cli", model="seed")
-    db.append_message(sid, "user", f"hello {sid}")
-    db.append_message(sid, "assistant", f"answer {sid}")
+    seed_session(db, sid, "cli", model="seed")
+    seed_messages(db, sid, {"role": "user", "content": f"hello {sid}"},
+                  {"role": "assistant", "content": f"answer {sid}"})
 db.close()
 print("seeded", n)
 """

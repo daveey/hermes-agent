@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import select
-import shlex
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +23,7 @@ import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 from tests.waiting import async_wait_until
+from tests.fixtures.child_env import hermes_child_env
 
 
 class Model(BaseHTTPRequestHandler):
@@ -115,7 +115,7 @@ def test_canonical_safe_launch_is_frozen_policy_executed_in_isolated_worker(tmp_
               'model': {'provider': 'custom', 'default': 'owner-model', 'base_url': url},
               'auxiliary': {'title_generation': {'enabled': False}},
               'plugins': {'enabled': ['sentinel']}, 'hooks_auto_accept': True,
-              'hooks': {'pre_llm_call': [{'command': f'{shlex.quote(sys.executable)} {shlex.quote(str(shell_witness))}'}]},
+              'hooks': {'pre_llm_call': [{'command': f'{sys.executable} {shell_witness}'}]},
               'memory': {'memory_enabled': False, 'user_profile_enabled': False},
               'platform_toolsets': {'cli': ['terminal']}}
     (home / 'config.yaml').write_text(json.dumps(config), encoding='utf-8')
@@ -150,10 +150,8 @@ def test_canonical_safe_launch_is_frozen_policy_executed_in_isolated_worker(tmp_
         "        record('open', path=path, mode=str(args[1]), **fields)\n"
         "    finally:\n"
         "        _busy.on = False\n"
-        "sys.addaudithook(witness)\n"
-        "from tests.gateway.fixtures.managed_worker_witness import install\n"
-        "install(__file__)\n", encoding='utf-8')
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+        "sys.addaudithook(witness)\n", encoding='utf-8')
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), TERM='xterm',
                PYTHONPATH=os.pathsep.join([str(site), str(root)]), OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
 
@@ -221,8 +219,10 @@ def test_canonical_safe_launch_is_frozen_policy_executed_in_isolated_worker(tmp_
             worker = workers[0]
             worker_records = [r for r in records() if r['kind'] == 'open' and r['pid'] == worker]
             assert worker_records, 'audit hook not live in the worker'
+            bundled_providers = str(root / 'plugins' / 'model-providers') + os.sep
             leaked = [(r['path'], r.get('stack')) for r in worker_records
-                      if '/plugins/' in r['path'] or r['path'].endswith(('config.yaml', '.env', 'SOUL.md', 'AGENTS.md', 'SKILL.md'))]
+                      if ('/plugins/' in r['path'] and not r['path'].startswith(bundled_providers))
+                      or r['path'].endswith(('config.yaml', '.env', 'SOUL.md', 'AGENTS.md', 'SKILL.md'))]
             assert leaked == [], json.dumps(leaked, indent=1)
             assert not [name for name in os.listdir(events) if name.endswith(f'-{worker}')], sorted(os.listdir(events))
             def inferences(tag):

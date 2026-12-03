@@ -17,7 +17,7 @@ _SUBAGENT_TAIL_BYTES = 16384
 
 
 def _owned_subagent_records(session_id, transport, owner):
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, _subagent_transport_matches
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock, _subagent_transport_matches
 
     with _active_subagents_lock:
         return [dict(r) for r in _active_subagents.values()
@@ -35,7 +35,7 @@ def _visible_subagent_records(session_id, transport, owner):
     resume remints the id and rebuilds the session record, and compression rotates the durable key,
     so the exact match alone hid every still-running child from the panel for good (#114909).
     Control RPCs (steer / interrupt / tail) keep the exact generation authority."""
-    from tools.delegate_tool_registry import (
+    from agent.subagents.registry import (
         _active_subagents, _active_subagents_lock, _owns_subagent_record, _subagent_transport_matches,
     )
 
@@ -50,43 +50,6 @@ def _visible_subagent_records(session_id, transport, owner):
             or _owns_subagent_record(r, agent)]
 
 
-def _subagent_observation(record, profile, scope=None):
-    """One v1 observation for a registry record (own activity clock, else spawn time); None on adapter failure.
-
-    ``scope``: the RPC's ``_observation_scope()``, read once per request instead of once per record."""
-    from hermes_cli.kanban_execution_observations import ADAPTER_ERRORS
-    from hermes_cli.turn_process_execution_observations import registry_subagent as subagent
-
-    try:
-        gateway, local_profile = _observation_scope() if scope is None else scope
-        return subagent(record, gateway=gateway, profile=profile or local_profile, now=time.time())
-    except ADAPTER_ERRORS:
-        logger.debug("subagent execution observation unavailable", exc_info=True)
-        return None
-
-
-def _observation_scope():
-    """``(gateway, local profile)`` for this request's observations; ``(None, None)`` when unavailable.
-
-    Call-invariant within one RPC (process-wide config, hub.db and the launch profile, never a per-row
-    home), so a handler reads it once rather than once per child or process: per owner it cost about
-    0.7 ms of a 0.9 Hz sidebar poll."""
-    from hermes_cli.kanban_execution_observations import ADAPTER_ERRORS, local_scope
-
-    try:
-        return local_scope()
-    except ADAPTER_ERRORS:
-        logger.debug("execution observation scope unavailable", exc_info=True)
-        return None, None
-
-
-def _profile_label(home):
-    if not home:
-        return None
-    from gateway.session_authorities import served_profile_name
-    return served_profile_name(home)
-
-
 @method("subagent.list")
 def _(rid, params):
     session_id = _str_param(params, "session_id")
@@ -94,16 +57,9 @@ def _(rid, params):
     if transport is None or owner is None:
         return _err(rid, 4001, "session not found or not owned by this transport")
     live = _visible_subagent_records(session_id, transport, owner)
-    profile = _profile_label(owner.get("profile_home"))
-    scope = _observation_scope() if live else None
-    rows = []
-    for r in live:
-        row = {**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS}, "child_session_id": _child_session_id(r)}
-        if (obs := _subagent_observation(r, profile, scope)) is not None:
-            row["execution_observations"] = [obs]
-        rows.append(row)
     return _ok(rid, {
-        "subagents": rows,
+        "subagents": [{**{key: r.get(key) for key in _SUBAGENT_SNAPSHOT_FIELDS},
+                       "child_session_id": _child_session_id(r)} for r in live],
         "delegations": _failed_delegations(session_id, owner),
     })
 
@@ -115,22 +71,22 @@ def _child_session_id(record):
 
 
 def _live_work_owners():
-    """``(kind, owner candidates, work)`` (the child's registry record / the process id) for every live top-level child and running background process in this
+    """``(kind, owner candidates)`` for every live top-level child and running background process in this
     process. A child names its durable conversation (``owner_agent_session_id``, the spine completion delivery
     routes by). A process names the conversation that spawned it (``parent_session_id``, from
     ``HERMES_SESSION_ID``) and its routing ``session_key``, which on the gateway path is a route
     (``agent:main:local:dm:...``), never a stored id."""
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
-    from tools.process_registry import process_registry
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
+    from terminal_backends.process_registry import process_registry
 
     with _active_subagents_lock:
-        owners = [("subagents", (str(r.get("owner_agent_session_id") or ""), ""), dict(r))
+        owners = [("subagents", (str(r.get("owner_agent_session_id") or ""), ""))
                   for r in _active_subagents.values() if not r.get("depth")]
     for entry in process_registry.list_sessions():
         proc = process_registry.get(entry.get("session_id"))
         if proc is not None and not getattr(proc, "exited", True):
             owners.append(("background", (str(getattr(proc, "parent_session_id", "") or ""),
-                                          str(getattr(proc, "session_key", "") or "")), entry.get("session_id")))
+                                          str(getattr(proc, "session_key", "") or ""))))
     return owners
 
 
@@ -147,19 +103,20 @@ def _route_namespaces(profile_home):
 
 
 def _stored_owner(db, owner_ids, namespaces):
-    """The conversation in ``db`` (the requested profile's state.db) that owns a piece of work; "" when none
+    """The conversation in ``db`` (the storage handle on the requested profile's state.db) that owns a piece of
+    work; "" when none
     is ours. A stored id (child lineage, process ``parent_session_id``) is authoritative: present here or
     not ours. Only a process without one falls back to its route key, fenced to this profile's namespaces,
     since an identical route (a legacy ``agent:main`` key, the same DM in two profiles) can sit in another
     profile's store."""
     stored_id, route = owner_ids
     if stored_id:
-        return stored_id if db.get_session_list_row(stored_id) else ""
+        return stored_id if db.sessions.get(stored_id) is not None else ""
     parts = route.split(":")
     if len(parts) < 3 or parts[0] != "agent" or parts[1] not in namespaces:
         return ""
-    row = db.find_latest_gateway_session_for_peer(source=parts[2], session_key=route)
-    return str(row["id"]) if row and row.get("id") else ""
+    found = db.routing.latest_session_for_peer(source=parts[2], session_key=route)
+    return str(found.session.session_id) if found is not None and found.session.session_id else ""
 
 
 @method("subagent.roster")
@@ -179,47 +136,21 @@ def _(rid, params):
         if home := connection_profile_home():
             scope = {"profile": Path(home).name}
     counts = {}
-    work = {}
-    profile_home = _profile_home(scope.get("profile"))
-    # Stored owner ids are authoritative; route namespace discovery is irrelevant
-    # unless a live process actually needs the legacy route fallback.
-    namespaces = _route_namespaces(profile_home) if any(not ids[0] for _, ids, _ in owners) else set()
+    namespaces = _route_namespaces(_profile_home(scope.get("profile")))
     with _profile_db(scope) as db:
         if db is None:
             return _ok(rid, {"sessions": []})
-        from tui_gateway.roster_owner_reads import resolve_owners
-        resolved = resolve_owners(db, owners, namespaces, _stored_owner)
-        for kind, owner_ids, item in owners:
-            if sid := resolved[owner_ids]:
+        for kind, owner_ids in owners:
+            if sid := _stored_owner(db, owner_ids, namespaces):
                 counts.setdefault(sid, {"subagents": 0, "background": 0})[kind] += 1
-                work.setdefault(sid, []).append((kind, item))
-    profile = _profile_label(profile_home)
-    scope = _observation_scope() if counts else None
-    sessions = []
-    for sid, c in counts.items():
-        row = {"session_id": sid, **c}
-        if observations := _roster_observations(sid, work[sid], profile, scope):
-            row["execution_observations"] = observations
-        sessions.append(row)
-    return _ok(rid, {"sessions": sessions})
-
-
-def _roster_observations(sid, items, profile, scope=None):
-    """Observations for one conversation's counted children and processes (same projector as ``subagent.list``)."""
-    from hermes_cli.process_session_activity import process_observations
-
-    observations = [o for kind, item in items if kind == "subagents"
-                    if (o := _subagent_observation(item, profile, scope)) is not None]
-    procs = [item for kind, item in items if kind == "background"]
-    observations += process_observations(procs, owner=sid, profile=profile, owner_resolved=True, scope=scope).values()
-    return observations
+    return _ok(rid, {"sessions": [{"session_id": sid, **c} for sid, c in counts.items()]})
 
 
 def _failed_delegations(session_id, owner):
     """Recently failed async delegation tasks for this session from the durable store (the live
     roster forgets ended children and dies with a renderer reload, #97202). Read under the session's
     profile home, where its delegations were persisted; a store error degrades to no rows."""
-    from tools.async_delegation import failed_delegations_for_session
+    from agent.subagents.background import failed_delegations_for_session
 
     agent_session_id = str(getattr(owner.get("agent"), "session_id", "") or "")
     try:

@@ -241,8 +241,6 @@ function persistTabs() {
       ? null
       : JSON.stringify(buckets, (key, value) => (key === 'dataUrl' ? undefined : value))
   )
-  // Every bucket edit lands here; a parked off-view page must follow it.
-  syncOffViewTabs()
 }
 
 // Tabs are scoped to THE CHAT ON SCREEN, not to the window's gateway socket.
@@ -260,41 +258,6 @@ function persistTabs() {
 let viewKey = 'default'
 
 export const $previewTabs = atom<PreviewTab[]>([])
-
-/** Explicit agent opens may mount before their session is ever shown. Restored
- * tabs must remain lazy; the mirror applies the same bounded retention policy. */
-export const $requestedPreviewMounts = atom<ReadonlySet<string>>(new Set())
-
-/** Agent-opened tabs of profiles NOT in view, still mounted (parked) so a
- *  hidden chat of another profile keeps a live page. They stay in their own
- *  profile's bucket — never in `$previewTabs`, so the viewed profile's rail,
- *  drawer and agents never see them; only their owner's read/act requests
- *  (`previewTabsFor`) and the pane host resolve them. */
-export const $offViewPreviewTabs = atom<readonly PreviewTab[]>([])
-
-function offViewTabsFor(key: string): PreviewTab[] {
-  const requested = $requestedPreviewMounts.get()
-
-  return Object.entries(tabsByProfile)
-    .filter(([bucket]) => bucket !== key)
-    .flatMap(([, tabs]) => tabs.filter(tab => requested.has(tab.id)))
-}
-
-function syncOffViewTabs(): void {
-  const next = offViewTabsFor(viewKey)
-  const current = $offViewPreviewTabs.get()
-
-  if (next.length !== current.length || next.some((tab, index) => tab !== current[index])) {
-    $offViewPreviewTabs.set(next)
-  }
-}
-
-$requestedPreviewMounts.listen(syncOffViewTabs)
-
-/** The tab `tabId` names, in view or parked off view. */
-export function previewTabById(tabId: string): PreviewTab | undefined {
-  return $previewTabs.get().find(tab => tab.id === tabId) ?? $offViewPreviewTabs.get().find(tab => tab.id === tabId)
-}
 
 // Adoption phase: emissions that carry storage THIS MODULE JUST READ, not a
 // change. nanostores' subscribe fires immediately, and writing what was just
@@ -349,13 +312,8 @@ function applyPreviewScope(next: string) {
     persistTabs()
   }
 
-  // A parked off-view page must never be absent from both lists, even for one
-  // notification: a pane whose tab vanishes is destroyed (its guest with it).
-  // Publish the union first, then the view, then the settled off-view list.
-  $offViewPreviewTabs.set([...new Set([...$offViewPreviewTabs.get(), ...offViewTabsFor(next)])])
   viewKey = next
   $previewTabs.set(tabsByProfile[next] ?? [])
-  syncOffViewTabs()
 }
 
 /** Drop one profile's rail. Delete counterpart of the tiles store's
@@ -373,7 +331,6 @@ export function dropPreviewTabsForProfile(profile: string, local = true) {
     $previewTabs.set([])
   } else {
     forgetGonePendingTabs()
-    syncOffViewTabs()
   }
 
   // P2-7 (#150283): the imported real-profile sign-ins record + per-profile cookie jar live in
@@ -420,7 +377,6 @@ export function migratePreviewTabsForProfile(oldProfile: string, newProfile: str
     $previewTabs.set(tabsByProfile[to] ?? [])
   }
 
-  syncOffViewTabs()
   // P2-7 (#150283): move the imported sign-ins record + per-profile cookie jar (Electron main,
   // userData) old→new so the rename does not strand or orphan the cookies.
   void window.hermesDesktop?.migratePreviewSigninsForProfile?.({ oldProfile: from, newProfile: to })?.catch(() => undefined)
@@ -446,15 +402,7 @@ export function previewTabsFor(owner: PreviewOwner = $focusedStoredSessionId.get
     return $previewTabs.get().filter(tab => tab.id === own)
   }
 
-  const who = ownerIdentity(owner)
-  const inView = bucketTabsFor($previewTabs.get(), who, viewKey, viewKey)
-
-  if (!who.profile || who.profile === viewKey) {
-    return inView
-  }
-
-  // Another profile's agent also reaches its own pages parked off view.
-  return [...inView, ...bucketTabsFor($offViewPreviewTabs.get(), who, who.profile, viewKey).filter(tab => !tab.pinned)]
+  return bucketTabsFor($previewTabs.get(), ownerIdentity(owner), viewKey, viewKey)
 }
 
 /** Ids of the tabs `owner` may see in ANY profile's rail, for scoping a
@@ -600,14 +548,6 @@ export function preferredVisibleTabId(): RightRailTabId | null {
   const remembered = key ? activeTabBySession.get(key) : undefined
 
   return isVisible(remembered) ? remembered! : (visible[0]?.id ?? null)
-}
-
-/** The tab `sessionId` last had in front (memory-only; undefined = none seen).
- *  Lets an agent acting for a HIDDEN session drive the page it left open. */
-export function rememberedPreviewTabId(sessionId: null | string | undefined): RightRailTabId | undefined {
-  const key = currentSessionId(sessionId)
-
-  return key ? activeTabBySession.get(key) : undefined
 }
 
 /** A fresh draft has no session yet, so tabs opened there are ownerless (the
@@ -963,14 +903,14 @@ function mintBrowserTabId(): RightRailTabId {
  *  ask for (the strip's "+"), the way they are in a real browser. `tabs` is
  *  the opening session's visible set: another session's Browser is never
  *  taken over. */
-function browserTabFor(tabs: readonly PreviewTab[]): PreviewTab | undefined {
-  const active = tabs.find(tab => tab.id === $rightRailActiveTabId.get())
+export function browserTabFor(tabs: readonly PreviewTab[], activeTabId: RightRailTabId | null): PreviewTab | undefined {
+  const active = tabs.find(tab => tab.id === activeTabId)
 
   return active && isBrowserTab(active) ? active : tabs.findLast(isBrowserTab)
 }
 
 function browserTabId(tabs: readonly PreviewTab[]): RightRailTabId {
-  return browserTabFor(tabs)?.id ?? mintBrowserTabId()
+  return browserTabFor(tabs, $rightRailActiveTabId.get())?.id ?? mintBrowserTabId()
 }
 
 /** HTML files open rendered unless the caller asks for a mode. A re-open keeps
@@ -1024,15 +964,8 @@ export function openPreview(
   runtimeId: null | string = $activeSessionId.get(),
   /** The asking agent's profile, when it is not the chat on screen: only that
    *  profile's pins may be reused. Omitted = the viewed profile. */
-  profile?: null | string,
-  ownTabOnly = false
+  profile?: null | string
 ) {
-  const bucketKey = profile ? normalizeProfileKey(profile) || 'default' : viewKey
-
-  if (ownTabOnly && bucketKey !== viewKey) {
-    return openOffViewPreview(target, requestedOwner, runtimeId, bucketKey)
-  }
-
   // Stamp the tip, not an alias: the alias map is memory-only, so a tab
   // stamped with a rotated-away id would be orphaned by the next relaunch.
   const owner = currentSessionId(requestedOwner)
@@ -1046,11 +979,11 @@ export function openPreview(
     ownerIdentity({ profile, runtimeId: owner === null ? runtimeId : null, sessionId: owner }),
     viewKey,
     viewKey
-  ).filter(tab => !ownTabOnly || !tab.pinned)
+  )
 
   const existing =
     target.kind === 'url'
-      ? browserTabFor(visible)
+      ? browserTabFor(visible, $rightRailActiveTabId.get())
       : target.kind === 'file'
         ? fileTabFor(visible, target)
         : current.find(tab => tab.id === previewTabId(target))
@@ -1067,67 +1000,24 @@ export function openPreview(
     target: withRenderMode(target, existing?.target)
   }
 
-  if (ownTabOnly) {
-    const openIds = new Set<string>([...current, ...Object.values(tabsByProfile).flat()].map(item => item.id))
-    $requestedPreviewMounts.set(
-      new Set([...$requestedPreviewMounts.get()].filter(key => key !== id && openIds.has(key)).concat(id))
-    )
-  }
-
-  // Stamp before publishing so an unknown runtime never flashes as a draft.
-  setPendingRuntime(id, tab.sessionId == null && !tab.pinned ? runtimeId : null)
   $previewTabs.set(existing ? current.map(item => (item === existing ? tab : item)) : [...current, tab])
+
+  setPendingRuntime(id, tab.sessionId == null && !tab.pinned ? runtimeId : null)
 
   if (!$visiblePreviewTabs.get().some(item => item.id === id)) {
     rememberActiveTab(owner, id)
 
-    return id
+    return
   }
 
   noteExplicitPreviewOpen(id)
   selectRightRailTab(id)
-
-  return id
+  $previewReveal.set({ id, seq: ($previewReveal.get()?.seq ?? 0) + 1 })
 }
 
-/** `openPreview` for an agent of a profile that is not in view: the tab joins
- *  that profile's own bucket and mounts parked off view (`$offViewPreviewTabs`),
- *  so the viewed profile's rail, selection and pins are untouched. Reuse is
- *  among the owner's own non-pinned tabs in that bucket. */
-function openOffViewPreview(
-  target: PreviewTarget,
-  requestedOwner: null | string,
-  runtimeId: null | string,
-  key: string
-): RightRailTabId {
-  const owner = currentSessionId(requestedOwner)
-  const bucket = tabsByProfile[key] ?? []
-
-  const own = bucketTabsFor(
-    bucket,
-    ownerIdentity({ profile: key, runtimeId: owner === null ? runtimeId : null, sessionId: owner }),
-    key,
-    viewKey
-  ).filter(tab => !tab.pinned)
-
-  const existing = target.kind === 'url' ? browserTabFor(own) : target.kind === 'file' ? fileTabFor(own, target) : undefined
-  const everyTab = [...$previewTabs.get(), ...Object.values(tabsByProfile).flat()]
-
-  const id =
-    existing?.id ?? (target.kind === 'url' ? mintBrowserTabId() : unusedTabId(previewTabId(target, owner), everyTab))
-
-  const tab: PreviewTab = { id, pinned: false, sessionId: owner ?? undefined, target: withRenderMode(target, existing?.target) }
-
-  setPendingRuntime(id, tab.sessionId == null ? runtimeId : null)
-  tabsByProfile[key] = existing ? bucket.map(item => (item === existing ? tab : item)) : [...bucket, tab]
-  persistTabs()
-  rememberActiveTab(owner, id)
-  // Publishing the mount request re-derives `$offViewPreviewTabs`.
-  $requestedPreviewMounts.set(new Set([...$requestedPreviewMounts.get()].filter(item => item !== id).concat(id)))
-  syncOffViewTabs()
-
-  return id
-}
+/** Signaled by every explicit `openPreview` so `preview-tile.tsx` can surface
+ *  a narrow overlay sheet even when the tab was already selected. */
+export const $previewReveal = atom<null | { id: string; seq: number }>(null)
 
 const blankPage = (): PreviewTarget => ({ kind: 'url', label: 'Browser', source: 'about:blank', url: 'about:blank' })
 

@@ -6,29 +6,30 @@ import { translateNow } from '@/i18n'
 import { type GatewayEventPayload, markQueuedPromptStarted } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
-import { parseErrorSurface, withRefusalSentence } from '@/lib/error-surface'
+import { parseErrorSurface } from '@/lib/error-surface'
 import { triggerHaptic } from '@/lib/haptics'
-import { isSessionBusyRefusal } from '@/lib/session-busy-refusal'
-import { noteTurnLatencyDelta, type TurnTraceIds } from '@/lib/turn-latency'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import { clearSettledClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
 import { noteFreeTierTurnComplete } from '@/store/free-tier-sign-in'
 import { notify } from '@/store/notifications'
+import { continueReplyPause, endContinuedReplyPause, markReplyPaused } from '@/store/paused-replies'
 import { flashPetActivity, markPetUnread, setPetActivity } from '@/store/pet'
 import { clearAllPrompts } from '@/store/prompts'
 import { providerWaitText, setSessionProviderWait } from '@/store/provider-wait'
-import { markRefusedSendTail } from '@/store/refused-sends'
 import { setCurrentUsage, setTurnStartedAt } from '@/store/session'
 import { refreshSupportedSessionControlAfterTurn } from '@/store/session-control'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $sessionStates } from '@/store/session-states'
 import { lightDesktopMessagingCompletion } from '@/store/session-unread'
+import { noteTaskFinished } from '@/store/starter-ideas'
 import { pruneFinishedSessionSubagents } from '@/store/subagents'
 import { clearActiveSessionTodos } from '@/store/todos'
 
+import { continueStoppedReply } from '../interrupted-reply'
 import { segmentStamp } from '../segment-identity'
 
+import { oweTurnEndReport } from './turn-end-report'
 import type { GatewayEventContext } from './types'
 
 function firstBillingLine(text: string): string {
@@ -93,8 +94,7 @@ function turnFailure(payload: GatewayEventPayload | undefined, finalText: string
   return {
     error: coerceGatewayText(payload.error).trim() || finalText || 'Hermes reported an error',
     partial: Boolean(payload.partial),
-    // A pre-turn refusal's text is the backend's sentence (model, reset, /model): the card body.
-    surface: withRefusalSentence(parseErrorSurface(payload.error_surface), finalText)
+    surface: parseErrorSurface(payload.error_surface)
   }
 }
 
@@ -137,6 +137,12 @@ function lightOwnMessagingTurn(runtimeId: string, admissionId: string | undefine
   lightDesktopMessagingCompletion(storedId, admissionId, storedId === $focusedStoredSessionId.get(), profile)
 }
 
+/** The stored chat a runtime session shows (store/paused-replies.ts is keyed by it: a backend restart changes the
+ *  runtime id between a paused turn and its continuation). */
+function chatOf(ctx: GatewayEventContext, runtimeId: string): string {
+  return ctx.deps.sessionStateByRuntimeIdRef.current.get(runtimeId)?.storedSessionId || runtimeId
+}
+
 /** message.start: arm the session for a new turn, unless it re-sends the current one. */
 function handleMessageStart(ctx: GatewayEventContext): boolean {
   const { deps, payload, sessionId, isActiveEvent } = ctx
@@ -169,6 +175,9 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
   }
 
   pruneFinishedSessionSubagents(sessionId)
+  // The turn a pause was waiting for (or any other) has started: the reply goes on, and a send still
+  // waits for this turn to end (store/paused-replies.ts).
+  continueReplyPause(chatOf(ctx, sessionId))
   setSessionCompacting(sessionId, false)
   compactedTurnRef.current.delete(sessionId)
   nativeSubagentSessionsRef.current.delete(sessionId)
@@ -203,8 +212,9 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
     }
 
     // A projected queued prompt drawn before this start is this turn's
-    // prompt from here on, even while its row is still on screen.
-    const messages = markQueuedPromptStarted(state.messages)
+    // prompt from here on, even while its row is still on screen. A stopped
+    // reply with nothing visible after it is the reply this turn goes on with.
+    const messages = continueStoppedReply(markQueuedPromptStarted(state.messages), payload)
 
     return {
       ...state,
@@ -267,7 +277,6 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
 
   if (event.type === 'message.delta') {
     if (sessionId) {
-      noteTurnLatencyDelta(sessionId, payload?.latency_trace as TurnTraceIds | undefined, segmentStamp(payload)?.turnId, coerceGatewayText(payload?.text))
       appendAssistantDelta(sessionId, coerceGatewayText(payload?.text), occurredAt, segmentStamp(payload))
     }
 
@@ -411,8 +420,9 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
     // Turn ended — drop any blocking prompt still open for THIS session
     // (e.g. interrupted, or the approval already resolved). Scoped to the
     // session so a background turn finishing can't wipe the active chat's
-    // prompt, and vice versa.
-    clearAllPrompts(sessionId)
+    // prompt, and vice versa. Folder and site cards stay: the sandbox, not
+    // the turn, waits on them.
+    clearAllPrompts(sessionId, 'turn-end')
     clearSettledClarifyRequest(sessionId)
     // Turn ended without a final `todo` update — drop a still-unfinished
     // list so "Tasks N/M" doesn't stay pinned above the composer with the
@@ -427,6 +437,10 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
     lightOwnMessagingTurn(sessionId, event.admission_id, event.profile)
 
     const finalText = coerceGatewayText(payload?.text) || coerceGatewayText(payload?.rendered)
+
+    // This turn's end-of-turn report is still to come, and may arrive after the
+    // next turn's message.start (turn-end-report.ts).
+    deps.updateSessionState(sessionId, state => oweTurnEndReport(state))
 
     // The view mirrors this runtime only while bound to it (settled-turns.ts).
     noteTurnSettled(sessionId, deps.activeSessionIdRef.current === sessionId)
@@ -443,25 +457,21 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
       typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
     )
 
-    if (payload?.status === 'complete') {
-      noteFreeTierTurnComplete()
+    // The continuation a pause waited for has ended: sends held for it go now. Interrupted to be continued
+    // by its interrupter (session.interrupt `resume`, the first pause or another one): paused, not stopped.
+    endContinuedReplyPause(chatOf(ctx, sessionId))
+
+    if (payload?.status === 'interrupted' && payload.paused === true) {
+      markReplyPaused(chatOf(ctx, sessionId))
     }
 
-    // Another writer held the chat, so the turn never ran (failure_reason session_busy): mark its
-    // error bubble so the composer gives the refused words back (store/refused-sends.ts).
-    if (
-      payload?.status === 'error' &&
-      isSessionBusyRefusal({
-        error: payload.error,
-        failureReason: payload.failure_reason,
-        surfaceCode: parseErrorSurface(payload.error_surface)?.code
-      })
-    ) {
-      deps.updateSessionState(sessionId, state => {
-        const messages = markRefusedSendTail(state.messages)
+    if (payload?.status === 'complete') {
+      noteFreeTierTurnComplete()
 
-        return messages === state.messages ? state : { ...state, messages }
-      })
+      // A task finished in this chat (an answer, not an error or a stop): the starter ideas count it.
+      if (finalText.trim()) {
+        noteTaskFinished($sessionStates.get()[sessionId]?.storedSessionId ?? sessionId)
+      }
     }
 
     // Structured billing wall forwarded by the gateway (out of credits /

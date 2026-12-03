@@ -17,7 +17,6 @@
  * in so forced-local backends remain visible when the legacy primary is remote.
  */
 
-import { DESKTOP_PROFILE_NAME_RE } from './desktop-profile'
 import type { RegistrySessionSource } from './profile-session-routing'
 
 type SessionBackend = RegistrySessionSource['backends'][number]
@@ -51,24 +50,16 @@ export async function collectRegistrySessionSources(
     const pooled = pool.filter(([key, entry]) => key.startsWith(prefix) && entry.connectionPromise)
     const perProfile = connection.kind === 'ssh' || (includeLocal && connection.kind === 'local')
     const backends: SessionBackend[] = []
-    let reusesPrimary = false
 
     if (connection.kind === 'ssh' && !pooled.some(([key]) => (key.slice(prefix.length) || 'default') === 'default')) {
       const primary = await deps.reusedPrimary(connection.id)
 
       if (primary) {
         backends.push({ descriptor: primary, profileLabel: 'default' })
-        reusesPrimary = true
       }
     }
 
     for (const [key, entry] of perProfile ? pooled : pooled.slice(0, 1)) {
-      // A pool key whose profile part is not a valid profile name would stamp
-      // that bogus label onto every row this backend serves.
-      if (perProfile && !DESKTOP_PROFILE_NAME_RE.test(key.slice(prefix.length) || 'default')) {
-        continue
-      }
-
       try {
         // Already-resolved for a connected backend; a still-dialing entry is
         // skipped via the timeout guard rather than blocking the sidebar.
@@ -86,14 +77,7 @@ export async function collectRegistrySessionSources(
     if (backends.length) {
       const backendId = await deps.installId(connection.id, backends[0].descriptor)
       const sharedProfiles = connection.kind === 'ssh' ? deps.sharedProfiles(connection.id, backends) : undefined
-      sources.push({
-        backendId,
-        backends,
-        connectionId: connection.id,
-        kind: connection.kind,
-        sharedProfiles,
-        ...(reusesPrimary ? { reusesPrimary } : {})
-      })
+      sources.push({ backendId, backends, connectionId: connection.id, kind: connection.kind, sharedProfiles })
     }
   }
 

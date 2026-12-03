@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_constants import get_hermes_home
-from utils import atomic_json_write, base_url_hostname
+from utils import atomic_json_write, base_url_host_matches, base_url_hostname
 from agent.secret_scope import get_secret as _get_secret
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,13 @@ def is_rotation_consumed_uncommitted(secret: Any, *, source_path: Optional[Path]
         if fingerprint in _SPENT_ROTATION_FINGERPRINTS:
             return True
     return fingerprint in _read_spent_rotation_sidecar(source_path)
+
+
+def entry_rotation_is_spent(entry: Any) -> bool:
+    """True when *entry*'s access or refresh token belongs to a rotation that was spent but not committed."""
+    source_path = spent_rotation_source_path(getattr(entry, "source", None))
+    return any(is_rotation_consumed_uncommitted(secret, source_path=source_path)
+               for secret in (getattr(entry, "refresh_token", None), getattr(entry, "access_token", None)))
 
 
 # ── Claude Code credentials (Keychain / ~/.claude/.credentials.json) ──
@@ -437,12 +444,12 @@ def _post_oauth_token(
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             last_error = _oauth_http_error(exc, what=what)
-            logger.debug("Anthropic token %s failed at %s: HTTP %s", what, endpoint, last_error.status)
+            logger.debug("Anthropic token %s failed at %s: %s", what, endpoint, last_error)
             if last_error.relogin_required:
                 break  # a dead grant is dead at every endpoint; do not replay it
         except Exception as exc:
             last_error = exc
-            logger.debug("Anthropic token %s failed at %s: %s", what, endpoint, type(exc).__name__)
+            logger.debug("Anthropic token %s failed at %s: %s", what, endpoint, exc)
     raise last_error or ValueError(f"Anthropic token {what} failed")
 
 
@@ -648,14 +655,10 @@ def _prefer_refreshable_claude_code_token(env_token: str, creds: Optional[dict[s
     return None
 
 
-def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False, model: Optional[str] = None) -> Optional[str]:
+def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[str]:
     """First available Anthropic OAuth token from credential_pool, read-only: enumerates with ``clear_expired=False,
     refresh=False`` (never ``select()``) so diagnostic call sites (account_usage, ``hermes models``) never mutate
-    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery.
-
-    With *model* (an API-call path) an entry whose access token is past its stamped expiry is skipped: sending
-    it can only 401, and recovery would then refresh whichever account the session is on, not this one."""
-    now_ms = int(time.time() * 1000)
+    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery."""
     try:
         from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
         entries, _pending = load_pool("anthropic")._available_entries(clear_expired=False, refresh=False)
@@ -669,17 +672,9 @@ def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False, model: Optiona
         token = (getattr(entry, "access_token", None) or "").strip()
         if getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH or not token:
             continue
-        expires_at_ms = getattr(entry, "expires_at_ms", None) or 0
-        if model and expires_at_ms and expires_at_ms <= now_ms:
-            logger.debug("Skipping Anthropic pool entry %s: access token expired", getattr(entry, "id", "?"))
-            continue
         # load_pool() re-seeds rows from the singleton files, so a spent-but-uncommitted rotation
         # (possibly from another process) looks healthy here.
-        entry_source_path = spent_rotation_source_path(getattr(entry, "source", None))
-        if any(
-            is_rotation_consumed_uncommitted(secret, source_path=entry_source_path)
-            for secret in (token, getattr(entry, "refresh_token", None))
-        ):
+        if entry_rotation_is_spent(entry):
             logger.debug("Skipping Anthropic pool entry %s: rotated-but-uncommitted credential", getattr(entry, "id", "?"))
             continue
         return token
@@ -692,11 +687,8 @@ def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Op
     Only model-aware callers (the API-call paths) are gated: diagnostics that
     resolve a token without a model (usage display, model discovery) keep it.
     """
-    from agent.credential_pool_disabled import token_disabled
-    if not token or token_disabled("anthropic", token):  # a disabled account, for every caller
-        return None
-    if not model:
-        return token
+    if not token or not model:
+        return token or None
     try:
         from agent.credential_pool import load_pool
         if load_pool("anthropic").token_is_blocked(token, model=model):
@@ -724,9 +716,17 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
         return _available_anthropic_token(api_key, model)
     # The pool's claude_code row mirrors the same externally owned refresh grant.
     return _available_anthropic_token(
-        _resolve_anthropic_pool_token(skip_borrowed=True, model=model) or _resolve_claude_code_token_from_credentials(_read_creds()),
+        _resolve_anthropic_pool_token(skip_borrowed=True) or _resolve_claude_code_token_from_credentials(_read_creds()),
         model,
     )
+
+
+def native_anthropic_fallback_token(base_url: Any, *, model: Optional[str] = None) -> str:
+    """``resolve_anthropic_token()`` for a native-anthropic route that has no key of its own, except
+    at an Azure Foundry host: it rejects Claude Code OAuth tokens and must get its Azure key (#154242)."""
+    if base_url_host_matches(str(base_url or ""), "azure.com"):
+        return ""
+    return resolve_anthropic_token(model=model) or ""
 
 
 def run_oauth_setup_token() -> Optional[str]:
@@ -771,8 +771,9 @@ def _generate_pkce() -> tuple:
     return verifier, challenge
 
 
-def run_hermes_oauth_login_pure(*, code_reader=None) -> Optional[dict[str, Any]]:
+def run_hermes_oauth_login_pure() -> Optional[dict[str, Any]]:
     """Run Hermes-native OAuth PKCE flow and return credential state."""
+    import webbrowser
     from urllib.parse import urlencode
     verifier, challenge = _generate_pkce()
     oauth_state = secrets.token_urlsafe(32)
@@ -795,12 +796,11 @@ def run_hermes_oauth_login_pure(*, code_reader=None) -> Optional[dict[str, Any]]
         _can_open_gui = lambda: True
     if _can_open_gui():
         with contextlib.suppress(Exception):
-            from hermes_cli import top_level_env  # late: the clean opener
-            top_level_env.open_url_for_person(auth_url)
+            webbrowser.open(auth_url)
             print("  (Browser opened automatically)")
     print("\nAfter authorizing, you'll see a code. Paste it below.\n")
     try:
-        auth_code = (code_reader or input)("Authorization code: ").strip()
+        auth_code = input("Authorization code: ").strip()
     except (KeyboardInterrupt, EOFError):
         return None
     if not auth_code:
@@ -818,7 +818,7 @@ def run_hermes_oauth_login_pure(*, code_reader=None) -> Optional[dict[str, Any]]
         }).encode()
         result = _post_oauth_token(exchange_data, content_type="application/json", timeout=15, what="exchange")
     except Exception as e:
-        print("Token exchange failed." if code_reader is not None else f"Token exchange failed: {e}")
+        print(f"Token exchange failed: {e}")
         return None
     if not result.get("access_token"):
         print("No access token in response.")

@@ -67,26 +67,6 @@ def _arm_lock(monkeypatch, artifacts):
     return lock
 
 
-@pytest.mark.parametrize("host,target,signed", [
-    ("darwin", "linux-arm64-bionic", False),
-    ("darwin", "darwin-arm64", True),
-    ("linux", "darwin-arm64", False),
-])
-def test_python_signing_requires_darwin_host_and_payload(tmp_path, monkeypatch, host, target, signed):
-    from types import SimpleNamespace
-    from pm import packages
-
-    package = packages.Python()
-    binary = tmp_path / "python"
-    calls = []
-    monkeypatch.setattr(packages, "sys", SimpleNamespace(platform=host))
-    monkeypatch.setattr(packages._BionicDebArm, "stage", lambda *args: None)
-    monkeypatch.setattr(package, "binary", lambda *args: binary)
-    monkeypatch.setattr("hermes_cli.macos_signing.sign_managed_python", calls.append)
-    package.stage(Store(tmp_path / "store"), tmp_path, "1.0", target)
-    assert calls == ([binary] if signed else [])
-
-
 TARGET = "linux-arm64-bionic"
 ENTRY = "stage-test-1.0-linux-arm64-bionic"
 
@@ -98,6 +78,7 @@ def test_bionic_deb_stages_real_packages_without_host_execution(tmp_path, monkey
     from pm import paths
     from tests.pm.test_deb_safety import _build_deb
     from pm.registry import get_package
+    from tests.termux_fixtures import elf_with_runpath
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "store"))
@@ -105,7 +86,8 @@ def test_bionic_deb_stages_real_packages_without_host_execution(tmp_path, monkey
     monkeypatch.setattr(paths, "lockfile_path", lambda: lock.path)
     deb = tmp_path / "tool.deb"
     main = "data/data/com.termux/files/usr/" + relative
-    _build_deb(deb, [(main, b"bionic fixture"), ("data/data/com.termux/files/usr/lib/keep", b"library")])
+    fixture = elf_with_runpath(get_package("python")._BIONIC_RUNPATH)
+    _build_deb(deb, [(main, fixture), ("data/data/com.termux/files/usr/lib/keep", b"library")])
     digest = _sha(deb.read_bytes())
     lock.set_pin(name, "1.0", {TARGET: {"url": "https://example.invalid/tool.deb", "sha256": digest}})
     lock.save()
@@ -117,7 +99,7 @@ def test_bionic_deb_stages_real_packages_without_host_execution(tmp_path, monkey
     monkeypatch.setattr("pm.packages.subprocess.run", lambda *a, **kw: pytest.fail("bionic executed on host"))
     entry = ensure_mod.stage_only(name, TARGET)
     assert get_package(name).binary(entry, TARGET) == entry / main
-    assert (entry / main).read_bytes() == b"bionic fixture"
+    assert (entry / main).read_bytes() == fixture
     assert paths.facts_path().read_bytes() == before
     (entry / main).unlink()
     assert get_package(name).verify(entry, TARGET)

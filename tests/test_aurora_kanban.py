@@ -556,7 +556,7 @@ def test_aurora_tool_and_cli_secondary_verbs_dispatch() -> None:
             return {"ok": True, "card": {"id": "t_new1", "status": "ready"}}
 
     fc = FakeClient()
-    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780", "HERMES_KANBAN_TASK": "t_new1"}
+    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780"}
 
     c_out = json.loads(ak.try_tool_dispatch("kanban_create", {"title": "New Aurora Card", "runs_on": ["pool:worker"]}, client=fc, env=env) or "{}")
     assert c_out["ok"] is True and c_out["source"] == "aurora" and c_out["task_id"] == "t_new1"
@@ -1334,9 +1334,9 @@ def test_unleased_completion_never_writes_or_overwrites_a_record() -> None:
     out = json.loads(
         ak.try_tool_dispatch(
             "kanban_complete",
-            {"task_id": _COMP_CARD, "metadata": {"verdict": "x"}},
+            {"task_id": _COMP_CARD, "summary": "done", "metadata": {"verdict": "x"}},
             client=c,
-            env=_complete_meta_env(HERMES_CONTROL_PLANE_CARD_ID="t_other"),
+            env={"HERMES_AURORA_KANBAN": "1"},
         )
         or "{}"
     )
@@ -1347,7 +1347,7 @@ def test_unleased_completion_never_writes_or_overwrites_a_record() -> None:
 
 def test_failed_metadata_write_fails_before_completing() -> None:
     c = _CompleteMetaClient(fail_patch=True)
-    out = json.loads(ak.try_tool_dispatch("kanban_complete", {"metadata": _COMP_MD}, client=c, env=_complete_meta_env()) or "{}")
+    out = json.loads(ak.try_tool_dispatch("kanban_complete", {"summary": "ok", "metadata": _COMP_MD}, client=c, env=_complete_meta_env()) or "{}")
     assert out["ok"] is False
     assert out["status"] == 503
     assert "POST" not in [x[0] for x in c.calls]
@@ -1674,7 +1674,7 @@ def test_lost_lease_never_falls_back_to_unfenced_patch(tool: str, args: dict, su
 @pytest.mark.parametrize("tool", ["kanban_complete", "kanban_block"])
 def test_no_lease_env_still_patches_card(tool: str) -> None:
     fc, calls = _recording_client()
-    env = {"HERMES_AURORA_KANBAN": "1", "HERMES_KANBAN_TASK": "t_lease_1"}
+    env = {"HERMES_AURORA_KANBAN": "1"}
     out = json.loads(ak.try_tool_dispatch(tool, {"task_id": "t_lease_1", "result": "x", "reason": "y"}, client=fc, env=env) or "{}")
     assert out["ok"] is True
     assert [(m, p) for m, p, _ in calls] == [("PATCH", "/v1/cards/t_lease_1")]
@@ -1700,9 +1700,10 @@ def test_tool_schedule_forwards_awaiting_check_every_and_wake_check() -> None:
         or "{}"
     )
     assert out["ok"] is True
-    patch = next(c for c in calls if c[0] == "PATCH")
-    assert patch[1] == "/v1/cards/t_park_1" and patch[2]["status"] == "scheduled"
-    meta = patch[2]["metadata"]
+    sched = next(c for c in calls if c[0] == "POST" and c[1].endswith("/schedule"))
+    assert sched[1] == "/v1/cards/t_park_1/schedule"
+    assert sched[2]["wake_check"] == "gh run view 42 --exit-status"
+    meta = sched[2]["metadata"]
     assert meta["awaiting"] == {"kind": "ci", "ref": "run-42", "why": "required checks pending"}
     assert meta["awaiting_why"] == "required checks pending"
     assert meta["check_every"] == 600
@@ -1716,7 +1717,8 @@ def test_tool_schedule_accepts_awaiting_dict_and_rejects_invalid() -> None:
         "kanban_schedule",
         {"task_id": "t_park_1", "reason": "r", "awaiting": {"kind": "card", "ref": "t_dep1"}}, client=fc, env=env) or "{}")
     assert ok["ok"] is True
-    assert next(c for c in calls if c[0] == "PATCH")[2]["metadata"]["awaiting"] == {"kind": "card", "ref": "t_dep1"}
+    sched = next(c for c in calls if c[0] == "POST" and c[1].endswith("/schedule"))
+    assert sched[2]["metadata"]["awaiting"] == {"kind": "card", "ref": "t_dep1"}
     calls.clear()
     bad = json.loads(ak.try_tool_dispatch(
         "kanban_schedule", {"task_id": "t_park_1", "awaiting": "bogus:x"}, client=fc, env=env) or "{}")
@@ -1761,7 +1763,6 @@ def test_cli_schedule_invalid_awaiting_exits_nonzero_without_writing(monkeypatch
 
 def test_tool_create_origin_intent_returns_terminal_rejection_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:
     from hermes_cli import aurora_kanban_dispatch as disp
-    from hermes_cli import kanban_origin_owner as koo
 
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     fc, calls = _recording_client()
@@ -1779,15 +1780,10 @@ def test_tool_create_origin_intent_returns_terminal_rejection_without_writing(mo
     assert res["status"] == "rejected"
     assert res["code"] == "origin_aurora_primary_retired"
     assert res["handoff_complete"] is False
-    # Verify kanban_origin_owner._dispatch_result preserves terminal rejection so hermes-mail stops retrying
-    dispatched = koo._dispatch_result(raw)
-    assert dispatched["status"] == "rejected"
-    assert dispatched["handoff_complete"] is False
 
 
 def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
     from hermes_cli import aurora_kanban_dispatch as disp
-    from hermes_cli import kanban_selfwork_producer as ksp
 
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     fc, calls = _recording_client()
@@ -1811,7 +1807,7 @@ def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(mo
     assert res["request_id"] == "sw-bare-123"
     assert res["task_id"]
 
-    # Also verify idempotent replay (Aurora returns created=False) still satisfies producer receipt()
+    # Also verify idempotent replay (Aurora returns created=False) still preserves self-work acceptance fields
     fc_replay, _ = _recording_client()
     orig_req = fc_replay._request
 
@@ -1833,25 +1829,6 @@ def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(mo
     assert replay_res["created"] is True
     assert replay_res["disposition"] == "create"
     assert replay_res["ownership_pending"] is False
-    frozen = {
-        "request_id": "sw-bare-123",
-        "home": {"gateway": "hub", "profile": "default", "board": "default"},
-        "body": {"create": {"title": "Bare selfwork card", "body": "body", "board": "default"}},
-    }
-    envelope = {
-        "id": "sw-bare-123",
-        "to_gw": "hub",
-        "coll": "tasks",
-        "key": "default/default",
-        "action": "selfwork-create",
-        "args": frozen["body"],
-    }
-    row = {
-        "body": json.dumps(envelope),
-        "state": "done",
-        "result": json.dumps(replay_res),
-    }
-    rec = ksp.receipt(frozen, row)
-    assert rec["status"] == "completed"
-    assert rec["disposition"] == "create"
-    assert rec["owner"]["task_id"] == replay_res["task_id"]
+    assert replay_res["code"] == "self_work_accepted"
+    assert replay_res["handoff_complete"] is True
+    assert replay_res["task_id"]

@@ -24,6 +24,7 @@ import pytest
 from hermes_cli.observability.shared_metrics_consent import OFFER_VERSION
 from tests.gateway.fixtures.local_recovery_probe import Model
 from tests.gateway.test_normal_runtime_boot import control
+from tests.fixtures.child_env import hermes_child_env
 
 
 @contextlib.contextmanager
@@ -45,7 +46,7 @@ def classic_session(tmp_path):
         # Answered at the current offer version, as tests/fakes/fake_llm_provider.write_hermes_home
         # does: main's interactive chat asks it first on a home that never answered.
         "telemetry": {"shared_metrics": {"enabled": False, "send": False, "offer_version": OFFER_VERSION}}}))
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ") if k in os.environ}
+    env = hermes_child_env(("PATH", "LANG", "TZ"))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                PYTHONUNBUFFERED="1", OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=url)
     tmux_name = "hermes-cli-cmds-" + uuid.uuid4().hex
@@ -87,9 +88,9 @@ def classic_session(tmp_path):
         with sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True) as conn:
             return conn.execute(sql, args).fetchall()
 
-    def session_id(title=None):
-        """Wait for the title too when asserting it: the ID is printed before the store read."""
-        shown = send("/title", f"Title: {title}" if title is not None else "Session ID: ")
+    def session_id():
+        """Main's bare `/title` prints the full id (the banner shows main's 8-character label)."""
+        shown = send("/title", "Session ID: ")
         return [line.split("Session ID: ", 1)[1].strip() for line in shown.splitlines() if "Session ID: " in line][-1]
 
     with (home / "gw.log").open("w") as log:
@@ -129,31 +130,13 @@ def classic_session(tmp_path):
 
 
 @pytest.mark.platforms("linux")
-@pytest.mark.parametrize("fragment_title", [False, True], ids=["normal", "fragmented-title"])
-def test_classic_view_title_and_usage_match_main(tmp_path, monkeypatch, fragment_title):
-    # /title prints the ID before its separate store read and title print. Model
-    # three pane observations in that gap, without changing the CLI or its data.
-    run = subprocess.run
-    fragments = []
-
-    def capture_fragment(*args, **kwargs):
-        result = run(*args, **kwargs)
-        if (fragment_title and "capture-pane" in args[0]
-                and "Session ID: " in result.stdout and len(fragments) < 3):
-            before, marker, after = result.stdout.partition("Session ID: ")
-            result.stdout = before + marker + after.split("\n", 1)[0] + "\n"
-            fragments.append(result.stdout)
-        return result
-
-    monkeypatch.setattr(subprocess, "run", capture_fragment)
+def test_classic_view_title_and_usage_match_main(tmp_path):
     with classic_session(tmp_path) as (send, screen, db, session_id):
         send("first question", "RECOVERY_ACK_first question")
         send("second question", "RECOVERY_ACK_second question")
         send("/title View Title", "Session title set: View Title")
-        sid = session_id(title="View Title")
+        sid = session_id()
         assert "Title: View Title" in screen()
-        if fragment_title:
-            assert len(fragments) == 3
         assert db("SELECT title FROM sessions WHERE id=?", sid) == [("View Title",)]
         send("/usage", "Session Token Usage")
         active = [r[0] for r in db("SELECT content FROM messages WHERE session_id=? AND active=1 AND role='user'", sid)]

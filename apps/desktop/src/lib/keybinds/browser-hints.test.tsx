@@ -1,19 +1,13 @@
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 
-import { KeybindSettings } from '@/app/settings/keybind-settings'
-import { TipBubble } from '@/components/tips/tip-bubble'
-import { TipKeybindLabel } from '@/components/ui/tooltip'
-import { I18nProvider } from '@/i18n'
-import { TIP_CATALOG } from '@/lib/tips/catalog'
-import { setBinding } from '@/store/keybinds'
-
-// Defaults read the host and saved bindings at module initialization. Stage those
-// inputs before collection imports, not a cold renderer import inside the 15s test.
-vi.hoisted(() => {
+beforeAll(async () => {
+  vi.resetModules()
   localStorage.clear()
   window.document.documentElement.dataset.hermesDesktopHost = 'browser'
-})
+  // Host detection must precede module initialization; cold graph loading is setup, not interaction.
+  await import('@/app/settings/keybind-settings')
+}, 60_000)
 
 afterEach(() => {
   cleanup()
@@ -21,10 +15,19 @@ afterEach(() => {
   delete window.document.documentElement.dataset.hermesDesktopHost
 })
 
-it('renders the resolved browser binding in the first-run tip, tooltips and settings, including remaps', () => {
+it('renders the resolved browser binding in the first-run tip, tooltips and settings, including remaps', async () => {
+  const { TipBubble } = await import('@/components/tips/tip-bubble')
+  const { TipKeybindLabel } = await import('@/components/ui/tooltip')
+  const { KeybindSettings } = await import('@/app/settings/keybind-settings')
+  const { I18nProvider } = await import('@/i18n')
+  const { TIP_CATALOG } = await import('@/lib/tips/catalog')
+  const { setBinding } = await import('@/store/keybinds')
+  // resetModules must give this preference and the editor the same fresh store.
+  const { $shellChoice } = await import('@/store/shell-variant')
   const tip = TIP_CATALOG.find(entry => entry.id === 'new-session')!
   const anchor = window.document.createElement('button')
   window.document.body.append(anchor)
+  $shellChoice.set(true)
 
   const view = render(
     <I18nProvider configClient={null} initialLocale="en">
@@ -52,9 +55,10 @@ it('renders the resolved browser binding in the first-run tip, tooltips and sett
 
   expect(labelText).not.toContain('Ctrl')
 
+  fireEvent.click(view.getByTestId('settings').querySelector('summary')!)
   const search = view.getByRole('textbox', { name: 'Search shortcuts…' })
   fireEvent.change(search, { target: { value: 'session.new' } })
-  const row = within(view.getByTestId('settings')).getByText('New session on saved gateway').parentElement! // fork label
+  const row = within(view.getByTestId('settings')).getByText('New chat').parentElement!
   expect(within(row).getByText('Alt')).toBeTruthy()
   expect(within(row).getByText('N')).toBeTruthy()
   expect(within(row).queryByRole('button', { name: 'Reset to default' })).toBeNull()

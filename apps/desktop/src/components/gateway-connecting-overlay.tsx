@@ -8,11 +8,12 @@ import { prefersReducedMotion } from '@/hooks/use-media-query'
 import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { $desktopBoot, type DesktopBootState } from '@/store/boot'
-import { $bootSnapshot } from '@/store/boot-snapshot'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $decideExit, $introStartExit, $introView } from '@/store/onboarding-intro'
 import { $onboardingDecided } from '@/store/onboarding-presence'
 import { $gatewayState } from '@/store/session'
+import { $decideExit as $guideDecideExit } from '@/store/setup-guide'
+import { $setupGuideOnboarding } from '@/store/shell-policy'
 import { isMainWindow } from '@/store/windows'
 
 // Decode mechanics live in the shared <DecodeText> primitive
@@ -48,21 +49,15 @@ function forcedPreview(): boolean {
 // gateway state back to closed/error while the app reconnects. Do not cover
 // the chat then — users should still be able to type drafts, open settings,
 // and recover instead of staring at a modal CONNECTING screen.
-//
-// [daveey] A cold boot whose sidebar already painted from the boot snapshot (hub.db rows / last projects tree) is
-// treated the same way: the shell shows those rows while the backend starts, instead of a blank CONNECTING screen.
-export function isInitialConnect(
+function isInitialConnect(
   boot: DesktopBootState,
   gatewaySwitching: boolean,
   gatewayState: ConnectionState,
-  coldBootDone: boolean,
-  snapshotPainted = false
+  coldBootDone: boolean
 ): boolean {
   const initialBootActive = boot.visible || boot.running || boot.progress < 100
 
-  return (
-    !coldBootDone && !snapshotPainted && !gatewaySwitching && gatewayState !== 'open' && !boot.error && initialBootActive
-  )
+  return !coldBootDone && !gatewaySwitching && gatewayState !== 'open' && !boot.error && initialBootActive
 }
 
 interface ConnectingOverlayViewProps {
@@ -127,22 +122,22 @@ function ConnectingOverlayView({ decoding, onExit, phase }: ConnectingOverlayVie
  * stays up until its chat is open, offering a way out when the start is slow. A rerun from Settings
  * brings that screen back after boot.
  */
-function useOnboardingHold(previewing: boolean, snapshotPainted: boolean) {
+function useOnboardingHold(previewing: boolean) {
+  const setupGuide = useStore($setupGuideOnboarding)
   const onboardingDecided = useStore($onboardingDecided)
   const introView = useStore($introView)
   const introStartExit = useStore($introStartExit)
   const decideExit = useStore($decideExit)
+  const guideDecideExit = useStore($guideDecideExit)
 
   const watching = !previewing && isMainWindow()
-  const introStarting = watching && introView === 'starting'
-  // [daveey] A painted boot snapshot means this Desktop has run before (a live backend saved it), so the
-  // undecided due check does not hold the shell; an explicit intro start still does.
-  const deciding = watching && !snapshotPainted && !onboardingDecided
+  const introStarting = watching && !setupGuide && introView === 'starting'
+  const deciding = watching && !onboardingDecided
 
   return {
     holds: introStarting || deciding,
     introStarting,
-    onExit: introStarting ? introStartExit : deciding ? decideExit : null
+    onExit: introStarting ? introStartExit : deciding ? (setupGuide ? guideDecideExit : decideExit) : null
   }
 }
 
@@ -151,6 +146,7 @@ export function GatewayConnectingOverlay() {
   const boot = useStore($desktopBoot)
   const gatewaySwitching = useStore($gatewaySwitching)
   const [previewing] = useState(forcedPreview)
+  const { holds: onboardingHolds, introStarting, onExit } = useOnboardingHold(previewing)
   const reduce = prefersReducedMotion()
   // Under reduced motion, skip the multi-phase exit choreography (text-out →
   // hold → overlay fade) and jump straight to gone so the overlay unmounts
@@ -165,9 +161,7 @@ export function GatewayConnectingOverlay() {
     coldBootDoneRef.current = true
   }
 
-  const snapshotPainted = useStore($bootSnapshot).painted
-  const { holds: onboardingHolds, introStarting, onExit } = useOnboardingHold(previewing, snapshotPainted)
-  const connecting = isInitialConnect(boot, gatewaySwitching, gatewayState, coldBootDoneRef.current, snapshotPainted)
+  const connecting = isInitialConnect(boot, gatewaySwitching, gatewayState, coldBootDoneRef.current)
 
   // Latches once we've actually shown the overlay, so the brief frame where
   // gatewayState flips to "open" (connecting -> false) before the exit phase

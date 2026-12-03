@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 
 import { expect, it, vi } from 'vitest'
 
+import { releaseTagVersion } from '../feature-flags'
 import { markerPath } from '../update-marker'
 import * as updaterProcess from '../updater-process'
 
@@ -162,10 +163,10 @@ function buildManifest(
       channel,
       repository: 'NousResearch/hermes-agent',
       commit: sha,
-      sourceVersion: tag.replace(/^v/, '').split('+')[0],
+      sourceVersion: releaseTagVersion(tag)!.split('+')[0],
       releaseTag: tag,
       sequence,
-      version: tag.replace(/^v/, ''),
+      version: releaseTagVersion(tag)!,
       windowsVersion: `0.0.${sequence}.0`,
       identity,
       bundleEnv: {},
@@ -177,7 +178,7 @@ function buildManifest(
         arch: 'arm64',
         variant: 'bundled',
         identity: 'chat.nous.hermes',
-        version: tag.replace(/^v/, ''),
+        version: releaseTagVersion(tag)!,
         teamId: 'TESTTEAM12',
         artifact: {
           key: `releases/channel-builds/${id}/darwin-arm64.zip`,
@@ -238,7 +239,7 @@ it('carries each install channel from Python publication checks into the source 
       commits.push(git(['rev-parse', 'HEAD']))
     }
 
-    const tags: Record<'stable' | 'canary', string> = { stable: 'v1.2.3', canary: 'v1.2.3+canary.20260911T123456Z' }
+    const tags: Record<'stable' | 'canary', string> = { stable: 'v1.2.3', canary: 'canary.20260911T123456Z-v1.2.3' }
 
     for (const channel of ['stable', 'canary'] as const) {
       const sha: string = commits[channel === 'stable' ? 1 : 2]
@@ -363,8 +364,7 @@ if not getattr(urllib.request, '_hermes_loopback', False):
       isMac: process.platform === 'darwin',
       defaultUpdateBranch: 'main',
       updateHandoffDwellMs: 0,
-      // The claim is polled through a real Python helper; 2s starves on a loaded runner.
-      handoffClaimTimeoutMs: 20_000,
+      handoffClaimTimeoutMs: 2000,
       resolveUpdateRoot: (): string => root,
       readSourceUpdate: (install: string, opts: { force?: boolean }): Promise<SourceUpdate | null> =>
         readSourceUpdate({
@@ -428,8 +428,7 @@ if not getattr(urllib.request, '_hermes_loopback', False):
       expect(spawned).toHaveLength(0)
       fs.mkdirSync(scriptDirectory, { recursive: true })
       fs.writeFileSync(script, '')
-      const applied: unknown = await strategy.apply()
-      expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true, handedOff: true })
+      expect(await strategy.apply()).toMatchObject({ ok: true, handedOff: true })
       const handoff: (typeof spawned)[number] | undefined = spawned.pop()
       // The update ran and released its claim; the next apply starts clean.
       fs.rmSync(markerPath(home), { force: true })
@@ -490,4 +489,4 @@ if not getattr(urllib.request, '_hermes_loopback', False):
     })
     fs.rmSync(temporary, { recursive: true, force: true })
   }
-}, 120_000)
+}, 30000)

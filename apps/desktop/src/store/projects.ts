@@ -23,8 +23,7 @@ import {
   activeGateway,
   activeGatewayConnectionId,
   ensureActiveGatewayOpen,
-  isActivePrimary,
-  requestGatewayForAgent
+  isActivePrimary
 } from '@/store/gateway'
 import { setGatewayProjectAppearance } from '@/store/gateway-project-looks'
 import { $sidebarShowAllSessions, setSidebarAgentsGrouped } from '@/store/layout'
@@ -38,7 +37,6 @@ import {
   normalizeProfileKey,
   requestFreshSession
 } from '@/store/profile'
-import { carryKanbanEvidence, rememberKanbanEvidence } from '@/store/project-kanban-evidence'
 import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
 import {
   $currentCwd,
@@ -59,43 +57,7 @@ import {
 } from '@/store/session-removal'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
-import { $connectionsRegistry } from './connection-registry-state'
 import { recordFeatureUse } from './desktop-metrics'
-import {
-  type GatewayProjectTree,
-  isRemoteProjectId,
-  mergeGatewayProjectTrees,
-  remoteScopedSessionIds
-} from './gateway-project-merge'
-import { $hiddenGatewayIds } from './gateway-visibility'
-import { hubGatewayForConnection, hubGatewayProjects, hubRequest, learnHubGatewayName } from './hub-sync'
-import { type OfflineReplicaRecord, offlineSessionsFromReplica } from './offline-sessions'
-import { fetchRemoteProjectTree, type ProjectTreePayload } from './project-tree-background'
-import {
-  applyPendingMoves,
-  consumeMoveFollowSuppression,
-  showCreatedAtOnce,
-  showMovedAtOnce,
-  suppressMoveFollow,
-  treeSessionRows
-} from './projects-move-optimistic'
-import {
-  DUPLICATE_FOLDER_RE,
-  homeRelativePath,
-  labelKey,
-  MISSING_WORKDIR_RE,
-  newProjectFolder,
-  shellPath,
-  type ShellResult
-} from './projects-move-paths'
-import { renameProjectSessions } from './projects-rename-sessions'
-import { repoDiscoveryPolicyFromConfig, repoDiscoveryPolicySignature } from './projects-repo-discovery'
-
-export {
-  type RepoDiscoveryPolicy,
-  repoDiscoveryPolicyFromConfig,
-  repoDiscoveryPolicySignature
-} from './projects-repo-discovery'
 
 // First-class, per-profile Projects (named, multi-folder workspaces). State is
 // served by the live gateway's `projects.*` JSON-RPC methods, which wrap the
@@ -106,9 +68,15 @@ export const $projects = atom<ProjectInfo[]>([])
 
 // The atom itself lives in ./project-tree (a leaf); re-exported here so every
 // existing import path keeps working — projects.ts remains its only writer.
-import { saveBootTree } from './boot-snapshot'
 import { $projectTree } from './project-tree'
 export { $projectTree }
+
+let projectTreeConnectionId: null | string = null
+
+/** Captured serving source, including primary-local trees whose rows stay bare. */
+export function getProjectTreeConnectionId(): null | string {
+  return projectTreeConnectionId
+}
 export const $activeProjectId = atom<null | string>(null)
 
 // The authoritative project -> repo -> lane tree (overview), served by
@@ -316,7 +284,7 @@ export function projectNameForCwd(cwd: string): null | string {
 export async function followActiveSessionCwd(cwd: string): Promise<void> {
   const target = cwd.trim()
 
-  if (!target || consumeMoveFollowSuppression(target)) {
+  if (!target) {
     return
   }
 
@@ -488,6 +456,12 @@ export async function refreshProjects(): Promise<void> {
   }
 }
 
+interface ProjectTreePayload {
+  projects: SidebarProjectTree[]
+  active_id: null | string
+  scoped_session_ids: string[]
+}
+
 // Expanded previews need the complete existing tree window before the renderer
 // finds its two recency groups. Keep the normal three-row payload unchanged.
 const projectTreePreviewLimit = () => ($sidebarShowAllSessions.get() ? 2000 : 3)
@@ -528,165 +502,19 @@ function tagProjectSessionConnection(project: SidebarProjectTree, owner: Project
   }
 }
 
-// ── Other gateways' trees [daveey] ─────────────────────────────────────────
-// The overview folds in every connected gateway's `projects.tree`, fetched in
-// the background (never blocking the active gateway's paint) and cached per
-// connection. A refresh storm (sessions.changed fires per turn) is throttled
-// per gateway; an unreachable gateway backs off and contributes nothing.
-const REMOTE_TREE_FRESH_MS = 30_000
-const REMOTE_TREE_FAILURE_BACKOFF_MS = 120_000
-const REMOTE_TREE_TIMEOUT_MS = 20_000
-
-interface RemoteTreeEntry {
-  projects: SidebarProjectTree[]
-  fetchedAt: number
-  failedAt: number
-  inFlight: boolean
-}
-
-const remoteTrees = new Map<string, RemoteTreeEntry>()
-let lastLocalTree: { res: ProjectTreePayload; owner: ProjectRowOwner } | null = null
-
-function ownerGatewayId(owner: ProjectRowOwner): string {
-  return owner.connectionId || $connectionsRegistry.get()?.primary || 'local'
-}
-
-function visibleRemoteTrees(owner: ProjectRowOwner): GatewayProjectTree[] {
-  const hidden = $hiddenGatewayIds.get()
-  const self = ownerGatewayId(owner)
-  const registry = $connectionsRegistry.get()
-  const out: GatewayProjectTree[] = []
-
-  for (const connection of registry?.connections ?? []) {
-    const entry = remoteTrees.get(connection.id)
-
-    if (connection.id === self || hidden.includes(connection.id) || !entry?.projects.length) {
-      continue
-    }
-
-    out.push({ connectionId: connection.id, projects: entry.projects })
-  }
-
-  return out
-}
-
-function reapplyLastProjectTree(): void {
-  if (lastLocalTree && activeGatewayConnectionId() === lastLocalTree.owner.connectionId) {
-    applyProjectTreePayload(lastLocalTree.res, lastLocalTree.owner)
-  }
-}
-
-// [daveey] The hub replica's copy of a remote's tree (hermes-hub >= 1.9.0): what the overview shows for a gateway
-// this run hasn't reached yet (cold start) or can't reach (asleep), so its groups never vanish and a shared rename
-// made while it sleeps shows. Null when the replica has nothing for it (no hub-sync, older client, unknown name).
-async function replicaProjectTree(connectionId: string): Promise<null | SidebarProjectTree[]> {
-  const gateway = hubGatewayForConnection(connectionId)
-  const nodes = gateway ? await hubGatewayProjects(gateway, projectTreePreviewLimit()) : null
-
-  if (!nodes?.length) {
-    return null
-  }
-
-  return nodes.map(({ members: _members, ...node }) => ({
-    ...node,
-    previewSessions: offlineSessionsFromReplica(
-      (node.previewSessions ?? []) as unknown as OfflineReplicaRecord[],
-      () => connectionId,
-      Date.now() / 1000,
-      { includeLocal: true }
-    )
-  }))
-}
-
-async function fillFromReplica(connectionId: string, entry: RemoteTreeEntry): Promise<void> {
-  const replica = await replicaProjectTree(connectionId).catch(() => null)
-
-  if (replica) {
-    rememberKanbanEvidence(entry.projects, () => connectionId)
-    entry.projects = replica.map(node => carryKanbanEvidence(node, connectionId))
-    reapplyLastProjectTree()
-  }
-}
-
-async function refreshRemoteProjectTree(connectionId: string, profile: string): Promise<void> {
-  const now = Date.now()
-  const entry = remoteTrees.get(connectionId) ?? { projects: [], fetchedAt: 0, failedAt: 0, inFlight: false }
-
-  if (
-    entry.inFlight ||
-    now - entry.fetchedAt < REMOTE_TREE_FRESH_MS ||
-    now - entry.failedAt < REMOTE_TREE_FAILURE_BACKOFF_MS
-  ) {
-    return
-  }
-
-  entry.inFlight = true
-  remoteTrees.set(connectionId, entry)
-
-  try {
-    if (!entry.fetchedAt && !entry.projects.length) {
-      await fillFromReplica(connectionId, entry)
-    }
-
-    const res = await fetchRemoteProjectTree(connectionId, profile, projectTreePreviewLimit(), REMOTE_TREE_TIMEOUT_MS)
-
-    entry.projects = res.projects ?? []
-    entry.fetchedAt = Date.now()
-    reapplyLastProjectTree()
-  } catch {
-    entry.failedAt = Date.now()
-    await fillFromReplica(connectionId, entry)
-  } finally {
-    entry.inFlight = false
-  }
-}
-
-/** Kick background tree fetches for every visible gateway but the active one. */
-function refreshRemoteProjectTrees(owner: ProjectRowOwner): void {
-  const hidden = $hiddenGatewayIds.get()
-  const self = ownerGatewayId(owner)
-
-  for (const connection of $connectionsRegistry.get()?.connections ?? []) {
-    if (connection.id === self || hidden.includes(connection.id)) {
-      continue
-    }
-
-    void refreshRemoteProjectTree(connection.id, normalizeProfileKey(connection.remoteProfile || 'default'))
-  }
-}
-
-// Toggling a gateway repaints from cache at once, then fetches a newly shown one.
-$hiddenGatewayIds.listen(() => {
-  reapplyLastProjectTree()
-
-  if (lastLocalTree) {
-    refreshRemoteProjectTrees(lastLocalTree.owner)
-  }
-})
-
 function applyProjectTreePayload(res: ProjectTreePayload, owner: ProjectRowOwner): void {
-  // [daveey] Rows about to be replaced (the boot snapshot's on the first apply) are the last task evidence their
-  // gateway reported; a replica fallback for that gateway reuses it (see store/project-kanban-evidence).
-  const previousOwner = lastLocalTree ? ownerGatewayId(lastLocalTree.owner) : undefined
-  rememberKanbanEvidence($projectTree.get(), row => row.connection_id?.trim() || previousOwner)
-  lastLocalTree = { res, owner }
-  const remotes = visibleRemoteTrees(owner)
-  const scoped = new Set([...(res.scoped_session_ids ?? []), ...remoteScopedSessionIds(remotes)])
-
+  const scoped = new Set(res.scoped_session_ids ?? [])
+  projectTreeConnectionId = owner.connectionId
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
-  // A move still in flight keeps its row in the destination (store/projects-move-optimistic).
-  const merged = mergeGatewayProjectTrees(
-    (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner)),
-    remotes,
-    projectTreePreviewLimit()
+  $projectTree.set(
+    replaceEqualDeep(
+      $projectTree.get(),
+      (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner))
+    )
   )
-
-  $projectTree.set(replaceEqualDeep($projectTree.get(), applyPendingMoves(merged, sessionMatchesStoredId)))
   $activeProjectId.set(res.active_id ?? null)
-  // [daveey] The next cold start paints this tree before the backend is up.
-  saveBootTree(owner.connectionId, res.active_id ?? null)
   const tombstones = $removedSessionIds.get()
 
   if (tombstones.size) {
@@ -741,7 +569,6 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
 
     applyProjectTreePayload(res, context)
     markProjectsRpcSuccess()
-    refreshRemoteProjectTrees(context)
   } catch (err) {
     if (generation === projectTreeRefreshGeneration && stillOnProjectsContext(context)) {
       markProjectsRpcFailure(err)
@@ -797,7 +624,6 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
 
     applyProjectTreePayload(res, owner)
     markProjectsRpcSuccess()
-    refreshRemoteProjectTrees(owner)
   } catch (err) {
     markProjectsRpcFailure(err)
   } finally {
@@ -842,12 +668,6 @@ export async function fetchProjectSessions(
   projectId: string,
   { supersedable = true }: { supersedable?: boolean } = {}
 ): Promise<SidebarProjectTree | null> {
-  // A lane only another gateway has: its tree node already carries the rows
-  // that gateway sent; the active backend has no such project to hydrate.
-  if (isRemoteProjectId(projectId)) {
-    return $projectTree.get().find(node => node.id === projectId) ?? null
-  }
-
   const generation = supersedable ? ++projectSessionsRefreshGeneration : null
   const profile = projectProfile()
 
@@ -918,191 +738,63 @@ export function applyRenamedSessionTitle(sessionId: string, title: string | null
   void refreshProjectTree()
 }
 
+/** Patch every cached copy of the renamed conversation inside one project
+ *  node (lane rows + overview previews), keeping the node's reference when
+ *  nothing matched — the tree keeps unchanged nodes by reference so the
+ *  drill-in doesn't refetch on a no-op (#77591). */
+function renameProjectSessions(
+  project: SidebarProjectTree,
+  sessionId: string,
+  next: string | null
+): SidebarProjectTree {
+  let changed = false
+
+  const rename = (sessions: SessionInfo[]): SessionInfo[] =>
+    sessions.map(session => {
+      if (!sessionMatchesStoredId(session, sessionId) || session.title === next) {
+        return session
+      }
+
+      changed = true
+
+      return { ...session, title: next }
+    })
+
+  const repos = project.repos.map(repo => {
+    let repoChanged = false
+
+    const groups = repo.groups.map(group => {
+      const sessions = rename(group.sessions)
+
+      if (sessions === group.sessions) {
+        return group
+      }
+
+      repoChanged = true
+
+      return { ...group, sessions }
+    })
+
+    if (!repoChanged) {
+      return repo
+    }
+
+    return { ...repo, groups, sessionCount: groups.reduce((n, g) => n + g.sessions.length, 0) }
+  })
+
+  const previewSessions = project.previewSessions ? rename(project.previewSessions) : project.previewSessions
+
+  if (!changed) {
+    return project
+  }
+
+  return { ...project, previewSessions, repos, sessionCount: repos.reduce((n, repo) => n + repo.sessionCount, 0) }
+}
+
 interface WorkspaceMovePayload {
   branch?: null | string
   cwd?: string
   git_repo_root?: null | string
-}
-
-// ── Cross-gateway move [daveey] ─────────────────────────────────────────────
-// The sidebar shows every gateway's sessions and projects, but a move has to
-// run on the gateway that OWNS the session (asking the active one answers
-// "session not found"), with a folder that exists THERE. When the owning
-// gateway has no such project yet, it gets one: same name, the same
-// home-relative folder (created empty if missing — projects only organize the
-// sidebar).
-
-interface MoveTarget {
-  connectionId: string
-  profile: null | string
-  remote: boolean
-}
-
-
-function moveTargetGateway(sessionId: string, profile?: null | string, connectionId?: null | string): MoveTarget {
-  const row =
-    $sessions.get().find(s => sessionMatchesStoredId(s, sessionId)) ??
-    treeSessionRows().find(s => sessionMatchesStoredId(s, sessionId))
-
-  const conn = (connectionId ?? row?.connection_id ?? '').trim()
-  const self = ownerGatewayId(projectRowOwner())
-
-  if (!conn || conn === self) {
-    return { connectionId: self, profile: profile ?? null, remote: false }
-  }
-
-  const remoteProfile = $connectionsRegistry.get()?.connections.find(c => c.id === conn)?.remoteProfile
-
-  return {
-    connectionId: conn,
-    profile: normalizeProfileKey(profile || row?.profile || remoteProfile || 'default'),
-    remote: true
-  }
-}
-
-function moveTargetRequest<T>(target: MoveTarget, method: string, params: Record<string, unknown>): Promise<T> {
-  return target.remote
-    ? requestGatewayForAgent<T>(target.connectionId, target.profile || 'default', method, params, 60_000)
-    : gatewayRequest<T>(method, params)
-}
-
-function expireRemoteProjectTree(connectionId: string): void {
-  const entry = remoteTrees.get(connectionId)
-
-  if (entry) {
-    entry.fetchedAt = 0
-  }
-}
-
-export { homeRelativePath, newProjectFolder }
-
-/** Where the destination project lives on some gateway other than `target`. */
-function projectSourceFor(node: SidebarProjectTree | undefined): null | { connectionId: string; path: string } {
-  if (!node) {
-    return null
-  }
-
-  if (!isRemoteProjectId(node.id) && projectRootCwd(node)) {
-    return { connectionId: ownerGatewayId(projectRowOwner()), path: projectRootCwd(node) }
-  }
-
-  const fromId = node.id.match(/^gw:([^:]+):/)?.[1]
-
-  for (const [connectionId, entry] of remoteTrees) {
-    if (fromId && connectionId !== fromId) {
-      continue
-    }
-
-    const match = entry.projects.find(p => !p.archived && labelKey(p.label) === labelKey(node.label))
-    const path = projectRootCwd(match)
-
-    if (path) {
-      return { connectionId, path }
-    }
-  }
-
-  return null
-}
-
-/**
- * The destination project's root folder ON `target`, creating the project
- * (and its folder) there when that gateway doesn't have it yet. `missing` is a
- * folder the target already refused: its own same-named project at that path
- * gets the folder made instead of being returned again.
- */
-async function ensureProjectRootOn(
-  target: MoveTarget,
-  node: SidebarProjectTree | undefined,
-  missing = ''
-): Promise<string> {
-  if (!node || node.isNoProject) {
-    return ''
-  }
-
-  const profile = target.profile || (target.remote ? 'default' : writableProjectProfile())
-
-  // 1. The target already has it (same name — the merge key the sidebar uses).
-  const listed = await moveTargetRequest<ProjectsPayload>(target, 'projects.list', { profile })
-
-  const existing = (listed.projects ?? []).find(
-    p => !p.archived && (labelKey(p.name) === labelKey(node.label) || labelKey(p.slug) === labelKey(node.label))
-  )
-
-  const existingPath = existing?.primary_path || existing?.folders?.[0]?.path
-
-  if (existingPath && existingPath === missing) {
-    await makeFolderOn(target, existingPath)
-
-    return existingPath
-  }
-
-  if (existingPath) {
-    return existingPath
-  }
-
-  // 2. Create it there, at the source's home-relative folder.
-  const source = projectSourceFor(node)
-
-  if (!source) {
-    return ''
-  }
-
-  return createProjectFolderOn(target, node.label, homeRelativePath(source.path), profile)
-}
-
-async function makeFolderOn(target: MoveTarget, path: string): Promise<void> {
-  const make = await moveTargetRequest<ShellResult>(target, 'shell.exec', {
-    command: `mkdir -p ${shellPath(path)}`
-  })
-
-  if (make.code !== 0) {
-    throw new Error(`Could not create ${path} on ${target.connectionId}: ${(make.stderr || make.stdout).trim()}`)
-  }
-}
-
-/** `mkdir -p` the folder ON `target`, then register a project named `name` there. */
-async function createProjectFolderOn(target: MoveTarget, name: string, path: string, profile: string): Promise<string> {
-  // Projects only organize the sidebar here, so the folder just has to exist.
-  await makeFolderOn(target, path)
-
-  let created: { project: null | ProjectInfo }
-
-  try {
-    created = await moveTargetRequest<{ project: null | ProjectInfo }>(target, 'projects.create', {
-      name,
-      primary_path: path,
-      profile
-    })
-  } catch (error) {
-    // The gateway already has this folder under ANOTHER name (e.g. the Mac's
-    // "infra" is the hub's "focus"): that project is the destination.
-    const owner = DUPLICATE_FOLDER_RE.exec(String((error as Error)?.message ?? error))?.[1]
-
-    if (!owner) {
-      throw error
-    }
-
-    const found = await moveTargetRequest<{ project: null | ProjectInfo }>(target, 'projects.get', {
-      id: owner,
-      profile
-    })
-
-    const ownerPath = found.project?.primary_path || found.project?.folders?.[0]?.path
-
-    if (!ownerPath) {
-      throw error
-    }
-
-    return ownerPath
-  }
-
-  if (target.remote) {
-    expireRemoteProjectTree(target.connectionId)
-  } else {
-    void refreshProjects()
-  }
-
-  return created.project?.primary_path || path
 }
 
 // Re-home a stored session into another project's root folder — the fix for a
@@ -1113,113 +805,26 @@ async function createProjectFolderOn(target: MoveTarget, name: string, path: str
 export async function moveSessionToProject(
   sessionId: string,
   projectId: string,
-  profile?: null | string,
-  connectionId?: null | string
+  profile?: null | string
 ): Promise<void> {
-  const node = $projectTree.get().find(n => n.id === projectId)
-  const target = moveTargetGateway(sessionId, profile, connectionId)
-  const undo = showMovedAtOnce(sessionId, projectId, node ? projectRootCwd(node) : '')
+  const cwd = projectRootCwd($projectTree.get().find(node => node.id === projectId))
 
-  // [daveey] The session's OWN gateway does the move, and the destination is
-  // that gateway's copy of the project — created there (folder cloned if
-  // needed) when only another gateway has it. The fast path below is the
-  // original single-gateway behavior; a merged lane can carry another
-  // profile's folder (a Docker profile's `/opt/data/...`) that this host
-  // lacks, so a refused folder falls through to the create-it-here path.
-  const fast = !target.remote && node && !isRemoteProjectId(node.id) ? projectRootCwd(node) : ''
-
-  try {
-    if (fast) {
-      try {
-        return await moveSessionToCwd(target, sessionId, fast)
-      } catch (error) {
-        if (!MISSING_WORKDIR_RE.test(String((error as Error)?.message ?? error))) {
-          throw error
-        }
-      }
-    }
-
-    const cwd = await ensureProjectRootOn(target, node, fast)
-
-    if (!cwd) {
-      throw new Error(translateNow('sidebar.projects.moveNoFolder'))
-    }
-
-    await moveSessionToCwd(target, sessionId, cwd)
-  } catch (error) {
-    undo()
-    void refreshProjectTree()
-
-    throw error
-  }
-}
-
-
-// [daveey] ⌘⇧P "+ Create project": a new project named `name` with an empty
-// `~/code/<slug>` folder, on the session's own gateway, then the move into it.
-// A same-named project already on that gateway is reused instead.
-export async function createProjectAndMoveSession(
-  sessionId: string,
-  name: string,
-  profile?: null | string,
-  connectionId?: null | string
-): Promise<void> {
-  const label = name.trim()
-
-  if (!label) {
+  if (!cwd) {
     throw new Error(translateNow('sidebar.projects.moveNoFolder'))
   }
 
-  const target = moveTargetGateway(sessionId, profile, connectionId)
-  const projectProfile = target.profile || (target.remote ? 'default' : writableProjectProfile())
-  const undo = showCreatedAtOnce(sessionId, label)
-
-  try {
-    const listed = await moveTargetRequest<ProjectsPayload>(target, 'projects.list', { profile: projectProfile })
-
-    const existing = (listed.projects ?? []).find(
-      p => !p.archived && (labelKey(p.name) === labelKey(label) || labelKey(p.slug) === labelKey(label))
-    )
-
-    const cwd =
-      existing?.primary_path ||
-      existing?.folders?.[0]?.path ||
-      (await createProjectFolderOn(target, label, newProjectFolder(label), projectProfile))
-
-    await moveSessionToCwd(target, sessionId, cwd)
-  } catch (error) {
-    undo()
-    void refreshProjectTree()
-
-    throw error
-  }
-}
-
-async function moveSessionToCwd(target: MoveTarget, sessionId: string, cwd: string): Promise<void> {
-  suppressMoveFollow(cwd)
-
   // The shared owner refuses a move while a turn runs (its frozen policy would change under it).
-  const res = await moveTargetRequest<WorkspaceMovePayload>(target, 'session.workspace.move', {
+  const res = await gatewayRequest<WorkspaceMovePayload>('session.workspace.move', {
     cwd,
     session_key: sessionId,
-    ...(target.profile ? { profile: target.profile } : {})
+    ...(profile ? { profile } : {})
   }).catch((err: unknown) => {
     throw (err as { data?: { reason?: string } })?.data?.reason === 'session_busy'
       ? new Error(translateNow('sidebar.projects.moveBusy'))
       : err
   })
 
-  if (target.remote) {
-    expireRemoteProjectTree(target.connectionId)
-  }
-
   const moved = res.cwd || cwd
-
-  if (moved !== cwd) {
-    // Backend normalized the path; the session.info echo carries that form.
-    suppressMoveFollow(moved)
-  }
-
   setSessions(prev =>
     prev.map(s =>
       sessionMatchesStoredId(s, sessionId)
@@ -1230,24 +835,37 @@ async function moveSessionToCwd(target: MoveTarget, sessionId: string, cwd: stri
   void refreshProjectTree()
 }
 
-// Projects a stored session can be moved into: every project with a folder
-// except the one that already owns the session and the folderless Home bucket.
-// Shared by the row menu's submenu and the ⌘⇧P palette page.
-export function moveToProjectTargets(
-  tree: readonly SidebarProjectTree[],
-  sessions: readonly SessionInfo[],
-  sessionId: string
-): SidebarProjectTree[] {
-  const session = sessions.find(s => sessionMatchesStoredId(s, sessionId))
-  const cwd = session?.cwd?.trim() || ''
-  const currentProjectId = cwd ? projectIdForCwd(cwd) : null
+export interface RepoDiscoveryPolicy {
+  enabled: boolean
+  roots: string[]
+  exclude_paths: string[]
+}
 
-  // [daveey] Another gateway's project is a target too: the move creates it on
-  // the session's own gateway when needed.
-  return tree.filter(
-    node =>
-      node.id !== currentProjectId && !node.isNoProject && (Boolean(projectRootCwd(node)) || isRemoteProjectId(node.id))
-  )
+export function repoDiscoveryPolicyFromConfig(config: unknown): RepoDiscoveryPolicy {
+  const desktopValue = config && typeof config === 'object' ? (config as { desktop?: unknown }).desktop : undefined
+
+  const desktop =
+    desktopValue && typeof desktopValue === 'object'
+      ? (desktopValue as {
+          repo_scan_enabled?: unknown
+          repo_scan_exclude_paths?: unknown
+          repo_scan_roots?: unknown
+        })
+      : {}
+
+  return {
+    enabled: desktop.repo_scan_enabled !== false,
+    roots: Array.isArray(desktop.repo_scan_roots)
+      ? desktop.repo_scan_roots.filter((value): value is string => typeof value === 'string')
+      : [],
+    exclude_paths: Array.isArray(desktop.repo_scan_exclude_paths)
+      ? desktop.repo_scan_exclude_paths.filter((value): value is string => typeof value === 'string')
+      : []
+  }
+}
+
+export function repoDiscoveryPolicySignature(policy: RepoDiscoveryPolicy): string {
+  return JSON.stringify(policy)
 }
 
 interface RepoScanState {
@@ -1454,15 +1072,18 @@ interface ProjectsSnapshot {
   projects: ProjectInfo[]
   tree: SidebarProjectTree[]
   active: null | string
+  connectionId: null | string
 }
 
 const snapshotProjects = (): ProjectsSnapshot => ({
   projects: $projects.get(),
   tree: $projectTree.get(),
-  active: $activeProjectId.get()
+  active: $activeProjectId.get(),
+  connectionId: projectTreeConnectionId
 })
 
-const restoreProjects = ({ projects, tree, active }: ProjectsSnapshot): void => {
+const restoreProjects = ({ projects, tree, active, connectionId }: ProjectsSnapshot): void => {
+  projectTreeConnectionId = connectionId
   $projects.set(projects)
   $projectTree.set(tree)
   $activeProjectId.set(active)
@@ -1608,19 +1229,22 @@ export async function updateProject(
   id: string,
   patch: { name?: string; color?: null | string; icon?: null | string }
 ): Promise<void> {
-  const snap = snapshotProjects()
-  const remote = snap.tree.find(node => node.id === id)?.remoteProject
-
-  if (remote) {
-    applyOptimisticProjectPatch(snap, id, patch)
-    await persistOrRollback(snap, () => updateRemoteProject(remote, patch))
-
-    return
-  }
-
   const context = await activeProjectsContext(writableProjectProfile())
+  const snap = snapshotProjects()
 
-  applyOptimisticProjectPatch(snap, id, patch)
+  $projectTree.set(
+    snap.tree.map(node =>
+      node.id === id
+        ? {
+            ...node,
+            ...(patch.name !== undefined && { label: patch.name }),
+            ...(patch.color !== undefined && { color: patch.color }),
+            ...(patch.icon !== undefined && { icon: patch.icon })
+          }
+        : node
+    )
+  )
+  $projects.set(snap.projects.map(proj => (proj.id === id ? { ...proj, ...patch } : proj)))
 
   // Backend treats null/undefined as "leave unchanged"; "" clears (stores NULL).
   // Map explicit null → "" so "no color"/"no icon" actually clear.
@@ -1641,57 +1265,6 @@ export async function updateProject(
   )
 }
 
-type ProjectPatch = { name?: string; color?: null | string; icon?: null | string }
-
-const patchNode = <T extends SidebarProjectTree>(node: T, patch: ProjectPatch): T => ({
-  ...node,
-  ...(patch.name !== undefined && { label: patch.name }),
-  ...(patch.color !== undefined && { color: patch.color }),
-  ...(patch.icon !== undefined && { icon: patch.icon })
-})
-
-function applyOptimisticProjectPatch(snap: ProjectsSnapshot, id: string, patch: ProjectPatch): void {
-  $projectTree.set(snap.tree.map(node => (node.id === id ? patchNode(node, patch) : node)))
-  $projects.set(snap.projects.map(proj => (proj.id === id ? { ...proj, ...patch } : proj)))
-}
-
-// [daveey] Another gateway's declared project: each field is a hub shared-field set on every declared project
-// the group stands for (the same folder in two of its profiles is one group), applied by the owner when it is
-// next awake. The cached remote tree takes the change too, so a repaint before the next fetch keeps it.
-async function updateRemoteProject(target: { connectionId: string; id: string }, patch: ProjectPatch): Promise<void> {
-  let gateway = hubGatewayForConnection(target.connectionId)
-
-  if (!gateway && (await learnHubGatewayName(target.connectionId))) {
-    gateway = hubGatewayForConnection(target.connectionId)
-  }
-
-  const nodes = gateway ? await hubGatewayProjects(gateway) : null
-  const node = nodes?.find(n => n.members?.some(m => m.kind === 'explicit' && m.id === target.id))
-  const members = node?.members?.filter(m => m.kind === 'explicit') ?? []
-
-  if (!members.length) {
-    throw new Error('This project is not in the hub replica yet; try again after the next sync.')
-  }
-
-  const fields: [string, string, string][] = [
-    ...(patch.name !== undefined ? [['rename', 'name', patch.name] as [string, string, string]] : []),
-    ...(patch.icon !== undefined ? [['icon', 'icon', patch.icon ?? ''] as [string, string, string]] : []),
-    ...(patch.color !== undefined ? [['color', 'color', patch.color ?? ''] as [string, string, string]] : [])
-  ]
-
-  for (const member of members) {
-    for (const [action, field, value] of fields) {
-      await hubRequest({ action, args: { [field]: value }, coll: 'projects', gateway: member.gateway, key: member.key })
-    }
-  }
-
-  const entry = remoteTrees.get(target.connectionId)
-
-  if (entry) {
-    entry.projects = entry.projects.map(p => (p.id === target.id ? patchNode(p, patch) : p))
-  }
-}
-
 // Appearance for an AUTO (inherited git-repo) project has no projects.db row to
 // write to — its id is just the repo path. So the first color/icon change ADOPTS
 // the repo as a real project (folder = repo root, name = its label) carrying the
@@ -1699,10 +1272,7 @@ async function updateRemoteProject(target: { connectionId: string; id: string },
 // Returns true when an adoption happened, so an incremental picker can close
 // (the node's id changes on adopt, and a second stale write would double-create).
 export async function setProjectAppearance(
-  project: Pick<
-    SidebarProjectTree,
-    'color' | 'connectionId' | 'icon' | 'id' | 'isAuto' | 'label' | 'path' | 'profile' | 'remoteProject'
-  >,
+  project: Pick<SidebarProjectTree, 'color' | 'connectionId' | 'icon' | 'id' | 'isAuto' | 'label' | 'path' | 'profile'>,
   patch: { color?: null | string; icon?: null | string }
 ): Promise<boolean> {
   // Another gateway's project: its look is that gateway's record, never one on this window's.
@@ -1714,7 +1284,7 @@ export async function setProjectAppearance(
     return false
   }
 
-  if (!project.isAuto || project.remoteProject) {
+  if (!project.isAuto) {
     await updateProject(project.id, patch)
 
     return false

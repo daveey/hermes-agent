@@ -238,9 +238,9 @@ def _is_unavailable_log_stream(exc: BaseException | None) -> bool:
 
 # Third-party loggers that are noisy at DEBUG/INFO level.
 _NOISY_LOGGERS = (
-    "openai", "openai._base_client", "httpx", "httpcore", "asyncio", "hpack", "hpack.hpack",
-    "grpc", "modal", "urllib3", "urllib3.connectionpool", "websockets", "charset_normalizer",
-    "markdown_it",
+    "openai", "openai._base_client", "httpx", "httpx2", "httpcore", "asyncio", "hpack",
+    "hpack.hpack", "grpc", "modal", "urllib3", "urllib3.connectionpool", "websockets",
+    "charset_normalizer", "markdown_it",
 )
 
 
@@ -326,45 +326,6 @@ class _ComponentFilter(logging.Filter):
         return canonical_logger_name(record.name).startswith(self._prefixes)
 
 
-# CPython's process-exit scheduling refusals. Raised only while the interpreter is finalizing (or a
-# pool was shut down at exit), so any traceback carrying one is exit noise, not a defect.
-_PROCESS_EXIT_ERRORS = (
-    "cannot schedule new futures after",  # concurrent.futures (interpreter shutdown / pool shutdown)
-    "can't register atexit after shutdown",  # threading/atexit during finalization
-)
-
-
-def _process_exit_error(record: logging.LogRecord) -> Optional[BaseException]:
-    exc = record.exc_info[1] if record.exc_info else None
-    if isinstance(exc, RuntimeError) and any(s in str(exc).lower() for s in _PROCESS_EXIT_ERRORS):
-        return exc
-    return None
-
-
-class _ProcessExitNoiseFilter(logging.Filter):
-    """errors.log: a record whose exception is a process-exit scheduling error becomes one line.
-
-    Each thread-starting site would otherwise have to opt in to ``tools.interpreter_shutdown``
-    (the pre-final gate never did); this covers every present and future site. The full
-    traceback stays in agent.log. Other exceptions are untouched.
-    """
-
-    def filter(self, record: logging.LogRecord):
-        exc = _process_exit_error(record)
-        if exc is None:
-            return True
-        quiet = copy.copy(record)
-        quiet.msg = f"{record.getMessage()} [process exiting: {type(exc).__name__}: {exc}; traceback omitted]"
-        quiet.args = None
-        quiet.exc_info = None
-        quiet.exc_text = None  # an earlier handler's formatter may have cached the traceback text
-        quiet.stack_info = None
-        if sys.version_info >= (3, 12):
-            return quiet  # 3.12+: the handler emits this copy; other handlers keep the original
-        record.__dict__.update(quiet.__dict__)  # 3.11 cannot swap records; later handlers see one line too
-        return True
-
-
 # Logger name prefixes per component; used by _ComponentFilter and ``hermes logs --component``.
 COMPONENT_PREFIXES = {
     # ``plugins.platforms``: messaging adapters that migrated out of
@@ -373,7 +334,13 @@ COMPONENT_PREFIXES = {
     # memory-provider profile refusals (#140058), which the operator reads in gateway.log.
     "gateway": ("gateway", "hermes_plugins", "plugins.platforms", "agent.memory_caller_scope"),
     "agent": ("agent", "run_agent", "model_tools", "batch_runner"),
-    "tools": ("tools",),
+    # ``browser``: the browser sessions, launcher and CDP supervisor that left ``tools/`` keep their component.
+    # ``speech``: the voice and speech modules left ``tools/`` and stay under this component.
+    # ``utils.url_safety``: the SSRF guard left ``tools/``; its "Blocked request" lines stay under this component.
+    # ``approval``: the approval gate, command detection and human prompts that left ``tools/`` keep their component.
+    # ``bots``: Bot Mode delivery and the Bot Desktop left ``tools/`` and stay under this component.
+    # ``terminal_backends``: the terminal backends left ``tools/environments/`` and stay under this component.
+    "tools": ("tools", "browser", "speech", "utils.url_safety", "approval", "bots", "terminal_backends"),
     "cli": ("hermes_cli", "cli"),
     "cron": ("cron",),
     "gui": ("hermes_cli.web_server", "hermes_cli.pty_bridge", "hermes_cli.desktop", "tui_gateway", "uvicorn"),
@@ -423,8 +390,7 @@ def setup_logging(
     """Configure the Hermes logging subsystem; returns the ``logs/`` directory.
 
     Safe to call multiple times; the second call is a no-op unless *force*. Level and
-    rotation defaults come from config.yaml ``logging.*``; ``logging.<stem>_max_size_mb`` /
-    ``logging.<stem>_backup_count`` (stem errors, gateway, gui) size the fixed-size files. ``mode="gateway"`` adds
+    rotation defaults come from config.yaml ``logging.*``. ``mode="gateway"`` adds
     ``gateway.log`` and ``mode="gui"`` adds ``gui.log``.
     """
     global _logging_initialized
@@ -445,8 +411,7 @@ def setup_logging(
     # an existing router.
     if _adopt_secondary_home(home):
         return log_dir
-    log_cfg = _read_logging_section()
-    cfg_level, cfg_max_size, cfg_backup = log_cfg.get("level"), log_cfg.get("max_size_mb"), log_cfg.get("backup_count")
+    cfg_level, cfg_max_size, cfg_backup = _read_logging_config()
     level_name = (log_level or cfg_level or "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
     max_bytes = (max_size_mb or cfg_max_size or 5) * 1024 * 1024
@@ -460,9 +425,9 @@ def setup_logging(
     # the file on ``mode`` and restricts it to that component's logger prefixes.
     handler_specs = (
         ("agent.log", level, max_bytes, backups, None),
-        ("errors.log", logging.WARNING, *_file_rotation(log_cfg, "errors", 2 * 1024 * 1024, 2), None),
-        ("gateway.log", logging.INFO, *_file_rotation(log_cfg, "gateway", 5 * 1024 * 1024, 3), "gateway"),
-        ("gui.log", logging.INFO, *_file_rotation(log_cfg, "gui", 10 * 1024 * 1024, 5), "gui"),
+        ("errors.log", logging.WARNING, 2 * 1024 * 1024, 2, None),
+        ("gateway.log", logging.INFO, 5 * 1024 * 1024, 3, "gateway"),
+        ("gui.log", logging.INFO, 10 * 1024 * 1024, 5, "gui"),
     )
     for filename, lvl, size, count, component in handler_specs:
         if component is not None and mode != component:
@@ -470,8 +435,7 @@ def setup_logging(
         _add_rotating_handler(
             log_dir / filename, level=lvl, max_bytes=size, backup_count=count,
             formatter=RedactingFormatter(_LOG_FORMAT),
-            log_filter=(_ComponentFilter(COMPONENT_PREFIXES[component]) if component
-                        else _ProcessExitNoiseFilter() if filename == "errors.log" else None),
+            log_filter=_ComponentFilter(COMPONENT_PREFIXES[component]) if component else None,
         )
 
     if _WINDOWS_CLH_FALLBACK and not _fallback_warned:
@@ -491,8 +455,6 @@ def setup_logging(
     if root.level == logging.NOTSET or root.level > level:
         root.setLevel(level)
     _quiet_noisy_loggers()
-    from agent.ssl_close_tripwire import install_if_enabled  # lazy: debug-only, logging.debug_ssl_close
-    install_if_enabled(log_cfg.get("debug_ssl_close"))
     _logging_initialized = True
     return log_dir
 
@@ -1093,29 +1055,7 @@ def _add_rotating_handler(
 
 
 def _read_logging_config():
-    """Best-effort read of ``logging.*`` from config.yaml: (level, max_size_mb, backup_count)."""
-    log_cfg = _read_logging_section()
-    return (log_cfg.get("level"), log_cfg.get("max_size_mb"), log_cfg.get("backup_count"))
-
-
-def _positive_int(value) -> Optional[int]:
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return None
-    return n if n > 0 else None
-
-
-def _file_rotation(log_cfg: dict, stem: str, size: int, count: int) -> tuple[int, int]:
-    """[daveey] ``logging.<stem>_max_size_mb`` / ``logging.<stem>_backup_count`` override a fixed-size file's
-    rotation (errors.log, gateway.log, gui.log), so a busy host can keep days of history; unset keeps the default."""
-    mb = _positive_int(log_cfg.get(f"{stem}_max_size_mb"))
-    backups = _positive_int(log_cfg.get(f"{stem}_backup_count"))
-    return (mb * 1024 * 1024 if mb else size), (backups or count)
-
-
-def _read_logging_section() -> dict:
-    """Best-effort read of the ``logging`` mapping from config.yaml ({} when absent or unreadable)."""
+    """Best-effort read of ``logging.*`` from config.yaml."""
     try:
         # Prefer the shared effective-config cache (managed overlay included, so an administrator
         # can pin logging.*) so this reuses hermes_cli.main's early parse (one config.yaml parse
@@ -1123,15 +1063,15 @@ def _read_logging_section() -> dict:
         try:
             from hermes_cli.config_effective import load_user_config_effective
             cfg = load_user_config_effective(get_config_path())
-        except Exception:  # health: allow BLE001 -- any cache failure falls back to the direct parse below
+        except Exception:
             from hermes_cli.config_backend import config_exists, read_config_doc
             config_path = get_config_path()
             cfg = (read_config_doc(config_path) or {}) if config_exists(config_path) else {}
         if not cfg:
-            return {}
+            return (None, None, None)
         log_cfg = cfg.get("logging", {})
         if isinstance(log_cfg, dict):
-            return log_cfg
-    except Exception:  # health: allow BLE001,S110 -- runs before logging exists; a bad config must not stop it
+            return (log_cfg.get("level"), log_cfg.get("max_size_mb"), log_cfg.get("backup_count"))
+    except Exception:
         pass
-    return {}
+    return (None, None, None)

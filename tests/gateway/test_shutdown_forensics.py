@@ -34,6 +34,20 @@ class TestSnapshotShutdownContext:
         assert "takeover_marker" in ctx
         assert ctx["takeover_marker_for_self"] is True
 
+    @pytest.mark.parametrize("env, expected", [
+        ({}, "under_systemd=no supervisor=none"),  # a macOS launchd orphan: ppid 1, nothing revives it
+        ({"INVOCATION_ID": "abc"}, "under_systemd=yes supervisor=systemd"),
+        ({"HERMES_LAUNCHD_LABEL": "ai.hermes.gateway"}, "under_systemd=no supervisor=launchd"),
+    ])
+    def test_supervisor_comes_from_its_stamp_not_from_ppid_1(self, monkeypatch, env, expected):
+        for key in ("INVOCATION_ID", "XPC_SERVICE_NAME", "HERMES_LAUNCHD_LABEL"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr(sf.os, "getppid", lambda: 1)
+        line = sf.format_context_for_log(sf.snapshot_shutdown_context(signal.SIGTERM))
+        assert expected in line
+
 # ---------------------------------------------------------------------------
 # format_context_for_log / context_as_json
 # ---------------------------------------------------------------------------
@@ -165,32 +179,3 @@ class TestParseSystemdDuration:
 # ---------------------------------------------------------------------------
 # check_systemd_timing_alignment
 # ---------------------------------------------------------------------------
-
-
-class TestSystemdTimingAlignmentTail:
-    """The stop() leash plus the post-stop tail must fit TimeoutStopSec (defect gateway-a2bcd6fabc)."""
-
-    def _under_unit(self, monkeypatch, timeout_s: float):
-        monkeypatch.setattr(sf, "current_systemd_unit", lambda: "hermes-gateway.service")
-        monkeypatch.setattr(sf, "_systemd_timeout_stop_us", lambda unit: int(timeout_s * 1_000_000))
-
-    def test_tail_mismatch_when_leash_plus_tail_exceeds_timeout(self, monkeypatch):
-        self._under_unit(monkeypatch, 70)
-        result = sf.check_systemd_timing_alignment(0, 30, stop_leash_s=65)
-        assert result["mismatch"] is False
-        assert result["tail_mismatch"] is True
-        assert result["stop_envelope_s"] == 65 + sf.SHUTDOWN_TAIL_RESERVE_S
-
-    def test_default_leash_fits_default_unit(self, monkeypatch):
-        self._under_unit(monkeypatch, 70)
-        result = sf.check_systemd_timing_alignment(0, 30, stop_leash_s=60)
-        assert result["tail_mismatch"] is False
-
-    def test_timeout_stop_s_reads_live_unit(self, monkeypatch):
-        self._under_unit(monkeypatch, 70)
-        assert sf.current_systemd_timeout_stop_s() == 70.0
-
-    def test_not_under_systemd(self, monkeypatch):
-        monkeypatch.delenv("INVOCATION_ID", raising=False)
-        assert sf.current_systemd_unit() is None
-        assert sf.check_systemd_timing_alignment(0, 30, stop_leash_s=60) is None

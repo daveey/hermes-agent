@@ -10,7 +10,7 @@ from hermes_cli import update_pause_record as _pause_record
 
 
 @contextmanager
-def _checkout_move(token, *targets, paths=(), revert=False, pause_gate=True):
+def _checkout_move(token, *targets, paths=(), revert=False):
     """Run one checkout-writing git step (switch, merge, reset, upstream sync, rollback, stash) with
     the paused gateways' tree gate bound to it BEFORE git writes a file: the commit(s) it can move
     to and the tracked *paths* it rewrites in place (stash push/apply, ``reset --hard``,
@@ -26,26 +26,15 @@ def _checkout_move(token, *targets, paths=(), revert=False, pause_gate=True):
     the step found it, or the step reported ``whole`` on the dict this yields (a stash restore that
     applied cleanly changes the tree by design). A move is judged the moment git returns (see
     ``_settle_checkout_move``)."""
-    # Stash/discard paths can write tracked code even when HEAD will not move.
-    # Enter only after the local-changes prompt, but before any tree mutation.
-    from hermes_cli import update_cmd_posix_pause as pause
-    from hermes_cli import update_precommit as precommit
-    if pause_gate and (refused := pause.pause_at_commit_point()):
-        from hermes_cli.update_cmd import _record_stop
-        print(f"↷ Update deferred: {refused}")
-        _record_stop("commit_point_refused")
-        raise SystemExit(1)
     step: dict = {}
     targets = sorted({t for t in targets if t})
     pause_id = (token or {}).get("pause_id")
     root = _pause_record.install_root() if pause_id and (targets or paths or revert) else None
     found = _pause_record.tree_state(root) if root else None
     if found is None:  # nothing paused, nothing bound, or not a git checkout: no tree gate to bind
-        precommit.before_checkout_write()
         yield step
         return
     paths = {*paths, *(found["dirty_at_pause"] or [] if revert else ())}
-    precommit.before_checkout_write()  # before the first durable move obligation, not after it
     baselines = token.setdefault("baselines", [])
     move_id = f"{pause_id}@{found['pre_sha']}"
     baseline = next((b for b in baselines if b.get("pre_sha") == found["pre_sha"]
@@ -63,9 +52,9 @@ def _checkout_move(token, *targets, paths=(), revert=False, pause_gate=True):
         _settle_checkout_move(token, baseline, found, root, step)
 
 
-def _moves_for(token, *, pause_gate=True):
+def _moves_for(token):
     """``_checkout_move`` bound to *token*: the ``checkout_move`` the git and stash helpers take."""
-    return lambda *targets, **bound: _checkout_move(token, *targets, pause_gate=pause_gate, **bound)
+    return lambda *targets, **bound: _checkout_move(token, *targets, **bound)
 
 
 def _settle_checkout_move(token: dict, baseline: dict, found: dict, root, step: dict) -> None:

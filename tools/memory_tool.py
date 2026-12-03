@@ -41,16 +41,7 @@ def get_memory_dir() -> Path:
 
 
 from tools.memory_tool_store import (
-    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, UNATTENDED_REVIEW_FULL_HINT,
-    MemoryStore, _scan_memory_content)
-
-
-def _is_unattended_review() -> bool:
-    try:
-        from tools.skill_provenance import is_unattended_review
-        return is_unattended_review()
-    except Exception:
-        return False
+    ENTRY_DELIMITER, FAILURE_CLASS, MEMORY_BLOCK_HEADERS, PATCH_DROP_HINT, MemoryStore, _scan_memory_content)
 
 
 def load_on_disk_store() -> MemoryStore:
@@ -94,7 +85,7 @@ def _gate_or_stage(store: MemoryStore, summary: str, detail: str, payload: dict[
     """JSON tool-result string when the write must NOT proceed (blocked or staged
     for approval), None to proceed. Fails open if the gate module can't load."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
     except Exception:
         return None
     decision = wa.evaluate_gate(wa.MEMORY, inline_summary=summary, inline_detail=detail)
@@ -207,7 +198,7 @@ def _background_delete_gate(store, action, operations, target="memory", content=
     try:
         if (unmatched := _pin_matched_entries(store, payload)) is not None:
             return unmatched
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         FAILURE_CLASS.set("staged")
         record = wa.stage_write(
             wa.MEMORY, payload,
@@ -248,11 +239,6 @@ def memory_tool(action: str | None = None, target: str = "memory", content: str 
 
 
 def _applied(result: dict[str, Any]) -> tuple[str, str]:
-    # An unattended review cannot follow the store's "add removes to the same batch" advice
-    # (those ops are staged, not applied), so say what does work there.
-    if (not result.get("success") and not result.get("done") and FAILURE_CLASS.get() == "over_budget"
-            and _is_unattended_review()):
-        result = {**result, "error": f"{result.get('error', '')} {UNATTENDED_REVIEW_FULL_HINT}"}
     return ("success" if result.get("success") else "failed"), json.dumps(result, ensure_ascii=False)
 
 
@@ -401,10 +387,8 @@ MEMORY_SCHEMA = {
         "corrections for that kind of work) belongs in the task's skill via skill_manage, "
         "where it loads only when relevant; memory is injected into every turn and must "
         "stay small.\n\n"
-        "IF FULL: check the memory block header before writing — when it says only N chars are "
-        "free and your new text is longer, send the add/patch in ONE batch with removes or "
-        "shortening patches of stale entries on the FIRST call (an add alone is rejected). Free "
-        "enough to leave ~10% headroom so the next save fits too.\n\n"
+        "IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that "
+        "removes or shortens enough stale entries and adds the new one together.\n\n"
         "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
         "notes (environment, conventions, tool quirks, lessons).\n\n"
         "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "

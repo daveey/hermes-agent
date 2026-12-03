@@ -54,7 +54,9 @@ STALE_CHECK_S = 10.0
 def _retire_host_loops(key: str, reason: str) -> None:
     try:
         from hermes_cli.host_loop_lease import retire_host_loops
-
+    except ImportError:  # no host-loop lease in this install: nothing holds a lease to give up
+        return
+    try:
         retire_host_loops(key, reason)
     except Exception:  # health: allow BLE001 -- best effort: a broken lease module must not stop the watchdog
         _log.warning("could not retire this process's host loops (%s)", reason, exc_info=True)
@@ -63,7 +65,9 @@ def _retire_host_loops(key: str, reason: str) -> None:
 def _resume_host_loops(key: str) -> None:
     try:
         from hermes_cli.host_loop_lease import resume_host_loops
-
+    except ImportError:  # see _retire_host_loops
+        return
+    try:
         resume_host_loops(key)
     except Exception:  # health: allow BLE001 -- see _retire_host_loops
         _log.warning("could not resume this process's host loops (%s)", key, exc_info=True)
@@ -110,7 +114,8 @@ def _update_in_progress() -> bool:
         from hermes_cli.update_lock import update_in_progress
 
         return update_in_progress()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- uncertain update probe fails closed (keep process up)
+        _log.debug("update_in_progress probe failed", exc_info=True)
         return True  # cannot prove the swap is over: wait
 
 
@@ -119,8 +124,9 @@ def _runtime_intact() -> bool:
         from hermes_cli.web_server import _ssh_runtime_intact
 
         return _ssh_runtime_intact()
-    except Exception:
-        return True  # cannot prove the runtime moved: stay up
+    except Exception:  # health: allow BLE001 -- uncertain runtime probe keeps process up
+        _log.debug("ssh runtime intact probe failed", exc_info=True)
+        return True
 
 
 def _runtime_reattach() -> bool:
@@ -128,8 +134,9 @@ def _runtime_reattach() -> bool:
         from hermes_cli.web_server import _ssh_runtime_reattach
 
         return _ssh_runtime_reattach()
-    except Exception:
-        return False  # cannot prove the bytes are unchanged: treat the loss as a real swap
+    except Exception:  # health: allow BLE001 -- uncertain reattach treats loss as real swap
+        _log.debug("ssh runtime reattach failed", exc_info=True)
+        return False
 
 
 # [daveey] A runtime retirement respawns the backend on the same nonce (the always-on dashboard
@@ -183,18 +190,28 @@ def _runtime_key() -> str:
         from hermes_cli import web_server
 
         return web_server._SSH_OWNER_NONCE or web_server._SSH_RUNTIME_MARKER or "default"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fallback ledger key
+        _log.debug("runtime key lookup failed", exc_info=True)
         return "default"
+
+
+def _confirmed(fence, token, confirm: Optional[Callable[[], bool]]) -> bool:
+    """Run ``confirm`` while the prepared fence holds admission frozen; reopen admission when it fails."""
+    if confirm is None or confirm():
+        return True
+    fence.cancel(token)
+    return False
 
 
 def _run_retirement_watchdog(server, *, observe: Callable[[], Optional[str]], fence, poll_s: float,
                              max_polls: Optional[int], thread_name: str,
+                             confirm: Optional[Callable[[], bool]] = None,
                              on_retire: Optional[Callable[[str], None]] = None,
                              busy_poll_s: Optional[float] = None) -> threading.Thread:
-    """Daemon thread shared by the SSH-isolated retirement watchdogs: ``observe`` returns the log
-    reason while retirement is warranted (else None); after ``_CONFIRMATIONS`` consecutive reasons
-    the backend exits only through the retirement fence (proven idle, admission closed first). After a
-    refused prepare the next poll waits ``busy_poll_s`` (default ``poll_s``)."""
+    """Daemon thread shared by the retirement watchdogs: ``observe`` returns the log reason while
+    retirement is warranted (else None); after ``_CONFIRMATIONS`` consecutive reasons the backend
+    exits only through the retirement fence (proven idle, admission closed first). ``confirm``
+    re-checks, with admission frozen, what the fence's idle proof does not see; False cancels."""
     if fence is None:
         from hermes_cli.backend_retirement import retirement
 
@@ -209,13 +226,15 @@ def _run_retirement_watchdog(server, *, observe: Callable[[], Optional[str]], fe
             wait = poll_s
             if reason and seen >= _CONFIRMATIONS:
                 permit = fence.prepare()
-                if permit.get("ok") and fence.commit(permit.get("token")).get("ok"):
-                    _log.warning("%s", reason)
+                if (permit.get("ok") and _confirmed(fence, permit.get("token"), confirm)
+                        and fence.commit(permit.get("token")).get("ok")):
                     if on_retire is not None:
                         on_retire(reason)
+                    _log.warning("%s", reason)
                     server.should_exit = True
                     return
-                wait = poll_s if busy_poll_s is None else busy_poll_s
+                if busy_poll_s is not None:
+                    wait = busy_poll_s
             time.sleep(wait)
 
     thread = threading.Thread(target=_loop, daemon=True, name=thread_name)
@@ -262,7 +281,8 @@ def start_code_skew_watchdog(server, *, skew_fn: Optional[Callable[[], Skew]] = 
         if ledger is None:
             try:
                 ledger = RuntimeRetireLedger()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- an unreadable ledger never blocks retirement
+                _log.debug("runtime retirement ledger unavailable", exc_info=True)
                 return None
         return ledger
 
@@ -366,6 +386,37 @@ def open_http_connections(server) -> Optional[int]:
     return sum(1 for c in conns if type(c).__module__.startswith("uvicorn.protocols.http"))
 
 
+def _default_is_superseded(port: int) -> bool:
+    """Check ~/.hermes/desktop-ssh/always-on/active.json (or always_on_rollover when installed)."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    if importlib.util.find_spec("hermes_cli.always_on_rollover") is not None:
+        from hermes_cli import always_on_rollover  # type: ignore[import-not-found]
+        return bool(always_on_rollover.is_superseded(port))
+    from hermes_constants import get_default_hermes_root
+
+    active_path = get_default_hermes_root() / "desktop-ssh" / "always-on" / "active.json"
+    try:
+        data = json.loads(active_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    warming = data.get("warming") or []
+    return data.get("port") != port and port not in warming
+
+
+def _default_successor_pending(port: int) -> bool:
+    import importlib.util
+
+    if importlib.util.find_spec("hermes_cli.always_on_rollover") is not None:
+        from hermes_cli import always_on_rollover  # type: ignore[import-not-found]
+        return bool(always_on_rollover.successor_pending(port))
+    return _default_is_superseded(port)
+
+
 def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callable[[int], bool]] = None,
                               pending: Optional[Callable[[int], bool]] = None,
                               fence=None, poll_s: float = SUPERSEDED_POLL_S,
@@ -382,10 +433,8 @@ def start_superseded_watchdog(server, *, port: int, superseded: Optional[Callabl
     that this process will be replaced (``tui_gateway.update_pause``), and ``successor_pending`` tells it the
     successor is still booting or warming, which takes longer than a plain skew retirement. The poll is
     fast (a file read), so an idle superseded backend hands its paused turns over seconds after the switch."""
-    from hermes_cli import always_on_rollover
-
-    check: Callable[[int], bool] = superseded or always_on_rollover.is_superseded
-    on_the_way: Callable[[int], bool] = pending or always_on_rollover.successor_pending
+    check: Callable[[int], bool] = superseded or _default_is_superseded
+    on_the_way: Callable[[int], bool] = pending or _default_successor_pending
     count: Callable[[], Optional[int]] = http_connections or (lambda: open_http_connections(server))
     if skew_fn is None:
         from gateway.code_skew import detect_code_skew

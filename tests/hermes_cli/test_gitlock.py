@@ -17,7 +17,6 @@ process* must never be cleared.
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
 import time
@@ -479,7 +478,7 @@ def _git_in_the_editor(repo: Path, tmp_path: Path, argv: list[str]) -> subproces
                       "Path(sys.argv[1]).write_text('fixture\\n')\n", encoding="utf-8")
     (repo / "a.txt").write_text("changed\n", encoding="utf-8")
     proc = subprocess.Popen(argv, cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env={**os.environ, "GIT_EDITOR": f"{shlex.quote(sys.executable)} {shlex.quote(str(editor))}"})
+                            env={**os.environ, "GIT_EDITOR": f"{sys.executable} {editor}"})
     msg = repo / ".git" / "COMMIT_EDITMSG"
     deadline = time.monotonic() + 20
     while not Path(f"{msg}.ready").exists():
@@ -511,15 +510,8 @@ def test_a_killed_updates_lock_stays_while_any_git_works_in_the_checkout(repo: P
         assert lock.exists(), "premise: git commit holds index.lock in its editor"
     else:
         lock.write_bytes(b"")
-        proc = subprocess.Popen(["git", "cat-file", "--batch-check"], cwd=repo, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        # Popen returns once the exec is past its point of no return, before the kernel has laid out
-        # the new argv: /proc/<pid>/cmdline reads empty there and the scan rightly skips it as no git.
-        # A starved runner reached the scan inside that window. An answered query proves git runs here.
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(b"HEAD\n")
-        proc.stdin.flush()
-        assert b" commit " in proc.stdout.readline(), "premise: the reader git answers in the checkout"
+        proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         assert release_dead_index_lock(repo) is False
         assert lock.exists(), f"{form}: the reclaim deleted a lock a live git may own"
@@ -715,8 +707,7 @@ def test_a_killed_fetchs_ref_lock_goes_and_the_next_fetch_lands(repo: Path, tmp_
 # ---- a killed shallow fetch's shallow.lock (installer checkouts are `--depth 1`) ----
 
 # Upload-pack's pack-objects hook (honored from global config only) runs after the server sent
-# its shallow-info, but the client may not have consumed it yet. Hold the transfer until the
-# test observes both this hook's marker and the client's shallow.lock before killing the fetch.
+# its shallow-info, so the client already holds shallow.lock: the kill lands in the pack transfer.
 _HOLD_IN_PACK_TRANSFER = """#!/bin/sh
 : > "{held}"
 while [ ! -e "{release}" ]; do sleep 0.05; done
@@ -755,11 +746,9 @@ def test_a_killed_shallow_fetchs_shallow_lock_goes_and_the_next_fetch_lands(repo
     try:
         def reached_pack_transfer() -> bool:
             assert proc.poll() is None, f"the fetch exited early: {err.read_text(encoding='utf-8')}"
-            # The server can publish held before the client consumes shallow-info.
-            # Wait for both processes, not just the server's pack-objects hook.
-            return held.exists() and lock.exists()
+            return held.exists()
 
-        wait_until(reached_pack_transfer, timeout=120, what="the held fetch acquiring shallow.lock")
+        wait_until(reached_pack_transfer, timeout=30, what="the fetch reaching its pack transfer")
         assert lock.exists(), "premise: the shallow fetch holds shallow.lock"
         assert release_dead_fetch_locks(clone) == [] and lock.exists(), "the reclaim took a live fetch's lock"
     finally:
@@ -787,3 +776,70 @@ def test_a_live_hermes_shallow_lock_holder_keeps_its_lock(repo: Path) -> None:
     with _ShallowLock(repo / ".git" / "shallow"):
         assert release_dead_fetch_locks(repo) == []
         assert (repo / ".git" / "shallow.lock").exists()
+
+
+def _write_running_receipt_record(record: dict) -> None:
+    import json
+
+    from hermes_cli import update_receipt
+
+    directory = update_receipt._receipt_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(record) + "\n").encode("utf-8")
+    update_receipt._run_file(directory, record).write_bytes(payload)
+    update_receipt._write_latest(payload)
+
+
+def test_killed_fetch_ref_lock_reclaimed_when_next_update_inherits_same_pid_within_two_seconds(repo: Path) -> None:
+    from datetime import UTC
+    import sys
+
+    from hermes_cli.gitlock import release_dead_fetch_locks
+    from hermes_cli.process_identity import _process_create_time
+
+    own_ct = _process_create_time(os.getpid())
+    assert own_ct is not None
+    ref_dir = repo / ".git" / "refs" / "remotes" / "origin"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    lock = ref_dir / "main.lock"
+    started = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    _write_running_receipt_record({
+        "schema": 1,
+        "update_id": "killed-same-pid-run",
+        "started_at": started,
+        "finished_at": None,
+        "outcome": "running",
+        "pid": os.getpid(),
+        "pid_create_time": own_ct - 0.5,
+        "writer_pid": os.getpid(),
+        "writer_create_time": own_ct - 0.5,
+    })
+    lock.write_bytes(b"")
+
+    assert release_dead_fetch_locks(repo) == [str(lock)]
+    assert not lock.exists()
+
+    live_owner = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        live_ct = _process_create_time(live_owner.pid)
+        assert live_ct is not None
+        _write_running_receipt_record({
+            "schema": 1,
+            "update_id": "live-other-pid-run",
+            "started_at": (datetime.now(UTC) - timedelta(seconds=2)).isoformat(),
+            "finished_at": None,
+            "outcome": "running",
+            "pid": live_owner.pid,
+            "pid_create_time": live_ct,
+            "writer_pid": live_owner.pid,
+            "writer_create_time": live_ct,
+        })
+        lock.write_bytes(b"")
+        assert release_dead_fetch_locks(repo) == []
+        assert lock.exists()
+    finally:
+        live_owner.stdin.close()
+        live_owner.wait(timeout=10)

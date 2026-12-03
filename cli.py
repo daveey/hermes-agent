@@ -52,7 +52,6 @@ from hermes_cli.cli_backtrack import CLIBacktrackMixin
 from hermes_cli.cli_shutdown import (
     _CLEANUP_STEPS,
     _arm_exit_watchdog,
-    _cancel_background_review_on_exit,
     _emit_interrupted_session_end,
     _exit_watchdog_timeout,
     _finalize_single_query,
@@ -73,7 +72,6 @@ from hermes_cli.cli_shutdown import (
     _wait_for_oneshot_background_completions,
 )
 from hermes_cli.cli_auto_maintenance import (
-    _run_checkpoint_auto_maintenance,
     _run_state_db_auto_maintenance,
 )
 from hermes_cli.cli_render import (
@@ -397,20 +395,20 @@ except Exception:
 # Agent/tool systems load lazily: bare startup only needs the prompt.
 def get_tool_definitions(*args, **kwargs):
     from hermes_cli.mcp_startup import wait_for_mcp_discovery
-    from model_tools import get_tool_definitions as _get_tool_definitions
+    from tools.schemas import get_tool_definitions as _get_tool_definitions
 
     wait_for_mcp_discovery()
     return _get_tool_definitions(*args, **kwargs)
 
 
-validate_toolset = _lazy_shim("toolsets", "validate_toolset")
+validate_toolset = _lazy_shim("tools.toolsets", "validate_toolset")
 
 
 _cleanup_all_terminals = _lazy_shim("tools.terminal_tool", "cleanup_all_environments", "_cleanup_all_terminals")
 set_sudo_password_callback = _lazy_shim("tools.terminal_tool", "set_sudo_password_callback")
 set_approval_callback = _lazy_shim("tools.terminal_tool", "set_approval_callback")
 set_secret_capture_callback = _lazy_shim("tools.skills_tool", "set_secret_capture_callback")
-_cleanup_all_browsers = _lazy_shim("tools.browser_session_lifecycle", "emergency_cleanup_all_sessions", "_cleanup_all_browsers")
+_cleanup_all_browsers = _lazy_shim("browser.session_lifecycle", "emergency_cleanup_all_sessions", "_cleanup_all_browsers")
 
 _cleanup_done = False  # _run_cleanup runs exactly once
 _cleanup_in_progress = False
@@ -485,8 +483,6 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         # step raising must not skip the reset. No-op unless the TUI ran.
         # See #36823.
         _reset_terminal_input_modes_on_exit()
-        # The session's review fork ends before the resources it may still be using are torn down.
-        _cancel_background_review_on_exit()
 
         for step, swallow in _CLEANUP_STEPS:
             with suppress(swallow):
@@ -782,16 +778,19 @@ def save_config_value(key_path: str, value: any) -> bool:
     """
     config_path = get_hermes_home() / 'config.yaml'
 
+    from hermes_cli.config_backend import ConfigIgnoredError, write_config_key
     try:
         from hermes_constants import mkdir_under_hermes_home
         mkdir_under_hermes_home(config_path.parent)
-        from hermes_cli.config_backend import write_config_key
         write_config_key(config_path, key_path, value)
         try:  # owner-only: config files contain API keys
             os.chmod(config_path, 0o600)
         except (OSError, NotImplementedError):
             pass
         return True
+    except ConfigIgnoredError as e:
+        print(f"  {e}")
+        return False
     except Exception as e:
         logger.error("Failed to save config: %s", e)
         return False
@@ -1008,15 +1007,11 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         skills_prompt, loaded_skills, missing_skills = result
         if missing_skills:
             from agent.skill_commands import format_missing_skills
-            from hermes_cli.kanban_skill_check import missing_pin_note
-            # A typo'd name must not crash a kanban worker: it starts with a note naming the missing pins
-            # (#119619). Outside a worker, a fully-missing set still fails loudly.
-            note = missing_pin_note(missing_skills)
-            if not loaded_skills and not note:
+            # A typo'd name must not crash a kanban worker; only a fully-missing set fails loudly.
+            if not loaded_skills:
                 raise ValueError(format_missing_skills(missing_skills))
             logger.warning("Skipping %s. Continuing with: %s. List available skills with `hermes skills list`.",
-                           format_missing_skills(missing_skills), ", ".join(loaded_skills) or "no pinned skills")
-            skills_prompt = "\n\n".join(p for p in (skills_prompt, note) if p)
+                           format_missing_skills(missing_skills), ", ".join(loaded_skills))
         if skills_prompt:
             self.system_prompt = "\n\n".join(p for p in (self.system_prompt, skills_prompt) if p).strip()
         self.preloaded_skills += [name for name in loaded_skills if name not in self.preloaded_skills]
@@ -1027,12 +1022,12 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             # Runs on a daemon thread on the snapshot fast path: keep the imports to modules the
             # registry walk already loaded plus the pure notices module (a heavy import here races
             # importlib's module locks against the main thread).
-            from model_tools import check_tool_availability
+            from tools.schemas import check_tool_availability
             from hermes_cli.tool_availability_notices import (
                 current_terminal_backend, filter_to_enabled_toolsets, tool_availability_warning_lines,
             )
             from tools.terminal_tool import terminal_backend_unavailable_reason
-            from toolsets import resolve_toolset
+            from tools.toolsets import resolve_toolset
 
             _, unavailable = check_tool_availability()
             # Only toolsets this CLI session actually has. The selection is usually a composite bundle
@@ -1103,7 +1098,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             )),
             ("cli.config.section_agent", (
                 ("cli.config.label_max_turns", turn_limit_label(self.max_turns)),
-                ("cli.config.label_toolsets", "all" if self.enabled_toolsets is None else ", ".join(self.enabled_toolsets) or "none"),
+                ("cli.config.label_toolsets", ", ".join(self.enabled_toolsets) if self.enabled_toolsets else "all"),
                 ("cli.config.label_verbose", self.verbose),
             )),
             ("cli.config.section_session", (
@@ -1132,20 +1127,22 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         "profile": ("_handle_profile_command", False), "toolsets": ("show_toolsets", False),
         "config": ("show_config", False), "redraw": ("_cmd_redraw", True), "clear": ("_cmd_clear", True),
         "history": ("show_history", False), "title": ("_cmd_title", True), "new": ("_cmd_new", True),
-        "model": ("_handle_model_switch", True), "codex-runtime": ("_handle_codex_runtime", True),
+        "model": ("_handle_model_switch", True),
         "retry": ("_cmd_retry", True), "prompt": ("_handle_prompt_compose_command", True),
         "undo": ("_cmd_undo", True), "save": ("save_conversation", True), "skills": ("_cmd_skills", True),
-        "platforms": ("_show_gateway_status", False), "status": ("_show_session_status", False),
-        "context": ("_show_context_breakdown", True), "egress": ("_cmd_egress", True),
-        "statusbar": ("_cmd_statusbar", True), "verbose": ("_toggle_verbose", False), "yolo": ("_toggle_yolo", False),
-        "compress": ("_manual_compress", True), "subscription": ("_show_subscription", False),
-        "topup": ("_show_billing", True), "insights": ("_show_insights", True), "update": ("_cmd_update", True),
+        "platforms": ("_cmd_platforms", True), "status": ("_show_session_status", False),
+        "context": ("_show_context_breakdown", True),
+        "statusbar": ("_cmd_statusbar", True), "verbose": ("_handle_verbose_command", True), "yolo": ("_toggle_yolo", False),
+        "compress": ("_manual_compress", True), "insights": ("_show_insights", True), "update": ("_cmd_update", True),
         "version": ("_cmd_version", True), "paste": ("_handle_paste_command", False), "reload": ("_cmd_reload", True),
-        "reload-mcp": ("_confirm_and_reload_mcp", True), "reload-skills": ("_cmd_reload_skills", True),
-        "plugins": ("_cmd_plugins", True), "stop": ("_handle_stop_command", False),
+        "plugins": ("_cmd_plugins", True), "backup": ("_cmd_backup", True), "stop": ("_handle_stop_command", False),
         "agents": ("_handle_agents_command", False), "bg": ("_handle_background_command", True),
         "queue": ("_cmd_queue", True), "steer": ("_cmd_steer", True), "moa": ("_cmd_moa", True),
     }
+
+    def _cmd_backup(self, cmd: str) -> None:
+        from hermes_cli.cli_backup_command import run_backup_command
+        run_backup_command(self, cmd)
 
     @classmethod
     def _slash_handler(cls, canonical: str) -> tuple[str, bool] | None:
@@ -1168,18 +1165,21 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         cmd_original = command.strip()
 
         # Aliases resolve via the central registry (hermes_cli/commands.py).
-        from hermes_cli.commands import resolve_command as _resolve_cmd
+        from hermes_cli.commands import resolve_command as _resolve_cmd, retired_command_notice
         _base_word = cmd_lower.split()[0].lstrip("/")
         _cmd_def = _resolve_cmd(_base_word)
         canonical = _cmd_def.name if _cmd_def else _base_word
         if not redispatch and self._slash_metrics_surface:
             from hermes_cli.observability.shared_metrics_events import record_slash_command
             record_slash_command(command=canonical, surface=self._slash_metrics_surface)
+        if _cmd_def is None and (retired := retired_command_notice(_base_word)):
+            _cprint(retired)  # a renamed command runs nothing: no quick command, skill or prefix expansion
+            return True
 
         # A bare `/resume` prompt is one-shot: any other command disarms it so a later
         # number isn't swallowed as a stale selection.
         # See #34584.
-        if canonical not in {"resume", "sessions"}:
+        if canonical != "resume":
             # Armed when a bare `/resume` prints the recent-sessions list so the very next bare numeric
             # input (e.g. `3`) resolves to that session. Holds the exact list used for index resolution;
             # one-shot (cleared on the next submitted input, whether it's the selection or anything else).
@@ -1216,19 +1216,21 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         base_cmd = cmd_lower.split()[0]
         bare = base_cmd.lstrip("/")
         skill_bundles = get_skill_bundles()
-        quick_commands = self.config.get("quick_commands", {})
         user_args = cmd_original[len(base_cmd):].strip()
-        if bare in quick_commands:
-            return self._run_quick_command(base_cmd, quick_commands[bare], user_args)
+        from hermes_cli.commands import registered_command_key
+        if (quick := self._quick_command(bare)) is not None:
+            return self._run_quick_command(f"/{quick[0]}", quick[1], user_args)
         from hermes_cli import gateway_plugin_commands
         try:
-            plugin = gateway_plugin_commands.lookup(self, bare)  # the gateway's; None off the gateway
+            plugin = gateway_plugin_commands.resolve(self, bare)  # the gateway's registered name; None off it
         except gateway_plugin_commands.CatalogUnavailable:
             return True  # printed; an unreadable catalog never selects a skill, bundle or expansion
         gone = False
         skill_commands = _session_skill_commands(self)  # after lookup: the catalog its miss re-read
-        if plugin or (plugin is None and bare in _get_plugin_cmd_handler_names()):
-            gone = self._run_plugin_slash_command(base_cmd, user_args) is gateway_plugin_commands.GONE
+        if plugin is None:  # off the gateway: this process's plugins, under the same exact-first rule
+            plugin = registered_command_key(_get_plugin_cmd_handler_names(), bare)
+        if plugin:
+            gone = self._run_plugin_slash_command(f"/{plugin}", user_args) is gateway_plugin_commands.GONE
             if not gone:
                 return True
             skill_commands = _session_skill_commands(self)  # the reload may have changed the skills
@@ -1258,10 +1260,14 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         if not exec_cmd:
             self._console_print(f"[bold red]{_t('cli.quick.no_command', command=base_cmd)}[/]")
             return True
+        from hermes_cli.profiles_run_elsewhere import run_elsewhere_refusal
+        if refused := run_elsewhere_refusal():  # asked per command: this chat may predate the marker
+            self._console_print(f"[bold red]{refused}[/]")
+            return True
         try:
             # shell=True is intentional (user-authored config snippets, never LLM controlled);
             # the env is sanitized because this process holds every API key.
-            from tools.environments.local import build_subprocess_env
+            from terminal_backends.local import build_subprocess_env
             from hermes_cli._subprocess_compat import windows_hide_flags
             result = subprocess.run(
                 exec_cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -1298,7 +1304,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             with bind_asker(clarify_asker(self._clarify_callback)):  # ctx.ask_choice: the clarify panel
                 result = resolve_plugin_command_result(invoke_plugin_command(
                     plugin_handler, user_args, source=None, session_id=session_id, session_key=session_id,
-                    platform="cli"))
+                    platform="cli", session_agent=getattr(self, "agent", None)))
             if result:
                 _cprint(str(result))
         except Exception as e:
@@ -1355,8 +1361,13 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
 
     def _expand_slash_prefix(self, cmd_original: str, cmd_lower: str, skill_commands, skill_bundles) -> bool:
         """Unique-prefix expansion against built-in COMMANDS + skill commands/bundles (agrees with tab-completion)."""
-        from hermes_cli.commands import COMMANDS
+        from hermes_cli.commands import COMMANDS, resolve_command
         typed_base = cmd_lower.split()[0]
+        registered = resolve_command(typed_base)
+        if registered is not None and registered.gateway_only:  # a real command, just not one this CLI runs
+            from hermes_cli.cli_unknown_command import messaging_only_line
+            _cprint(f"{_ACCENT}{messaging_only_line(typed_base.lstrip('/'))}{_RST}")
+            return True
         all_known = set(COMMANDS) | set(skill_commands) | set(skill_bundles)
         matches = [c for c in all_known if c.startswith(typed_base)]
         if len(matches) > 1:
@@ -1529,19 +1540,13 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
 def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget, verbose, compact, resume, checkpoints, pass_session_id, ignore_rules, skills):
     """Resolve the toolset list (explicit / coding posture / platform default), construct HermesCLI, and start the background skills preload."""
     toolsets_list = None
-    # [daveey] A typed empty pick (`-t ''`, `-t ,`) is "no tools", not "no pick": unset is None. Treating
-    # it as no pick sent nothing on session.create, so the gateway froze the full profile default and a
-    # no-tools one-shot ran (and ended partial on) tool calls.
-    typed = toolsets is not None and not (isinstance(toolsets, (list, tuple)) and not toolsets)
     if isinstance(toolsets, str) and toolsets:
-        toolsets_list = [t.strip() for t in toolsets.split(",") if t.strip()]
-    elif isinstance(toolsets, str):
-        toolsets_list = []
+        toolsets_list = [t.strip() for t in toolsets.split(",")]
     elif isinstance(toolsets, (list, tuple)) and toolsets:
         # Fire may pass multiple --toolsets as a tuple
         toolsets_list = []
         for t in toolsets:
-            toolsets_list.extend([x.strip() for x in t.split(",") if x.strip()] if isinstance(t, str) else [str(t)])
+            toolsets_list.extend([x.strip() for x in t.split(",")] if isinstance(t, str) else [str(t)])
     elif not toolsets:
         # Coding posture inside a code workspace, else the profile default the gateway resolves (its
         # platform resolver reads plugin toolsets, which only the gateway loads: adopted when the session
@@ -1578,10 +1583,10 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
         if emit_partial_update_hint(e):
             sys.exit(1)
         raise
-    if not typed:
+    if not toolsets:
         cli._explicit_toolsets = False  # the gateway resolves the default and coding posture itself
     # Only a typed -t is checked against a resumed session's frozen toolsets.
-    cli._typed_toolsets = toolsets_list if typed else None
+    cli._typed_toolsets = toolsets_list if toolsets else None
 
     # skills.auto_load rides the same background preload as -s; --ignore-rules skips it with
     # the rest of the auto-injected context. Resolved here (not lazily in the agent) so the
@@ -1641,8 +1646,8 @@ def _start_worktree_setup(list_tools, list_toolsets, worktree, w):
     # cache (~0.4s). Only on the -w path: plain `hermes` has no I/O wait to hide.
     def _prewarm_tools() -> None:
         try:
-            import model_tools as _mt
-            _mt.get_tool_definitions(quiet_mode=True)
+            from tools import schemas as tool_schemas
+            tool_schemas.get_tool_definitions(quiet_mode=True)
         except Exception:
             logger.debug("tool prewarm failed", exc_info=True)
 
@@ -1653,7 +1658,8 @@ def _start_worktree_setup(list_tools, list_toolsets, worktree, w):
     def _create_worktree() -> None:
         try:
             # The session freezes this cwd: recorded so a resume recreates the tree quit removed (N8).
-            _wt_result["info"] = _setup_worktree(sync_base=_sync_base, retain_db=get_hermes_home() / "state.db")
+            from hermes_cli.worktree_ops import _retention_store
+            _wt_result["info"] = _setup_worktree(sync_base=_sync_base, retain_db=_retention_store())
         except Exception:
             logger.debug("worktree setup failed", exc_info=True)
             _wt_result["info"] = None

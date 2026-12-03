@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from hermes_platform.resolver.git import resolve_usable_git
+
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.main")
 
@@ -77,7 +79,7 @@ def _restore_tui_workspace(tui_dir: Path) -> bool:
     than raising) when git is unavailable, this isn't a checkout, or the restore leaves the directory still
     missing — the caller then prints the manual-recovery message.
     """
-    git = shutil.which("git")
+    git = resolve_usable_git()
     if not git or not (tui_dir.parent / ".git").exists():
         return False
     try:
@@ -236,12 +238,6 @@ def _normalize_tui_toolsets(toolsets: object) -> list[str]:
         return _normalize_toolsets(toolsets) or []
     except (AttributeError, ImportError):
         return _split_comma_items(toolsets, split_non_str=False) if toolsets else []
-
-
-def _export_tui_toolsets(env: dict, toolsets: object) -> None:
-    """Empty is a typed no-tools pick; absent leaves the profile/env default alone."""
-    if toolsets is not None:
-        env["HERMES_TUI_TOOLSETS"] = ",".join(_normalize_tui_toolsets(toolsets))
 
 
 def _read_cgroup_memory_limit() -> Optional[int]:
@@ -419,7 +415,7 @@ def _launch_tui(
     import tempfile
     # TUI child is a hermes process: propagate the profile-home contract via
     # the single factory; keep secrets (the TUI/agent needs provider creds).
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=True)
     _require_bypass_model(env, model, resume_session_id)
     # The directory this launch was invoked from is the source of truth. An inherited
@@ -484,6 +480,7 @@ def _launch_tui(
     for key, value in (
         ("HERMES_MODEL", model), ("HERMES_INFERENCE_MODEL", model),
         ("HERMES_TUI_PROVIDER", provider), ("HERMES_INFERENCE_PROVIDER", provider),
+        ("HERMES_TUI_TOOLSETS", ",".join(_normalize_tui_toolsets(toolsets))),
         ("HERMES_TUI_SKILLS", skills_value),
         ("HERMES_TUI_QUERY", query), ("HERMES_TUI_IMAGE", image),
         ("HERMES_TUI_CHECKPOINTS", "1" if checkpoints else None),
@@ -493,7 +490,6 @@ def _launch_tui(
         ("HERMES_ACCEPT_HOOKS", "1" if accept_hooks else None)):
         if value:
             env[key] = value
-    _export_tui_toolsets(env, toolsets)
     # Generous V8 heap (8GB target; default cap can fatal-OOM on long sessions),
     # sized below the cgroup limit by _resolve_tui_heap_mb() so V8 exits
     # gracefully instead of being reaped silently. Token-level merge respects a
@@ -508,8 +504,24 @@ def _launch_tui(
     # `hermes --tui` try to resume a non-existent session; only forward the id
     # argparse resolved for this invocation.
     env.pop("HERMES_TUI_RESUME", None)
+    env.pop("HERMES_TUI_OWNER_PID", None)
+    env.pop("HERMES_TUI_RESUME_ARGV", None)
+    env.pop("HERMES_TUI_RESUME_SESSION_ONLY", None)
     if resume_session_id:
         env["HERMES_TUI_RESUME"] = resume_session_id
+
+    from hermes_cli.program_resume import bypass_flags, resume_argv_prefix
+    from hermes_cli.terminal_notify import osc7577_token
+    tui_flags = (*(("--tui-native",) if native_mode else ()), *(("--dev",) if tui_dev else ()))
+    # The Node TUI is the one child that reports for the pane, and only with a command to report.
+    token = osc7577_token()
+    env.pop("OSC7577_TOKEN", None)
+    if token and (resume_prefix := resume_argv_prefix("tui", *tui_flags)) is not None:
+        env["OSC7577_TOKEN"] = token
+        env["HERMES_TUI_OWNER_PID"] = str(os.getpid())
+        env["HERMES_TUI_RESUME_ARGV"] = json.dumps(list(resume_prefix))
+        if bypass_flags():  # program_resume.resume_argv: a bypass launch has no bare form
+            env["HERMES_TUI_RESUME_SESSION_ONLY"] = "1"
 
     notices: list[str] = []
     argv, cwd = _make_tui_argv(tui_dir, tui_dev, notices)

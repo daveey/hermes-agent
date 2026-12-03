@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
-import { $apiRequestScope } from '@/api/client'
-import { getApiRequestConnection, getSession, listAllProfileSessions, listSidebarSessions, type SessionInfo } from '@/hermes'
+import { getApiRequestConnection, listAllProfileSessions, listSidebarSessions, type SessionInfo } from '@/hermes'
 import { sameCronSignature } from '@/lib/session-signatures'
 import {
   isMessagingSource,
   LOCAL_SESSION_SOURCE_IDS,
-  normalizeSessionSource,
-  SIDEBAR_EXCLUDED_SOURCES
+  MESSAGING_SESSION_SOURCE_IDS,
+  normalizeSessionSource
 } from '@/lib/session-source'
-import { markSidebarLive } from '@/store/boot-snapshot'
-import { $connectionsRegistry } from '@/store/connection-registry-state'
-import { gatewayActivationEpoch, pinnedPrimaryGatewayConnectionId, primaryGatewayConnectionId } from '@/store/gateway'
+import { gatewayActivationEpoch } from '@/store/gateway'
+import { currentGatewaySwitchToken, isCurrentGatewaySwitch } from '@/store/gateway-switch'
+import { captureIaPinCounts } from '@/store/ia-pin-metrics'
 import {
   $pinnedSessionIds,
   $sessionsLimit,
@@ -21,7 +20,6 @@ import {
   SIDEBAR_FILTERED_PAGE_SIZE,
   SIDEBAR_SESSIONS_PAGE_SIZE
 } from '@/store/layout'
-import { $sessionListFreshness, recordSessionListResult, sessionOwnerIsFresh, staleSessionOwners } from '@/store/offline-sessions'
 import { messagingTotalsKey, normalizeProfileKey, sidebarProfileForScope } from '@/store/profile'
 import {
   $messagingSessions,
@@ -32,6 +30,7 @@ import {
   keepFailedProfileMeta,
   mergeSessionPage,
   MESSAGING_SECTION_LIMIT,
+  type MessagingListServer,
   messagingListServerForFetch,
   setCorruptSessionStores,
   setCronSessions,
@@ -47,12 +46,6 @@ import {
   setSessionsLoading,
   stampMessagingRowsWithListServer
 } from '@/store/session'
-import { migrateLocalParks } from '@/store/session-blocked'
-import {
-  markSessionListRefreshReason,
-  noteSessionListSource,
-  takeSessionListRefreshReason
-} from '@/store/session-dot-state'
 import {
   $removedSessionIds,
   captureSessionTombstoneGenerations,
@@ -64,42 +57,32 @@ import { $sessionTiles, $workingSessionIds, getRecentlySettledSessionIds } from 
 
 import { refreshCronJobs as refreshCronJobsStore } from '../../cron/cron-actions'
 
-import { ownRecentsConnection, withPrimaryRecents } from './primary-recents'
-import { refreshRetainedKanban, withKanbanEvidence } from './refresh-retained-kanban'
+import {
+  botModeFetchScope,
+  sidebarFetchProfile,
+  sidebarRetryProfiles,
+  watchSidebarFetchProfile
+} from './bot-mode-fetch-scope'
 
-/** [daveey] Backoff for re-listing while a failed list leaves owners stale (last value repeats). */
-export const STALE_LIST_RETRY_MS = [15_000, 30_000, 60_000]
-
-function sidebarRequestConnection(): string | undefined {
-  return getApiRequestConnection() ?? undefined
-}
-
-function recordSidebarFailure(owns: () => boolean, connection: string | undefined, profile: string): void {
-  if (owns()) {recordSessionListResult($sessions.get(), [], connection, profile, [], true)}
-}
-
-function recordSidebarFreshness(result: Awaited<ReturnType<typeof listSidebarSessions>>, connection: string | undefined, profile: string): void {
-  const recents = result.recents
-  const recentsErrors = recents.errors ?? result.errors
-          recordSessionListResult(
-            $sessions.get(),
-            recents.sessions ?? [],
-            connection,
-            profile,
-            [
-              ...(recentsErrors ?? []),
-              ...Object.entries(recents.profiles_failed ?? result.profiles_failed ?? {})
-                .filter(([, failure]) => failure.failed || failure.retry)
-                .map(([profile]) => ({ profile }))
-            ],
-            recents.failed === true || recents.retry === true
-          )
-
-  // [daveey] Cold-start timing: the first live list this launch.
-  if (recents.failed !== true && recents.retry !== true) {
-    markSidebarLive()
-  }
-}
+// The recents list is local-only: cron rows have their own section, kanban
+// dispatcher workers are read on the board, finite one-shot runs (`hermes -z`,
+// `chat -q`) are not conversations, and each messaging platform
+// (telegram, discord, …) is fetched separately into its own self-managed
+// sidebar section (refreshMessagingSessions). Excluding them here keeps
+// "Load more" paging through interactive local chats instead of
+// interleaving gateway threads that bury them. ACP rows are editor-driven
+// conversations: every editor wake mints an auto-titled row, so they would
+// bury local chats — and they were never ended before #118216, which also
+// kept prune/archive away from them.
+const SIDEBAR_EXCLUDED_SOURCES = [
+  'acp',
+  'cron',
+  'kanban',
+  'oneshot',
+  'subagent',
+  'tool',
+  ...MESSAGING_SESSION_SOURCE_IDS
+]
 
 // The messaging slice is the inverse: drop cron + every local source so only
 // external-platform conversations remain, then split per platform in the UI.
@@ -145,13 +128,6 @@ function dropRemovalRaced(sessions: SessionInfo[], snapshot: SessionTombstoneGen
   const kept = sessions.filter(session => !raced(session))
 
   return kept.length === sessions.length ? sessions : kept
-}
-
-function publishMessagingRows(rows: SessionInfo[], scopeProfile: string): SessionInfo[] {
-  const server = messagingListServerForFetch(scopeProfile, getApiRequestConnection())
-  setMessagingListServer(server)
-
-  return stampMessagingRowsWithListServer(rows, server)
 }
 
 // Rows a session refresh must preserve even if the aggregator omits them:
@@ -206,13 +182,18 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
     profileScopeRef.current = profileScope
   }, [profileScope])
 
-  /** Refresh the active profile's messaging-platform sidebar slice. */
+  /** Refresh the active profile's messaging-platform sidebar slice. In Bot
+   *  Mode with a selected bot, refresh THAT bot's profile instead — its
+   *  Telegram DM-topic threads live there, invisible under the ambient scope
+   *  (#126732). */
   const refreshMessagingSessions = useCallback(async () => {
-    const sessionProfile = sidebarProfileForScope(profileScope)
+    const sessionProfile = sidebarFetchProfile(profileScope)
 
     // A callback captured before a profile switch may still be queued by an
     // event subscription. Do not let it start a request against the old scope.
-    if (sidebarProfileForScope(profileScopeRef.current) !== sessionProfile) {
+    // In Bot Mode the scope is the selected bot: a bot switch voids the page
+    // the same way a profile switch does.
+    if (sidebarFetchProfile(profileScopeRef.current) !== sessionProfile) {
       return
     }
 
@@ -224,12 +205,17 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
     const owns = () =>
       refreshMessagingSessionsRequestRef.current === requestId &&
-      sidebarProfileForScope(profileScopeRef.current) === sessionProfile
+      sidebarFetchProfile(profileScopeRef.current) === sessionProfile
 
-    const fetchPage = () =>
-      listAllProfileSessions(MESSAGING_SECTION_LIMIT, 1, 'exclude', 'recent', sessionProfile, {
+    let listServer: MessagingListServer | null = null
+
+    const fetchPage = () => {
+      listServer = messagingListServerForFetch(sessionProfile, getApiRequestConnection())
+
+      return listAllProfileSessions(MESSAGING_SECTION_LIMIT, 1, 'exclude', 'recent', sessionProfile, {
         excludeSources: MESSAGING_EXCLUDED_SOURCES
       })
+    }
 
     try {
       let activationEpoch = gatewayActivationEpoch()
@@ -248,10 +234,11 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
       // Drop any non-messaging source the broad exclude didn't catch (custom
       // sources) — those stay in local recents, not a platform section.
-      const rows = publishMessagingRows(
-        dropRemovalRaced(dropTombstoned(result.sessions.filter(s => isMessagingSource(s.source))), removalSnapshot),
-        sessionProfile
-      )
+      const rows = dropRemovalRaced(dropTombstoned(
+        stampMessagingRowsWithListServer(result.sessions.filter(s => isMessagingSource(s.source)), listServer)
+      ), removalSnapshot)
+
+      setMessagingListServer(listServer)
 
       setMessagingSessions(prev => (sameCronSignature(prev, rows) ? prev : rows))
       // Hit the cap → at least one platform may have more on disk than loaded,
@@ -262,21 +249,27 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
     }
   }, [profileScope])
 
-  /** Page one messaging platform without replacing another platform's rows. */
+  /** Page one messaging platform without replacing another platform's rows.
+   *  In Bot Mode with a selected bot, pages THAT bot's profile (fetch via its
+   *  logical route, match rows by its backend target) so its Telegram threads
+   *  page without switching the ambient scope (#126732). */
   const loadMoreMessagingForPlatform = useCallback(
     async (platform: string) => {
-      const sessionProfile = sidebarProfileForScope(profileScope)
+      const sessionProfile = sidebarFetchProfile(profileScope)
+      const displayProfile = botModeFetchScope(profileScope)?.displayProfile ?? sessionProfile
 
-      if (sidebarProfileForScope(profileScopeRef.current) !== sessionProfile) {
+      if (sidebarFetchProfile(profileScopeRef.current) !== sessionProfile) {
         return
       }
 
-      const requestKey = messagingTotalsKey(sessionProfile, platform)
+      // Totals are keyed by the backend profile rows carry, so the render
+      // lookup (display scope) hits what this fetch stores.
+      const requestKey = messagingTotalsKey(displayProfile, platform)
       const requestId = (loadMoreMessagingRequestRef.current[requestKey] ?? 0) + 1
       loadMoreMessagingRequestRef.current[requestKey] = requestId
 
       const inProfile = (s: SessionInfo) =>
-        sessionProfile === 'all' || normalizeProfileKey(s.profile) === sessionProfile
+        displayProfile === 'all' || normalizeProfileKey(s.profile) === displayProfile
 
       const inPlatform = (s: SessionInfo) => normalizeSessionSource(s.source) === platform && inProfile(s)
       const loaded = $messagingSessions.get().filter(inPlatform).length
@@ -287,12 +280,17 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
       const owns = () =>
         loadMoreMessagingRequestRef.current[requestKey] === requestId &&
-        sidebarProfileForScope(profileScopeRef.current) === sessionProfile
+        sidebarFetchProfile(profileScopeRef.current) === sessionProfile
 
-      const fetchPage = () =>
-        listAllProfileSessions(loaded + SIDEBAR_SESSIONS_PAGE_SIZE, 1, 'exclude', 'recent', sessionProfile, {
+      let listServer: MessagingListServer | null = null
+
+      const fetchPage = () => {
+        listServer = messagingListServerForFetch(sessionProfile, getApiRequestConnection())
+
+        return listAllProfileSessions(loaded + SIDEBAR_SESSIONS_PAGE_SIZE, 1, 'exclude', 'recent', sessionProfile, {
           source: platform
         })
+      }
 
       let result
 
@@ -313,10 +311,11 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         return
       }
 
-      const incoming = publishMessagingRows(
-        dropRemovalRaced(dropTombstoned(result.sessions.filter(inPlatform)), removalSnapshot),
-        sessionProfile
-      )
+      const incoming = dropRemovalRaced(dropTombstoned(
+        stampMessagingRowsWithListServer(result.sessions.filter(inPlatform), listServer)
+      ), removalSnapshot)
+
+      setMessagingListServer(listServer)
 
       setMessagingSessions(prev => [
         ...prev.filter(s => !inPlatform(s)),
@@ -334,7 +333,10 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
     [profileScope]
   )
 
-  /** Refresh cron jobs only while the profile that requested them remains active. */
+  /** Refresh cron jobs only while the profile that requested them remains active.
+   *  Jobs stay on the ambient profile in Bot Mode: the jobs overlay, Run now
+   *  and Manage all write `$cronJobs` for `$profileScope`, so a bot-scoped
+   *  list here would be replaced by their next refresh. */
   const refreshCronJobs = useCallback(async () => {
     const sessionProfile = sidebarProfileForScope(profileScope)
 
@@ -349,19 +351,23 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
     }
   }, [profileScope])
 
-  /** Refresh every sidebar session slice without committing an obsolete profile response. */
+  /** Refresh every sidebar session slice without committing an obsolete profile response.
+   *  In Bot Mode with a selected bot, scope the whole payload to THAT bot's
+   *  profile (fetch via its logical route) so its Telegram threads land in
+   *  the messaging slice instead of the ambient profile's (#126732). */
   const refreshSessions = useCallback(
     async (shouldPublish: () => boolean = () => true) => {
-      const sessionProfile = sidebarProfileForScope(profileScope)
+      const sessionProfile = sidebarFetchProfile(profileScope)
+      // Failure maps are keyed by the backend name too (a remote alias fetches as the alias).
+      const retryProfiles = sidebarRetryProfiles(profileScope)
 
-      if (!shouldPublish() || sidebarProfileForScope(profileScopeRef.current) !== sessionProfile) {
+      if (!shouldPublish() || sidebarFetchProfile(profileScopeRef.current) !== sessionProfile) {
         return
       }
 
-      const requestConnection = sidebarRequestConnection()
-      const refreshReason = takeSessionListRefreshReason()
       const requestId = refreshSessionsRequestRef.current + 1
       refreshSessionsRequestRef.current = requestId
+      const switchToken = currentGatewaySwitchToken()
       // The loading flag exists to drive the initial skeletons (they only render
       // while the list is empty). Turn-complete / reconnect refreshes over a
       // populated list used to flip it true→false anyway, churning every
@@ -376,12 +382,13 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
       const owns = () =>
         shouldPublish() &&
         refreshSessionsRequestRef.current === requestId &&
-        sidebarProfileForScope(profileScopeRef.current) === sessionProfile
+        sidebarFetchProfile(profileScopeRef.current) === sessionProfile
 
       // Snapshot the removal lifecycle BEFORE the first read: a page read
       // pre-archive-commit can land post-prune, and only the generation
       // delta (not tombstone membership) still names the doomed row then.
       const removalSnapshot = captureSessionTombstoneGenerations()
+      const recordPinCounts = captureIaPinCounts(sessionProfile)
 
       try {
         const limit = $sessionsLimit.get()
@@ -399,69 +406,51 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         // Batched: one request opens each profile DB once and returns all three
         // source-scoped slices, instead of three separate listAllProfileSessions
         // calls that each reopened + re-counted every profile DB per refresh.
-        const pageRequest = {
-          recentsProfile: sessionProfile,
-          recentsLimit: limit,
-          recentsExclude: SIDEBAR_EXCLUDED_SOURCES,
-          cronLimit: CRON_SECTION_LIMIT,
-          messagingLimit: MESSAGING_SECTION_LIMIT,
-          messagingExclude: MESSAGING_EXCLUDED_SOURCES
-        }
+        let listServer: MessagingListServer | null = null
 
-        // [daveey] A window on another gateway still lists this Mac's own chats live (see primary-recents.ts).
         const fetchPage = () => {
-          const own = ownRecentsConnection($connectionsRegistry.get(), primaryGatewayConnectionId())
+          listServer = messagingListServerForFetch(sessionProfile, getApiRequestConnection())
 
-          return withPrimaryRecents(listSidebarSessions(pageRequest), requestConnection, own.connectionId, () =>
-            listSidebarSessions({ ...pageRequest, connectionId: own.connectionId, passive: own.passive })
-          )
+          return listSidebarSessions({
+            recentsProfile: sessionProfile,
+            recentsLimit: limit,
+            recentsExclude: SIDEBAR_EXCLUDED_SOURCES,
+            cronLimit: CRON_SECTION_LIMIT,
+            messagingLimit: MESSAGING_SECTION_LIMIT,
+            messagingExclude: MESSAGING_EXCLUDED_SOURCES
+          })
         }
 
-        let activationEpoch: number
-        let result: Awaited<ReturnType<typeof fetchPage>>
-        let primaryConnection: ReturnType<typeof primaryGatewayConnectionId>
-        let refreshed: SessionInfo[] = []
+        let activationEpoch = gatewayActivationEpoch()
+        let result = await fetchPage()
 
-        // Re-activating the same route moves no route atom, so no effect starts
-        // another refresh. Retry the entire observation (page AND details) when
-        // activation changes, unless a newer request/scope already owns it.
-        do {
+        // A gateway activation that landed mid-request voids this page: it may
+        // describe the source the window just left. But every activation bumps
+        // the epoch, including a re-activation of the route already in front
+        // (a resume or profile click through ensureGatewayAgent), and those
+        // move no route atom, so no effect asks for the list again. Dropping
+        // the page there left the sidebar on "No sessions" while the backend
+        // held the rows (#67600). Still the newest refresh for this scope, so
+        // re-read under the current epoch instead.
+        while (owns() && gatewayActivationEpoch() !== activationEpoch) {
           activationEpoch = gatewayActivationEpoch()
-          primaryConnection = primaryGatewayConnectionId()
-          const primaryPin = pinnedPrimaryGatewayConnectionId()
           result = await fetchPage()
+        }
 
-          if (!owns()) { return }
-
-          if (gatewayActivationEpoch() !== activationEpoch) { continue }
-
-          // Open/restored older rows survive paging, but otherwise their task
-          // counts never refresh. Pin reads to the owner captured before await.
-          const page = result.recents.sessions ?? []
-
-          const retained = mergeSessionPage($sessions.get(), page, sessionsToKeep())
-            .filter(row => !page.some(item => item.id === row.id &&
-              (item.profile ?? 'default') === (row.profile ?? 'default') &&
-              (item.connection_id ?? primaryConnection) === (row.connection_id ?? primaryConnection)))
-
-          refreshed = await refreshRetainedKanban(retained, row => getSession(row.id, {
-            connectionId: row.connection_id ?? primaryPin,
-            profile: row.profile ?? 'default'
-          }))
-        } while (owns() && gatewayActivationEpoch() !== activationEpoch)
-
-        if (owns() && gatewayActivationEpoch() === activationEpoch) {
+        if (owns()) {
+          recordPinCounts(result)
           const recents = result.recents
           const recentsErrors = recents.errors ?? result.errors
-          recordSidebarFreshness(result, requestConnection, sessionProfile)
 
           const scopedRetry =
             recents.retry === true ||
-            (sessionProfile !== 'all' && recents.profiles_failed?.[sessionProfile]?.retry === true) ||
-            result.profiles_failed?.[sessionProfile]?.retry === true
+            retryProfiles.some(
+              name =>
+                (name !== 'all' && recents.profiles_failed?.[name]?.retry === true) ||
+                result.profiles_failed?.[name]?.retry === true
+            )
 
           setCorruptSessionStores(result.storage)
-          noteSessionListSource(refreshReason)
           // A damaged store already has its own notice; Retry can't repair it.
           const retryableErrors = recentsErrors?.filter(e => !result.storage?.[e.profile])
           setSessionsLoadError(
@@ -485,20 +474,10 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
             // Filter AFTER the merge: the guard must also catch survivors
             // (a stale previous slice can still hold the doomed row through
             // the keep set once the tombstone prune has cleared membership).
-            const observed = prev.map(row => {
-              const fresh = refreshed.find(item => item.id === row.id &&
-                (item.profile ?? 'default') === (row.profile ?? 'default') &&
-                (item.connection_id ?? primaryConnection) === (row.connection_id ?? primaryConnection))
-
-              return fresh ? withKanbanEvidence(row, fresh) : row
-            })
-
-            const next = dropRemovalRaced(mergeSessionPage(observed, incoming, sessionsToKeep()), removalSnapshot)
+            const next = dropRemovalRaced(mergeSessionPage(prev, incoming, sessionsToKeep()), removalSnapshot)
 
             return sameCronSignature(prev, next) ? prev : next
           })
-          // [daveey] First page from a backend that owns the ⌘B park: push the old local parks to it, once.
-          void migrateLocalParks(recents.sessions)
           // "Is there another page?" instead of an exact total: the backend
           // reports which profiles filled their window, which costs nothing on
           // top of the rows it already read (the old exact totals ran a COUNT(*)
@@ -545,19 +524,20 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
           // platform in the UI.
           const messagingErrors = result.messaging.errors ?? result.errors
 
-          const messagingRows = publishMessagingRows(
-            dropRemovalRaced(
-              dropTombstoned(
-                carryForwardFailedProfileSessions(
-                  $messagingSessions.get(),
-                  (result.messaging.sessions ?? []).filter(s => isMessagingSource(s.source)),
-                  messagingErrors
-                )
-              ),
-              removalSnapshot
+          const messagingRows = dropRemovalRaced(
+            dropTombstoned(
+              carryForwardFailedProfileSessions(
+                $messagingSessions.get(),
+                stampMessagingRowsWithListServer(
+                  (result.messaging.sessions ?? []).filter(s => isMessagingSource(s.source)), listServer
+                ),
+                messagingErrors
+              )
             ),
-            sessionProfile
+            removalSnapshot
           )
+
+          setMessagingListServer(listServer)
 
           setMessagingSessions(prev => (sameCronSignature(prev, messagingRows) ? prev : messagingRows))
           // Hit the cap → at least one platform may have more on disk than loaded.
@@ -566,24 +546,27 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
           )
         }
       } catch (error) {
-        recordSidebarFailure(owns, requestConnection, sessionProfile)
-
         if (owns() && showLoading) {
           setSessionsLoadError(true)
         }
 
         throw error
       } finally {
-        // Request identity preserves the zero-argument refresh contract across a
-        // failed activation epoch; an explicit owner predicate is stronger and
-        // must never release a newer switch's loading barrier.
-        if (showLoading && shouldPublish() && refreshSessionsRequestRef.current === requestId) {
+        // The newest refresh may inherit discovery over a populated cache, but
+        // a newer switch owns its wipe-raised barrier. Switch generation, not
+        // activation epoch, preserves release after a failed source activation;
+        // an explicit owner predicate can still revoke that right.
+        if (
+          shouldPublish() &&
+          refreshSessionsRequestRef.current === requestId &&
+          isCurrentGatewaySwitch(switchToken)
+        ) {
           setSessionsLoading(false)
         }
       }
 
       // Cron *jobs* are a distinct API (getCronJobs), not a session slice.
-      if (shouldPublish() && sidebarProfileForScope(profileScopeRef.current) === sessionProfile) {
+      if (shouldPublish() && sidebarFetchProfile(profileScopeRef.current) === sessionProfile) {
         void refreshCronJobs()
       }
     },
@@ -603,26 +586,16 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
   // paged to by hand is what it returns to.
   const unfilteredLimit = useRef<null | number>(null)
 
-  // This ref retains the user's pre-filter page size; it does not mirror an atom.
-  // eslint-disable-next-line no-restricted-syntax
-  useEffect(() => {
-    let disposed = false
+  useEffect(
+    () =>
+      $sidebarFiltersActive.subscribe(active => {
+        if (active) {
+          unfilteredLimit.current ??= $sessionsLimit.get()
 
-    const unsubscribe = $sidebarFiltersActive.subscribe(active => {
-      if (active) {
-        unfilteredLimit.current ??= $sessionsLimit.get()
-
-        if (raiseSessionsLimit(SIDEBAR_FILTERED_PAGE_SIZE)) {
-          void refreshSessions()
-        }
-      } else {
-        // Plugins replace contributions during effect cleanup/setup. Only a
-        // settled clear should shrink the page, not that synchronous gap.
-        queueMicrotask(() => {
-          if (disposed || $sidebarFiltersActive.get() || unfilteredLimit.current === null) {
-            return
+          if (raiseSessionsLimit(SIDEBAR_FILTERED_PAGE_SIZE)) {
+            void refreshSessions()
           }
-
+        } else if (unfilteredLimit.current !== null) {
           const restored = unfilteredLimit.current
           unfilteredLimit.current = null
 
@@ -630,73 +603,24 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
             $sessionsLimit.set(restored)
             void refreshSessions()
           }
-        })
-      }
-    })
+        }
+      }),
+    [refreshSessions]
+  )
 
-    return () => {
-      disposed = true
-      unsubscribe()
-    }
-  }, [refreshSessions])
-
-  // [daveey] A failed list leaves its owners stale: their rows paint as cached copies (no red/grey stripe, 0/0 kanban
-  // badge) and only a SUCCESSFUL list makes them live again. Nothing used to re-list on its own: after a Desktop
-  // restart whose first hub list failed, this Mac's rows stayed blank for 16 min, until the user switched gateways.
-  // Re-list with backoff while any owner is stale; any successful refresh (this one or another) ends it.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let attempt = 0
-
-    const clear = () => {
-      if (timer !== null) {
-        clearTimeout(timer)
-        timer = null
-      }
-    }
-
-    const schedule = (state: Record<string, boolean>) => {
-      // A probe wildcard needs a list of that gateway, not unrelated cached rows.
-      // Scoped success repairs only that profile; keep other profiles fail-closed.
-      const connection = sidebarRequestConnection()
-      const sessionProfile = sidebarProfileForScope(profileScope)
-      const wildcard = `${connection?.trim() || 'local'}/*`
-
-      const eligible = staleSessionOwners(state).some(owner =>
-        !owner.endsWith('/*') || (owner === wildcard &&
-          (sessionProfile === 'all' || !sessionOwnerIsFresh(connection, sessionProfile, state))))
-
-      if (!eligible) {
-        attempt = 0
-        clear()
-
-        return
-      }
-
-      if (timer !== null) {
-        return
-      }
-
-      const delay = STALE_LIST_RETRY_MS[Math.min(attempt, STALE_LIST_RETRY_MS.length - 1)]
-      timer = setTimeout(() => {
-        timer = null
-        attempt += 1
-        markSessionListRefreshReason('stale-owner-retry')
-        void refreshSessions()
-          .catch(() => undefined)
-          .finally(() => schedule($sessionListFreshness.get()))
-      }, delay)
-    }
-
-    const unsubscribe = $sessionListFreshness.subscribe(schedule)
-    const unsubscribeScope = $apiRequestScope.subscribe(() => schedule($sessionListFreshness.get()))
-
-    return () => {
-      unsubscribeScope()
-      unsubscribe()
-      clear()
-    }
-  }, [refreshSessions, profileScope])
+  // A Bot Mode switch moves the fetch scope while $profileScope stays put
+  // (#126732): refresh the slices for the bot now selected.
+  useEffect(
+    () =>
+      watchSidebarFetchProfile(
+        () => profileScopeRef.current,
+        () => {
+          void refreshSessions()
+          void refreshMessagingSessions()
+        }
+      ),
+    [refreshMessagingSessions, refreshSessions]
+  )
 
   return {
     loadMoreMessagingForPlatform,

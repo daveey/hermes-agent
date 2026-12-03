@@ -5,8 +5,9 @@ import { translateNow, type Translations } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { isReadFileErrorResult } from '@/lib/desktop-fs'
 import { type CommandsCatalogLike, filterDesktopCommandsCatalog } from '@/lib/desktop-slash-commands'
-import { type ErrorSurface, sessionNotOwnedSurface } from '@/lib/error-surface'
+import type { ErrorSurface } from '@/lib/error-surface'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
+import { shellCopy } from '@/lib/shell-copy'
 import type { ComposerAttachment } from '@/store/composer'
 
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
@@ -300,16 +301,18 @@ export function isSessionBusyError(error: unknown): boolean {
 
 /** A busy refusal because another writer holds the compression lock (`field: 'compression'`). */
 export function isCompressionBusyError(error: unknown): boolean {
-  const data = error instanceof JsonRpcGatewayError ? (error.data as { field?: unknown; reason?: unknown } | undefined) : null
+  const data =
+    error instanceof JsonRpcGatewayError ? (error.data as { field?: unknown; reason?: unknown } | undefined) : null
 
   return data?.reason === 'session_busy' && data.field === 'compression'
 }
 
 /** prompt.submit refused because this principal's submission id on this session is ALREADY admitted
- *  with another payload (hermes_state_runtime.ADMITTED_REQUEST_CONFLICT): the send was delivered.
+ *  with another payload (persistence.authority.vocabulary.ADMITTED_REQUEST_CONFLICT): the send was delivered.
  *  Every other `admission_conflict` (route, binding, lineage) names no such field and stays an error. */
 export function isAdmittedSubmissionConflict(error: unknown): boolean {
-  const data = error instanceof JsonRpcGatewayError ? (error.data as { field?: unknown; reason?: unknown } | undefined) : null
+  const data =
+    error instanceof JsonRpcGatewayError ? (error.data as { field?: unknown; reason?: unknown } | undefined) : null
 
   return data?.reason === 'admission_conflict' && data.field === 'request_id'
 }
@@ -339,24 +342,7 @@ export function refusalDroppedImages(error: unknown): boolean {
   )
 }
 
-/** SESSION_NOT_OWNED fields for a refusal the backend flagged `auto_take_over` (the holder is only
- *  running a turn Hermes started itself): the card takes the chat over on its own. [daveey] */
-export function autoTakeOverFields(error: unknown): { autoTakeOver?: true; refusedAt?: number } {
-  const data = error instanceof JsonRpcGatewayError ? (error.data as { auto_take_over?: unknown } | undefined) : null
-
-  return data?.auto_take_over === true ? { autoTakeOver: true, refusedAt: Date.now() } : {}
-}
-
-/** The card surface submit stamps on a SESSION_NOT_OWNED refusal: the owner its text names, plus the
- *  auto-take-over stamp when the backend flagged it. [daveey] */
-export function sessionNotOwnedErrorSurface(error: unknown, fallbackText: string): ErrorSurface {
-  return {
-    ...sessionNotOwnedSurface(error instanceof Error ? error.message : fallbackText),
-    ...autoTakeOverFields(error)
-  }
-}
-
-export function gatewayReason(error: unknown): unknown {
+function gatewayReason(error: unknown): unknown {
   return error instanceof JsonRpcGatewayError ? (error.data as { reason?: unknown } | undefined)?.reason : undefined
 }
 
@@ -366,9 +352,7 @@ export function gatewayReason(error: unknown): unknown {
 // nothing can continue (deterministic). Empty for any other error.
 export function ownershipErrorSurface(error: unknown): { errorSurface?: ErrorSurface } {
   if (isSessionNotOwnedError(error)) {
-    return {
-      errorSurface: { layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false, ...autoTakeOverFields(error) }
-    }
+    return { errorSurface: { layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false } }
   }
 
   if (gatewayReason(error) === 'session_read_only') {
@@ -402,22 +386,12 @@ export function isVoiceStoppedReceipt(result: { voice_stopped?: boolean } | unde
   return result?.voice_stopped === true
 }
 
-/** The hub answered 400 "Chat model is still loading; retry when it is ready": nothing was admitted and
- *  the condition clears on its own (a gateway restart or model warm-up), so callers wait it out. */
-export function isChatModelLoadingError(error: unknown): boolean {
-  return /chat model is still loading/i.test(error instanceof Error ? error.message : String(error))
-}
-
-export const CHAT_MODEL_LOADING_RETRY_TIMEOUT_MS = 180_000
-export const CHAT_MODEL_LOADING_RETRY_INTERVAL_MS = 2_000
-
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 // Retry a gateway call across transient "session busy" so it never reaches the
 // user — the turn settles within the deadline and the call lands.
 export async function withSessionBusyRetry<T>(call: () => Promise<T>): Promise<T> {
   const deadline = Date.now() + SESSION_BUSY_RETRY_TIMEOUT_MS
-  const loadingDeadline = Date.now() + CHAT_MODEL_LOADING_RETRY_TIMEOUT_MS
 
   for (;;) {
     try {
@@ -425,12 +399,6 @@ export async function withSessionBusyRetry<T>(call: () => Promise<T>): Promise<T
     } catch (err) {
       if (isSessionBusyError(err) && Date.now() < deadline) {
         await sleep(SESSION_BUSY_RETRY_INTERVAL_MS)
-
-        continue
-      }
-
-      if (isChatModelLoadingError(err) && Date.now() < loadingDeadline) {
-        await sleep(CHAT_MODEL_LOADING_RETRY_INTERVAL_MS)
 
         continue
       }
@@ -594,7 +562,7 @@ export async function readFileDataUrlForAttach(filePath: string): Promise<string
 // with a raw "file is too large (N bytes; limit M bytes)" string when over
 // cap. In remote mode every attachment's bytes go through that read, so a big
 // file surfaces that internal message verbatim in the failure toast. Translate
-// it into a friendly "too large to upload to the remote gateway" line, parsing
+// it into a friendly "too large to upload to the remote machine" line, parsing
 // the limit out of the message so it tracks the real cap. Non-cap errors pass
 // through unchanged.
 export function friendlyRemoteAttachError(err: unknown, label: string): Error {
@@ -607,7 +575,12 @@ export function friendlyRemoteAttachError(err: unknown, label: string): Error {
   const limitBytes = Number(message.match(/limit (\d+) bytes/)?.[1])
   const cap = Number.isFinite(limitBytes) && limitBytes > 0 ? ` (max ${Math.floor(limitBytes / (1024 * 1024))} MB)` : ''
 
-  return new Error(`${label} is too large to upload to the remote gateway${cap}.`)
+  return new Error(
+    shellCopy({
+      classic: `${label} is too large to upload to the remote gateway${cap}.`,
+      redesign: `${label} is too large to upload to the remote machine${cap}.`
+    })
+  )
 }
 
 export function renderCommandsCatalog(catalog: CommandsCatalogLike, copy: Translations['desktop']): string {
@@ -797,6 +770,12 @@ export function isVisibleUserMessage(message: ChatMessage): boolean {
  */
 export function isFailedUserTurn(messages: readonly ChatMessage[], index: number): boolean {
   const next = messages[index + 1]
+  // A free-plan refusal comes AFTER admission. The receipt (live) or SQLite
+  // row id (hydrated) proves this particular prompt exists, even when an
+  // earlier turn has identical text. Rewind that row, don't append a duplicate.
+  if (next?.errorSurface?.code === 'free_plan_limit' && messages[index].rowId !== undefined) {
+    return false
+  }
 
   return next?.role === 'assistant' && Boolean(next.error)
 }
@@ -856,13 +835,6 @@ export interface SubmitTextOptions {
    *  renders anywhere — the off-screen path for widget intents. The agent
    *  still receives the text as a normal user turn. */
   displayKind?: 'hidden'
-  /** Where the words are when this send is refused before it leaves, which
-   *  picks the notice. Default: nowhere this code knows of (a voice turn, the
-   *  quick-entry window, the pet, an external request its caller re-queues),
-   *  so the notice names no place. `restored`: the composer puts them back
-   *  into the draft when submit returns false. `kept`: they never left the
-   *  composer (a busy Enter the server queue would have taken). */
-  unsent?: 'kept' | 'restored'
   /** Per-turn client surface the gateway turns into a model-bound note. The
    *  HUD sets `hud` from its own store; a GPT-Live delegation passes
    *  `voice-live` (spoken transcript in, speakable prose out). */

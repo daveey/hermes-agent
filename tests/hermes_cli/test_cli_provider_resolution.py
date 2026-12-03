@@ -153,28 +153,6 @@ def test_provider_flag_uses_named_custom_default_model(monkeypatch):
     assert shell.requested_provider == "gmk-lan"
 
 
-@pytest.mark.parametrize("flag_provider, expected", [(None, "auto"), ("auto", "auto"), ("anthropic", "anthropic")])
-def test_class_model_flag_does_not_inherit_the_config_provider(monkeypatch, flag_provider, expected):
-    """[daveey] `hermes chat -m class:standard` on a profile whose model.provider is concrete (anthropic) froze
-    that provider under the class, and every run failed before sending: "Class selectors require provider
-    auto". The config's provider belongs to the config's concrete model; a class routes by policy, so only
-    an explicit --provider counts (and an explicit concrete one is still refused downstream, by name)."""
-    cli = _import_cli()
-    monkeypatch.setitem(cli.CLI_CONFIG, "model", {"default": "claude-opus-5-5", "provider": "anthropic"})
-    monkeypatch.setenv("HERMES_INFERENCE_PROVIDER", "anthropic")
-    shell = cli.HermesCLI(model="class:standard", provider=flag_provider, compact=True, max_turns=1)
-    assert shell.model == "class:standard"
-    assert shell.requested_provider == expected
-
-
-def test_concrete_model_flag_keeps_the_config_provider(monkeypatch):
-    """Control: a concrete -m still runs on the profile's provider."""
-    cli = _import_cli()
-    monkeypatch.setitem(cli.CLI_CONFIG, "model", {"default": "claude-opus-5-5", "provider": "anthropic"})
-    shell = cli.HermesCLI(model="claude-sonnet-5-5", compact=True, max_turns=1)
-    assert shell.requested_provider == "anthropic"
-
-
 def test_explicit_model_wins_over_provider_default_model(monkeypatch):
     """`-m` still wins when `--provider` also names a custom default_model."""
     cli = _import_cli()
@@ -898,52 +876,3 @@ def test_custom_endpoint_key_env_is_a_valid_posix_name_for_ip_endpoints():
     for identity in ("127.0.0.1_8080", "0.0.0.0", "10.0.0.7:11434", "", "-–-"):
         assert _ENV_VAR_NAME_RE.match(custom_endpoint_key_env(identity)), identity
 
-
-
-# [daveey] `--provider gemini` without `-m` used to send the config's claude-* model to Gemini (404).
-def _gemini_runtime(**kwargs):
-    return {
-        "provider": "gemini",
-        "api_mode": "chat_completions",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "api_key": "test-gemini-key",
-        "source": "env",
-    }
-
-
-def _claude_config(monkeypatch, cli, default="claude-opus-5-5"):
-    monkeypatch.setitem(cli.CLI_CONFIG, "model", {"default": default, "provider": "anthropic"})
-    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _gemini_runtime)
-
-
-def test_provider_switch_without_model_drops_foreign_vendor_model(monkeypatch):
-    cli = _import_cli()
-    _claude_config(monkeypatch, cli)
-    from hermes_cli.models import get_default_model_for_provider
-
-    shell = cli.HermesCLI(provider="gemini", compact=True, max_turns=1)
-    assert shell._ensure_runtime_credentials() is True
-
-    assert shell.provider == "gemini"
-    assert shell.model == get_default_model_for_provider("gemini") == "gemini-3.8-flash"
-
-
-def test_provider_switch_with_explicit_model_keeps_it(monkeypatch):
-    """An explicit -m is the user's call, even a foreign-vendor one."""
-    cli = _import_cli()
-    _claude_config(monkeypatch, cli)
-
-    for explicit in ("gemini-3.6-flash", "claude-opus-5-5"):
-        shell = cli.HermesCLI(provider="gemini", model=explicit, compact=True, max_turns=1)
-        assert shell._ensure_runtime_credentials() is True
-        assert shell.model == explicit
-
-
-@pytest.mark.parametrize("configured", ["gemini-3.7-flash", "models/gemini-3.7-flash", "my-private-finetune"])
-def test_provider_switch_without_model_keeps_same_vendor_or_unknown_model(monkeypatch, configured):
-    cli = _import_cli()
-    _claude_config(monkeypatch, cli, default=configured)
-
-    shell = cli.HermesCLI(provider="gemini", compact=True, max_turns=1)
-    assert shell._ensure_runtime_credentials() is True
-    assert shell.model == configured

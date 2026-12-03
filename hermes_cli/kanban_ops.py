@@ -6,9 +6,7 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
-import logging
 import os
 import sys
 import time
@@ -17,8 +15,7 @@ from pathlib import Path
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli.kanban_hub_admission_claim import print_deferred
-from hermes_cli.kanban_no_progress import held_json, print_held
+from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
 
 
@@ -60,15 +57,6 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
-def _print_zero_spawn_reasons(res) -> None:
-    """Name a full cap or a core-update drain hold so "Spawned: 0" is not misread as stuck. [daveey]"""
-    if res.at_capacity:
-        print(f"At capacity:  {res.at_capacity} (ready work waits for a running worker to finish)")
-    if hold := res.core_update_drain_hold:
-        print(f"Held: core-update drain (pid {hold.get('pid')}, {hold.get('path')}); no new claims, "
-              "running workers continue")
-
-
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Honour kanban.default_assignee, kanban.max_in_progress,
     # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
@@ -93,8 +81,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
         max_spawn = getattr(args, "max", None)
-    from hermes_cli.kanban_fairness_activation import serving
-    with serving(), kbc.connect_closing() as conn:
+    with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
             dry_run=args.dry_run,
@@ -104,13 +91,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
         )
-    from hermes_cli.kanban_spend_reviewer import wait_for_reviews
-    wait_for_reviews()  # this process exits next; its spend reviews would die mid-judge and waste an attempt
     if getattr(args, "json", False):
         _print_json({
             **{k: getattr(res, k)
                for k in ("reclaimed", "crashed", "timed_out", "stale", "auto_blocked", "promoted",
-                         "reaped_terminal_workers", "stopped_run_scopes")},
+                         "reaped_terminal_workers")},
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws} for (tid, who, ws) in res.spawned
             ],
@@ -126,24 +111,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 for (tid, reason) in res.respawn_guarded
             ],
             "rate_limited": res.rate_limited,
-            "no_progress_held": held_json(res.no_progress_held),
-            # Cards this machine cannot lease (runs_on / placement) and claims the Board deferred. [daveey]
-            "skipped_ineligible": [{"task_id": tid, "reason": reason} for (tid, reason) in res.skipped_ineligible],
-            "claim_deferred": [{"task_id": tid, "reason": reason} for (tid, reason) in res.claim_deferred],
-            "admission_deferred": res.admission_deferred,  # hub claim screen: unjudged, judged next tick
-            "shared_blocker_released": res.shared_blocker_released,
-            "shared_blocker_probed": res.shared_blocker_probed,
             "skipped_locked": res.skipped_locked,
-            "dispatch_diagnostic": res.dispatch_diagnostic,
-            "skipped_owned": res.skipped_owned,
-            "dispatch_owner": res.dispatch_owner,
-            "ownership_error": res.ownership_error,
             "memory_pressure": res.memory_pressure,
-            # A full host/board cap is the usual reason for zero spawns; without it a
-            # bare "spawned: []" reads as a stuck dispatcher. [daveey]
-            "at_capacity": res.at_capacity,
-            # A live hermes-sync core-update drain hold refused every claim this tick. [daveey]
-            "core_update_drain_hold": res.core_update_drain_hold,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -160,7 +129,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(f"  {', '.join(items)}")
     print(f"Promoted:     {res.promoted}")
     print(f"Spawned:      {len(res.spawned)}")
-    _print_zero_spawn_reasons(res)
     tag = " (dry)" if args.dry_run else ""
     for tid, who, ws in res.spawned:
         print(f"  - {tid}  ->  {who}  @ {ws or '-'}{tag}")
@@ -180,25 +148,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")
-    print_held(res.no_progress_held)
-    for tid, reason in res.skipped_ineligible:
-        print(f"Skipped (this machine cannot lease it: {reason}): {tid}")
-    for tid, reason in res.claim_deferred:
-        print(f"Claim deferred by the Board ({reason}): {tid}")
-    print_deferred(res.admission_deferred)
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
-    if res.shared_blocker_released:
-        print(f"Released (shared blocker cleared): {', '.join(res.shared_blocker_released)}")
-    if res.shared_blocker_probed:
-        print(f"Released (probe for an idle shared blocker): {', '.join(res.shared_blocker_probed)}")
     if res.skipped_locked:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
-        from hermes_cli.kanban_dispatch_verdict import print_historical
-        print_historical(res.dispatch_diagnostic)
-    if res.skipped_owned:
-        print(f"Skipped: dispatch owner {res.dispatch_owner or '(unknown)'}; "
-              f"{res.ownership_error or 'dispatcher identity does not match'}")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
     return 0
@@ -250,8 +203,6 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     # the per-task breaker auto-blocks quietly, so the operator needs a signal.
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     health_state = {"bad_ticks": 0, "last_warn_at": 0}
-    from hermes_cli.kanban_dispatch_expected_holds import ExpectedHoldMonitor
-    hold_monitor = ExpectedHoldMonitor()
 
     def _ready_queue_nonempty() -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
@@ -264,11 +215,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     def _on_tick(res):
         ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
-        # A full cap, or every ready card waiting on a known clock (quota reset, cooldown), is idle, not stuck [daveey]
-        expected = hold_monitor.observe([("default", res)], time.time(),
-            lambda level, message: print(f"[{_fmt_ts(int(time.time()))}] {logging.getLevelName(level)} {message}",
-                                         file=sys.stderr, flush=True))
-        if ready_pending and not res.spawned and not res.at_capacity and not kbd.all_clock_held([res]) and not expected:
+        if ready_pending and not res.spawned:
             health_state["bad_ticks"] += 1
         else:
             health_state["bad_ticks"] = 0
@@ -276,9 +223,14 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         if health_state["bad_ticks"] >= HEALTH_WINDOW:
             now = int(time.time())
             if now - health_state["last_warn_at"] >= 300:
+                held = kbd.describe_suppression([res])
+                held = f" Last tick held back: {held}." if held else ""
                 print(
-                    f"[{_fmt_ts(now)}] WARN {kbd.stuck_warning(health_state['bad_ticks'], [res])}"
-                    " See `hermes kanban list --status blocked` for recent spawn_failed tasks.",
+                    f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for "
+                    f"{health_state['bad_ticks']} consecutive ticks but 0 workers spawned "
+                    f"successfully.{held} Check profile health (venv, PATH, credentials) and `hermes "
+                    f"kanban list --status ready` / `hermes kanban list --status blocked` for "
+                    f"recent spawn_failed tasks.",
                     file=sys.stderr, flush=True,
                 )
                 health_state["last_warn_at"] = now
@@ -350,62 +302,46 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
-_KEEP_PREFIX = "Scratch preserved: "
-
-
-class _KeepLines(logging.Handler):
-    """Print each ``Scratch preserved: `` record on stdout as one bare line (no logger prefix)."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            message = record.getMessage()
-            if message.startswith(_KEEP_PREFIX):
-                # One record is one line: a path may hold a line break, and a wrapper relays by line.
-                print("?".join(message.splitlines()))
-        except Exception:  # health: allow BLE001 -- logging.Handler contract: emit never raises into the caller
-            self.handleError(record)
-
-
-@contextlib.contextmanager
-def _keep_lines_on_stdout():
-    """While open, every kept scratch tree's reason is also a stdout line. [daveey]
-
-    Subcommands log to files only, so a caller that captures this command's output (the Mac and
-    worker GC wrappers) never saw why a tree was kept, and agent.log rotates within a day. File
-    logging is untouched: this only adds a handler on ``hermes_cli`` for the workspace pass.
-    """
-    handler = _KeepLines()
-    package = logging.getLogger("hermes_cli")
-    package.addHandler(handler)
-    try:
-        yield
-    finally:
-        package.removeHandler(handler)
-
-
 def _cmd_gc(args: argparse.Namespace) -> int:
-    """Retry terminal workspace cleanup and remove old events and worker logs."""
+    """Remove archived tasks' scratch workspaces, old events, and old worker logs."""
+    import shutil
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
     if event_days < 0 or log_days < 0:
         return _err("kanban gc: retention days must be >= 0 (0 disables that sweep)", 2)
-    from hermes_cli.kanban_worktree_gc import gc_task_scratch, gc_task_worktrees, retention_days
-    wt_days = getattr(args, "worktree_retention_days", None)
-    wt_days = retention_days() if wt_days is None else wt_days
-    if wt_days < 0:
-        return _err("kanban gc: worktree retention days must be >= 0", 2)
-    from hermes_cli.kanban_scratch_backoff import DEFAULT_BUDGET_S, Budget
-    budget_s = getattr(args, "scratch_budget_seconds", None)
-    # One budget for the whole workspace pass: the wrapper's kill covers it all.
-    budget = Budget(DEFAULT_BUDGET_S if budget_s is None else budget_s)
-    with _keep_lines_on_stdout():
-        with kbc.connect_closing() as conn:
-            removed_ws = gc_task_worktrees(conn, older_than_days=wt_days)
-        with kbc.connect_closing() as conn:
-            removed_ws += gc_task_scratch(conn, older_than_days=wt_days, budget=budget)
-        # After the scratch pass: archives it just made are young, so only older ones can go.
-        from hermes_cli.kanban_scratch_archive_retention import prune_scratch_archives
-        removed_archives = prune_scratch_archives()
+    scratch_root = kb.workspaces_root()
+    removed_ws = 0
+    with kbc.connect_closing() as conn:
+        rows = conn.execute(
+            "SELECT id, workspace_kind, workspace_path, branch_name FROM tasks "
+            "WHERE status = 'archived'"
+        ).fetchall()
+        for row in rows:
+            if row["workspace_kind"] == "worktree":
+                # Backstop for worktrees that escaped the completion/archive hook.
+                # Same safety predicate: only clean, fully-pushed worktrees go.
+                wt_path = row["workspace_path"]
+                if wt_path and Path(wt_path).is_dir():
+                    if kbw._defer_shared_worktree_cleanup(conn, row["id"], wt_path):
+                        continue
+                    kbw._cleanup_worktree_workspace(row["id"], wt_path, row["branch_name"])
+                    if not Path(wt_path).is_dir():
+                        removed_ws += 1
+                continue
+            if row["workspace_kind"] != "scratch":
+                continue
+            path = Path(row["workspace_path"] or (scratch_root / row["id"]))
+            # Same containment predicate as completion cleanup (#28818): strictly below a
+            # managed root, never the root itself (which holds every task's scratch dir).
+            # Cheap existence/symlink check first: most rows were already cleaned at
+            # completion, and rmtree refuses a symlink (so it must not be counted).
+            if not path.is_dir() or path.is_symlink() or not kbw._is_managed_scratch_path(path):
+                continue
+            if kbw._defer_shared_workspace_cleanup(conn, row["id"], path):
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            if not path.exists():
+                removed_ws += 1
 
     removed_events = 0
     if event_days:
@@ -413,8 +349,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             removed_events = kb.gc_events(conn, older_than_seconds=event_days * 24 * 3600)
     removed_logs = kb.gc_worker_logs(older_than_seconds=log_days * 24 * 3600) if log_days else 0
     print(f"GC complete: {removed_ws} workspace(s), "
-          f"{removed_events} event row(s), {removed_logs} log file(s), "
-          f"{removed_archives} scratch archive(s) removed")
+          f"{removed_events} event row(s), {removed_logs} log file(s) removed")
     return 0
 
 
@@ -467,32 +402,9 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     if report.backup_path:
         err(f"  corrupt copy quarantined at: {report.backup_path}")
     err(
-        "  Not index-only: rebuild it in place with `hermes kanban recover` (salvages every readable row, "
-        "fills from the newest healthy backup, writes a loss report). Never `mv` a rebuilt copy over the "
-        "live kanban.db while any process has it open."
+        "  Recover manually (copy kanban.db aside FIRST, then run "
+        "`sqlite3 <copy> \".recover\"` into a fresh file — never against "
+        "the live path, a WAL-reset-vulnerable sqlite3 CLI can corrupt it "
+        "further) or move the file aside to start a new board."
     )
     return 1
-
-
-def _cmd_recover(args: argparse.Namespace) -> int:
-    """Rebuild a board with table b-tree damage in place (``hermes_cli.kanban_db_recover``), in a
-    fresh process so this CLI's own state can't strand anything. Exit 0 = recovered / healthy /
-    dry run, 1 otherwise (busy, failed)."""
-    from hermes_cli import kanban_db_recover as rec
-    path = kb.kanban_db_path()
-    extra = (["--dry-run"] if args.dry_run else []) + (["--no-fill"] if args.no_fill else [])
-    result = rec.spawn_recovery(path, wait=True, extra_args=extra)
-    if result is None:  # pragma: no cover - wait=True always returns a result
-        return _err("kanban recover: no result from the recovery process")
-    if getattr(args, "json", False):
-        _print_json(result, ascii=True)
-    else:
-        print(f"{result.get('db_path')}: {result.get('status')} {result.get('reason') or ''}".rstrip())
-        for name, loss in sorted((result.get("tables") or {}).items()):
-            if loss.get("known_lost") or loss.get("possibly_lost") or loss.get("filled_from_backup"):
-                print(f"  {name}: {loss.get('recovered')} read, {loss.get('filled_from_backup')} filled, "
-                      f"{loss.get('known_lost')} known lost ({loss.get('possibly_lost')} possibly)")
-        for key in ("report_path", "snapshot_path", "fill_source", "card_id", "sync"):
-            if result.get(key):
-                print(f"  {key}: {result[key]}")
-    return 0 if result.get("status") in ("recovered", "healthy", "dry_run") else 1

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import dataclasses
 
-from .exit_job_receipts import USER_STOP_AT_EXIT
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
@@ -38,7 +37,7 @@ def _is_bot_mode_session(session: dict) -> bool:
     title lands after turn 1 and ``pending_title`` is cleared once it does), then the
     live title from the session store.
     """
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
     hint = str(getattr(session.get("agent"), "_session_title_hint", "") or "").strip()
     if hint:  # any explicit hint decides; only an empty one costs a session-store read
         return hint == BOT_CHAT_TITLE
@@ -116,20 +115,6 @@ def _plan_goal_compression_recovery(
         "Run /compress, then /goal resume to continue.")
 
 
-def _retain_unadmitted_submit_row(history: list, staged: Any) -> bool:
-    """Keep the accepted row address for takeover's existing reload/rewind path.
-
-    No new send or queue: the row already exists in SQLite. Losing it from warm history
-    makes a retry append a second user turn instead of rewinding this exact send.
-    """
-    if not isinstance(staged, dict) or _message_row_id(staged) is None:
-        return False
-    if any(_message_row_id(message) == _message_row_id(staged) for message in history):
-        return False
-    history.append(staged)
-    return True
-
-
 def _admit_prompt_turn(
     sid: str, session: dict, text: Any, image_paths: list[str] | None,
     queued_prompt_generation: int | None, display_kind: str | None,
@@ -137,67 +122,20 @@ def _admit_prompt_turn(
     """Ownership + liveness gate every turn source must cross; ``(images, agent)`` or None.
     Synthesized turns (auto-continue, wake-ups) call ``_run_prompt_submit`` directly — the
     bypass that once let a second backend run a duplicate turn."""
-    from tui_gateway.gateway_background_holder import automatic_owner_wait
-    from tui_gateway.turn_admission import live_turn_holds, mark_live_turn, note_refusal, owns
-    note_refusal(spared_live_turn=False)
-    with session["history_lock"]:
-        if not owns(session):
-            return None
     held_lease = session.get("active_session_lease")
     # When the session already holds its lease this is a cheap dict check. See #94778.
-    # [daveey] A chat handed over to another gateway (hermes sessions move) is fenced here, before the slot claim.
-    if not session.get("_closing") and (ownership_refusal := (
-            _session_moved_refusal(session) or _ensure_active_session_slot(sid, session))) is not None:
+    if not session.get("_closing") and (ownership_refusal := _ensure_active_session_slot(sid, session)) is not None:
         logger.info(
             "Refusing turn for session %s at _run_prompt_submit: %s",
             session.get("session_key") or sid,
             getattr(ownership_refusal, "reason", None) or "refused")
         with session["history_lock"]:
-            if not owns(session):
-                return None
-            # [daveey] A submit refused while an admitted turn runs on this record owns none of that turn's
-            # state: its running, admission ref, in-flight turn and marker stay the live turn's (2026-11-20).
-            # Defensive: every current caller claims ``running`` first (turn_admission.LIVE_TURN).
-            spared = live_turn_holds(session)
-            if not spared:
-                session["running"] = False
-                staged = session.pop("_submit_user_row", None)
-                if _retain_unadmitted_submit_row(session["history"], staged):
-                    session["history_version"] = int(session.get("history_version", 0)) + 1
-        reason = getattr(ownership_refusal, "reason", None) or "SESSION_COORDINATION_UNAVAILABLE"
-        # [daveey] Read by the notification poller (_notif_after_submit): a synthesized turn refused for
-        # ownership backs off instead of re-running every poll (139 refusal cards in 110 s, 2026-10-28).
-        session["_turn_owner_refusal"] = reason
-        session["_turn_owner_refusal_ledger_status"] = getattr(ownership_refusal, "ledger_status", None)
-        note_refusal(spared_live_turn=spared)
-        if spared:
-            logger.info("Refused submit for session %s left the live turn's state alone",
-                        session.get("session_key") or sid)
-        elif (wait_reason := automatic_owner_wait(session, ownership_refusal, foreign_owner=_foreign_turn_owner)):
-            logger.info("automatic turn for %s deferred: %s", session.get("session_key") or sid, wait_reason)
-        elif _transient_ownership_refusal(ownership_refusal):
-            logger.info("turn for %s deferred: ownership coordination pending (%s, pid=%s)",
-                        session.get("session_key") or sid, ownership_refusal.ownership_cause,
-                        getattr(ownership_refusal, "holder_pid", 0))
-            if not session.get("_synthesized_turn"):
-                with session["history_lock"]:
-                    _clear_inflight_turn(session)
-                _emit("message.complete", sid, {
-                    "text": "Hermes is updating or checking this chat's owner. This message has not run; please send it again when the update finishes.",
-                    "status": "complete", "usage": {}})
-        elif report_ownership_refusal:
-            # [daveey] retire_marker=False: this submit wrote no marker; the one on disk is a live turn's.
-            _emit_terminal_turn_error(
-                sid, session, ownership_refusal,
-                error_surface={"layer": "gateway", "code": reason, "retryable": False}, retire_marker=False)
+            session["running"] = False
+            session.pop("_submit_user_row", None)  # no turn runs: the submit-time row stays as the send
+        if report_ownership_refusal:
+            _emit("error", sid, {"message": str(ownership_refusal)})
         return None
     with session["history_lock"]:
-        if not owns(session):
-            return None
-        # This process owns the chat again: any notification refusal backoff is over. [daveey]
-        for key in ("_turn_owner_refusal", "_turn_owner_refusal_ledger_status",
-                    "_notif_owner_refused_until", "_notif_owner_refusal_delay"):
-            session.pop(key, None)
         if session.get("_closing") or (
             queued_prompt_generation is not None
             and int(session.get("_queued_prompt_generation", 0)) != queued_prompt_generation):
@@ -208,12 +146,6 @@ def _admit_prompt_turn(
                 # admission claimed after that finalize has no other code path that releases it; one
                 # the session already held stays for close's own handoff (_settle_isolated_turn_before_close).
                 _release_active_session_slot(session)
-            return None
-        if not admit_synthesized_turn(session):
-            # [daveey] A backend exit fenced automatic turns after this one's claim: its notice is journaled
-            # for the next backend (exit_job_receipts), so it must not also run here. Delivery itself is
-            # committed only at the start below (start_synthesized_turn).
-            session["running"] = False
             return None
         images = list(session.get("attached_images", []) if image_paths is None else image_paths)
         if image_paths is None:
@@ -228,7 +160,6 @@ def _admit_prompt_turn(
         if agent is None:
             session["running"] = False
         else:
-            mark_live_turn(session)
             with contextlib.suppress(Exception):
                 agent.clear_interrupt()
     if agent is None:
@@ -239,46 +170,11 @@ def _admit_prompt_turn(
         # thread with ``running`` still True — the prompt vanished and the session stayed "busy" (#111531).
         reason = session.get("agent_error") or AGENT_MISSING_FOR_TURN
         logger.info("Refusing turn for session %s: no agent attached (%s)", session.get("session_key") or sid, reason)
-        # [daveey] retire_marker=False: refused before its body ran, this turn wrote no marker; one on disk is
-        # another turn's (a sibling record's live turn, or a marker a resume will continue).
         _emit_terminal_turn_error(
             sid, session, reason,
-            error_surface={"layer": "runtime", "code": "agent_init_failed", "retryable": True}, retire_marker=False)
+            error_surface={"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         return None
     return images, agent
-
-
-def _carry_paused_marker(session: dict, home, marker_key: str) -> bool:
-    """[daveey] A synthesized turn (process completion, kanban notice, wake-up) landing on a turn paused for
-    a core update runs without a marker of its own: writing one would overwrite the paused request and its
-    retirement would drop it, so the paused turn never continued. Only a typed message retires the pause."""
-    from tui_gateway.turn_marker import read_turn_marker
-    from tui_gateway.update_pause import PAUSE_REASON
-    marker = read_turn_marker(home, marker_key) if marker_key else None
-    if not marker or marker.get("reason") != PAUSE_REASON:
-        return False
-    with session["history_lock"]:
-        session["_paused_marker_carried"] = marker_key
-    logger.info("core-update pause: synthesized turn on %s keeps the paused turn's marker", marker_key)
-    return True
-
-
-def _rearm_carried_pause_watcher(sid: str, session: dict, st) -> None:
-    """[daveey] A synthesized turn that ran over a core-update-paused marker re-arms the in-place watcher however
-    it ended (complete, raised, refused at prepare): otherwise, on a backend that already restarted, nothing
-    continues the paused turn. ``_paused_marker_carried`` stays set until the next turn records its own marker,
-    so later retire paths (the backstop above, an idle Stop) keep the paused request too."""
-    if st.marker_key:  # this turn wrote a marker of its own, so it did not carry the pause
-        return
-    with session["history_lock"]:
-        carried = str(session.get("_paused_marker_carried") or "")
-    if not carried:
-        return
-    try:
-        from tui_gateway import update_pause
-        update_pause.start_in_place_watcher(sid, session, carried)
-    except Exception:  # health: allow BLE001 -- a failed re-arm must not mask the turn's own outcome; logged
-        logger.exception("core-update pause: could not re-arm the watcher for %s", carried)
 
 
 def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
@@ -287,66 +183,21 @@ def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
     can rotate session_key mid-turn).  A surviving marker means the process died mid-turn.
     The key is published before the disk write so an interrupt racing startup can retire
     it; the post-write cancel check closes the inverse race (Stop landed first, no file)."""
-    session["_first_request_prompt_secured"] = False
     marker_home = _session_home(session)
     marker_key = str(session.get("session_key") or "")
     marker_attempt = int(session.pop("_auto_continue_attempt", 0) or 0)
-    marker_pauses = int(session.pop("_auto_continue_pauses", 0) or 0)
-    retry_not_before = session.pop("_auto_continue_provider_retry_not_before", None)  # a continuation's wait only
-    killed_jobs = session.pop("_auto_continue_killed_jobs", None)
     marker_text = session.pop("_auto_continue_prompt", None) or text
-    session.pop("_refused_turn_marker_key", None)
-    session.pop("_turn_concluding_marker_key", None)  # [daveey] a new turn: its marker is live again
-    refused_prompt = session.pop("_refused_turn_prompt", None)
-    session.pop("_refused_turn_earlier", None)
-    if refused_prompt and not marker_attempt:  # a new message overtook the replay: if it is refused too, it carries it
-        session["_refused_turn_earlier"] = refused_prompt
-    session.pop("_paused_marker_carried", None)
-    synthesized = session.pop("_synthesized_turn", False)
-    until_tool = bool(session.pop("_marker_until_tool", False))
-    # [daveey] A core-update pause kept the previous turn's marker; this turn owns (and retires) its own.
-    session.pop("_update_pause_marker_key", None)
-    # A carried turn that raised before pause_stands left this in-memory flag. Its on-disk carried_turn_paused stamp
-    # is kept on purpose: the hook paid the pause and the notification turn then raised, so it did not finish and
-    # the continuation should name it (CARRIED_TURN_NOTE). Only a turn that ran on (job stop failed) or that the user
-    # stopped takes the stamp back (update_pause.boundary_pause_hook / pause_stands).
-    session.pop("_carried_pause_stamped", None)
-    if not synthesized:  # the continuation (or a typed message) started: automatic turns may run again
-        session.pop("_update_pause_due_until", None)
-    if synthesized and not marker_attempt and _carry_paused_marker(session, marker_home, marker_key):
-        return ""
     if isinstance(marker_text, str) and marker_text.strip():
         with session["history_lock"]:
             session["_active_turn_marker_key"] = marker_key
-            # [daveey] _on_tool_start switches an at-most-once turn's marker off before its first tool runs.
-            session["_until_tool_marker_key"] = marker_key if until_tool and auto_continue else ""
-            from tui_gateway.session_notifications import COMPLETION_UNSECURED
-            carried = list(session.get(COMPLETION_UNSECURED) or ())
-        recorded = record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt,
-                          carried_job_ids=carried,
+        record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt,
                           auto_continue=auto_continue,
-                          **({"until_tool": True} if until_tool and auto_continue else {}),
-                          **({"killed_jobs": killed_jobs} if killed_jobs else {}),
-                          **({"pauses": marker_pauses} if marker_pauses else {}),
-                          **({"provider_retry_not_before": retry_not_before} if retry_not_before else {}),
                           **({"notification_category": "diagnostic"}
                              if notification_category == "diagnostic" else {}))
         with session["history_lock"]:
-            # [daveey] The backend exit's own interrupt is not a Stop: like _retire_turn_marker, keep the marker
-            # it raced (only a user Stop before the exit drops it). That marker's prompt now carries any notice
-            # this turn was started with, so the exit journal stops reporting those separately.
-            exit_keeps = session.get("_exit_keeps_turn_marker") and not session.get(USER_STOP_AT_EXIT)
-            marker_cancelled = bool(session.get("_turn_cancel_requested")) and not exit_keeps
-            session["_first_request_prompt_secured"] = bool(recorded and not marker_cancelled)
-            if recorded:  # only verified persistence secures the carried notices; a failed write keeps custody
-                unsecured = session.get(COMPLETION_UNSECURED) or {}
-                for pid in carried:
-                    unsecured.pop(pid, None)
-                if not unsecured:
-                    session.pop(COMPLETION_UNSECURED, None)
+            marker_cancelled = bool(session.get("_turn_cancel_requested"))
         if marker_cancelled:
-            from tui_gateway.turn_marker import retire_cancelled_turn_marker
-            retire_cancelled_turn_marker(marker_home, marker_key)
+            clear_turn_marker(marker_home, marker_key)
     return marker_key
 
 
@@ -404,7 +255,7 @@ def _start_turn_voice() -> tuple[Any, bool]:
     if _voice_cfg_dict().get("barge_in", True):
         _arm_full_duplex_listener()
     try:
-        from tools.voice_mode import is_audio_output_active, start_thinking_sound
+        from speech.voice.mode import is_audio_output_active, start_thinking_sound
 
         def _thinking_should_play() -> bool:
             if is_audio_output_active():
@@ -463,38 +314,6 @@ def _result_status(result: dict) -> str:
     return (
         "interrupted" if result.get("interrupted")
         else "error" if result.get("error") else "complete")
-
-
-# [daveey] System interrupts that must reach the user as a visible, retryable failure rather than a
-# silent "cancelled" turn: issuer slug (agent.interrupt_control.interrupt_issuer) -> failure_reason.
-_SURFACED_SYSTEM_INTERRUPTS = {"session_turn_lease_lost": "session_turn_lease_lost"}
-
-
-def _surface_system_interrupt(result: Any) -> None:
-    """Turn a lease-lost interrupt, or a forced core update's stop (``update_pause.FORCED_STOP_REASON``), into a
-    failed result, in place. Desktop renders an
-    ``interrupted`` turn with no text as nothing at all, so the user saw the agent simply stop. As a
-    failure, the turn gets the error card in the transcript, a retained inflight snapshot for
-    resume, and the row's error state. Text already produced is kept as a partial."""
-    if not isinstance(result, dict) or not result.get("interrupted") or result.get("error"):
-        return
-    from tui_gateway.update_pause import FORCED_STOP_MESSAGE, FORCED_STOP_REASON
-    if result.get("paused_for_update") == FORCED_STOP_REASON:
-        # [daveey] A forced core update ended a turn that does not continue: it must not look like nothing.
-        reason, message = FORCED_STOP_REASON, FORCED_STOP_MESSAGE
-    else:
-        reason = _SURFACED_SYSTEM_INTERRUPTS.get(str(result.get("interrupt_issuer") or ""))
-        message = str(result.get("interrupt_message") or "Session turn lease lost.")
-    if reason is None:
-        return
-    result["interrupted"] = False
-    result["failed"] = True
-    result["error"] = message
-    result["failure_reason"] = reason
-    result["failure_retryable"] = True
-    final_text = result.get("final_response")
-    if isinstance(final_text, str) and final_text.strip():
-        result["partial"] = True
 
 
 def _turn_outcome(result: Any, error_surface: dict | None = None) -> tuple[Any, str, str | None]:
@@ -582,8 +401,8 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
     if _pending := session.get("pending_title"):
         _session_key = session.get("session_key") or sid
         try:
-            with _session_db(session) as _pdb:
-                if _pdb and _pdb.set_session_title(_session_key, _pending):
+            with _session_db(session) as _pdb, _persistence_for(_pdb) as persistence:
+                if persistence is not None and persistence.sessions.set_title(_session_key, _pending):
                     session["pending_title"] = None
         except ValueError as exc:
             # Invalid/duplicate title — non-retryable, drop it; auto-title takes over.
@@ -605,14 +424,6 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
 
 def _dispatch_followup_turn(rid, sid: str, session: dict, prompt: Any, what: str, *,
                             on_done=None, on_error=None) -> None:
-    # This is an explicitly claimed NEW continuation, unlike an old build waiter
-    # entering _run_prompt_submit. Adopt its generation before nested dispatch.
-    from tui_gateway.turn_admission import stage
-    with stage(session):
-        _dispatch_claimed_followup(rid, sid, session, prompt, what, on_done=on_done, on_error=on_error)
-
-
-def _dispatch_claimed_followup(rid, sid, session, prompt, what, *, on_done=None, on_error=None):
     """Chain one follow-up turn (caller set ``running``); on failure run ``on_error``, log,
     release ``running`` while it is still the caller's claim (``_notif_release_claim``)."""
     claim = session.get("_notif_turn_claim")
@@ -624,25 +435,8 @@ def _dispatch_claimed_followup(rid, sid, session, prompt, what, *, on_done=None,
     except Exception as exc:
         if on_error is not None:
             on_error()
-        logger.exception("Follow-up turn dispatch failed: %s", what)
         _hook_failure(what, exc)
         _notif_release_claim(session, claim)
-
-
-def _goal_waits_for_paused_turn(session: dict) -> bool:
-    """[daveey] A /goal continuation must not run ahead of a turn paused for a core update. It claims the session
-    directly (not through ``_notif_claim_turn``) and is a real turn, so it would record its own marker over the
-    paused one and retire it: the paused request was replaced, not continued. Skip the tick instead; the paused
-    turn's continuation (or the user's next message) ends with its own goal evaluation."""
-    with session["history_lock"]:
-        pending = bool(session.get("_paused_marker_carried") or session.get("_update_pause_marker_key"))
-    if not pending:
-        from tui_gateway.update_pause import continuation_due
-        pending = continuation_due(session)
-    if pending:
-        logger.info("core-update pause: goal continuation for %s waits for the paused turn",
-                    session.get("session_key") or "")
-    return pending
 
 
 def _run_post_turn_followups(
@@ -657,8 +451,6 @@ def _run_post_turn_followups(
             _enqueue_prompt(session, steer, session.get("transport"))
     if _drain_queued_prompt(rid, sid, session):
         return
-    if goal_followup and _goal_waits_for_paused_turn(session):
-        goal_followup = None  # the paused turn's own end runs the goal judge again
     if goal_followup:
         with _session_turn_admission(session) as admitted:
             if not admitted or session.get("running"):
@@ -672,11 +464,11 @@ def _run_post_turn_followups(
     # and compression-chain aware (same fail-closed gate as the poller): session B must
     # not consume session A's event.  Unclaimable events are requeued for the poller.
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         # _release_turn_scopes / _post_turn_housekeeping have released the worker's runtime scopes. Queue ownership,
         # notification policy and nested dispatch still belong to this session.
-        from tools.process_registry_awaiting import drained_for
-        from tools.process_registry_notifications import format_process_notification, should_surface_notification
+        from agent.completion_notices.awaiting import drained_for
+        from agent.completion_notices.rendering import format_process_notification, should_surface_notification
         key = session.get("session_key", "")
         owns = lambda e: process_registry._owns_event(
             e, key, lambda evt: _session_owns_notification_event(sid, session, evt), e.get("type") == "async_delegation")
@@ -716,32 +508,7 @@ class _TurnRun:
     error_detail: str = ""
     prompt_text: str = ""
     marker_key: str = ""
-    # [daveey] The marker this turn recorded, read back at once: its identity is the only marker evidence the
-    # turn-end outcome refresh may discount (tui_gateway/turn_outcome.concluding_turn_identity).
-    own_marker: Any = None
-    provider_retry_not_before: float | None = None  # selected kickoff epoch survives own-marker read failure
-    display_kind: Any = None
     receipt_attempted: bool = False
-    # [daveey] An automation turn (kanban_notice, process_complete): its display metadata and the one replay plan
-    # its failure made (tui_gateway/automation_replay.py; the boundary row says the same thing).
-    display_metadata: Any = None
-    automation_text: str = ""
-    automation_plan: Any = None
-    # [daveey] Producer text (a trusted completion: terminal output etc.) is data, never @-reference syntax.
-    literal_text: bool = False
-
-
-def _history_row_ids(history: list) -> set:
-    """Durable row ids the in-memory history stands for: each message's own id plus the ids a merge carrier
-    absorbed (``_absorbed_row_ids``, kept by ``_merge_consecutive_users`` and the other repair passes)."""
-    held: set = set()
-    for m in history:
-        if not isinstance(m, dict):
-            continue
-        if (rid := _message_row_id(m)) is not None:
-            held.add(rid)
-        held.update(r for r in (m.get("_absorbed_row_ids") or ()) if isinstance(r, int) and not isinstance(r, bool))
-    return held
 
 
 def _adopt_out_of_band_turns(session: dict) -> None:
@@ -758,11 +525,8 @@ def _adopt_out_of_band_turns(session: dict) -> None:
     boundary cannot key on anything and the store-ahead fallback takes over (#81951)."""
     with session["history_lock"]:
         history, version = list(session.get("history") or ()), int(session.get("history_version", 0))
-    # A merge carrier (a cold resume repairs user;user runs into their FIRST row) holds the rows it absorbed
-    # too: they count as seen, or a newer absorbed row is "foreign", gets appended again and the turn's repair
-    # welds it into the carrier a second time (n1+n2+n2+local, t_01a1895bbfae2d67).
-    held = _history_row_ids(history)
-    seen = max(held, default=None)
+    seen = max((rid for m in history if isinstance(m, dict) and (rid := _message_row_id(m)) is not None),
+               default=None)
     ceiling = _message_row_id(session.get("_submit_user_row") or {})
 
     def _below_ceiling(rid) -> bool:
@@ -772,21 +536,23 @@ def _adopt_out_of_band_turns(session: dict) -> None:
         return
 
     def _foreign(rid) -> bool:
-        return _below_ceiling(rid) and rid > seen and rid not in held
+        return _below_ceiling(rid) and rid > seen
     # Keyset probe first: the common turn has nothing to adopt and must not pay a full transcript decode.
     # Address the live session, not session_key: a rotation moves the tip mid-session, so the parent
     # holds none of the foreign rows (Telegram reply, cron) this function exists to adopt and the model
     # silently never sees them (#123545).
-    with _session_db(session) as db:
+    from persistence.conversation.messages import TranscriptRead
+    with _session_db(session) as db, _persistence_for(db) as persistence:
         try:
-            newer = db.get_messages(_submit_row_target_key(session), after_id=seen) if db is not None else []
+            newer = persistence.messages.read_transcript(
+                _submit_row_target_key(session), TranscriptRead(after_id=seen)) if persistence is not None else ()
         except Exception:
             logger.debug("out-of-band history probe failed; turn runs on the in-memory history", exc_info=True)
             return
-    newer = [row for row in newer if _foreign(row.get("id"))]
+    newer = [row for row in newer if _foreign(row.id)]
     if not newer:
         return
-    rewritten = any(row.get("_compressed_summary") for row in newer)
+    rewritten = any(row.compressed_summary for row in newer)
     rows = _load_durable_truncation_history(session, repair_alternation=rewritten) or []
     keep = _below_ceiling if rewritten else _foreign
     tail = canonicalize_replay_history([m for m in rows if keep(_message_row_id(m))])
@@ -857,8 +623,8 @@ def _install_has_prior_sessions(session: dict) -> bool:
     its first-ever message holds exactly one row.
     """
     try:
-        with _session_db(session) as db:
-            return db is not None and db.session_count_ge(2)
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            return persistence is not None and persistence.sessions.count_at_least(2)
     except Exception:
         logger.debug("session count probe failed for first-contact check", exc_info=True)
         return False
@@ -915,7 +681,7 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     fail-closed refusal scope).  The config-model sync is skipped under a /model --once
     override (not pinned as model_override, the sync would clobber it); a model picked
     mid-turn is applied first so the explicit pick wins over a config change."""
-    from tools.approval_context import set_current_session_key
+    from approval.context import set_current_session_key
     scopes = st.scopes
     scopes.approval = set_current_session_key(session["session_key"])
     scopes.session_tokens = _set_session_context(session["session_key"], ui_session_id=sid)
@@ -955,7 +721,7 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     cols = session.get("cols", 80)
     streamer = make_stream_renderer(cols)
     prompt = text
-    if isinstance(prompt, str) and "@" in prompt and not st.literal_text:
+    if isinstance(prompt, str) and "@" in prompt:
         from agent.context_references import preprocess_context_references
         from agent.model_metadata import get_model_context_length
         ctx_len = get_model_context_length(
@@ -978,7 +744,7 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
         st.tts_queue, st.thinking_started = _start_turn_voice()
     # Per-turn API-message notes: barge mid-speech, reactions, HUD surface (per-turn state
     # that must not touch the byte-stable system prompt).
-    from tools.tts_streaming import SPEECH_INTERRUPTED_NOTE, take_speech_interrupted
+    from speech.synthesis.streaming import SPEECH_INTERRUPTED_NOTE, take_speech_interrupted
     if take_speech_interrupted():
         run_message = _prepend_note(run_message, SPEECH_INTERRUPTED_NOTE)
     run_message = _prepend_note(run_message, _pending_reaction_notes(session))
@@ -1010,17 +776,10 @@ def _invoke_agent(
                 return
         _emit_delta(delta)
 
-    from hermes_cli.web_turn_stages import current
-    trace = current()  # Capture this turn, including callbacks on provider-owned threads.
-
     def _emit_delta(delta):
         with session["history_lock"]:
             _append_inflight_delta(session, delta)
         payload = {"text": delta}
-        if trace is not None:
-            payload["latency_trace"] = trace.wire()
-            if isinstance(delta, str) and delta.strip():
-                trace.mark("first_token")
         if streamer and (r := streamer.feed(delta)) is not None:
             payload["rendered"] = r
         if st.tts_queue is not None and isinstance(delta, str):
@@ -1059,68 +818,20 @@ def _invoke_agent(
         prelude = onboarding_prelude(agent, st.history)
         if prelude is not None:
             run_kwargs["prelude"] = prelude
-    submitted_row = session.get("_submit_user_row")
     _adopt_submit_user_row(session, agent, run_kwargs["persist_user_message"], text)
-    # Only this invocation's adopted row is eligible; a prior turn's pending slot is not.
-    if getattr(agent, "_pending_cli_user_message", None) is not submitted_row:
-        submitted_row = None
     # Live-rename hook: auto-titling fires inside the turn prologue.
     _title_key = session.get("session_key") or sid
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
         "session.title", sid, {"session_id": _k, "title": t})
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
-    # [daveey] Core-update pause: consulted by the agent loop at each step boundary of this turn only.
-    from tui_gateway.update_pause import boundary_pause_hook, effective_pause_key, install_clarify_pause_provider, \
-        start_mid_tool_cancel
-    pause_key = effective_pause_key(session, st.marker_key)
-    agent.step_boundary_pause = boundary_pause_hook(session, pause_key, carried=not st.marker_key) \
-        if pause_key else None
-    # A notice can redo its first request only when its own FULL prompt is durable. Carried,
-    # failed or truncated markers cannot recover this input after a pre-turn pause.
-    notice_secured = (display_kind == "kanban_notice" and session.pop("_first_request_prompt_secured", False)
-                      and st.own_marker is not None and st.own_marker.get("prompt") == text)
-    agent.update_pause_first_request = bool(st.marker_key) and (display_kind == "auto_continue" or bool(notice_secured))
-    # [daveey] Provider-retry deadline custody for THIS turn's own marker only (empty key = carried notice: none).
-    from agent import provider_retry_deadline
-    from tui_gateway.update_pause import provider_retry_hooks
-    _retry_stamp, _retry_clear = provider_retry_hooks(session, st.marker_key, st.own_marker)
-    provider_retry_deadline.install(
-        agent, stamp=_retry_stamp, clear=_retry_clear,
-        restored=((st.own_marker or {}).get("provider_retry_not_before") or st.provider_retry_not_before)
-        if st.marker_key else None)
-    if st.provider_retry_not_before is not None and not _retry_stamp:
-        # Failed own-marker readback: serve the epoch, but cannot park it safely.
-        agent.step_boundary_pause = None
-        pause_key = ""
-    _mid_tool_stop = None
-    if pause_key:
-        install_clarify_pause_provider()  # a blocked clarify is withdrawn so the pause can land
-        _mid_tool_stop = start_mid_tool_cancel(session, pause_key, agent)  # so is a long tool call, after a grace
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
-        from gateway.session_context import get_session_env
-        from hermes_cli.kanban_stop_context import bind_turn
-        # Stop-only owner authority lives exactly as long as this interactive turn (kanban_stop_ended).
-        with bind_turn(getattr(agent, "session_id", None) or session.get("session_key"),
-                       source=get_session_env("HERMES_SESSION_SOURCE", ""),
-                       profile=get_session_env("HERMES_SESSION_PROFILE", "")), \
-                notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
+        with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
             st.result = agent.run_conversation(run_message, **st.run_kwargs)
             # A held last line that never became a marker is part of the reply: deliver it.
             if hold is not None and (rest := hold.finish()) and not getattr(agent, "_mute_notification_reply", False):
                 _emit_delta(rest)
-        if isinstance(st.result, dict) and st.result.get("failure_reason") == "session_busy":
-            # Durable admission can lose a race after the gateway's ownership preflight.
-            # The facade has not staged this user row or run the model in that case.
-            _retain_unadmitted_submit_row(st.result["messages"], submitted_row)
-            if submitted_row is not None and getattr(agent, "_pending_cli_user_message", None) is submitted_row:
-                agent._pending_cli_user_message = None
     finally:
-        agent.step_boundary_pause = None
-        agent.update_pause_first_request = False
-        provider_retry_deadline.reset(agent)
-        if _mid_tool_stop is not None:
-            _mid_tool_stop()
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()
@@ -1134,11 +845,11 @@ def _absorb_turn_result(
     result, agent = st.result, st.agent
     if display_kind and isinstance(text, str):
         # Post-turn fallback stamp of a synthesized turn's display kind (DB row + result).
-        db = getattr(agent, "_session_db", None)
+        persistence = getattr(agent, "persistence", None)
         current_session_id = getattr(agent, "session_id", None) or session.get("session_key")
-        if db is not None:
+        if persistence is not None:
             try:
-                db.set_latest_matching_message_display_kind(
+                persistence.messages.set_latest_matching_message_display_kind(
                     current_session_id, role="user", content=text, display_kind=display_kind,
                     display_metadata=display_metadata)
             except Exception:
@@ -1207,29 +918,32 @@ def _persisted_turn_receipt(st: _TurnRun, raw: Any, status: str) -> dict | None:
             committed_row_id(before) is not None and committed_row_id(before) == committed_row_id(after)))
 
 
-def _structured_outcome_fields(result: dict) -> dict:
-    """Machine-readable outcome fields message.complete carries next to the text."""
-    fields: dict = {}
-    # transform_llm_output may rewrite the final after streaming: the renderer must treat
-    # this payload as the authoritative replacement even without a prefix relationship.
-    if result.get("response_transformed"):
-        fields["response_transformed"] = True
-    # Structured billing-wall descriptor: the client renders recovery without re-parsing text.
-    if _billing_block := result.get("billing_block"):
-        fields["billing"] = _billing_block
-        fields["failure_reason"] = result.get("failure_reason")
-    if result.get("failure_reason") == "session_busy":
-        # Another writer held the chat and the message never ran: Desktop gives the words back
-        # to the composer (apps/desktop/src/store/refused-sends.ts).
-        fields["failure_reason"] = "session_busy"
-    return fields
+def _retain_refused_turn(agent, result: dict) -> None:
+    """Take the refused turn out of the agent's durable model transcript, keeping it for display."""
+    from agent.agent_init_session import agent_interface
+    from agent.turn_failure_copy import CONTENT_REFUSED_NOTICE
+    store, sid = agent_interface(agent), getattr(agent, "session_id", None)
+    if store is None or not sid:
+        return
+    try:
+        store.messages.retain_refused_turn_for_display(
+            sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=result.get("refused_turn_boundary_row_id"))
+    except Exception:  # best-effort: a refusal must never crash turn teardown
+        logger.warning("content-policy refusal: could not retain the refused turn for %s", sid, exc_info=True)
+
+
+def _pause_mark(session: dict, status: str) -> dict:
+    """``{"paused": True}`` for an interrupted turn its interrupter continues itself (``session.interrupt``
+    ``resume``: ``methods_session_interrupt._note_turn_pause``). Consumes the turn's mark either way."""
+    turn = session.get("inflight_turn")
+    pause = turn.pop("_pause", None) if isinstance(turn, dict) else None
+    return {"paused": True} if status == "interrupted" and pause is True else {}
 
 
 def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int):
     """``(payload, raw, status)`` for message.complete; retains/clears the inflight turn and
     settles the hosted-room terminal receipt."""
     result, agent = st.result, st.agent
-    _surface_system_interrupt(result)
     # Advisory {layer, code, retryable} descriptor; computed before the retain so resume
     # replay carries the same one, and before the text so the fallback copy can use it.
     _error_surface = None
@@ -1241,8 +955,6 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
                 model=str(getattr(agent, "model", "") or ""))
         except Exception:
             _error_surface = None
-    if result.get("failure_reason") == "session_busy":
-        _error_surface = {"layer": "gateway", "code": "SESSION_NOT_OWNED", "retryable": False}
     raw, status, last_reasoning = _turn_outcome(result, _error_surface)
     # Safety refusal, standalone tui_gateway owner: the agent flushed the refused turn to its durable
     # transcript at turn start, but result["messages"] is already the clean pre-refusal history. This
@@ -1251,17 +963,13 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     # deterministic filter re-locks the chat (#149708 review). Best-effort; the live refusal notice was
     # already delivered.
     if result.get("failure_reason") == "content_policy_blocked":
-        from agent.turn_failure_copy import refused_turn_display_notice
-        from hermes_state_rewind import retain_refused_turn_for_display
-        retain_refused_turn_for_display(
-            getattr(agent, "_session_db", None), getattr(agent, "session_id", None),
-            notice=refused_turn_display_notice(result), boundary_row_id=result.get("refused_turn_boundary_row_id"))
+        _retain_refused_turn(agent, result)
     # The receipt verifies the stored row's body, which keeps the model's text as written;
     # only the delivered copy drops a silence marker.
     receipt = _persisted_turn_receipt(st, raw, status)
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
-    payload = {"text": raw, "usage": _get_usage(agent), "status": status}
+    payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
     if receipt:
         payload["persisted_turn"] = receipt
     if last_reasoning:
@@ -1276,7 +984,14 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     # Only the agent's reuse site sets this; never inferred from equal text (a model may say the same words twice).
     if raw and result.get("response_reused"):
         payload["response_reused"] = True
-    payload.update(_structured_outcome_fields(result))
+    # transform_llm_output may rewrite the final after streaming: the renderer must treat
+    # this payload as the authoritative replacement even without a prefix relationship.
+    if result.get("response_transformed"):
+        payload["response_transformed"] = True
+    # Structured billing-wall descriptor: the client renders recovery without re-parsing text.
+    if _billing_block := result.get("billing_block"):
+        payload["billing"] = _billing_block
+        payload["failure_reason"] = result.get("failure_reason")
     if rendered := render_message(raw, cols):
         payload["rendered"] = rendered
     error_value = result.get("error")
@@ -1313,15 +1028,15 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
             **({"error": str(error_value or raw)} if status == "error" else {})})
         st.receipt_committed = True
     if st.receipt_committed:
-        _hold_refused_turn(session, st.marker_key, getattr(st, "display_kind", None), _error_surface)
-        # [daveey] concluding_key: update_pause's lost-marker WARNING skips a marker this turn really retires.
-        _retire_turn_marker(session, st.marker_key, concluding_key=st.marker_key)
+        _retire_turn_marker(session, st.marker_key)
     return payload, raw, status
 
 
 def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseException) -> None:
     """Except-path of the turn: crash log, history restore, terminal error frame."""
     import traceback
+
+    from storage_user_copy import error_type_name
     with contextlib.suppress(Exception):
         os.makedirs(os.path.dirname(_CRASH_LOG), exist_ok=True)
         with open(_CRASH_LOG, "a", encoding="utf-8") as f:
@@ -1329,7 +1044,7 @@ def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseExcept
                 f"\n=== turn-dispatcher exception · "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')} · sid={sid} ===\n")
             f.write(traceback.format_exc())
-    print(f"[gateway-turn] {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+    print(f"[gateway-turn] {error_type_name(e)}: {e}", file=sys.stderr, flush=True)
     # A finalizer exception can leave in-memory history at the turn-start snapshot.
     _restore_agent_history_after_turn_error(session, st.agent)
     if st.terminal_callback is not None and not st.receipt_attempted:
@@ -1343,7 +1058,7 @@ def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseExcept
         # Same terminal error frame shape as the returned-error path.
         _emit_terminal_turn_error(sid, session, e, retire_marker=st.receipt_committed)
         st.error_retained = True
-        st.error_detail = _turn_failure_detail(e, type(e).__name__, st.prompt_text)
+        st.error_detail = _turn_failure_detail(e, error_type_name(e), st.prompt_text)
     except Exception as emit_exc:
         print(
             f"[gateway-turn] terminal error emit failed: {type(emit_exc).__name__}: {emit_exc}",
@@ -1362,7 +1077,7 @@ def _release_turn_scopes(sid: str, session: dict, st: _TurnRun) -> None:
         run_kwargs.clear()
     if st.thinking_started:
         with contextlib.suppress(Exception):
-            from tools.voice_mode import stop_thinking_sound
+            from speech.voice.mode import stop_thinking_sound
             stop_thinking_sound()
     if st.tts_queue is not None:
         st.tts_queue.put(None)  # end-of-text sentinel — flush + finish speaking
@@ -1377,7 +1092,7 @@ def _release_turn_scopes(sid: str, session: dict, st: _TurnRun) -> None:
     scopes = st.scopes
     with contextlib.suppress(Exception):
         if scopes.approval is not None:
-            from tools.approval_context import reset_current_session_key
+            from approval.context import reset_current_session_key
             reset_current_session_key(scopes.approval)
     _clear_session_context(scopes.session_tokens)
 
@@ -1400,7 +1115,7 @@ _ROUTING_REOPEN_PATIENCE_S = 0.5
 
 
 def _routing_provenance_db(session: dict):
-    """The session's own SessionDB for :func:`_reopen_routed_session_row`, or a ``None`` context."""
+    """The session's own SessionDB (its handle goes to :func:`_reopen_routed_session_row`), or a ``None`` context."""
     try:
         return _session_db(session)
     except Exception:
@@ -1408,7 +1123,7 @@ def _routing_provenance_db(session: dict):
         return contextlib.nullcontext(None)
 
 
-def _reopen_routed_session_row(db, sid: str, session: dict) -> None:
+def _reopen_routed_session_row(persistence, sid: str, session: dict) -> None:
     """Routing provenance for #106459, called under ``_sessions_lock`` while this backend still has the
     session registered and is about to start a turn for it: an explicit-close stamp on its row missed a
     live conversation, so it is cleared (the gateway's #54878 stale-route self-heal, which this backend
@@ -1416,29 +1131,22 @@ def _reopen_routed_session_row(db, sid: str, session: dict) -> None:
     ``_finalize_session`` stamps, so a close of THIS session is either not written yet or already stops
     the turn -- it is never cleared here. Best-effort: a failure never blocks the turn."""
     session_id = getattr(session.get("agent"), "session_id", None)  # the compression tip this turn writes
-    if db is None or not session_id:
+    if persistence is None or not session_id:
         return
     try:
-        db.reopen_if_explicitly_closed(
+        persistence.sessions.reopen_if_explicitly_closed(
             session_id, provenance=f"TUI session {sid} is still registered and accepting a turn",
             patience_s=_ROUTING_REOPEN_PATIENCE_S)
     except Exception:
         logger.debug("routing-provenance reopen failed for %s", session_id, exc_info=True)
 
 
-def _run_prompt_submit(rid, sid, session, text, **kwargs):
-    from tui_gateway.turn_admission import stage
-    with stage(session, inherit=True):
-        return _run_admitted_prompt(rid, sid, session, text, **kwargs)
-
-
-def _run_admitted_prompt(
+def _run_prompt_submit(
     rid, sid: str, session: dict, text: Any, *, display_kind: str | None = None,
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, auto_continue: bool = True,
-    report_ownership_refusal: bool = True, input_origin: str = "", replay_delivery=None, latency_ids=None) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1451,15 +1159,8 @@ def _run_admitted_prompt(
         sid, session, text, image_paths, queued_prompt_generation, display_kind, display_metadata,
         report_ownership_refusal=report_ownership_refusal)
     if admitted is None:
-        from tui_gateway.turn_admission import refusal_spared_live_turn, settle
-        if not refusal_spared_live_turn():  # never the live turn's admission ref
-            with session["history_lock"]:
-                settle(session)
         return False
     images, agent = admitted
-    # [daveey] pre_llm_call's input_origin (tui_gateway/human_input.py): set every turn, so an injected turn
-    # (Kanban notice, auto-continue, queued drain) reads "" instead of the last client submit's origin.
-    agent._input_origin = input_origin
     from gateway.warning_notifications import diagnostic_turn_muted
     from agent.notification_presentation import notification_config_snapshot
     with _session_profile_runtime_scope(session):
@@ -1470,7 +1171,6 @@ def _run_admitted_prompt(
     # The ONE INFO record proving a prompt was accepted by THIS process; ties ui sid,
     # session_key and the agent's live session_id together.  No prompt content is logged.
     _turn_started_monotonic = time.monotonic()
-    _turn_started_wall = time.time()
     logger.info(
         # Desktop/TUI observability (#86647): this is the ONE INFO record proving a Desktop/TUI prompt was
         # accepted by THIS process, and it ties together every id a rotation-mute trace needs — the UI
@@ -1497,26 +1197,11 @@ def _run_admitted_prompt(
         st = _TurnRun(
             session["agent"], session.pop("one_turn_model_restore", None), terminal_callback,
             receipt_committed=terminal_callback is None)
-        st.provider_retry_not_before = session.get("_auto_continue_provider_retry_not_before")
-        st.marker_key = _record_turn_marker(session, text, auto_continue=auto_continue and terminal_callback is None,
+        st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None,
             notification_category=(display_metadata or {}).get("notification_category"))
-        from tui_gateway.turn_outcome import own_turn_marker, refresh_turn_start_outcome
-        st.own_marker = own_turn_marker(session, st.marker_key)
-        refresh_turn_start_outcome(session, st.agent)
-        st.display_kind = display_kind
-        st.display_metadata = display_metadata
-        from tui_gateway import automation_replay  # [daveey] a failed automation turn's copy and its one replay
-        automation_replay.install_failure_copy(st, text)
-        st.literal_text = bool((display_metadata or {}).get("producer_admission"))
         goal_followup = None
-        concluding = None
-        from hermes_cli import execution_timing as _et
-        _turn_t0 = time.perf_counter_ns()
-        _turn_c0 = time.thread_time_ns()
-        _turn_err = False
         try:
-            with _et.stage("turn_stages", "prepare_input"):
-                prepared = _prepare_turn_input(sid, session, st, text, images)
+            prepared = _prepare_turn_input(sid, session, st, text, images)
             if prepared is None:
                 if st.terminal_callback is not None and not st.receipt_attempted:
                     st.receipt_attempted = True
@@ -1525,97 +1210,41 @@ def _run_admitted_prompt(
                     st.receipt_committed = True
                 return
             prompt, run_message, cols, streamer = prepared
-            from hermes_cli.web_turn_stages import turn_scope
-            profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
-            with turn_scope(latency_ids, session.get("session_key") or sid, profile):
-                with _et.stage("turn_stages", "invoke_agent"):
-                    _invoke_agent(
-                        sid, session, st, prompt, run_message, streamer, images, display_kind,
-                        display_metadata, turn_author, text)
-            with _et.stage("turn_stages", "absorb_result"):
-                status_note = _absorb_turn_result(
-                    sid, session, st, text, display_kind, display_metadata)
-            from tui_gateway import update_pause  # [daveey] before the marker is retired: a user Stop beats the pause
-            with _et.stage("turn_stages", "complete_payload"):
-                payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
-            if status == "error":  # [daveey] module calls: harnesses rebind this body with minimal globals
-                automation_replay.plan_for_turn(st, st.result)
-
+            _invoke_agent(
+                sid, session, st, prompt, run_message, streamer, images, display_kind,
+                display_metadata, turn_author, text)
+            status_note = _absorb_turn_result(
+                sid, session, st, text, display_kind, display_metadata)
+            payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
             if status == "complete":
                 # Before message.complete: the desktop re-reads the sign-in offer on that event.
                 from tui_gateway.free_tier_task_done import note_task_done
                 note_task_done(session, st.result, st.agent, display_kind)
-            # Payload construction may yield to Stop. Decide and publish under the same lock
-            # that drops the pause, rather than carrying a pre-construction pause snapshot.
-            with update_pause.publication_lock(session):
-                # [daveey] A carried turn's pause is announced too; its watcher is re-armed in the finally.
-                pause_key = update_pause.effective_pause_key(session, st.marker_key)
-                paused_for_update = update_pause.pause_stands(session, pause_key, st.result)
-                if paused_for_update:
-                    update_pause.announce_pause(sid, payload)
-                _record_stop_notice(session, status)
-                _emit("message.complete", sid, payload)
-                if paused_for_update and st.marker_key:
-                    update_pause.start_in_place_watcher(sid, session, st.marker_key)
-            from tui_gateway.turn_outcome import turn_sid, concluding_turn_identity
-            concluding = concluding_turn_identity(st.agent, st.own_marker)
-            _schedule_refused_turn_retry(sid, session, st.marker_key, concluding,
-                outcome_sid=turn_sid(session, st.agent))
-            if status == "complete":
-                # [daveey] This turn's context carried any failed delivery already in the transcript.
-                automation_replay.cancel_carried(st.marker_key, str(session.get("session_key") or ""),
-                                                 profile_home=session.get("profile_home"), through=_turn_started_wall)
-                automation_replay.cancel_durable(session.get("profile_home"),
-                                                 (st.marker_key, str(session.get("session_key") or "")),
-                                                 _turn_started_wall)
-            automation_replay.schedule_for_turn(session, st)
-
+            _emit("message.complete", sid, payload)
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
-                with _et.stage("turn_stages", "post_turn"):
-                    _after_complete_turn(sid, session, st, raw)
+                _after_complete_turn(sid, session, st, raw)
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the
             # structured control snapshot now so the Desktop card never paints the pre-judge turn count.
             _publish_session_control_snapshot(sid, session, only_if_present=True)
         except Exception as e:
-            _turn_err = True
-            logger.exception("Prompt turn failed")
             _recover_turn_exception(sid, session, st, e)
-            automation_replay.plan_for_turn(st, {"error": f"{type(e).__name__}: {e}"})
-            automation_replay.schedule_for_turn(session, st)
-        except BaseException:
-            # SystemExit (ConfigBackendUnavailable) / KeyboardInterrupt still run finally;
-            # do not record those exits as a successful turn_total.
-            _turn_err = True
-            raise
         finally:
-            _et.record(
-                "turn_stages",
-                "turn_total",
-                wall_ns=time.perf_counter_ns() - _turn_t0,
-                cpu_ns=time.thread_time_ns() - _turn_c0,
-                error=_turn_err,
-            )
-            # Capture before admission reopens: the reused agent may then hold the next turn's lease.
-            from tui_gateway.turn_outcome import turn_sid, concluding_turn_identity
-            if concluding is None:
-                concluding = concluding_turn_identity(st.agent, st.own_marker)
-            outcome_sid = turn_sid(session, st.agent)
-            automation_replay.remove_failure_copy(st)
             _release_turn_scopes(sid, session, st)
             try:  # a raising settle step must not skip the trim / HERMES_HOME reset
                 _current_runtime_session_record.reset(runtime_session_token)
                 reset_transport(transport_token)
-                from tui_gateway.turn_admission import settle_prompt_state
-                settle_prompt_state(session, st)
+                # A stale interim closure must not fire during a later turn.
+                st.agent.interim_assistant_callback = None
                 with session["history_lock"]:
+                    session["running"] = False
+                    session["last_active"] = time.time()
+                    session.pop("_turn_user_input", None)  # per turn: never leaks into the next one
+                    if not st.error_retained:
+                        _clear_inflight_turn(session)
+                    _release_hosted_room_turn_slot(session)
                     if session.get(SESSION_KEY) is segments:
                         session.pop(SESSION_KEY)
-                    if not session.get("_exit_keeps_turn_marker"):
-                        # [daveey] The turn ran; a notice it carried without a marker of its own (one carried
-                        # a core-update pause) is delivered. A backend exit's interrupt keeps it reportable.
-                        from tui_gateway.session_notifications import COMPLETION_UNSECURED
-                        session.pop(COMPLETION_UNSECURED, None)
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).
@@ -1626,49 +1255,22 @@ def _run_admitted_prompt(
                 logger.info(
                     "tui turn finished: ui_session=%s session_key=%s agent_session_id=%s status=%s "
                     "error_retained=%s duration=%.1fs%s",
-                    sid, session.get("session_key") or "", outcome_sid,
+                    sid, session.get("session_key") or "", getattr(st.agent, "session_id", "") or "",
                     status, st.error_retained, time.monotonic() - _turn_started_monotonic,
                     st.error_detail)
                 # Backstop for turns that never reached a terminal frame.
                 if st.receipt_committed:
-                    _retire_turn_marker(session, st.marker_key, concluding_turn=concluding,
-                                        concluding_key=st.marker_key)
+                    _retire_turn_marker(session, st.marker_key)
                     with session["history_lock"]:
                         if session.get("_active_turn_marker_key") == st.marker_key:
                             session.pop("_active_turn_marker_key", None)
-                        from tui_gateway.turn_admission import owns
-                        if owns(session):
-                            session.pop("_hosted_room_task", None)
-                with session["history_lock"]:
-                    from tui_gateway.turn_admission import owns
-                    if owns(session):
-                        session.pop("_auto_continue_scheduled", None)
+                        session.pop("_hosted_room_task", None)
+                session.pop("_auto_continue_scheduled", None)
                 _emit_settled_session_info(sid, session, st.agent)
             finally:
-                try:
-                    from tui_gateway.turn_outcome import refresh_turn_outcome
-                    refresh_turn_outcome(session, concluding_turn=concluding, session_id=outcome_sid)
-                    _post_turn_housekeeping(sid, session, st)
-                finally:
-                    _rearm_carried_pause_watcher(sid, session, st)
+                _post_turn_housekeeping(sid, session, st)
         return st.result, goal_followup
     def run():
-        permitted = replay_delivery is None
-        try:
-            if replay_delivery is not None:
-                permitted = replay_delivery.admit()
-        finally:
-            if replay_delivery is not None and not permitted:
-                replay_delivery.cleanup()
-                from tui_gateway.turn_admission import owns
-                with session["history_lock"]:
-                    if owns(session):
-                        session["running"] = False
-                        _clear_inflight_turn(session)
-                        if session.get(SESSION_KEY) is segments:
-                            session.pop(SESSION_KEY)
-        if not permitted:
-            return
         from agent.notification_presentation import notification_turn
         # _prepare_turn_input owns profile binding for the worker. The context
         # here only gates presentation; do not introduce a second runtime scope.
@@ -1678,49 +1280,19 @@ def _run_admitted_prompt(
         if followup is not None:
             _run_post_turn_followups(rid, sid, session, *followup)
     # The handle is resolved BEFORE _sessions_lock: a profile session opens its own SessionDB through the
-    # state registry, and _sessions_lock gates every create/close/prompt on this backend. The worker's
-    # admission is retained before it too: that takes history_lock, and session.resume/activate hold
-    # history_lock while they take _sessions_lock (a resume racing this submit deadlocked the backend).
-    # [daveey] The notice commit (start_synthesized_turn) marks before _sessions_lock for the same reason.
-    work = _prepare_session_work(run, name=f"prompt-turn-{sid}", session=session)
-    if replay_delivery is not None:
-        replay_delivery.bind_work(work)
-    spawning = started = False
-    try:
-        with start_synthesized_turn(session) as commit:
-            with _routing_provenance_db(session) as routing_db, _sessions_lock:
-                registered = _sessions.get(sid)
-                can_start = (work is not None and not session.get("_closing")
-                             and (registered is None or registered is session))
-                if can_start:
-                    # Only a registered session is proof the conversation is routed here; an unregistered one may
-                    # still run its turn, but its stamp stays (#106459).
-                    if registered is session:
-                        _reopen_routed_session_row(routing_db, sid, session)
-                    # Under _sessions_lock: the exit fence check and the start are one commit (exit_job_receipts);
-                    # spawns only, so the close-race check above stays atomic.
-                    spawning = True
-                    started = commit(lambda: work.start(abort_on_error=False)) is not None
-                    can_start = started
-    except BaseException:
-        # Out here _sessions_lock is released: both clean-ups take history_lock. A started worker owns its own.
-        if spawning and not started:
-            work.abort()
-        elif work is not None and not started:
-            work.cancel()
-        raise
-    if work is not None and not can_start:
-        work.cancel()
+    # state registry, and _sessions_lock gates every create/close/prompt on this backend.
+    with _routing_provenance_db(session) as routing_db, _persistence_for(routing_db) as routing, _sessions_lock:
+        registered = _sessions.get(sid)
+        can_start = not session.get("_closing") and (registered is None or registered is session)
+        if can_start:
+            # Only a registered session is proof the conversation is routed here; an unregistered one may
+            # still run its turn, but its stamp stays (#106459).
+            if registered is session:
+                _reopen_routed_session_row(routing, sid, session)
+            can_start = _start_session_work(run, name=f"prompt-turn-{sid}", session=session) is not None
     if not can_start:
-        # Closing bookend of "tui prompt accepted" for a turn that never started (admission re-held, closing).
-        logger.info("tui prompt refused: ui_session=%s session_key=%s kind=%s cause=%s", sid,
-                    session.get("session_key") or "", display_kind or "user",
-                    "admission" if work is None else "closing" if session.get("_closing") else "not_started")
-        from tui_gateway.turn_admission import owns
         with session["history_lock"]:
-            if owns(session):
-                session["running"] = False
-                _clear_inflight_turn(session)
+            session["running"] = False
             if session.get(SESSION_KEY) is segments:
                 session.pop(SESSION_KEY)
     return can_start

@@ -13,16 +13,10 @@ import pytest
 
 from agent.interrupt_control import InterruptControlMixin
 from agent.turn_context import _bind_interrupt_scope
-from tools import async_delegation
-from tools.delegate_tool_dispatch import _Batch, _dispatch_background
-from tools.interrupt import is_interrupted, set_interrupt
-from tools.process_registry import process_registry
-
-
-# These are deadlock guards, not latency assertions. A throttled CI worker can
-# lose several seconds between admission and child startup. Keep every handshake
-# and cleanup guard generous; Event/Future waits still return as soon as ready.
-_WAIT_TIMEOUT = 60
+from agent.subagents import background as async_delegation
+from agent.subagents.batch import _Batch, _dispatch_background
+from tools.context import is_interrupted, set_interrupt
+from terminal_backends.process_registry import process_registry
 
 
 class _Parent(InterruptControlMixin):
@@ -74,14 +68,14 @@ class _ControlledChild(_Parent):
         _bind_interrupt_scope(self, lambda: SimpleNamespace(_set_interrupt=set_interrupt))
         self.started.set()
         try:
-            assert self.stop_received.wait(_WAIT_TIMEOUT), "child never received cancellation"
+            assert self.stop_received.wait(30), "child never received cancellation"
             assert self._interrupt_requested
             assert is_interrupted(), "stop did not reach the child execution thread"
             self.observed_interrupt = (
                 self._interrupt_message, self._hard_interrupt_requested.is_set(),
             )
             self.unwinding.set()
-            assert self.allow_finish.wait(_WAIT_TIMEOUT), "test did not release child cleanup"
+            assert self.allow_finish.wait(30), "test did not release child cleanup"
             return {
                 "final_response": "", "completed": False, "interrupted": True,
                 "api_calls": 0, "messages": [],
@@ -159,7 +153,7 @@ def test_rejected_background_child_stops_with_parent(
 
     def occupy_slot():
         occupied.set()
-        assert release_occupier.wait(_WAIT_TIMEOUT)
+        assert release_occupier.wait(30)
         return {"status": "completed", "summary": "slot released"}
 
     if rejection == "capacity":
@@ -169,7 +163,7 @@ def test_rejected_background_child_stops_with_parent(
             max_async_children=1,
         )
         assert accepted["status"] == "dispatched"
-        assert occupied.wait(_WAIT_TIMEOUT)
+        assert occupied.wait(5)
     elif rejection == "schedule_failure":
         class RejectingExecutor:
             def submit(self, *_args, **_kwargs):
@@ -201,7 +195,7 @@ def test_rejected_background_child_stops_with_parent(
         rejected_admission = 2 if background_child is not None else 1
         if admissions == rejected_admission:
             admission_started.set()
-            assert continue_admission.wait(_WAIT_TIMEOUT)
+            assert continue_admission.wait(5)
         result = dispatch(**kwargs)
         if result.get("status") == "dispatched":
             accepted_ids.append(result["delegation_id"])
@@ -218,20 +212,20 @@ def test_rejected_background_child_stops_with_parent(
     worker = threading.Thread(target=run_dispatch, daemon=True)
     worker.start()
     try:
-        assert admission_started.wait(_WAIT_TIMEOUT)
+        assert admission_started.wait(5)
         if background_child is not None:
-            assert background_child.started.wait(_WAIT_TIMEOUT)
+            assert background_child.started.wait(5)
         request_stop = parent.hard_interrupt if stop_kind == "hard" else parent.interrupt
         stop_message = "user correction or stop request"
         if stop_timing == "during_admission":
             request_stop(stop_message)
         continue_admission.set()
-        assert child.started.wait(_WAIT_TIMEOUT)
+        assert child.started.wait(5)
         if stop_timing == "running":
             request_stop(stop_message)
 
-        assert child.stop_received.wait(_WAIT_TIMEOUT), "fallback lost parent cancellation ownership"
-        assert child.unwinding.wait(_WAIT_TIMEOUT)
+        assert child.stop_received.wait(5), "fallback lost parent cancellation ownership"
+        assert child.unwinding.wait(5)
         assert child.observed_interrupt == (stop_message, stop_kind == "hard")
         if background_child is not None:
             assert not background_child.stop_received.is_set()
@@ -240,7 +234,7 @@ def test_rejected_background_child_stops_with_parent(
         assert not outcome.done(), "dispatch returned while its child still owned resources"
         assert child.close_count == 0
         child.allow_finish.set()
-        result = outcome.result(timeout=_WAIT_TIMEOUT)
+        result = outcome.result(timeout=5)
         if background_child is None:
             assert "SYNCHRONOUSLY" in result["note"]
             assert result["results"][0]["status"] == "interrupted"
@@ -248,7 +242,7 @@ def test_rejected_background_child_stops_with_parent(
             assert result["status"] == "dispatched"
             assert result["inline_results"][0]["status"] == "interrupted"
             assert not background_child.stop_received.is_set()
-            assert pending_child.unwinding.wait(_WAIT_TIMEOUT)
+            assert pending_child.unwinding.wait(5)
             assert pending_child.observed_interrupt == (stop_message, stop_kind == "hard")
         assert child.finished.is_set()
         assert child.close_count == 1
@@ -259,20 +253,20 @@ def test_rejected_background_child_stops_with_parent(
         if not child.finished.is_set():
             child.hard_interrupt("test teardown")
         child.allow_finish.set()
-        worker.join(timeout=_WAIT_TIMEOUT)
+        worker.join(timeout=5)
         release_occupier.set()
         if background_child is not None:
             async_delegation.interrupt_for_session(parent_session_id=parent.session_id)
             for extra in (background_child, pending_child):
                 extra.allow_finish.set()
-                assert extra.closed.wait(_WAIT_TIMEOUT)
+                assert extra.closed.wait(5)
                 assert extra.finished.is_set()
                 assert extra.close_count == 1
                 assert not extra.closed_while_running
-            completed_ids = {registry_state.get(timeout=_WAIT_TIMEOUT)["delegation_id"] for _ in accepted_ids}
+            completed_ids = {registry_state.get(timeout=5)["delegation_id"] for _ in accepted_ids}
             assert completed_ids == set(accepted_ids)
         if rejection == "capacity":
-            completion = registry_state.get(timeout=_WAIT_TIMEOUT)
+            completion = registry_state.get(timeout=5)
             assert completion["delegation_id"] == accepted["delegation_id"]
         assert not worker.is_alive()
 
@@ -282,7 +276,7 @@ def test_accepted_background_child_keeps_registry_cancellation_ownership(registr
     try:
         result = json.loads(_dispatch_background(_batch(parent, child)))
         assert result["status"] == "dispatched"
-        assert child.started.wait(_WAIT_TIMEOUT)
+        assert child.started.wait(5)
         parent.interrupt()
         # Parent interrupt fan-out is synchronous; observing it return establishes
         # that a detached child did not receive it without a timing-based wait.
@@ -293,11 +287,11 @@ def test_accepted_background_child_keeps_registry_cancellation_ownership(registr
         assert parent._hard_interrupt_requested.is_set()
         assert not child.stop_received.is_set()
         assert async_delegation.interrupt_for_session(parent_session_id=parent.session_id) == 1
-        assert child.unwinding.wait(_WAIT_TIMEOUT)
+        assert child.unwinding.wait(5)
         assert child.observed_interrupt[1] is True
         assert child.close_count == 0
         child.allow_finish.set()
-        completion = registry_state.get(timeout=_WAIT_TIMEOUT)
+        completion = registry_state.get(timeout=5)
         assert completion["delegation_id"] == result["delegation_id"]
         assert completion["results"][0]["status"] == "interrupted"
         assert child.finished.is_set()
@@ -308,4 +302,4 @@ def test_accepted_background_child_keeps_registry_cancellation_ownership(registr
         if not child.finished.is_set():
             child.hard_interrupt("test teardown")
         child.allow_finish.set()
-        assert child.closed.wait(_WAIT_TIMEOUT)
+        assert child.closed.wait(5)

@@ -16,7 +16,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 
-from agent import update_pause_cancel
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
 from agent.turn_context_compaction import _reanchor
@@ -34,7 +33,7 @@ def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
         return False
     if msg.get("content") == user_message:
         return True
-    from agent.context_compressor import user_originated_turn_view
+    from session_rules.turns import user_originated_turn_view
 
     view = user_originated_turn_view(msg)
     return view is not None and view.get("content") == user_message
@@ -61,12 +60,8 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
         and is_dispatcher_owned_worker_context()
         and "kanban_complete" in getattr(agent, "valid_tool_names", ())
     )
-    from agent.oneshot_footprint import agent_is_oneshot
-    # A headless ``chat -q --max-turns N`` run loses its tools at the cap, so an unwarned
-    # one-shot cannot write its deliverable afterwards (defect 4a4dc075ad).
-    oneshot = not kanban_worker and agent_is_oneshot(agent)
-    if ratio is None and (kanban_worker or oneshot):
-        ratio = 0.9 if kanban_worker else 0.8
+    if ratio is None and kanban_worker:
+        ratio = 0.9
     budget = getattr(agent, "iteration_budget", None)
     if (
         ratio is None
@@ -86,12 +81,6 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
             "requirements are verified, or kanban_request_review if it is ready for "
             "review; otherwise persist a kanban_comment handoff and "
             "continue. A diff or commit alone is not completion evidence."
-        )
-    elif oneshot:
-        notice += (
-            f" {budget.max_total - budget.used} iterations remain; when they run out, tools are "
-            "removed and only a text reply is possible, so write any files or other "
-            "deliverables now."
         )
     # Only the current tool-result tail is mutable; an older turn may already be cached.
     from agent.context_compressor import _DB_PERSISTED_MARKER
@@ -360,25 +349,6 @@ class IterationStart:
     _turn_exit_reason: Any
 
 
-def _step_boundary_pause(agent: Any, messages: Any, api_call_count: Any) -> Any:
-    """The installed pause hook's reason, consulted only at a real step boundary: at least one model
-    call ran this turn and the transcript ends on a tool result. A failing hook never pauses. [daveey]
-    t_01a1d31bf400d56c: a continuation's first iteration counts too, before its first request is spent."""
-    hook = getattr(agent, "step_boundary_pause", None)
-    if not callable(hook) or not messages:
-        return None
-    if not api_call_count:
-        if not update_pause_cancel.first_request_can_pause(agent):
-            return None
-    elif not isinstance(messages[-1], dict) or messages[-1].get("role") != "tool":
-        return None
-    try:
-        return hook() or None
-    except Exception:
-        logger.debug("step boundary pause hook failed", exc_info=True)
-        return None
-
-
 def begin_iteration(
     agent: Any, *, messages: Any, conversation_history: Any, original_user_message: Any,
     api_call_count: Any, interrupted: Any, _turn_exit_reason: Any,
@@ -409,45 +379,12 @@ def begin_iteration(
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()
 
-    # [daveey] A tool call the core-update pause cancelled mid-run (agent/update_pause_cancel.py): its stamped
-    # result is persisted, so pause here as at any step boundary. Declined (the request ended meanwhile): clear
-    # the cancel's interrupt and carry on; the model sees the stamped result and re-runs the call if needed.
-    # Only the cancel's own: a Stop that landed during the hook relabelled it and must end the turn below.
-    _pause = None
-    if update_pause_cancel.take_pending(agent):
-        _pause = _step_boundary_pause(agent, messages, api_call_count)
-        agent.clear_interrupt(only_reason=update_pause_cancel.CANCEL_TOOL_REASON)
-
     if agent._interrupt_requested:
         interrupted = True
         _issuer = interrupt_issuer(agent)
         _turn_exit_reason = f"interrupted_by_system({_issuer})" if _issuer else "interrupted_by_user"
         if not agent.quiet_mode:
             agent._safe_print("\n⚡ Breaking out of tool loop due to interrupt...")
-        return _verdict("break")
-
-    # [daveey] Core-update pause (t_01a1827558218fed): the step boundary is here, after every tool
-    # result of the previous step is appended and before the next model call. The Desktop/TUI gateway
-    # installs ``step_boundary_pause`` per turn; a reason ends the turn as an interrupt it auto-continues
-    # on the updated backend. Persist first, so the next backend sees every finished tool result.
-    _pause = _pause or _step_boundary_pause(agent, messages, api_call_count)
-    if update_pause_cancel.user_stop_pending(agent):
-        interrupted = True  # a Stop landed while (or right after) the hook ran: it wins, the turn ends stopped
-        _turn_exit_reason = "interrupted_by_user"
-        return _verdict("break")
-    if _pause:
-        agent._persist_session(messages, conversation_history)
-        agent._step_boundary_paused = _pause
-        interrupted = True
-        _turn_exit_reason = f"paused_for_update({_pause})"
-        return _verdict("break")
-
-    from agent.provider_retry_deadline import before_provider_work
-    if (retry_result := before_provider_work(agent, messages, conversation_history, api_call_count)) is not None:
-        interrupted = True
-        _turn_exit_reason = retry_result["turn_exit_reason"]
-        if retry_result.get("paused_for_update"):
-            agent._step_boundary_paused = retry_result["paused_for_update"]
         return _verdict("break")
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
@@ -461,24 +398,6 @@ def begin_iteration(
                 f"the review tool loop before the next provider call.", diagnostic=True,
             )
         return _verdict("break")
-
-    # [daveey] A backend retiring while this review fork runs asks it to stop before the next
-    # provider call (backend_retirement.BACKGROUND_REVIEW_WAIT_S), and so does a core-update drain
-    # window's pause request (t_01a1d521213ff881: the review's admission reservation otherwise holds
-    # the drain's worker reclaim shut). Never mid-call; writes from the calls that already ran have landed.
-    _hold = getattr(agent, "_retirement_review_hold", None)
-    if _hold is not None:
-        from hermes_cli.backend_retirement import WIND_DOWN_UPDATE_PAUSE, review_stop_reason
-
-        _stop = review_stop_reason(_hold)
-        if _stop:
-            _turn_exit_reason = f"review_{_stop}_wind_down"
-            if not agent.quiet_mode:
-                agent._safe_print(
-                    "\n⏹️  " + ("A Hermes update asked turns to pause" if _stop == WIND_DOWN_UPDATE_PAUSE
-                                 else "Backend is retiring")
-                    + " — stopping the review before the next provider call.", diagnostic=True)
-            return _verdict("break")
 
     api_call_count += 1
     agent._api_call_count = api_call_count

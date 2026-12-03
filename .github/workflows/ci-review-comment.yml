@@ -1,113 +1,80 @@
 name: CI review comment
 
-# Batched PR review summaries: an hourly sweep, plus one targeted refresh
-# whenever CI or a watched sibling (Docker) completes on a ship branch's PR head.
+# Live-updating PR review comment.
 #
-# The scheduled run snapshots every open same-repo PR: the newest CI
-# ``pull_request`` run on the PR's exact head, one comment per PR. It replaces
-# the per-run live poller (one 40-minute per-run poller).
+# The poller runs for up to 40 minutes.
+# This run lives in its own workflow.
+# A run stays in progress until its last job ends, and GitHub refuses
+# ``gh run rerun`` on a run that is in progress.
 #
-# workflow_run (CI completed on a ``wt/**`` head): refresh only the PR at that
-# exact head (TARGET_HEAD_SHA). ``hermes-core-wt ship`` lands a PR only once
-# this comment says "ran on <its head>", and every ship rebase makes a new
-# head; on the hourly sweep alone an approved, CI-green PR waited up to an hour
-# (or for a hand dispatch) after each rebase (PR1104, 2026-11-12). CI on PR
-# heads usually finishes after the sibling Docker run (60 of 60 wt/ heads
-# sampled 2026-11-12: Docker done 5-36 min earlier), so the CI-triggered run
-# usually posts the final "ran on" comment. Docker is a trigger too, by its
-# exact ``name:`` (every WATCH_WORKFLOWS entry must be listed): when Docker
-# finishes after CI (a rerun, a slow build) the comment would otherwise show
-# it pending until the next sweep. A Docker completion while CI is still
-# running writes nothing (CI's completion refreshes). Only ``wt/**`` branches
-# (what ship pushes), and only runs that ended success/failure: main pushes
-# and other branches start no run here, and other PRs' comments are not
-# rewritten. Each write records its head and run start in the comment, and an
-# older run never overwrites a newer run's snapshot of the same head.
+# ``workflow_run`` starts this when CI starts. It always reads the workflow
+# and the scripts from the default branch, never from the PR head.
+# It makes a write token safe here.
 #
-# It runs from the default branch only and never checks out or executes PR
-# code, which makes a write token safe here (workflow_run included: only the
-# head sha, a 40-hex string the script validates, and the triggering
-# workflow's name, compared for equality only, cross from the event).
-# Fork PRs are skipped.
+# The poller reads job results through the API. Thus it watches the CI run
+# and the separate docker run, and it depends on neither.
 
 on:
-  schedule:
-    - cron: "17 * * * *"
-  # Bare dispatch = the full sweep. With head_sha it is a targeted refresh of that head: a failed CI- or Docker-triggered
-  # refresh queues one per head (after delay_seconds; the comment's state line records it, so a second failure of that
-  # head does not queue another) so a transient artifact error does not leave "running on" for an hour (PR1661,
-  # 2026-11-12). A dispatched refresh never queues another. Every run stops retrying/starting PRs inside
-  # batch_review_comments.RUN_BUDGET_S, which keeps headroom under timeout-minutes (JOB_TIMEOUT_S must match it).
-  workflow_dispatch:
-    inputs:
-      head_sha:
-        description: "Refresh only the open PR at this exact 40-hex head (empty = every open PR)"
-        required: false
-        default: ""
-      delay_seconds:
-        description: "Wait this long before refreshing (capped at 480)"
-        required: false
-        default: "0"
-      retry_of:
-        description: "Run id of the failed refresh that queued this one (log only)"
-        required: false
-        default: ""
   workflow_run:
-    workflows: [CI, "Docker Build, Test, and Publish"]
-    types: [completed]
-    branches: ["wt/**"]
+    workflows: [CI]
+    # ``in_progress``, not ``requested``: a first-time contributor's run
+    # sits in ``action_required`` until a maintainer approves it, and
+    # ``requested`` fires at creation — the poller would wait out its
+    # whole timeout on a run that never starts. ``in_progress`` fires
+    # when the run actually starts, and it also fires on re-runs, which
+    # ``requested`` does not.
+    types: [in_progress]
 
 permissions:
   contents: read
-  # write: a failed CI-triggered refresh dispatches this workflow once more for its head (queue_re_refresh).
-  actions: write
+  actions: read
   pull-requests: write
 
-# One batch at a time; a running batch is never cancelled. A targeted refresh
-# has its own group per head sha: in a shared group GitHub keeps only the newest
-# pending run and cancels the others, which would drop another PR's refresh.
-# A queued re-refresh (dispatch with head_sha) has its own per-head group too,
-# so its wait neither holds the sweep nor is cancelled by a pending sweep.
+# One poller per CI run. A new push starts a new CI run, and its poller
+# cancels the poller of the run that GitHub superseded. The group keys
+# on the head repository too: fork PRs often share a branch name
+# (``main``, ``patch-1``), and two PRs must not cancel each other.
 concurrency:
-  group: ci-review-comment${{ github.event_name == 'workflow_run' && format('-{0}', github.event.workflow_run.head_sha) || (inputs.head_sha && format('-retry-{0}', inputs.head_sha)) || '' }}
-  cancel-in-progress: false
+  group: ci-review-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
 
 jobs:
   comment:
-    name: CI review comment
+    name: CI review comment (live)
+    # Fork PRs get no comment: the poller needs a write token, and the
+    # ``pull_requests`` payload is empty for a fork run.
     if: >-
-      github.event_name != 'workflow_run' || (
-        github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
-      )
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 15
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
     steps:
       - name: Checkout trusted default branch
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1 (fork: upstream uses useblacksmith/checkout)
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - name: Post batched review summaries
+      - name: Run live comment poller
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Empty on schedule/dispatch (every open PR); the completed run's
-          # head on workflow_run (only that PR).
-          TARGET_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          # Which workflow completed (CI or a watched sibling); empty on
-          # schedule/dispatch. A sibling completing before CI writes nothing.
-          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
-          # workflow_dispatch inputs (empty otherwise): a targeted re-refresh of one head after a wait.
-          # The script validates the sha (40-hex) and the delay (digits, capped); never interpolated into run:.
-          DISPATCH_HEAD_SHA: ${{ inputs.head_sha }}
-          REFRESH_DELAY_SECONDS: ${{ inputs.delay_seconds }}
-          RETRY_OF_RUN: ${{ inputs.retry_of }}
-          # Where a re-refresh is dispatched (this workflow runs from the default branch only).
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          # Sibling workflows whose jobs join each comment, one name per line.
-          # Each must also be listed under on.workflow_run.workflows.
+          # The CI run to report on — not this run. The name must not be
+          # GITHUB_RUN_ID: the runner sets the GITHUB_* defaults itself and
+          # ignores an env: override, so that name silently resolves to THIS
+          # run. The poller then watches itself, which stays in_progress for
+          # as long as the poller runs, and it waits out its whole timeout.
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          # Sibling runs for the same commit that the comment also covers,
+          # one workflow name per line (a name can contain a comma).
+          # The poller resolves each name to its runs through the API.
           WATCH_WORKFLOWS: |
             Docker Build, Test, and Publish
-        run: python3 -u scripts/ci/batch_review_comments.py
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          # Commit info for the review comment header.
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT_MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+        run: |
+          python3 -u scripts/ci/live_comment.py \
+            --interval 15 \
+            --timeout 3000

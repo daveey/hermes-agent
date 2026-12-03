@@ -68,34 +68,54 @@ def hash_password(password: str) -> str:
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt_b64}${dk_b64}"
 
 
-def _verify_password(password: str, encoded: str) -> bool:
-    """Constant-time scrypt verify. False on any malformed hash string."""
+def _parse_password_hash(encoded: str) -> Optional[tuple[int, int, int, bytes, bytes]]:
+    """``(n, r, p, salt, dk)`` from a ``scrypt$n$r$p$<salt_b64>$<dk_b64>`` string, or None when
+    no password can ever verify against it (wrong shape or scheme, scrypt parameters
+    ``hashlib.scrypt`` refuses, an empty digest)."""
     try:
         scheme, n_s, r_s, p_s, salt_b64, dk_b64 = encoded.split("$")
-        if scheme != "scrypt":
-            return False
         n, r, p = int(n_s), int(r_s), int(p_s)
-        salt = base64.b64decode(salt_b64)
-        expected = base64.b64decode(dk_b64)
+        salt, dk = base64.b64decode(salt_b64), base64.b64decode(dk_b64)
     except (ValueError, TypeError):
+        return None
+    if scheme != "scrypt" or n <= 1 or n & (n - 1) or r <= 0 or p <= 0 or not dk:
+        return None
+    return n, r, p, salt, dk
+
+
+def validate_password_hash(encoded: str) -> bool:
+    """Whether ``encoded`` is a hash some password can verify against. Checked when the
+    provider loads, so a hash mangled on its way into config (``$`` segments expanded by a
+    shell) declines the provider with a reason instead of serving a login nobody can pass.
+    Runs one derivation under the verifier's own limits (``maxmem=0``), so well-formed
+    parameters this runtime refuses (more memory than OpenSSL's default cap) count too."""
+    parsed = _parse_password_hash(encoded)
+    if parsed is None:
         return False
+    n, r, p, salt, dk = parsed
+    try:
+        hashlib.scrypt(b"", salt=salt, n=n, r=r, p=p, dklen=len(dk), maxmem=0)
+    except (ValueError, OverflowError, MemoryError):  # OverflowError: a parameter past C unsigned long
+        return False
+    return True
+
+
+def _verify_password(password: str, encoded: str) -> bool:
+    """Constant-time scrypt verify. False on any malformed hash string."""
+    parsed = _parse_password_hash(encoded)
+    if parsed is None:
+        return False
+    n, r, p, salt, expected = parsed
     try:
         actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected), maxmem=0)
-    except (ValueError, MemoryError):
+    except (ValueError, OverflowError, MemoryError):
         return False
     return hmac.compare_digest(actual, expected)
 
 
 # Verified against when the username is unknown so "no such user" and "wrong
-# password" take comparable time. [daveey] A fixed, well-formed hash with the
-# live cost parameters: verifying against it runs the same scrypt as a real
-# hash, and building it costs nothing at import. Hashing a dummy password here
-# ran a 16 MiB scrypt on every plugin import (each fresh-home plugin discovery
-# re-imports it), which fragmented the allocator enough to put
-# tests/tui_gateway/test_tui_gateway_server.py ~125 MB over its RSS budget.
-# No password derives the all-zero key, so the dummy never verifies.
-_DUMMY_HASH = (f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}$"
-               f"{base64.b64encode(bytes(_SCRYPT_SALT_BYTES)).decode()}${base64.b64encode(bytes(_SCRYPT_DKLEN)).decode()}")
+# password" take comparable time.
+_DUMMY_HASH = hash_password("dummy-password-for-constant-time-verify")
 
 
 # ---- Token signing (stateless HMAC-signed blobs) ----
@@ -151,6 +171,11 @@ class BasicAuthProvider(NonInteractiveMixin, DashboardAuthProvider):
             raise ValueError("username must be non-empty")
         if not password_hash:
             raise ValueError("password_hash must be non-empty")
+        if not validate_password_hash(password_hash):
+            raise ValueError(
+                "password_hash is malformed; expected "
+                "scrypt$n$r$p$<salt_b64>$<dk_b64>"
+            )
         if len(secret) < 16:
             raise ValueError("secret must be at least 16 bytes")
         self._username = username
@@ -345,6 +370,15 @@ def _settings() -> dict:
             "dashboard-auth-basic: hashed plaintext password in-memory. "
             "For production, precompute dashboard.basic_auth.password_hash "
             "and remove the plaintext password from config.")
+    if not validate_password_hash(password_hash):
+        source = ("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH"
+                  if os.environ.get("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "").strip()
+                  else "dashboard.basic_auth.password_hash")
+        raise SkipRegistration(
+            f"{source} is malformed, so no password could sign in; expected "
+            "scrypt$n$r$p$<salt_b64>$<dk_b64> exactly as hash_password prints it. "
+            "If it passed through a shell, single-quote it so its '$' segments are not expanded.",
+            level="warning")
     try:
         ttl = int(ttl_raw) if ttl_raw else _DEFAULT_TTL_SECONDS
     except ValueError:

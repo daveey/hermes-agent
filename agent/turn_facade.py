@@ -7,19 +7,38 @@ MRO unchanged.
 """
 import logging
 import uuid
-from contextlib import suppress
-from typing import Any, Dict, Generator, List, Optional
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
+_FORK_ORIGIN: ContextVar[str] = ContextVar("hermes_detached_fork_origin", default="")
+
+
+def detached_fork_origin() -> str:
+    return _FORK_ORIGIN.get()
+
+
+@contextmanager
+def bind_detached_fork_origin(origin: str) -> Iterator[None]:
+    """Scope the fork label without replacing a worker's binding for the same fork."""
+    if origin == detached_fork_origin():
+        yield
+        return
+    token = _FORK_ORIGIN.set(origin)
+    try:
+        yield
+    finally:
+        _FORK_ORIGIN.reset(token)
 
 
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
-    def _run_conversation_scoped(
+    def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,
         stream_callback: Optional[callable]=None, persist_user_message: Optional[Any]=None,
@@ -32,6 +51,10 @@ class TurnFacadeMixin:
         prelude: Optional[Generator]=None,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        # An agent built before a plugin began running its profile elsewhere (a cached gateway or
+        # dashboard session agent) runs no further turn on this host: same refusal as ``__init__``.
+        from hermes_cli.profiles_run_elsewhere import require_home_runs_here
+        require_home_runs_here()
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
@@ -41,6 +64,7 @@ class TurnFacadeMixin:
         cancel_background_review_for_live_turn(self)
 
         from agent import relay_runtime
+        from agent.agent_init_session import agent_interface
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
         from agent.conversation_loop import run_conversation
@@ -82,15 +106,14 @@ class TurnFacadeMixin:
             _review_queue.note_turn_started()
             admission = admit_durable_turn_lease(
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
-                conversation_history=conversation_history, auto_kind=persist_user_display_kind,
+                conversation_history=conversation_history,
             )
             if admission.early_result is not None:
-                if not admission.early_result.get("update_pause_unstarted"):
-                    carry_unadmitted_user_message(
-                        admission.early_result, user_message, persist_user_message,
-                        timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
-                        display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
-                    )
+                carry_unadmitted_user_message(
+                    admission.early_result, user_message, persist_user_message,
+                    timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
+                    display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
+                )
                 relay_outcome = (
                     "cancelled" if admission.early_result.get("interrupted") else "timed_out"
                 )
@@ -137,13 +160,14 @@ class TurnFacadeMixin:
             # usage into session_model_usage (task dimension) — the fix for aux spend being invisible in
             # analytics (issue #23270).
             acct_token = set_accounting_context(
-                getattr(self, "_session_db", None), getattr(self, "session_id", None)
+                getattr(self, "_session_db", None), getattr(self, "session_id", None),
+                persistence=agent_interface(self),
             )
 
-            # Keep the ContextVar scope local (agent tokens may be observed from another thread).
-            # A host that owns this thread (Hermes Console) may cancel the turn cross-thread.
-            from agent.origin_turn_custody import scope as origin_custody_scope
-            with bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self), origin_custody_scope(lease):
+            # Use the builder's turn label, not skill/memory write provenance. An ordinary turn
+            # masks any inherited fork context, while a fork worker already owns its binding.
+            with (bind_detached_fork_origin(getattr(self, "_turn_origin", None) or ""),
+                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self)):
                 try:
                     if lease is not None:
                         lease.start()
@@ -218,24 +242,6 @@ class TurnFacadeMixin:
                     # Balance note_turn_started so the idle queue's live-turn count cannot leak.
                     with suppress(Exception):
                         _review_queue.note_turn_finished()
-
-    def run_conversation(self, *args, **kwargs) -> dict[str, Any]:
-        """One local-work reservation spanning the whole turn: before the durable lease admits, through the
-        outermost finally after it releases, on every exit (including pre-agent failures)."""
-        from agent import local_work_agent
-        from hermes_cli.worker_drain_fence import admit, lease_scope
-
-        lease = admit('agent.turn')
-        try:
-            with lease_scope(lease), local_work_agent.scope("agent_turn", "agent.turn_facade.run_conversation"):
-                # Through the class, not self: callers drive this on stand-in agents (tests, relays).
-                return TurnFacadeMixin._run_conversation_scoped(self, *args, **kwargs)
-        finally:
-            if lease is not None:
-                lease.close()
-
-    # Signature (inspect/autospec) follows the scoped body; __name__/__qualname__ stay run_conversation.
-    run_conversation.__dict__["__wrapped__"] = _run_conversation_scoped
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """Final response string of one turn; ``stream_callback`` receives each text delta."""

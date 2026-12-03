@@ -40,15 +40,6 @@ pytestmark = pytest.mark.platforms("linux")  # /proc ancestry and creation times
 MARKER_SH = POSIX.with_name("marker.sh")
 
 
-def _process_exited(pid: int) -> bool:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        # Reaping can remove the path OR invalidate an already-open proc inode.
-        return True
-    return stat.rsplit(") ", 1)[1][:1] in {"Z", "X"}
-
-
 def _env(tmp_path: Path, home: Path, **extra: str) -> dict:
     env = {**os.environ, "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "HERMES_HOME": str(home),
            "HANDOFF_CAPTURE": str(tmp_path / "calls.txt"), "HERMES_RUNTIME_DIR": str(tmp_path / "store"),
@@ -433,19 +424,11 @@ def test_line_two_stays_young_through_the_r6_release_wait(tmp_path):
         while "keeping the update marker" not in (log.read_text(encoding="utf-8-sig") if log.exists() else ""):
             assert time.monotonic() < deadline and script.poll() is None, log.read_text(encoding="utf-8-sig")
             time.sleep(0.05)
-        # The invariant is "line 2 keeps being rewritten, far below the 20 min delete threshold",
-        # not "never older than N refresh ticks": a CPU-starved runner can miss a tick or two, so
-        # bound the age generously (30 s vs the 1200 s threshold) and wait for progress with a
-        # deadline instead of sleeping a fixed time.
-        seen = {int(marker.read_text(encoding="utf-8-sig").splitlines()[1])}
-        deadline = time.monotonic() + 60
-        while len(seen) < 4:  # several distinct refreshes, all inside the wait
-            assert time.monotonic() < deadline, sorted(seen)
-            time.sleep(0.2)
+        for _ in range(4):  # several refresh intervals, all inside the wait
+            time.sleep(1.5)
             pid, started = marker.read_text(encoding="utf-8-sig").splitlines()[:2]
             assert script.poll() is None and pid == _custodian(home)
-            assert time.time() - int(started) <= 30, started
-            seen.add(int(started))
+            assert time.time() - int(started) <= 3.5, started
     finally:
         completion.touch()
         if script.poll() is None:
@@ -512,7 +495,8 @@ def test_script_killed_before_the_delegate_line_appears_runs_no_update(tmp_path)
         script.kill(); script.wait()
         time.sleep(1.0)
         assert _calls(tmp_path) == [] or not any(c.startswith("update") for c in _calls(tmp_path))
-        assert all(_process_exited(pid) for pid in gate)
+        assert all(not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split(") ")[1][:1]
+                   for pid in gate)
         assert "delegate:" not in marker.read_text(encoding="utf-8-sig")
     finally:
         if lock_fd is not None:
@@ -548,7 +532,7 @@ def test_timed_out_probe_is_killed_with_its_whole_process_tree(tmp_path, perl):
     assert "rc=124" in out.stdout, out
     grandchild = int(pidfile.read_text(encoding="utf-8-sig"))
     time.sleep(0.2)
-    assert _process_exited(grandchild)
+    assert not Path(f"/proc/{grandchild}").exists() or Path(f"/proc/{grandchild}/stat").read_text(encoding="utf-8").split(") ")[1].startswith("Z")
 
 
 @pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
@@ -623,7 +607,7 @@ def test_old_desktop_stays_parked_after_the_orchestrator_is_killed_while_the_upd
             if phase == "delegate":
                 hold.touch()
                 deadline = time.monotonic() + 30
-                while not _process_exited(delegate):
+                while Path(f"/proc/{delegate}").exists() and "Z" not in Path(f"/proc/{delegate}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1][:1]:
                     assert time.monotonic() < deadline
                     time.sleep(0.05)
         probe = subprocess.run([bash, "-c", f"log() {{ :; }}; MARKER=/dev/null INSTALL_ROOT={shlex.quote(str(install))}; "

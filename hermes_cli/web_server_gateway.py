@@ -66,10 +66,11 @@ def _probe_gateway_health() -> tuple[bool, dict | None]:
 
 # ``platform-name -> (config port key, adapter default)`` for port-binding gateway platforms.
 # Mirrors PORT_BINDING_PLATFORM_VALUES (gateway/config.py) and each adapter's DEFAULT_PORT /
-# DEFAULT_WEBHOOK_PORT. Display-only data for the topology readout, not a bind source.
+# DEFAULT_WEBHOOK_PORT; a plugin platform's bound port is read from the ``listener_base`` its
+# gateway published (``shared_ingress.bind_listener``). Display-only, not a bind source.
 _PORT_BINDING_PLATFORM_PORTS: dict[str, tuple[str, int]] = {
     "webhook": ("port", 8644), "api_server": ("port", 8642), "msgraph_webhook": ("port", 8646),
-    "feishu": ("webhook_port", 8765), "wecom_callback": ("port", 8645), "bluebubbles": ("webhook_port", 8645),
+    "bluebubbles": ("webhook_port", 8645),
     "sms": ("webhook_port", 8080), "whatsapp_cloud": ("webhook_port", 8090), "line": ("port", 8646),
     "teams": ("port", 3978),
 }
@@ -78,21 +79,37 @@ _PORT_BINDING_PLATFORM_PORTS: dict[str, tuple[str, int]] = {
 _PLATFORM_DEAD_STATES = frozenset({"fatal", "disconnected", "stopped"})
 
 
+def _published_listener_port(state: dict) -> Optional[int]:
+    """Port of the ``listener_base`` (``http://host:port``) a gateway stamped after a real bind."""
+    from urllib.parse import urlsplit
+    base = state.get("listener_base")
+    if not isinstance(base, str) or not base:
+        return None
+    try:
+        return urlsplit(base).port
+    except ValueError:
+        return None
+
+
 def _profile_platform_ports(profile_home: Path, runtime: Optional[dict]) -> dict[str, int]:
     """Best-effort ``platform -> host TCP port`` for one profile's live gateway.
 
-    Ports come from the profile's own config.yaml (``gateway.platforms`` then top-level
-    ``platforms`` — later wins, matching load_gateway_config precedence), falling back to the
-    adapter default. Env-var overrides (e.g. WEBHOOK_PORT in that profile's .env) are not resolved.
+    A live adapter that stamped its real bind (``listener_base``, see ``shared_ingress.bind_listener``) reports
+    that port: it is the port actually open, and the only source for a plugin platform, read without loading
+    that profile's plugins; one that stamped None bound nothing and reports none. A record without the field
+    (an older gateway) takes ports from the profile's own config.yaml (``gateway.platforms`` then top-level
+    ``platforms`` — later wins, matching load_gateway_config precedence), falling back to the adapter default.
+    Env-var overrides (e.g. WEBHOOK_PORT in that profile's .env) are not resolved on that path.
     """
     platforms = (runtime or {}).get("platforms") or {}
-    active = [
-        name for name, state in platforms.items()
-        if name in _PORT_BINDING_PLATFORM_PORTS
-        and isinstance(state, dict)
-        and state.get("state") not in _PLATFORM_DEAD_STATES]
+    live = {name: state for name, state in platforms.items()
+            if isinstance(state, dict) and state.get("state") not in _PLATFORM_DEAD_STATES}
+    published = {name: port for name, state in live.items() if (port := _published_listener_port(state))}
+    # A stamped None is "bound nothing"; only an older record without the field falls back to config.
+    active = [name for name, state in live.items()
+              if "listener_base" not in state and name in _PORT_BINDING_PLATFORM_PORTS]
     if not active:
-        return {}
+        return published
 
     blocks: dict[str, dict] = {}
     try:
@@ -109,7 +126,7 @@ def _profile_platform_ports(profile_home: Path, runtime: Optional[dict]) -> dict
     except Exception:
         blocks = {}
 
-    ports: dict[str, int] = {}
+    ports: dict[str, int] = dict(published)
     for name in active:
         port_key, default_port = _PORT_BINDING_PLATFORM_PORTS[name]
         block = blocks.get(name) or {}
@@ -261,62 +278,9 @@ def _collect_profile_gateway_topology_cached() -> dict[str, Any]:
 def _load_configured_gateway_platforms() -> set[str]:
     """Connected platform names; synchronous by design — the first ``load_gateway_config()`` does
     platform discovery and can outlast Desktop's WS connect timeout on Windows, so ``get_status``
-    runs this in Starlette's worker pool.
-
-    [daveey] Kept on ``_platform_inputs()`` (file signatures, environment, home) up to
-    ``_PLATFORMS_MAX_AGE_S``: every Desktop ``/api/status`` poll used to reload the whole gateway config."""
+    runs this in Starlette's worker pool."""
     from gateway.config import load_gateway_config
-    global _platforms_cache
-    key = _platform_inputs()
-    now = time.monotonic()
-    with _platforms_lock:
-        hit = _platforms_cache
-    if hit is not None and hit[0] == key and now < hit[1] + _PLATFORMS_MAX_AGE_S:
-        return set(hit[2])
-    platforms = frozenset(platform.value for platform in load_gateway_config().get_connected_platforms())
-    with _platforms_lock:
-        _platforms_cache = (key, now, platforms)
-    return set(platforms)
-
-
-# [daveey] (inputs key, monotonic read time, platforms). The key is taken BEFORE the load: a write during it costs
-# one more load next poll instead of pinning the older result. The max age bounds what no key sees: a platform's
-# ``is_connected`` check may read its own state, and plugin YAML hooks run only on a load.
-_PLATFORMS_MAX_AGE_S = 60.0
-_platforms_lock = threading.Lock()
-_platforms_cache: Optional[tuple[tuple, float, frozenset]] = None
-
-
-def _reset_platforms_cache_for_tests() -> None:
-    global _platforms_cache
-    with _platforms_lock:
-        _platforms_cache = None
-
-
-def _platform_inputs() -> tuple:
-    """What ``load_gateway_config()`` reads: the home's ``config.yaml`` (through its backend), ``gateway.json`` and
-    ``.env``, the managed layer's ``config.yaml``/``.env``, and the process environment (env overrides)."""
-    from hermes_cli.config_backend import config_cache_version_or_none
-    from hermes_cli.managed_scope import get_managed_dir
-    from utils import file_cache_version
-
-    def sig(path: Path):
-        try:
-            return file_cache_version(path)
-        except OSError:
-            return None
-
-    home = get_hermes_home()
-    managed = get_managed_dir()
-    return (
-        str(home),
-        config_cache_version_or_none(home / "config.yaml"),
-        sig(home / "gateway.json"),
-        sig(home / ".env"),
-        str(managed) if managed is not None else None,
-        tuple(sig(managed / name) for name in ("config.yaml", ".env")) if managed is not None else (),
-        hash(frozenset(os.environ.items())),
-    )
+    return {platform.value for platform in load_gateway_config().get_connected_platforms()}
 
 
 _WINDOWS_11_MIN_BUILD = 22000
@@ -384,17 +348,28 @@ def _terminate_desktop_managed_gateway() -> None:
         pass  # exited between poll() and terminate()
 
 
-def _named_profile_from_action(subcommand: list[str]) -> Optional[str]:
-    """Return the named-profile selector that :func:`_profile_cli_args` puts in front of an action.
+def _split_profile_selector(subcommand: list[str]) -> tuple[Optional[str], list[str]]:
+    """The named-profile selector that :func:`_profile_cli_args` puts in front of an action, and
+    the arguments after it.
 
     Deliberately inspects only the leading selector: values after the real subcommand may
     legitimately contain ``-p`` / ``--profile`` for a nested process (``mcp add --args ...``).
     """
-    if len(subcommand) >= 2 and subcommand[0] in {"-p", "--profile"}:
-        return str(subcommand[1]).strip() or None
-    if subcommand and str(subcommand[0]).startswith("--profile="):
-        return str(subcommand[0]).split("=", 1)[1].strip() or None
-    return None
+    args = list(subcommand)
+    if len(args) >= 2 and args[0] in {"-p", "--profile"}:
+        return str(args[1]).strip() or None, args[2:]
+    if args and str(args[0]).startswith("--profile="):
+        return str(args[0]).split("=", 1)[1].strip() or None, args[1:]
+    return None, args
+
+
+def _named_profile_from_action(subcommand: list[str]) -> Optional[str]:
+    return _split_profile_selector(subcommand)[0]
+
+
+def _is_gateway_action(subcommand: list[str]) -> bool:
+    """True for a ``gateway`` command after the selector: a profile may be called ``gateway``."""
+    return _split_profile_selector(subcommand)[1][:1] == ["gateway"]
 
 
 def _is_host_gateway_spawn(subcommand: list[str]) -> bool:
@@ -403,16 +378,7 @@ def _is_host_gateway_spawn(subcommand: list[str]) -> bool:
     ``hermes gateway restart`` and ``hermes -p default gateway restart`` are the host.
     ``hermes -p coder gateway stop`` is not.
     """
-    profile = _named_profile_from_action(subcommand)
-    if profile not in (None, "default"):
-        return False
-    args = list(subcommand)
-    if profile is not None:
-        if args and args[0] in {"-p", "--profile"}:
-            args = args[2:]
-        elif args and str(args[0]).startswith("--profile="):
-            args = args[1:]
-    return bool(args) and args[0] == "gateway"
+    return _named_profile_from_action(subcommand) in (None, "default") and _is_gateway_action(subcommand)
 
 
 def _profile_action_environment(
@@ -432,21 +398,24 @@ def _profile_action_environment(
     normal startup then loads that profile's own ``.env``. A host-gateway verb (bare ``gateway``
     or ``-p default gateway``) starts from ``host_gateway_child_env`` so a named-profile dashboard
     cannot donate its dotenv to the multiplexer. Other actions without a profile selector keep
-    the historical environment exactly.
+    the historical environment, less the deployment's stamps unless the action is ``update``.
     """
     profile = _named_profile_from_action(subcommand)
     if _is_host_gateway_spawn(subcommand):
-        from tools.environments.local import host_gateway_child_env
+        from terminal_backends.local import host_gateway_child_env
         action_env = host_gateway_child_env()
     elif profile is None:
         action_env = dict(os.environ)
+        if subcommand[:1] != ["update"]:  # update restarts gateways and keeps the deployment's stamps
+            from terminal_backends.local import drop_deployment_stamps
+            drop_deployment_stamps(action_env)
     else:
         from hermes_cli.env_loader import (
             _PROFILE_MANAGED_ENV_KEYS, _env_keys_defined_in_dotenv, get_secret_source_values,
         )
         from hermes_cli.web_server_profiles import _resolve_profile_dir
         from hermes_constants import apply_subprocess_home_env, get_default_hermes_root, is_launch_only_env_key
-        from tools.environments.local import build_subprocess_env, strip_launch_profile_env
+        from terminal_backends.local import build_subprocess_env, strip_launch_profile_env
 
         target_home = _resolve_profile_dir(profile)
         action_env = build_subprocess_env(base=os.environ, scrub_secrets=True)
@@ -475,6 +444,9 @@ def _profile_action_environment(
         # and resolves to the same validated directory.
         action_env["HERMES_HOME"] = str(target_home)
         apply_subprocess_home_env(action_env)
+        if _is_gateway_action(subcommand):  # as host_gateway_child_env does: install can start one too
+            from terminal_backends.local import keep_deployment_stamps
+            keep_deployment_stamps(action_env)
 
     action_env["HERMES_NONINTERACTIVE"] = "1"
     # A config.yaml allow_all_users grant bridged into os.environ must not outlive the config that
@@ -532,19 +504,25 @@ def _action_targets_system_gateway(subcommand: list[str]) -> bool:
 
 
 def _spawn_hermes_action(
-    subcommand: list[str], name: str, *, env_overrides: Optional[dict[str, str]] = None
+    subcommand: list[str], name: str, *, env_overrides: Optional[dict[str, str]] = None,
+    output: Optional[Any] = None,
 ) -> subprocess.Popen:
-    """Spawn ``hermes <subcommand>`` detached (via ``hermes_cli.main``) and record the handle."""
+    """Spawn ``hermes <subcommand>`` detached (via ``hermes_cli.main``) and record the handle.
+
+    With *output* (an open binary file the caller owns, reads and closes), the child writes there instead
+    of the shared action log and nothing is recorded in the shared action tables, so the generic
+    action-status route never sees it."""
     from hermes_cli.web_server import PROJECT_ROOT
-    _ACTION_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = open(_ACTION_LOG_DIR / _ACTION_LOG_FILES[name], "ab", buffering=0)
+    if output is None:
+        _ACTION_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_file = output if output is not None else open(_ACTION_LOG_DIR / _ACTION_LOG_FILES[name], "ab", buffering=0)
     section_start = os.fstat(log_file.fileno()).st_size
     # The header carries the action id durably: the update's completion marker lands in the ROOT
     # update.log every profile shares, and only this id ties one to the action THIS log started.
     action_id = (env_overrides or {}).get("HERMES_ACTION_ID")
     stamp = time.strftime('%Y-%m-%d %H:%M:%S') + (f" {action_id}" if action_id else "")
     log_file.write(f"\n=== {name} started {stamp} ===\n".encode())
-    if action_id:
+    if action_id and output is None:
         # ...and a sidecar keeps it once build output pushes the header past the status route's
         # bounded tail, or the log rotates: a restarted dashboard still knows which action it ran.
         from hermes_cli.runtime_state import _atomic_bytes
@@ -607,6 +585,8 @@ def _spawn_hermes_action(
         log_file.write(f"{name}: spawn failed: {exc}\n".encode())
         log_file.close()
         raise
+    if output is not None:
+        return proc
     log_file.close()  # child holds its own dup'd fd; keeping ours leaks one per action
     _ACTION_RESULTS.pop(name, None)
     _ACTION_COMMANDS[name] = tuple(subcommand)
@@ -802,7 +782,7 @@ def _split_text_for_speak_stream(text: str, cap: int) -> list:
     Deliberately NOT unified with gateway.platforms.helpers' split_text_fence_aware: this
     reflows whitespace (sentences re-joined with single spaces) and has no fence semantics.
     """
-    from tools.tts_streaming import SENTENCE_BOUNDARY_RE as _SENTENCE_BOUNDARY_RE
+    from speech.synthesis.streaming import SENTENCE_BOUNDARY_RE as _SENTENCE_BOUNDARY_RE
     cap = cap if cap and cap > 0 else 4000
     pieces, buf = [], ""
     for sentence in filter(str.strip, _SENTENCE_BOUNDARY_RE.split(text)):
@@ -826,15 +806,7 @@ _SESSION_LIST_HEAVY_FIELDS = ("system_prompt", "model_config")
 
 
 def _strip_session_list_rows(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    from hermes_state import SessionDB
     for s in sessions:
-        # Project the stored route's provider before ``model_config`` goes: the desktop composer shows a
-        # chat's own model/provider while its agent is not loaded, instead of the profile default's.
-        if "model_provider" not in s and ("model_config" in s or "billing_provider" in s):
-            try:
-                s["model_provider"] = str(SessionDB.session_gateway_runtime(s).get("provider") or "") or None
-            except Exception:
-                s["model_provider"] = None
         for key in _SESSION_LIST_HEAVY_FIELDS:
             s.pop(key, None)
     return sessions

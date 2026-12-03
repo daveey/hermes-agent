@@ -22,7 +22,6 @@ import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_owner_chat import declared_producer as _declared_producer
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
@@ -182,17 +181,9 @@ def _create_swarm_uncommitted(
         _require_text(spec.profile, f"workers[{i}].profile")
         _require_text(spec.title, f"workers[{i}].title")
 
-    from hermes_cli.kanban import _agent_invoked
-    from hermes_cli.kanban_cli_body import session_identity
-    import os
-    creator = os.environ.get('HERMES_KANBAN_TASK')
-    _, session = session_identity(bool(creator))
     common = dict(
         created_by=created_by, tenant=tenant,
         workspace_kind=workspace_kind, workspace_path=workspace_path,
-        session_id=session, creator_task_id=creator,
-        require_scope_authority=bool(creator) or _agent_invoked(),
-        owner_producer=None if creator or _agent_invoked() else _declared_producer(),
     )
     root = kb.create_task(
         conn,
@@ -203,7 +194,7 @@ def _create_swarm_uncommitted(
         assignee=created_by,
         priority=priority,
         idempotency_key=idempotency_key,
-        initial_status="blocked", lint_blocked=False,
+        initial_status="blocked",
         **common,
     )
 

@@ -8,7 +8,6 @@ import * as fs from 'node:fs'
 import * as net from 'node:net'
 import * as path from 'node:path'
 
-import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { MOCK_REPLY, startMockServer } from '../../../tests-js/scripts/mock-server'
 
 import {
@@ -17,6 +16,7 @@ import {
   launchDesktop,
   type Sandbox,
 } from './fixtures'
+import { writeEnvFile, writeMockProviderConfig } from '../../../tests-js/scripts/mock-provider-config'
 import { collectErrorBanners, type ElectronApplication, expect, installErrorBannerGuard, type Page, test } from './test'
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..')
@@ -123,11 +123,11 @@ async function stopRemote(child: ChildProcess | undefined): Promise<void> {
   }
 }
 
-const gateway = (page: Page) => page.getByRole('button', { name: /^Registered gateways: / })
+const gateway = (page: Page) => page.getByRole('button', { name: /^Machines: / })
 const composer = (page: Page) => page.locator('[data-slot="composer-root"] [contenteditable="true"]').filter({ visible: true }).first()
 
 async function expectReady(page: Page, label: string): Promise<void> {
-  await expect(gateway(page)).toHaveAttribute('aria-label', `Registered gateways: ${label}`, { timeout: 90_000 })
+  await expect(gateway(page)).toHaveAttribute('aria-label', `Machines: ${label}`, { timeout: 90_000 })
   await expect(page.locator('[data-slot="statusbar"]').getByText('ready', { exact: true })).toBeVisible({ timeout: 90_000 })
   await expect(composer(page)).toBeEditable()
 }
@@ -138,10 +138,8 @@ async function switchTo(page: Page, label: string): Promise<void> {
   await expectReady(page, label)
 }
 
-async function newSession(page: Page, label: string, profilePinned = false): Promise<void> {
-  // Ordinary peers retain the selected gateway; explicit profile windows use
-  // session.new's boot-owner routing. Neither action stacks a sidebar + tab.
-  await page.keyboard.press(profilePinned ? 'ControlOrMeta+n' : 'ControlOrMeta+Shift+n')
+async function newSession(page: Page, label: string): Promise<void> {
+  await page.locator('[data-tour="sidebar-nav-new-session"]').click()
   await expectReady(page, label)
   // Query the menu after the reset as well: the checked connection must agree
   // with the ready statusbar, not merely retain its pre-click text for a frame.
@@ -310,6 +308,6 @@ peerTest('explicit profile window returns to its boot owner on New session', asy
   installErrorBannerGuard(pinned)
   await expectReady(pinned, REMOTE_LABEL)
   await switchTo(pinned, LOCAL_LABEL)
-  await newSession(pinned, REMOTE_LABEL, true)
+  await newSession(pinned, REMOTE_LABEL)
   await expectReady(source, LOCAL_LABEL)
 })

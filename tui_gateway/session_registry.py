@@ -6,18 +6,11 @@ import re
 
 from .method_ctx import bind_module
 
-
-def _client_failure(session: dict):
-    """The RPC error ``data`` a client sees: ``agent_failure`` minus the replay-only ``failure_resets_at``."""
-    from tui_gateway.credential_failure import client_failure_fields
-    return client_failure_fields(session.get("agent_failure"))
-
-
 def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
     ready = session.get("agent_ready")
     if ready is not None and not ready.wait(timeout=timeout):
         return _err(rid, 5032, AGENT_STILL_STARTING)
-    return _err(rid, 5032, err, data=_client_failure(session)) if (err := session.get("agent_error")) else None
+    return _err(rid, 5032, err) if (err := session.get("agent_error")) else None
 
 
 # The deferred prompt path waits in short slices so a cancel is honored promptly and a slow
@@ -35,14 +28,6 @@ def _agent_build_wait_cap() -> float:
         if raw is not None and float(raw) > 0:
             return float(raw)
     return 600.0
-
-
-def _agent_build_in_flight(session: dict) -> bool:
-    """True while this record's deferred agent build is still running (ready unset, build thread alive)."""
-    ready = session.get("agent_ready")
-    build_thread = session.get("_agent_build_thread")
-    return (ready is not None and not ready.is_set()
-            and build_thread is not None and build_thread.is_alive())
 
 
 def _wait_agent_for_prompt(session: dict, rid: str, sid: str) -> dict | None:
@@ -75,8 +60,7 @@ def _wait_agent_for_prompt(session: dict, rid: str, sid: str) -> dict | None:
         build_thread = session.get("_agent_build_thread")
         if build_thread is not None and not build_thread.is_alive() and not ready.is_set():
             # _build's finally guarantees ready.set(); dead thread + unset ready = died hard.
-            return _err(rid, 5032, session.get("agent_error") or "agent initialization failed before completing",
-                        data=_client_failure(session))
+            return _err(rid, 5032, session.get("agent_error") or "agent initialization failed before completing")
         if not notified_slow and waited >= _AGENT_BUILD_SLOW_NOTICE_AFTER:
             notified_slow = True  # one keyed, replace-in-place notice (toast / status bar)
             _emit("notification.show", sid, {
@@ -85,7 +69,7 @@ def _wait_agent_for_prompt(session: dict, rid: str, sid: str) -> dict | None:
                 "key": _AGENT_BUILD_SLOW_NOTICE_KEY, "id": _AGENT_BUILD_SLOW_NOTICE_KEY})
     if notified_slow:
         _emit("notification.clear", sid, {"key": _AGENT_BUILD_SLOW_NOTICE_KEY})
-    return _err(rid, 5032, err, data=_client_failure(session)) if (err := session.get("agent_error")) else None
+    return _err(rid, 5032, err) if (err := session.get("agent_error")) else None
 
 
 def _bind_build_profile_scopes(profile_home: str | None):
@@ -138,7 +122,7 @@ def _wire_session_agent(sid: str, key: str, agent) -> bool:
     display.memory_notifications."""
     notify_registered = False
     with contextlib.suppress(Exception):
-        from tools.approval import load_permanent_allowlist, register_gateway_notify
+        from approval.gate import load_permanent_allowlist, register_gateway_notify
         register_gateway_notify(key, lambda data: _emit_approval_request(sid, data))
         notify_registered = True
         load_permanent_allowlist()
@@ -210,8 +194,10 @@ def _announce_built_agent(sid: str, key: str, current: dict, agent) -> None:
     _schedule_mcp_late_refresh(sid, agent)  # servers slower than the bounded discovery wait land here
 
 
-def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered: bool, scopes, session_db) -> None:
-    """Release build scopes and settle ownership of the late notify registration + dedicated db handle."""
+def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered: bool, scopes, session_db,
+                        persistence=None) -> None:
+    """Release build scopes and settle ownership of the late notify registration + dedicated db handle (and the
+    storage interface handle beside it)."""
     if scopes is not None:
         _release_build_profile_scopes(scopes)
     # Reaped after the agent was attached: _attach_worker closed the worker; only a late notify
@@ -220,59 +206,14 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
         replaced = _sessions.get(sid) is not current
     if replaced and notify_registered:
         with contextlib.suppress(Exception):
-            from tools.approval import unregister_gateway_notify
+            from approval.gate import unregister_gateway_notify
             unregister_gateway_notify(key)
     # Dedicated profile handle: hand it to the agent that will be torn down, else close it (build
     # failed, or `replaced`: this agent is discarded and _teardown_session never reaches it).
     if session_db is not None and not _transfer_db_to_agent(None if replaced else current.get("agent"), session_db):
         with contextlib.suppress(Exception):
             session_db.close()
-
-
-def _requested_model(session: dict) -> str:
-    """[daveey] The model this session asked for (its override, else the config default): names a fallback chain's
-    pin when the pin's ``AuthError`` entry carries no model. "" when none is known; never invented."""
-    try:
-        resume = session.get("resume_runtime_overrides")
-        resumed = resume.get("model_override") if isinstance(resume, dict) else None
-        for override in (session.get("model_override"), resumed):
-            model = override.get("model") if isinstance(override, dict) else override
-            if isinstance(model, str) and model.strip():
-                return model.strip()
-        cfg_model = _load_cfg().get("model")
-        model = cfg_model.get("default") if isinstance(cfg_model, dict) else cfg_model
-        return model.strip() if isinstance(model, str) else ""
-    except Exception:  # health: allow BLE001 -- the pin is then named by its provider alone
-        logger.warning("agent build: could not read the requested model", exc_info=True)
-        return ""
-
-
-def _record_failure_route(failure: dict, error: BaseException, pin_model: str = "", now: float | None = None) -> None:
-    """[daveey] The pinned route whose quota wall refused the build and the earliest reset across the chain (for
-    an all-walled fallback chain, every route, pin first, in ``walls``): the turn waiting on it closes as a route
-    refusal (``methods_prompt._agent_init_failure_surface``). Server-side only, like ``failure_resets_at``
-    (``credential_failure.client_failure_fields`` drops it); cleared when a build starts. A chain's earliest
-    reset also fills ``failure_resets_at`` (the replay clock and the client's ``reset_at``)."""
-    try:
-        from agent.model_routing_unavailable import quota_refusal_walls
-        walls = quota_refusal_walls(error, pin_model, now)
-    except Exception:  # health: allow BLE001 -- the generic init-failure card still goes out
-        logger.warning("agent build: could not read the quota wall of %r", error, exc_info=True)
-        return
-    if walls is None:
-        return
-    from agent.model_routing_unavailable import _terminal_refusal
-    from hermes_cli.fallback_errors import ProviderFallbackError
-    (provider, model, _, _), earliest = walls[0], min(w[2] for w in walls)
-    failure["failure_route"] = {"provider": provider, "model": model, "resets_at": earliest}
-    # A fallback chain, wrapped or not, even one whose routes all folded into the pin.
-    if isinstance(_terminal_refusal(error), ProviderFallbackError):
-        failure["failure_route"]["walls"] = [
-            {"provider": p, "model": m, "resets_at": r, "kind": k} for p, m, r, k in walls]
-        failure.setdefault("failure_resets_at", earliest)
-        # The pin's pool may have named its own (later) reset; the client's clock is when a route serves again.
-        if not isinstance(reset := failure.get("reset_at"), (int, float)) or earliest < reset:
-            failure["reset_at"] = earliest
+        _release_persistence(persistence)
 
 
 def _start_agent_build(sid: str, session: dict) -> None:
@@ -292,9 +233,6 @@ def _start_agent_build(sid: str, session: dict) -> None:
             return
         session["agent_build_started"] = True
         session.pop("lazy", None)  # now genuinely mid-construction: restore the "still starting" eviction exemption
-        # [daveey] A wall recorded by an earlier failed build says nothing about this one (``_record_failure_route``).
-        if isinstance(failure := session.get("agent_failure"), dict):
-            failure.pop("failure_route", None)
     key = session["session_key"]
 
     def _build() -> None:
@@ -306,9 +244,13 @@ def _start_agent_build(sid: str, session: dict) -> None:
             session["agent_error"] = AGENT_BUILD_ABANDONED
             ready.set()
             return
-        notify_registered, scopes, session_db = False, None, None
+        notify_registered, scopes, session_db, persistence = False, None, None, None
         profile_home = current.get("profile_home")
         try:
+            # Before the profile's scope is bound or its MCP servers are started: ``AIAgent`` refuses
+            # a profile a plugin runs elsewhere, but only after discovery has spawned them.
+            from hermes_cli.profiles_run_elsewhere import require_home_runs_here
+            require_home_runs_here(profile_home or None)
             if not _await_resume_history(sid, current):
                 # Replaced mid-build: the finally still sets ``agent_ready`` with ``agent`` None, so record
                 # why — a turn admitted against this record refuses with the real reason (#111531).
@@ -321,13 +263,14 @@ def _start_agent_build(sid: str, session: dict) -> None:
             scopes = _bind_build_profile_scopes(profile_home)
             if profile_home:
                 session_db = _open_profile_session_db(profile_home)
+                persistence = _persistence_beside(session_db)
             try:
                 from tui_gateway.entry import ensure_mcp_discovery_started
                 ensure_mcp_discovery_started()
             except Exception:
                 logger.warning("MCP discovery startup failed", exc_info=True)
             try:
-                agent = _make_agent(sid, key, **_deferred_build_agent_kwargs(current, session_db))
+                agent = _make_agent(sid, key, persistence=persistence, **_deferred_build_agent_kwargs(current, session_db))
             finally:
                 _clear_session_context(tokens)
             # Attach atomically against session teardown: ``session.close`` may have popped this
@@ -347,35 +290,24 @@ def _start_agent_build(sid: str, session: dict) -> None:
             notify_registered = _wire_session_agent(sid, key, agent)
             _announce_built_agent(sid, key, current, agent)
         except (Exception, ConfigBackendUnavailable) as e:  # health: allow BLE001 -- reported as agent_error + error event
-            from tui_gateway.credential_failure import (
-                build_failure_fields, client_failure_fields, provider_not_configured)
-            current["agent_failure"] = build_failure_fields(e, current)
-            # [daveey] A typed quota/route exhaustion knows when it clears: an automation replay waits for it.
-            resets_at = getattr(e, "resets_at", None)
-            if (isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool)
-                    and "failure_resets_at" not in current["agent_failure"]):
-                current["agent_failure"]["failure_resets_at"] = float(resets_at)
+            from agent.auxiliary_unavailable import ProviderNotConfiguredError
             current["agent_error"] = str(e)
-            pin_model, failed_at = _requested_model(current), time.time()  # one clock for the record and the toast
-            _record_failure_route(current["agent_failure"], e, pin_model, failed_at)
-            # Logged: a failed build otherwise leaves no trace, so a prompt waiting on it reads in agent.log as
-            # a message that "never ran" (the client only got an event, which a disconnect can lose). [daveey]
-            from tui_gateway.build_diagnostics import log_build_failure
-            log_build_failure(logger, sid, key, e)
             # A client can route "no provider is set up" to its setup flow instead of a dead-end
             # error toast — but only if it can tell. The sentence is for the reader, the code is
             # for the client; older clients keep matching the text.
             _emit("error", sid, {
-                "message": agent_init_failed_message(e, pin_model, failed_at), **client_failure_fields(current["agent_failure"]),
-                **({"code": "provider_not_configured"} if provider_not_configured(e)
-                   and current["agent_failure"].get("failure_kind") != "exhausted" else {})})
+                "message": agent_init_failed_message(e),
+                **({"code": "provider_not_configured"} if isinstance(e, ProviderNotConfiguredError) else {})})
         finally:
             _finish_agent_build(
-                sid, key, current, notify_registered=notify_registered, scopes=scopes, session_db=session_db)
+                sid, key, current, notify_registered=notify_registered, scopes=scopes, session_db=session_db,
+                persistence=persistence)
             ready.set()
 
-    from tui_gateway.turn_admission import start_build_work
-    start_build_work(session, _build)
+    build_thread = threading.Thread(target=_build, daemon=True)
+    # _wait_agent_for_prompt handle: dead thread + unset agent_ready = died hard; waiters must not sit out the cap.
+    session["_agent_build_thread"] = build_thread
+    build_thread.start()
 
 
 def _sess_nowait(params, rid):
@@ -414,7 +346,7 @@ def _sess_building(params, rid):
 def _init_session(
     sid: str, key: str, agent, history: list, cols: int = 80, cwd: str | None = None,
     session_db=None, source: str | None = None, profile_home: str | None = None,
-    explicit_cwd: bool = False, auth_user_id=...):
+    explicit_cwd: bool = False):
     now = time.time()
     with _sessions_lock:
         _sessions[sid] = {
@@ -430,9 +362,7 @@ def _init_session(
             "model_override": None,
             # Async events go to the transport that created the session (stdio for Ink, WS for the dashboard).
             "transport": current_transport() or _stdio_transport,
-            # Omitted for new starts; explicit None preserves a resumed NULL owner.
-            "auth_user_id": (_transport_auth_user_id(current_transport())
-                             if auth_user_id is ... else auth_user_id),
+            "auth_user_id": _transport_auth_user_id(current_transport()),
         }
         _session_todo_state(_sessions[sid])
     _hydrate_session_cwd(sid, key, session_db, profile_home)
@@ -619,39 +549,42 @@ def _schedule_agent_build(sid: str, delay: float = 0.05) -> None:
         if (session := _sessions.get(sid)) is not None:
             _start_agent_build(sid, session)
             _maybe_notify_auto_prune(sid, session.get("profile_home"))
-    from tui_gateway.turn_admission import start_build_work
-    start_build_work(_sessions.get(sid) or {}, _run, delay=delay)
+    timer = threading.Timer(delay, _run)
+    timer.daemon = True
+    timer.start()
 
 
-def _load_resume_transcript(db, stored_id: str, *, model_history_only: bool = False) -> tuple[list, list, list]:
+def _load_resume_transcript(persistence, stored_id: str, *, model_history_only: bool = False) -> tuple[list, list, list]:
     """(raw_history, display_history, ancestor_prefix) for a cold resume. The full lineage is materialized
     only while it fits sessions.max_resume_messages (the transcript is REST-paginated), else the tip alone."""
-    from hermes_state import SessionResumeTooLargeError
+    from persistence.conversation.messages import ConversationRequest, ResumeTooLarge
+    from storage_limits import resolved_max_resume_messages
+    tip = ConversationRequest(repair_alternation=True, include_row_ids=True)
     if model_history_only:
-        raw_history = db.get_messages_as_conversation(
-            stored_id, repair_alternation=True, include_row_ids=True)
+        raw_history = [m.as_openai_message() for m in persistence.messages.read_conversation(stored_id, tip)]
         return raw_history, [], []
     prefix_fits = True
-    guard = getattr(db, "assert_resume_safe", None)
-    if callable(guard):
-        try:
-            guard(stored_id)
-        except SessionResumeTooLargeError as exc:
-            prefix_fits = False
-            logger.info("resume %s: compression lineage exceeds the resume limit (%s); hydrating the tip segment only",
-                        stored_id, exc)
-        except Exception:
-            logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
+    try:
+        persistence.messages.assert_resume_safe(stored_id, max_messages=resolved_max_resume_messages())
+    except ResumeTooLarge as exc:
+        prefix_fits = False
+        logger.info("resume %s: compression lineage exceeds the resume limit (%s); hydrating the tip segment only",
+                    stored_id, exc)
+    except Exception:
+        logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
     if prefix_fits:
-        raw_history, display_history = db.get_resume_conversations(stored_id)
-        return raw_history, display_history, db.get_ancestor_display_prefix(stored_id)
-    raw_history = db.get_messages_as_conversation(stored_id, repair_alternation=True, include_row_ids=True)
+        resume = persistence.messages.read_resume_conversations(stored_id)
+        prefix = persistence.lineage.ancestor_display_prefix(stored_id)
+        return ([m.as_openai_message() for m in resume.model], [m.as_openai_message() for m in resume.display],
+                [m.as_openai_message() for m in prefix])
+    raw_history = [m.as_openai_message() for m in persistence.messages.read_conversation(stored_id, tip)]
     return raw_history, raw_history, []
 
 
-def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool = False,
+def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool = False, persistence=None,
                                model_history_only: bool = False) -> None:
-    """Load a cold resume's transcript off the JSON-RPC response path."""
+    """Load a cold resume's transcript off the JSON-RPC response path; releases ``persistence`` (the storage
+    interface handle beside ``db``) when done."""
 
     def _run() -> None:
         session = _sessions.get(sid)
@@ -659,16 +592,15 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
             if session is None:
                 return
             _emit("session.resume_progress", sid, {"phase": "history", "status": "loading"})
-            # Read-only mount (#85303): hydration is a read; an ended row stays ended —
-            # the first real turn (prompt.submit) reopens it. But a restart discarded the
-            # busy-queue, so retire never-drained accept rows (#125577) before the read —
-            # with #128508 the reopen (and its retire) no longer runs on this path.
-            # Best-effort like the resume guard: a handle without the method skips it.
-            retire = getattr(db, "retire_undrained_queue_rows", None)
-            if callable(retire):
-                retire(stored_id)
-            raw_history, display_history, prefix = _load_resume_transcript(
-                db, stored_id, model_history_only=model_history_only)
+            with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as handle:
+                # Read-only mount (#85303): hydration is a read; an ended row stays ended —
+                # the first real turn (prompt.submit) reopens it. But a restart discarded the
+                # busy-queue, so retire never-drained accept rows (#125577) before the read —
+                # with #128508 the reopen (and its retire) no longer runs on this path.
+                if handle is not None:
+                    handle.sessions.retire_undrained_queue_rows(stored_id)
+                raw_history, display_history, prefix = _load_resume_transcript(
+                    handle, stored_id, model_history_only=model_history_only)
             # Display keeps the full transcript; the model-fed history uses the
             # same canonicalization as gateway resume and the send path.
             history = canonicalize_replay_history(raw_history)
@@ -706,6 +638,7 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
                     db.close()
                 except Exception:
                     logger.debug("failed to close resume db for %s", sid, exc_info=True)
+            _release_persistence(persistence)
     threading.Thread(target=_run, daemon=True).start()
 
 
@@ -727,30 +660,9 @@ def _session_live_status(sid: str, session: dict) -> str:
 
 def _session_live_title(session: dict, key: str) -> str:
     title = str(session.get("pending_title") or "").strip()
-    with contextlib.suppress(Exception), _session_db(session) as db:
-        title = str(db.get_session_title(key) or title or "").strip() if db is not None else title
+    with contextlib.suppress(Exception), _session_db(session) as db, _persistence_for(db) as persistence:
+        title = str(persistence.sessions.get_title(key) or title or "").strip() if persistence is not None else title
     return title
-
-
-def _session_live_last_active(session: dict, now: float) -> float:
-    """[daveey] ``last_active`` for a live-list row. ``session["last_active"]`` is stamped only when a
-    turn starts or ends, so for a RUNNING turn fold in the agent's activity clock (stamped by API waits,
-    stream tokens and tool heartbeats; isolated turns mirror it as ``_compute_host_activity_ns``).
-    Desktop reads a running row whose ``last_active`` is 5+ min old as stalled (red sidebar stripe), so
-    without this every turn longer than 5 min painted stuck while its tools were still running."""
-    stamp = float(session.get("last_active") or session.get("created_at") or now)
-    if not session.get("running"):
-        return stamp
-    candidates = [stamp]
-    with contextlib.suppress(Exception):
-        ts = getattr(session.get("agent"), "_last_activity_ts", None)
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-            candidates.append(float(ts))
-    with contextlib.suppress(Exception):
-        ns = session.get("_compute_host_activity_ns")
-        if session.get("_compute_host_turn_id") and isinstance(ns, int) and not isinstance(ns, bool):
-            candidates.append(now - max(0.0, (time.perf_counter_ns() - ns) / 1_000_000_000))
-    return min(max(candidates), now)
 
 
 def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
@@ -769,7 +681,7 @@ def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
     now = time.time()
     return {
         "current": sid == current_sid, "id": sid,
-        "last_active": _session_live_last_active(session, now),
+        "last_active": float(session.get("last_active") or session.get("created_at") or now),
         "message_count": len(history),
         "model": str(getattr(agent, "model", "") or _resolve_model()), "preview": preview,
         "session_key": key, "started_at": float(session.get("created_at") or now), "status": status,
@@ -807,19 +719,8 @@ def _fallback_session_info(session: dict) -> dict:
     cwd = _session_cwd(session)
     return {
         "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd), "lazy": True,
-        # The session's own restored route (resume's model_override), not the profile default: an unbuilt
-        # resumed chat reported the default's model, so the desktop painted another model's options.
-        **_lazy_info_route(session, _stored_route_override(session)), "skills": {}, "tools": {},
-        "desktop_contract": DESKTOP_BACKEND_CONTRACT,
+        **_lazy_info_route(session, {}), "skills": {}, "tools": {}, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
     }
-
-
-def _stored_route_override(session: dict) -> dict:
-    """``{model, provider}`` from an unbuilt session's restored ``model_override`` (empty when none)."""
-    override = session.get("model_override")
-    if not isinstance(override, dict) or not override.get("model"):
-        return {}
-    return {"model": override.get("model"), "provider": override.get("provider") or ""}
 
 
 def _durable_ids(msg) -> set:
@@ -875,17 +776,19 @@ def _reconcile_display_with_live(db_display: list[dict], in_memory: list[dict]) 
 def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> list[dict]:
     """User-visible DISPLAY projection for a live/warm session: the persisted display lineage (same read as
     resume/REST so the payloads agree) reconciled with the in-memory tail; in-memory when the DB is unavailable."""
+    from persistence.conversation.messages import ConversationRequest, TranscriptView
     key = session.get("session_key")
-    if db is not None and key:
-        try:
-            # include_compacted: a compacted session's archived turns are still the user's
-            # conversation; without them a warm switch repainted the chat as summary + tail only.
-            display = db.get_messages_as_conversation(
-                key, include_ancestors=True, include_row_ids=True, include_compacted=True)
-            # See #92080.
-            return _reconcile_display_with_live(display, in_memory_fallback)
-        except Exception:
-            logger.debug("live display projection read failed", exc_info=True)
+    with _persistence_for(db) as persistence:
+        if persistence is not None and key:
+            try:
+                # The DISPLAY view: a compacted session's archived turns are still the user's
+                # conversation; without them a warm switch repainted the chat as summary + tail only.
+                display = [m.as_openai_message() for m in persistence.messages.read_conversation(
+                    key, ConversationRequest(view=TranscriptView.DISPLAY, include_lineage=True, include_row_ids=True))]
+                # See #92080.
+                return _reconcile_display_with_live(display, in_memory_fallback)
+            except Exception:
+                logger.debug("live display projection read failed", exc_info=True)
     return in_memory_fallback
 
 
@@ -911,10 +814,6 @@ def _live_session_payload(
     else:
         with _session_db(session) as db:
             history = _live_visible_history(session, db, in_memory_history)
-    if not (inflight or queued or running):
-        # A reattach after the frame that ended the turn was lost: show the unanswered message as not sent.
-        with contextlib.suppress(Exception), _session_db(session) as db:
-            inflight = _unanswered_turn_inflight(session, in_memory_history, db)
     # message_count follows _resume_response: the stored size when messages are omitted, else the wire count
     # (a hidden seed row is in ``history`` but never on the wire).
     messages = ([] if omit_messages else

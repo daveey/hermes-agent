@@ -22,6 +22,7 @@ import pytest
 from hermes_cli.gateway_client import GatewayRPCError
 from tests.acp_adapter.test_gateway_sessions import editor, viewer
 from tests.gateway.test_normal_runtime_boot import control
+from tests.process_scan import children_matching
 from tests.waiting import async_wait_until
 
 
@@ -214,15 +215,7 @@ def _policies(home, *session_ids):
 
 
 def _peers_running(pid):
-    peers = []
-    for child in psutil.Process(pid).children(recursive=True):
-        try:
-            if any('peer.py' in part for part in child.cmdline()):
-                peers.append(child)
-        except psutil.NoSuchProcess:
-            # Closing a peer can exit (ZombieProcess) or reap it after enumeration.
-            continue
-    return peers
+    return children_matching(pid, lambda child: any('peer.py' in part for part in child.cmdline()), recursive=True)
 
 
 @pytest.mark.platforms("linux")

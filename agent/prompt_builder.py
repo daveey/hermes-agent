@@ -22,13 +22,13 @@ from hermes_constants import (
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS, SKILL_SUPPORT_DIRS,
-    TIER_LOCAL, extract_skill_conditions, extract_skill_description,
-    get_disabled_skill_names, get_skill_search_roots,
-    iter_skill_index_files, parse_frontmatter, render_skill_triggers, skill_index_triggers_enabled, skill_matches_apps,
-    skill_matches_environment, skill_matches_platform, skill_matches_platform_list,
+    EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
+    TIER_LOCAL, clip_skill_description, extract_skill_conditions, extract_skill_description,
+    get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
+    iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
+    skill_matches_platform, skill_matches_platform_list,
 )
-from tools.threat_patterns import scan_for_threats as _scan_for_threats
+from approval.threat_patterns import scan_for_threats as _scan_for_threats
 from utils import atomic_json_write, file_cache_version
 
 logger = logging.getLogger(__name__)
@@ -263,20 +263,10 @@ SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skil
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
     "You have been assigned ONE task from the shared board at `~/.hermes/kanban.db`. Your task id is in "
-    "`$HERMES_KANBAN_TASK` (in terminal and execute_code shells it is `$HERMES_KANBAN_WORKER_TASK`: they never get "
-    "`$HERMES_KANBAN_TASK`); your workspace is `$HERMES_KANBAN_WORKSPACE`. The `kanban_*` tools in your schema are your "
+    "`$HERMES_KANBAN_TASK`; your workspace is `$HERMES_KANBAN_WORKSPACE`. The `kanban_*` tools in your schema are your "
     "primary coordination surface — they write directly to the shared SQLite DB and work regardless of terminal "
     "backend (local/docker/modal/ssh).\n"
     "\n"
-    "## Model-neutral routing\n"
-    "Kanban tasks must not require a concrete model or provider, including review handoffs and delegated review. "
-    "Use class/tier or capability requirements and dynamic eligible routes instead. This policy supersedes "
-    "legacy named-model mandates in card text or skills. Preserve authenticated model attribution as audit provenance. "
-    "Independent review requires genuine separate execution/session and exact-head approval, not a different model; "
-    "when no qualified independent route has capacity, fail closed and report "
-    "the actual eligibility/quota wall, not a CPU slot shortage. Never bypass reserves, budgets, safety approvals "
-    "or exact-head CI, and never change a running agent's client to implement a stored routing edit. "
-    "Interactive chat model selection is outside this policy.\n\n"
     "## Lifecycle\n\n"
     "1. **Orient.** Call `kanban_show()` first (no args — it defaults to your task). The response includes title, "
     "body, parent-task handoffs (summary + metadata), any prior attempts on this task if you're a retry, the full "
@@ -289,57 +279,9 @@ KANBAN_GUIDANCE = (
     "`kanban.dispatch_stale_timeout_seconds` (default 4 hours) when no heartbeat has arrived in the last hour. A "
     "reclaim re-queues the task as `ready` without penalty (no failure counter tick), but you lose your current run's "
     "progress.\n"
-    "   **Runtime budget.** A card with `max_runtime_seconds` is SIGTERMed at the cap. Near it you get a "
-    "`[Kanban soft deadline]` message: if you will not finish within minutes, call `kanban_continue(checkpoint=...)` "
-    "(done so far, current state, next steps, background PIDs/process ids/logs to re-adopt) and end your turn; a "
-    "fresh run resumes from the checkpoint and it never counts as a failure or a block. Do not burn runtime in "
-    "sleep/poll loops: for waits over ~10 minutes (CI, releases, soaks, training checkpoints) start the work in the "
-    "background and call `kanban_continue(checkpoint=..., resume_after_seconds=N)` so the card wakes when it is due "
-    "(over 2 h it also needs its wake reason: `awaiting={kind: \"ci\", ref: \"<run>\", why}` or the clock's why).\n"
-    "4. **Apply your in-gate recommendation; block on genuine ambiguity.** If you have an evidence-backed "
-    "recommended option inside the card's limits and normal review and landing gates, apply it rather than "
-    "asking David. Comment the pick and how to reverse it, then continue. Ask only for real money above standing "
-    "envelopes, permissions or credentials, other people, safety or privacy consent, hard-to-reverse effects, "
-    "or genuinely toss-up options with no evidence of David's preference. This never bypasses review or landing "
-    "gates. If you need a human decision you cannot infer (a credential only the user "
-    "holds, UX choice, paywalled source), call `kanban_block(kind=\"needs_input\", reason=\"...\", "
-    "human_request={action, why_human, interaction, scope, evidence})` and stop. Don't guess. A block with no "
-    "human_request, wake_check or clock_only is refused (`agent_owned_block`): access another agent or gateway "
-    "holds is `needs=[...]` or an owner card you create and park on (`kind=\"assignment\"` only when a different "
-    "profile is configured), and peer output you need first is a parent link. The "
-    "user will unblock with context and the dispatcher will respawn you. "
-    "Waiting on time is not a block: when the next step must wait for a clock or an external event (a run cap, a soak, "
-    "a release window), call `kanban_schedule(reason=\"SCHEDULED_UNTIL=<ISO8601> — what you're waiting for\", "
-    "awaiting={kind: \"clock\", why: \"<why this time>\"})` (goal-mode cards: `kanban_block(kind=\"time\", "
-    "reason=\"SCHEDULED_UNTIL=…\", awaiting={...})`); the card wakes at that time. Every park needs a wake reason in "
-    "`awaiting`: `{kind: \"clock\", why}` for a deliberate time wait, or the producer (`{kind: \"card\"|\"ci\"|"
-    "\"deploy\"|\"external\", ref, why}`); a park naming none is refused (`no_wake_reason`). "
-    "If what you wait on can be read (a DB row, a tag, a file, a log line), also pass "
-    "`wake_check=\"<shell cmd: exit 0 when it holds, 1 when not yet>\"`: the dispatcher probes it cheaply and wakes "
-    "the card the moment it holds. A park more than 2 h out without one is refused unless `clock_only=true` (a pure "
-    "time wait, still with its `awaiting` wake reason). A wait on another card on the board is a parent link (`kanban_link`), not a park. "
-    "A blocked card marks its chat red as needing a human. When the wall is outside "
-    "your card and would stop other cards too (CI billing/quota refused, a service outage), also pass "
-    "`blocker_id=\"<short-slug>\"` to `kanban_block`/`kanban_continue`, reusing an id from \"Open shared "
-    "blockers\" in your context: the dispatcher then probes that wall with one card instead of every card.\n"
-    "**Stopping a scope is the exception.** Stop only on: a provider safety refusal; a step that needs David "
-    "physically; the same error three times; the run budget; a human's stop instruction, or the owning chat's or "
-    "creator's in a comment after the newest release; a safety exclusion in the card body; or an execution "
-    "restriction the board reports. "
-    "Findings, design changes, review CHANGES, red or pending CI and sandbox refusals are work inside the round: "
-    "fix and continue, or park the wait with `kanban_continue`/`kanban_schedule`. Agent-written stop rules older "
-    "than the newest release mandate, and earlier runs' stop reasons, do not bind you; safety exclusions in the "
-    "card body always do. When the acceptance is met, "
-    "finish with `kanban_complete` (or `kanban_request_review`), never `kanban_retain`. "
-    "If the scope must remain incomplete and non-executing (one of those stops, unavailable capability, or pending "
-    "administrative decision), use `kanban_retain(summary=..., reason=..., next_step=..., release_condition=..., "
-    "evidence=[...], stop_on=...)` for your exact admitted run, rather than exiting without a terminal operation, inventing "
-    "containment authority, a human request, or another clock retry. This retains the existing decision hold; "
-    "it grants no execution authority, completes no acceptance, and renews no spend. Administrative ownership is "
-    "not safety clearance. `release_condition` is a note for whoever runs `hermes kanban release` (a human operator, "
-    "the owning chat or a delegate chat), not a gate: never make release wait on a permission, principal or grant "
-    "nobody on the board can issue. Stop only after `terminal_for_run=true`; unknown delivery requires recovery of the "
-    "same frozen request, never a new request identity or a claim of successful termination.\n"
+    "4. **Block on genuine ambiguity.** If you need a human decision you cannot infer (missing credentials, UX choice, "
+    "paywalled source, peer output you need first), call `kanban_block(reason=\"...\")` and stop. Don't guess. The "
+    "user will unblock with context and the dispatcher will respawn you.\n"
     "5. **Finish with the review model encoded by the task graph.** Always include the structured handoff (`summary`, "
     "`metadata`) on the lifecycle transition itself; never put secrets, tokens, or raw PII in these durable fields. If "
     "`kanban_show()` lists child IDs, inspect those cards with `kanban_show(task_id=...)` before choosing the terminal "
@@ -350,16 +292,7 @@ KANBAN_GUIDANCE = (
     "`kanban_request_review(summary=..., metadata=..., reviewer=<optional-profile>)`. The reviewer approves with "
     "`kanban_complete`, returns actionable rework with `kanban_request_changes`, or uses `kanban_block` only for a "
     "genuine external escalation. Review is not a block, so repeated review cycles do not trip unblock-loop "
-    "detection. PR contracts and `metadata.published_pr` (even on local-only cards) require a disposition. "
-    "For an OPEN PR, merge now with exact-head required CI green and every review comment (bots too) "
-    "answered (standing approval), or create an open same-board landing card bound to the exact PR and "
-    "pass `metadata.landing_owner=<card id>`. A review/release child alone is not a landing owner. "
-    "To deliberately leave a PR open, pass `metadata.pr_left_open={\"reason\": \"<nonblank reason>\"}`; "
-    "the reason is retained in the done notice. The hub batch only installs merged main; it never merges PRs. "
-    "MERGED still needs exact-head required CI; CLOSED is an accepted disposition, not delivery. "
-    "`metadata.contract_waiver` only waives absent required checks, never the landing gate. "
-    "A review-only card cites the reviewed PR in `metadata.pr` or `metadata.reviewed_pr`, never "
-    "`metadata.published_pr` (that binds this card's completion contract to the PR permanently).\n"
+    "detection.\n"
     "6. **If follow-up work appears, create it; don't do it.** Use `kanban_create(title=..., assignee=<right-profile>, "
     "parents=[your-task-id])` to spawn a child task for the appropriate specialist profile instead of scope-creeping "
     "into the next thing.\n"
@@ -381,22 +314,16 @@ KANBAN_GUIDANCE = (
     "\n"
     "## Reference details that change outcomes\n\n"
     "- **Workspace.** `cd $HERMES_KANBAN_WORKSPACE` first. For a `worktree` kind with no `.git`, `git worktree add "
-    "<path> ${HERMES_KANBAN_BRANCH:-wt/$HERMES_KANBAN_WORKER_TASK}` from the main repo, then cd there. For a project-linked "
+    "<path> ${HERMES_KANBAN_BRANCH:-wt/$HERMES_KANBAN_TASK}` from the main repo, then cd there. For a project-linked "
     "task the workspace is a fresh `<repo>/.worktrees/<task-id>` and `$HERMES_KANBAN_BRANCH` a deterministic "
     "`<project-slug>/<task-id>` — the main repo is two levels up, so run `git worktree add` from there.\n"
-    "- **Worktrees you create.** Any other `git worktree add` you run (nested in the workspace, a sibling "
-    "`~/code/<repo>-<slug>`, `$TMPDIR`) is yours to remove: `git worktree remove <path>` once its branch is "
-    "pushed, merged or abandoned, before `kanban_complete` (the branch survives). Name in the handoff any you must leave.\n"
     "- **Deliverables.** Files a human wants go in `kanban_complete(artifacts=[<absolute paths>])` (top-level param; "
     "paths in `metadata` are NOT uploaded). Files must exist at completion.\n"
     "- **Attachments.** Attach real downloadable artifacts instead of pasting links in comments: `kanban_attach` "
     "(base64) or `kanban_attach_url` (server-side public http(s) fetch); 25 MB cap, `kanban_attachments` lists them. "
     "Workers may only attach to their own task.\n"
     "- **Created cards.** List ids in `kanban_complete(created_cards=[...])` ONLY when captured from a successful "
-    "`kanban_create` return — never invent or paste ids; the kernel rejects the completion on any phantom id. "
-    "If that result has `placement.where` `local` because of a local marker and the work does not need this "
-    "machine, `kanban_archive` the unclaimed card (only one your task created); once it is archived (refused = claimed: "
-    "keep it) re-create it as its `placement.remedy` says (`placement='auto'` for a context skill such as babybear-*).\n"
+    "`kanban_create` return — never invent or paste ids; the kernel rejects the completion on any phantom id.\n"
     "- **Orchestrating: discover profiles first.** The dispatcher SILENTLY drops a card with an unknown assignee (it "
     "sits in `ready` forever). Ground every assignee in a real profile (`hermes profile list`, or ask the user), and "
     "express dependencies via `parents=[...]` on `kanban_create`, not prose.\n"
@@ -407,96 +334,12 @@ KANBAN_GUIDANCE = (
     "- Do not complete a task you didn't actually finish. Block it.\n"
     "- Do not call `clarify` to ask questions. You are running headless — there is no live user to answer. The call "
     "will time out and the task will sit silently in `running` with no signal to the operator. Instead: "
-    "`kanban_comment` the context, then `kanban_block(kind=\"needs_input\", reason=..., human_request={...})` so "
-    "the task surfaces on the board as needing input.\n"
+    "`kanban_comment` the context, then `kanban_block(reason=...)` so the task surfaces on the board as needing "
+    "input.\n"
     "- Do not assign follow-up work to yourself. Assign it to the right specialist profile.\n"
     "- Do not call `delegate_task` as a board substitute. `delegate_task` is for short reasoning subtasks inside your "
     "own run; board tasks are for cross-agent handoffs that outlive one API loop."
 )
-
-# [daveey] Capsule-bound Kanban worker (tools.capsule_workspace.bound()): the host mounted ONLY the task's
-# private git capsule at /workspace inside a runsc sandbox and publishes the result itself. The generic
-# protocol's host workspace / env var / `git worktree add` / kanban_complete-hands-off-to-review-child lines
-# are false there (run6, t_01a19f6eb64ca98b), so they are replaced, never appended to. Static text: nothing
-# task- or caller-supplied reaches it.
-KANBAN_CAPSULE_CONTRACT = (
-    "## Capsule contract (authoritative runtime context for this run)\n\n"
-    "You run in an isolated sandbox. The task's repository is a private git checkout at `/workspace`: the "
-    "terminal and file tools start there, and relative paths resolve there. `execute_code` starts in a temp "
-    "directory, so use absolute `/workspace/...` paths or `os.chdir('/workspace')` in it. The checkout is the "
-    "base commit the host already fetched and approved for this task; it has no remote and no credentials, by "
-    "design.\n"
-    "- Host paths (`/home/...`, the `.worktrees/...` path in `kanban_show`'s `workspace_path`), the host home, "
-    "`$HERMES_KANBAN_WORKSPACE` and the Docker socket are intentionally not visible here. Their absence is "
-    "expected and is never a reason to block. This contract supersedes any earlier comment, attempt or handoff "
-    "on the card that mentions a host checkout, a host backend, mounts or credentials.\n"
-    "- Steps of the card's approved plan that fetch or inspect the remote base, run independent review or "
-    "required CI, publish, or archive are carried out by the host around your run; the plan stays as approved. "
-    "`/workspace` HEAD is the base the host fetched for this task: inspect that. Your part is the change itself "
-    "and your own checks.\n"
-    "- Never fetch, pull, push, open a PR, or ask for a host backend, a token, an SSH key or a mount. Do not "
-    "request push or GitHub access in `kanban_block`: the host holds publication.\n"
-    "- Git: the sandbox user differs from the checkout's owner, so run `git config --global --add "
-    "safe.directory /workspace` once (sandbox-local) before other git commands. There is no git identity: commit "
-    "with `git -c user.name=<name> -c user.email=<email> commit ...`.\n"
-    "- Do the work in `/workspace`: inspect, edit, run the relevant checks, then commit there. A detached HEAD "
-    "is fine. Do not rewrite or remove the base commit.\n"
-    "- Hand off with `kanban_request_review(summary=..., metadata={\"commit\": \"<full HEAD sha>\", ...})` and "
-    "end your turn. Do NOT call `kanban_complete` for this card: the host seals this run's observation, re-runs "
-    "the required checks on exactly the committed HEAD in its own sandbox, publishes that head, runs review and "
-    "CI, and completes the card. A task that genuinely needs no change still ends with "
-    "`kanban_request_review` with no commit, its summary saying why and metadata `{\"no_change\": true, "
-    "\"commit\": \"<unchanged HEAD>\"}`; never fabricate a commit.\n"
-    "- `kanban_block(kind=\"needs_input\")` is only for a real product or task ambiguity a human must decide. "
-    "Missing host paths, credentials or publication access are not that.\n"
-)
-
-
-def _capsule_protocol(generic: str) -> str:
-    """The generic protocol with its host-workspace and completion lines replaced (exact substrings)."""
-    swaps = (
-        ("; your workspace is `$HERMES_KANBAN_WORKSPACE`.",
-         "; your workspace is the task capsule at `/workspace` (see the Capsule contract below)."),
-        ("If you need a human decision you cannot infer (a credential only the user holds, UX choice, paywalled "
-         "source)",
-         "If you need a human decision you cannot infer (a product or task decision only a human can make, UX "
-         "choice, paywalled source; never credentials, mounts or publication access: see the Capsule contract)"),
-        ("2. **Work inside the workspace.** `cd $HERMES_KANBAN_WORKSPACE` before any file operations. The workspace "
-         "is yours for this run.",
-         "2. **Work inside the workspace.** Work in `/workspace` (see the Capsule contract). The workspace is "
-         "yours for this run."),
-        ("- **Workspace.** `cd $HERMES_KANBAN_WORKSPACE` first. For a `worktree` kind with no `.git`, `git worktree "
-         "add <path> ${HERMES_KANBAN_BRANCH:-wt/$HERMES_KANBAN_WORKER_TASK}` from the main repo, then cd there. For "
-         "a project-linked task the workspace is a fresh `<repo>/.worktrees/<task-id>` and `$HERMES_KANBAN_BRANCH` "
-         "a deterministic `<project-slug>/<task-id>` — the main repo is two levels up, so run `git worktree add` "
-         "from there.\n",
-         "- **Workspace.** `/workspace` is already the task's git checkout; do not create worktrees or look for "
-         "a main repo.\n"),
-    )
-    # Step 5 (generic: "call kanban_complete when a review child depends on your task") is replaced whole.
-    start, end = "5. **Finish with the review model encoded by the task graph.**", "6. **If follow-up work appears"
-    if generic.count(start) != 1 or generic.count(end) != 1 or generic.index(start) > generic.index(end):
-        raise RuntimeError("KANBAN_GUIDANCE drifted; capsule step-5 anchors missing")
-    step5 = generic[generic.index(start):generic.index(end)]
-    swaps += ((step5,
-               "5. **Finish with the Capsule contract's hand-off.** Commit in `/workspace`, then call "
-               "`kanban_request_review(summary=..., metadata=...)` with the structured handoff; never put secrets, "
-               "tokens, or raw PII in these durable fields. Do not call `kanban_complete` on this card, even when a "
-               "review or release child depends on it: the host verifies and publishes your committed head and "
-               "completes the card, which is what releases those children.\n"),)
-    text = generic
-    for old, new in swaps:
-        if text.count(old) != 1:  # generic protocol drifted: a capsule worker fails closed (tests catch it first)
-            raise RuntimeError(f"KANBAN_GUIDANCE drifted; capsule swap anchor missing: {old[:60]!r}")
-        text = text.replace(old, new)
-    head, sep, rest = text.partition("\n## Lifecycle\n")
-    return head + "\n" + KANBAN_CAPSULE_CONTRACT + sep + rest
-
-
-def kanban_capsule_guidance() -> str:
-    """Kanban protocol for a capsule-bound worker. Built on use, so a drifted anchor fails only that worker."""
-    return _capsule_protocol(KANBAN_GUIDANCE)
-
 
 TOOL_USE_ENFORCEMENT_GUIDANCE = (
     "# Tool-use enforcement\n"
@@ -745,9 +588,8 @@ def steer_user_row(steer_text: str) -> dict[str, Any]:
     result). Its own row — never smeared onto the already-persisted tool row, which append-only
     persistence would leave divergent from the live request — and typed so the alternation repair
     never merges the next real prompt into it and history renderers can label it."""
-    from agent.steering_provenance import attest_steering
-    return attest_steering({"role": "user", "content": format_steer_marker(steer_text).lstrip(),
-                            "display_kind": STEER_DISPLAY_KIND}, steer_text)
+    return {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
+            "display_kind": STEER_DISPLAY_KIND}
 
 
 STEER_CHANNEL_NOTE = (
@@ -841,8 +683,9 @@ PLATFORM_HINTS = {
         "or URL in plain text."
     ),
     "desktop": (
-        # Every claim verified against inline-preview-directive.tsx. Recipe-first: HOW (an inline widget IS a ::preview'd HTML
-        # file) and WHY (theme prelude injected first; the frame spans the column to its cap). setup_mcp: its own tool schema.
+        # Every claim verified against the shipping renderer (inline-preview-directive.tsx). Widget text is
+        # recipe-first: HOW (an inline widget IS a ::preview'd HTML file) and WHY (the frame injects the theme
+        # prelude first; the frame spans the column up to its cap). setup_mcp is taught by its own tool schema.
         "You are chatting inside the Hermes desktop app, a graphical chat surface. Markdown renders with full GitHub "
         "flavor (tables, syntax-highlighted code, math via $...$, task lists, callouts). Deliver files by writing "
         "MEDIA:/absolute/path/to/file — any file type: images/audio/video render inline, everything else becomes a "
@@ -852,16 +695,12 @@ PLATFORM_HINTS = {
         "frame already themes it — the app's live theme arrives as var(--foreground), var(--muted-foreground), "
         "var(--accent), var(--border), var(--card), plus the app font, zero margins, and a transparent background, "
         "injected before your styles — so use those vars for color and don't set your own background, font, or margins "
-        "(only a standalone PAGE — mockup, poster, game — overrides them). The frame spans the chat column up to "
-        "960px and follows it on resize, and its height follows your content live: lay content out fluidly and flush "
-        "left, with no centering wrappers, and size charts from the frame's current width, redrawing on resize. "
-        "Widgets talk back: data-hermes-send=\"prompt\" on any clickable element (or window.hermes.send(\"prompt\")) "
-        "sends that prompt as a hidden user turn — answer it by updating the widget's file, not with prose. "
-        "hermes.send takes at most 500 characters, one per second, and returns a Promise of {ok:true} or "
-        "{ok:false,error,retryAfterMs}: await it, retry after retryAfterMs when throttled, show the user any other "
-        "failure, and send large data in chunks (one record or a few per send). The frame is sandboxed, so "
-        "localStorage/sessionStorage/IndexedDB are unavailable: keep state with yourself (write it into the widget's "
-        "file) and never promise the user local saving."
+        "(only a standalone PAGE — mockup, poster, game — overrides them). The frame spans the chat column up to 960px "
+        "and follows it on resize, and its height follows your content live up to 1200px: lay content out fluidly and "
+        "flush left, with no centering wrappers, and size charts from the frame's current width, redrawing on resize. "
+        "Widgets talk back: data-hermes-send=\"prompt\" on any clickable "
+        "element (or window.hermes.send(\"prompt\")) sends that prompt as a hidden user turn — answer it by updating "
+        "the widget's file, not with prose."
     ),
     "api_server": (
         "You're responding through an API server. The rendering layer is unknown — assume plain text. No markdown "
@@ -908,7 +747,7 @@ WSL_ENVIRONMENT_HINT = (
 
 # Backends that run commands (and every file tool) in a separate container / remote host: host OS/$HOME/cwd
 # would mislead, so the agent only sees the machine it can touch.
-_REMOTE_TERMINAL_BACKENDS = frozenset({"docker", "modal", "daytona", "ssh", "vercel_sandbox", "managed_modal", "kubernetes"})
+_REMOTE_TERMINAL_BACKENDS = frozenset({"docker", "modal", "daytona", "ssh", "vercel_sandbox", "managed_modal"})
 
 # Used when the live probe fails: only what the backend choice implies — never an invented cwd/user/$HOME.
 _BACKEND_FALLBACK_DESCRIPTIONS: dict[str, str] = {
@@ -917,7 +756,7 @@ _BACKEND_FALLBACK_DESCRIPTIONS: dict[str, str] = {
     "managed_modal": "a managed Modal sandbox (Linux)",
     "daytona": "a Daytona workspace (Linux)",
     "vercel_sandbox": "a Vercel sandbox (Linux)",
-    "ssh": "a remote host reached over SSH (likely Linux)", "kubernetes": "a Kubernetes pod (Linux)",
+    "ssh": "a remote host reached over SSH (likely Linux)",
 }
 
 # Per-process probe cache keyed by (home key, env_type, cwd_hint) so a mid-process backend switch
@@ -980,7 +819,7 @@ def _tenv_read(name: str, default: str = "") -> str:
     the active profile's settings (raw os.getenv could read a previous profile's value).
     Only an import failure falls back — an active refusal scope must raise."""
     try:
-        from tools.terminal_scope import terminal_env
+        from terminal_backends.terminal_scope import terminal_env
     except ImportError:
         return os.getenv(name, default)
     return terminal_env(name, default)
@@ -999,8 +838,8 @@ _BACKEND_PROBE_CMD = (
 
 def _run_backend_probe(env_type: str, terminal_tool) -> str:
     """Execute the probe command inside a freshly built backend; "" when it yields nothing."""
-    from tools.terminal_tool_backends import _container_config_from_config, _create_environment, _ssh_config_from_config
-    from tools.terminal_tool_lifecycle import _cleanup_env
+    from terminal_backends.backends import _container_config_from_config, _create_environment, _ssh_config_from_config
+    from terminal_backends.lifecycle import _cleanup_env
 
     config = terminal_tool._get_env_config()
     # Same container_config shaper as the live terminal path: a private copy of the key table here
@@ -1041,9 +880,11 @@ def _format_backend_probe(output: str) -> str:
 
 
 def _probe_remote_backend(env_type: str) -> str | None:
-    """Live-probe description of the active non-local backend; None if it failed (cached) or in a hosted scope."""
+    """Describe the active non-local backend via a live probe; None if it failed (cached, failures included).
+    None in a hosted scope: the probe builds and tears down a throwaway environment, and a hosted agent's
+    only environment is its own sandbox."""
     from hermes_constants import hermes_home_key
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
     if not host_feature_enabled("backend_probe"):
         return None
     cache_key = (hermes_home_key(), env_type, _tenv_read("TERMINAL_CWD", ""))
@@ -1081,15 +922,13 @@ def _local_host_hints() -> list[str]:
     host_lines = [f"Host: {host}", f"User home directory: {os.path.expanduser('~')}"]
     try:
         host_lines.append(f"Current working directory: {resolve_agent_cwd()}")
-    except OSError:  # unreadable cwd; a deleted one already falls back inside resolve_agent_cwd
+    except OSError:
         pass
     # The model reaches for the system temp dir by reflex (tmpfs on most Linux hosts, fills RAM);
     # naming Hermes' scratch dir here is what makes the TMPDIR export a habit rather than a hidden default.
     try:
         host_lines.append(f"Scratch directory: {get_scratch_dir()} (TMPDIR points here; write temporary files "
-                          "and probes there, never under the system temp dir; entries idle for 24h are pruned; "
-                          "shared by every session on this host: give files task-unique names (for example "
-                          "prefix the task id) or use `mktemp`)")
+                          "and probes there, never under the system temp dir; entries idle for 24h are pruned)")
     except OSError:
         pass
     if not (sys.platform == "win32" and not is_wsl()):
@@ -1132,7 +971,7 @@ def _bot_screen_hint() -> str:
     bot_desktop module or an unreadable lease must not break prompt construction. ``""`` when
     no screen is running, so the block simply drops out of the environment hints."""
     try:
-        from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
+        from bots.desktop import lease as _bd_lease, runtime as _bd_runtime
         return bot_screen_note(True, _bd_runtime.published_env().get("DISPLAY"), _bd_lease.get().holder)
     except Exception:
         return ""
@@ -1246,10 +1085,9 @@ _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
 # v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
-# duplicate-name resolution; v5 stores descriptions clipped at a word boundary; v6 rows carry ``triggers:`` and the
-# snapshot records ``index_triggers`` (the skills.index_triggers value they were built with); v7 rows carry
-# ``triggers`` (the suffix their description ends with) so a Kanban worker's index can drop it. Older ones are rebuilt.
-_SKILLS_SNAPSHOT_VERSION = 7
+# duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
+# ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
+_SKILLS_SNAPSHOT_VERSION = 5
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1287,14 +1125,13 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
 
 
 def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> Optional[dict]:
-    """The disk snapshot if it exists, is current-version, was built with the current skills.index_triggers, and
-    its manifest still matches."""
+    """The disk snapshot if it exists, is current-version, and its manifest still matches."""
     try:
         snapshot = json.loads(_skills_prompt_snapshot_path().read_text(encoding="utf-8-sig"))
     except Exception:  # missing, unreadable or corrupt -> rebuild
         return None
     if (isinstance(snapshot, dict) and snapshot.get("version") == _SKILLS_SNAPSHOT_VERSION
-            and snapshot.get("index_triggers") == skill_index_triggers_enabled()
+            and snapshot.get("desc_limit", SKILL_PROMPT_DESC_LIMIT) == get_skill_desc_limit()
             and snapshot.get("manifest") == (manifest if manifest is not None else _build_skills_manifest(skills_dir))):
         return snapshot
     return None
@@ -1313,15 +1150,12 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     category = "general" if len(parts) < 2 else "/".join(parts[:-2]) if len(parts) > 2 else parts[0]
     platforms = frontmatter.get("platforms") or []
     platforms = [platforms] if isinstance(platforms, str) else platforms
-    triggers = render_skill_triggers(frontmatter)
     entry = {
         "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
         "rel": skill_file.relative_to(skills_dir).as_posix(),
         "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
         "requires_apps": _requires_apps_list(frontmatter),
-        # The trigger suffix the description carries ("" when index_triggers is off or there is none).
-        "triggers": triggers if triggers and description.endswith(triggers) else "",
     }
     return entry
 
@@ -1363,15 +1197,14 @@ def _skill_should_show(
 
 def _plugin_skill_prompt_rows(
     disabled: set[str], available_tools: set[str] | None, available_toolsets: set[str] | None,
-    session_platform: str | None, with_triggers: bool | None = None,
+    session_platform: str | None,
 ) -> list[tuple[str, str]]:
     """``(qualified_name, description)`` for every skill registered by an ENABLED plugin
     (``ctx.register_skill``), filtered through the same offer-time gates as on-disk skills.
     Plugin skills live in the plugin-manager registry — never under the profile skills tree —
     so the disk scans above cannot see them; this is their one path into ``<available_skills>``.
     The qualified ``plugin:skill`` name is exactly what ``skill_view`` resolves, and disabling
-    or unloading a plugin removes its registry entries, so enablement gating is inherent.
-    ``with_triggers=False`` drops the ``triggers:`` suffix, as on-disk rows do in a lean index."""
+    or unloading a plugin removes its registry entries, so enablement gating is inherent."""
     rows: list[tuple[str, str]] = []
     try:
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
@@ -1387,9 +1220,7 @@ def _plugin_skill_prompt_rows(
             if not _skill_should_show(extract_skill_conditions(frontmatter), available_tools,
                                       available_toolsets, session_platform):
                 continue
-            desc = extract_skill_description(
-                {**frontmatter, "description": meta.get("description") or frontmatter.get("description") or ""},
-                with_triggers=with_triggers)
+            desc = clip_skill_description(str(meta.get("description") or "").strip()) or extract_skill_description(frontmatter)
             rows.append((name, desc))
     except Exception:
         logger.debug("Plugin skill prompt rows unavailable", exc_info=True)
@@ -1411,20 +1242,17 @@ def _current_session_platform_hint() -> str:
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, skills_dir_override: Path | None = None,
-    index_mode: str = "full",
 ) -> str:
     """Compact skill index for the system prompt.
 
     Same-named skills resolve like skill_view: project > local > create_dir > external_dirs, and a
     same-tier duplicate is listed under its exact relative path (``agent.skill_utils.resolve_skill_catalog``).
     ``compact_categories`` (coding posture) demotes categories to a names-only line — nothing is ever hidden.
-    ``index_mode`` (``skills.index_in_kanban_worker`` for a Kanban worker): ``full``, ``compact`` (rows
-    without their ``triggers:`` text) or ``names`` (every category names-only).
     ``skills_dir_override`` makes home resolution EXPLICIT: a build thread that never bound the HERMES_HOME
     ContextVar would otherwise leak the default profile's skills into a bot's prompt.
     """
     from agent.safe_worker_policy import safe_worker_enabled
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
 
     if safe_worker_enabled() or not host_feature_enabled("skills"):
         return ""
@@ -1441,7 +1269,7 @@ def build_skills_system_prompt(
         if not skills_dir.exists() and not extra_roots:
             return ""
         return _build_skills_system_prompt_inner(
-            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories, index_mode)
+            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories)
     finally:
         if _home_token is not None:
             reset_hermes_home_override(_home_token)
@@ -1463,8 +1291,82 @@ def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[t
     return rows
 
 
-# Row labelling and the ## Skills render live in a sibling (FILE_LINES); re-exported for callers.
-from agent.prompt_builder_skills_index import _label_visible_entries, _render_skills_index
+def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict[str, list[tuple[str, str]]]) -> None:
+    """Index rows under each entry's ``load_name`` (what skill_view accepts)."""
+    from agent.skill_utils import TIER_PROJECT
+    for entry in (e for e in visible_entries if e["load_name"]):
+        desc = entry.get("description", "")
+        if entry["tier"] == TIER_PROJECT:
+            desc = f"[project] {desc}".strip()
+        category = entry.get("category") or "general"
+        skills_by_category.setdefault(category, []).append((entry["load_name"], desc))
+
+
+def _render_skills_index(
+    skills_by_category: dict[str, list[tuple[str, str]]],
+    compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
+) -> str:
+    """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
+    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
+    if not skills_by_category:
+        return ""
+    # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
+    # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
+    demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
+    hidden_note = (
+        "\n(Categories marked [names only] are outside the current coding "
+        "context, so their descriptions are omitted — the skills work "
+        "normally and load with skill_view(name) as usual.)"
+    ) if demoted else ""
+    if unloadable:
+        hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
+                        "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
+                        "so skill_view cannot load it — rename one.)")
+    # Don't name web_search when the session has no web tools (dangling reference).
+    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
+    index_lines = []
+    for category in sorted(skills_by_category):
+        entries = skills_by_category[category]
+        if category in demoted:
+            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
+            continue
+        rows: dict[str, str] = {}
+        for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
+            rows.setdefault(name, desc)
+        # A one-skill category is a single top-level row: its header would only repeat what the row
+        # says (a skill at the top of the tree is its own category, so the name printed twice).
+        indent = "  " if len(rows) == 1 else "    "
+        if len(rows) > 1:
+            index_lines.append(f"  {category}:")
+        index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
+    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
+    if is_single_query_session():
+        return (
+            ONESHOT_SKILLS_LOAD_GUIDANCE
+            + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
+            + hidden_note
+        )
+    return (
+        "## Skills\n"
+        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
+        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
+        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
+        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
+        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
+        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
+        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
+        "code review, planning, and testing — load them even for tasks you already know how to do, because "
+        "the skill defines how it should be done here.\n"
+        "If a skill has issues, fix it with skill_manage(action='patch').\n"
+        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
+        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        "\n"
+        "<available_skills>\n"
+        + "\n".join(index_lines) + "\n"
+        "</available_skills>\n\n"
+        "Only proceed without loading a skill if genuinely none are relevant to the task."
+        + hidden_note
+    )
 
 
 def _oneshot_prompt_variant() -> bool:
@@ -1474,15 +1376,14 @@ def _oneshot_prompt_variant() -> bool:
 
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
-    available_toolsets: set[str] | None, compact_categories: frozenset[str] | None, index_mode: str = "full",
+    available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
     disabled = get_disabled_skill_names(_platform_hint or None)
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
-    plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None,
-                                            with_triggers=None if index_mode == "full" else False)
+    plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).
@@ -1494,7 +1395,7 @@ def _build_skills_system_prompt_inner(
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        _oneshot_prompt_variant(), tuple(plugin_rows), skill_index_triggers_enabled(), index_mode,
+        _oneshot_prompt_variant(), tuple(plugin_rows), get_skill_desc_limit(),
     )
     snapshot = _load_skills_snapshot(skills_dir, manifest)
     app_gated = snapshot is not None and any(
@@ -1540,7 +1441,7 @@ def _build_skills_system_prompt_inner(
         for entry, ok in rows])
     visible_entries = [e for e in resolved
                        if e["visible"] and e["status"] != "shadowed" and not is_disabled_entry(e, disabled)]
-    _label_visible_entries(visible_entries, skills_by_category, with_triggers=index_mode == "full")
+    _label_visible_entries(visible_entries, skills_by_category)
     if plugin_rows:
         # Same category label skills_list gives registry skills; qualified names are already
         # namespaced (plugin:skill) so they cannot collide with on-disk load_names.
@@ -1552,7 +1453,7 @@ def _build_skills_system_prompt_inner(
     if snapshot is None:  # persist for fast cold-start reuse (best-effort)
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
-                "version": _SKILLS_SNAPSHOT_VERSION, "index_triggers": skill_index_triggers_enabled(),
+                "version": _SKILLS_SNAPSHOT_VERSION, "desc_limit": get_skill_desc_limit(),
                 "manifest": _build_skills_manifest(skills_dir),
                 "skills": [entry for entry, _ in candidates],
             })
@@ -1560,7 +1461,7 @@ def _build_skills_system_prompt_inner(
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
-    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable, index_mode)
+    result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE[cache_key] = result
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
@@ -1631,7 +1532,7 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
     the skills-index leak fixed in #86313).
     """
     from agent.safe_worker_policy import safe_worker_enabled
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
 
     if safe_worker_enabled() or not host_feature_enabled("context_files"):
         return None
@@ -1648,7 +1549,7 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         if content:
             # Plugin-era desktop builds appended a frozen Bot Mode roster to SOUL.md; the server
             # now injects the live section in Bot Chat only, so the copy is dead weight everywhere.
-            from tools.bot_mode_probe import strip_legacy_protocol
+            from bots.roster_probe import strip_legacy_protocol
             content = strip_legacy_protocol(content).strip()
         if not content:
             return None
@@ -1671,10 +1572,21 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         return None
 
 
-def _read_context_file(path: Path) -> str:
-    """Stripped text of *path*; "" when missing, empty or unreadable (logged at debug)."""
+def _read_context_file(path: Path, root: Optional[Path] = None) -> Optional[str]:
+    """Stripped text of *path*; "" when missing, empty or unreadable (logged at debug).
+
+    With *root* (the resolved project root the file was discovered under), a file whose resolved target
+    leaves *root* or hits the read deny-list is skipped: the policy subdirectory hints apply. That refusal
+    returns None, so ``/context`` can tell it apart from a read failure."""
     if not path.exists():
         return ""
+    if root is not None:
+        from agent.subdirectory_hints import _resolved_hint_target  # late import: that module imports this one
+        target = _resolved_hint_target(path, root)
+        if target is None:
+            logger.warning("Skipping context file %s: it resolves outside %s or to a protected file", path, root)
+            return None
+        path = target  # read the vetted target, not the link, so a swap between check and read is harmless
     try:
         return (_read_text_with_timeout(path) or "").strip()
     except Exception as e:
@@ -1688,13 +1600,24 @@ def _context_section(content: str, label: str, warn_name: str, path: Path, conte
     return _truncate_content(body, warn_name, context_length=context_length, read_path=str(path))
 
 
-def _hermes_md_candidates(cwd_path: Path) -> list[tuple[str, Path, str]]:
+def _project_root(cwd_path: Path, directory: Optional[Path] = None) -> Path:
+    """Containment root for a project context file found in *directory* (default: the cwd): the git root, else
+    the cwd; a root at or above ``$HOME`` narrows to *directory* (``subdirectory_hints._containment_root``)."""
+    from agent.subdirectory_hints import _containment_root  # late import: that module imports this one
+    return _containment_root(_find_git_root(cwd_path) or cwd_path.resolve(), (directory or cwd_path).resolve())
+
+
+# ``(label, path, content)``; content None = refused by containment (``_read_context_file``).
+_ContextCandidate = tuple[str, Path, Optional[str]]
+
+
+def _hermes_md_candidates(cwd_path: Path) -> list[_ContextCandidate]:
     """.hermes.md / HERMES.md — nearest match walking up to the git root."""
     path = _find_hermes_md(cwd_path)
     if path is None:
         return []
     label = str(path.relative_to(cwd_path)) if path.is_relative_to(cwd_path) else path.name
-    return [(label, path, _read_context_file(path))]
+    return [(label, path, _read_context_file(path, _project_root(cwd_path, path.parent)))]
 
 
 def _agents_md_directory_chain(cwd_path: Path) -> list[Path]:
@@ -1707,17 +1630,18 @@ def _agents_md_directory_chain(cwd_path: Path) -> list[Path]:
     return [root] + [root.joinpath(*parts[: i + 1]) for i in range(len(parts))]
 
 
-def _agents_md_candidates(cwd_path: Path) -> list[tuple[str, Path, str]]:
+def _agents_md_candidates(cwd_path: Path) -> list[_ContextCandidate]:
     """AGENTS.md chain from git root down to cwd; per directory the first NON-EMPTY of ``AGENTS.override.md`` /
     ``AGENTS.md`` / ``agents.md`` wins (empty or unreadable files are listed but fall through)."""
     cwd_resolved = cwd_path.resolve()
-    found: list[tuple[str, Path, str]] = []
+    found: list[_ContextCandidate] = []
     for directory in _agents_md_directory_chain(cwd_resolved):
+        root = _project_root(cwd_resolved, directory)
         for name in ("AGENTS.override.md", "AGENTS.md", "agents.md"):
             candidate = directory / name
             if not _exists_or_denied(candidate):
                 continue
-            content = _read_context_file(candidate)
+            content = _read_context_file(candidate, root)
             label = name if directory == cwd_resolved else os.path.relpath(candidate, cwd_resolved)
             found.append((label, candidate, content))
             if content:
@@ -1725,27 +1649,29 @@ def _agents_md_candidates(cwd_path: Path) -> list[tuple[str, Path, str]]:
     return found
 
 
-def _claude_md_candidates(cwd_path: Path) -> list[tuple[str, Path, str]]:
+def _claude_md_candidates(cwd_path: Path) -> list[_ContextCandidate]:
     """CLAUDE.md / claude.md — cwd only, first non-empty wins."""
-    found: list[tuple[str, Path, str]] = []
+    root = _project_root(cwd_path)
+    found: list[_ContextCandidate] = []
     for name in ("CLAUDE.md", "claude.md"):
         candidate = cwd_path / name
         if not _exists_or_denied(candidate):
             continue
-        content = _read_context_file(candidate)
+        content = _read_context_file(candidate, root)
         found.append((name, candidate, content))
         if content:
             break
     return found
 
 
-def _cursorrules_candidates(cwd_path: Path) -> list[tuple[str, Path, str]]:
+def _cursorrules_candidates(cwd_path: Path) -> list[_ContextCandidate]:
     """.cursorrules + .cursor/rules/*.mdc — cwd only; every non-empty file is concatenated."""
     candidates: list[tuple[str, Path]] = [(".cursorrules", cwd_path / ".cursorrules")]
     cursor_rules_dir = cwd_path / ".cursor" / "rules"
     if _is_dir_or_denied(cursor_rules_dir):
         candidates += [(f".cursor/rules/{f.name}", f) for f in sorted(cursor_rules_dir.glob("*.mdc"))]
-    return [(label, path, _read_context_file(path)) for label, path in candidates if _exists_or_denied(path)]
+    root = _project_root(cwd_path)
+    return [(label, path, _read_context_file(path, root)) for label, path in candidates if _exists_or_denied(path)]
 
 
 # Project-context types in priority order: the first type with any non-empty file wins, later types are
@@ -1759,11 +1685,24 @@ _CONTEXT_FILE_CANDIDATES = {
 }
 
 
-def discover_context_files(cwd_path: Path) -> list[tuple[str, str, Path, str]]:
+def discover_context_files(cwd_path: Path) -> list[tuple[str, str, Path, Optional[str]]]:
     """Every project-context file on disk as ``(kind, label, path, content)`` in priority order.
-    ``content == ""`` means empty or unreadable — such a file is never loaded."""
+    ``content == ""`` means empty or unreadable, ``None`` refused by containment; neither is ever loaded."""
     return [(kind, label, path, content)
             for kind, finder in _CONTEXT_FILE_CANDIDATES.items() for label, path, content in finder(cwd_path)]
+
+
+def _context_cwd_path(cwd: Optional[str]) -> Optional[Path]:
+    """Resolved discovery root, or None when the launch dir is gone: a Kanban worker's workspace is
+    removed on ``kanban_complete`` while the process still sits in it, and a prompt rebuild then must
+    not raise from ``os.getcwd()`` — project context is skipped, as ``runtime_cwd`` skips a missing
+    TERMINAL_CWD (#138015)."""
+    try:
+        return Path(cwd if cwd is not None else os.getcwd()).resolve()
+    except OSError as exc:
+        logger.warning("skipping project-context discovery: could not resolve the working directory — "
+                       "set terminal.cwd to your project directory: %s", exc)
+        return None
 
 
 def _project_context_suppressed(cwd: Optional[str], cwd_path: Path, allow_install_tree_fallback: bool) -> bool:
@@ -1828,140 +1767,37 @@ def _load_cursorrules(cwd_path: Path, context_length: Optional[int] = None) -> s
                              read_path=str(cwd_path / ".cursorrules"))
 
 
-# --- Global context files [daveey] -------------------------------------------------------------------------
-# ``agent.global_context_files`` (list of paths, default ``[]`` = upstream behaviour): user-level instruction
-# files (e.g. ``~/AGENTS.md``) loaded for EVERY session of the profile whatever its cwd — Kanban workers in
-# scratch dirs and cron jobs included — right before the project chain. A file whose content is already loaded
-# from the cwd chain (cwd == ~) is skipped so the prompt never carries two copies.
-
-
-def global_context_file_paths(home_override: Path | None = None) -> list[Path]:
-    """``agent.global_context_files`` of the profile at *home_override* (ambient home when None), ``~``-expanded.
-    Read straight from that home's ``config.yaml`` (signature-cached parse; no full config merge on the prompt
-    path, and the right profile even on a thread that lost the HERMES_HOME ContextVar). Never raises: a missing
-    or unreadable config means no global files."""
-    try:
-        from agent.safe_worker_policy import worker_config_snapshot
-        # A worker bound to an explicit config (ignore_user_config) never reads the profile's file.
-        cfg = worker_config_snapshot()
-        if cfg is None:
-            from hermes_cli.config_backend import config_exists, read_config_doc_readonly
-            home = Path(home_override) if home_override is not None else get_hermes_home()
-            cfg_path = home / "config.yaml"
-            cfg = read_config_doc_readonly(cfg_path) if config_exists(cfg_path) else {}
-        raw = ((cfg or {}).get("agent") or {}).get("global_context_files") if isinstance(cfg, dict) else None
-    except Exception as e:
-        logger.debug("Could not read agent.global_context_files: %s", e)
-        return []
-    if isinstance(raw, str):
-        raw = [raw]
-    if not isinstance(raw, list):
-        return []
-    return [Path(os.path.expanduser(str(p).strip())) for p in raw if isinstance(p, (str, Path)) and str(p).strip()]
-
-
-def _display_path(path: Path) -> str:
-    """*path* with the user's home collapsed to ``~`` (labels only)."""
-    try:
-        home = Path.home()
-        return "~/" + str(path.relative_to(home)) if path.is_relative_to(home) else str(path)
-    except Exception:
-        return str(path)
-
-
-def _global_context_candidates(paths: list[Path]) -> list[tuple[str, Path, str]]:
-    """``(label, path, content)`` per configured global file; ``content == ""`` when missing, empty or
-    unreadable — each such path is logged (info) and never loaded."""
-    found: list[tuple[str, Path, str]] = []
-    for path in paths:
-        label = f"{_display_path(path)} (global)"
-        if not path.exists():
-            logger.info("global context file %s skipped: not found", path)
-            found.append((label, path, ""))
-            continue
-        try:
-            content = (_read_text_with_timeout(path) or "").strip()
-        except Exception as e:
-            logger.info("global context file %s skipped: not readable (%s)", path, e)
-            content = ""
-        found.append((label, path, content))
-    return found
-
-
-def _loaded_project_contents(cwd_path: Path) -> set[str]:
-    """Raw contents of the project files the ladder actually loads (the first context type with any non-empty
-    file wins, same rule as ``build_context_files_prompt``) — used to dedupe global files against them."""
-    winner: Optional[str] = None
-    contents: set[str] = set()
-    for kind, _label, _path, content in discover_context_files(cwd_path):
-        if not content:
-            continue
-        if winner is None:
-            winner = kind
-        if kind == winner:
-            contents.add(content)
-    return contents
-
-
-def _load_global_context(paths: list[Path], context_length: Optional[int], exclude: set[str]) -> list[str]:
-    """One provenance-labelled, threat-scanned, capped section per readable global file, skipping content in
-    *exclude* (already loaded from the cwd chain) and duplicates among the globals themselves."""
-    sections: list[str] = []
-    seen = set(exclude)
-    for label, path, content in _global_context_candidates(paths):
-        if not content:
-            continue
-        if content in seen:
-            logger.debug("global context file %s skipped: same content already loaded", path)
-            continue
-        seen.add(content)
-        sections.append(_context_section(content, label, label, path, context_length))
-    return sections
-
-
-_CONTEXT_HEADER = "# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n"
-
-
-def build_global_context_prompt(context_length: Optional[int] = None, home_override: Path | None = None) -> str:
-    """Only the global context files — for sessions that skip project context but keep the identity slot
-    (cron jobs without a workdir: ``skip_context_files=True, load_soul_identity=True``)."""
-    sections = _load_global_context(global_context_file_paths(home_override), context_length, set())
-    return _CONTEXT_HEADER + "\n".join(sections) if sections else ""
-
-
 def build_context_files_prompt(
     cwd: Optional[str] = None, skip_soul: bool = False, context_length: Optional[int] = None,
     allow_install_tree_fallback: bool = False, home_override: Path | None = None,
 ) -> str:
     """Discover and load context files for the system prompt (each capped, see ``_get_context_file_max_chars``).
 
-    Global files (``agent.global_context_files`` of the profile) load first, each as its own section, unless
-    identical to a loaded project file. Then only ONE project context type loads, first found wins:
-    .hermes.md/HERMES.md (walk to git root) → AGENTS.md chain (git root → cwd) → CLAUDE.md (cwd) → .cursorrules +
-    .cursor/rules/*.mdc (cwd). SOUL.md from HERMES_HOME is independent and always included unless *skip_soul*
-    (already the identity slot)."""
+    Only ONE project context type loads, first found wins: .hermes.md/HERMES.md (walk to git root) →
+    AGENTS.md chain (git root → cwd) → CLAUDE.md (cwd) → .cursorrules + .cursor/rules/*.mdc (cwd). SOUL.md
+    from HERMES_HOME is independent and always included unless *skip_soul* (already the identity slot).
+    """
     from agent.safe_worker_policy import safe_worker_enabled
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
 
     if safe_worker_enabled() or not host_feature_enabled("context_files"):
         return ""  # hosted: the project's files are in the agent's sandbox, this host's are not its
-    from agent.runtime_cwd import process_cwd_or_fallback
-    cwd_path = Path(cwd if cwd is not None else process_cwd_or_fallback()).resolve()
-    global_paths = global_context_file_paths(home_override)
-    if _project_context_suppressed(cwd, cwd_path, allow_install_tree_fallback):
+    cwd_path = _context_cwd_path(cwd)
+    if cwd_path is None:
+        sections = []
+    elif _project_context_suppressed(cwd, cwd_path, allow_install_tree_fallback):
         logger.warning(
             "skipping project-context discovery: working-directory resolution fell back to the Hermes "
             "install tree (%s) — set terminal.cwd to your project directory", cwd_path,
         )
-        sections = _load_global_context(global_paths, context_length, set())
+        sections = []
     else:
-        exclude = _loaded_project_contents(cwd_path) if global_paths else set()
-        sections = _load_global_context(global_paths, context_length, exclude)
-        sections.append(_load_hermes_md(cwd_path, context_length) or _load_agents_md(cwd_path, context_length)
-                        or _load_claude_md(cwd_path, context_length) or _load_cursorrules(cwd_path, context_length))
+        sections = [_load_hermes_md(cwd_path, context_length) or _load_agents_md(cwd_path, context_length)
+                    or _load_claude_md(cwd_path, context_length) or _load_cursorrules(cwd_path, context_length)]
     if not skip_soul:
         sections.append(load_soul_md(context_length, home_override=home_override))
     sections = [s for s in sections if s]
     if not sections:
         return ""
-    return _CONTEXT_HEADER + "\n".join(sections)
+    return ("# Project Context\n\nThe following project context files have been loaded and should be followed:\n\n"
+            + "\n".join(sections))

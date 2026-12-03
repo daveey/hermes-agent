@@ -166,7 +166,12 @@ def _pid_passwd_home(pid: int) -> str | None:
     return None
 
 
-def _hermes_home_for_pid(pid: int, *, require_launch_identity: bool = False) -> str | None:
+def _discovery_argv(pid: int) -> list[str] | None:
+    from hermes_cli.main_dashboard import _dashboard_cmdline_for_pid
+    return _dashboard_cmdline_for_pid(pid)
+
+
+def _hermes_home_for_pid(pid: int, *, require_launch_identity: bool = False, argv_reader=_discovery_argv) -> str | None:
     """Resolve a process home for discovery, or require pinned launch identity for termination.
 
     By default, ``None`` means an unreadable environment (another user, hardened ``/proc``).
@@ -186,9 +191,8 @@ def _hermes_home_for_pid(pid: int, *, require_launch_identity: bool = False) -> 
     env = _pid_environ(pid)
     if env is None:
         return None
-    from hermes_cli.main_dashboard import _dashboard_cmdline_for_pid
     from hermes_cli.profiles import get_active_profile, normalize_profile_name, profile_root_for_env_home
-    argv = _dashboard_cmdline_for_pid(pid)
+    argv = argv_reader(pid)
     if require_launch_identity and argv is None:
         # The dashboard argv reader has no Windows implementation; psutil does.
         import psutil
@@ -388,6 +392,19 @@ _WRAPPER_HEAD_COMMANDS = frozenset({
     "env", "nohup", "nice", "stdbuf", "timeout", "watch", "xargs",
     "screen", "tmux", "sudo",
 })
+
+
+def _process_listens_on(pid: int, port: int) -> bool | None:
+    """Whether *pid* itself holds a TCP listener on *port*; None when the OS will not say."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        connections = psutil.Process(pid).net_connections(kind="inet")
+    except (psutil.Error, OSError):  # gone, access denied, or the OS has no per-process table
+        return None
+    return any(c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port for c in connections)
 
 
 def _caller_ancestor_pids() -> set[int]:
@@ -628,11 +645,18 @@ def _kill_pids_posix(pids: list[int], killed: list[int], failed: list[tuple[int,
 # an old backend with no fence, no token, no port) is stopped exactly as before.
 _REVIEW_RETIRE_POLL_S = 2.0
 _REVIEW_RETIRE_HTTP_TIMEOUT_S = 10.0
+# Fallbacks when this install's retirement fence does not publish the review windows itself.
+_BACKGROUND_REVIEW_WAIT_S = 300.0
+_BACKGROUND_REVIEW_HARD_CAP_S = 900.0
+
+
+def _background_review_window(name: str, default: float) -> float:
+    from hermes_cli import backend_retirement
+    return float(getattr(backend_retirement, name, default))
 
 
 def _review_retire_deadline_s() -> float:
-    from hermes_cli.backend_retirement import BACKGROUND_REVIEW_HARD_CAP_S
-    return float(BACKGROUND_REVIEW_HARD_CAP_S)
+    return _background_review_window("BACKGROUND_REVIEW_HARD_CAP_S", _BACKGROUND_REVIEW_HARD_CAP_S)
 
 
 def _retirement_endpoint(pid: int) -> tuple[str, int, str] | None:
@@ -685,7 +709,7 @@ def _retirement_request(endpoint: tuple[str, int, str], body: dict | None) -> di
     try:
         with urllib.request.urlopen(request, timeout=_REVIEW_RETIRE_HTTP_TIMEOUT_S) as response:
             payload = json.loads(response.read(65536).decode("utf-8", "replace"))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any failed fence call falls back to the plain stop
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -739,10 +763,10 @@ def _await_background_reviews(pids: list[int]) -> None:
             retried.discard(pid)
             if pid not in waited:
                 waited.add(pid)
-                from hermes_cli.backend_retirement import BACKGROUND_REVIEW_WAIT_S
+                review_wait_s = _background_review_window("BACKGROUND_REVIEW_WAIT_S", _BACKGROUND_REVIEW_WAIT_S)
                 msg = (f"PID {pid} is running a background review ({detail}); waiting for it before "
                        f"stopping (asked to wind down between API calls after "
-                       f"{BACKGROUND_REVIEW_WAIT_S:.0f}s, at most {_review_retire_deadline_s():.0f}s)")
+                       f"{review_wait_s:.0f}s, at most {_review_retire_deadline_s():.0f}s)")
                 print(f"    ⏳ {msg}")
                 logger.warning("dashboard stop: %s", msg)
         if not pending:
@@ -755,6 +779,105 @@ def _await_background_reviews(pids: list[int]) -> None:
                 logger.warning("dashboard stop: %s", msg)
             return
         _time.sleep(_REVIEW_RETIRE_POLL_S)
+
+
+def _route_always_on_pids(pids: list[int], *, restart_managed: bool) -> list[int]:
+    """Route always-on blue/green backends through the host-local roller when installed."""
+    # [daveey] An always-on blue/green backend is replaced warm by its roller; killing it and restarting
+    # its unit is the cold restart that unit topology exists to avoid. The roller is a host-local
+    # extension (``~/.local/share/hermes-always-on/lib``), absent from a plain core install.
+    try:
+        from hermes_cli.always_on_rollover import route_update_pids  # type: ignore[import-not-found]
+    except ImportError:
+        return pids
+    return route_update_pids(pids, restart_managed=restart_managed)
+
+
+def _snapshot_backend_owners(
+    pids: list[int], *, restart_managed: bool, already_restarted_units: set[str] | None,
+) -> tuple[list[int], dict[int, str | None], dict[int, str | None],
+           dict[int, tuple[str, str, int | None]], dict[int, list[str]],
+           dict[int, str | None], dict[int, tuple[int, tuple[str, ...]]]]:
+    """Snapshot systemd unit/cgroup, launchd job, launcher, and argv BEFORE killing."""
+    from hermes_cli import main_dashboard as _dash
+
+    pid_cgroup: dict[int, str | None] = {}
+    pid_service: dict[int, str | None] = {}
+    pid_launchd: dict[int, tuple[str, str, int | None]] = {}
+    pid_cmdline: dict[int, list[str]] = {}
+    pid_home: dict[int, str | None] = {}
+    pid_launcher: dict[int, tuple[int, tuple[str, ...]]] = {}
+    # macOS: a backend supervised by a launchd job (LaunchAgent / LaunchDaemon) must come back
+    # through launchd, never as a detached argv respawn — the respawn holds the job's port, the
+    # job then fails every KeepAlive restart with "port already in use", and the running backend
+    # is left unsupervised. Snapshot the loaded jobs once, before the kill; ``--stop`` reads them
+    # too, so it can say that a KeepAlive job will undo the stop.
+    launchd_jobs = _dash._loaded_launchd_backend_jobs() if sys.platform != "win32" else []
+
+    def _launchd_owner(pid: int, cmdline: list[str] | None):
+        if sys.platform == "win32":
+            return None
+        ancestors = _process_ancestors(pid)
+        return (_dash._launchd_job_owning_backend(pid, cmdline, launchd_jobs, ancestors=ancestors)
+                if launchd_jobs else None) or _dash._launchd_job_from_launch_env(pid, ancestors)
+
+    if restart_managed and sys.platform != "win32":
+        for pid in pids:
+            pid_cgroup[pid] = _dash._get_pid_cgroup_path(pid)
+            pid_service[pid] = _dash._get_systemd_service_for_pid(pid)
+            if pid_service[pid]:
+                continue
+            cmdline = _dash._dashboard_cmdline_for_pid(pid)
+            if supervisor := _launcher_supervisor(pid):
+                # [daveey] Checked before launchd: the job's live pid is the LAUNCHER, so a fresh launchd
+                # pid proves nothing about the backend, and an argv replay races the launcher's own child.
+                pid_launcher[pid] = supervisor
+            elif job := _launchd_owner(pid, cmdline):
+                pid_launchd[pid] = job
+            elif cmdline:
+                # Manual process: exact argv + HERMES_HOME for the respawn and its profile cap.
+                # Manually-started process: preserve its exact argv so we can respawn it after the update
+                # (#40449, #68934). Snapshot HERMES_HOME before the kill so per-profile caps still work
+                # after the process is gone (#78821).
+                pid_cmdline[pid] = cmdline
+                pid_home[pid] = _hermes_home_for_pid(pid)
+        if already_restarted_units:
+            pids = [pid for pid in pids if (pid_service.get(pid) or "").removesuffix(".service")
+                    not in already_restarted_units]
+    elif sys.platform != "win32":
+        for pid in pids:
+            if job := (_launchd_owner(pid, _dash._dashboard_cmdline_for_pid(pid))
+                       or _launcher_launchd_job(pid)):
+                pid_launchd[pid] = job
+    return pids, pid_cgroup, pid_service, pid_launchd, pid_cmdline, pid_home, pid_launcher
+
+
+def _stop_profile_dashboards(*, find_pids) -> int:
+    """Stop non-Desktop dashboard/serve backends for the invoking ``HERMES_HOME``; return exit code."""
+    # Scoped to the invoking home (`-p` applied by _apply_profile_override): another
+    # install's or profile's backend on this machine is never a target (#113978).
+    from hermes_constants import get_hermes_home
+
+    own_home = str(get_hermes_home())
+    pids = find_pids(scope_home=own_home)
+    if not pids:
+        print("No hermes dashboard processes running for this profile.")
+        return 0
+    # [daveey] Backends a running Hermes Desktop owns are its lifecycle, not --stop's: killing one
+    # SIGTERMs the app's backend and interrupts every turn in it (quit the app to stop them).
+    desktop = _desktop_owned_backend_pids(pids)
+    if desktop:
+        print(f"Leaving {len(desktop)} Hermes Desktop backend(s) running (PID "
+              f"{', '.join(map(str, sorted(desktop)))}); quit the app to stop them.")
+    if not [p for p in pids if p not in desktop]:
+        return 0
+    # Reuse the same SIGTERM-grace-SIGKILL path used after `hermes update`;
+    # it prints outcomes itself. Exit 1 only if a pid was unkillable — judged
+    # from the kill result, not a re-scan: a launchd KeepAlive job respawns
+    # its backend on a fresh PID, which is not a failed stop.
+    result = _kill_stale_dashboard_processes(
+        reason="requested via --stop", scope_home=own_home, exclude_pids=desktop)
+    return 1 if result["failed"] else 0
 
 
 def _kill_stale_dashboard_processes(
@@ -800,71 +923,21 @@ def _kill_stale_dashboard_processes(
         # client's fixed SSH port-forward. Same ownership records as the reaper.
         exclude |= _lock_owned_serve_pids()
     pids = _dash._find_stale_dashboard_pids(exclude_pids=exclude or None, scope_home=scope_home)
-    # [daveey] An always-on blue/green backend is replaced warm by its roller; killing it and restarting
-    # its unit is the cold restart that unit topology exists to avoid.
-    from hermes_cli.always_on_rollover import route_update_pids
-
-    pids = route_update_pids(pids, restart_managed=restart_managed)
+    pids = _route_always_on_pids(pids, restart_managed=restart_managed)
     if not pids:
         return _empty_result()
-    # Snapshot systemd unit/cgroup and argv BEFORE killing (the cgroup dies with the process).
-    pid_cgroup: dict[int, str | None] = {}
-    pid_service: dict[int, str | None] = {}
-    pid_launchd: dict[int, tuple[str, str, int | None]] = {}
-    pid_cmdline: dict[int, list[str]] = {}
-    pid_home: dict[int, str | None] = {}
-    pid_launcher: dict[int, tuple[int, tuple[str, ...]]] = {}
-    # macOS: a backend supervised by a launchd job (LaunchAgent / LaunchDaemon) must come back
-    # through launchd, never as a detached argv respawn — the respawn holds the job's port, the
-    # job then fails every KeepAlive restart with "port already in use", and the running backend
-    # is left unsupervised. Snapshot the loaded jobs once, before the kill; ``--stop`` reads them
-    # too, so it can say that a KeepAlive job will undo the stop.
-    launchd_jobs = _dash._loaded_launchd_backend_jobs() if sys.platform != "win32" else []
-
-    def _launchd_owner(pid: int, cmdline: list[str] | None):
-        if sys.platform == "win32":
-            return None
-        ancestors = _process_ancestors(pid)
-        return (_dash._launchd_job_owning_backend(pid, cmdline, launchd_jobs, ancestors=ancestors)
-                if launchd_jobs else None) or _dash._launchd_job_from_launch_env(pid, ancestors)
-
-    if restart_managed and sys.platform != "win32":
-        for pid in pids:
-            pid_cgroup[pid] = _dash._get_pid_cgroup_path(pid)
-            pid_service[pid] = _dash._get_systemd_service_for_pid(pid)
-            if pid_service[pid]:
-                continue
-            cmdline = _dash._dashboard_cmdline_for_pid(pid)
-            if supervisor := _launcher_supervisor(pid):
-                # [daveey] Checked before launchd: the job's live pid is the LAUNCHER, so a fresh launchd
-                # pid proves nothing about the backend, and an argv replay races the launcher's own child.
-                pid_launcher[pid] = supervisor
-            elif job := _launchd_owner(pid, cmdline):
-                pid_launchd[pid] = job
-            elif cmdline:
-                # Manual process: exact argv + HERMES_HOME for the respawn and its profile cap.
-                # Manually-started process: preserve its exact argv so we can respawn it after the update
-                # (#40449, #68934). Snapshot HERMES_HOME before the kill so per-profile caps still work
-                # after the process is gone (#78821).
-                pid_cmdline[pid] = cmdline
-                pid_home[pid] = _hermes_home_for_pid(pid)
-        if already_restarted_units:
-            pids = [pid for pid in pids if (pid_service.get(pid) or "").removesuffix(".service")
-                    not in already_restarted_units]
-            if not pids:
-                return _empty_result()
-    elif sys.platform != "win32":
-        for pid in pids:
-            if job := (_launchd_owner(pid, _dash._dashboard_cmdline_for_pid(pid))
-                       or _launcher_launchd_job(pid)):
-                pid_launchd[pid] = job
+    pids, pid_cgroup, pid_service, pid_launchd, pid_cmdline, pid_home, pid_launcher = (
+        _snapshot_backend_owners(
+            pids, restart_managed=restart_managed, already_restarted_units=already_restarted_units))
+    if not pids:
+        return _empty_result()
     print(f"\n⟲ Stopping {len(pids)} dashboard process(es) ({reason})")
     if restart_managed:
         # Update only: never cut a background review off mid-call (see _await_background_reviews).
         # ``--stop`` is an explicit request and keeps its immediate stop.
         try:
             _await_background_reviews(list(pids))
-        except Exception:
+        except Exception:  # health: allow BLE001 -- the review wait is best effort; the stop proceeds
             logger.warning("dashboard stop: background-review wait failed; stopping as before",
                            exc_info=True)
     killed: list[int] = []
@@ -975,11 +1048,12 @@ def _restart_killed_backends(
 _LAUNCHER_SUCCESSOR_TIMEOUT_SECONDS = 60.0
 _LAUNCHER_SUCCESSOR_POLL_SECONDS = 1.0
 _WRAPPER_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+# hermes-sync's launcher executable (``hermes-gateway-launcher --home H -- <cmd>``).
+GATEWAY_LAUNCHER_NAME = "hermes-gateway-launcher"
 
 
 def _launcher_argv_tail(argv: list[str] | None) -> tuple[str, ...] | None:
     """The supervised command (argv after ``--``) when *argv* runs ``hermes-gateway-launcher``, else None."""
-    from hermes_cli.gateway_launchd import GATEWAY_LAUNCHER_NAME
     if not argv or "--" not in argv:
         return None
     split = argv.index("--")
@@ -1022,7 +1096,6 @@ def _launcher_children(tail: tuple[str, ...], exclude_launchers: frozenset[int] 
     """Live children of every ``hermes-gateway-launcher`` process supervising *tail*, except
     launchers in *exclude_launchers*."""
     from hermes_cli import main_dashboard as _dash
-    from hermes_cli.gateway_launchd import GATEWAY_LAUNCHER_NAME
     try:
         result = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], timeout=10, **_PS_RUN_KWARGS,
                                 check=False)
@@ -1039,6 +1112,16 @@ def _launcher_children(tail: tuple[str, ...], exclude_launchers: frozenset[int] 
     return [pid for pid, ppid, _command in rows if ppid in launchers]
 
 
+def _ancestor_fence_owner() -> int | None:
+    """Pid of a live ancestor holding a core-update fence (``update_gateway_fence``), else None.
+    An install without the fence module has no fence: the bounded successor wait applies."""
+    try:
+        from hermes_cli.update_gateway_fence import ancestor_fence_owner  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return ancestor_fence_owner()
+
+
 def _await_launcher_successors(waits: dict[tuple[str, ...], list[int]], stopped: set[int],
                                old_launchers: dict[tuple[str, ...], set[int]] | None = None) -> list[int]:
     """Wait (bounded) until each launcher-supervised command has a fresh child; return the stopped
@@ -1050,8 +1133,7 @@ def _await_launcher_successors(waits: dict[tuple[str, ...], list[int]], stopped:
     nothing can come back yet: recovery is the fence owner's to verify, not a failure here."""
     import time as _time
 
-    from hermes_cli.update_gateway_fence import ancestor_fence_owner
-    if (owner := ancestor_fence_owner()) is not None:
+    if (owner := _ancestor_fence_owner()) is not None:
         for tail in waits:
             print(f"    ⏸ {os.path.basename(tail[0])}: hermes-gateway-launcher restarts it when the "
                   f"core-update fence (pid {owner}) is released")

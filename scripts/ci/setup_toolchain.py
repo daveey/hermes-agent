@@ -9,11 +9,6 @@ import platform
 import re
 import sys
 
-# The cache key hashes pm/** after this bootstrap ran. A .pyc embeds its source's mtime, so
-# bytecode written here made the key differ on every checkout: no job ever hit the PM tools
-# cache, and each one re-uploaded ~114 MB in its post hook (the step that stalled lint jobs).
-sys.dont_write_bytecode = True
-
 # The runner invokes this file before the checkout has been installed.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -104,10 +99,6 @@ def prepare(args) -> None:
     file_commands("GITHUB_ENV", {
         "HERMES_HOME": home,
         "HERMES_RUNTIME_DIR": home / "tools",
-        # A self-hosted runner's account may have a live ~/.hermes on this filesystem: borrowing
-        # it would point uv-cache-path, the cache save/restore and the exact-lock prune at the
-        # account's own uv cache (pm/AGENTS.md, Homes that borrow the account's state).
-        "HERMES_PM_ACCOUNT_SEED": "0",
         "PYTHONUTF8": "1",
     })
 
@@ -215,9 +206,7 @@ def install(args) -> None:
     environment = compose_env([environment])
     exported = {}
     outputs = {f"{name}-path": str(binaries[name]) for name in public_names}
-    if "uv" in names:
-        # A transitive Python (e.g. node + ripgrep) does not request a uv command
-        # environment. Only the selected uv closure can supply its binary.
+    if "python" in names:
         # uv is PM-internal (never on a user's PATH), but the test suites this
         # toolchain serves drive real uv through shutil.which("uv").
         uv = get_package("uv").binary(store_root() / facts.get("uv")["entry"], target)
@@ -313,7 +302,6 @@ def main() -> None:
         parser.error("Python dependencies require the python or all toolchain")
     os.environ["HERMES_HOME"] = str(args.home.resolve())
     os.environ["HERMES_RUNTIME_DIR"] = str(args.home.resolve() / "tools")
-    os.environ["HERMES_PM_ACCOUNT_SEED"] = "0"
     phases[args.phase](args)
 
 

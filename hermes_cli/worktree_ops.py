@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, Optional
 
-from hermes_cli._subprocess_compat import noninteractive_git_env
+from hermes_cli._subprocess_compat import _git_argv0_unusable, noninteractive_git_env
 from hermes_cli.git_commit_graph import (
     claim_commit_graph_refresh,
     claim_maintenance_slot,
@@ -442,20 +442,17 @@ _REMOTE_TRUNK_CANDIDATES = ("origin/HEAD", "origin/main", "origin/master")
 _LOCAL_TRUNK_CANDIDATES = ("main", "master")
 
 
-def _worktree_local_trunk(path: str, timeout: float = 5, *, budget=None) -> Optional[str]:
+def _worktree_local_trunk(path: str, timeout: float = 5) -> Optional[str]:
     """Local trunk of a repo with NO remote-tracking refs: ``main``/``master``, else the branch
     checked out in the main worktree. None = no baseline at all; callers must preserve.
 
     Nothing in such a repo was ever pushed, so "merged into the local trunk" is the only fact
-    that can tell redundant scratch work from unique commits. May raise like ``_git``; each call
-    draws its timeout from ``budget`` (:mod:`hermes_cli.git_budget`) when one is given.
+    that can tell redundant scratch work from unique commits. May raise like ``_git``.
     """
-    from hermes_cli.git_budget import timeout_for
     for name in _LOCAL_TRUNK_CANDIDATES:
-        if _git_out(["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"], path,
-                    timeout=timeout_for(budget, timeout)):
+        if _git_out(["rev-parse", "--verify", "--quiet", f"refs/heads/{name}"], path, timeout=timeout):
             return name
-    porcelain = _git_out(["worktree", "list", "--porcelain"], path, timeout=timeout_for(budget, timeout)) or ""
+    porcelain = _git_out(["worktree", "list", "--porcelain"], path, timeout=timeout) or ""
     for line in porcelain.split("\n\n", 1)[0].splitlines():  # first block = the main worktree
         if line.startswith("branch refs/heads/"):
             return line[len("branch refs/heads/"):].strip() or None
@@ -475,38 +472,28 @@ def _worktree_merge_base_ref(path: str, timeout: float = 5) -> Optional[str]:
     return None
 
 
-def _worktree_has_unpushed_commits(worktree_path: str, timeout: float = 10, *, budget=None) -> bool:
+def _worktree_has_unpushed_commits(worktree_path: str, timeout: int = 10) -> bool:
     """Whether a worktree has commits unreachable from any remote branch. Fails SAFE toward True.
 
     No remote-tracking refs = nothing was ever pushed, so the tree is compared against the local
     trunk instead (``_worktree_local_trunk``); no trunk either -> True. A shallow boundary can
     disconnect an older HEAD from origin/* so public commits look unpushed;
     ``_deepen_shallow_repo`` first if affordable.
-
-    With ``budget`` (:mod:`hermes_cli.git_budget`) every git call draws its timeout from it, and a
-    spent budget or a git timeout raises ``GitUnchecked`` instead of reading as unpushed.
     """
-    from hermes_cli.git_budget import GitUnchecked, timed_out, timeout_for
     try:
         remote_refs = _git_out(["for-each-ref", "--format=%(refname)", "refs/remotes"], worktree_path,
-                               timeout=timeout_for(budget, timeout))
+                               timeout=timeout)
         if remote_refs is None:
             return True
         baseline = ["--remotes"]
         if not remote_refs:
-            trunk = _worktree_local_trunk(worktree_path, timeout=timeout, budget=budget)
+            trunk = _worktree_local_trunk(worktree_path, timeout=timeout)
             if trunk is None:
                 return True
             baseline = [trunk]
         unpushed = _git_out(["log", "--oneline", "HEAD", "--not", *baseline], worktree_path,
-                            timeout=timeout_for(budget, timeout))
+                            timeout=timeout)
         return unpushed is None or bool(unpushed)
-    except GitUnchecked:
-        raise
-    except subprocess.TimeoutExpired:
-        if budget is not None:
-            raise timed_out(budget) from None
-        return True
     except Exception:
         return True
 
@@ -530,7 +517,7 @@ def _include_symlink_paths(worktree_path: str, repo_root) -> set:
     return paths
 
 
-def _worktree_is_dirty(worktree_path: str, repo_root, timeout: float = 10, *, budget=None) -> bool:
+def _worktree_is_dirty(worktree_path: str, repo_root, timeout: int = 10) -> bool:
     """Whether a worktree has staged/unstaged/untracked changes. Fails SAFE toward True.
 
     Untracked ``.worktreeinclude`` directory symlinks back to the main checkout *repo_root* are
@@ -538,39 +525,25 @@ def _worktree_is_dirty(worktree_path: str, repo_root, timeout: float = 10, *, bu
     repo forever. ``status.showUntrackedFiles=no`` is overridden (it would hide new files), and
     skip-worktree / assume-unchanged files whose bytes differ from the index count as changes
     (``git status`` trusts both flags).
-
-    With ``budget`` (:mod:`hermes_cli.git_budget`) every git call, the hardening probes and the
-    hidden-edit scan included, draws its timeout from it; a spent budget, a git timeout or a probe
-    with no usable answer raises ``GitUnchecked`` instead of reading as dirty.
     """
     from hermes_cli._subprocess_compat import noninteractive_repo_git_env
-    from hermes_cli.git_budget import NO_FILTER_ENV, GitUnchecked, ensure_left, timed_out, timeout_for
     try:
         # Reclaimers run this unattended; status reads the index (core.fsmonitor, clean filters).
-        env = noninteractive_repo_git_env(worktree_path, budget=budget)
+        env = noninteractive_repo_git_env(worktree_path)
         if env is None:
-            if budget is not None:
-                ensure_left(budget)
-                raise GitUnchecked(NO_FILTER_ENV)
             return True
         result = _git(["status", "--porcelain", "-z", "--untracked-files=normal"], worktree_path,
-                      timeout=timeout_for(budget, timeout), stdin=subprocess.DEVNULL, env=env)
+                      timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         if result.returncode != 0:
             return True
         entries = [e for e in result.stdout.split("\0") if e]
         if not entries:
             from hermes_cli.worktree_retention import hidden_index_edits
-            return bool(hidden_index_edits(worktree_path, budget=budget))
+            return bool(hidden_index_edits(worktree_path))
         if any(not e.startswith("?? ") for e in entries):
             return True
         include_links = _include_symlink_paths(worktree_path, repo_root)
         return any(e[3:].rstrip("/") not in include_links for e in entries)
-    except GitUnchecked:
-        raise
-    except subprocess.TimeoutExpired:
-        if budget is not None:
-            raise timed_out(budget) from None
-        return True
     except Exception:
         return True
 
@@ -823,15 +796,21 @@ def _inside_tree(worktree_path: str):
     return inside
 
 
-# The gateway's own records that it will still act in a session after its last viewer quits:
-# an active /loop, /heartbeat or /goal (its continuation) row (``hermes_cli.loops`` / ``heartbeat`` /
-# ``goals``, keyed by the stored session id, status ``active`` when the field is absent), and a row
-# no viewer close ended: Ink's exit detaches with ``tui_shutdown`` and the owner ends the idle row
-# only once no other viewer holds it (``gateway/session_viewer_close.py``).
-_SERVED_TREE_SQL = (
-    "SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND (s.ended_at IS NULL OR EXISTS ("
-    "SELECT 1 FROM state_meta m WHERE m.key IN ('loop:'||s.id, 'heartbeat:'||s.id, 'goal:'||s.id) "
-    "AND (json_valid(m.value)=0 OR COALESCE(json_extract(m.value,'$.status'),'active')='active'))) LIMIT 1")
+def _retention_store() -> Path:
+    """What a ``-w`` tree's lock names as its sessions' store: the store's file, or the profile home of a store
+    without one (both open as a reader)."""
+    from persistence_assembly import profile_scope, store_location
+    scope = profile_scope(home=get_hermes_home())
+    return store_location(scope) or scope.profile_dir
+
+
+def _retained_store(db_path: str) -> Optional[Path]:
+    """The store a retention record names, when it exists: a store file, or the home of a store without one."""
+    path = Path(db_path)
+    if path.is_dir():
+        from persistence_assembly import profile_scope, store_exists
+        return path if store_exists(profile_scope(home=path)) else None
+    return path if path.is_file() else None
 
 
 def _tree_still_served(db_path: str, worktree_path: str) -> Optional[str]:
@@ -841,27 +820,21 @@ def _tree_still_served(db_path: str, worktree_path: str) -> Optional[str]:
     session inside it (an active loop, heartbeat or goal continuation), another viewer still holding
     such a session (its row was not ended by the quit), or an enabled cron job that runs in the tree
     (``workdir``) or is bound to such a session's local chat. Reads only; unreadable fails SAFE."""
-    import sqlite3
-    from urllib.parse import quote
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
 
-    from hermes_cli.sqlite_safe_read import connect_tracked
-
-    path = Path(db_path)
-    chats: set = set()
-    if path.is_file():
+    path = _retained_store(db_path)
+    chats: frozenset = frozenset()
+    if path is not None:
         try:
-            conn = connect_tracked(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=2, tracking_path=path)
-            try:
-                conn.create_function("hermes_inside_tree", 1, _inside_tree(worktree_path), deterministic=True)
-                if conn.execute(_SERVED_TREE_SQL).fetchone():
-                    return "session"
-                chats = {row[0] for row in conn.execute(
-                    "SELECT chat_id FROM sessions WHERE hermes_inside_tree(cwd) AND chat_id IS NOT NULL")}
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
+            with open_persistence_reader(path, patience_s=2) as store:
+                facts = store.maintenance.tree_served_sessions(worktree_path)
+        except STORE_FAILURES as exc:
             logger.debug("retained worktree serve check failed (%s); keeping tree", exc)
             return "unreadable"
+        if facts.served:
+            return "session"
+        chats = facts.chat_ids
     return "cron" if _cron_bound_to_tree(worktree_path, chats) else None
 
 
@@ -895,30 +868,18 @@ def _retained_tree_is_live(db_path: str, worktree_path: str, *, pending_only: bo
     a row with history or pending gateway work (*pending_only*: pending work alone, the exiting
     ``--tui -w`` launcher's "is the gateway still using it" check). A missing store means the
     profile is gone; unreadable fails SAFE (live)."""
-    import sqlite3
-    from urllib.parse import quote
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
 
-    from hermes_cli.sqlite_safe_read import connect_tracked
-
-    path = Path(db_path)
-    if not path.is_file():
+    path = _retained_store(db_path)
+    if path is None:
         return False
-    inside = _inside_tree(worktree_path)
     try:
-        conn = connect_tracked(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=2, tracking_path=path)
-        try:
-            conn.create_function("hermes_inside_tree", 1, inside, deterministic=True)
-            row = conn.execute(
-                "SELECT 1 FROM sessions s WHERE hermes_inside_tree(s.cwd) AND ("
-                + ("" if pending_only else "s.message_count>0 OR ")
-                + "EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id=s.id "
-                "AND a.status!='terminal')) LIMIT 1").fetchone()
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
+        with open_persistence_reader(path, patience_s=2) as store:
+            return store.maintenance.retained_tree_is_live(worktree_path, pending_only=pending_only)
+    except STORE_FAILURES as exc:
         logger.debug("retained worktree session check failed (%s); keeping tree", exc)
         return True
-    return row is not None
 
 
 def _worktree_lock_reason(repo_root: str, worktree_path: str, timeout: int):
@@ -994,10 +955,10 @@ def prune_tier_hours(name: str, max_age_hours: float) -> float:
 
 
 def resumable_pins() -> dict:
-    """``{realpath: reason}`` for trees a resumable subagent still owns (``tools.delegate_tool_resumable``);
+    """``{realpath: reason}`` for trees a resumable subagent still owns (``agent.subagents.resumable``);
     empty when the records cannot be read (the sweep then behaves as before)."""
     try:
-        from tools.delegate_tool_resumable import pinned_worktrees
+        from agent.subagents.resumable import pinned_worktrees
         return pinned_worktrees()
     except Exception:
         logger.debug("resumable subagent pins unreadable", exc_info=True)
@@ -1011,7 +972,7 @@ def _prune_candidates(worktrees_dir: Path, max_age_hours: int, now: float, pins:
     deliberately named trees at 3x (``prune_tier_hours``); *force* marks the hard (3x) tier. A tree a
     resumable subagent pins (*pins*, default ``resumable_pins()``) is never a candidate while the pin lasts.
     """
-    from tools.delegate_tool_resumable import pin_reason
+    from agent.subagents.resumable import pin_reason
     kanban_re = re.compile(r"^t_[0-9a-f]+$")
     pins = resumable_pins() if pins is None else pins
     candidates: list = []
@@ -1173,8 +1134,6 @@ def _prune_stale_worktrees(repo_root: str, max_age_hours: int = 24) -> None:
     ``_classify_prune_candidates`` -> ``_reap_prune_verdicts`` -> ``_prune_orphaned_branches``.
     """
     try:
-        from hermes_cli.kanban_worktree_gc import sweep_repo
-        sweep_repo(repo_root)
         _prune_stale_worktree_trees(repo_root, max_age_hours)
     finally:
         _reclaim_orphan_install_states()
@@ -1197,6 +1156,8 @@ def _reclaim_orphan_install_states() -> None:
 
 
 def _prune_stale_worktree_trees(repo_root: str, max_age_hours: int) -> None:
+    if _git_argv0_unusable(["git"]):
+        return  # macOS's CLT stub: each git below would open Apple's install dialog
     worktrees_dir = Path(repo_root) / ".worktrees"
     if not worktrees_dir.exists():
         _prune_orphaned_branches(repo_root)

@@ -1,6 +1,13 @@
 """Hermes CLI - Unified command-line interface for Hermes Agent."""
 
+import os
 import sys
+
+# Decoupled host-local extensions (e.g. ~/.local/share/hermes-always-on/lib on hermes-hub)
+# register onto hermes_cli.__path__ without copying host supervision modules into core.
+_always_on_lib = os.path.expanduser("~/.local/share/hermes-always-on/lib")  # health: allow HX005 -- host-local always-on extension dir must join hermes_cli.__path__ on import
+if os.path.isdir(_always_on_lib) and _always_on_lib not in __path__:
+    __path__.append(_always_on_lib)
 
 __release_date__ = "2026.9.24"
 # Declared for type checkers and the old-updater surface audit; served lazily by __getattr__.

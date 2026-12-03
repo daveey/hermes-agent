@@ -1,8 +1,6 @@
-"""Canonical admission fences and identity-checked termination for dispatcher reclaim paths."""
-from contextlib import closing
+"""Read-only canonical admission fences for dispatcher reclaim paths."""
 import json
 from pathlib import Path
-import sqlite3
 import time
 import psutil
 
@@ -33,15 +31,18 @@ def _admission_row(receipt):
     """
     if not receipt:
         return None
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+
     try:
-        # The owner's state.db (session_admissions), not a Kanban board: the board guard does not apply.
-        owner_uri = Path(receipt['db']).as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(owner_uri, uri=True)) as owner:  # noqa: kanban-lockguard
-            row = owner.execute('SELECT status,outcome FROM session_admissions WHERE target_session_id=? AND request_id=?',
-                                (receipt['session_id'], receipt['request_id'])).fetchone()
-    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+        session_id, request_id = receipt['session_id'], receipt['request_id']
+        if session_id is None or request_id is None:
+            return None  # a NULL identity names no row, while match() drops a None filter
+        with open_persistence_reader(Path(receipt['db'])) as owner:
+            rows = owner.admissions.match(session_id=session_id, request_id=request_id)
+    except (OSError, KeyError, TypeError, ValueError, *STORE_FAILURES):
         return None
-    return (row[0], row[1]) if row is not None else None
+    return (rows[0].status, rows[0].outcome) if rows else None
 
 
 def owner_reclaim_paused(conn, task_id):
@@ -158,10 +159,8 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _worker_alive
-    if conn.execute("SELECT 1 FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
-                    "WHERE t.id=? AND e.task_id=t.id AND e.kind='worker_bound' LIMIT 1",
-                    (task_id,)).fetchone() is not None:
-        return False  # even an unreadable binding is execution custody, not proof of absence
+    if _latest_run_event(conn, task_id, 'worker_bound'):
+        return False  # a bound run is the crash sweep's to book (bound_interpreter_gone)
     receipt = _owner_receipt(conn, task_id)
     if receipt is None:
         return False  # no receipt: this pause did not come from an owner attempt
@@ -173,19 +172,6 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     pids = _run_worker_pids(conn, row, task_id)
     if any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
         return False
-    # The owner can commit its marker and lose the RPC answer before any interpreter
-    # binds. Its live/queued admission is not execution evidence: bind_worker_context
-    # checks this exact claim under the same board write lock before permitting tools.
-    # A dead submitter's own refusal therefore ends this never-bound attempt even
-    # when the long-lived owner cannot settle its ledger. Never infer this from logs.
-    from hermes_cli.kanban_owner_unavailable import KANBAN_OWNER_UNAVAILABLE_EXIT_CODE
-    result = _latest_run_event(conn, task_id, 'worker_result')
-    if (result.get('submitter') is True and type(result.get('exit_code')) is int
-            and result['exit_code'] == KANBAN_OWNER_UNAVAILABLE_EXIT_CODE
-            and result.get('claim_lock') == row['claim_lock']
-            and type(result.get('pid')) is int and result['pid'] > 0
-            and result['pid'] == row['worker_pid']):
-        return True
     admission = _admission_row(receipt)
     settled = admission is not None and admission[0] == 'terminal'
     if settled and pids:
@@ -259,7 +245,7 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     dead.error_text = f"{head} [{note}]{sep}{output}"
 
 
-def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, for_termination=False, selected=None) -> bool:
+def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     """True when a reclaim path must leave this task alone.
 
     The pause protects the effects of an attempt that may still be in flight, and stops
@@ -270,52 +256,11 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, for_termination=F
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
-    from hermes_cli.kanban_update_reclaim_intent import task_pending
-    if task_pending(conn, task_id):
-        return True
-    from hermes_cli.kanban_failed_result import expiry_identity_matches, modern_result_recorded
-    if selected is not None and not expiry_identity_matches(conn, selected):
-        return True
-    run = conn.execute('SELECT current_run_id, worker_pid, worker_started_at FROM tasks WHERE id=?',
-                       (task_id,)).fetchone()
-    if run is not None and modern_result_recorded(conn, task_id, run['current_run_id']):
-        # Expiry may still terminate verified processes (outer and every bound witness).
-        # It must never close/account here: all historical bindings remain the strict
-        # atomic finalizer's responsibility.
-        if for_termination and run['worker_pid'] is not None and run['worker_pid'] > 0:
-            from hermes_cli.kanban_failed_result import termination_targets
-            return termination_targets(conn, task_id, selected=selected) is None
-        return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
         return False
     return not owner_attempt_provably_over(conn, task_id)
-
-
-def terminate_modern_bindings(conn, selected, signal_fn=None):
-    """Terminate the selected modern attempt, including its outer; never close/account it.
-
-    ``None`` means legacy policy applies. A modern attempt is handled here even when held.
-    The selected identity survives planning and every signal, including escalation/grace waits.
-    """
-    from hermes_cli import kanban_db_dispatch as dispatch
-    from hermes_cli.kanban_failed_result import expiry_identity_matches, modern_result_recorded, termination_targets
-    task_id = selected['id']
-    if not expiry_identity_matches(conn, selected):
-        return False
-    if not modern_result_recorded(conn, task_id, selected['current_run_id']):
-        return None
-    targets = termination_targets(conn, task_id, selected=selected)
-    if targets is None:
-        return False
-    for pid, birth, _ in targets:
-        if not dispatch._terminate_reclaimed_worker(
-                pid, selected['claim_lock'], signal_fn=signal_fn, started_at=birth,
-                before_signal=lambda: (expiry_identity_matches(conn, selected)
-                                       and dispatch._process_fingerprint(pid) == birth)).get('terminated'):
-            return False
-    return True
 
 
 def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
@@ -350,12 +295,6 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
             return {}
         return payload if isinstance(payload, dict) else {}
 
-    from hermes_cli.kanban_failed_result_identity import modern_receipt
-    task = conn.execute('SELECT current_run_id FROM tasks WHERE id=?', (task_id,)).fetchone()
-    if task is not None:
-        modern, selected = modern_receipt(conn, task_id, task['current_run_id'], claim_lock)
-        if modern:
-            return selected[1].get('exit_code') if selected else None
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
     return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None

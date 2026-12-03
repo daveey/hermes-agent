@@ -2,18 +2,23 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   ensureHealthyPooledRemoteBackendForDispatch,
+  POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS,
+  POOLED_REMOTE_DISPATCH_BUDGET_MS,
   POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
   POWER_RESUME_REVALIDATION_HOLDOFF_MS,
   REMOTE_LIVENESS_FAILURE_LIMIT,
   REMOTE_LIVENESS_FAILURE_WINDOW_MS,
   REMOTE_LIVENESS_TIMEOUT_MS,
   REMOTE_POOLED_LIVENESS_FAILURE_WINDOW_MS,
-  RemoteAnswerLedger,
   RemoteLivenessTracker,
   RemoteRevalidationCoordinator,
   revalidatePooledRemoteBackends,
   revalidateRemoteConnection
 } from './remote-liveness'
+
+// The renderer's bound on the WebSocket-URL IPC that waits on this gate
+// (RECONNECT_ATTEMPT_TIMEOUT_MS, src/lib/with-timeout.ts; outside this tsconfig).
+const RECONNECT_ATTEMPT_TIMEOUT_MS = 20_000
 
 describe('RemoteLivenessTracker', () => {
   it('requires consecutive failures before resetting a connection', () => {
@@ -287,97 +292,10 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(healthy)
 
     expect(probe).toHaveBeenCalledWith(healthy, '/api/health', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
-      pool: 'probe'
+      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
     })
     expect(retire).not.toHaveBeenCalled()
     expect(reconnect).not.toHaveBeenCalled()
-  })
-
-  describe('[daveey] slow link: a probe timeout with the transport alive keeps the descriptor', () => {
-    const timeout = () => new Error(`Timed out connecting to Hermes backend after ${POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS}ms`)
-    const isTimeout = (error: unknown) => /Timed out connecting/.test(String((error as Error)?.message))
-
-    function harness(over: { alive?: boolean; giveUp?: boolean; probeError?: Error } = {}) {
-      const slow = { baseUrl: 'http://127.0.0.1:49882', mode: 'remote' }
-      const replacement = { baseUrl: 'http://127.0.0.1:53968', mode: 'remote' }
-      const connectionPromise = Promise.resolve(slow)
-      const retire = vi.fn()
-      const reconnect = vi.fn(async () => replacement)
-      const probe = vi.fn().mockRejectedValue(over.probeError ?? timeout())
-      const noteTimeout = vi.fn(() => ({ giveUp: over.giveUp === true }))
-      const transportAlive = vi.fn(async () => over.alive !== false)
-      const onProbe = vi.fn()
-      const answers = new RemoteAnswerLedger()
-
-      const run = () =>
-        ensureHealthyPooledRemoteBackendForDispatch({
-          answers,
-          connectionPromise,
-          currentConnectionPromise: () => connectionPromise,
-          onProbe,
-          probe,
-          reconnect,
-          retire,
-          slowLink: { isTimeout, noteTimeout, transportAlive }
-        })
-
-      return { answers, noteTimeout, onProbe, reconnect, replacement, retire, run, slow, transportAlive }
-    }
-
-    it('returns the same descriptor without retiring or reconnecting, and skips the next probe', async () => {
-      const h = harness()
-
-      await expect(h.run()).resolves.toBe(h.slow)
-
-      expect(h.noteTimeout).toHaveBeenCalledWith(h.slow)
-      expect(h.retire).not.toHaveBeenCalled()
-      expect(h.reconnect).not.toHaveBeenCalled()
-      expect(h.onProbe).toHaveBeenCalledWith('slow', expect.any(Number))
-      expect(h.answers.answeredWithin(h.slow.baseUrl, 30_000)).toBe(true)
-    })
-
-    it('still retires when the transport is dead', async () => {
-      const h = harness({ alive: false })
-
-      await expect(h.run()).resolves.toBe(h.replacement)
-
-      expect(h.noteTimeout).not.toHaveBeenCalled()
-      expect(h.retire).toHaveBeenCalledOnce()
-      expect(h.answers.answeredWithin(h.slow.baseUrl, 30_000)).toBe(false)
-    })
-
-    it.each(['connect ECONNREFUSED 127.0.0.1:49882', 'read ECONNRESET', 'socket hang up'])(
-      'still retires on "%s", without asking about the transport',
-      async message => {
-        const h = harness({ probeError: new Error(message) })
-
-        await expect(h.run()).resolves.toBe(h.replacement)
-
-        expect(h.transportAlive).not.toHaveBeenCalled()
-        expect(h.retire).toHaveBeenCalledOnce()
-      }
-    )
-
-    it('still retires when the transport check itself throws', async () => {
-      const h = harness()
-
-      h.transportAlive.mockRejectedValue(new Error('ssh -O check failed'))
-
-      await expect(h.run()).resolves.toBe(h.replacement)
-
-      expect(h.noteTimeout).not.toHaveBeenCalled()
-      expect(h.retire).toHaveBeenCalledOnce()
-    })
-
-    it('still retires once the slow-link tracker gives up on a backend that never answers', async () => {
-      const h = harness({ giveUp: true })
-
-      await expect(h.run()).resolves.toBe(h.replacement)
-
-      expect(h.noteTimeout).toHaveBeenCalledOnce()
-      expect(h.retire).toHaveBeenCalledOnce()
-    })
   })
 
   it('retires a dead cached descriptor and gives dispatch the replacement', async () => {
@@ -413,8 +331,7 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(replacement)
 
     expect(probe).toHaveBeenCalledWith(stale, '/api/health', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
-      pool: 'probe'
+      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
     })
     expect(retire).toHaveBeenCalledOnce()
     expect(reconnect).toHaveBeenCalledOnce()
@@ -444,11 +361,299 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(legacy)
 
     expect(probe).toHaveBeenCalledWith(legacy, '/api/status', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
-      pool: 'probe'
+      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
     })
     expect(retire).not.toHaveBeenCalled()
     expect(reconnect).not.toHaveBeenCalled()
+  })
+
+  it('keeps a descriptor whose missed probe is answered by a fresh-socket confirmation', async () => {
+    const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+    const connectionPromise = Promise.resolve(healthy)
+    const retire = vi.fn()
+    const reconnect = vi.fn()
+    const log = vi.fn()
+
+    // The pooled probe rides a stalled keep-alive socket (#131765); only a
+    // fresh socket reaches the healthy forward.
+    const probe = vi.fn(async (_connection: unknown, _path: string, options: { freshSocket?: boolean }) => {
+      if (!options.freshSocket) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+      }
+
+      return { ok: true }
+    })
+
+    await expect(
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {},
+        connectionPromise,
+        currentConnectionPromise: () => connectionPromise,
+        log,
+        probe,
+        reconnect,
+        retire
+      })
+    ).resolves.toBe(healthy)
+
+    expect(probe).toHaveBeenLastCalledWith(healthy, '/api/health', {
+      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
+      freshSocket: true
+    })
+    expect(retire).not.toHaveBeenCalled()
+    expect(reconnect).not.toHaveBeenCalled()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('socket hang up; errno ECONNRESET'))
+  })
+
+  it.each([
+    // [pause before the confirmation, confirmation timeout the gate must give]
+    [1_500, POOLED_REMOTE_DISPATCH_BUDGET_MS - 11_500],
+    // A slow pause would leave less than a real liveness window: floor it.
+    [6_000, POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS]
+  ])('fits a slow miss + confirmation into the WebSocket-mint budget (pause %ims)', async (pauseMs, expectedMs) => {
+    const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+    let clock = 0
+
+    // A slow SSH bring-up resolves the descriptor 30s in; that is not the gate's time.
+    const connectionPromise = Promise.resolve().then(() => {
+      clock += 30_000
+
+      return healthy
+    })
+
+    let confirmTimeoutMs = 0
+
+    // Worst case: the pooled probe burns its full timeout before failing.
+    const probe = vi.fn(
+      async (_connection: unknown, _path: string, options: { freshSocket?: boolean; timeoutMs: number }) => {
+        if (!options.freshSocket) {
+          clock += options.timeoutMs
+
+          throw new Error(`Timed out connecting to Hermes backend after ${options.timeoutMs}ms`)
+        }
+
+        confirmTimeoutMs = options.timeoutMs
+
+        return { ok: true }
+      }
+    )
+
+    await expect(
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {
+          clock += pauseMs
+        },
+        connectionPromise,
+        currentConnectionPromise: () => connectionPromise,
+        now: () => clock,
+        probe,
+        reconnect: vi.fn(),
+        retire: vi.fn()
+      })
+    ).resolves.toBe(healthy)
+
+    expect(confirmTimeoutMs).toBe(expectedMs)
+    expect(POOLED_REMOTE_DISPATCH_BUDGET_MS).toBeLessThan(RECONNECT_ATTEMPT_TIMEOUT_MS)
+  })
+
+  it('retires only after the fresh-socket confirmation also fails, naming both failures', async () => {
+    const stale = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+    const replacement = { baseUrl: 'http://127.0.0.1:53968', mode: 'remote' }
+    const stalePromise = Promise.resolve(stale)
+    let currentPromise: Promise<typeof stale> | null = stalePromise
+
+    const retire = vi.fn(async () => {
+      currentPromise = null
+    })
+
+    const reconnect = vi.fn(async () => {
+      currentPromise = Promise.resolve(replacement)
+
+      return replacement
+    })
+
+    const probe = vi.fn(async () => {
+      throw new Error('Timed out connecting to Hermes backend after 10000ms')
+    })
+
+    await expect(
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {},
+        connectionPromise: stalePromise,
+        currentConnectionPromise: () => currentPromise,
+        probe,
+        reconnect,
+        retire
+      })
+    ).resolves.toBe(replacement)
+
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(retire).toHaveBeenCalledOnce()
+    expect(retire).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('confirmation on a fresh socket') })
+    )
+    expect(reconnect).toHaveBeenCalledOnce()
+  })
+
+  it('confirms an HTTP error that quotes ECONNREFUSED in its body instead of retiring the forward', async () => {
+    const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+    const connectionPromise = Promise.resolve(healthy)
+    const retire = vi.fn()
+    const reconnect = vi.fn()
+
+    // The forward answered: a 503 whose body names a refused upstream is a
+    // response, not a refused local port.
+    const probe = vi.fn(async (_connection: unknown, _path: string, options: { freshSocket?: boolean }) => {
+      if (!options.freshSocket) {
+        throw Object.assign(new Error('503: {"detail":"connect ECONNREFUSED 127.0.0.1:8642"}'), { statusCode: 503 })
+      }
+
+      return { ok: true }
+    })
+
+    await expect(
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {},
+        connectionPromise,
+        currentConnectionPromise: () => connectionPromise,
+        probe,
+        reconnect,
+        retire
+      })
+    ).resolves.toBe(healthy)
+
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(retire).not.toHaveBeenCalled()
+    expect(reconnect).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    // [the full-window confirmation outside the budget answers, retires]
+    [true, 0],
+    [false, 1]
+  ])(
+    'keeps the descriptor through a budget-cut confirmation timeout; a full-window confirmation decides (answers: %s)',
+    async (fullWindowAnswers, retires) => {
+      const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+      const connectionPromise = Promise.resolve(healthy)
+      const retire = vi.fn()
+      const reconnect = vi.fn()
+      const log = vi.fn()
+      let clock = 0
+      let calls = 0
+
+      let releaseFullWindow = () => {}
+      const fullWindow = new Promise<void>(resolve => (releaseFullWindow = resolve))
+
+      // The pooled probe and the budget-cut confirmation run out their deadlines;
+      // the third (full-window) probe is held until the dispatch has returned.
+      const probe = vi.fn(
+        async (_connection: unknown, _path: string, options: { freshSocket?: boolean; timeoutMs: number }) => {
+          calls += 1
+
+          if (calls === 3) {
+            await fullWindow
+          }
+
+          clock += options.timeoutMs
+
+          if (
+            fullWindowAnswers &&
+            options.freshSocket &&
+            options.timeoutMs === POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
+          ) {
+            return { ok: true }
+          }
+
+          throw new Error(`Timed out connecting to Hermes backend after ${options.timeoutMs}ms`)
+        }
+      )
+
+      await expect(
+        ensureHealthyPooledRemoteBackendForDispatch({
+          confirmDelay: async () => {
+            clock += 1_500
+          },
+          connectionPromise,
+          currentConnectionPromise: () => connectionPromise,
+          log,
+          now: () => clock,
+          probe,
+          reconnect,
+          retire
+        })
+      ).rejects.toThrow(/keeping descriptor/)
+
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(3))
+      expect(retire).not.toHaveBeenCalled()
+      releaseFullWindow()
+      await vi.waitFor(() =>
+        fullWindowAnswers
+          ? expect(log).toHaveBeenCalledWith(expect.stringContaining('full-window confirmation answered'))
+          : expect(retire).toHaveBeenCalledWith(
+              expect.objectContaining({ message: expect.stringContaining('full-window confirmation') })
+            )
+      )
+      expect(retire).toHaveBeenCalledTimes(retires)
+      expect(probe).toHaveBeenLastCalledWith(healthy, '/api/health', {
+        timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
+        freshSocket: true
+      })
+      expect(reconnect).not.toHaveBeenCalled()
+    }
+  )
+
+  it('does not let a stale full-window confirmation retire a descriptor a newer dispatch probe reached', async () => {
+    const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
+    const connectionPromise = Promise.resolve(healthy)
+    const retire = vi.fn()
+    let clock = 0
+    let calls = 0
+
+    let releaseFullWindow = () => {}
+    const fullWindow = new Promise<void>(resolve => (releaseFullWindow = resolve))
+
+    // Calls 1-2: the first dispatch's probe and budget-cut confirmation time out.
+    // Call 3: the detached full-window confirmation, held, then failing on its own
+    // stalled socket. Call 4: a second dispatch's probe, which answers.
+    const probe = vi.fn(async (_connection: unknown, _path: string, options: { timeoutMs: number }) => {
+      calls += 1
+
+      if (calls === 4) {
+        return { ok: true }
+      }
+
+      if (calls === 3) {
+        await fullWindow
+      }
+
+      clock += options.timeoutMs
+
+      throw new Error(`Timed out connecting to Hermes backend after ${options.timeoutMs}ms`)
+    })
+
+    const dispatch = () =>
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {
+          clock += 1_500
+        },
+        connectionPromise,
+        currentConnectionPromise: () => connectionPromise,
+        now: () => clock,
+        probe,
+        reconnect: vi.fn(),
+        retire
+      })
+
+    await expect(dispatch()).rejects.toThrow(/keeping descriptor/)
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(3))
+    await expect(dispatch()).resolves.toBe(healthy)
+
+    releaseFullWindow()
+    // Let the detached confirmation settle (every probe here resolves at once).
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(retire).not.toHaveBeenCalled()
   })
 })
 

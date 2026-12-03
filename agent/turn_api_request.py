@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 from agent.message_sanitization import sanitize_outbound_kwargs, strip_images_for_rejecting_model
+from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming, start_in_flight_prompt_cache_warming
 from hermes_cli.observability.shared_metrics_efficiency import observe_request_tools
 from utils import env_var_enabled
 
@@ -120,19 +122,8 @@ def build_request_payload(
     which reports through ``pre/post_auxiliary_call``) share it."""
     from agent.conversation_loop import _redecorate_prompt_cache_for_provider
 
-    # Check original multimodal input before provider adapters can replace images
-    # with auxiliary descriptions or strip unsupported content. An agent built before managed
-    # enforcement was enabled adopts its approved tuple first (raises for unapproved pins).
-    from agent.model_routing_agent import adopt_managed_policy
-    adopt_managed_policy(agent)
-    from agent.model_routing_request import validate_class_request
-    if getattr(agent, "model_routing", None):
-        from agent.model_routing_runtime import reselect_class_credential
-        reselect_class_credential(agent)
-        validate_class_request(agent, {
-            "model": agent.model, "messages": api_messages, "tools": tools_for_api,
-            "max_tokens": agent.max_tokens,
-        }, streaming=not getattr(agent, "_disable_streaming", False))
+    # The real request about to go out refreshes the cache entry itself.
+    cancel_prompt_cache_warming(agent, "new request in flight")
     agent._reset_stream_delivery_tracking()
     # Per-attempt first-chunk timestamp so a stale value never leaks into post_api_request.
     agent._last_api_first_chunk_at = None
@@ -147,9 +138,7 @@ def build_request_payload(
         )
     )
     # A model that rejected image content gets text only; history keeps the images.
-    # Class requests must reject unsupported images, not silently erase them.
-    if not getattr(agent, "model_routing", None):
-        strip_images_for_rejecting_model(agent, api_messages)
+    strip_images_for_rejecting_model(agent, api_messages)
     observe_request_tools(agent, tools_for_api)
     if tools_for_api == agent.tools:
         api_kwargs = agent._build_api_kwargs(api_messages)
@@ -186,6 +175,8 @@ def build_request_payload(
         logger.warning("LLM request middleware failed; sending the request unmodified", exc_info=True)
         _original_api_kwargs = dict(api_kwargs)
         _llm_middleware_trace = []
+    from agent.prompt_cache_clock import record_attempt_sent
+    record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(
         "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
         _original_api_kwargs, _llm_middleware_trace,
@@ -207,6 +198,10 @@ def build_api_request(
         tools_for_api=tools_for_api, system_message=system_message, api_call_count=api_call_count,
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
+    from agent.class_routing.gateway import verify_agent_request
+    verify_agent_request(agent, built.api_kwargs)
+    # The request about to go out keeps its own prefix warm while its reply generates.
+    start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
     _fire_pre_api_request_hook(
         agent, api_kwargs, api_messages, built._llm_middleware_trace, messages=messages,

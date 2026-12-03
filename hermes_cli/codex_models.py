@@ -14,44 +14,24 @@ logger = logging.getLogger(__name__)
 
 
 # Curated offline fallback (first-run, transient API failure). Only slugs the ChatGPT Codex
-# OAuth backend actually accepts: the public API's "-pro" variants and the retired
-# gpt-5.3-codex / gpt-5.2-codex / gpt-5.1-codex-max / gpt-5.1-codex-mini return HTTP 400 there
-# ("not supported when using Codex with a ChatGPT account"), so listing them leaked dead picker
-# choices (#52492). If OpenAI re-enables any, live discovery (_fetch_models_from_api) picks them
-# up automatically.
+# OAuth backend actually accepts: the public API's "-pro" variants and the retired slugs in
+# hermes_cli/model_retirement.py (gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.3-codex-spark) plus the
+# older gpt-5.3-codex / gpt-5.2-codex / gpt-5.1-codex-* return HTTP 400 there ("not supported when
+# using Codex with a ChatGPT account"), so listing them leaked dead picker choices (#52492). If
+# OpenAI re-enables any, live discovery (_fetch_models_from_api) picks them up automatically.
 DEFAULT_CODEX_MODELS: list[str] = [
-    "gpt-6-sol",
+    "gpt-6-sol",  # Implicit default must also work on plans without GPT-6.2.
     "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
-    "gpt-5.6-luna",
-    "gpt-5.5",
-    "gpt-5.4-mini",
-    "gpt-5.4",
-    # Research preview exposed ONLY via the Codex OAuth backend for ChatGPT Pro subscribers —
-    # not in the public API, so it stays out of the "openai" catalog in hermes_cli/models.py.
-    # The backend reports ``supported_in_api: false`` for it; that flag describes API
-    # availability, not Codex availability, so fetch/cache paths must not filter on it.
-    "gpt-5.3-codex-spark"]
+    "gpt-5.6-luna"]
 
-# gpt-5.3-codex-spark is in research preview and is exposed *only* via the Codex CLI / OAuth backend
-# (chatgpt.com/backend-api/codex/models) for ChatGPT Pro subscribers. It is NOT available in the public
-# OpenAI API, so it intentionally stays out of the "openai" provider catalog in hermes_cli/models.py — only
-# the openai-codex (OAuth) provider surfaces it. The Codex backend reports ``supported_in_api: false`` for
-# this slug; that flag describes API availability, not Codex backend availability, so the fetch/cache code
-# paths below intentionally do not filter on it. PR #12994 removed this entry on the assumption it was
-# unsupported — that was wrong; restored here. Keep it in the curated fallback so Pro users still see Spark
-# in `/model` when live discovery is unavailable (offline first run, transient API failure).
+# Synthesize a newer slug when live discovery lists an older compatible one. No row may name a
+# retired slug, as target or template: synthesis also runs on live catalogs, so a retired template
+# would keep inventing rows and a retired target would resurrect a dead picker entry.
 _FORWARD_COMPAT_TEMPLATE_MODELS: list[tuple[str, tuple[str, ...]]] = [
-    ("gpt-6-sol", ("gpt-5.6-sol", "gpt-5.5")),
-    ("gpt-6-luna", ("gpt-5.6-luna", "gpt-5.5")),
-    ("gpt-5.6-sol", ("gpt-5.5", "gpt-5.4")),
-    ("gpt-5.6-terra", ("gpt-5.5", "gpt-5.4")),
-    ("gpt-5.6-luna", ("gpt-5.5", "gpt-5.4")),
-    ("gpt-5.5", ("gpt-5.4", "gpt-5.4-mini")),
-    # Spark surfaces whenever a compatible template is present; the backend (not Hermes)
-    # gates real availability by ChatGPT Pro entitlement.
-    ("gpt-5.3-codex-spark", ("gpt-5.4", "gpt-5.5"))]
+    ("gpt-6-sol", ("gpt-5.6-sol",)),
+    ("gpt-6-luna", ("gpt-5.6-luna",))]
 
 
 def _dedupe(model_ids) -> list[str]:
@@ -97,92 +77,48 @@ def _finalize_codex_models(model_ids: list[str]) -> list[str]:
     return _add_context_variants(_add_forward_compat_models(model_ids))
 
 
-def _drop_undiscovered_astra(model_ids: list[str]) -> list[str]:
-    """Astra is account-gated: only the live account-scoped catalog may advertise it. A stale
-    ``models_cache.json`` or a ``config.toml`` default is a compatibility hint, not entitlement."""
-    from agent.reasoning_effort import is_astra_model
+def codex_model_requires_account_discovery(model: str) -> bool:
+    """Whether a Codex model is only advertised after account discovery."""
+    from agent.reasoning_effort import GPT62_MODEL_IDS, is_astra_model
+    from hermes_cli.model_normalize import normalize_model_for_provider
 
-    return [model for model in model_ids if not is_astra_model(model)]
-
-
-def codex_catalog_credentials() -> list[tuple[str, Optional[str]]]:
-    """``[(access_token, base_url)]`` for every usable Codex credential, strongest plan first.
-
-    Discovery must not depend on which pool entry round-robin happens to point at: a free-plan
-    account lists no Astra, so a catalog built from it hides models the pro account in the same pool
-    can run (and the picker then offers them only under the metered OpenAI API). Read-only: nothing
-    here refreshes, imports or persists a credential; expired tokens are skipped."""
-    from agent.credential_pool import STATUS_DEAD
-    from agent.codex_entitlements import codex_plan_type
-    from hermes_cli.auth import _codex_access_token_is_expiring, read_credential_pool, resolve_codex_runtime_credentials
-    from hermes_cli.auth_codex import _codex_pool_dicts, _codex_pool_route_base_url
-
-    from agent.credential_pool_disabled import token_disabled
-
-    found: list[tuple[str, Optional[str]]] = []
-    seen: set[str] = set()
-
-    def _add(token: object, base_url: object) -> None:
-        tok = str(token or "").strip()
-        if not tok or tok in seen or _codex_access_token_is_expiring(tok, 0):
-            return
-        if token_disabled("openai-codex", tok):  # `hermes auth disable`: never sent, not even for a catalog
-            return
-        seen.add(tok)
-        found.append((tok, (str(base_url).strip() if base_url else "") or _codex_pool_route_base_url("") or None))
-
-    try:
-        creds = resolve_codex_runtime_credentials(read_only=True)
-        _add(creds.get("api_key"), creds.get("base_url"))
-    except Exception:  # no/exhausted singleton creds: the pool below may still hold usable rows
-        logger.debug("Codex singleton discovery unavailable", exc_info=True)
-    try:
-        for entry in _codex_pool_dicts(read_credential_pool("openai-codex")):
-            if entry.get("last_status") == STATUS_DEAD:
-                continue
-            _add(entry.get("access_token"), _codex_pool_route_base_url(entry.get("base_url")))
-    except Exception:
-        logger.debug("Codex pool catalog credential scan failed", exc_info=True)
-
-    _plan_rank = {"pro": 0, "prolite": 1, "team": 2, "business": 2, "enterprise": 2, "plus": 3}
-    found.sort(key=lambda item: _plan_rank.get(codex_plan_type(item[0]) or "", 4))  # stable
-    return found
+    return is_astra_model(model) or normalize_model_for_provider(model, "openai-codex") in GPT62_MODEL_IDS
 
 
 def codex_catalog_credential_identity() -> str:
-    """Identity of the credential SET live discovery would use right now, for the catalog cache key.
+    """Identity of the credential live discovery would use right now, for the catalog cache key.
 
     Access/refresh tokens rotate in place while the account-scoped catalog stays authoritative for
-    the same ChatGPT principal and route, so the key includes the principals and resolved base URLs,
-    not the rotating tokens. The key covers every usable pool entry (not the round-robin cursor), so
-    moving the cursor never changes it while adding/removing/upgrading an account does. An expired
-    token is its own state (per route): ``_codex_catalog`` serves the static fallback for it, and that
-    fallback must not outlive the refresh under the healthy principal's key. Opaque non-JWT tokens
+    the same ChatGPT principal and route, so the key includes the principal and resolved base URL,
+    not the rotating token. An expired token is its own state (per route): ``_codex_catalog`` serves
+    the static fallback for it, and that fallback must not outlive the refresh under the healthy
+    principal's key. Opaque non-JWT tokens
     fall back to the token itself (the caller hashes every part before anything is persisted).
     """
-    from agent.credential_pool import _codex_principal_identity
-    from agent.codex_entitlements import codex_plan_type
+    from hermes_cli.auth import _codex_access_token_is_expiring
+    from hermes_cli.auth_codex import resolve_codex_catalog_credentials
 
     try:
-        creds = codex_catalog_credentials()
-    except Exception:
-        logger.debug("Codex catalog identity unavailable", exc_info=True)
-        creds = []
-    if not creds:
+        # Same credential _codex_catalog lists with, so a quota cooldown keeps the principal's key.
+        token, base_url = resolve_codex_catalog_credentials()
+        route = normalize_route_base_url(base_url.strip())
+    except Exception:  # pytest seat belt: no live catalog either way
+        token = ""
+    if not token:
         return "missing"
-    parts = []
-    for token, base_url in creds:
-        principal = _codex_principal_identity(token)
-        ident = ("/".join(principal) if principal else token) + "#" + (codex_plan_type(token) or "")
-        parts.append(ident + "\n" + normalize_route_base_url(str(base_url or "").strip()))
-    return "\n".join(sorted(parts))
+    if _codex_access_token_is_expiring(token, 0):
+        return "expired\n" + route
+    from agent.credential_pool import _codex_principal_identity
+
+    principal = _codex_principal_identity(token)
+    return ("/".join(principal) if principal else token) + "\n" + route
 
 
 def _ranked_slugs(entries: object) -> list[str]:
     """Visible slugs from a Codex catalog ``models`` list, sorted by (priority, slug), deduped.
 
     Does not filter on ``supported_in_api``: that flag describes the public OpenAI API, while the
-    OAuth-backed Codex backend still accepts slugs marked false there (gpt-5.3-codex-spark).
+    OAuth-backed Codex backend still accepts slugs marked false there (Codex-only research previews).
     """
     sortable = []
     for item in entries:
@@ -256,20 +192,6 @@ def _read_cache_models(codex_home: Path) -> list[str]:
     return _ranked_slugs(entries if isinstance(entries, list) else [])
 
 
-def get_codex_model_ids_for_credentials(credentials: list[tuple[str, Optional[str]]]) -> list[str]:
-    """Union of the live catalogs of every credential (strongest plan first), so an entitled account's
-    models are listed whichever account is current. With no live answer from any, falls back to the
-    offline hints exactly like :func:`get_codex_model_ids`."""
-    merged: list[str] = []
-    for token, base_url in credentials:
-        api_models = _fetch_models_from_api(token, base_url=base_url)
-        if api_models:
-            merged.extend(m for m in _finalize_codex_models(api_models) if m not in merged)
-    if merged:
-        return merged
-    return get_codex_model_ids()
-
-
 def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[str] = None) -> list[str]:
     """Available Codex model IDs: live API (if token) > config.toml default > local cache > defaults.
 
@@ -285,7 +207,12 @@ def get_codex_model_ids(access_token: Optional[str] = None, base_url: Optional[s
     # Late: models_catalog_static builds its codex table from this module at import time.
     from hermes_cli.models_catalog_static import CuratedFallbackModels
 
+    from hermes_cli.model_retirement import model_retirement
+
+    # A ~/.codex config.toml or models_cache.json written before a retirement still names the
+    # dead slug; only these offline hints are filtered, a live catalog stays authoritative.
     default_model = _read_default_model(codex_home)
-    return CuratedFallbackModels(_finalize_codex_models(_drop_undiscovered_astra(_dedupe([
-        *([default_model] if default_model else []), *_read_cache_models(codex_home),
-        *DEFAULT_CODEX_MODELS]))))
+    hints = [*([default_model] if default_model else []), *_read_cache_models(codex_home), *DEFAULT_CODEX_MODELS]
+    return CuratedFallbackModels(_finalize_codex_models([
+        m for m in hints
+        if not codex_model_requires_account_discovery(m) and model_retirement("openai-codex", m) is None]))

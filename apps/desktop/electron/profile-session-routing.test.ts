@@ -21,8 +21,6 @@ import {
   mergeRegistrySessionRows,
   pathWithRemoteOwnerScope,
   primaryAggregateConnectionId,
-  primaryRowsOwnerTag,
-  profileNamesOf,
   remoteOwnerRoutePath,
   remoteProfileQueryScope,
   settleRemoteProfileSessions,
@@ -185,39 +183,6 @@ test('primary session reads report a failed read in errors', async () => {
     profile_totals: {},
     errors: [{ profile: 'default', error: 'remote unavailable' }]
   })
-})
-
-// Ghost-resume class [daveey]: with a remote registry gateway selected, the
-// unified list's base is still the PRIMARY's (this Mac's) aggregate. Its rows
-// came back bare, the renderer stamped them with the selected remote, and a
-// click on a local chat sent session.resume to nous-1 — which materialized an
-// empty row for an id it never minted. Base rows of a pinned aggregate name
-// their real owner.
-test('a registry-pinned aggregate tags the primary base rows with the primary, keeping explicit owners', async () => {
-  const result = await fetchPrimaryProfileSessions(
-    new URLSearchParams({ limit: '20' }),
-    async () => ({
-      sessions: [{ id: 'local-taxes', profile: 'default' }, { id: 'tagged', connection_id: 'mac-mini' }],
-      total: 2
-    }),
-    { ownerTag: primaryRowsOwnerTag('skint-polycentrism', 'local') }
-  )
-
-  assert.deepEqual(
-    (result.sessions as Array<Record<string, unknown>>).map(row => [row.id, row.connection_id]),
-    [
-      ['local-taxes', 'local'],
-      ['tagged', 'mac-mini']
-    ]
-  )
-})
-
-test('primary base rows stay bare when the request is not pinned to another gateway', () => {
-  assert.equal(primaryRowsOwnerTag(null, 'local'), null)
-  assert.equal(primaryRowsOwnerTag('', 'local'), null)
-  assert.equal(primaryRowsOwnerTag('local', 'local'), null)
-  assert.equal(primaryRowsOwnerTag('mac-mini', null), 'local')
-  assert.equal(primaryRowsOwnerTag('local', 'nous-cloud'), 'nous-cloud')
 })
 
 test('a failed unified primary read names the whole aggregate', async () => {
@@ -806,7 +771,6 @@ test('archived merged pages reach every archived row from older and current back
       )
 
       const merged = [...base.sessions].sort((a: any, b: any) => b.last_active - a.last_active)
-
       const response = composeUnifiedSessionResponse(base, merged, offset, 200, base.total, base.profile_totals, [], {
         archivedOnly: true
       })
@@ -824,7 +788,7 @@ test('archived merged pages reach every archived row from older and current back
 
 test('a full page of newer live pins does not hide an older archived row from the Archived loader', async () => {
   // Greptile/@dokterdok on #140972: run the renderer loader's own stop rule
-  // (sidebar-archive.ts createArchivedPager) over the merge path, with
+  // (sidebar-archive.ts listEveryArchivedSession) over the merge path, with
   // enough live pins to fill a page, on both backend orderings.
   const archived = [{ id: 'old', profile: 'default', archived: true, pinned: false, last_active: 1 }]
 
@@ -1734,7 +1698,6 @@ test('all-profiles project tree merges one read per profile by folder', async ()
         {
           id: 'auto:/repo', mergeKey: '/repo', path: '/repo', label: 'repo', isAuto: true, sessionCount: 2,
           totalTokens: 10, totalCostUsd: 1, lastActive: 5,
-          sessionIds: ['d1', 'd2'], sessionMembership: [{ id: 'd1', profile: 'default' }, { id: 'd2', profile: 'default' }],
           previewSessions: [session('d1', 'default', 5), session('d2', 'default', 1)],
           repos: [{ id: 'r', sessionCount: 2, groups: [{ id: 'main', sessionCount: 2, sessions: [session('d1', 'default', 5)] }] }]
         },
@@ -1749,7 +1712,6 @@ test('all-profiles project tree merges one read per profile by folder', async ()
         {
           id: 'p_abc', mergeKey: '/repo', path: '/repo', label: 'Declared', isAuto: false, sessionCount: 1,
           totalTokens: 5, totalCostUsd: 0.5, lastActive: 9,
-          sessionIds: ['w1'], sessionMembership: [{ id: 'w1', profile: 'work' }],
           previewSessions: [session('w1', 'work', 9)],
           repos: [{ id: 'r', sessionCount: 1, groups: [{ id: 'main', sessionCount: 1, sessions: [session('w1', 'work', 9)] }] }]
         }
@@ -1783,8 +1745,6 @@ test('all-profiles project tree merges one read per profile by folder', async ()
   assert.deepEqual(result.projects.map((p: any) => p.label ?? p.id), ['Declared', '__no_project__'])
   const repo = result.projects[0]
   assert.equal(repo.sessionCount, 3)
-  assert.deepEqual(repo.sessionMembership, [{ id: 'w1', profile: 'work' }, { id: 'd1', profile: 'default' }, { id: 'd2', profile: 'default' }])
-  assert.deepEqual(repo.sessionIds, ['w1', 'd1', 'd2'])
   assert.equal(repo.totalTokens, 15)
   assert.equal(repo.totalCostUsd, 1.5)
   assert.equal(repo.lastActive, 9)
@@ -1887,102 +1847,63 @@ test('the primary aggregate names this device only for a local backend', async (
   )
 })
 
-test('profileNamesOf: the named profiles of a /api/profiles listing, in order; anything else yields none', () => {
-  assert.deepEqual(
-    profileNamesOf({ profiles: [{ name: 'default' }, { name: '' }, {}, null, { name: 7 }, { name: 'coder' }] }),
-    ['default', 'coder']
-  )
-  assert.deepEqual(profileNamesOf({ profiles: 'default' }), [])
-  assert.deepEqual(profileNamesOf(null), [])
-  assert.deepEqual(profileNamesOf(undefined), [])
-})
+test('mixed global remote and primary override reads the aggregate from the global backend', async () => {
+  const expected = { sessions: [{ id: 'default-telegram' }], total: 1, profile_totals: { default: 1 } }
+  const calls: string[] = []
 
-test('the automated filter reaches every backend the unified list reads', async () => {
-  // The Archived view asks for pages without automated rows; a source that never
-  // hears the option pages its bot rows back in.
-  const asked: string[] = []
-  const searchParams = new URLSearchParams({ limit: '500', offset: '0', archived: 'only', automated: 'exclude' })
+  for (const prefixForMerge of [false, true]) {
+    const result = await fetchPrimaryProfileSessions(
+      new URLSearchParams({ profile: 'all' }),
+      async () => {
+        calls.push('primary')
+        throw new Error('the active profile override does not serve default')
+      },
+      {
+        prefixForMerge,
+        aggregate: {
+          globalRemote: true,
+          primaryProfileRemoteOverride: true,
+          fetchJsonForGlobalRemote: async () => {
+            calls.push('global-remote')
 
-  const record = async (path: string) => {
-    asked.push(path)
+            return expected
+          }
+        }
+      }
+    )
 
-    return { sessions: [], total: 0, profile_totals: {} }
+    assert.deepEqual(
+      result.sessions.map(s => (s as { id: string }).id),
+      ['default-telegram']
+    )
   }
 
-  await fetchPrimaryProfileSessions(searchParams, (_profile, path) => record(path), { prefixForMerge: true })
-  await fetchPrimaryProfileSessions(searchParams, (_profile, path) => record(path))
-  await fetchRegistrySessionRows(
-    [
-      { connectionId: 'gw', kind: 'remote', backends: [{ descriptor: 'remote', profileLabel: null }] },
-      { connectionId: 'mini', kind: 'local', backends: [{ descriptor: 'bb', profileLabel: 'bb-dev' }] }
-    ],
-    searchParams,
-    (_descriptor, path) => record(path)
-  )
-
-  assert.equal(asked.length >= 4, true)
-
-  for (const path of asked) {
-    assert.equal(new URL(path, 'http://x').searchParams.get('automated'), 'exclude', path)
-  }
+  assert.ok(!calls.includes('primary'), calls.join(','))
 })
 
-// Owner-qualified identity: the same profile + stored id on two canonical gateways is two sessions.
-const ownedRow = (id: string, gateway: string | null, extra: Record<string, unknown> = {}) => ({
-  id,
-  profile: 'default',
-  ...(gateway ? { outcome: { kind: 'done', status: { identity: { gateway, profile: 'default', session_id: id, owner_epoch: 'e' } } } } : {}),
-  ...extra
-})
+test('global remote without a primary override reuses the primary backend', async () => {
+  const calls: string[] = []
+  const empty = { sessions: [], total: 0, profile_totals: {} }
 
-test('registry splice keeps same-id rows from different canonical gateways, in either order', () => {
-  for (const order of [['gw-a', 'gw-b'], ['gw-b', 'gw-a']]) {
-    const merged: unknown[] = [ownedRow('kanban_owner_terminal', order[0], { connection_id: order[0] })]
-    const totals: Record<string, number> = {}
-    const { added } = spliceRegistrySessionRows(merged, [ownedRow('kanban_owner_terminal', order[1], { connection_id: order[1] })], totals)
-    assert.equal(added, 1)
-    assert.deepEqual(merged.map((row: any) => row.outcome.status.identity.gateway), order)
-  }
-})
+  await fetchPrimaryProfileSessions(
+    new URLSearchParams({ profile: 'all' }),
+    async () => {
+      calls.push('primary')
 
-test('registry splice still replaces the same owner and legacy rows without a canonical gateway', () => {
-  const merged: unknown[] = [ownedRow('s1', 'gw-a'), ownedRow('s2', null)]
+      return empty
+    },
+    {
+      aggregate: {
+        globalRemote: true,
+        primaryProfileRemoteOverride: false,
+        fetchJsonForGlobalRemote: async () => {
+          calls.push('global-remote')
 
-  const { added } = spliceRegistrySessionRows(
-    merged,
-    [ownedRow('s1', 'gw-a', { connection_id: 'alias' }), ownedRow('s2', 'gw-a'), ownedRow('s2', null, { connection_id: 'alias' })],
-    {}
+          return empty
+        }
+      }
+    }
   )
 
-  assert.equal(added, 0)
-  assert.equal(merged.length, 2)
-})
-
-test('registry splice keeps one connection as one row after its envelope gateway changes', () => {
-  for (const connection of ['', 'server']) {
-    const merged: unknown[] = [ownedRow('s1', 'local', { connection_id: connection })]
-    const updated = ownedRow('s1', 'hub', { connection_id: connection })
-    const { added } = spliceRegistrySessionRows(merged, [updated], {})
-    assert.equal(added, 0)
-    assert.equal(merged.length, 1)
-    // Registry splice retains the primary row rather than replacing its snapshot.
-    assert.deepEqual((merged[0] as { outcome: unknown }).outcome, ownedRow('s1', 'local').outcome)
-  }
-})
-
-test('registry splice recognizes carried routes by their original list connection', () => {
-  const merged: unknown[] = [ownedRow('s1', 'local', { connection_id: 'local-src', _list_connection_id: '' })]
-  const { added } = spliceRegistrySessionRows(merged, [ownedRow('s1', 'hub')], {})
-  assert.equal(added, 0)
-  assert.equal(merged.length, 1)
-})
-
-test('pinned window keeps same-id pinned rows from two gateways', () => {
-  const rows = [
-    ownedRow('filler', 'gw-a'),
-    ownedRow('twin', 'gw-a', { pinned: true, connection_id: 'connection-a' }),
-    ownedRow('twin', 'gw-b', { pinned: true, connection_id: 'connection-b' })
-  ]
-
-  assert.equal(mergeProfileSessionWindow(rows, 0, 1).length, 3)
+  assert.deepEqual(calls, ['primary'])
 })

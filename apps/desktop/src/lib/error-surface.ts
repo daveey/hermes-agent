@@ -1,3 +1,5 @@
+import { externalUrlTarget } from '@hermes/shared'
+
 // Structured turn-error descriptor forwarded by the gateway (see
 // agent/error_surface.py). Names WHICH layer of the stack failed and the
 // classifier's failure code so the error card can say what happened in plain
@@ -48,11 +50,6 @@ export const ERROR_CODE_KEYS = [
   'invalid_response',
   'empty_response',
   'loop_error',
-  // [daveey] The backend stopped the turn because another owner claimed its session lease
-  // (tui_gateway/prompt_turn._surface_system_interrupt). Retry re-runs it once the session is free.
-  'session_turn_lease_lost',
-  // [daveey] A forced core update stopped a turn that does not continue on its own (the same backend seam).
-  'core_update_forced_stop',
   'SESSION_NOT_OWNED',
   // The gateway that owns the chat is mid-turn and could not queue this send: transient.
   'SESSION_OWNER_BUSY',
@@ -70,10 +67,6 @@ export const ERROR_CODE_KEYS = [
   // The managed local model server is down (starting, or switched off): named as itself, not as
   // the custom-server endpoint copy, and with no Desktop-only pane (the Webapp shares this card).
   'local_runtime_unavailable',
-  // The router refused the chat's own model before the turn began (gateway/run_turn_runner.py
-  // `_resolution_failure_reply`: a pinned route's subscription wall or a routing refusal). The
-  // backend's sentence (model, reset time, /model) rides in `message`; a resend fails the same way.
-  'route_refused',
   // The owner did not confirm a forwarded send in time; it may already be queued: no Retry.
   'SESSION_OWNER_UNCONFIRMED',
   'agent_init_failed',
@@ -125,52 +118,13 @@ export interface ErrorSurface {
    *  `resets_at` body field on a 429). Rendered as "Limit resets at HH:mm" next
    *  to Retry. Absent when the provider named no reset or on older backends. */
   resetsAt?: number
-  /** SESSION_NOT_OWNED only: where the chat is open, parsed from the backend's
-   *  `Details: session … opened by <surface> on <host> <age> ago.` line. */
-  owner?: SessionOwner
-  /** SESSION_NOT_OWNED only: the other backend holds the chat just for a turn Hermes started itself
-   *  (a Kanban notice, a finished process, a post-update continuation), so this window takes it over
-   *  and re-sends without waiting for a click. [daveey] */
-  autoTakeOver?: boolean
-  /** With `autoTakeOver`: when this window was refused (ms). Only a fresh card acts on its own. */
-  refusedAt?: number
+  /** free_plan_limit: the affected subscription's org and its external Manage Subscription page. */
+  orgId?: string
+  billingUrl?: string
   /** usage_window only: the plan's recommended models that still work past the
    *  limit (best first) and the credits option — the card's one-click buttons
    *  (agent/plan_limits.py). Absent on older backends. */
   usageLimit?: UsageLimitSurface
-}
-
-export interface SessionOwner {
-  /** The holding surface as the backend names it (`desktop`, `cli`, `telegram`, …). */
-  surface: string
-  /** The machine whose window/terminal holds it. Absent from older backends. */
-  host?: string
-  /** How long ago it opened the chat (`4m`, `2h10m`). */
-  age?: string
-}
-
-// hermes_cli/active_sessions.py session_owner_details(): keep the two in step.
-const SESSION_OWNER_DETAILS_RE = /Details: session \S+ opened by (.+?)(?: on (\S+?))?(?: (\d+h(?:\d+m)?|\d+m) ago)?\.\s*$/m
-
-/** Where a SESSION_NOT_OWNED refusal says the chat is open, or null when the text has no Details line. */
-export function parseSessionOwner(text: string | null | undefined): SessionOwner | null {
-  const match = SESSION_OWNER_DETAILS_RE.exec(text || '')
-
-  if (!match) {
-    return null
-  }
-
-  return { surface: match[1], ...(match[2] ? { host: match[2] } : {}), ...(match[3] ? { age: match[3] } : {}) }
-}
-
-/** The SESSION_NOT_OWNED surface for a refusal, carrying the owner its text names. */
-export function sessionNotOwnedSurface(text: string | null | undefined, base?: ErrorSurface | null): ErrorSurface {
-  const owner = parseSessionOwner(text)
-
-  return {
-    ...(base ?? { layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false }),
-    ...(owner ? { owner } : {})
-  }
 }
 
 export interface UsageLimitSuggestion {
@@ -218,6 +172,19 @@ function parseUsageLimit(value: unknown): UsageLimitSurface | undefined {
   return suggestions.length || credits ? { suggestions, ...(credits ? { credits } : {}) } : undefined
 }
 
+function freePlanFields(raw: { billing_url?: unknown; code?: unknown; org_id?: unknown }): Partial<ErrorSurface> {
+  if (raw.code !== 'free_plan_limit') {
+    return {}
+  }
+
+  const target = typeof raw.billing_url === 'string' ? externalUrlTarget(raw.billing_url) : null
+
+  return {
+    ...(typeof raw.org_id === 'string' && raw.org_id ? { orgId: raw.org_id } : {}),
+    ...(target?.kind === 'web' && /^https?:/i.test(target.url) ? { billingUrl: target.url } : {})
+  }
+}
+
 /** Validate a wire payload into an ErrorSurface, or null when absent/garbled. */
 // health: allow CC -- usage-window: one branch for the optional usageLimit payload (parsed in parseUsageLimit); over target on main
 export function parseErrorSurface(value: unknown): ErrorSurface | null {
@@ -228,10 +195,12 @@ export function parseErrorSurface(value: unknown): ErrorSurface | null {
   const raw = value as {
     api_key_env?: unknown
     auth_kind?: unknown
+    billing_url?: unknown
     code?: unknown
     layer?: unknown
     message?: unknown
     model?: unknown
+    org_id?: unknown
     provider?: unknown
     provider_label?: unknown
     resets_at?: unknown
@@ -251,6 +220,7 @@ export function parseErrorSurface(value: unknown): ErrorSurface | null {
     layer,
     code: typeof raw.code === 'string' && raw.code ? raw.code : 'unknown',
     retryable: raw.retryable !== false,
+    ...freePlanFields(raw),
     ...(typeof raw.provider === 'string' && raw.provider ? { provider: raw.provider } : {}),
     ...(typeof raw.model === 'string' && raw.model ? { model: raw.model } : {}),
     ...(raw.auth_kind === 'oauth' || raw.auth_kind === 'api_key' ? { authKind: raw.auth_kind } : {}),
@@ -262,27 +232,6 @@ export function parseErrorSurface(value: unknown): ErrorSurface | null {
       : {}),
     ...(usageLimit ? { usageLimit } : {})
   }
-}
-
-// agent/turn_failure_copy.py FAILED_TURN_NOTICE / ROUTE_REFUSED_TURN_NOTICE: the messaging path
-// appends the boundary notice to a failed turn's reply. It is not part of the refusal's own sentence
-// (and its "Send it again" is the wrong advice for a refusal a resend repeats), so it never joins the body.
-const TRAILING_FAILED_TURN_NOTICE = /\s*Your request was not processed\.[^\n]*$/
-
-// Refusals whose turn text IS the backend's own user-facing sentence (the wall, the reset, the way
-// out), stamped before any model ran: gateway/run_turn_runner.py `_resolution_failure_reply`.
-const OWN_SENTENCE_REFUSALS: ReadonlySet<string> = new Set(['route_refused'])
-
-/** A stamped pre-turn refusal from a backend that did not put its sentence in `message`: the turn's
- *  final text is that sentence, so it becomes the card body instead of the generic layer copy. */
-export function withRefusalSentence(surface: ErrorSurface | null, text: string): ErrorSurface | null {
-  if (!surface || surface.message || !OWN_SENTENCE_REFUSALS.has(surface.code)) {
-    return surface
-  }
-
-  const sentence = text.trim().replace(TRAILING_FAILED_TURN_NOTICE, '').trim()
-
-  return sentence ? { ...surface, message: sentence } : surface
 }
 
 /** "HH:mm" for a provider reset moment, in the user's local clock. */
@@ -365,118 +314,11 @@ export function errorCardKey(surface: ErrorSurface | null | undefined): ErrorCar
     : { layer: surface.layer }
 }
 
-/** Which recovery buttons the error card offers for a failure. Every flag
- *  maps to an EXISTING handler in the app; the card only decides visibility. */
-export interface ErrorRecoveryPlan {
-  /** assistant-ui reload of the failed turn. */
-  retry: boolean
-  /** Open the model picker (model_not_found). */
-  chooseModel: boolean
-  /** Run /compress on this session (context too long). */
-  compress: boolean
-  /** requestFreshSession — when this session cannot continue as-is. */
-  startNewSession: boolean
-  /** Open the preceding user message in the edit composer (safety refusal). */
-  editMessage: boolean
-  /** Reveal the Hermes data folder so the user can free space (disk_full). */
-  openHermesFolder: boolean
-  /** Settings → Keys deep link (auth, api_key). */
-  updateApiKey: boolean
-  /** Re-run the provider's OAuth sign-in (auth, oauth). */
-  signInAgain: boolean
-  /** Open the free-tier sign-in dialog (free_tier_* codes): signing in is free and lifts the refusal. */
-  signInFreeTier: boolean
-  /** Move this chat's lease here from the window/process holding it (session.take_over), then re-run
-   *  the refused prompt (SESSION_NOT_OWNED). */
-  takeOver: boolean
-  /** Open the live session model menu (switches THIS session via
-   *  model.switch); Settings → Models deep link fallback when no chat surface
-   *  is on screen. */
-  switchProvider: boolean
-  /** Settings → Billing (usage_window: turn on Keep going, add credits). */
-  openBilling: boolean
-  /** usage_window: one-click "Switch to <recommended model>" (this session),
-   *  then re-run the turn. Shown only when the backend named a model. */
-  switchToModel: boolean
-  /** usage_window: "Use credits" — turns on Keep going, then re-runs the turn. */
-  useCredits: boolean
-  /** Open logs / Send diagnostics / Copy details. Off for a plan limit: it is
-   *  not a fault, and those buttons would bury the two that fix it. */
-  diagnostics: boolean
-}
-
-// Layers where the fix is provider/endpoint/auth config, not a retry.
+// Layers where another provider can be the fix (the provider side failed, not the gateway or disk).
 const SWITCH_PROVIDER_LAYERS: readonly ErrorSurfaceLayer[] = ['auth', 'billing', 'endpoint', 'provider']
 
-// Per-code overrides on top of the layer defaults. `retry: false` here means
-// the classifier may call the failure retryable at the transport level, but
-// an unchanged retry is known to reproduce it for the user (too long a
-// conversation, a blocked prompt, a chat another surface owns).
-const CODE_PLANS: Partial<Record<ErrorCodeKey, Partial<ErrorRecoveryPlan>>> = {
-  SESSION_NOT_OWNED: { retry: false, startNewSession: true, takeOver: true },
-  SESSION_OWNER_BUSY: { retry: true, startNewSession: false },
-  SESSION_OWNER_UNCONFIRMED: { retry: false, startNewSession: false },
-  cron_session_read_only: { retry: false, startNewSession: true },
-  session_read_only: { retry: false, startNewSession: true },
-  // Retry is the next click once the folder is back or the chat was moved (Move to project).
-  workspace_unavailable: { retry: true, startNewSession: true },
-  launch_credentials_unavailable: { retry: false, startNewSession: true },
-  content_policy_blocked: { editMessage: true, retry: false },
-  context_overflow: { compress: true, retry: false, startNewSession: true },
-  disk_full: { openHermesFolder: true, retry: true },
-  loop_error: { startNewSession: true },
-  model_not_found: { chooseModel: true, retry: false },
-  payload_too_large: { compress: true, retry: false, startNewSession: true },
-  // A window plan's limit: the two ways on, one click each — switch to the
-  // plan's recommended model, or spend credits (Use credits when Keep going is
-  // off and there is a balance, else Add credits via Billing). Retry at the
-  // reset stays. Switch provider is not the fix (the provider is fine).
-  usage_window: { diagnostics: false, openBilling: true, retry: true, switchProvider: false }
-}
-
-export function errorRecoveryPlan(surface: ErrorSurface | null | undefined): ErrorRecoveryPlan {
-  const oauthReauth = isOAuthReauthSurface(surface)
-  const apiKeyRejected = isApiKeyRejectedSurface(surface)
-
-  const base: ErrorRecoveryPlan = {
-    chooseModel: false,
-    compress: false,
-    editMessage: false,
-    openHermesFolder: false,
-    // Retry re-runs the failed prompt in place. Suppressed when the classifier
-    // says the failure is deterministic — except for a credential rejection,
-    // where fixing the credential changes the outcome and Retry is the
-    // natural second click.
-    retry: !surface || surface.retryable || oauthReauth || apiKeyRejected,
-    signInAgain: oauthReauth,
-    signInFreeTier: isFreeTierSurface(surface),
-    startNewSession: false,
-    switchProvider: surface != null && SWITCH_PROVIDER_LAYERS.includes(surface.layer),
-    takeOver: false,
-    openBilling: false,
-    switchToModel: false,
-    useCredits: false,
-    diagnostics: true,
-    updateApiKey: apiKeyRejected
-  }
-
-  const key = errorCardKey(surface)
-  const plan = { ...base, ...('code' in key ? CODE_PLANS[key.code] : undefined) }
-
-  if (surface?.code === 'usage_window') {
-    const limit = surface.usageLimit
-    plan.switchToModel = Boolean(limit?.suggestions.length)
-    plan.useCredits = limit?.credits === 'use_credits'
-    // Use credits replaces Open billing; Add credits is Open billing.
-    plan.openBilling = !plan.useCredits
-    // An older backend (no structured limit): keep the menu so there is still a way on.
-    plan.switchProvider = !limit
-  }
-
-  return plan
-}
-
-/** Plan limits are not diagnostic faults. */
+/** Open logs / Send diagnostics / Copy details. Off for a plan limit: it is not a fault,
+ *  and those links would bury the actions that fix it. */
 export function errorCardShowsDiagnostics(surface: ErrorSurface | null | undefined): boolean {
   return surface?.code !== 'usage_window'
 }
@@ -529,7 +371,6 @@ export type ErrorActionId =
   | 'choose_model'
   | 'compress'
   | 'start_new_session'
-  | 'take_over'
   | 'edit_message'
   | 'open_hermes_folder'
   | 'continue'
@@ -574,8 +415,7 @@ const CODE_ACTIONS: Partial<Record<ErrorCodeKey, ErrorCardActions>> = {
   model_not_found: { primary: 'choose_model' },
   payload_too_large: { primary: 'compress', secondary: 'start_new_session' },
   provider_policy_blocked: { primary: 'open_provider_settings', secondary: 'choose_model' },
-  // [daveey] Move the lease here and re-run the refused prompt; a new chat is the backup.
-  SESSION_NOT_OWNED: { primary: 'take_over', secondary: 'start_new_session' },
+  SESSION_NOT_OWNED: { primary: 'start_new_session' },
   ssl_cert_verification: { primary: 'open_setup_guide_tls' },
   truncated: { primary: 'continue' },
   upstream_blocked: { primary: 'switch_provider' },
@@ -587,8 +427,6 @@ const CODE_ACTIONS: Partial<Record<ErrorCodeKey, ErrorCardActions>> = {
   session_read_only: { primary: 'start_new_session' },
   workspace_unavailable: { primary: 'retry', secondary: 'start_new_session' },
   launch_credentials_unavailable: { primary: 'start_new_session' },
-  // The chat's model is walled until its reset: another model is the way on, never a Retry.
-  route_refused: { primary: 'choose_model' },
   loop_error: { primary: 'retry', secondary: 'start_new_session' }
 }
 

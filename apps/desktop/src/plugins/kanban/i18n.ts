@@ -46,16 +46,6 @@ type KanbanMessages = {
   unassigned: string
   filters: string
   allProfiles: string
-  /** [daveey] Gateway filter + create target (board spans every gateway). */
-  allGateways: string
-  createOn: (gateway: string) => string
-  gatewayUnreachable: (gateway: string, error: string) => string
-  /** [daveey] Card marker when the owner was unreachable and the card is the hub replica's copy. */
-  fromHub: string
-  fromHubTip: (ago: string) => string
-  /** [daveey] Card marker for a shadow board's card another gateway owns: read-only here. */
-  remoteCard: (home: string) => string
-  remoteCardTip: (home: string) => string
   allTenants: string
   showArchived: string
   groupRunning: string
@@ -65,7 +55,6 @@ type KanbanMessages = {
   unassignAction: string
   archive: string
   clearSelection: string
-  clearCardFilter: string
   refused: string
   bulkFailed: (failed: number, total: number, err: string) => string
   titlePlaceholderTriage: string
@@ -171,8 +160,6 @@ type KanbanMessages = {
   attachments: (n: number) => string
   noAttachments: string
   uploadAttachment: string
-  dropToAttach: string
-  attachedFiles: (n: number, title: string) => string
   taskActions: string
   copyTaskId: string
   copyTitle: string
@@ -226,28 +213,10 @@ type KanbanMessages = {
   profileDescriptionsHint: string
   profileGoodAt: string
   auto: string
-  // [daveey] left-pane Blocked section (blocked-section.tsx)
-  sidebar: {
-    blocked: string
-    blockedTip: (title: string, reason: string) => string
-    /** Header label while some cards need the user: "Blocked · 3 need you". */
-    blockedNeedYou: (count: number) => string
-    /** Muted sub-row: blocked cards only agents can move (dependency, time, transient, agent-held). */
-    heldByAgents: (count: number) => string
-    heldByAgentsTip: string
-    noSession: string
-    untitledSession: string
-    openSession: (title: string) => string
-  }
   // native/toast notifications for terminal worker events (completion-notify)
   notify: {
     completedTitle: string
     blockedTitle: string
-    /** blocked with no structured ask (human_request): the agent paused it and named no step for the user. */
-    pausedTitle: string
-    pausedBody: string
-    /** Detail line carrying the ask's why_human. */
-    whyYou: (why: string) => string
     blockLoopTitle: string
     gaveUpTitle: string
     /** Body for gave_up — the raw worker error rides in the toast `detail`. */
@@ -307,13 +276,6 @@ export const en: KanbanMessages = {
   unassigned: 'unassigned',
   filters: 'Filters',
   allProfiles: 'All profiles',
-  allGateways: 'All gateways',
-  createOn: gateway => `On ${gateway}`,
-  gatewayUnreachable: (gateway, error) => `${gateway} didn't answer, so its cards are missing: ${error}`,
-  fromHub: 'from hub',
-  fromHubTip: ago => `Its gateway didn't answer; this is the hermes-hub copy, synced ${ago}`,
-  remoteCard: home => `remote · ${home}`,
-  remoteCardTip: home => `read-only: it lives on ${home}; this is a synced copy`,
   allTenants: 'All tenants',
   showArchived: 'Show archived',
   groupRunning: 'Group Running by profile',
@@ -323,7 +285,6 @@ export const en: KanbanMessages = {
   unassignAction: 'Unassign',
   archive: 'Archive',
   clearSelection: 'Clear selection (Esc)',
-  clearCardFilter: 'Clear card filter',
   refused: 'refused',
   bulkFailed: (failed, total, err) => `${failed} of ${total} failed — ${err}. Failed cards stay selected.`,
   titlePlaceholderTriage: 'Rough idea — a specifier will flesh it out',
@@ -438,8 +399,6 @@ export const en: KanbanMessages = {
   attachments: n => `Attachments · ${n}`,
   noAttachments: 'No attachments yet.',
   uploadAttachment: 'Upload attachment',
-  dropToAttach: 'Drop to attach',
-  attachedFiles: (n, title) => `Attached ${n} ${n === 1 ? 'file' : 'files'} to “${title}”`,
   taskActions: 'Task actions',
   copyTaskId: 'Copy task id',
   copyTitle: 'Copy title',
@@ -487,22 +446,9 @@ export const en: KanbanMessages = {
     'Descriptions guide the decomposer’s routing. Auto-generate with the auxiliary model, or write your own.',
   profileGoodAt: 'What is this profile good at?',
   auto: 'Auto',
-  sidebar: {
-    blocked: 'Blocked',
-    blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
-    blockedNeedYou: (count: number) => `Blocked · ${count} need you`,
-    heldByAgents: (count: number) => `${count} held by agents`,
-    heldByAgentsTip: 'Blocked on a dependency, a timer or an agent — nothing is asked of you. Open the board to see them.',
-    noSession: 'No session',
-    untitledSession: 'Untitled session',
-    openSession: (title: string) => `Open ${title}`
-  },
   notify: {
     completedTitle: 'Task completed',
     blockedTitle: 'Task blocked — needs your input',
-    pausedTitle: 'Task paused',
-    pausedBody: 'The agent paused this task without naming a step for you. Ask it in chat if you’re unsure.',
-    whyYou: why => `Why you: ${why}`,
     blockLoopTitle: 'Task routed to triage — needs a decision',
     gaveUpTitle: 'Task stopped',
     gaveUpBody: 'Hermes couldn’t finish this task. Open Kanban to see why and reassign it.',
@@ -561,13 +507,6 @@ const ja: KanbanMessages = {
   unassigned: '未割り当て',
   filters: 'フィルタ',
   allProfiles: 'すべてのプロフィール',
-  allGateways: 'すべてのゲートウェイ',
-  createOn: gateway => `${gateway} に作成`,
-  gatewayUnreachable: (gateway, error) => `${gateway} が応答しないため、そのカードは表示されていません: ${error}`,
-  fromHub: 'ハブより',
-  fromHubTip: ago => `ゲートウェイが応答しないため、hermes-hub のコピーを表示しています（同期: ${ago}）`,
-  remoteCard: home => `リモート · ${home}`,
-  remoteCardTip: home => `読み取り専用: ${home} 上のカードの同期コピーです`,
   allTenants: 'すべてのテナント',
   showArchived: 'アーカイブを表示',
   groupRunning: '実行中をプロフィールでグループ化',
@@ -577,7 +516,6 @@ const ja: KanbanMessages = {
   unassignAction: '割り当て解除',
   archive: 'アーカイブ',
   clearSelection: '選択をクリア（Esc）',
-  clearCardFilter: 'カードの絞り込みを解除',
   refused: '拒否されました',
   bulkFailed: (failed, total, err) => `${total} 件中 ${failed} 件が失敗 — ${err}。失敗したカードは選択されたままです。`,
   titlePlaceholderTriage: '大まかなアイデア — スペシファイアが具体化します',
@@ -691,8 +629,6 @@ const ja: KanbanMessages = {
   attachments: n => `添付・${n}`,
   noAttachments: 'まだ添付はありません。',
   uploadAttachment: '添付をアップロード',
-  dropToAttach: 'ドロップして添付',
-  attachedFiles: (n, title) => `「${title}」に${n}件のファイルを添付しました`,
   taskActions: 'タスクの操作',
   copyTaskId: 'タスク ID をコピー',
   copyTitle: 'タイトルをコピー',
@@ -740,23 +676,9 @@ const ja: KanbanMessages = {
     '説明はデコンポーザーのルーティングを導きます。補助モデルで自動生成するか、自分で書いてください。',
   profileGoodAt: 'このプロフィールの得意分野は？',
   auto: '自動',
-  sidebar: {
-    blocked: 'ブロック中',
-    blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
-    blockedNeedYou: (count: number) => `ブロック中 · ${count} 件があなた待ち`,
-    heldByAgents: (count: number) => `エージェント待ち ${count} 件`,
-    heldByAgentsTip: '依存関係・タイマー・エージェント待ちで、あなたへの依頼はありません。ボードで確認できます。',
-    noSession: 'セッションなし',
-    untitledSession: '無題のセッション',
-    openSession: (title: string) => `${title} を開く`
-  },
   notify: {
     completedTitle: 'タスク完了',
     blockedTitle: 'タスクがブロック中 — 入力が必要です',
-    pausedTitle: 'タスクを一時停止',
-    pausedBody:
-      'エージェントはあなたへの手順を示さずにこのタスクを一時停止しました。不明な場合はチャットで尋ねてください。',
-    whyYou: why => `あなたが必要な理由: ${why}`,
     blockLoopTitle: 'タスクをトリアージへ移動 — 判断が必要です',
     gaveUpTitle: 'タスクが停止しました',
     gaveUpBody: 'Hermes はこのタスクを完了できませんでした。かんばんを開いて原因を確認し、再割り当てしてください。',
@@ -814,13 +736,6 @@ const zh: KanbanMessages = {
   unassigned: '未分配',
   filters: '筛选',
   allProfiles: '所有配置档',
-  allGateways: '所有网关',
-  createOn: gateway => `创建于 ${gateway}`,
-  gatewayUnreachable: (gateway, error) => `${gateway} 未响应，其卡片未显示：${error}`,
-  fromHub: '来自 hub',
-  fromHubTip: ago => `其网关未响应；这是 hermes-hub 的副本，同步于 ${ago}`,
-  remoteCard: home => `远程 · ${home}`,
-  remoteCardTip: home => `只读：卡片属于 ${home}，这里是同步副本`,
   allTenants: '所有租户',
   showArchived: '显示已归档',
   groupRunning: '按配置档分组运行中',
@@ -830,7 +745,6 @@ const zh: KanbanMessages = {
   unassignAction: '取消分配',
   archive: '归档',
   clearSelection: '清除选择（Esc）',
-  clearCardFilter: '清除卡片筛选',
   refused: '被拒绝',
   bulkFailed: (failed, total, err) => `${total} 个中有 ${failed} 个失败 — ${err}。失败的卡片仍保持选中。`,
   titlePlaceholderTriage: '大致想法 — 细化代理会补全',
@@ -943,8 +857,6 @@ const zh: KanbanMessages = {
   attachments: n => `附件・${n}`,
   noAttachments: '暂无附件。',
   uploadAttachment: '上传附件',
-  dropToAttach: '拖放以添加附件',
-  attachedFiles: (n, title) => `已向“${title}”添加 ${n} 个附件`,
   taskActions: '任务操作',
   copyTaskId: '复制任务 ID',
   copyTitle: '复制标题',
@@ -991,22 +903,9 @@ const zh: KanbanMessages = {
   profileDescriptionsHint: '说明用于引导分解器的路由。可用辅助模型自动生成，或自行填写。',
   profileGoodAt: '这个配置档擅长什么？',
   auto: '自动',
-  sidebar: {
-    blocked: '受阻',
-    blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
-    blockedNeedYou: (count: number) => `受阻 · ${count} 项等你处理`,
-    heldByAgents: (count: number) => `${count} 项由代理持有`,
-    heldByAgentsTip: '因依赖、定时或代理而受阻，无需你操作。打开看板查看。',
-    noSession: '无会话',
-    untitledSession: '未命名会话',
-    openSession: (title: string) => `打开 ${title}`
-  },
   notify: {
     completedTitle: '任务已完成',
     blockedTitle: '任务受阻 — 需要你的输入',
-    pausedTitle: '任务已暂停',
-    pausedBody: '代理暂停了此任务，但没有说明需要你做什么。如不确定，请在聊天中询问。',
-    whyYou: why => `为什么需要你：${why}`,
     blockLoopTitle: '任务已转入分类 — 需要人工决定',
     gaveUpTitle: '任务已停止',
     gaveUpBody: 'Hermes 无法完成这个任务。打开看板查看原因并重新分配。',
@@ -1064,13 +963,6 @@ const zhHant: KanbanMessages = {
   unassigned: '未指派',
   filters: '篩選',
   allProfiles: '所有設定檔',
-  allGateways: '所有閘道',
-  createOn: gateway => `建立於 ${gateway}`,
-  gatewayUnreachable: (gateway, error) => `${gateway} 未回應，其卡片未顯示：${error}`,
-  fromHub: '來自 hub',
-  fromHubTip: ago => `其閘道未回應；這是 hermes-hub 的副本，同步於 ${ago}`,
-  remoteCard: home => `遠端 · ${home}`,
-  remoteCardTip: home => `唯讀：卡片屬於 ${home}，這裡是同步副本`,
   allTenants: '所有租戶',
   showArchived: '顯示已封存',
   groupRunning: '依設定檔分組執行中',
@@ -1080,7 +972,6 @@ const zhHant: KanbanMessages = {
   unassignAction: '取消指派',
   archive: '封存',
   clearSelection: '清除選取（Esc）',
-  clearCardFilter: '清除卡片篩選',
   refused: '被拒絕',
   bulkFailed: (failed, total, err) => `${total} 個中有 ${failed} 個失敗 — ${err}。失敗的卡片仍保持選取。`,
   titlePlaceholderTriage: '大致想法 — 細化代理會補全',
@@ -1193,8 +1084,6 @@ const zhHant: KanbanMessages = {
   attachments: n => `附件・${n}`,
   noAttachments: '尚無附件。',
   uploadAttachment: '上傳附件',
-  dropToAttach: '拖放以加入附件',
-  attachedFiles: (n, title) => `已將 ${n} 個附件加入「${title}」`,
   taskActions: '任務操作',
   copyTaskId: '複製任務 ID',
   copyTitle: '複製標題',
@@ -1241,22 +1130,9 @@ const zhHant: KanbanMessages = {
   profileDescriptionsHint: '說明用於引導分解器的路由。可用輔助模型自動產生，或自行填寫。',
   profileGoodAt: '這個設定檔擅長什麼？',
   auto: '自動',
-  sidebar: {
-    blocked: '受阻',
-    blockedTip: (title: string, reason: string) => (reason ? `${title} — ${reason}` : title),
-    blockedNeedYou: (count: number) => `受阻 · ${count} 項等你處理`,
-    heldByAgents: (count: number) => `${count} 項由代理持有`,
-    heldByAgentsTip: '因相依、計時或代理而受阻，無需你操作。開啟看板查看。',
-    noSession: '無工作階段',
-    untitledSession: '未命名工作階段',
-    openSession: (title: string) => `開啟 ${title}`
-  },
   notify: {
     completedTitle: '任務已完成',
     blockedTitle: '任務受阻 — 需要你的輸入',
-    pausedTitle: '任務已暫停',
-    pausedBody: '代理暫停了此任務，但沒有說明需要你做什麼。如不確定，請在聊天中詢問。',
-    whyYou: why => `為什麼需要你：${why}`,
     blockLoopTitle: '任務已轉入分類 — 需要人工決定',
     gaveUpTitle: '任務已停止',
     gaveUpBody: 'Hermes 無法完成這個任務。開啟看板查看原因並重新指派。',

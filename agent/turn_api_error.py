@@ -16,14 +16,12 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
-from agent import provider_retry_deadline, update_pause_cancel
-from agent.turn_api_call import yield_to_update_pause
-from agent.error_classifier import CODEX_BARE_400_MARKER, RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
-from agent.turn_offline_wait import wait_out_offline
+from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
+from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
-    _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
+    abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
     interruptible_backoff_sleep, log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
@@ -67,10 +65,6 @@ def handle_api_error(
     _provider_overflow_recovery_pending = False
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
-        if isinstance(result, dict) and result.get("failed") is True:
-            # The provider's exception type, so callers that re-raise the failure (cron) keep it:
-            # a transient APIConnectionError must not turn into a bare RuntimeError (cron-b459306dea).
-            result.setdefault("error_type", type(api_error).__name__)
         return ApiErrorVerdict(
             action=action, thinking_spinner=thinking_spinner, messages=messages,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
@@ -87,13 +81,14 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
-    if update_pause_cancel.model_yield_requested(agent):
-        # [daveey] t_01a1d293248f5e12: the core-update pause cancelled this boundary request and the cancel
-        # surfaced as a provider error: yield exactly as an InterruptedError would (turn_api_call).
-        # t_01a1d2bfdf5b5260: first, so the cancel is no API failure: no request-error hook, offline wait,
-        # recovery or credential rotation, retry count or error-attempt log.
-        yield_to_update_pause(_retry)
-        return _verdict("break")
+    from agent.class_routing.failure import refusal
+    policy_refusal = refusal(api_error)
+    if policy_refusal is not None:
+        return _verdict("return", {
+            "final_response": policy_refusal, "messages": messages, "api_calls": api_call_count,
+            "completed": False, "failed": True, "error": policy_refusal,
+            "failure_reason": "model_routing", "failure_retryable": False,
+        })
 
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
@@ -120,7 +115,7 @@ def handle_api_error(
 
     # Process is exiting mid-flight: retries/rotation/fallbacks are futile and the
     # retry trace spams the shell. One log line.
-    from tools.interpreter_shutdown import interpreter_shutting_down
+    from agent.interpreter_shutdown import interpreter_shutting_down
 
     if interpreter_shutting_down(api_error):
         logger.warning(
@@ -144,20 +139,16 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
-    if (classified.error_context or {}).get(CODEX_BARE_400_MARKER):
-        # Detection: one line per bare 400 lets the error detector count retries against the
-        # final "API call failed after N retries" failures (cron-4f48467a6f).
-        logger.warning(
-            "codex bare-400 retry: openai-codex answered HTTP 400 {\"detail\": \"Bad Request\"} with no reason "
-            "(attempt %s/%s) model=%s msgs=%s tokens=~%s",
-            retry_count + 1, max_retries, getattr(agent, "model", ""), len(api_messages or []), approx_tokens,
-        )
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,
         classified.retryable, classified.should_compress,
         classified.should_rotate_credential, classified.should_fallback,
     )
+    # The provider's own words for the switch notice, should this error end in a fallback.
+    summarize = getattr(agent, "_summarize_api_error", None)
+    from agent.fallback_notice import record_fallback_trigger
+    record_fallback_trigger(agent, classified.reason, str(summarize(api_error) if callable(summarize) else api_error))
     agent._invoke_api_request_error_hook(
         task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
         api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
@@ -165,35 +156,6 @@ def handle_api_error(
         retry_count=retry_count, max_retries=max_retries, retryable=classified.retryable,
         reason=classified.reason.value,
     )
-
-    # A local quota refusal is not another provider response: rotating it would
-    # re-bench the last token and lose the original reset.
-    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
-    if isinstance(api_error, SubscriptionQuotaUnavailable):
-        # Only this route's pool is exhausted. Class fallback retains the no-paid
-        # fence and exact pins; yield only when no authorized sibling remains.
-        if agent._try_activate_fallback(reason=classified.reason, reset_at=api_error.resets_at):
-            from agent.conversation_loop import _arm_fallback_restart
-            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
-            retry_count = compression_attempts = 0
-            return _verdict("break")
-        return _verdict("return", max_retries_exhausted_result(
-            agent, api_error, classified, attempts=retry_count, is_rate_limited=True,
-            error_msg=str(api_error), api_kwargs=api_kwargs, api_messages=api_messages,
-            messages=messages, conversation_history=conversation_history,
-            api_call_count=api_call_count, approx_tokens=approx_tokens, provider=agent.provider,
-            base_url=agent.base_url, model=agent.model,
-            delivered=settle_delivered_partial(agent, messages, current_turn_user_idx),
-        ))
-
-    # This machine lost its network (DNS fails locally, e.g. a laptop's dark wake): wait for it to
-    # come back on awake time before consuming retry or credential-rotation recovery budgets.
-    _offline = wait_out_offline(
-        agent, api_error, _retry, messages=messages, conversation_history=conversation_history,
-        api_call_count=api_call_count,
-    )
-    if _offline is not None:
-        return _verdict(*_offline)
 
     _recovered, recovered_with_pool = recover_after_classification(
         agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,
@@ -358,6 +320,7 @@ def settle_unrecovered_error(
         classified.reason == FailoverReason.reasoning_mandatory
         and getattr(_retry, "reasoning_mandatory_retry_visit", None) == route_visit(agent)
     )
+    _hook_declines_fallback = bool((getattr(classified, "error_context", None) or {}).get("hook_declines_fallback"))
     is_client_error = (
         is_local_validation_error
         or shrink_spent
@@ -365,7 +328,7 @@ def settle_unrecovered_error(
         or (
             not classified.retryable
             and not classified.should_compress
-            and classified.reason not in RETRYABLE_CLIENT_REASONS
+            and (classified.reason not in RETRYABLE_CLIENT_REASONS or _hook_declines_fallback)
         )
     ) and not is_context_length_error
 
@@ -396,8 +359,11 @@ def settle_unrecovered_error(
         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
+        # A provider error-classifier hook that declined fallback vetoes every eager reason below.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent:
+        if not _hook_declines_fallback and (
+            classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
+        ):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies
             # before a silent abort.
             if agent._has_pending_fallback():
@@ -426,15 +392,6 @@ def settle_unrecovered_error(
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
-    if is_rate_limited and retry_count < max_retries:
-        # Every pooled account is walled past the retry cap: sleeping first would only end the turn
-        # later. End the cycle now, with the refusal that names the reset time.
-        from agent.model_routing_unavailable import POOL_RESET_BUDGET_S, pool_reset_wait
-        _pool_wait = pool_reset_wait(getattr(agent, "_credential_pool", None), _model)
-        if _pool_wait is not None and _pool_wait[0] > POOL_RESET_BUDGET_S:
-            logger.info("%sPool reset in %.0fs is past the retry cap — ending retries after attempt %s",
-                        agent.log_prefix, _pool_wait[0], retry_count)
-            api_error, error_msg, retry_count = _pool_wait[1], str(_pool_wait[1]), max_retries
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for
         # transient transport errors (stale pool, TCP reset).
@@ -449,15 +406,16 @@ def settle_unrecovered_error(
             agent._fallback_index = 0
             agent._fallback_activated = False
             return _verdict("continue")
-        if agent._has_pending_fallback():
-            agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-        if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
-            # Direct ``return _verdict("break")`` is load-bearing: the restart handler
-            # re-runs the pre-API preflight against the fallback's context window.
-            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
-            retry_count = compression_attempts = 0
-            return _verdict("break")
+        if not _hook_declines_fallback:
+            if agent._has_pending_fallback():
+                agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
+                # Direct ``return _verdict("break")`` is load-bearing: the restart handler
+                # re-runs the pre-API preflight against the fallback's context window.
+                active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+                retry_count = compression_attempts = 0
+                return _verdict("break")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
@@ -485,26 +443,13 @@ def settle_unrecovered_error(
     )
     # Same preserve-redirect rule as the invalid-response wait: a steering correction
     # must survive backoff, not die as "Operation interrupted".
-    # The failed request's context has exited, but its retry wait is still at the same
-    # boundary. Keep it visible to the update watcher without broadening eligibility.
-    # [daveey] Only with a durable, absolute deadline: a pause + restart must not shorten a Retry-After the
-    # process-local sleep alone would lose. Stamp failure keeps the ordinary wait and never yields.
-    _deadline = time.time() + wait_time
-    _durable = update_pause_cancel.model_request_can_yield(
-        messages, api_call_count=api_call_count, first_request_ok=update_pause_cancel.first_request_can_pause(agent),
-    ) and provider_retry_deadline.stamp(agent, _deadline)
-    _sleep_kwargs = dict(
-        messages=messages, conversation_history=conversation_history, api_call_count=api_call_count,
+    _interrupted = interruptible_backoff_sleep(
+        agent, wait_time, _retry, messages=messages, conversation_history=conversation_history,
+        api_call_count=api_call_count,
         abort_message="Interrupt detected during retry wait, aborting.",
         interrupt_text=f"Operation interrupted: retrying API call after error (retry {retry_count}/{max_retries}).",
         activity_label=f"error retry backoff ({retry_count}/{max_retries})",
     )
-    if _durable:
-        with update_pause_cancel.model_request_in_flight(agent, messages, api_call_count=api_call_count):
-            _interrupted = interruptible_backoff_sleep(
-                agent, wait_time, _retry, deadline=_deadline, update_yield=True, **_sleep_kwargs)
-    else:
-        _interrupted = interruptible_backoff_sleep(agent, wait_time, _retry, **_sleep_kwargs)
     if _interrupted is not None:
         return _verdict("return", _interrupted)
     if _retry.restart_with_redirected_messages:
@@ -512,3 +457,14 @@ def settle_unrecovered_error(
         # instead of re-firing the stale request.
         return _verdict("break")
     return _verdict("fallthrough")
+
+
+def recover_with_pool_unless_declined(
+    agent: Any, classified: Any, has_retried_429: bool, *, status_code: Any, error_context: Any,
+) -> tuple[bool, bool]:
+    """Pool rotation unless a provider error-classifier hook explicitly declined rotation."""
+    if (getattr(classified, "error_context", None) or {}).get("hook_declines_rotation"):
+        return False, has_retried_429
+    return agent._recover_with_credential_pool(
+        status_code=status_code, has_retried_429=has_retried_429, classified_reason=classified.reason,
+        error_context=error_context, billing_unverified=classified.billing_unverified)

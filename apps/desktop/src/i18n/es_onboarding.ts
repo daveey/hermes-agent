@@ -1,14 +1,6 @@
 import type { TranslationOverrides } from './define-locale'
 
 export const esOnboarding: TranslationOverrides['onboarding'] = {
-  exhaustedProvider: 'Proveedor',
-  exhaustedTitle: (provider: string) => `Capacidad de ${provider} agotada`,
-  exhaustedBody:
-    'Tus cuentas están conectadas, pero ninguna puede atender esta solicitud ahora. Elige otro modelo para este chat o añade una cuenta.',
-  exhaustedReset: (time: string) => `Restablecimiento previsto: ${time}`,
-  exhaustedResetUnknown: 'El proveedor no ha indicado cuándo se restablecerá la capacidad.',
-  exhaustedChooseModel: 'Elegir modelo para este chat',
-  exhaustedAddAccount: 'Añadir cuenta',
   headerTitle: 'Vamos a configurar Hermes Agent',
   headerDesc: 'Conecta un proveedor de modelo para empezar a chatear. La mayoría de opciones requieren un clic.',
   preparingInstall: 'Hermes está terminando la instalación. En el primer inicio suele tardar menos de un minuto.',
@@ -92,6 +84,8 @@ export const esOnboarding: TranslationOverrides['onboarding'] = {
   waitingAuthorize: 'Esperando tu autorización...',
   externalPending: provider =>
     `${provider} inicia sesión con su propia CLI. Ejecuta este comando en una terminal y luego vuelve y elige "Ya inicié sesión":`,
+  qwenOAuthDiscontinued:
+    'El inicio de sesión OAuth de Qwen se ha discontinuado. Ejecuta este comando en una terminal, elige un proveedor de Qwen con clave de API y luego vuelve y elige "Ya inicié sesión":',
   signedIn: 'Ya inicié sesión',
   deviceCodeOpened: provider => `Abrimos ${provider} en tu navegador. Introduce este código allí:`,
   reopenVerification: 'Volver a abrir página de verificación',
@@ -103,6 +97,5 @@ export const esOnboarding: TranslationOverrides['onboarding'] = {
   price: (input, output) => `${input} entrada / ${output} salida por Mtok`,
   change: 'Cambiar',
   startChatting: 'Empezar',
-  defaultChangeNote: model => `«Empezar» establece ${model} como modelo predeterminado para los chats nuevos.`,
   docs: provider => `Docs de ${provider}`
 }

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import types
 from contextlib import contextmanager
 
-import pytest
-
-import hermes_state_mutation_retirement as retirement
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
+from persistence.sqlite.gateway.routing import SQLiteRoutingRepository
 
 
 def _valid_entry(session_key: str, session_id: str) -> dict:
@@ -37,16 +36,20 @@ def test_route_retired_fails_closed_on_none_fetchone():
             return None
 
     class _FakeConn:
-        def execute(self, sql, params=()):
+        def execute(self, _sql, _params=()):
             return _NoneCursor()
 
-    class _FakeDB:
+    class _FakeHolder:
         @contextmanager
         def _read_ctx(self):
             yield _FakeConn()
 
-    with pytest.raises(RuntimeError, match="returned no row"):
-        retirement.route_retired(_FakeDB(), "agent:main:local:dm:s1", '{"session_id":"s1"}')
+    class _FakeStore:
+        def holder(self):
+            return _FakeHolder()
+
+    repo = SQLiteRoutingRepository(_FakeStore())
+    assert repo.route_retired("agent:main:local:dm:s1", '{"session_id":"s1"}') is True
 
 
 def test_import_legacy_sessions_json_fails_closed_on_route_retired_errors(tmp_path, monkeypatch, caplog):
@@ -65,17 +68,18 @@ def test_import_legacy_sessions_json_fails_closed_on_route_retired_errors(tmp_pa
     store._entries = {}
     calls = {"n": 0}
 
-    def _broken_route_retired(_db, _key: str, _entry_json: str) -> bool:
+    def _broken_route_retired(_key: str, _entry_json: str) -> bool:
         calls["n"] += 1
         raise TypeError("'NoneType' object is not subscriptable")
 
-    monkeypatch.setattr(retirement, "route_retired", _broken_route_retired)
-    monkeypatch.setattr(SessionStore, "_routing_db", property(lambda self: object()))
+    fake_persistence = types.SimpleNamespace(
+        routing=types.SimpleNamespace(route_retired=_broken_route_retired)
+    )
+    monkeypatch.setattr(SessionStore, "_routing_persistence", property(lambda self: fake_persistence))
 
     with caplog.at_level(logging.WARNING, logger="gateway.session"):
         store._import_legacy_sessions_json(db_had_entries=True)
 
-    # Fail closed: unverified legacy routes are NOT imported, route_retired called once, no spam.
     assert store._entries == {}
     assert calls["n"] == 1
     assert not [r for r in caplog.records if "Skipping invalid session entry" in r.getMessage()]
@@ -91,16 +95,15 @@ def test_import_legacy_sessions_json_caps_and_deduplicates_invalid_entry_warning
 
     store = SessionStore(sessions_dir=sessions_dir, config=GatewayConfig())
     store._entries = {}
-    monkeypatch.setattr(SessionStore, "_routing_db", property(lambda self: None))
+    monkeypatch.setattr(SessionStore, "_routing_persistence", property(lambda self: None))
 
     with caplog.at_level(logging.WARNING, logger="gateway.session"):
         store._import_legacy_sessions_json(db_had_entries=False)
-        # Second call with the same corrupt entries must not re-warn.
         store._import_legacy_sessions_json(db_had_entries=False)
 
     assert "agent:main:local:dm:good" in store._entries
     per_entry = [r for r in caplog.records if "Skipping invalid session entry" in r.getMessage()]
-    summaries = [r for r in caplog.records if "additional invalid session entr" in r.getMessage()]
+    summaries = [r for r in caplog.records if "suppressed" in r.getMessage()]
     assert len(per_entry) == 5
     assert len(summaries) == 1
     assert "20 additional" in summaries[0].getMessage()

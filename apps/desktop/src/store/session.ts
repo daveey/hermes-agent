@@ -2,7 +2,6 @@ import type { ConnectionState } from '@hermes/shared'
 import { atom, computed } from 'nanostores'
 
 import { setApiRequestLocalMode } from '@/api/client'
-import { rememberRowTimers } from '@/app/chat/sidebar/session-row-timer-memory'
 import { lastVisibleMessageIsUser } from '@/app/chat/thread-loading'
 import type { ContextSuggestion } from '@/app/types'
 import type { HermesConnection } from '@/global'
@@ -14,7 +13,6 @@ import {
   rescopeConnectionScopedStores
 } from '@/lib/connection-scoped'
 import { hostHas } from '@/lib/host-capabilities'
-import { sameOwnerRow, SessionOwnerSet } from '@/lib/session-owner-identity'
 import { isMessagingSource } from '@/lib/session-source'
 import type { TileSessionFocusStamp } from '@/lib/session-timer-since'
 import {
@@ -28,8 +26,6 @@ import {
 } from '@/lib/storage'
 import type { SessionInfo, UsageStats } from '@/types/hermes'
 
-import { $projectTree } from './project-tree'
-import { idsShareLineage, lineageAliases, sessionMatchesStoredId } from './session-lineage'
 import { $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
 import type { SessionOwnerRoute, SessionOwnerScope } from './session-request-router'
 import { clearUnreadOnOpen } from './session-unread-remote'
@@ -206,7 +202,6 @@ export function migrateSessionOwnerHintsForProfile(oldProfile: string, newProfil
   }
 
   if (changed) {
-    $sessionOwnerHintsRevision.set($sessionOwnerHintsRevision.get() + 1)
     persistSessionOwnerHints()
   }
 }
@@ -347,7 +342,7 @@ export function setRememberedRoute(path: null | string, profile: string): void {
   persistString(profileNavigationKey(LAST_ROUTE_KEY, profile), path)
 }
 
-export const $configuredDefaultProjectDir = atom('')
+let configuredDefaultProjectDir = ''
 
 function workspaceCwdKey(connection: HermesConnection | null = $connection.get()): string {
   const profile = connection?.profile?.trim() || 'default'
@@ -368,26 +363,26 @@ function workspaceCwdKey(connection: HermesConnection | null = $connection.get()
 export const getRememberedWorkspaceCwd = (): string => storedString(workspaceCwdKey())?.trim() || ''
 export type NewChatWorkspaceTarget = null | string | undefined
 
-export const getConfiguredDefaultProjectDir = (): string => $configuredDefaultProjectDir.get()
+export const getConfiguredDefaultProjectDir = (): string => configuredDefaultProjectDir
 
 export async function syncConfiguredDefaultProjectDir(shouldPublish: () => boolean = () => true): Promise<string> {
   const settings = window.hermesDesktop?.settings?.getDefaultProjectDir
 
   if (!settings) {
     if (shouldPublish()) {
-      $configuredDefaultProjectDir.set('')
+      configuredDefaultProjectDir = ''
     }
 
-    return $configuredDefaultProjectDir.get()
+    return configuredDefaultProjectDir
   }
 
   const { dir } = await settings()
 
   if (shouldPublish()) {
-    $configuredDefaultProjectDir.set(dir?.trim() || '')
+    configuredDefaultProjectDir = dir?.trim() || ''
   }
 
-  return $configuredDefaultProjectDir.get()
+  return configuredDefaultProjectDir
 }
 
 /** Align the renderer workspace with the main-process default (home dir when
@@ -450,7 +445,7 @@ export async function ensureDefaultWorkspaceCwd(shouldPublish: () => boolean = (
 }
 
 export function applyConfiguredDefaultProjectDir(dir: null | string | undefined): void {
-  $configuredDefaultProjectDir.set(dir?.trim() || '')
+  configuredDefaultProjectDir = dir?.trim() || ''
 }
 
 interface AppAtom<T> {
@@ -468,10 +463,100 @@ function updateAtom<T>(store: AppAtom<T>, next: Updater<T>) {
 export const sessionPinId = (session: Pick<SessionInfo, '_lineage_root_id' | 'id'>): string =>
   session._lineage_root_id ?? session.id
 
-// The fresh-draft identity lives in store/composer.ts with the draft stash it
-// keys; re-exported here because session.ts is where new-chat lifecycles rotate
-// it (startFreshSessionDraft) and where most call sites already import from.
-export { $freshDraftKey, rotateFreshDraftKey } from './composer'
+/** True when a stored/lineage id resolves to this session — it matches either
+ *  the live id or the stable lineage root (see sessionPinId). The one place the
+ *  "same conversation across compression" test lives. */
+export const sessionMatchesStoredId = (
+  session: Pick<SessionInfo, '_lineage_ids' | '_lineage_root_id' | 'id'>,
+  storedSessionId: string
+): boolean =>
+  session.id === storedSessionId ||
+  session._lineage_root_id === storedSessionId ||
+  Boolean(session._lineage_ids?.includes(storedSessionId))
+
+// Alias lookup, memoized per sessions-list reference. `lineageAliases` runs
+// per cached session state per status projection per message delta — an
+// O(sessions) scan there multiplies out to states × sessions × ~30Hz per busy
+// session, which is what made a populated recents list drag every stream. The
+// list is replaced wholesale (never mutated), so its reference is the cache key.
+type LineageRow = Pick<SessionInfo, '_lineage_ids' | '_lineage_root_id' | 'id'>
+const lineageIndexBySessions = new WeakMap<readonly LineageRow[], Map<string, string[]>>()
+
+function lineageIndex(sessions: readonly LineageRow[]): Map<string, string[]> {
+  const cached = lineageIndexBySessions.get(sessions)
+
+  if (cached) {
+    return cached
+  }
+
+  const index = new Map<string, string[]>()
+
+  const add = (key: string, value: string) => {
+    const bucket = index.get(key)
+
+    if (!bucket) {
+      index.set(key, [value])
+    } else if (!bucket.includes(value)) {
+      bucket.push(value)
+    }
+  }
+
+  for (const session of sessions) {
+    add(session.id, session.id)
+
+    if (session._lineage_root_id) {
+      add(session.id, session._lineage_root_id)
+      add(session._lineage_root_id, session.id)
+      add(session._lineage_root_id, session._lineage_root_id)
+    }
+
+    // Chains three+ segments deep: the projected row carries every id the
+    // conversation has answered to, so a surface keyed to a MIDDLE segment
+    // (it was the tip when the surface opened) still aliases to the rest.
+    // Without this, only tip↔root connect and such a surface reads as a
+    // different conversation — one chat open twice after a compaction.
+    const ids = session._lineage_ids
+
+    if (ids && ids.length > 1) {
+      for (const a of ids) {
+        for (const b of ids) {
+          add(a, b)
+        }
+      }
+    }
+  }
+
+  lineageIndexBySessions.set(sessions, index)
+
+  return index
+}
+
+/** Every id one conversation answers to: the id we were handed, plus the live
+ *  id and lineage root of each session it resolves to.
+ *
+ *  Status sets are published under a session's CURRENT stored id, but a sidebar
+ *  row, a persisted tile, and the route can each hold a different tip of the
+ *  same lineage after a compression. Publishing every alias lets those surfaces
+ *  keep using a plain membership test instead of each re-deriving lineage —
+ *  and getting it wrong, which reads as a running session going idle mid-turn. */
+export function lineageAliases(storedId: string, sessions: readonly LineageRow[]): string[] {
+  // Every key is in its own bucket by construction, so the bucket IS the
+  // alias set. Copied so no caller can mutate the shared index.
+  return lineageIndex(sessions).get(storedId)?.slice() ?? [storedId]
+}
+
+/** True when two ids name the same conversation across compression tip rotation. */
+export function idsShareLineage(
+  a: string,
+  b: string,
+  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[]
+): boolean {
+  if (a === b) {
+    return true
+  }
+
+  return sessions.some(session => sessionMatchesStoredId(session, a) && sessionMatchesStoredId(session, b))
+}
 
 /**
  * Whether a composer draft/queue key should move from `fromKey` onto `toKey`.
@@ -523,7 +608,7 @@ export function resolveComposerSessionKey(
  *
  *  Two reasons the server drops a row we must keep:
  *
- *  1. A brand-new session's first user message isn't flushed to the SessionDB
+ *  1. A brand-new session's first user message isn't flushed to the session store
  *     until its turn is persisted, so `listSessions(min_messages=1)` skips
  *     sessions that are mid-first-response. Because every `message.complete`
  *     triggers a full refresh, a hard replace makes concurrent new chats vanish
@@ -565,52 +650,38 @@ export function mergeSessionPage(
 ): SessionInfo[] {
   const keep = keepIds instanceof Set ? keepIds : new Set(keepIds)
 
-  // Rows are identified by (profile, id), never bare id: two profiles can
-  // hold sessions with the SAME stored id (restored backups, copied
-  // state.dbs, cross-profile imports — #92454). Keyed by bare id, the twins
-  // collapse into one sidebar row whose title/preview carry can stitch one
-  // profile's content onto the other profile's route — the user clicks a row
-  // previewing profile A and the resume dials profile B. Same-profile rows
-  // (including untagged ones, which normalize together) keep the exact
-  // carry behavior below.
-  // (Local normalize: importing @/store/profile here would be circular —
-  // same '' → 'default' rule as normalizeProfileKey.)
+  // Rows and compression lineages belong to a connection AND profile. Bare
+  // primary-pool rows retain their legacy local identity; registry rows never
+  // borrow titles/activity from a same-id conversation on another gateway.
   const profileKeyOf = (session: SessionInfo) => (session.profile ?? '').trim() || 'default'
-  const identity = (session: SessionInfo) => `${profileKeyOf(session)}::${session.id}`
+  const ownerKeyOf = (session: SessionInfo) =>
+    JSON.stringify([session.connection_id?.trim() || 'local', profileKeyOf(session)])
+  const identity = (session: SessionInfo) => `${ownerKeyOf(session)}::${session.id}`
 
   const lineageIdentity = (session: SessionInfo) =>
-    `${profileKeyOf(session)}::${session._lineage_root_id ?? session.id}`
+    `${ownerKeyOf(session)}::${session._lineage_root_id ?? session.id}`
 
   // Carry a known title onto a row that arrives title-less, so a freshly
   // submitted session (e.g. a branch draft) holds its placeholder instead of
   // flashing its raw message preview in the gap between persist and the async
   // auto-titler. A real clear sets the local title null first, so this never
   // masks one.
-  // Owner-qualified: the same (profile, id) on two canonical gateways is two sessions, so each key
-  // holds every candidate and `sameOwnerRow` picks the matching owner (legacy rows fall back).
-  const groupBy = (key: (session: SessionInfo) => string) => {
-    const groups = new Map<string, SessionInfo[]>()
-
-    for (const session of previous) {
-      groups.set(key(session), [...(groups.get(key(session)) ?? []), session])
-    }
-
-    return groups
-  }
-
-  const prevById = groupBy(identity)
+  const prevById = new Map(previous.map(session => [identity(session), session]))
+  // Secondary profile::id lookup for reconciling a connection-tagged row with an untagged refresh
+  // (never merges two differently tagged remote connections).
+  const profileIdentity = (session: SessionInfo) => `${profileKeyOf(session)}::${session.id}`
+  const prevByProfileId = new Map(previous.map(session => [profileIdentity(session), session]))
   // Tip rotation changes the live id — carry activity/title across the lineage
   // root so a mid-turn refresh can't drop a touchSessionActivity bump.
-  const prevByLineage = groupBy(lineageIdentity)
+  const prevByLineage = new Map(previous.map(session => [lineageIdentity(session), session]))
 
   const merged = incoming
     .filter(session => !session.is_internal_child)
     .map(session => {
-      const prev =
-        sameOwnerRow(prevById.get(identity(session)), session) ??
-        sameOwnerRow(prevByLineage.get(lineageIdentity(session)), session)
-
-      // User-send stamps last_active before the DB flushes the user row
+      const exactPrev = prevById.get(identity(session)) ?? prevByLineage.get(lineageIdentity(session))
+      const loosePrev =
+        !exactPrev && !session.connection_id?.trim() ? prevByProfileId.get(profileIdentity(session)) : undefined
+      const prev = exactPrev ?? loosePrev
       // (last_active = MAX(messages.timestamp)). Keep the fresher of the two.
       const last_active = Math.max(prev?.last_active ?? 0, session.last_active ?? 0)
       const title = session.title?.trim() ? session.title : prev?.title?.trim() ? prev.title : session.title
@@ -626,41 +697,27 @@ export function mergeSessionPage(
 
       return last_active === session.last_active && title === session.title && connection_id === session.connection_id
         ? session
-        : {
-            ...session,
-            last_active,
-            title,
-            ...(connection_id ? { connection_id } : {}),
-            // Route carry is not list provenance: the next primary refresh is still untagged.
-            ...(connection_id !== session.connection_id
-              ? { _list_connection_id: session._list_connection_id ?? session.connection_id ?? '' }
-              : {})
-          }
+        : { ...session, last_active, title, ...(connection_id ? { connection_id } : {}) }
     })
 
   if (keep.size === 0) {
     return merged
   }
 
-  const incomingIds = new SessionOwnerSet()
-  const incomingLineageKeys = new SessionOwnerSet()
-  const incomingLineageIdMembers = new SessionOwnerSet()
-
-  for (const row of merged) {
-    incomingIds.add(profileKeyOf(row), row.id, row)
-    incomingLineageKeys.add(profileKeyOf(row), row._lineage_root_id ?? row.id, row)
-
-    for (const id of row._lineage_ids ?? []) {
-      incomingLineageIdMembers.add(profileKeyOf(row), id, row)
-    }
-  }
-
+  const incomingIds = new Set(merged.map(identity))
+  const incomingUntaggedProfileIds = new Set(
+    merged.filter(session => !session.connection_id?.trim()).map(profileIdentity)
+  )
+  const incomingTaggedProfileIds = new Set(
+    merged.filter(session => Boolean(session.connection_id?.trim())).map(profileIdentity)
+  )
   // Deduplicate by compression lineage: when auto-compression rotates the tip
   // id (old #4 → new #5), the incoming page carries the new tip but the
   // previous list still holds the old one.  Without lineage-level dedup both
   // rows survive as separate sidebar entries (fixes #43483). Lineage keys are
   // profile-qualified for the same reason as identity above — a twin id in
   // another profile is a DIFFERENT session and must survive the dedupe.
+  const incomingLineageKeys = new Set(merged.map(lineageIdentity))
 
   // Absorption filter: a survivor whose id appears ANYWHERE inside an
   // incoming row's compression lineage is not a separate session anymore —
@@ -679,6 +736,9 @@ export function mergeSessionPage(
   // above, members are qualified by the owning row's profile — stored ids
   // are only unique per-profile (#92454), so a bare-id match would evict a
   // kept twin in another profile whose id merely coincides with a lineage.
+  const incomingLineageIdMembers = new Set(
+    merged.flatMap(session => (session._lineage_ids ?? []).map(id => `${ownerKeyOf(session)}::${id}`))
+  )
 
   // The tombstone set is re-read here, not at the caller: optimistic removal
   // can land between `previous` being captured and this merge committing (a
@@ -705,9 +765,10 @@ export function mergeSessionPage(
       // open tab must not resurrect it into the sidebar (#113273).
       !session.hidden &&
       !tombstoned(session) &&
-      !incomingIds.has(profileKeyOf(session), session.id, session) &&
-      !incomingLineageKeys.has(profileKeyOf(session), session._lineage_root_id ?? session.id, session) &&
-      !incomingLineageIdMembers.has(profileKeyOf(session), session.id, session) &&
+      !incomingIds.has(identity(session)) &&
+      !(session.connection_id?.trim() ? incomingUntaggedProfileIds.has(profileIdentity(session)) : incomingTaggedProfileIds.has(profileIdentity(session))) &&
+      !incomingLineageKeys.has(lineageIdentity(session)) &&
+      !incomingLineageIdMembers.has(identity(session)) &&
       (keep.has(session.id) || (session._lineage_root_id != null && keep.has(session._lineage_root_id)))
   )
 
@@ -756,6 +817,10 @@ function sidebarProfileKey(session: Pick<SessionInfo, 'profile'>): string {
   return (session.profile ?? '').trim() || 'default'
 }
 
+function sessionListIdentity(session: Pick<SessionInfo, 'id' | 'profile'>): string {
+  return `${sidebarProfileKey(session)}::${session.id}`
+}
+
 /**
  * Re-attach previous rows for profiles whose sidebar slice failed this refresh.
  *
@@ -776,12 +841,8 @@ export function carryForwardFailedProfileSessions(
   }
 
   const failed = new Set(errors.map(error => (error.profile ?? '').trim() || 'default'))
-  const incomingIds = new SessionOwnerSet()
+  const incomingIds = new Set(incoming.map(sessionListIdentity))
   const carried: SessionInfo[] = []
-
-  for (const session of incoming) {
-    incomingIds.add(sidebarProfileKey(session), session.id, session)
-  }
 
   for (const session of previous) {
     // A hidden row (canonical Bot Chat) is LISTED-NEVER by design: the
@@ -789,7 +850,7 @@ export function carryForwardFailedProfileSessions(
     if (
       session.hidden ||
       !(failed.has(ALL_PROFILES_SCAN) || failed.has(sidebarProfileKey(session))) ||
-      incomingIds.has(sidebarProfileKey(session), session.id, session)
+      incomingIds.has(sessionListIdentity(session))
     ) {
       continue
     }
@@ -971,6 +1032,7 @@ export function messagingListServerForFetch(
   }
 }
 
+
 /** Keep a non-primary list's connection on messaging rows that arrived without
  *  one. Does not invent a profile and does not tag the primary pool — a bare
  *  primary row already routes through the profile door, and a `local` tag
@@ -1000,8 +1062,8 @@ export function stampMessagingRowsWithListServer(
   return changed ? next : (rows as SessionInfo[])
 }
 
-// Exact per-platform conversation totals, keyed by source id. Empty until a
-// per-platform "load more" fetch resolves it (the combined seed fetch only
+// Exact per-platform conversation totals, keyed by messagingTotalsKey(profile, source).
+// Empty until a per-platform "load more" fetch resolves it (the combined seed fetch only
 // knows the aggregate), so sections fall back to their loaded count.
 export const $messagingPlatformTotals = atom<Record<string, number>>({})
 // True when the combined seed fetch hit MESSAGING_SECTION_LIMIT, so at least
@@ -1035,14 +1097,6 @@ function withUnlistedOwnerStubs(rows: SessionInfo[], stubs: readonly SessionInfo
     return rows
   }
 
-  // Same (rows, stubs) inputs → same array: an unlisted draft must not hand
-  // every identity-keyed consumer (work-source owner index) a fresh copy.
-  const memo = stubShadowMemo
-
-  if (memo && memo.rows === rows && memo.stubs === stubs) {
-    return memo.result
-  }
-
   const listed = new Set<string>()
 
   for (const row of rows) {
@@ -1051,13 +1105,8 @@ function withUnlistedOwnerStubs(rows: SessionInfo[], stubs: readonly SessionInfo
 
   const visible = stubs.filter(stub => !listed.has(stub.id))
 
-  const result = visible.length ? [...rows, ...visible] : rows
-  stubShadowMemo = { result, rows, stubs }
-
-  return result
+  return visible.length ? [...rows, ...visible] : rows
 }
-
-let stubShadowMemo: { result: SessionInfo[]; rows: SessionInfo[]; stubs: readonly SessionInfo[] } | null = null
 
 /**
  * Every session row the renderer knows, for OWNER lookups. The sidebar splits
@@ -1069,65 +1118,23 @@ let stubShadowMemo: { result: SessionInfo[]; rows: SessionInfo[]; stubs: readonl
  * install failed closed with SessionOwnerResolutionError even though the row
  * naming its owner was already in memory, one atom over. Concatenation order
  * mirrors lookup priority: recents first (they can carry fresher optimistic
- * connection tags), then the cron and messaging slices, then the sidebar
- * project tree. Unlisted-draft stubs ($unlistedSessionOwnerRows) ride last: a
- * real row for the same id always shadows its stub, so a listed session never
- * resolves off a stale stamp.
- *
- * The project tree is the only loaded copy of a chat older than the capped
- * recents page (#76535), and its rows carry the same owner stamps (bare for
- * the local primary, connection-tagged otherwise; store/projects.ts). Without
- * it, a resumed day-old chat whose resume found its owner in the tree still
- * failed every session-scoped RPC closed ("Session controls unavailable",
- * t_01a18f128c7f815c).
+ * connection tags), then the cron and messaging slices. Unlisted-draft stubs
+ * ($unlistedSessionOwnerRows) ride last: a real row for the same id always
+ * shadows its stub, so a listed session never resolves off a stale stamp.
  */
 export function ownerLookupSessionRows(): SessionInfo[] {
-  const sessions = $sessions.get()
   const cron = $cronSessions.get()
   const messaging = $messagingSessions.get()
-  const tree = $projectTree.get()
   const stubs = $unlistedSessionOwnerRows.get()
 
   // Recents-only stays the common case; keep its array identity (no copy) so
   // per-list memo caches (lineageAliases) keyed on the reference still hit.
-  if (!cron.length && !messaging.length && !tree.length) {
-    return withUnlistedOwnerStubs(sessions, stubs)
+  if (!cron.length && !messaging.length) {
+    return withUnlistedOwnerStubs($sessions.get(), stubs)
   }
 
-  const last = ownerLookupMemo
-
-  if (
-    last &&
-    last.sessions === sessions &&
-    last.cron === cron &&
-    last.messaging === messaging &&
-    last.tree === tree &&
-    last.stubs === stubs
-  ) {
-    return last.rows
-  }
-
-  const treeRows = tree.flatMap(project => [
-    ...(project.previewSessions ?? []),
-    ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions))
-  ])
-
-  const rows = withUnlistedOwnerStubs([...sessions, ...cron, ...messaging, ...treeRows], stubs)
-  ownerLookupMemo = { cron, messaging, rows, sessions, stubs, tree }
-
-  return rows
+  return withUnlistedOwnerStubs([...$sessions.get(), ...cron, ...messaging], stubs)
 }
-
-// Same inputs → same array, so identity-keyed memo caches keep hitting when
-// the merged (non-recents-only) path is taken.
-let ownerLookupMemo: {
-  cron: ReturnType<typeof $cronSessions.get>
-  messaging: ReturnType<typeof $messagingSessions.get>
-  rows: SessionInfo[]
-  sessions: ReturnType<typeof $sessions.get>
-  stubs: ReturnType<typeof $unlistedSessionOwnerRows.get>
-  tree: ReturnType<typeof $projectTree.get>
-} | null = null
 
 // Whether a profile's last session page was CAPPED by the request limit, keyed
 // by profile name — i.e. more rows exist on disk than were loaded. Replaces the
@@ -1143,6 +1150,9 @@ export const $sessionProfilesTruncated = atom<Record<string, boolean>>({})
 export interface ProfileUsage {
   cost_usd: number
   tokens: number
+  /** How many chats the profile holds, the ones past the loaded page included. Absent from a
+   *  backend older than the count. */
+  sessions?: number
 }
 
 export const $sessionProfilesUsage = atom<Record<string, ProfileUsage>>({})
@@ -1220,7 +1230,6 @@ export const $sessionResumeRequest = atom<SessionResumeRequest | null>(null)
 const SESSION_OWNER_HINT_LIMIT = 256
 const SESSION_OWNER_HINTS_KEY = 'hermes.desktop.sessionOwnerHints.v1'
 const sessionOwnerHints = new Map<string, { id: string; route: SessionOwnerRoute }>()
-export const $sessionOwnerHintsRevision = atom(0)
 
 function sessionOwnerHintKey(sessionId: string, route: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>): string {
   return JSON.stringify([route.connectionId.trim(), route.profile.trim() || 'default', sessionId])
@@ -1246,10 +1255,7 @@ function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): 
   const id = sessionId.trim()
   const normalized = normalizeOwnerRoute(route)
 
-  // Profile names never contain `@`: a `profile@gateway` head is a qualified
-  // session ref leaking into routing, and a hint carrying it re-dials a backend
-  // that cannot exist ("Profile 'default@mac-mini' does not exist.").
-  if (!id || !normalized.connectionId || normalized.profile.includes('@') || normalized.targetProfile?.includes('@')) {
+  if (!id || !normalized.connectionId) {
     return false
   }
 
@@ -1266,8 +1272,6 @@ function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): 
 
     sessionOwnerHints.delete(oldest)
   }
-
-  $sessionOwnerHintsRevision.set($sessionOwnerHintsRevision.get() + 1)
 
   return true
 }
@@ -1337,7 +1341,6 @@ export function forgetSessionOwnerHintsForConnection(connectionId: string): void
   }
 
   if (changed) {
-    $sessionOwnerHintsRevision.set($sessionOwnerHintsRevision.get() + 1)
     persistSessionOwnerHints()
   }
 }
@@ -1362,7 +1365,6 @@ export function forgetSessionOwnerHintsForSession(sessionId: string): void {
   }
 
   if (changed) {
-    $sessionOwnerHintsRevision.set($sessionOwnerHintsRevision.get() + 1)
     persistSessionOwnerHints()
   }
 }
@@ -1386,7 +1388,6 @@ export function sessionOwnerRouteFromRow(
 /** @internal Tests: forget every in-memory hint (storage untouched unless asked). */
 export function _resetSessionOwnerHintsForTests({ storage = false }: { storage?: boolean } = {}): void {
   sessionOwnerHints.clear()
-  $sessionOwnerHintsRevision.set($sessionOwnerHintsRevision.get() + 1)
 
   if (storage) {
     writeJson(SESSION_OWNER_HINTS_KEY, null)
@@ -1531,11 +1532,6 @@ export const setConnection = (next: Updater<HermesConnection | null>) => {
   rescopeComposerSelection(composerScopeForConnection($connection.get()))
 }
 
-// Timer retention must see known-empty reads even while the row is unmounted (virtualized list).
-for (const list of [$sessions, $cronSessions, $messagingSessions]) {
-  list.listen(rows => rows.forEach(rememberRowTimers))
-}
-
 export const setGatewayState = (next: Updater<ConnectionState>) => updateAtom($gatewayState, next)
 export const setSessions = (next: Updater<SessionInfo[]>) => updateAtom($sessions, next)
 export const setUnlistedSessionOwnerRows = (next: Updater<SessionInfo[]>) => updateAtom($unlistedSessionOwnerRows, next)
@@ -1585,7 +1581,7 @@ export const setActiveSessionStoredIdRotation = (next: Updater<ActiveSessionStor
 // list refresh — so the green dot survives an app restart, and a session that
 // finished while the app was CLOSED still comes up unread. The explicit
 // Mark-as-unread toggle rides the BACKEND watermark instead
-// (SessionDB.set_session_read, session-unread-remote.ts). Written by
+// (the store's sessions.set_read, session-unread-remote.ts). Written by
 // session-states.ts (live busy→idle edge), cleared here on session open.
 export const $unreadFinishedSessionIds = atom<string[]>([])
 
@@ -1665,7 +1661,10 @@ export const markSessionRead = (storedSessionId: string | null | undefined) => {
 export const setMessages = (next: Updater<ChatMessage[]>) => updateAtom($messages, next)
 export const setFreshDraftReady = (next: Updater<boolean>) => updateAtom($freshDraftReady, next)
 
-export { idsShareLineage, lineageAliases, sessionMatchesStoredId } from './session-lineage'
+// The fresh-draft identity lives in store/composer.ts with the draft stash it
+// keys; re-exported here because session.ts is where new-chat lifecycles rotate
+// it (startFreshSessionDraft) and where most call sites already import from.
+export { $freshDraftKey, rotateFreshDraftKey } from './composer'
 
 export const setResumeFailedSessionId = (next: Updater<string | null>) => updateAtom($resumeFailedSessionId, next)
 export const setResumeReattachSessionId = (next: Updater<string | null>) => updateAtom($resumeReattachSessionId, next)

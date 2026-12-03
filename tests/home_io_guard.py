@@ -10,19 +10,8 @@ import shutil
 import sqlite3
 import sys
 import threading
-from urllib.parse import unquote_to_bytes
 
 
-def linked_worktree_git_dirs(checkout: Path) -> set[Path]:
-    """The git dir a linked worktree's ``.git`` file points to (empty for a plain clone)."""
-    dot_git = checkout / ".git"
-    if not dot_git.is_file():
-        return set()
-    first = (dot_git.read_text().splitlines() or [""])[0]
-    if not first.startswith("gitdir:"):
-        return set()
-    target = Path(first.split(":", 1)[1].strip())
-    return {(target if target.is_absolute() else checkout / target).resolve()}
 def _pm_generation_dirs(prefixes) -> set[Path]:
     """The PM generation dir (``<installs>/<key>/{environments,test-environment}/<gen>``) around
     each prefix that is a generation's ``venv``."""
@@ -53,42 +42,12 @@ _INTERPRETER_PREFIXES = tuple({
     # checkout's own .venv is not Hermes state; without this every run from a default install
     # trips on its first traceback.
     Path(__file__).resolve().parent.parent,
-} | linked_worktree_git_dirs(Path(__file__).resolve().parent.parent))
-# ^ A linked worktree of that checkout (hermes-core-wt) keeps its git dir under the home's
-# ``hermes-agent/.git/worktrees/<name>``, where the CLI's interrupted-update probe reads it. That is
-# the checkout's own metadata, which a plain clone already gets through the checkout line above.
+})
 # The same prefixes as plain strings for the check() fast path. PurePath comparison folds case on
 # Windows; ``os.path.normcase`` (identity on POSIX) reproduces that for string compares. Prefixes
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
-# The sealed-payload probe (pm.environments._payload_manifest) reads ``<checkout>/../manifest.json``
-# whenever hermes_bootstrap is first imported, which many modules do lazily mid-test (e.g.
-# hermes_state -> agent.context_compressor -> agent.conversation_loop). With the checkout inside a
-# guarded root (default install ``~/.hermes/hermes-agent``, or a worktree under ~/.hermes/cache) that
-# read is the checkout asking "am I a payload?", not Hermes state. Reads only; writes stay refused.
-_PAYLOAD_MANIFEST_STR = _normcase(os.fspath(Path(__file__).resolve().parent.parent.parent / "manifest.json"))
-# The same checkout also asks "am I stamped?" (pm.environments.store_root walks the checkout and
-# every ancestor looking for ``install-stamp.json``) and "does my parent root own me?"
-# (owning_home_root reads ``<checkout parent>/installs/<key>/facts.json``). A checkout inside a
-# guarded root -- the live ``~/.hermes/hermes-agent``, or a worktree under the Hermes scratch dir
-# (the TMPDIR Hermes workers export) -- makes those probes land in the home. Reads only.
-_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
-_STAMP_PROBE_STRS = frozenset(
-    _normcase(os.fspath(d / "install-stamp.json")) for d in (_CHECKOUT_ROOT, *_CHECKOUT_ROOT.parents)
-)
-_OWNER_FACTS_DIR_STR = _normcase(os.fspath(_CHECKOUT_ROOT.parent / "installs"))
-
-
-def _is_checkout_probe(absolute: str) -> bool:
-    """A normalized absolute path the checkout reads to learn its own identity or owner."""
-    if absolute == _PAYLOAD_MANIFEST_STR or absolute in _STAMP_PROBE_STRS:
-        return True
-    prefix = _OWNER_FACTS_DIR_STR + os.sep
-    if absolute.startswith(prefix):
-        parts = absolute[len(prefix):].split(os.sep)
-        return len(parts) == 2 and parts[1] == "facts.json"
-    return False
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -138,8 +97,6 @@ class HomeIOGuard:
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.
             if metadata and (absolute == "/proc" or absolute.startswith("/proc" + os.sep)):
-                return
-            if not destructive and _is_checkout_probe(absolute):
                 return
             resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
@@ -248,34 +205,7 @@ class HomeIOGuard:
         for name in ("rename", "replace"):
             wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
         wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True)
-        original_connect = sqlite3.connect
-
-        @wraps(original_connect)
-        def guarded_connect(*args, **kwargs):
-            database = args[0] if args else kwargs.get("database")
-            # sqlite3's URI is its eighth positional argument on Python < 3.15.
-            uri = args[7] if len(args) > 7 else kwargs.get("uri", False)
-            candidate = os.fsdecode(database) if database is not None else None
-            if uri and candidate is not None and candidate.startswith("file:"):
-                # Check SQLite's effective filename, not <cwd>/file:/...?... . Split before
-                # decoding so escaped '?'/'#' stay filename bytes. Avoid urlsplit, which
-                # silently strips tabs/newlines that SQLite treats as filename characters.
-                candidate = candidate[5:].split("?", 1)[0].split("#", 1)[0]
-                if candidate.startswith("//"):
-                    authority, _, candidate = candidate[2:].partition("/")
-                    if authority not in ("", "localhost"):
-                        self.refuse(database)  # No unverified remote/UNC authority in tests.
-                    candidate = "/" + candidate
-                candidate = os.fsdecode(unquote_to_bytes(candidate))
-                if "\x00" in candidate:
-                    self.refuse(database)  # SQLite truncates here; realpath cannot check a NUL.
-                if (os.name == "nt" and len(candidate) > 2 and candidate[0] == "/"
-                        and candidate[1].isascii() and candidate[1].isalpha() and candidate[2] == ":"):
-                    candidate = candidate[1:]  # SQLite's Windows VFS strips this after decoding.
-            self.check(candidate)
-            return original_connect(*args, **kwargs)
-
-        monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+        wrap(sqlite3, "connect", (("database", None),))
 
         original_open, original_close = os.open, os.close
 

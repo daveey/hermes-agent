@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape
 from datetime import UTC
 
 from hermes_cli import gateway_service_owner
+from hermes_cli.gateway_launcher_viability import definition_launcher_failure
 
 from agent.deadline import poll_until
 
@@ -224,60 +225,7 @@ def _gateway_run_command() -> list[str]:
                            python=_gw().get_python_path())
 
 
-# [daveey] Inline source of the signed-bundle launchd wrapper (see ``launchd_program_arguments``). The wrapper is
-# the launchd job's main pid, so it must not end before the gateway: it catches SIGTERM/SIGHUP/SIGUSR1/SIGUSR2,
-# forwards each to its child (the ``sh -c exec`` launcher chain) and keeps waiting, then exits with the child's
-# status. With the default disposition it died at launchd's first SIGTERM while the gateway was still draining,
-# launchd counted the job as ended and started new gateways into a host the old one still owned
-# (start_refused owner_alive=true, defect gateway-cc28b19bca). A signal that lands before the child exists is
-# queued and delivered right after the spawn. Signal deaths map to 128+N like the JXA wrapper. One line on
-# purpose: gateway.status matches SIGNED_LAUNCHD_WRAPPER_MARKER on the wrapper's ps line.
-_SIGNED_WRAPPER_SOURCE = (
-    "import signal, subprocess, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); kid = []; pend = []; "
-    "fwd = lambda n, _f: kid[0].send_signal(n) if kid else pend.append(n); "
-    "[signal.signal(s, fwd) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2)]; "  # windows-footgun: ok — inline source run only by the macOS launchd job
-    "kid.append(subprocess.Popen(['/bin/sh', '-c', sys.argv[1]])); "
-    "[kid[0].send_signal(n) for n in pend]; rc = kid[0].wait(); "
-    "sys.exit(128 - rc if rc < 0 else rc)"
-)
-
-
-# [daveey] Stable core-update launcher that hermes-sync installs outside the mutable checkout (state repo
-# ``hermes-gateway-launcher``, docs/core-update-safety.md). Same name gateway.status skips.
-GATEWAY_LAUNCHER_NAME = "hermes-gateway-launcher"
-
-
-def gateway_launcher_path(hermes_home: str) -> Path:
-    """``<installation root>/bin/hermes-gateway-launcher``: a profile home maps to its root."""
-    home = Path(hermes_home)
-    root = home.parent.parent if home.parent.name == "profiles" else home
-    return root / "bin" / GATEWAY_LAUNCHER_NAME
-
-
-def gateway_launcher_prefix(hermes_home: str) -> list[str]:
-    """[daveey] ``[launcher, --home, <home>, --]`` when the core-update launcher is installed, else ``[]``.
-
-    It goes around ``stderr_timestamp``, inside the job's ``/bin/sh -c exec …`` string, never around the
-    signed-bundle or osascript wrapper: those forward no SIGUSR1 (the launcher's drain request) and spawn
-    ``sh`` without the launcher's ``exec.lock`` fd, so wrapping them would let the updater take LOCK_EX while
-    the gateway still runs. ``stderr_timestamp`` forwards SIGUSR1 to the gateway and exits with its status.
-    Emitting it here keeps ``refresh_launchd_plist_if_needed`` from reverting the bootstrap.
-    """
-    launcher = gateway_launcher_path(hermes_home)
-    if not (launcher.is_file() and os.access(launcher, os.X_OK)):
-        return []
-    return [str(launcher), "--home", hermes_home, "--"]
-
-
-def launchd_responsible_python() -> Path | None:
-    """[daveey] The Developer-ID-signed Hermes Python.app executable to own the launchd job, if installed."""
-    from hermes_cli._launchers import signed_python_app
-    return signed_python_app(Path(_gw().get_python_path()))
-
-
-def launchd_program_arguments(
-    command: list[str], stdout_log: Path, stderr_log: Path, *, responsible: Path | None = None,
-) -> list[str]:
+def launchd_program_arguments(command: list[str], stdout_log: Path, stderr_log: Path) -> list[str]:
     """launchd ``ProgramArguments`` that run ``command`` with a Local Network identity macOS accepts (#71206).
 
     macOS Local Network Privacy attributes a socket to the process launchd spawned for the job. A bare
@@ -297,19 +245,8 @@ def launchd_program_arguments(
     bootout`` / ``kickstart -k`` still deliver SIGTERM to it. stdout/stderr are appended inside the shell
     command because ``system()`` otherwise inherits osascript's plist log handles. The encoded wait status
     is translated back to a process exit code so KeepAlive's ``SuccessfulExit`` semantics are preserved.
-
-    [daveey] ``responsible``: a Developer-ID-signed app executable (Hermes Python.app) to own the job instead
-    of osascript. macOS attributes every child's Accessibility/Automation request to the job's responsible
-    process, so under osascript a terminal-tool ``osascript -e 'tell application "System Events"…'`` prompts
-    for "osascript", a grant that also covers every unrelated script on the Mac. A signed bundle with
-    ``NSLocalNetworkUsageDescription`` keeps LAN access (verified live on macOS 26.6), and its grants survive
-    rebuilds because TCC keys them by bundle id + team. It waits for ``/bin/sh -c exec …`` like JXA's
-    ``system()``, but unlike osascript it forwards launchd's stop signals to the gateway and lives until the
-    gateway exits, so launchd never counts the job as ended while the gateway still drains.
     """
     shell = f"exec {shlex.join(command)} >> {shlex.quote(str(stdout_log))} 2>> {shlex.quote(str(stderr_log))}"
-    if responsible is not None:
-        return [str(responsible), "-I", "-c", _SIGNED_WRAPPER_SOURCE, shell]
     javascript = (
         'ObjC.import("stdlib"); '
         f"const status=$.system({json.dumps(shell)}); "
@@ -358,23 +295,20 @@ def _spawn_detached_gateway() -> bool:
     gateway.log, stderr is timestamped into gateway.error.log, and the PID is tracked via the gateway.pid
     file that `run_gateway` writes, so stop/status/restart keep working.
     """
-    from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
+    from hermes_cli._subprocess_compat import popen_detached
     from hermes_constants import get_hermes_home
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import gateway_child_env
     log_dir = _gw().get_hermes_home() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    child_env = served_profile_child_env(
-        target_home=get_hermes_home(), inherit_credentials=True,
-    )
+    child_env = gateway_child_env(get_hermes_home())
     child_env.pop("_HERMES_GATEWAY", None)
     try:
         with open(log_dir / "gateway.log", "ab") as out:
-            subprocess.Popen(
+            # detached-spawn: ok — foreground-less gateway launch, a service meant to outlive the CLI
+            popen_detached(
                 _timestamped_stderr_gateway_command(log_dir / "gateway.error.log"),
                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
                 env=child_env,
-                # detached-spawn: ok — foreground-less gateway launch, a service meant to outlive the CLI
-                **windows_detach_popen_kwargs(),
             )
     except OSError:
         return False
@@ -454,17 +388,14 @@ def generate_launchd_plist() -> str:
 
     # ProgramArguments (incl. --profile); the stderr wrapper keeps launchd restart semantics while timestamping
     # stderr; the osascript wrapper gives the job a Local Network identity (see launchd_program_arguments).
-    # [daveey] With Hermes Python.app installed, the signed bundle owns the job instead (TCC attribution).
-    # [daveey] HERMES_LAUNCHD_LABEL in EnvironmentVariables reaches every process of the job. launchd stamps
-    # XPC_SERVICE_NAME=<label> only on the job's main process (the signed wrapper / osascript); everything
-    # below it, the launcher, stderr_timestamp and the gateway, reads XPC_SERVICE_NAME=0, so stderr_timestamp's
-    # re-export found nothing, the gateway never read the live ExitTimeOut, drained past launchd's 60 s and
-    # launchd restarted into it (start_refused owner_alive=true, defect gateway-cc28b19bca).
     stdout_log, stderr_log = log_dir / "gateway.log", log_dir / "gateway.error.log"
     command = _timestamped_stderr_gateway_command(stderr_log, external_supervisor=True)
-    command = [*gateway_launcher_prefix(hermes_home), *command]
-    prog_args = launchd_program_arguments(command, stdout_log, stderr_log, responsible=launchd_responsible_python())
-    prog_args_xml = "\n        ".join(f"<string>{escape(part)}</string>" for part in prog_args)
+    prog_args_xml = "\n        ".join(
+        f"<string>{escape(part)}</string>" for part in launchd_program_arguments(command, stdout_log, stderr_log)
+    )
+
+    from hermes_cli.gateway_bundled_env import launchd_bundled_env_xml
+    bundled_env_xml = launchd_bundled_env_xml(_gw().get_launchd_plist_path())  # #85357
 
     # Persist the configured RLIMIT_NOFILE floor: launchd defaults to soft 256, and every plist
     # rewrite would otherwise strip a manual limit and reintroduce EMFILE crashes.
@@ -506,9 +437,7 @@ def generate_launchd_plist() -> str:
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
         <key>HERMES_SUPERVISED_CHILD</key>
-        <string>1</string>
-        <key>HERMES_LAUNCHD_LABEL</key>
-        <string>{escape(label)}</string>
+        <string>1</string>{bundled_env_xml}
     </dict>
 
     <key>LimitLoadToSessionType</key>
@@ -540,13 +469,6 @@ def generate_launchd_plist() -> str:
          (gateway.restart.read_launchd_exit_timeout_s). -->
     <key>ThrottleInterval</key>
     <integer>30</integer>
-
-    <!-- [daveey] The gateway is the backend the Desktop polls. An unset
-         ProcessType (Standard) runs every thread at priority 20 under load, so
-         event-loop stalls passed the Desktop's 4 s timeout; Interactive runs
-         at 31 (mirrors always_on_dashboard). -->
-    <key>ProcessType</key>
-    <string>Interactive</string>
 
     <key>ExitTimeOut</key>
     <integer>60</integer>
@@ -700,7 +622,7 @@ def _rewrite_stale_launchd_plist() -> bool:
         return False
 
     new_plist = _gw().generate_launchd_plist()
-    if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
+    if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         return False
 
     _gw()._prepare_service_launcher()
@@ -807,8 +729,8 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
 
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     new_plist = _gw().generate_launchd_plist()
-    if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
-        return
+    if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
+        sys.exit(1)
     print(f"Installing launchd service to: {plist_path}")
     _gw()._prepare_service_launcher()
     plist_path.write_text(new_plist, encoding="utf-8")
@@ -879,7 +801,7 @@ def launchd_start():
     # Self-heal if the plist is missing entirely (e.g., manual cleanup, failed upgrade)
     if not plist_path.exists():
         new_plist = _gw().generate_launchd_plist()
-        if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
+        if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
             sys.exit(1)
         print("↻ launchd plist missing; regenerating service definition")
         plist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -959,7 +881,9 @@ def _wait_for_launchd_service_pid(
     return poll_until(_fresh_pid, max(timeout, 0.5), 0.5)
 
 
-def launchd_restart():
+def launchd_restart() -> int | None:
+    """Restart the invoking profile's launchd gateway. Returns the PID left running with its restart
+    pending (live work outlived the drain wait; KeepAlive relaunches it once idle), else None."""
     gateway_service_owner.refuse_foreign_launchd_plist("restart")
     label = _gw().get_launchd_label()
     domain = _gw()._launchd_domain()
@@ -974,9 +898,10 @@ def launchd_restart():
     # bootout/bootstrap-retry path, which is bounded and reports its own
     # failure instead of stalling the update for 90s.
     refresh_ok = _gw().refresh_launchd_plist_if_needed()
-    from gateway.status import get_running_pid
+    from gateway.status import get_process_start_time, get_running_pid
     try:
         pid = get_running_pid()
+        born = get_process_start_time(pid) if pid is not None else None  # the identity signalled
         if pid is not None and _gw()._request_gateway_self_restart(pid):
             _launchd_ok("✓ Service restart requested")
             return
@@ -986,6 +911,10 @@ def launchd_restart():
             print(f"⚠ Gateway PID {pid} event loop is unresponsive — " "skipping drain and forcing a bounded stop...")
             _gw()._escalate_wedged_gateway(pid)
             pid = None
+        from hermes_cli.update_cmd_drain_report import leave_restart_pending
+        from hermes_cli.update_cmd_posix_pause import is_left_pending
+        if pid is not None and is_left_pending(pid) and leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born):
+            return pid  # the update's pause already waited it out
         if pid is not None:
             # Graceful in-band restart via SIGUSR1 (mirrors systemd); the budget covers both the idle wait
             # and the drain. A bare SIGTERM would lose the resume_pending handoff. Announce BEFORE waiting:
@@ -1001,8 +930,12 @@ def launchd_restart():
                     return
                 print("⚠ launchd did not revive the gateway after its graceful exit — forcing restart")
             else:
+                if leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born):
+                    return pid  # the budget bounds the wait, never the work: KeepAlive relaunches it once idle
                 print(f"⚠ Gateway drain timed out after {wait_budget:.0f}s — forcing launchd restart")
-        if not refresh_ok and _gw().get_launchd_plist_path().exists() and not _gw().launchd_plist_is_current():
+        # A refresh that refused an unbootable definition kept a registered job: the kickstart below runs it.
+        if (not refresh_ok and _gw().get_launchd_plist_path().exists() and not _gw().launchd_plist_is_current()
+                and definition_launcher_failure(_gw().generate_launchd_plist()) is None):
             # The refresh attempted a reload and launchd never re-registered
             # the (rewritten) job: kickstart would hang on the same wall. The
             # bootout already happened inside the refresh — bootstrap is the

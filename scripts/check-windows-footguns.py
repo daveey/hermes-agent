@@ -34,7 +34,6 @@ Suppress an intentional use (e.g. tests or platform-gated code) with:
 from __future__ import annotations
 
 import argparse
-import ast
 import os
 import re
 import subprocess
@@ -141,69 +140,6 @@ class Footgun:
     # the regex can't fully distinguish (e.g. open() where mode may contain
     # "b" for binary, or the line may have `encoding=` elsewhere).
     post_filter: Callable[..., Any] | None = None
-    # Optional (match_keyword, exempt_keyword) pair. When the line-based hit
-    # is a keyword argument ``match_keyword`` of a call (found by parsing the
-    # file), the hit is dropped if that SAME call also passes
-    # ``exempt_keyword`` as a direct keyword, on any of its lines. Lets the
-    # text=True rule see ``encoding=`` on a continuation line of a
-    # multi-line call without a suppression marker; keywords of nested or
-    # enclosing calls, string contents and ``**kwargs`` never excuse a hit.
-    call_keyword_exempt: tuple[str, str] | None = None
-
-
-# A real open() mode. The regex stops at the first comma, so
-# open(os.path.join(a, b), "rb") captures "b"'s sibling argument, not the mode.
-_FILE_MODE = re.compile(r"^[rwaxbtU+]*$")
-_BINARY_MODE_LIT = re.compile(r"""['"][rwaxutU+]*b[rwaxutU+]*['"]""")
-
-
-def _code_before_comment(line: str) -> str:
-    """Drop a trailing # comment. Quotes are tracked so a '#' inside a string stays."""
-    out: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for ch in line:
-        if quote:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in "\"'":
-            quote = ch
-            out.append(ch)
-            continue
-        if ch == "#":
-            break
-        out.append(ch)
-    return "".join(out)
-
-
-def _bare_text_open(match, line: str) -> bool:
-    """True when this open()/fdopen() match is text mode with no encoding=.
-
-    Nested calls make the regex capture an inner argument as the mode
-    (open(os.path.join(sys.prefix, "pyvenv.cfg"), "rb") captured
-    "pyvenv.cfg"). A capture that is not a file mode, plus a binary-mode
-    literal in the code, is binary — flagging it blocks CI on a correct
-    read of bytes.
-    """
-    if "encoding=" in line or "encoding =" in line or "**" in line:
-        return False
-    stripped = line.lstrip()
-    if stripped.startswith(("def ", "async def ")):
-        return False
-    mode = match.group("mode") or ""
-    if _FILE_MODE.fullmatch(mode) and "b" in mode:
-        return False
-    # Empty or non-mode capture means the regex stopped inside a nested call
-    # (open(os.path.join(a, b), "rb") leaves mode unset when b is an identifier).
-    if (not mode or not _FILE_MODE.fullmatch(mode)) and _BINARY_MODE_LIT.search(_code_before_comment(line)):
-        return False
-    return True
 
 
 FOOTGUNS: list[Footgun] = [
@@ -219,8 +155,7 @@ FOOTGUNS: list[Footgun] = [
         # explicit builtins-style open() call.  Path.open() is rare in the
         # codebase compared to open() and can be audited separately.
         pattern=re.compile(
-            # The path may itself be a call (open(os.path.join(a, b), "rb")): one paren level.
-            r"""(?:^|[\s\(,;=])(?<![.\w])open\s*\(\s*(?:[^,()]|\([^()]*\))+\s*(?:,\s*['"](?P<mode>[^'"]*)['"])?"""
+            r"""(?:^|[\s\(,;=])(?<![.\w])open\s*\(\s*[^,)]+\s*(?:,\s*['"](?P<mode>[^'"]*)['"])?"""
         ),
         message=(
             "open() without an explicit encoding= uses the platform default "
@@ -233,9 +168,20 @@ FOOTGUNS: list[Footgun] = [
             "reads: open(path, 'r', encoding='utf-8-sig')  writes: "
             "open(path, 'w', encoding='utf-8')"
         ),
-        # Filter: only flag text mode with no encoding=. Skip binary mode,
-        # including when a nested call's comma hid the real mode argument.
-        post_filter=_bare_text_open,
+        # Filter: only flag if mode is missing-or-text AND the line doesn't
+        # already pass encoding=. Skip binary mode (contains "b").
+        post_filter=lambda m, line: (
+            "b" not in (m.group("mode") or "")
+            and "encoding=" not in line
+            and "encoding =" not in line
+            # Skip `def open(` and `async def open(` (method definitions)
+            and not line.lstrip().startswith("def ")
+            and not line.lstrip().startswith("async def ")
+            # Skip open(path, **kwargs) patterns — encoding may be in the dict.
+            # Too expensive to trace; require the author to set encoding in
+            # the dict and trust them (or they can add a # windows-footgun: ok).
+            and "**" not in line
+        ),
     ),
     Footgun(
         name="os.fdopen() without encoding= on text mode",
@@ -257,7 +203,12 @@ FOOTGUNS: list[Footgun] = [
             "reads: os.fdopen(fd, 'r', encoding='utf-8-sig')  writes: "
             "os.fdopen(fd, 'w', encoding='utf-8')  binary: mode 'rb'/'wb'"
         ),
-        post_filter=_bare_text_open,
+        post_filter=lambda m, line: (
+            "b" not in (m.group("mode") or "")
+            and "encoding=" not in line
+            and "encoding =" not in line
+            and "**" not in line
+        ),
     ),
     Footgun(
         name="os.kill(pid, 0)",
@@ -456,9 +407,6 @@ FOOTGUNS: list[Footgun] = [
             # rule focused on the actual footgun.
             and _is_likely_subprocess_call(line)
         ),
-        # encoding= on a continuation line of the same call is not a
-        # footgun (it used to need a `# windows-footgun: ok` marker).
-        call_keyword_exempt=("text", "encoding"),
     ),
     Footgun(
         name="bare Path.read_text()/write_text() without encoding=",
@@ -546,7 +494,7 @@ FOOTGUNS: list[Footgun] = [
     Footgun(
         name="module-level import of a POSIX-only stdlib module",
         # Only unindented imports: a top-level `import fcntl` fails at import time on Windows and takes
-        # every importer down with it (tools.bot_desktop.lease took computer_use down on native
+        # every importer down with it (bots.desktop.lease took computer_use down on native
         # Windows). Indented imports inside a function or a try/except ImportError are the fix shape.
         pattern=re.compile(
             r"^(?:import\s+(?:fcntl|pwd|grp|termios|resource|pty|tty)\b"
@@ -700,39 +648,6 @@ def _call_closes_on_line(line: str, open_paren_end: int) -> bool:
     return False
 
 
-_UNPARSED = object()
-
-
-def _parse_module(text: str) -> ast.AST | None:
-    try:
-        return ast.parse(text)
-    except (SyntaxError, ValueError):
-        return None
-
-
-def _call_keyword_exempt(tree: ast.AST | None, lineno: int, pair: tuple[str, str]) -> bool:
-    """True when every call passing keyword ``pair[0]`` on line ``lineno``
-    also passes ``pair[1]`` as its own direct keyword (on any line).
-
-    Keyword attribution comes from the parsed call, so an ``encoding=`` of a
-    nested or enclosing call, inside a string, or hidden in ``**kwargs``
-    never excuses a hit. An unparseable file never exempts.
-    """
-    if tree is None:
-        return False
-    match_kw, exempt_kw = pair
-    found = False
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if not any(k.arg == match_kw and k.value.lineno == lineno for k in node.keywords):
-            continue
-        found = True
-        if not any(k.arg == exempt_kw for k in node.keywords):
-            return False
-    return found
-
-
 def _looks_like_string_literal(line: str, match: re.Match) -> bool:
     """Heuristic: is the ``text=True`` match inside a string literal?
 
@@ -848,7 +763,6 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
     # triple-quote we see; we don't try to handle nested or f-string cases.
     in_triple: str | None = None  # None, "'''", or '"""'
 
-    tree: Any = _UNPARSED
     for i, line in enumerate(text.splitlines(), start=1):
         # Update triple-quote state based on this line's occurrences.
         code_for_scan = line
@@ -907,11 +821,6 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
                         continue
                 except (IndexError, AttributeError):
                     # Post-filter assumed a named group that isn't there — skip.
-                    continue
-            if fg.call_keyword_exempt is not None:
-                if tree is _UNPARSED:
-                    tree = _parse_module(text)
-                if _call_keyword_exempt(tree, i, fg.call_keyword_exempt):
                     continue
             matches.append((i, line.rstrip(), fg))
     return matches
@@ -1001,7 +910,7 @@ def main(argv: list[str]) -> int:
         # Scan main Python packages + scripts
         roots = [
             REPO_ROOT / current_path(top)
-            for top in ("hermes_cli", "gateway", "tools", "cron", "agent", "plugins", "scripts", "acp_adapter")
+            for top in ("hermes_cli", "gateway", "tools", "browser", "speech", "approval", "bots", "terminal_backends", "cron", "agent", "plugins", "scripts", "acp_adapter")
         ]
         roots = [r for r in roots if r.exists()]
     elif args.diff:

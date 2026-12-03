@@ -4,9 +4,8 @@ from contextlib import asynccontextmanager
 import json
 from unittest.mock import AsyncMock
 
-import pytest
-pytest.importorskip("acp", reason="optional 'acp' extra not installed")
 import acp
+import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 

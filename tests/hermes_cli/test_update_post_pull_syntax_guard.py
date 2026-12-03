@@ -223,10 +223,6 @@ def test_the_critical_inventory_covers_every_module_the_entry_paths_import_first
     launcher = _launchers._launcher_script("hermes", root, None)
     entry = files(launcher) | files((root / "hermes_bootstrap.py").read_text(encoding="utf-8"))
     entry |= {"hermes_bootstrap.py", *RECOVERY_CLOSURE}
-    # Activation is called before the application entry. Its receipt is a
-    # mandatory import even when no selected environment exists.
-    assert "pm/activation_receipt.py" in files((root / "pm/environments.py").read_text(encoding="utf-8"))
-    entry.add("pm/activation_receipt.py")
     assert "hermes_bootstrap.py" in entry and "hermes_cli/main.py" in entry
     declared, _ = update_cmd_commit.startup_files((root / "pyproject.toml").read_bytes(), ())
     assert entry <= set(declared), sorted(entry - set(declared))

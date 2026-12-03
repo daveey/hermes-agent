@@ -12,6 +12,8 @@ import json
 
 import pytest
 
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
 
 # ---------------------------------------------------------------------------
 # Gating
@@ -26,7 +28,7 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     from tools.registry import invalidate_check_fn_cache, registry
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     invalidate_check_fn_cache()
     schema = registry.get_definitions(set(resolve_toolset("hermes-cli")), quiet=True)
@@ -40,23 +42,6 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 # Handler happy paths
 # ---------------------------------------------------------------------------
-
-def _link_creating_chat(conn, task_id, chat):
-    """A chat can own scope without subscribing to delivery (an explicit opt-out)."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_chat_links import link_uid
-    from hermes_cli.kanban_origin import gateway_names
-    from hermes_cli.profiles import get_active_profile_name
-    from hermes_cli.kanban_db_sync import apply_sync_schema_steps
-    apply_sync_schema_steps(conn)
-    gateway, profile = gateway_names()[0] or "", get_active_profile_name()
-    with kb.write_txn(conn):
-        conn.execute(
-            "INSERT INTO task_chat_links "
-            "(uid,task_id,chat_gateway,chat_profile,chat_session,kind,released,created_at) "
-            "VALUES (?,?,?,?,?,'created',0,unixepoch())",
-            (link_uid(task_id, gateway, profile, chat, "created"), task_id, gateway, profile, chat))
-
 
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
@@ -74,11 +59,9 @@ def worker_env(monkeypatch, tmp_path):
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
-    from tests.tools.test_kanban_create_overlap import register_chat
-    chat = register_chat(home, "20261123_120000_worker_owner")
     conn = kbc.connect()
     try:
-        tid = kb.create_task(conn, title="worker-test", assignee="test-worker", session_id=chat)
+        tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
     finally:
@@ -158,21 +141,6 @@ def test_kanban_task_id_descriptions_state_the_non_worker_case():
             schema["name"], "must state what a non-worker bare call does (#91431)")
         seen.append(schema["name"])
     assert "kanban_show" in seen
-
-
-def test_kanban_block_reason_asks_for_unblock_steps():
-    """[daveey] Desktop's blocked-panel shows ``reason`` above the chat's composer as
-    the human's unblock instructions, so the schema must ask for an ask-first,
-    numbered, concrete reason instead of a one-or-two-sentence status summary."""
-    from tools import kanban_tools_schemas as kts
-
-    desc = kts.KANBAN_BLOCK_SCHEMA["parameters"]["properties"]["reason"]["description"]
-    assert "unblock instructions" in desc
-    assert "Lead with the ask" in desc
-    assert "numbered steps" in desc
-    assert "exact device, app, setting" in desc
-    assert "one or two sentences" not in desc
-    assert "above the managing chat's composer" in kts.KANBAN_BLOCK_SCHEMA["description"]
 
 
 def test_list_filters_tasks(monkeypatch, worker_env):
@@ -454,10 +422,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
 
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
-    out = kt._handle_block({"reason": "need clarification", "kind": "needs_input",
-                            "human_request": {"action": "clarify. Unblock = proceed; archive = drop it.", "why_human": "ambiguous spec",
-                                              "interaction": "reply", "scope": "worker-test",
-                                              "evidence": "spec has two readings"}})
+    out = kt._handle_block({"reason": "need clarification"})
     d = json.loads(out)
     assert d["ok"] is True
     from hermes_cli import kanban_db as kb
@@ -478,32 +443,20 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
     reason = "SCHEDULED_UNTIL=2026-09-13T00:00:00Z waiting for reconnect"
     entry = registry.get_entry("kanban_schedule")
     assert entry is not None and entry.toolset == "kanban"
-    out = json.loads(entry.handler({"reason": reason, "awaiting": {"kind": "clock", "why": "reconnect window"}}))
+    out = json.loads(entry.handler({"reason": reason}))
 
     assert out == {
         "ok": True, "task_id": worker_env, "run_id": out["run_id"],
         "status": "scheduled", "reason": reason,
-        "run_ended": True, "next": out["next"],  # agent-6ab88d2b1c: a run-ending success says so
     }
-    assert "This run is over; the card is scheduled." in out["next"]
     with kbc.connect() as conn:
         assert kb.get_task(conn, worker_env).status == "scheduled"
         run = kb.latest_run(conn, worker_env)
         assert (run.outcome, run.summary) == ("scheduled", reason)
-        event = next(event for event in kb.list_events(conn, worker_env) if event.kind == 'scheduled')
-        assert event.payload is not None
-        intent = event.payload['actionability_intent']
-        assert intent['version'] == 1
-        assert intent['execution_authority'] is False
-        assert intent['policy'] == 'scheduled-wake-grace-v1'
-        assert intent['deadline_at'] == (event.payload['wake_at'] + 600 if not intent['invalid_reason'] else None)
-        assert event.payload == {
-            "reason": reason, "wake_at": event.payload['wake_at'],
-            "awaiting": {"kind": "clock", "why": "reconnect window"},
-            "actionability_intent": intent, "actionability_parent_ids": [],
-            "actionability_parent_states": [], "actionability_run_uid": event.payload['actionability_run_uid'],
-        }
-        assert event.payload['wake_at']  # SCHEDULED_UNTIL= still sets a real wake time
+        assert any(
+            event.kind == "scheduled" and event.payload == {"reason": reason}
+            for event in kb.list_events(conn, worker_env)
+        )
 
 
 def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):
@@ -627,15 +580,15 @@ def test_schedule_exposed_to_codex_runtime_workers():
     assert "kanban_schedule" in EXPOSED_TOOLS
 
 
-def test_block_dependency_without_open_parent_is_a_timed_park(worker_env):
-    """kind=dependency with no incomplete parent must not park in todo, nor in the
-    human ``blocked`` bucket: it is a timed wait, and the tool says when it wakes."""
+def test_block_dependency_without_open_parent_is_rekinded(worker_env):
+    """kind=dependency with no incomplete parent must not park in todo; the
+    tool reports the landed kind and tells the worker why."""
     from tools import kanban_tools as kt
 
-    d = json.loads(kt._handle_block({"reason": "upstream input is missing", "kind": "dependency",
-                                     "clock_only": True, "awaiting": {"kind": "clock", "why": "upstream window"}}))
-    assert (d["ok"], d["status"], d["requested_kind"]) == (True, "scheduled", "dependency")
-    assert d["wake_at"] and "not a human block" in d["note"]
+    d = json.loads(kt._handle_block({"reason": "upstream input is missing", "kind": "dependency"}))
+    assert (d["ok"], d["status"], d["block_kind"]) == (True, "blocked", "needs_input")
+    assert d["requested_kind"] == "dependency"
+    assert "no parent is open" in d["note"]
 
 
 def test_heartbeat_extends_claim_expires(worker_env):
@@ -768,76 +721,6 @@ def test_comment_rejects_caller_supplied_author(worker_env):
         conn.close()
 
 
-@pytest.mark.parametrize("human_action_now", [None, False])
-def test_create_blocked_open_parent_requires_present_human_need(worker_env, human_action_now):
-    from tools import kanban_tools as kt
-    from hermes_cli import kanban_db_connect as kbc
-
-    args = dict(title="Approve deployment after soak", assignee="peer",
-                parents=[worker_env], initial_status="blocked")
-    if human_action_now is not None:
-        args["human_action_now"] = human_action_now
-    with kbc.connect() as conn:
-        before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
-    result = json.loads(kt._handle_create(args))
-    assert "error" in result, result
-    for guidance in ("parents", "todo", "kanban_schedule", "wake_check", "human_action_now"):
-        assert guidance in result["error"]
-    with kbc.connect() as conn:
-        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
-        assert conn.execute("SELECT count(*) FROM tasks WHERE title = ?", (args["title"],)).fetchone()[0] == 0
-    # Following the guidance uses the existing dependency gate, not an automatic
-    # conversion of the rejected human hold into runnable work.
-    args.pop("initial_status")
-    retried = json.loads(kt._handle_create(args))
-    assert retried.get("ok"), retried
-    assert retried["status"] == "todo"
-    assert retried["gated_by"] == worker_env
-
-
-def test_create_blocked_open_parent_explicit_present_human_need(worker_env):
-    from tools import kanban_tools as kt
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
-
-    result = json.loads(kt._handle_create(dict(
-        title="Grant test account now while implementation continues", assignee="peer",
-        parents=[worker_env], initial_status="blocked", human_action_now=True,
-        human_request=dict(action="grant. Unblock = proceed; archive = drop it.", why_human="needs David", interaction="reply", scope="x", evidence="y"))))
-    assert result.get("ok"), result
-    assert result["status"] == "blocked"
-    with kbc.connect() as conn:
-        task = kb.get_task(conn, result["task_id"])
-        assert task is not None and task.status == "blocked"
-        assert any(e.kind == "blocked" for e in kb.list_events(conn, result["task_id"]))
-
-
-@pytest.mark.parametrize("parent_done", [False, True])
-def test_create_immediate_block_without_open_parents_unchanged(worker_env, parent_done):
-    from tools import kanban_tools as kt
-    from hermes_cli import kanban_db_connect as kbc
-
-    parents = []
-    if parent_done:
-        with kbc.connect() as conn:
-            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (worker_env,))
-        parents = [worker_env]
-    result = json.loads(kt._handle_create(dict(
-        title="Approve release now", assignee="peer", parents=parents, initial_status="blocked",
-        human_request=dict(action="grant. Unblock = proceed; archive = drop it.", why_human="needs David", interaction="reply", scope="x", evidence="y"))))
-    assert result.get("ok"), result
-    assert result["status"] == "blocked"
-
-
-def test_create_conditional_guidance_is_in_schema():
-    from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
-
-    props = KANBAN_CREATE_SCHEMA["parameters"]["properties"]
-    description = props["initial_status"]["description"]
-    for guidance in ("parents", "kanban_schedule", "wake_check", "human_action_now"):
-        assert guidance in description
-    assert props["human_action_now"]["type"] == "boolean"
-
-
 def test_create_happy_path(worker_env):
     from tools import kanban_tools as kt
     out = kt._handle_create({
@@ -861,58 +744,10 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
-def _max_retries_of(tid):
-    from hermes_cli import kanban_db_connect as kbc
-    conn = kbc.connect()
-    try:
-        return conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
-    finally:
-        conn.close()
-
-
-def test_create_persists_max_retries(worker_env):
-    """kanban_create carries the retry breaker a worker could otherwise only get from the fenced CLI. [daveey]"""
-    from tools import kanban_tools as kt
-    d = json.loads(kt._handle_create({"title": "flaky runner card", "assignee": "peer", "max_retries": 5}))
-    assert d["ok"] is True, d
-    assert _max_retries_of(d["task_id"]) == 5
-
-
-def test_create_omitted_max_retries_is_null(worker_env):
-    from tools import kanban_tools as kt
-    d = json.loads(kt._handle_create({"title": "plain card", "assignee": "peer"}))
-    assert d["ok"] is True, d
-    assert _max_retries_of(d["task_id"]) is None
-
-
-@pytest.mark.parametrize("bad", [0, 11, -1, True, "five", 2.5])
-def test_create_refuses_out_of_range_max_retries(worker_env, bad):
-    from tools import kanban_tools as kt
-    from hermes_cli import kanban_db_connect as kbc
-    conn = kbc.connect()
-    try:
-        before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-    finally:
-        conn.close()
-    d = json.loads(kt._handle_create({"title": "bad breaker", "assignee": "peer", "max_retries": bad}))
-    assert d.get("ok") is not True and "max_retries must be an integer 1-10" in d.get("error", ""), d
-    conn = kbc.connect()
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == before  # nothing created
-    finally:
-        conn.close()
-
-
-def test_create_schema_declares_max_retries():
-    from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
-    props = KANBAN_CREATE_SCHEMA["parameters"]["properties"]
-    assert props["max_retries"]["type"] == "integer"
-
-
 @pytest.mark.parametrize("explicit", [{"workspace_kind": "scratch"}, {"project": ""}])
 @pytest.mark.parametrize("target_scoped", [False, True])
 def test_create_explicit_scratch_ignores_ambient_board_project(
-    worker_env, tmp_path, monkeypatch, explicit, target_scoped,
+    worker_env, tmp_path, explicit, target_scoped,
 ):
     """#106342: an explicit scratch / empty project wins over the project the
     session's current board (and, when scoped, the target board itself) carries.
@@ -923,16 +758,8 @@ def test_create_explicit_scratch_ignores_ambient_board_project(
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    # This registered chat is also the caller when its creator's board differs.
-    monkeypatch.setenv("HERMES_SESSION_ID", "20261123_120000_worker_owner")
     with pdb.connect_closing() as pconn:
         project_id = pdb.create_project(pconn, name="Ambient", primary_path=str(repo))
-    peer = tmp_path / ".hermes" / "profiles" / "peer"
-    peer.mkdir(parents=True)
-    (peer / "config.yaml").write_text(
-        "platform_toolsets:\n  cli: [terminal, file]\nterminal:\n  backend: local\n",
-        encoding="utf-8",
-    )
     kb.write_board_metadata("default", project_id=project_id)
     kb.create_board("target", name="Target", project_id=project_id if target_scoped else "")
 
@@ -1279,17 +1106,6 @@ def _sub_index(subs):
     return out
 
 
-@pytest.fixture
-def unsubscribed_worker_chat(worker_env):
-    """The creator's chat owns scope but has explicitly opted out of delivery."""
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
-    with kbc.connect_closing() as conn:
-        creator = kb.get_task(conn, worker_env)
-        assert creator is not None
-        _link_creating_chat(conn, worker_env, creator.session_id)
-
-
-@pytest.mark.usefixtures("unsubscribed_worker_chat")
 def test_create_subscribes_gateway_session(monkeypatch, worker_env):
     """A gateway session (platform + chat_id set) gets auto-subscribed
     to its own kanban_create result, and the response surfaces the
@@ -1323,7 +1139,6 @@ def test_create_subscribes_gateway_session(monkeypatch, worker_env):
     assert s["delivery_mode"] == "notify+wake"
 
 
-@pytest.mark.usefixtures("unsubscribed_worker_chat")
 def test_create_subscribes_tui_session_via_session_key(monkeypatch, worker_env):
     """TUI / desktop sessions don't have a platform/chat_id (single
     local channel), but the parent process exports HERMES_SESSION_KEY.
@@ -1354,7 +1169,6 @@ def test_create_subscribes_tui_session_via_session_key(monkeypatch, worker_env):
     assert subs[0]["delivery_mode"] == "notify"
 
 
-@pytest.mark.usefixtures("unsubscribed_worker_chat")
 def test_create_does_not_subscribe_in_cli_session(monkeypatch, worker_env):
     """CLI / cron / test sessions have no persistent delivery channel.
     _maybe_auto_subscribe returns False and no row is written."""
@@ -1375,24 +1189,22 @@ def test_create_does_not_subscribe_in_cli_session(monkeypatch, worker_env):
     assert _list_subs_for_task(d["task_id"]) == []
 
 
-@pytest.mark.usefixtures("unsubscribed_worker_chat")
 def test_create_tui_subscription_binds_to_live_session_after_compaction_fork(monkeypatch, worker_env, tmp_path):
     """#110068: the inherited HERMES_SESSION_KEY can name a session already superseded
     by a compaction fork. Auto-subscribe must bind to the live continuation tip resolved
     from the session store, not the stale key the process was launched with."""
-    import hermes_state
-    from hermes_state import SessionDB
+    from hermes_constants import get_hermes_home
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tools import kanban_tools as kt
 
     stale, live = "20260912_231110_stale", "20260913_000649_live"
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(stale, source="tui")
-    db.append_message(stale, role="user", content="pre-fork turn")
-    db.end_session(stale, "compression")
-    db.create_session(live, source="tui", parent_session_id=stale)
-    db.append_message(live, role="assistant", content="post-fork turn")
+    db = storage_handle(get_hermes_home())
+    seed_session(db, stale, "tui")
+    seed_messages(db, stale, {"role": "user", "content": "pre-fork turn"})
+    db.sessions.end(stale, "compression")
+    seed_session(db, live, "tui", parent_session_id=stale)
+    seed_messages(db, live, {"role": "assistant", "content": "post-fork turn"})
 
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
     monkeypatch.delenv("HERMES_SESSION_PLATFORM", raising=False)
     monkeypatch.delenv("HERMES_SESSION_CHAT_ID", raising=False)
     monkeypatch.setenv("HERMES_SESSION_KEY", stale)
@@ -1417,18 +1229,18 @@ def test_live_tui_session_key_uses_profile_store(monkeypatch, tmp_path):
     """A named-profile session's lineage lives in profiles/<x>/state.db, not the default
     store: resolution must open THAT store."""
     from hermes_cli import profiles as profiles_mod
-    from hermes_state import SessionDB
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tools import kanban_tools as kt
 
     stale, live = "stale-teamx", "live-teamx"
     store = tmp_path / "profiles" / "teamx"
     store.mkdir(parents=True)
-    db = SessionDB(store / "state.db")
-    db.create_session(stale, source="tui")
-    db.append_message(stale, role="user", content="pre-fork turn")
-    db.end_session(stale, "compression")
-    db.create_session(live, source="tui", parent_session_id=stale)
-    db.append_message(live, role="user", content="post-fork turn")
+    db = storage_handle(store)
+    seed_session(db, stale, "tui")
+    seed_messages(db, stale, {"role": "user", "content": "pre-fork turn"})
+    db.sessions.end(stale, "compression")
+    seed_session(db, live, "tui", parent_session_id=stale)
+    seed_messages(db, live, {"role": "user", "content": "post-fork turn"})
 
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: name == "teamx")
     monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda name: str(store))
@@ -1438,13 +1250,13 @@ def test_live_tui_session_key_uses_profile_store(monkeypatch, tmp_path):
 def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     """Store unavailability must degrade to current behaviour (subscribe to the inherited
     key), never fail the kanban_create call."""
-    import hermes_state_registry as registry
+    import persistence_assembly
     from tools import kanban_tools as kt
 
-    def _boom(db_path=None):
+    def _boom(*args, **kwargs):
         raise RuntimeError("store unavailable")
 
-    monkeypatch.setattr(registry, "acquire", _boom)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", _boom)
     assert kt._live_tui_session_key("stale-key", "default") == "stale-key"
     assert kt._live_tui_session_key("stale-key", None) == "stale-key"
     # An unresolvable profile also falls through to the default store path.
@@ -1469,18 +1281,6 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-1")
-
-    # The alternate home has its own registered owning chat and creator. A
-    # delivery opt-out is not an ownership opt-out.
-    from tests.tools.test_kanban_create_overlap import register_chat
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
-    chat = register_chat(home)
-    kb.init_db()
-    with kbc.connect_closing() as conn:
-        creator = kb.create_task(conn, title="unsubscribed creator", session_id=chat)
-        _link_creating_chat(conn, creator, chat)
-        kb.claim_task(conn, creator)
-    monkeypatch.setenv("HERMES_KANBAN_TASK", creator)
 
     from tools import kanban_tools as kt
     out = kt._handle_create({
@@ -1534,7 +1334,7 @@ def test_attach_url_rejects_non_http_scheme(worker_env):
 
 
 # ---------------------------------------------------------------------------
-# kanban_attach_url — SSRF guard (tools/url_safety.is_safe_url per hop)
+# kanban_attach_url — SSRF guard (utils/url_safety.is_safe_url per hop)
 # ---------------------------------------------------------------------------
 
 
@@ -1545,7 +1345,7 @@ def default_url_guard(monkeypatch):
     Clears HERMES_ALLOW_PRIVATE_URLS and resets url_safety's process-lifetime
     cache on both sides so a prior test's opt-in can't leak in.
     """
-    from tools import url_safety
+    from utils import url_safety
 
     monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
     url_safety._reset_allow_private_cache()
@@ -1596,7 +1396,7 @@ def _fake_public_dns(monkeypatch, mapping):
             ip = host
         return [(real_af, real_sock, 6, "", (ip, 0))]
 
-    from tools import url_safety
+    from utils import url_safety
     monkeypatch.setattr(url_safety.socket, "getaddrinfo", fake_getaddrinfo)
 
 
@@ -1666,6 +1466,61 @@ def test_attach_url_happy_path_public_host(worker_env, default_url_guard, monkey
         conn.close()
 
 
+@pytest.mark.parametrize("case", ["same-dir", "other-dir", "other-dir-same-profile", "omitted"])
+def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspace(
+        monkeypatch, tmp_path, case):
+    """The filing profile's projects.db never held the parent's project (the board is shared,
+    projects are per-profile). A ``dir`` child in the parent's own directory and an omitted
+    workspace keep the project; a child pointed at another directory never acquires it, even
+    when the filing profile could resolve the project itself."""
+    from pathlib import Path as _Path
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import projects_db as pdb
+    from tools import kanban_tools as kt
+
+    repo, other = tmp_path / "governed-repo", tmp_path / "unrelated-repo"
+    repo.mkdir()
+    other.mkdir()
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    for name in ("home-owner", "home-filer"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-owner"))
+    with pdb.connect_closing() as pconn:
+        project_id = pdb.create_project(pconn, name="Governed Repo", primary_path=str(repo))
+    parent_ws = {"workspace_kind": "worktree"} if case == "omitted" else {
+        "workspace_kind": "dir", "workspace_path": str(repo)}
+    with kbc.connect_closing() as conn:
+        parent_id = kb.create_task(conn, title="steward card", assignee="default",
+                                   project_id=project_id, **parent_ws)
+    if case != "other-dir-same-profile":  # there the filer's own store does hold the project
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-filer"))
+    monkeypatch.setenv("HERMES_PROFILE", "builder")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", parent_id)
+
+    child_ws = {"same-dir": {"workspace_kind": "dir", "workspace_path": str(repo)},
+                "omitted": {}}.get(case, {"workspace_kind": "dir", "workspace_path": str(other)})
+    payload = json.loads(kt._handle_create(
+        {"title": "builder child", "assignee": "default", "parents": [parent_id], **child_ws}))
+    assert payload.get("ok") is True, payload
+    with kbc.connect_closing() as conn:
+        child = kb.get_task(conn, payload["task_id"])
+
+    expected = {
+        "same-dir": (project_id, "dir", str(repo), None),
+        "other-dir": (None, "dir", str(other), None),
+        "other-dir-same-profile": (None, "dir", str(other), None),
+        "omitted": (project_id, "worktree", str(repo / ".worktrees" / child.id), child.branch_name),
+    }[case]
+    assert (child.project_id, child.workspace_kind, child.workspace_path, child.branch_name) == expected
+    if case == "omitted":
+        assert child.branch_name and child.id in child.branch_name
+    else:
+        assert not (repo / ".worktrees").exists()
+
+
 class TestDefaultTaskId:
     def test_numeric_task_id_is_coerced(self, monkeypatch):
         from tools import kanban_tools as kt
@@ -1684,235 +1539,3 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
-
-
-def _orchestrator_tui(monkeypatch, tmp_path, *, touch_gate: bool):
-    """Chat-session caller (no dispatcher task) with a TUI session key."""
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
-    for k in ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_ID"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("HERMES_SESSION_KEY", "tui-shepherd")
-    (tmp_path / ".hermes" / "config.yaml").write_text(
-        f"kanban:\n  auto_subscribe_on_touch: {'true' if touch_gate else 'false'}\n")
-    from tools import kanban_tools as kt
-    monkeypatch.setattr(kt, "_live_tui_session_key", lambda key, profile: key)
-
-
-def test_comment_on_existing_card_subscribes_shepherding_session(monkeypatch, worker_env, tmp_path):
-    """[daveey] A session told to "make sure t_x finishes" comments on a card it did not
-    create; it must be subscribed so it wakes on completion and its row stays busy."""
-    from tools import kanban_tools as kt
-    _orchestrator_tui(monkeypatch, tmp_path, touch_gate=True)
-
-    d = json.loads(kt._handle_comment({"task_id": worker_env, "body": "watching this"}))
-
-    assert d["ok"] is True and d.get("subscribed") is True, d
-    subs = _list_subs_for_task(worker_env)
-    assert [(s["platform"], s["chat_id"]) for s in subs] == [("tui", "tui-shepherd")]
-    # Stamped as a touch: it gets completion pings but never keeps the row busy/red. [daveey]
-    assert subs[0]["delivery_metadata"]["reason"] == "touch"
-    # Commenting again does not duplicate the subscription.
-    kt._handle_comment({"task_id": worker_env, "body": "still watching"})
-    assert len(_list_subs_for_task(worker_env)) == 1
-
-
-def test_comment_does_not_subscribe_when_touch_gate_off(monkeypatch, worker_env, tmp_path):
-    from tools import kanban_tools as kt
-    _orchestrator_tui(monkeypatch, tmp_path, touch_gate=False)
-
-    d = json.loads(kt._handle_comment({"task_id": worker_env, "body": "fyi"}))
-
-    assert d["ok"] is True and "subscribed" not in d
-    assert _list_subs_for_task(worker_env) == []
-
-
-def test_worker_comment_never_subscribes(monkeypatch, worker_env, tmp_path):
-    """Dispatcher workers (HERMES_KANBAN_TASK set) comment as a handoff channel; no sub."""
-    from tools import kanban_tools as kt
-    _orchestrator_tui(monkeypatch, tmp_path, touch_gate=True)
-    monkeypatch.setenv("HERMES_KANBAN_TASK", worker_env)
-
-    d = json.loads(kt._handle_comment({"task_id": worker_env, "body": "progress"}))
-
-    assert d["ok"] is True and "subscribed" not in d
-    assert _list_subs_for_task(worker_env) == []
-
-
-# ---------------------------------------------------------------------------
-# Agent-owned block policy (kanban_block_policy)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("kind", [None, "capability", "transient"])
-def test_block_agent_owned_is_rejected_with_typed_error(worker_env, kind):
-    from tools import kanban_tools as kt
-    args = {"reason": "no video tool"}
-    if kind:
-        args["kind"] = kind
-    d = json.loads(kt._handle_block(args))
-    assert "error" in d and "agent_owned_block" in json.dumps(d)
-    assert "human_request" in json.dumps(d) and "wake_check" in json.dumps(d)
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    conn = kbc.connect()
-    try:
-        assert kb.get_task(conn, worker_env).status == "running"
-    finally:
-        conn.close()
-
-
-def test_block_agent_owned_allowed_with_wake_check_routes_scheduled(worker_env):
-    from tools import kanban_tools as kt
-    from hermes_cli import kanban_db_connect as kbc
-    # A probe with no producer is refused with the reason (it was silently dropped before).
-    refused = json.loads(kt._handle_block({
-        "reason": "waiting on disk", "kind": "transient",
-        "wake_check": "test -f /tmp/never", "check_every": 600}))
-    assert "opaque_probe_wait" in refused.get("error", ""), refused
-    d = json.loads(kt._handle_block({
-        "reason": "waiting on disk", "kind": "transient",
-        "wake_check": "test -f /tmp/never", "check_every": 600,
-        "awaiting": {"kind": "external", "ref": "disk vendor ticket 42", "why": "vendor is resizing the volume"}}))
-    assert d.get("ok") is True, d
-    assert d.get("status") == "scheduled"
-    with kbc.connect_closing() as conn:
-        row = conn.execute("SELECT cmd FROM task_wake_checks WHERE task_id = ?", (worker_env,)).fetchone()
-    assert row is not None and row["cmd"] == "test -f /tmp/never"
-
-
-def test_block_capability_with_human_request_allowed():
-    from hermes_cli.kanban_block_policy import block_policy_error
-    assert block_policy_error("capability", human_request={"action": "x"}) is None
-    assert block_policy_error("needs_input", human_request={"action": "x"}) is None
-    assert block_policy_error("assignment") is None
-    assert block_policy_error("capability", clock_only=True) is None
-    assert block_policy_error("transient", blocker_id="gh-billing") is None
-    assert block_policy_error("transient", reason="SCHEDULED_UNTIL=2026-10-27T00:00:00Z") is None
-    assert block_policy_error("capability") is not None
-
-
-def test_create_blocked_without_human_request_rejected(worker_env):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    conn = kbc.connect()
-    try:
-        with pytest.raises(ValueError, match="agent_owned_block"):
-            kb.create_task(conn, title="For you: pick one", initial_status="blocked")
-        ok = kb.create_task(conn, title="Choose a thing", initial_status="blocked",
-                            human_request={"action": "pick", "why_human": "taste",
-                                           "interaction": "reply", "scope": "x", "evidence": "y"})
-        assert ok
-    finally:
-        conn.close()
-
-
-def test_sweep_escalates_old_agent_owned_block_once(worker_env):
-    import time
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli.kanban_block_policy import sweep_agent_owned_blocks
-    conn = kbc.connect()
-    try:
-        tid = worker_env
-        conn.execute("UPDATE tasks SET status='blocked', block_kind='capability', "
-                     "human_request=NULL, current_run_id=NULL WHERE id=?", (tid,))
-        conn.commit()
-        assert sweep_agent_owned_blocks(conn) == []  # not old enough
-        later = int(time.time()) + 3 * 3600
-        assert sweep_agent_owned_blocks(conn, now=later) == [tid]
-        assert kb.get_task(conn, tid).status == "triage"
-        conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (tid,))
-        conn.commit()
-        assert sweep_agent_owned_blocks(conn, now=later) == []  # only one respawn per block
-    finally:
-        conn.close()
-
-
-# ---------------------------------------------------------------------------
-# kanban_unlink
-# ---------------------------------------------------------------------------
-
-def test_worker_links_then_unlinks_while_live_and_completes(worker_env):
-    """link own card under a parent -> unlink (run still live) -> complete own card.
-
-    Unlinking AFTER kanban_block(kind='dependency') is refused (run_already_ended): that is how a parked
-    worker undid its own park in agent-6ab88d2b1c (tests/tools/test_kanban_post_run_calls.py)."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from tools import kanban_tools as kt
-
-    with kbc.connect() as conn:
-        parent = kb.create_task(conn, title="upstream")
-    assert json.loads(kt._handle_link({"parent_id": parent, "child_id": worker_env}))["ok"] is True
-    out = json.loads(kt._handle_unlink({"parent_id": parent, "child_id": worker_env}))
-    assert out["ok"] is True and out["unlinked"] is True
-    with kbc.connect() as conn:
-        assert kb.parent_ids(conn, worker_env) == []
-        assert kb.get_task(conn, worker_env).status == "running"
-
-    done = json.loads(kt._handle_complete({"summary": "no longer needs the parent"}))
-    assert "error" not in done, done
-    with kbc.connect() as conn:
-        assert kb.get_task(conn, worker_env).status == "done"
-
-
-def test_unlink_rejects_foreign_edge_and_missing_link(worker_env):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from tools import kanban_tools as kt
-
-    with kbc.connect() as conn:
-        a = kb.create_task(conn, title="a")
-        b = kb.create_task(conn, title="b")
-        kb.link_tasks(conn, a, b)
-    foreign = json.loads(kt._handle_unlink({"parent_id": a, "child_id": b}))
-    assert "only unlink edges of its own card" in foreign["error"]
-    with kbc.connect() as conn:
-        assert kb.parent_ids(conn, b) == [a]
-    missing = json.loads(kt._handle_unlink({"parent_id": a, "child_id": worker_env}))
-    assert "no such link" in missing["error"]
-    assert "required" in json.loads(kt._handle_unlink({"parent_id": a}))["error"]
-
-
-def test_unlink_orchestrator_may_unlink_any_edge(worker_env, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from tools import kanban_tools as kt
-
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    with kbc.connect() as conn:
-        a = kb.create_task(conn, title="a")
-        b = kb.create_task(conn, title="b")
-        kb.link_tasks(conn, a, b)
-    assert json.loads(kt._handle_unlink({"parent_id": a, "child_id": b}))["ok"] is True
-    with kbc.connect() as conn:
-        assert kb.parent_ids(conn, b) == []
-
-
-def test_unlink_tool_registered_for_workers():
-    from tools import kanban_tools as kt
-    assert any(t[0] == "kanban_unlink" for t in kt._TOOLS)
-    assert "kanban_unlink" not in kt._ORCHESTRATOR_TOOLS
-
-
-def test_old_run_cannot_complete_once_the_card_was_reclaimed(worker_env, monkeypatch):
-    """The late-completion path ends at the next claim: a stale run must not close the new run's card."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from tools import kanban_tools as kt
-
-    with kbc.connect() as conn:
-        parent = kb.create_task(conn, title="upstream")
-    kt._handle_link({"parent_id": parent, "child_id": worker_env})
-    assert json.loads(kt._handle_block({"reason": "waiting", "kind": "dependency"}))["ok"] is True
-    # The parked worker may no longer unlink (run_already_ended); an orchestrator does it.
-    with monkeypatch.context() as orch:
-        orch.delenv("HERMES_KANBAN_TASK")
-        orch.delenv("HERMES_KANBAN_RUN_ID")
-        assert json.loads(kt._handle_unlink({"parent_id": parent, "child_id": worker_env}))["ok"] is True
-    with kbc.connect() as conn:
-        assert kb.claim_task(conn, worker_env) is not None  # dispatcher respawns the card
-    out = json.loads(kt._handle_complete({"summary": "late"}))
-    assert out.get("rejection") == "stale_run"
-    with kbc.connect() as conn:
-        assert kb.get_task(conn, worker_env).status == "running"

@@ -54,22 +54,7 @@ def config_leaves() -> list[str]:
                 out.append(".".join(p))
 
     walk(DEFAULT_CONFIG, ())
-    out += open_section_keys()
-    return sorted(set(out))
-
-
-# Sections whose default is an empty dict, so walking DEFAULT_CONFIG finds no leaves: their keys are the
-# ones each reader module takes from its section config (``self.raw.get("key")``). [daveey]
-# section -> modules that read its keys: ``self.raw.get("k")`` (kanban_placement._Cfg) or ``cfg.get("k")`` in a
-# module handed the section dict (the claim screen's ``portable_wake_probes`` shipped undocumented when only
-# kanban_placement.py was scanned).
-OPEN_SECTIONS = {"kanban.placement": ("hermes_cli/kanban_placement.py", "hermes_cli/kanban_hub_admission_claim.py")}
-_RAW_GET = re.compile(r"""\b(?:self\.raw|cfg)\.get\(\s*["']([A-Za-z_]\w*)["']""")
-
-
-def open_section_keys() -> list[str]:
-    return sorted({f"{section}.{key}" for section, readers in OPEN_SECTIONS.items() for rel in readers
-                   for key in _RAW_GET.findall((ROOT / rel).read_text(encoding="utf-8-sig"))})
+    return sorted(out)
 
 
 def slash_commands() -> list[str]:

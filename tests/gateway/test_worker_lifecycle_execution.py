@@ -16,7 +16,7 @@ import pytest
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
 from tests.gateway.test_worker_agent_execution import Model
 from tests.waiting import async_wait_until
-from tests.child_log import ChildLog
+from tests.fixtures.child_env import hermes_child_env
 
 
 @pytest.mark.platforms("linux")
@@ -33,7 +33,7 @@ def test_worker_lifecycle_then_owner_successor_refuses_late_mutations(tmp_path):
     (home / 'config.yaml').write_text(json.dumps({'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'worker-model', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
 
@@ -67,7 +67,7 @@ def test_worker_lifecycle_then_owner_successor_refuses_late_mutations(tmp_path):
         with daemon(root, home, env, barrier=False) as (_, desc):
             sid, foreign = asyncio.run(create(desc))
             ready, receipt = tmp_path / 'ready.json', tmp_path / 'receipt.json'
-            with ChildLog(tmp_path / 'worker.log') as log:
+            with (tmp_path / 'worker.log').open('w+') as log:
                 proc = subprocess.Popen([sys.executable, str(root / 'tests/gateway/fixtures/lifecycle_persistence_worker.py')],
                     cwd=root, env=env, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)
                 try:
@@ -77,7 +77,8 @@ def test_worker_lifecycle_then_owner_successor_refuses_late_mutations(tmp_path):
                     deadline = time.monotonic() + 60
                     while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                         time.sleep(.05)
-                    assert ready.exists(), log.text()
+                    log.seek(0)
+                    assert ready.exists(), log.read()
                     before = rows(sid)
                     assert before['end_reason'] == 'agent_close' and before['title'] == 'worker-title'
                     asyncio.run(successor(desc, sid))
@@ -86,7 +87,8 @@ def test_worker_lifecycle_then_owner_successor_refuses_late_mutations(tmp_path):
                     proc.stdin.write('successor-settled\n')
                     proc.stdin.flush()
                     proc.wait(timeout=30)
-                    assert proc.returncode == 0, log.text()
+                    log.seek(0)
+                    assert proc.returncode == 0, log.read()
                     proof = json.loads(receipt.read_text())
                     assert proof['opens'] == [] and proof['fds'] == [], proof
                     assert set(proof['foreign'].values()) == {'permission_denied'}, proof

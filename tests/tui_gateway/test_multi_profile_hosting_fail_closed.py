@@ -11,6 +11,7 @@ only HERMES_HOME. And the launch-profile asymmetry: a default-member hosted-room
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from pathlib import Path
@@ -138,49 +139,6 @@ def test_rpc_scope_reaches_llm_oneshot_and_model_options(two_homes, monkeypatch)
     r = server._methods["model.options"]("r2", {"profile": "b"})
     assert r["result"] == {"providers": []}
     assert seen["options"] == (b, B_VAL, None)
-
-
-@pytest.mark.usefixtures("two_homes")
-def test_session_title_suggest_runs_under_the_requested_profiles_scope(monkeypatch):
-    """⌘⇧E rename pre-fill: the aux call must see the requested profile's secrets. Unscoped on a
-    multiplexed gateway, its credential read raised UnscopedSecretError, suggest_short_name swallowed
-    it and the dialog silently got ``title: null``."""
-    import contextlib
-
-    from agent.secret_scope import UnscopedSecretError, get_secret, is_multiplex_active
-
-    seen = []
-
-    class _DB:
-        def resolve_session_id(self, target):
-            return target
-
-        def get_messages(self, key):
-            return [{"role": "user", "content": "rename me"}]
-
-    @contextlib.contextmanager
-    def fake_profile_db(params=None, *, writer=False):
-        yield _DB()
-
-    def fake_suggest(messages, **kwargs):
-        try:
-            seen.append((get_secret("A_ONLY_TOKEN"), get_secret("B_ONLY_TOKEN")))
-        except UnscopedSecretError:
-            seen.append("unscoped")
-            return None
-        return "renamed chat"
-
-    monkeypatch.setattr(server, "_profile_db", fake_profile_db)
-    monkeypatch.setattr("agent.title_generator.suggest_short_name", fake_suggest)
-
-    r = server._methods["session.title.suggest"]("r1", {"session_key": "s1", "profile": "b"})
-    assert r["result"]["title"] == "renamed chat", (r, seen)
-    assert seen[-1] == (None, B_VAL)
-    assert is_multiplex_active()
-    # The launch profile on the now-multiplexed gateway (the hub's own sessions): its own scope.
-    r = server._methods["session.title.suggest"]("r2", {"session_key": "s2"})
-    assert r["result"]["title"] == "renamed chat", (r, seen)
-    assert seen[-1] == (A_VAL, None)
 
 
 @pytest.mark.parametrize("route", ["session.compress", "slash.compress"])
@@ -421,7 +379,7 @@ def _prompt_building_session(profile_home, key):
     from types import SimpleNamespace
     agent = SimpleNamespace(
         _memory_manager=_MemoryManager(), _cached_system_prompt="", session_id=key, model="m", tools=[],
-        _session_db=SimpleNamespace(update_system_prompt=lambda sid, prompt: None))
+        _session_db=SimpleNamespace())
     agent._build_system_prompt = lambda system_message=None: agent._memory_manager.build_system_prompt()
     return {"agent": agent, "history": [], "history_lock": threading.Lock(), "history_version": 0,
             "running": False, "session_key": key, "profile_home": profile_home, "cwd": os.getcwd()}
@@ -443,6 +401,8 @@ def test_off_turn_prompt_rebuilds_run_under_the_sessions_profile_scope(two_homes
     monkeypatch.setattr("agent.context_file_sources.context_file_sources_for_agent", lambda agent: [])
     sessions = {"sa": _prompt_building_session(None, "sess-a"), "sb": _prompt_building_session(str(b), "sess-b")}
     monkeypatch.setattr(server, "_sessions", sessions)
+    persistence = SimpleNamespace(sessions=SimpleNamespace(update_system_prompt=lambda sid, prompt: None))
+    monkeypatch.setattr(server, "_persistence_for", lambda db: contextlib.nullcontext(persistence))
     assert _probe("b")["b_ref"] == B_VAL  # flips the process to fail-closed multi-profile hosting
 
     for sid, home, key in (("sa", root, "launch-mem-key"), ("sb", b, "b-mem-key"), ("sa", root, "launch-mem-key")):

@@ -3,7 +3,6 @@ import { atom } from 'nanostores'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { DesktopConnectionsRegistry } from '@/global'
-import { $defaultProfileRoute } from '@/store/default-profile'
 import { $findInPage } from '@/store/find-in-page'
 
 import { ConnectionSwitcher } from './connection-switcher'
@@ -32,12 +31,7 @@ vi.mock('@/i18n', () => ({
       profiles: {
         switchConnectionFailed: (name: string) => `Could not connect to ${name}`,
         switchToConnection: (name: string) => `Switch to ${name}`,
-        connectGateway: 'Manage gateways…',
-        failedSetDefault: 'Could not set the default profile',
-        newSessionsDescription: 'Opening a session on another gateway does not change this.',
-        newSessionsSet: (name: string) => `New sessions will start on ${name}`,
-        newSessionsStartHere: 'New sessions start here',
-        newSessionsOn: 'New sessions on'
+        connectGateway: 'Manage gateways…'
       },
       settings: {
         connections: {
@@ -82,7 +76,6 @@ afterEach(() => {
   $connectionsRegistry.set(null)
   $activeConnectionId.set('local')
   $pendingConnectionId.set(null)
-  $defaultProfileRoute.set(null)
   $findInPage.set({ active: false, query: '', matchOrdinal: 0, matchCount: 0, focusRequest: 0 })
 })
 
@@ -254,48 +247,5 @@ describe('ConnectionSwitcher', () => {
 
     fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
     expect(screen.getByRole('menuitemradio', { name: 'W2Probe' })).toBeTruthy()
-  })
-
-  // [daveey] "New sessions on ▸" in the device menu: saves the app-wide
-  // new-session route without switching what is on screen.
-  it('the New sessions on submenu saves a gateway without switching to it', async () => {
-    const setDefault = vi.fn(async (route: { connectionId: null | string; profile: string }) => route)
-    window.hermesDesktop = { profile: { setDefault } } as never
-    $connectionsRegistry.set(
-      registry([
-        connection('local', 'This device', 'local'),
-        connection('mac-mini', 'mac-mini'),
-        connection('hermes-hub', 'hub (EC2)')
-      ])
-    )
-    render(<ConnectionSwitcher onConnect={onConnect} />)
-
-    const trigger = screen.getByRole('button', { name: 'Registered gateways: This device' })
-    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
-
-    // The existing menu is unchanged: the gateways, then the new choice, then Manage.
-    expect(screen.getAllByRole('menuitemradio').map(item => item.textContent)).toEqual([
-      'This device',
-      'hub (EC2)',
-      'mac-mini'
-    ])
-    const sub = screen.getByRole('menuitem', { name: 'New sessions on' })
-    expect(screen.getByRole('menuitem', { name: 'Manage gateways…' })).toBeTruthy()
-
-    fireEvent.keyDown(sub, { key: 'ArrowRight' })
-    const hubChoice = (await screen.findAllByRole('menuitemradio', { name: 'hub (EC2)' })).at(-1)!
-    fireEvent.click(hubChoice)
-
-    await waitFor(() => expect($defaultProfileRoute.get()).toEqual({ connectionId: 'hermes-hub', profile: 'default' }))
-    expect(setDefault).toHaveBeenCalledWith({ connectionId: 'hermes-hub', profile: 'default' })
-    expect(selectConnection).not.toHaveBeenCalled()
-    expect($activeConnectionId.get()).toBe('local')
-
-    // Reopened: the trigger names the target and its gateway row is marked.
-    fireEvent.keyDown(document, { key: 'Escape' })
-    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
-    expect(screen.getByRole('menuitem', { name: 'New sessions on: hub (EC2)' })).toBeTruthy()
-    const marked = screen.getAllByRole('menuitemradio').filter(item => item.hasAttribute('data-new-session-target'))
-    expect(marked.map(item => item.textContent)).toEqual(['hub (EC2)'])
   })
 })

@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-from pathlib import Path
 
 import pytest
 
@@ -19,48 +18,20 @@ import pytest
 def isolated_kanban_home_with_profiles(monkeypatch):
     """Spin up a fresh HERMES_HOME with kanban DB + alpha/beta profiles."""
     test_home = tempfile.mkdtemp(prefix="kanban_per_profile_cap_test_")
-    from tests.hermes_cli.test_kanban_managed_pin_policy import _managed_yaml
     for prof in ("alpha", "beta", "default"):
         os.makedirs(os.path.join(test_home, "profiles", prof), exist_ok=True)
         with open(os.path.join(test_home, "profiles", prof, "config.yaml"), "w") as fh:
-            fh.write(_managed_yaml())  # real class eligibility as well as profile identity
+            fh.write("{}\n")  # identity marker: a bare dir is not a profile
     monkeypatch.setenv("HERMES_HOME", test_home)
-    # Same restore as isolated_kanban_home: a wipe that is not undone poisons
-    # every later file in the process (they patch one module object, code runs another).
-    saved = {
-        name: mod for name, mod in list(sys.modules.items())
-        if name.startswith("hermes_cli") or name.startswith("hermes_state") or name == "hermes_constants"
-    }
-    for name in saved:
-        del sys.modules[name]
-    try:
-        from hermes_cli import kanban_db
-        from hermes_cli.kanban_model_assignment import _assignee_config
-        for prof in ("alpha", "beta"):
-            config = _assignee_config(prof)
-            assert config is not None and config["model_routing"]["enabled"]
-        # conftest guard patches _system_memory_sample only on the module object
-        # imported before the purge above; dispatch uses the reimported module,
-        # which would read live host memory and flake under pressure.
-        from hermes_cli import kanban_db_dispatch
-        # The module purge above discards the conftest's memory-sample neutralizer;
-        # re-apply it so the host's live memory pressure cannot cap this tick.
-        monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
-        # Same for the conftest's host-policy root: the reimported module would
-        # read the real account's worker policy (fail-closed under the guard).
-        from hermes_cli import worker_compute_capacity
-        monkeypatch.setattr(
-            worker_compute_capacity, "policy_root",
-            lambda: Path(test_home) / "host_policy",
-        )
-        yield kanban_db
-    finally:
-        for name in [
-            n for n in list(sys.modules)
-            if n.startswith("hermes_cli") or n.startswith("hermes_state") or n == "hermes_constants"
-        ]:
-            del sys.modules[name]
-        sys.modules.update(saved)
+    for mod in list(sys.modules.keys()):
+        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
+            del sys.modules[mod]
+    from hermes_cli import kanban_db
+    from hermes_cli import kanban_db_dispatch
+    # The module purge above discards the conftest's memory-sample neutralizer;
+    # re-apply it so the host's live memory pressure cannot cap this tick.
+    monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
+    yield kanban_db
 
 
 def _fake_spawn(*args, **kwargs):

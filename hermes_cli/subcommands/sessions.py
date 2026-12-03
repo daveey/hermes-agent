@@ -20,15 +20,6 @@ def cmd_sessions_lazy(args, **kwargs):
 
 
 def _add_rename_and_discard(sessions_subparsers) -> None:
-    sessions_branch = sessions_subparsers.add_parser(
-        "branch", help="Copy a session into a hidden probe session and print the copy's id (test on the copy, "
-                       "never in a person's chat)")
-    sessions_branch.add_argument("session_id", help="Session ID (or unique prefix) to copy")
-    sessions_branch.add_argument("--title", help="Title for the copy (default: 'probe copy of <id>')")
-    sessions_branch.add_argument("--source", default="oneshot",
-                                 help="Source for the copy (default: oneshot, hidden from session lists)")
-    sessions_branch.add_argument("--json", action="store_true", help="Print a JSON object instead of the bare id")
-
     sessions_rename = sessions_subparsers.add_parser(
         "rename", help="Set or change a session's title")
     sessions_rename.add_argument("session_id", help="Session ID to rename")
@@ -50,34 +41,30 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
     refresh.add_argument("--session", default=None, metavar="SESSION_ID",
         help="Refresh only this session (id or unique prefix)")
     _flag(refresh, "--json", help="Machine-readable output")
-def _add_outcome_parsers(sessions_subparsers) -> None:
-    """[daveey] Server-side mute and the stored chat outcome (hermes_state_outcome)."""
-    for name, verb in (("mute", "Mute"), ("unmute", "Unmute")):
-        sessions_subparsers.add_parser(name, help=f"{verb} session(s): no wakes, tiles or nags").add_argument(
-            "session_ids", nargs="+", help="Session ID(s) or unique prefix(es)")
-    sessions_outcome = sessions_subparsers.add_parser("outcome", help="Show a session's stored outcome")
-    sessions_outcome.add_argument("session_id", help="Session ID or unique prefix")
-    _flag(sessions_outcome, "--refresh", help="Re-derive and store the outcome first")
-    sessions_outcome.add_argument("--ack-subagent", action="append", default=[], metavar="SESSION_ID",
-                                  help="Acknowledge a verified lost child (repeatable; requires --evidence)")
-    sessions_outcome.add_argument("--evidence", help="Verification evidence for --ack-subagent")
-    add_json_flag(sessions_outcome, "Emit JSON")
-    sessions_audit = sessions_subparsers.add_parser(
-        "outcome-audit", help="Every sidebar-listed session with its outcome (the status auditor's input)")
-    _flag(sessions_audit, "--refresh", help="Re-derive and store each outcome first")
-    sessions_audit.add_argument("--limit", type=int, default=100, help="Rows to audit (default: 100)")
-    add_json_flag(sessions_audit, "Emit JSON rows {id, title, kind, reason, age_h, on, items}")
+
+
+_ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and sessions with no messages"
+
+
+def _add_browse(sessions_subparsers) -> None:
+    browse = sessions_subparsers.add_parser(
+        "browse", help="Interactive session picker — browse, search, and resume sessions")
+    browse.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
+    browse.add_argument("--limit", type=int, default=500, help="Max sessions to load (default: 500)")
+    _flag(browse, "--all", help=_ALL_HELP)
 
 
 def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     """Attach the ``sessions`` subcommand to ``subparsers``."""
     sessions_parser = subparsers.add_parser(
         "sessions", help="Manage session history (list, rename, export, prune, delete)",
-        description="View and manage the SQLite session store")
+        description="View and manage the SQLite session store; with no subcommand, pick a recent "
+            "conversation to resume (prints the list when not on a terminal)")
     sessions_subparsers = sessions_parser.add_subparsers(dest="sessions_action")
 
     sessions_list = sessions_subparsers.add_parser("list", help="List recent sessions")
     sessions_list.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
+    _flag(sessions_list, "--all", help=_ALL_HELP)
     sessions_list.add_argument("--limit", type=int, default=20, help="Max sessions to show")
     sessions_list.add_argument("--workspace", metavar="NEEDLE",
         help="Only sessions in one workspace: a git repo root or project dir "
@@ -160,7 +147,29 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_delete.add_argument("session_id", help="Session ID to delete")
     add_yes_flag(sessions_delete, "Skip confirmation")
 
-    _add_prune_and_archive_parsers(sessions_subparsers, _add_session_filter_args)
+    sessions_prune = sessions_subparsers.add_parser(
+        "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
+    _add_session_filter_args(
+        sessions_prune, "Delete sessions older than AGE — days if bare number, or a duration "
+        "like '5h'/'2d'/'1w', or an ISO timestamp (bare prune with no filters "
+        "defaults to 90 days; any filter matches all ages)")
+    _flag(sessions_prune, "--include-archived",
+        help="Also delete archived sessions (excluded by default)")
+    _flag(sessions_prune, "--include-pinned",
+        help="Also delete pinned sessions (excluded by default — pin is a keep flag)")
+    _flag(sessions_prune, "--never-active",
+        help="Instead of ended sessions, delete keyed gateway rows that were "
+            "opened and never used (no messages, tokens, tool calls or title) "
+            "and are older than AGE (default 30 days). Ordinary prune can "
+            "never reach these — it only ever selects ended sessions")
+    _flag(sessions_prune, "--force",
+        help="With no gateway running: run even while another Hermes process (Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped. With the gateway running, prune always goes through it")
+
+    sessions_archive = sessions_subparsers.add_parser(
+        "archive", help="Bulk-archive (soft-hide) sessions matching filters — no deletion")
+    _add_session_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
+                             "bare number of days, or ISO timestamp)")
+    _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
 
     sessions_optimize = sessions_subparsers.add_parser(
         "optimize", help="Reclaim disk space: merge FTS5 segments + VACUUM (no data change)")
@@ -199,7 +208,15 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     _flag(sessions_optimize_storage, "--force",
         help="Run even while another Hermes process (gateway, Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped; the rebuild then paces itself so that process stays responsive (much slower)")
 
-    _add_repair_parsers(sessions_subparsers)
+    sessions_repair = sessions_subparsers.add_parser(
+        "repair", help="Repair a malformed state.db schema so hidden sessions reappear",
+        description="Recover a state.db whose schema is malformed (e.g. 'table "
+            "messages_fts already exists'), which makes Desktop/Dashboard show "
+            "no sessions. A backup is made first; sessions and messages are "
+            "preserved and the FTS search index is rebuilt if needed.")
+    _flag(sessions_repair, "--check-only",
+        help="Only report whether the database opens cleanly; do not modify it")
+    _flag(sessions_repair, "--no-backup", help="Skip the timestamped backup copy (not recommended)")
 
     sessions_set_journal_mode = sessions_subparsers.add_parser(
         "set-journal-mode", help="Convert state.db between journal_mode=WAL and DELETE offline (every holder stopped)",
@@ -288,6 +305,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
             "separate and every skipped range is recorded")
     sessions_recover.add_argument(
         "--report", type=Path, help="JSON report path (defaults to <output>.recovery.json)")
+
     sessions_subparsers.add_parser("stats", help="Show session store statistics")
     _add_rename_and_discard(sessions_subparsers)
 
@@ -305,7 +323,6 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_unpin.add_argument(
         "session_ids", nargs="+", help="Session ID(s) or unique prefix(es) to unpin")
 
-    _add_outcome_parsers(sessions_subparsers)
     sessions_pinned = sessions_subparsers.add_parser("pinned", help="List pinned sessions")
     add_json_flag(sessions_pinned, "Emit machine-readable JSON (for backup/restore scripting)")
 
@@ -320,11 +337,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_retitle.add_argument(
         "--limit", type=int, default=200, help="Maximum sessions to examine (default: 200)")
 
-    sessions_browse = sessions_subparsers.add_parser(
-        "browse", help="Interactive session picker — browse, search, and resume sessions")
-    sessions_browse.add_argument("--source", help="Filter by source (cli, telegram, discord, etc.)")
-    sessions_browse.add_argument(
-        "--limit", type=int, default=500, help="Max sessions to load (default: 500)")
+    _add_browse(sessions_subparsers)
 
     sessions_import = sessions_subparsers.add_parser(
         "import", help="Import a Claude Code or Codex CLI session into Hermes",
@@ -340,81 +353,9 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
 
     # cmd_sessions lives in hermes_cli/sessions_cmd.py; the parser is threaded
     # in because the fallthrough branch calls sessions_parser.print_help().
-    # Session handover (hermes_cli.session_handover). [daveey]
-    sessions_move = sessions_subparsers.add_parser(
-        "move", help="Hand this chat over to another gateway (sessions.move.hosts); this gateway archives its copy")
-    sessions_move.add_argument("session_id", help="Session ID to move")
-    sessions_move.add_argument("--to", required=True, help="Target gateway (a key of sessions.move.hosts)")
-    sessions_move.add_argument("--reason", required=True, help="Why the chat must move (recorded on the Board)")
-    _flag(sessions_move, "--after-turn", help="Wait (up to 10 min) for a running turn to end instead of refusing")
-    _flag(sessions_move, "--force", help="Move even though open cards on other gateways notify this chat "
-                                         "(their notices reach the archived copy here)")
-    sessions_import_lineage = sessions_subparsers.add_parser(
-        "import-lineage", help="Import an exported session lineage (JSON; the target side of `sessions move`)")
-    sessions_import_lineage.add_argument("file", help="Payload file, or - for stdin")
-    _flag(sessions_import_lineage, "--hidden", help="Import it hidden (revealed later with `sessions reveal`)")
-    sessions_reveal = sessions_subparsers.add_parser("reveal", help="Unhide a session and its compression lineage")
-    sessions_reveal.add_argument("session_id", help="Session ID to reveal")
-    sessions_discard = sessions_subparsers.add_parser(
-        "discard-hidden", help="Delete sessions that are still hidden (undo an unrevealed `import-lineage`)")
-    sessions_discard.add_argument("session_ids", nargs="+", help="Session IDs (visible ones are never deleted)")
-
     # main() injects a lazy indirection so sessions_cmd is only imported when
     # the subcommand runs.
     def _dispatch_sessions(_args, *, sessions_parser=sessions_parser):
         return cmd_sessions(_args, sessions_parser=sessions_parser)
 
     sessions_parser.set_defaults(func=_dispatch_sessions)
-
-
-def _add_prune_and_archive_parsers(sessions_subparsers, add_session_filter_args):
-    """`sessions prune` and `sessions archive` (kept out of build_sessions_parser's size cap)."""
-    sessions_prune = sessions_subparsers.add_parser(
-        "prune", help="Delete old sessions (filterable by time window, source, title, ...)")
-    add_session_filter_args(
-        sessions_prune, "Delete sessions older than AGE — days if bare number, or a duration "
-        "like '5h'/'2d'/'1w', or an ISO timestamp (bare prune with no filters "
-        "defaults to 90 days; any filter matches all ages)")
-    _flag(sessions_prune, "--include-archived",
-        help="Also delete archived sessions (excluded by default)")
-    _flag(sessions_prune, "--include-pinned",
-        help="Also delete pinned sessions (excluded by default — pin is a keep flag)")
-    _flag(sessions_prune, "--never-active",
-        help="Instead of ended sessions, delete keyed gateway rows that were "
-            "opened and never used (no messages, tokens, tool calls or title) "
-            "and are older than AGE (default 30 days). Ordinary prune can "
-            "never reach these — it only ever selects ended sessions")
-    _flag(sessions_prune, "--force",
-        help="With no gateway running: run even while another Hermes process (Desktop, dashboard, cron) holds state.db — rewriting the store under a live writer can leave every agent refusing turns until all writers are stopped. With the gateway running, prune always goes through it")
-    _flag(sessions_prune, "--local-sqlite",
-        help="Inspect or prune the legacy local SQLite state.db directly even when HERMES_AURORA_PRIMARY=1 is set "
-            "(bypasses Aurora primary mode and live gateway owner without sending deletes to Aurora)")
-
-    sessions_archive = sessions_subparsers.add_parser(
-        "archive", help="Bulk-archive (soft-hide) sessions matching filters — no deletion")
-    add_session_filter_args(sessions_archive, "Only archive sessions older than AGE (duration like '5h'/'2d', "
-                            "bare number of days, or ISO timestamp)")
-    _flag(sessions_archive, "--include-open", help="Also archive never-ended sessions, e.g. Desktop chats")
-
-
-def _add_repair_parsers(sessions_subparsers):
-    """`sessions repair` and `sessions repair-search` (kept out of build_sessions_parser's size cap)."""
-    sessions_repair = sessions_subparsers.add_parser(
-        "repair", help="Repair a malformed state.db schema so hidden sessions reappear",
-        description="Recover a state.db whose schema is malformed (e.g. 'table "
-            "messages_fts already exists'), which makes Desktop/Dashboard show "
-            "no sessions. A backup is made first; sessions and messages are "
-            "preserved and the FTS search index is rebuilt if needed.")
-    _flag(sessions_repair, "--check-only",
-        help="Only report whether the database opens cleanly; do not modify it")
-    _flag(sessions_repair, "--no-backup", help="Skip the timestamped backup copy (not recommended)")
-
-    sessions_repair_search = sessions_subparsers.add_parser(
-        "repair-search", help="Rebuild a stale or damaged full-text search index while Hermes keeps running",
-        description="Unlink and recreate the session search indexes in one short transaction (the old index "
-            "pages are not read, so a damaged index is no obstacle), then backfill existing messages in short "
-            "chunks. No other process needs to stop; search falls back to substring matching for messages not yet "
-            "re-indexed. The old pages stay allocated until a VACUUM or `hermes sessions recover`.")
-    _flag(sessions_repair_search, "--force", help="Run even when the index is not marked stale")
-    _flag(sessions_repair_search, "--wait", help="Run the backfill here until it finishes instead of leaving it to "
-          "the gateway")

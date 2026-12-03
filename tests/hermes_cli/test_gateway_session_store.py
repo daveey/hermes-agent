@@ -215,17 +215,6 @@ def test_banner_inventory_comes_from_the_session_snapshot(store):
     assert inv["context_length"] == 128000 and inv["cwd"] == "/w"
 
 
-def test_banner_inventory_is_none_while_the_gateway_still_builds_it(store):
-    """A loaded gateway answers create/resume before its inventory is built (``inventory_pending``):
-    the classic CLI shows its compact banner, never a full banner listing no tools."""
-    db, _ = store
-    db.open_session(cli("local-old", resumed=True))
-    db.current["info"] = {**db.current["info"], "tools": {}, "skills": {}, "inventory_pending": True}
-    assert db.banner_inventory() is None
-    db.current["info"]["inventory_pending"] = False
-    assert db.banner_inventory() is not None
-
-
 def test_store_is_falsy_once_the_gateway_connection_closed(store):
     db, _ = store
     assert db
@@ -238,8 +227,8 @@ def test_reader_opens_once_the_gateway_created_state_db(store, tmp_path, monkeyp
     db, _ = store
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
     assert db.get_session("x") is None and db._reader is None
-    from hermes_state import SessionDB
-    SessionDB(db_path=tmp_path / "state.db").close()
+    from persistence_assembly import open_persistence, profile_scope
+    open_persistence(profile_scope(home=tmp_path), eager=True).close()
     assert db.get_session("x") is None and db._reader is not None
 
 
@@ -276,12 +265,11 @@ def test_rename_refusal_prints_mains_title_in_use_text(store, tmp_path, monkeypa
     main prints comes from the read-only reader."""
     db, client = store
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
-    from hermes_state import SessionDB
-    writer = SessionDB(db_path=tmp_path / "state.db")
-    writer.create_session("local-other", source="local")
-    writer.set_session_title("local-other", "Alpha Title")
-    writer.create_session("local-old", source="local")
-    writer.close()
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    with open_persistence(profile_scope(home=tmp_path)) as writer:
+        seed_session(writer, "local-other", "local", title="Alpha Title")
+        seed_session(writer, "local-old", "local")
     db.open_session(cli("local-old", resumed=True))
 
     async def refuse(method, *, _timeout=None, **params):
@@ -296,6 +284,39 @@ def test_rename_refusal_prints_mains_title_in_use_text(store, tmp_path, monkeypa
     with pytest.raises(ValueError) as err:
         db.set_session_title("local-old", "Free Title")
     assert str(err.value) == "request_failed"
+
+
+def test_renaming_a_later_compression_segment_sends_that_rows_revision(store, tmp_path, monkeypatch):
+    """`/title` after a compression renames the live segment, but the owner answers its resume with the
+    conversation's root snapshot. The rename is fenced on the row it names, so the root's revision
+    was a revision_conflict on every try."""
+    db, client = store
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    with open_persistence(profile_scope(home=tmp_path)) as writer:
+        seed_session(writer, "local-old", "local")
+        seed_messages(writer, "local-old", {"role": "user", "content": "hi"})
+        writer.lineage.publish_compression_child(
+            "local-old", CompressionChild(session_id="local-tip", source="local"),
+            [NewMessage.from_live({"role": "user", "content": "hi"})], require_compression_lease=False)
+        raw_holder(writer)._execute_write(
+            lambda conn: conn.execute("UPDATE sessions SET runtime_revision=7 WHERE id='local-tip'"))
+    base = client.rpc
+
+    async def rpc(method, *, _timeout=None, **params):
+        if method == "session.resume" and params["session_id"] == "local-tip":
+            client.calls.append((method, params))
+            return {**snapshot("local-tip"), "stored_session_id": "local-old"}
+        return await base(method, _timeout=_timeout, **params)
+    client.rpc = rpc
+    for title in ("First", "Second"):
+        db.set_session_title("local-tip", title)
+        method, params = client.calls[-1]
+        assert (method, params["session_id"], params["expected_revision"]) == ("session.mutate", "local-tip", 7)
 
 
 HISTORY = [{"role": "user", "content": "one", "row_id": 11}, {"role": "assistant", "content": "a1", "row_id": 12},
@@ -396,21 +417,19 @@ def test_new_session_id_off_the_gateway_is_mains_mint():
 def test_cli_listings_include_gateway_rows_created_by_the_cli(store, tmp_path, monkeypatch):
     """The gateway labels an interactive local row ``local`` (``created_source`` keeps the surface), so
     main's ``source='cli'`` listings (/resume picker, /sessions, /history, bare -c) read both labels."""
-    import sqlite3
     db, _ = store
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
-    from hermes_state import SessionDB
-    writer = SessionDB(db_path=tmp_path / "state.db")
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     rows = (("local-cli", "local", "cli"), ("local-tui", "local", "tui"), ("legacy", "cli", "cli"),
             ("one", "oneshot", "oneshot"))
-    for sid, source, _created in rows:
-        writer.create_session(sid, source=source)
-        writer.append_message(sid, "user", "hi " + sid)
-    writer.close()
-    conn = sqlite3.connect(tmp_path / "state.db")
-    conn.executemany("UPDATE sessions SET created_source=? WHERE id=?", [(c, sid) for sid, _s, c in rows])
-    conn.commit()
-    conn.close()
+    with open_persistence(profile_scope(home=tmp_path)) as writer:
+        for sid, source, _created in rows:
+            seed_session(writer, sid, source)
+            seed_messages(writer, sid, {"role": "user", "content": "hi " + sid})
+        raw_holder(writer)._execute_write(lambda conn: conn.executemany(
+            "UPDATE sessions SET created_source=? WHERE id=?", [(c, sid) for sid, _s, c in rows]))
     from hermes_cli.session_listing import query_session_listing
     listed = query_session_listing(db, source="cli", include_unnamed=True, limit=10)
     assert sorted(r["id"] for r in listed) == ["legacy", "local-cli"]
@@ -418,6 +437,22 @@ def test_cli_listings_include_gateway_rows_created_by_the_cli(store, tmp_path, m
     assert sorted(r["id"] for r in found) == ["legacy", "local-cli", "one"]
     assert [r["id"] for r in db.search_sessions(source="tui", limit=10)] == ["local-tui"]
     assert len(db.list_sessions_rich(limit=10)) == 4
+
+
+def test_a_negative_limit_lists_every_session(store, tmp_path, monkeypatch):
+    """``hermes sessions list/browse --limit -1`` lists every session: a negative limit is no limit, as in SQL."""
+    db, _ = store
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    with open_persistence(profile_scope(home=tmp_path)) as writer:
+        for sid in ("a", "b", "c"):
+            seed_session(writer, sid, "cli")
+            seed_messages(writer, sid, {"role": "user", "content": "hi " + sid})
+    for source in (None, "cli"):
+        assert len(db.list_sessions_rich(source=source, limit=-1)) == 3
+        assert len(db.search_sessions(source=source, limit=-1)) == 3
+        assert len(db.list_sessions_rich(source=source, limit=2)) == 2
 
 
 def test_create_if_missing_titles_a_gateway_created_session(store, monkeypatch):
@@ -434,19 +469,17 @@ def test_create_if_missing_titles_a_gateway_created_session(store, monkeypatch):
 def test_bare_continue_finds_the_last_session_the_cli_created(tmp_path, monkeypatch):
     """Bare ``-c`` (main.py ``_resolve_last_session``) reads main's labels too: a gateway row labelled
     ``local`` that the CLI created is CLI history."""
-    import sqlite3
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_state import SessionDB
-    writer = SessionDB(db_path=tmp_path / "state.db")
-    writer.create_session("local-cli", source="local")
-    writer.append_message("local-cli", "user", "hi")
-    writer.create_session("local-tui", source="local")
-    writer.append_message("local-tui", "user", "later")
-    writer.close()
-    conn = sqlite3.connect(tmp_path / "state.db")
-    conn.executemany("UPDATE sessions SET created_source=? WHERE id=?", [("cli", "local-cli"), ("tui", "local-tui")])
-    conn.commit()
-    conn.close()
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    with open_persistence(profile_scope(home=tmp_path)) as writer:
+        seed_session(writer, "local-cli", "local")
+        seed_messages(writer, "local-cli", {"role": "user", "content": "hi"})
+        seed_session(writer, "local-tui", "local")
+        seed_messages(writer, "local-tui", {"role": "user", "content": "later"})
+        raw_holder(writer)._execute_write(lambda conn: conn.executemany(
+            "UPDATE sessions SET created_source=? WHERE id=?", [("cli", "local-cli"), ("tui", "local-tui")]))
     monkeypatch.setattr("hermes_cli.main._resolve_workspace_key", lambda: None)
     from hermes_cli.main import _resolve_last_session
     assert _resolve_last_session("cli") == "local-cli"
@@ -766,7 +799,7 @@ def test_branch_carries_a_live_yolo_onto_the_gateway_child(store):
     """CLI-20: the gateway's branch child starts without the parent's `/yolo` toggle while the CLI moves
     its own flag over (status bar YOLO); the CLI sets the child's bypass on the gateway too."""
     from hermes_cli.cli_init_mixin import CLIInitMixin
-    from tools import approval
+    from approval import gate as approval
     db, client = store
     base = client.rpc
 
@@ -796,7 +829,7 @@ def test_branch_never_shows_yolo_the_gateway_refused(store):
     being logged as a best-effort persist, and the child's local flag stays off (no YOLO display while the
     gateway still asks)."""
     from hermes_cli.cli_init_mixin import CLIInitMixin
-    from tools import approval
+    from approval import gate as approval
     db, client = store
     base = client.rpc
 
@@ -900,141 +933,3 @@ def test_clear_banner_shows_the_new_gateway_sessions_tools_and_short_label(store
     assert banner["session_id"] == "ab12cd34"
     assert sorted(t["function"]["name"] for t in banner["tools"]) == ["mcp__zeta__ro_probe", "read_file"]
     assert banner["get_toolset_for_tool"]("mcp__zeta__ro_probe") == "mcp-zeta"
-
-
-def test_an_inherited_kanban_label_is_never_sent_as_the_create_source(store, monkeypatch):
-    """[daveey] ``kanban`` is minted only by the gateway's dispatcher admission; ``build_policy`` refuses it
-    from a client (``invalid_params (source)``). A process that inherited a worker's
-    ``HERMES_SESSION_SOURCE=kanban`` (a worker shell from older code, a nohup job it started) made every
-    ``hermes chat -q`` it ran fail "couldn't start the model connection: invalid_params" before sending
-    (hermes-hub, 2026-10-30 05:44, card t_01a18b3d519d00c1). That descendant chat is a CLI run."""
-    monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
-    monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
-    monkeypatch.setenv("HERMES_KANBAN_WORKER_TASK", "t_0123456789ab")
-    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
-    db, client = store
-    db.open_session(cli(), {})
-    assert client.calls[-1][1]["source"] == "oneshot"
-    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION")
-    GatewaySessionStore(db.connection).open_session(cli(), {})
-    assert client.calls[-1][1]["source"] == "cli"
-
-
-def test_an_explicit_kanban_source_is_still_sent_for_the_gateway_to_refuse(store, monkeypatch):
-    """Control: ``--source kanban`` the user typed is not rewritten; the gateway names the refused field."""
-    monkeypatch.setenv("HERMES_SESSION_SOURCE_EXPLICIT", "1")
-    monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
-    db, client = store
-    db.open_session(cli(), {})
-    assert client.calls[-1][1]["source"] == "kanban"
-
-
-# -- the agent loop's SessionDB calls vs this store (agent-928bcf8050) ------------------------------
-def test_prompt_refresh_epoch_is_a_read_the_store_answers(store, tmp_path, monkeypatch, caplog):
-    """``hermes sessions refresh-prompts`` records an epoch in state.db; the store reads it back
-    instead of refusing (which logged a GatewayClientError traceback on every CLI close)."""
-    import logging
-    from types import SimpleNamespace
-
-    from agent.prompt_refresh import requested_epoch
-    from hermes_state import SessionDB
-    db, client = store
-    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
-    writer = SessionDB(db_path=tmp_path / "state.db")
-    writer.create_session(session_id="local-old", source="cli")
-    epoch = writer.request_prompt_refresh("local-old")
-    writer.close()
-    before = len(client.calls)
-    with caplog.at_level(logging.WARNING, logger="agent.prompt_refresh"):
-        assert requested_epoch(SimpleNamespace(_session_db=db, session_id="local-old")) == epoch > 0
-    assert not [r for r in caplog.records if "Prompt refresh epoch read failed" in r.getMessage()]
-    assert len(client.calls) == before  # a local WAL read, no RPC
-
-
-def test_cli_close_does_not_build_a_system_prompt_for_a_gateway_agent(store, monkeypatch, caplog):
-    """The real path of agent-928bcf8050: quitting a classic-CLI chat ran main's close-time flush,
-    which builds the agent's system prompt when none is cached. A GatewayAgent never caches one (the
-    gateway builds, persists and refreshes it), so the build ran the agent loop's prompt restore on the
-    proxy: it read the store and logged a traceback, and its result was thrown away by the no-op
-    ``_persist_session``. The gateway owns that work; close does nothing here."""
-    import logging
-
-    import cli as cli_mod
-    import agent.conversation_loop as loop
-    from hermes_cli.gateway_agent import GatewayAgent
-    db, _ = store
-    agent = GatewayAgent(session_db=db, session_id="local-old")
-    calls = []
-    monkeypatch.setattr(loop, "_restore_or_build_system_prompt", lambda *a, **k: calls.append(a))
-    cli = object.__new__(cli_mod.HermesCLI)
-    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
-    agent._session_messages = list(history)  # what a finished turn leaves (``out["messages"]``)
-    cli.conversation_history = list(history)
-    cli.session_id = "local-old"
-    cli.agent = agent
-    with caplog.at_level(logging.DEBUG):
-        cli._persist_active_session_before_close()
-    assert calls == []
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-
-
-# Agent-loop modules whose ``_session_db`` calls run against this store when an agent is handed it.
-_AGENT_LOOP_FILES = ("agent/conversation_loop.py", "agent/prompt_refresh.py", "run_agent.py")
-
-
-def _agent_loop_session_db_methods():
-    import re
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[2]
-    found = {}
-    for rel in _AGENT_LOOP_FILES:
-        text = (root / rel).read_text(encoding="utf-8")
-        for pattern in (r"_session_db\.([A-Za-z_]\w*)\s*\(",
-                        # getattr(agent._session_db, "X"...) / getattr(getattr(agent, "_session_db", None), "X"...)
-                        r"getattr\(\s*[\w.]*_session_db\s*,\s*[\"']([A-Za-z_]\w*)[\"']",
-                        r"getattr\(\s*getattr\([^()]*[\"']_session_db[\"'][^()]*\)\s*,\s*[\"']([A-Za-z_]\w*)[\"']"):
-            for name in re.findall(pattern, text):
-                found.setdefault(name, rel)
-        # ``db = getattr(agent, "_session_db", None)`` then ``db.X(``
-        if re.search(r"\bdb\b[^=\n]*=\s*getattr\([^)]*[\"']_session_db[\"']", text):
-            for name in re.findall(r"\bdb\.([A-Za-z_]\w*)\s*\(", text):
-                found.setdefault(name, rel)
-    return found
-
-
-def test_every_session_db_call_in_the_agent_loop_is_classified_by_the_store():
-    """Parity guard: a SessionDB method the agent loop calls (or probes with ``getattr``) is a read the
-    store serves, a write the gateway owns, a counted repair, a real store attribute, or explicitly
-    refused by design with a reason. An unclassified name would fall to ``__getattr__``'s refusal and
-    surface as a traceback at runtime, as ``prompt_refresh_epoch`` did."""
-    from hermes_cli import gateway_session_store as gss
-    found = _agent_loop_session_db_methods()
-    assert "prompt_refresh_epoch" in found and "update_system_prompt" in found  # the scan sees them
-    classified = gss._READS | gss._GATEWAY_OWNED | gss._COUNTED_REPAIRS | set(gss._REFUSED_BY_DESIGN)
-    unclassified = {name: rel for name, rel in found.items()
-                    if name not in classified and not hasattr(GatewaySessionStore, name)}
-    assert unclassified == {}, (
-        "Classify these SessionDB calls in hermes_cli/gateway_session_store.py "
-        f"(_READS / _GATEWAY_OWNED / _COUNTED_REPAIRS / _REFUSED_BY_DESIGN): {unclassified}")
-    assert all(isinstance(why, str) and why for why in gss._REFUSED_BY_DESIGN.values())
-
-
-def test_reserved_child_first_turn_seed_is_gateway_owned(store, monkeypatch):
-    """[daveey] A reserved child's first turn seeds its constructor config after ``create_session``;
-    the gateway owns both writes, so the seed is a no-op (no gateway call) and the row counts as
-    created instead of refusing and retrying creation every turn."""
-    import types
-
-    from run_agent import AIAgent
-
-    db, client = store
-    before = len(client.calls)
-    assert db.seed_session_model_config("child", {"max_iterations": 2}) is None
-    agent = types.SimpleNamespace(
-        _persist_disabled=False, _session_db_created=False, _session_db=db, _session_db_reserved=True,
-        platform="cli", session_id="child", model="m", _cached_system_prompt="p", _parent_session_id="parent",
-        _session_row_model_config=lambda: {"_delegate_from": "parent", "max_iterations": 2},
-    )
-    AIAgent._ensure_db_session(agent)
-    assert agent._session_db_created is True
-    assert len(client.calls) == before

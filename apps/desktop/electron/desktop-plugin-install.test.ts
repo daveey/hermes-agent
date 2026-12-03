@@ -212,8 +212,7 @@ describe('probePluginRepo', () => {
     const result = await probePluginRepo('git', `${pathToFileURL(repo).href}#integrations/hermes`)
 
     expect(result).toMatchObject({ ok: true, agent: true, agentName: 'nested-agent' })
-    // Spawns real git (init/clone/sparse-checkout); can exceed 30s on loaded CI runners.
-  }, 120_000)
+  })
 
   it('reads a catalog pick at its pin when the plugin folder lives only on another branch', async () => {
     // A catalog pin on a side branch: the default branch never had the folder, the install checks out the pin.
@@ -248,7 +247,7 @@ describe('probePluginRepo', () => {
       sha: pin
     })
     expect(await probePluginRepo('git', identifier, { ref: 'main' })).toMatchObject({ ok: false })
-  }, 120_000)
+  }, 30_000)
 })
 
 describe('installDesktopPluginFromGit', () => {
@@ -583,5 +582,19 @@ describe('installDesktopPluginFromGit', () => {
     expect(result.ok).toBe(true)
     expect(fs.existsSync(path.join(appRoot, String(result.pluginName), 'plugin.js'))).toBe(true)
     expect(fs.existsSync(path.join(appRoot, String(result.pluginName), PACKAGE_MARKER))).toBe(false)
+  })
+
+  it('returns git-unavailable without spawning git when gitBin is null', async () => {
+    const repo = pluginRepo(null)
+    const appRoot = mkdtemp('hermes-plugin-root-')
+    roots.push(appRoot)
+
+    const probed = await probePluginRepo(null, pathToFileURL(repo).href)
+
+    expect(probed).toMatchObject({ ok: false, error: 'git is not available', agent: false, desktop: false })
+
+    const installed = await installDesktopPluginFromGit(null, pathToFileURL(repo).href, appRoot)
+
+    expect(installed).toMatchObject({ ok: false, error: 'git is not available' })
   })
 })

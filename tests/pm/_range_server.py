@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -24,11 +24,6 @@ class RangeHandler(BaseHTTPRequestHandler):
     no_range: bool = False           # ignore Range, serve 200 full body
     etags: bool = True
     chunk: int = 1 << 20             # serve piece size
-    # Ranged pieces reaching past this payload offset wait for ``hold`` to be
-    # set, so a test can observe a transfer that is provably still incomplete
-    # however the downloader's threads are scheduled.
-    hold_from: int | None = None
-    hold: threading.Event | None = None
 
     def log_message(self, *args):
         pass
@@ -95,9 +90,6 @@ class RangeHandler(BaseHTTPRequestHandler):
                 if self.abort_after is not None:
                     end = min(end, self.abort_after - start)
                 piece = body[served:end]
-                if self.hold_from is not None and self.hold is not None \
-                        and start + served + len(piece) > self.hold_from:
-                    self.hold.wait(120)
                 self.wfile.write(piece)
                 self.wfile.flush()
                 served += len(piece)
@@ -109,13 +101,6 @@ class RangeHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-class RangeHTTPServer(ThreadingHTTPServer):
-    # The downloader fans out eight connections before any need be accepted.
-    # Threading handlers do not enlarge TCPServer's default backlog of five;
-    # a descheduled acceptor can otherwise overflow it and force SYN retries.
-    request_queue_size = 16
-
-
 @pytest.fixture
 def dl_server():
     RangeHandler.payloads = {}
@@ -125,24 +110,12 @@ def dl_server():
     RangeHandler.no_range = False
     RangeHandler.etags = True
     RangeHandler.chunk = 1 << 20
-    RangeHandler.hold_from = None
-    RangeHandler.hold = None
-    # Threaded, like any real file host: the downloader opens up to 8 range
-    # connections at once. A single-threaded server (listen backlog 5)
-    # served them one by one, so a paused download had to wait for every
-    # queued connection to be drained in turn (plus SYN-retry backoff for
-    # the overflow one) — ~3.7 s idle, and past the pause tests' 15 s poll
-    # deadline on a loaded CI runner.
-    server = RangeHTTPServer(("127.0.0.1", 0), RangeHandler)
-    server.daemon_threads = True
-    server.block_on_close = False
+    server = HTTPServer(("127.0.0.1", 0), RangeHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         yield server
     finally:
-        if RangeHandler.hold is not None:
-            RangeHandler.hold.set()
         server.shutdown()
         server.server_close()
 

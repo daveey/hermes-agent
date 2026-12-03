@@ -8,9 +8,11 @@ import { invalidateCronJobsRequests, setCronJobs } from '@/store/cron'
 import { resetDeadSessionPrune } from '@/store/dead-session-prune'
 import { resetSessionsLimit } from '@/store/layout'
 import { resetLiveSync } from '@/store/live-sync'
+import { resetPendingOnboardingDecision } from '@/store/onboarding-run'
 import { invalidateProfileListFetches } from '@/store/profile'
 import { exitProjectScope } from '@/store/project-scope'
 import { clearLiveReactionOverlays } from '@/store/reactions-local'
+import { $seenGroupRooms } from '@/store/seen-group-rooms'
 import {
   $unreadFinishedSessionIds,
   setActiveSessionId,
@@ -37,6 +39,7 @@ import { clearAllSessionStates } from '@/store/session-states'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import { clearAllSessionTodos } from '@/store/todos'
 import { clearTranscriptTailPaging } from '@/store/transcript-tail'
+import { clearTranscriptTails } from '@/store/transcript-tail-cache'
 
 // True while a Settings → Gateway connection-mode apply is mid-flight (wipe →
 // re-dial, use-gateway-boot softSwitch). Picking a registered gateway in
@@ -69,6 +72,11 @@ let switchLifecycle: GatewaySwitchLifecycle | null = null
 export type GatewaySwitchToken = number
 
 let latestSwitchToken = 0
+
+/** Capture the switch generation so async work cannot release a newer wipe's barrier. */
+export function currentGatewaySwitchToken(): GatewaySwitchToken {
+  return latestSwitchToken
+}
 
 /** True only while token owns the latest connection-switch lifecycle. */
 export function isCurrentGatewaySwitch(token: GatewaySwitchToken): boolean {
@@ -233,6 +241,8 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // The star map is a scan of the outgoing backend's skills and memory; an open view reloads it
   // when the switch ends (endGatewaySwitch), not here: the outgoing source is still active.
   resetStarmapGraph()
+  // Group chats remembered from the outgoing backend's agents are not the next one's.
+  $seenGroupRooms.set([])
   setCronJobs([])
   setMessagingSessions([])
   setMessagingListServer(null)
@@ -254,6 +264,7 @@ export function wipeSessionListsForGatewaySwitch(): void {
   clearAllSessionControl()
   resetLiveRuntimeTracking()
   resetLiveSync()
+  resetPendingOnboardingDecision()
   $unreadFinishedSessionIds.set([])
   setSessionsLoading(true)
   setSessionsLoadError(false)
@@ -285,12 +296,13 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // registry and any rail tab pointing into it go with them.
   clearArtifactRegistry()
 
-  // In-memory paging entries are keyed by owner, so a survivor from the old
-  // backend would sit beside the new one and fail the unique-match lookup that
-  // shows "Show earlier". The durable transcript cache stays [daveey]: it is
-  // keyed by registry connection id + profile, so another machine's same-named
-  // id can never paint here, and wiping it on every cross-gateway open would
-  // throw away the prefetched transcripts that make those opens instant.
+  // Cached transcript tails belong to the PREVIOUS backend's sessions; a
+  // different backend can recycle stored ids, and painting another machine's
+  // conversation under a same-named id is worse than a loader. Wipe both the
+  // persisted cache and the in-memory paging entries — the latter are keyed by
+  // owner, so a survivor from the old backend would sit beside the new one and
+  // fail the unique-match lookup that shows "Show earlier".
+  clearTranscriptTails()
   clearTranscriptTailPaging()
 
   // Narrowed: account/marketplace/onboarding caches are global, not gateway-

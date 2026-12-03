@@ -11,16 +11,20 @@ export const frBoot = {
       loadingSessions: 'Chargement des sessions récentes',
       retryingRemoteBackend: 'Reconnexion au backend Hermes distant…',
       startingDesktopConnection: 'Démarrage de la connexion desktop',
-      startingHermesDesktop: 'Démarrage de Hermes Desktop…',
-      waitingForRemoteUpdate: 'En attente de la fin de la mise à jour du Hermes distant…'
+      startingHermesDesktop: 'Démarrage de Hermes Desktop…'
+    },
+    // Les textes de démarrage de la Webapp : un onglet de navigateur ne nomme pas l’app de bureau (lib/boot-copy).
+    webapp: {
+      ready: 'Hermes est prêt',
+      steps: {
+        startingConnection: 'Démarrage de la connexion',
+        startingHermes: 'Démarrage de Hermes…'
+      }
     },
     errors: {
       backgroundExited: "Le processus en arrière-plan de Hermes s'est arrêté.",
       backgroundExitedDuringStartup: "Le processus en arrière-plan de Hermes s'est arrêté pendant le démarrage.",
       backendStopped: 'Backend arrêté',
-      backendUpdating: 'Mise à jour de Hermes…',
-      backendUpdatingMessage:
-        'Hermes redémarre pour terminer une mise à jour. Vos discussions se reconnecteront d\'elles-mêmes.',
       restartHermes: 'Redémarrer Hermes',
       openLogs: 'Ouvrir les journaux',
       desktopBootFailed: 'Échec du démarrage',

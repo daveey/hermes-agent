@@ -11,18 +11,17 @@ import { $diskPluginsScanPending } from '@/contrib/runtime-loader'
 import { getSession } from '@/hermes'
 import { resolveDeepLinkAction } from '@/lib/deeplink-routes'
 import { pathFromHermesDeepLink, resolveHermesOpenPath } from '@/lib/hermes-open-target'
-import { canonicalizeCombo } from '@/lib/keybinds/combo'
-import { runBuiltinAction } from '@/lib/keybinds/plugin-actions'
 import { storedSessionIdForNotification } from '@/lib/session-ids'
-import {
-  announceNewSessionDraftKey,
-  freshChatSendInFlight,
-  freshDraftSignature,
-  requestComposerDraftSync
-} from '@/store/composer'
+import { announceNewSessionDraftKey } from '@/store/composer'
 import { recordAction } from '@/store/desktop-metrics'
-import { onKeptRouteOpened } from '@/store/gateway-kept-routes'
-import { $comboIndex } from '@/store/keybinds'
+import { $fleetRoster } from '@/store/fleet-roster'
+import {
+  clearSecondaryConnectionsHydrating,
+  markSecondaryConnectionsHydrating,
+  onKeptRouteOpened,
+  onSecondaryRouteOpened
+} from '@/store/gateway-kept-routes'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { requestMcpInstallFromDeepLink } from '@/store/mcp-deeplink-install'
 import { startMcpHealthChecker, stopMcpHealthChecker } from '@/store/mcp-health'
 import {
@@ -47,7 +46,6 @@ import {
   setRememberedSessionId,
   setSessionOwnerHint
 } from '@/store/session'
-import { markSessionListRefreshReason } from '@/store/session-dot-state'
 import { $botChatScopes, $sessionTiles, storedSessionIdForRuntimeId } from '@/store/session-states'
 import { onSessionsChanged } from '@/store/session-sync'
 import { requestSkillInstallFromDeepLink } from '@/store/skill-deeplink-install'
@@ -88,6 +86,96 @@ interface DesktopIntegrationsParams {
  * cross-window session-list sync. Kept out of the wiring controller so the
  * "talks to the desktop shell" surface reads as one unit.
  */
+/** Coalesce sidebar session refreshes whenever a secondary gateway joins the pool or becomes
+ *  reachable in `$fleetRoster` after initial primary boot (HADESK-234). Tracks seen secondary
+ *  connectionIds so steady-state roster polls never loop, and marks newly joined sources
+ *  hydrating until the post-connect refresh settles. */
+function useSecondaryGatewaySessionRefresh(refreshSessions: () => Promise<unknown> | unknown): void {
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let disposed = false
+    const seenRosterSecondaries = new Set<string>()
+    const seenOpenedSecondaries = new Set<string>()
+    const pendingHydrating = new Set<string>()
+
+    const scheduleRefresh = (connectionId?: string) => {
+      if (connectionId) {
+        pendingHydrating.add(connectionId)
+        markSecondaryConnectionsHydrating([connectionId])
+      }
+
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        const batch = [...pendingHydrating]
+        pendingHydrating.clear()
+
+        void Promise.resolve(refreshSessions()).finally(() => {
+          if (batch.length > 0) {
+            clearSecondaryConnectionsHydrating(batch)
+          }
+        })
+      }, KEPT_ROUTE_REFRESH_COALESCE_MS)
+    }
+
+    const offKept = onKeptRouteOpened(() => scheduleRefresh())
+
+    const offSecondary = onSecondaryRouteOpened(connectionId => {
+      const primaryId = $primaryGatewayRoute.get().connectionId || $fleetRoster.get()?.primaryConnectionId || null
+
+      if (connectionId === primaryId || seenOpenedSecondaries.has(connectionId)) {
+        return
+      }
+
+      seenOpenedSecondaries.add(connectionId)
+      scheduleRefresh(connectionId)
+    })
+
+    const offRoster = $fleetRoster.subscribe(roster => {
+      if (!roster) {
+        return
+      }
+
+      const primaryId = roster.primaryConnectionId || $primaryGatewayRoute.get().connectionId || null
+      const reachableNow = new Set<string>()
+
+      for (const source of roster.sources) {
+        if (source.reachable && source.connectionId && source.connectionId !== primaryId) {
+          reachableNow.add(source.connectionId)
+        }
+      }
+
+      // Drop sources that went offline so a later reconnect refreshes cleanly once.
+      for (const id of [...seenRosterSecondaries]) {
+        if (!reachableNow.has(id)) {
+          seenRosterSecondaries.delete(id)
+          seenOpenedSecondaries.delete(id)
+        }
+      }
+
+      for (const id of reachableNow) {
+        if (!seenRosterSecondaries.has(id)) {
+          seenRosterSecondaries.add(id)
+          scheduleRefresh(id)
+        }
+      }
+    })
+
+    return () => {
+      disposed = true
+      offKept()
+      offSecondary()
+      offRoster()
+      clearTimeout(timer)
+
+      if (disposed && pendingHydrating.size > 0) {
+        clearSecondaryConnectionsHydrating(pendingHydrating)
+        pendingHydrating.clear()
+      }
+    }
+  }, [refreshSessions])
+}
+
 export function useDesktopIntegrations({
   activeProfile,
   locationPathname,
@@ -130,20 +218,6 @@ export function useDesktopIntegrations({
   }, [])
 
   const restoredRef = useRef(false)
-  // The fresh-chat draft as this launch found it; a different one later means the user typed.
-  const freshDraftBaselineRef = useRef<string | null>(null)
-
-  if (freshDraftBaselineRef.current === null) {
-    freshDraftBaselineRef.current = freshDraftSignature()
-  }
-
-  const freshChatTouched = () => {
-    // The stash lags the editor by the persist debounce; flush so the last keystrokes count.
-    requestComposerDraftSync('flush')
-
-    return freshDraftSignature() !== freshDraftBaselineRef.current
-  }
-
   const diskPluginsScanPending = useStore($diskPluginsScanPending)
 
   // Wait until boot has adopted the primary profile, then restore that profile's
@@ -174,17 +248,6 @@ export function useDesktopIntegrations({
         }
 
         if (!resumeLastSession) {
-          restoredRef.current = true
-
-          return
-        }
-
-        // The user already started on the fresh chat (typed into it, or hit
-        // Send as soon as the composer enabled) before the session list
-        // arrived: they are where they chose to be. Navigating now would
-        // abort an in-flight send as a session switch, or swap a just-typed
-        // draft out of the editor, and either way drop what they wrote.
-        if (freshChatSendInFlight() || freshChatTouched()) {
           restoredRef.current = true
 
           return
@@ -574,15 +637,6 @@ export function useDesktopIntegrations({
       }
 
       if (!commandFocusedPreview(command) && command === 'reload') {
-        // Fork: ⌘R runs whatever action is bound to mod+r (`session.resume`
-        // by default); only an unbound ⌘R reloads the window. ⌥⇧⌘R
-        // (forceReload) is the unconditional reload.
-        const bound = $comboIndex.get().get(canonicalizeCombo('mod+r')) ?? []
-
-        if (bound.some(id => runBuiltinAction(id))) {
-          return
-        }
-
         window.location.reload()
       }
     })
@@ -606,26 +660,8 @@ export function useDesktopIntegrations({
       return
     }
 
-    return onSessionsChanged(() => {
-      markSessionListRefreshReason('window-sessions-changed')
-      void refreshSessions()
-    })
+    return onSessionsChanged(() => void refreshSessions())
   }, [refreshSessions])
 
-  // A gateway that connects after the list was drawn adds its rows to it.
-  // Kept-route opens (launch dials and reconnects alike) share one trailing
-  // timer, so opens less than KEPT_ROUTE_REFRESH_COALESCE_MS apart pull once.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    const off = onKeptRouteOpened(() => {
-      clearTimeout(timer)
-      timer = setTimeout(() => void refreshSessions(), KEPT_ROUTE_REFRESH_COALESCE_MS)
-    })
-
-    return () => {
-      off()
-      clearTimeout(timer)
-    }
-  }, [refreshSessions])
+  useSecondaryGatewaySessionRefresh(refreshSessions)
 }

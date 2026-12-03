@@ -89,8 +89,7 @@ def test_same_pid_and_start_tick_on_another_boot_is_foreign(board, monkeypatch):
     conn = board
     killed = []
     live_fingerprint = kbd._process_fingerprint(os.getpid())
-    # macOS appends "@<kern.boottime>" to the start time (boot-relative drift check).
-    assert live_fingerprint is not None and live_fingerprint.split("|", 1)[1].split("@")[0] == str(
+    assert live_fingerprint is not None and live_fingerprint.split("|", 1)[1] == str(
         __import__("gateway.status", fromlist=["x"]).get_process_start_time(os.getpid()))
     tid = _claimed_running(conn, pid=os.getpid(), started_at=live_fingerprint, max_runtime=1)
     assert kbd._worker_alive(os.getpid(), live_fingerprint) is True
@@ -119,15 +118,13 @@ def test_unverified_fingerprint_capture_never_authorizes_a_signal(board, monkeyp
 
     conn = board
     killed = []
-    # Restore ONLY this patch: a bare monkeypatch.undo() also dropped conftest's policy_root isolation, and the
-    # next claim registered this tmp board in the real account worker inventory (incident t_01a1d2f44306133f).
-    with monkeypatch.context() as m:
-        m.setattr(status, "_get_process_start_time", lambda pid: None)
-        tid = kb.create_task(conn, title="job", assignee="worker", max_runtime_seconds=1)
-        kb.claim_task(conn, tid)
-        kbd._set_worker_pid(conn, tid, os.getpid())
-        row = conn.execute("SELECT worker_started_at FROM tasks WHERE id = ?", (tid,)).fetchone()
-        assert row["worker_started_at"] == kbd.UNVERIFIED_WORKER_FINGERPRINT
+    monkeypatch.setattr(status, "_get_process_start_time", lambda pid: None)
+    tid = kb.create_task(conn, title="job", assignee="worker", max_runtime_seconds=1)
+    kb.claim_task(conn, tid)
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    row = conn.execute("SELECT worker_started_at FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert row["worker_started_at"] == kbd.UNVERIFIED_WORKER_FINGERPRINT
+    monkeypatch.undo()
     old = int(time.time()) - 3600
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET started_at = ?, claim_expires = ? WHERE id = ?", (old, old, tid))

@@ -43,18 +43,12 @@ def _frame_of(worker):
 
 @pytest.mark.asyncio
 async def test_a_timeout_keeps_the_answer_already_locked(tmp_path, monkeypatch):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
     monkeypatch.setattr(clarify_gateway, 'get_clarify_timeout', lambda: 1)
     out, peer = await _locked_then(tmp_path, monkeypatch, lambda *a: None)
-    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'timed_out', 'reason': 'timeout'}, out
-    # Joining the asker proves publication, not delivery by the fanout writer.
-    # Wait for the viewer to receive the withdrawal instead of racing that thread.
-    await _wait_for(lambda: any(f.get('params', {}).get('type') == 'request.cancel' for f in peer.frames),
-                    timeout=30)
-    cancel = next(f['params']['payload'] for f in peer.frames
-                  if f.get('params', {}).get('type') == 'request.cancel')
-    rid = next(f['id'] for f in peer.frames if f.get('method') == 'clarify')
-    assert cancel == {'id': rid, 'method': 'clarify', 'reason': 'timeout'}
+    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'timed_out'}, out
+    # The open cards still close.
+    assert any(f.get('params', {}).get('type') == 'request.cancel' for f in peer.frames)
 
 
 @pytest.mark.asyncio
@@ -62,7 +56,7 @@ async def test_an_interrupt_keeps_the_answer_already_locked(tmp_path, monkeypatc
     def interrupt(connection, rid, worker):
         _frame_of(worker)._ctx.agent_holder[0]._interrupt_requested = True
     out, _peer = await _locked_then(tmp_path, monkeypatch, interrupt)
-    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled', 'reason': 'interrupted'}, out
+    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled'}, out
 
 
 @pytest.mark.asyncio
@@ -70,7 +64,7 @@ async def test_a_cancel_all_after_a_lock_keeps_the_answer_and_reports_cancelled(
     def skip(connection, rid, worker):
         connection._resolve_response({'jsonrpc': '2.0', 'id': rid, 'result': {}})
     out, _peer = await _locked_then(tmp_path, monkeypatch, skip)
-    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled', 'reason': 'client_empty'}, out
+    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled'}, out
 
 
 @pytest.mark.asyncio
@@ -86,4 +80,4 @@ async def test_an_error_frame_after_a_lock_keeps_the_answer(tmp_path, monkeypatc
     def fail(connection, rid, worker):
         connection._resolve_response({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': 'x'}})
     out, _peer = await _locked_then(tmp_path, monkeypatch, fail)
-    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled', 'reason': 'client_error'}, out
+    assert out == {'answers': {'q0': 'blue'}, 'outcome': 'cancelled'}, out

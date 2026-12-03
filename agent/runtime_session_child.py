@@ -27,8 +27,8 @@ class ChildSessionStore(RuntimeSessionStore):
     def create_session(self, session_id, source, **fields):
         # The owner created this row at reservation with its source, lineage and profile; only
         # the constructor facts are the child's to add.
-        from hermes_state_worker_lifecycle import _CONSTRUCTOR_CONFIG
-        config = {k: v for k, v in (fields.get('model_config') or {}).items() if k in _CONSTRUCTOR_CONFIG}
+        from persistence.workers.vocabulary import WORKER_CONSTRUCTOR_CONFIG_KEYS
+        config = {k: v for k, v in (fields.get('model_config') or {}).items() if k in WORKER_CONSTRUCTOR_CONFIG_KEYS}
         return super().create_session(session_id, 'subagent', model=fields.get('model'),
                                       model_config=config or None, system_prompt=fields.get('system_prompt'))
 
@@ -41,14 +41,11 @@ class ChildSessionStore(RuntimeSessionStore):
             super().close()
 
 
-def reserve_child_store(parent, *, model_provenance=None):
+def reserve_child_store(parent, *, persistence=None):
     """A ``ChildSessionStore`` the owner reserved under ``parent``'s verified execution."""
     secret = secrets.token_urlsafe(32)
     # Reached from delegate_task's tool callback, which can run on Relay's loop (#139029).
-    payload = {'secret': secret}
-    if model_provenance is not None:
-        payload['model_provenance'] = model_provenance
-    result = call_off_event_loop(parent._apply, 'child.reserve', payload)
+    result = call_off_event_loop(parent._apply, 'child.reserve', {'secret': secret})
     if 'refused' in result:
         raise ValueError(_REFUSALS.get(result['refused'], 'the gateway owner refused a subagent: ' + result['refused']))
     child = result['child']

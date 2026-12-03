@@ -1,5 +1,3 @@
-import type { ReadableAtom } from 'nanostores'
-
 import {
   pinSession,
   setPinnedSessionOrder,
@@ -7,18 +5,17 @@ import {
   setSidebarSessionOrderManual,
   unpinSession
 } from '@/store/layout'
-import { $sessions, sessionMatchesStoredId, sessionPinId } from '@/store/session'
+import { ownerLookupSessionRows, sessionMatchesStoredId, sessionPinId } from '@/store/session'
 import { setSessionColorOverride } from '@/store/session-color'
-import { beginWorkSourceRead, reportWorkSourceRead, type WorkSourceRead } from '@/store/session-work-source'
-import { workSourceAuthorityForSession } from '@/store/work-source-owner'
 
 /** Pins and colours are keyed by the DURABLE (lineage-root) id so they survive
  *  compression's session-id rotation; a row's live id resolves through
- *  `$sessions` (the app's own lineage matcher), and an id that resolves to
+ *  the all-slices owner index (recents + cron + messaging — a telegram row
+ *  lives only in messaging, #126732), and an id that resolves to
  *  nothing is passed through as-is (the stores tolerate ids for rows this
  *  window hasn't loaded). */
 function durableSessionPinId(storedSessionId: string): string {
-  const session = $sessions.get().find(s => sessionMatchesStoredId(s, storedSessionId))
+  const session = ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, storedSessionId))
 
   return session ? sessionPinId(session) : storedSessionId
 }
@@ -30,7 +27,7 @@ function durableSessionPinId(storedSessionId: string): string {
  *  before writing; a durable id written verbatim would be dropped by the next
  *  reconcile and, if nothing else survived, flip the manual flag off. */
 function liveSessionId(storedSessionId: string): string {
-  const session = $sessions.get().find(s => sessionMatchesStoredId(s, storedSessionId))
+  const session = ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, storedSessionId))
 
   return session ? session.id : storedSessionId
 }
@@ -42,18 +39,6 @@ function liveSessionId(storedSessionId: string): string {
  *  session ids as a sidebar row slot carries them; a live id is resolved to
  *  the same row through the app's lineage matcher. */
 export const sessionsHost = {
-  /** Capture before the RPC; return this exact token with its eventual result. */
-  beginWorkSourceRead(read: Omit<WorkSourceRead, 'available' | 'authorityEpoch' | 'readVersion'>): WorkSourceRead {
-    const authority = workSourceAuthorityForSession(read.connectionId, read.profile, read.storedSessionId)
-    const epoch = read.source === 'lineage' || read.source === 'tasks' ? authority.durable : authority.runtime
-
-    return beginWorkSourceRead({ ...read, authorityEpoch: epoch ?? undefined })
-  },
-  /** Report the result of a qualified authoritative work-source read. Failure vetoes completion;
-   * success only clears that source's veto. It never changes tasks or stored outcomes. */
-  reportWorkSourceRead,
-  /** Loaded sidebar rows, retaining each row's gateway/profile ownership. */
-  rows: $sessions as ReadableAtom<ReturnType<typeof $sessions.get>>,
   /** Pin or unpin a session — the row's ⇧-click / context-menu action. A
    *  pinned session moves into the Pinned section on the next render.
    *  `index` slots the pin at that position in the Pinned list (a drop

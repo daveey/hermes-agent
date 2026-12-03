@@ -14,8 +14,6 @@ export { useGatewayProjectTree } from './use-gateway-project-tree'
 export { SidebarWorkspaceGroup } from './workspace-group'
 export {
   excludeProjectSessions,
-  type KnownProjects,
-  knownProjectsOf,
   liveSessionProjectId,
   overlayLiveLanes,
   overlayLivePreviews,
@@ -26,7 +24,6 @@ export {
   sessionRecency,
   type SidebarProjectTree,
   type SidebarSessionGroup,
-  type SidebarWorkspaceTree,
-  withProvisionalHome
+  type SidebarWorkspaceTree
 } from './workspace-groups'
 export { StartWorkButton } from './workspace-header'

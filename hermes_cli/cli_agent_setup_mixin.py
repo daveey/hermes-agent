@@ -176,8 +176,8 @@ def _collect_resume_entries(display_history, disp: dict, clean_assistant):
     screen, retitle the window or restyle the panel. Pure-reasoning assistant rows with no
     visible output are skipped, as are tool-call-only rows when ``resume_skip_tool_only``.
     """
-    from agent.message_metadata import withheld_prompt_text
-    from tools.ansi_strip import sanitize_display_text as _sanitize_display_text
+    from session_rules.turns import project_compaction_message_for_display, withheld_prompt_text
+    from utils.text import sanitize_display_text as _sanitize_display_text
     max_user_len = int(disp.get("resume_max_user_chars", 300))
     max_asst_len = int(disp.get("resume_max_assistant_chars", 200))
     max_asst_lines = int(disp.get("resume_max_assistant_lines", 3))
@@ -192,16 +192,16 @@ def _collect_resume_entries(display_history, disp: dict, clean_assistant):
         tool_calls = msg.get("tool_calls") or []
         if display_kind == "hidden":
             continue
-        if display_kind == "loop_tick":  # a /loop slash tick's expanded prompt: its ``↻ /loop /cmd`` line
-            label = (msg.get("display_metadata") or {}).get("display_text")
-            entries.append(("event", _sanitize_display_text(label if isinstance(label, str) and label else "↻ /loop")))
-            continue
         if display_kind in _RESUME_EVENT_KEYS:
             metadata = msg.get("display_metadata") or {}
             label = metadata.get("display_text") if display_kind in ("async_delegation_complete", "process_complete") else None
             entries.append(("event", _sanitize_display_text(label or t(_RESUME_EVENT_KEYS[display_kind]))))
             continue
         if role == "user":
+            # What the user typed: a compaction carrier shows only the ask it carries, never its handoff or frame.
+            if (shown := project_compaction_message_for_display(msg)) is None:
+                continue
+            content = shown.get("content")
             text = _sanitize_display_text(withheld_prompt_text(msg) or _user_display_text(content))
             if len(text) > max_user_len:
                 text = text[:max_user_len] + "..."
@@ -254,30 +254,12 @@ def _retire_agent(cli) -> None:
     cli.agent = None
 
 
-def _set_missing_model(cli, provider):
-    if cli.model or not provider:
-        return
-    from cli import logger
-    try:
-        from hermes_cli.models import get_default_model_for_provider
-        model = get_default_model_for_provider(provider)
-        if model:
-            cli.model = model
-            logger.info("No model configured — defaulting to %s for provider %s", model, provider)
-    except Exception:
-        import logging
-        logging.exception("Provider default lookup failed")
-
-
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
     def _ensure_runtime_credentials(self) -> bool:
         """Re-resolve provider credentials before agent use so key rotation / token
         refresh are picked up without restarting the CLI. False on auth failure."""
-        from hermes_cli.cli_model_routing import ensure_class_credentials, is_class_selector
-        if is_class_selector(self.model):
-            return ensure_class_credentials(self)
         from cli import ChatConsole, logger
         from hermes_cli.runtime_provider import (
             deferred_token_mint, format_runtime_provider_error, resolve_runtime_provider)
@@ -300,23 +282,15 @@ class CLIAgentSetupMixin:
             except Exception as exc:
                 _primary_exc = exc
             if _primary_exc is not None:
-                from hermes_cli.fallback_errors import ProviderFallbackError
-                try:
-                    runtime = self._resolve_fallback_runtime(_primary_exc)
-                except ProviderFallbackError as exc:
-                    _primary_exc = exc
+                runtime = self._resolve_fallback_runtime(_primary_exc)
                 if runtime is not None:
                     _primary_exc = None
         if runtime is None:
-            from hermes_cli.turn_exit import credential_failure_flags
-            flags = credential_failure_flags(_primary_exc)
-            self._credentials_rate_limited = flags.get("credentials_rate_limited", False)
-            # Only an explicit re-authentication requirement, or a pin the managed routing
-            # registry refuses (config; a retry never heals it), is terminal. Unknown
+            from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+            self._credentials_rate_limited = bool(_primary_exc) and is_rate_limited_auth_error(_primary_exc)
+            # Only an explicit re-authentication requirement is terminal. Unknown
             # resolver/network failures must not acquire the sticky Kanban block.
-            from agent.model_routing_managed import ManagedPinRejectedError
-            self._credentials_terminal = (flags.get("credentials_terminal", False)
-                                          or isinstance(_primary_exc, ManagedPinRejectedError))
+            self._credentials_terminal = isinstance(_primary_exc, AuthError) and _primary_exc.relogin_required
             message = format_runtime_provider_error(_primary_exc) if _primary_exc else t("cli.startup.provider_resolution_failed")
             if getattr(self, "tool_progress_mode", "full") == "off":
                 print(message, file=sys.stderr)  # quiet/stream-json: stdout is machine-readable
@@ -368,25 +342,17 @@ class CLIAgentSetupMixin:
 
         # Still empty (e.g. `hermes auth add` without `hermes model`): fall back to the
         # provider's first catalog model so the API doesn't reject an empty model.
-        _set_missing_model(self, resolved_provider)
-
-        # [daveey] `--provider gemini` without `-m` must not send the config's claude-* model to Gemini
-        # (404 on every call): a model that clearly belongs to another vendor falls back to the
-        # provider's default. Unknown/ambiguous ids pass through untouched.
-        if getattr(self, "_provider_flag_without_model", False) and resolved_provider and isinstance(self.model, str):
+        if not self.model and resolved_provider:
             try:
-                from hermes_cli.model_normalize import model_conflicts_with_provider
-                if model_conflicts_with_provider(self.model, resolved_provider):
-                    from hermes_cli.models import get_default_model_for_provider
-                    _default = get_default_model_for_provider(resolved_provider)
-                    if _default:
-                        logger.info(
-                            "--provider %s without -m: configured model %s belongs to another vendor; "
-                            "using %s", resolved_provider, self.model, _default)
-                        self.model = _default
-                        self._model_is_default = True
+                from hermes_cli.models import get_default_model_for_provider
+                _default = get_default_model_for_provider(resolved_provider)
+                if _default:
+                    self.model = _default
+                    logger.info(
+                        "No model configured — defaulting to %s for provider %s",
+                        _default, resolved_provider)
             except Exception:
-                logger.debug("provider-default model swap failed", exc_info=True)
+                pass
 
         # Normalize model for the resolved provider (e.g. swap non-Codex models on openai-codex).
         # Fixes #651.
@@ -403,7 +369,7 @@ class CLIAgentSetupMixin:
             logger.info("Model moved to %s: reasoning_config resolved: %s", self.model, self.reasoning_config)
 
         # AIAgent/OpenAI client holds auth at init, so rebuild on key/routing/model change.
-        if any((credentials_changed, routing_changed, model_changed)) and self.agent is not None:
+        if (credentials_changed or routing_changed or model_changed) and self.agent is not None:
             _retire_agent(self)
             self._active_agent_route_signature = None
         return True
@@ -411,17 +377,13 @@ class CLIAgentSetupMixin:
     def _resolve_fallback_runtime(self, primary_exc):
         """Primary provider resolution failed: on an AuthError try each fallback entry in
         order and switch the CLI's requested_provider/model to the first that resolves.
-        None when the error is not auth-related or no fallback is attempted.
-        Failed attempts raise ProviderFallbackError with every cause."""
+        None when the error is not auth-related or no fallback resolves."""
         from cli import _cprint, logger
         from hermes_cli.auth import AuthError, primary_failure_wording
         from hermes_cli.runtime_provider import resolve_runtime_provider
         if not isinstance(primary_exc, AuthError):
             return None
         _fb_chain = self._fallback_model if isinstance(self._fallback_model, list) else []
-        from hermes_cli.fallback_errors import ProviderFallbackError
-        failures = [(getattr(self, "requested_provider", None) or "",
-                     getattr(self, "model", None) or "", primary_exc)]
         for _fb in _fb_chain:
             _fb_provider = (_fb.get("provider") or "").strip().lower()
             _fb_model = (_fb.get("model") or "").strip()
@@ -444,15 +406,8 @@ class CLIAgentSetupMixin:
                 self.model = _fb_model
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).
                 return runtime
-            except Exception as fb_exc:
-                failures.append((_fb_provider, _fb_model, fb_exc))
-                import logging
-                logging.getLogger(__name__).warning(
-                    "Fallback entry %s/%s failed: %s: %s",
-                    _fb_provider, _fb_model, type(fb_exc).__name__, fb_exc, exc_info=True)
+            except Exception:
                 continue
-        if len(failures) > 1:
-            raise ProviderFallbackError(failures) from primary_exc
         return None
 
     def _runtime_credentials_ready(self) -> bool:
@@ -469,9 +424,6 @@ class CLIAgentSetupMixin:
         """``(ready, error)``: *error* is the exception that stopped resolution — raised, or
         swallowed by the "auto" ladder and stamped on a keyless fallback — ``None`` when a provider
         resolved (usable or merely keyless). Never prints or mutates CLI state."""
-        from hermes_cli.cli_model_routing import is_class_selector, probe_class_credentials
-        if is_class_selector(getattr(self, "model", None)):
-            return probe_class_credentials(self)
         from hermes_cli.runtime_provider import deferred_token_mint, resolve_runtime_provider
         try:
             with deferred_token_mint():  # a readiness probe never needs a live token
@@ -712,6 +664,8 @@ class CLIAgentSetupMixin:
         try:
             self._ensure_gateway_session()
         except Exception as e:  # health: allow BLE001 -- any session.create/resume failure is main's agent-init failure copy, never a traceback
+            from hermes_cli.gateway_owner_restart import exit_on_stopped_wait
+            exit_on_stopped_wait(self, e)  # -q: Ctrl+C during a gateway restart exits 130, not init-failure 1
             from hermes_cli.gateway_chat import exit_on_resume_refusal
             exit_on_resume_refusal(e)  # -q: a changed flag on --resume is interactive startup's `Error:` + exit 2
             ChatConsole().print(f"[bold red]{_escape(agent_init_failure_message(e))}[/]")
@@ -722,9 +676,7 @@ class CLIAgentSetupMixin:
             return False
         try:
             runtime = runtime_override or _current_runtime(self)
-            route_signature = _route_signature(model_override or self.model, runtime)
-            from hermes_cli.cli_model_routing import agent_route
-            effective_model, runtime = agent_route(model_override or self.model, runtime)
+            effective_model = model_override or self.model
             # ``/model --once`` has already staged the pick on the CLI and saved the restore
             # snapshot. chat retires the previous agent, so the pick has to be on this one.
             pending_one_turn = getattr(self, "_pending_one_turn_model_restore", None)
@@ -761,9 +713,7 @@ class CLIAgentSetupMixin:
                 provider_data_collection=self._provider_data_collection,
                 openrouter_min_coding_score=self._openrouter_min_coding_score,
                 session_id=self.session_id, platform="cli", session_db=self._session_db,
-                # A single-query process exits right after its turn, so a post-turn review fork
-                # could never finish; it would only cost a full-history request (cron precedent).
-                skip_background_review=single_query_mode,
+                persistence=getattr(self._session_db, "persistence", None),
                 clarify_callback=clarify_callback, connection_callback=connection_callback,
                 connection_update_callback=None if single_query_mode else self._connection_on_change,
                 # The gateway's model-guard refusal is asked like main's own guard; -q cannot answer it.
@@ -796,6 +746,8 @@ class CLIAgentSetupMixin:
             import cli as _cli
             _cli._active_agent_ref = self.agent
             self.agent.control_update_callback = self._mark_automation_stale
+            from hermes_cli.gateway_tools_notify import paint_viewer_turn
+            self.agent.viewer_turn_callback = lambda event: paint_viewer_turn(self, event)
             # Seed the agent's once-per-lifecycle auto_load cache with the bytes the preload
             # thread rendered, so the shared prompt path never re-reads config or skill files.
             _auto_result = getattr(self, "_auto_load_skills_result", None)
@@ -816,7 +768,7 @@ class CLIAgentSetupMixin:
                 seed_credits_at_session_start(self.agent)
             except Exception:
                 pass
-            self._active_agent_route_signature = route_signature
+            self._active_agent_route_signature = _route_signature(effective_model, runtime)
             if getattr(self.agent, "reasoning_pushed", False):
                 # The session holds the pick now; later rebuilds (/fast, /personality, a route change)
                 # must not re-commit it (a resume, a prepare+commit, a receipt, an agent eviction each).
@@ -853,14 +805,14 @@ class CLIAgentSetupMixin:
         if not self._session_db:
             return None
         from cli import logger
-        from hermes_state import SessionResumeTooLargeError
+        from persistence.conversation.messages import ResumeTooLarge
         try:
             safety_check = getattr(self._session_db, "assert_resume_safe", None)
             if not callable(safety_check):
                 return None
             safety_check(getattr(self, "_resume_read_id", None) or self.session_id,
                          **({"tip_only": True} if tip_only else {}))
-        except SessionResumeTooLargeError as exc:
+        except ResumeTooLarge as exc:
             return str(exc)
         except Exception as exc:
             logger.warning(
@@ -891,7 +843,7 @@ class CLIAgentSetupMixin:
         if (kanban_refusal := kanban_resume_refusal(self._session_db, self._resume_read_id)):
             self._console_print(f"[bold red]{_escape(kanban_refusal)}[/]")
             self._resumed = False
-            from hermes_state_ids import new_session_id
+            from session_rules.session_ids import new_session_id
             self.session_id = new_session_id(self.session_start)
             return False
         resume_limit_error = self._resume_history_limit_error()
@@ -924,7 +876,7 @@ class CLIAgentSetupMixin:
         """Render a dim Rich-panel recap of the previous conversation, capped at the last
         ``resume_exchanges`` user/assistant exchanges with a hidden-count indicator."""
         from cli import CLI_CONFIG, _record_output_history_entry, _strip_reasoning_tags, _suspend_output_history
-        from tools.ansi_strip import sanitize_display_text as _sanitize_display_text
+        from utils.text import sanitize_display_text as _sanitize_display_text
         display_history = getattr(self, "_resume_display_history", self.conversation_history)
         if not display_history or self.resume_display == "minimal":
             return

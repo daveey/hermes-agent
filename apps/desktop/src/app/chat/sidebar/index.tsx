@@ -1,24 +1,41 @@
+import { KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
+import { sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation } from 'react-router'
 
 import { PlatformAvatar } from '@/app/messaging/platform-icon'
+import { useSidebarDisplayScope } from '@/app/session/hooks/bot-mode-fetch-scope'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
-import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
-import { Tip } from '@/components/ui/tooltip'
-import { type SessionInfo } from '@/hermes'
+import { KbdGroup } from '@/components/ui/kbd'
+import { SearchField } from '@/components/ui/search-field'
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem
+} from '@/components/ui/sidebar'
+import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
+import { useContributions } from '@/contrib/react/use-contributions'
+import { type SessionInfo, type SessionSearchResult } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { sessionCreatedAt } from '@/lib/session-branch-tree'
+import { comboTokens } from '@/lib/keybinds/combo'
+import { sessionMatchesSearch } from '@/lib/session-search'
 import { normalizeSessionSource, sessionSourceLabel } from '@/lib/session-source'
-import { useExecutionObservationClock } from '@/lib/use-execution-observation-clock'
 import { cn } from '@/lib/utils'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
 import { $cronJobs } from '@/store/cron'
-import { $hiddenGatewayIds } from '@/store/gateway-visibility'
-import { $showsAdvancedChrome } from '@/store/interface-mode'
+import { recordAction } from '@/store/desktop-metrics'
+import { $interfaceMode, $showsAdvancedChrome } from '@/store/interface-mode'
+import { $bindings } from '@/store/keybinds'
 import {
   $dismissedAutoProjectIds,
   $panesFlipped,
@@ -40,12 +57,12 @@ import {
   $sidebarSessionOrderManual,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
-  $sidebarShowAutomated,
   $sidebarStatusFilter,
   $sidebarWorkspaceOrderIds,
   $sidebarWorkspaceParentOrderIds,
   filterVisibleProjects,
   pinSession,
+  SESSION_SEARCH_FOCUS_EVENT,
   setPinnedSessionOrder,
   setSidebarCronOpen,
   setSidebarPinsOpen,
@@ -61,13 +78,14 @@ import {
 } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import {
+  $newChatProfile,
   $profileColors,
   $profiles,
   $profileScope,
   type AgentProfileRoute,
   ALL_PROFILES,
   messagingTotalsKey,
-  sidebarProfileForScope
+  normalizeProfileKey
 } from '@/store/profile'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
 import { $projectScope, ALL_PROJECTS, exitProjectScope } from '@/store/project-scope'
@@ -79,19 +97,23 @@ import {
   $projectTree,
   $projectTreeLoading,
   $reposScanning,
+  enterProject,
   followEnteredProjectCwd,
   openProjectCreate,
   refreshProjects,
   refreshProjectTree,
+  refreshWorktrees,
   scanAndRecordRepos
 } from '@/store/projects'
 import {
   $prBranchBySession,
   $pullRequestsByBranch,
+  pullRequestBucket,
   recoverSessionPullRequests,
   refreshPullRequests,
   sessionPrKey
 } from '@/store/pull-requests'
+import { openRouteTile } from '@/store/route-tiles'
 import {
   $cronSessions,
   $gatewayState,
@@ -104,63 +126,57 @@ import {
   $sessionsLoading,
   $unreadFinishedSessionIds,
   markAllSessionsRead,
+  ownerLookupSessionRows,
   sessionPinId
 } from '@/store/session'
-import { $sessionDotStateById } from '@/store/session-dot-state'
+import { $sessionDotStateById, sessionStatusBucket } from '@/store/session-dot-state'
 import { $focusedSessionIsTile, $focusedStoredSessionId } from '@/store/session-focus'
 import { $unconfirmedPinWrites } from '@/store/session-pin-sync'
 import { $removedSessionIds } from '@/store/session-removal'
+import { $workingSessionIds } from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread } from '@/store/session-unread-remote'
-import { sessionHiddenAsAutomated } from '@/store/sidebar-automated'
-import { $sidebarSessionRank, $sidebarSessionRankIds } from '@/store/sidebar-sort'
+import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
+import { SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
+import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
-import { type AppView } from '../../routes'
+import { type AppView, SIDEBAR_NAV_AREA, type SidebarNavContribution } from '../../routes'
 import type { SidebarNavItem } from '../../types'
-import { type NewSessionSplitHandler } from '../new-session-drag'
+import { type NewSessionSplitHandler, startNewSessionDrag } from '../new-session-drag'
 
-import { useArchivedView } from './archived-view'
-import { SidebarPinnedAndBackgroundSections } from './background-section'
 import { SidebarSectionAddButton } from './chrome'
 import { SidebarCronJobsSection } from './cron-jobs-section'
-import { SidebarDraftSections } from './draft-sections'
-import {
-  enteredContentExists,
-  enteredPresentation,
-  EnteredPresentationMenu,
-  enteredPrimaryChrome,
-  EnteredProjectMembers,
-  useEnteredMember
-} from './entered-project-members'
 import { SidebarFilterMenu } from './filter-menu'
 import { buildGatewaySessionGroups, scopeGatewaySessionGroups, useGatewaySessionGroups } from './gateway-group-model'
 import { SidebarLoadMoreRow } from './load-more-row'
+import { navItemActive, NavItemTrailing, useSidebarNavItems } from './nav-items'
 import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
-import { ownerChatPolicy } from './owner-chats'
 import { filterSessionsByProfileScope } from './profile-scope'
 import { ProfileRail } from './profile-switcher'
 import { ProjectDialog } from './project-dialog'
-import { sidebarProjectPolicy as projectPolicy } from './project-filter'
+import { filterToSessionBearingProjects, resolveLiveProjectFilter } from './project-filter'
 import {
+  enteredProjectLiveRows,
   excludeProjectSessions,
-  knownProjectsOf,
   orderProjectsByIds,
+  overlayLiveLanes,
+  overlayLivePreviews,
+  PROJECT_PREVIEW_COUNT,
   ProjectBackRow,
+  ProjectMenu,
   projectTreeCwd,
   sessionBucketId,
+  sessionMatchesProjectFilter,
   sessionRecency as sessionTime,
   type SidebarProjectTree,
   type SidebarWorkspaceTree,
   sortProjectsForOverview,
   StartWorkButton,
   useGatewayProjectTree,
-  withProvisionalHome
+  useRepoWorktreeMap
 } from './projects'
-import { presentationNavigation as navigation } from './projects/presentation-navigation'
-import { useSessionOwners } from './projects/use-gateway-project-tree'
 import { WorktreeDialog } from './projects/worktree-dialog'
-import { mergeSearchResults } from './search-results'
-import { SidebarSearchEmpty, SidebarSearchFailure } from './search-states'
+import { searchResultToSession } from './search-result-to-session'
 import {
   hasSessionArea,
   SidebarBlankState,
@@ -169,20 +185,13 @@ import {
   SidebarSessionSkeletons,
   SidebarStorageCorruptNotice
 } from './section-states'
-import { GlobalSessionRenameDialog } from './session-actions-menu'
-import { resolvePinnedSessions, sessionPinIndex, useOfflineFallback } from './session-index'
-import { SessionSearchField } from './session-search-field'
+import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
-import {
-  useEnterOverviewProject,
-  useMarkSidebarRows,
-  useOverviewPreviews as useOverview
-} from './use-overview-previews'
+import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
+import { useEnteredProjectSessions } from './use-entered-project-sessions'
 import { useServerSessionSearch } from './use-server-session-search'
-import { useSessionFilters } from './use-session-filters'
-import { useSidebarDndSensors } from './use-sidebar-dnd-sensors'
 
-export { mergeSearchResults, searchResultToSession, stripFtsMarkers } from './search-results'
+export { searchResultToSession, stripFtsMarkers } from './search-result-to-session'
 
 // Non-session groups (messaging platforms) stay compact: show a few rows up
 // front, reveal more in larger steps on demand. Keeps a busy platform from
@@ -226,6 +235,60 @@ const HEADER_ACTION_BTN =
 const HEADER_NAV_BTN =
   'text-(--ui-text-tertiary) opacity-70 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground hover:opacity-100 focus-visible:opacity-100'
 
+// FTS results cover sessions that aren't in the loaded page; synthesize a
+// minimal SessionInfo so they render in the same row component (resume works
+// by id; the snippet stands in for the preview).
+
+export function mergeSearchResults(
+  sortedSessions: readonly SessionInfo[],
+  query: string,
+  serverMatches: readonly SessionSearchResult[],
+  sessionByAnyId: ReadonlyMap<string, SessionInfo>,
+  searchPending: boolean
+): SessionInfo[] {
+  if (!query) {
+    return []
+  }
+
+  // While the request is in flight the client's own recency-ordered matches
+  // are all there is — instant feedback while typing, and no leftovers from
+  // whatever the previous query's request returned. Once the ranked server
+  // response lands, it decides the order: the backend runs direct id matches
+  // before FTS content hits, so pasting a session's exact id must keep that
+  // hit on top instead of letting newer quoting sessions bury it.
+  const out = new Map<string, SessionInfo>()
+
+  if (searchPending) {
+    for (const s of sortedSessions) {
+      if (sessionMatchesSearch(s, query)) {
+        out.set(s.id, s)
+      }
+    }
+
+    return [...out.values()]
+  }
+
+  for (const match of serverMatches) {
+    if (out.has(match.session_id)) {
+      continue
+    }
+
+    const loaded = sessionByAnyId.get(match.session_id)
+    out.set(match.session_id, loaded ?? searchResultToSession(match))
+  }
+
+  // Client-only matches that the server didn't return (e.g. cwd/git-branch
+  // fields the FTS index doesn't cover) still deserve a row — after the
+  // ranked hits, in recency order.
+  for (const s of sortedSessions) {
+    if (!out.has(s.id) && sessionMatchesSearch(s, query)) {
+      out.set(s.id, s)
+    }
+  }
+
+  return [...out.values()]
+}
+
 interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
   currentView: AppView
   onNavigate: (item: SidebarNavItem) => void
@@ -233,14 +296,14 @@ interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
   onRetrySessions: () => Promise<void> | void
   onLoadMoreMessaging?: (platform: string) => Promise<void> | void
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
-  onDeleteSession: (sessionId: string) => void
+  onDeleteSession: (sessionId: string, session?: SessionInfo) => void
   onArchiveSession: (sessionId: string, session?: SessionInfo) => void
-  onBranchSession: (sessionId: string) => void
+  onBranchSession: (sessionId: string, profile?: string, session?: SessionInfo) => void
   onNewSessionInWorkspace: (path: null | string, owner?: AgentProfileRoute) => void
   /** Create a brand-new session and open it as a tile. `dir` is the dock edge
    *  (or `center` to stack a tab); `anchor`/`before` optionally pin it to a
    *  specific zone / tab-strip slot, and `cwd` pins it to a project's path —
-   *  used by the new-session drags (the section and project "+"
+   *  used by the new-session drags (the "New session" row and the project "+"
    *  buttons), which land a fresh session exactly where it's dropped. The
    *  context-menu "Open in split" path passes just a `dir`. */
   onNewSessionSplit: NewSessionSplitHandler
@@ -250,10 +313,11 @@ interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
 
 export function ChatSidebar({
   currentView: routeView,
+  onNavigate,
   onLoadMoreSessions,
   onRetrySessions,
   onLoadMoreMessaging,
-  onResumeSession: resumeSession,
+  onResumeSession,
   onDeleteSession,
   onArchiveSession,
   onBranchSession,
@@ -264,7 +328,45 @@ export function ChatSidebar({
 }: ChatSidebarProps) {
   const { t } = useI18n()
   const s = t.sidebar
+  const { pathname } = useLocation()
+  // Contributed nav rows (plugins pairing a page with a sidebar entry) render
+  // below the built-ins with the same chrome; active = at their route.
+  const navContributions = useContributions(SIDEBAR_NAV_AREA)
+
+  const contributedNav = useMemo<SidebarNavItem[]>(
+    () =>
+      navContributions.flatMap(c => {
+        const data = c.data as Partial<SidebarNavContribution> | undefined
+
+        if (!data?.path?.startsWith('/') || !data.label) {
+          return []
+        }
+
+        const codicon = data.codicon || 'plug'
+
+        return [
+          {
+            id: c.id,
+            label: data.label,
+            icon: (props: { className?: string }) => <Codicon name={codicon} {...props} />,
+            route: data.path,
+            tier: data.tier
+          }
+        ]
+      }),
+    [navContributions]
+  )
+
+  const interfaceMode = useStore($interfaceMode)
   const showsAdvancedChrome = useStore($showsAdvancedChrome)
+
+  // Nav preferences (`sidebarNav.prefs` contributions): a plugin may hide rows
+  // or re-order them. Merged here, at render, from the registry — so the
+  // preference never mutates the default list, and a plugin's disable/reload
+  // disposes its contribution and the rows come straight back.
+  const navPrefs = useContributions(SIDEBAR_NAV_PREFS_AREA)
+
+  const navItems = useSidebarNavItems(contributedNav, interfaceMode, navPrefs)
 
   const panesFlipped = useStore($panesFlipped)
   const grouping = useStore($sidebarGrouping)
@@ -278,15 +380,12 @@ export function ChatSidebar({
   const pullRequests = useStore($pullRequestsByBranch)
   const filtersActive = useStore($sidebarFiltersActive)
   const showArchived = useStore($sidebarShowArchived)
-  const showAutomated = useStore($sidebarShowAutomated)
   const cardRows = useStore($sidebarCardRows)
-  const archive = useArchivedView(showArchived)
-  const archivedSessions = archive.sessions
+  const archivedSessions = useStore($archivedSessions)
   const dotStates = useStore($sessionDotStateById)
   // The active sort key as an id order. The flat list applies it within its
   // dividers; groups apply it to their own lanes.
   const sortOrderIds = useStore($sidebarSessionRankIds)
-  const sessionRank = useStore($sidebarSessionRank)
   const agentsGrouped = grouping === 'project'
   const showAllSessions = useStore($sidebarShowAllSessions)
   const pinnedSessionIds = useStore($pinnedSessionIds)
@@ -299,7 +398,7 @@ export function ChatSidebar({
   const selectedSessionId = useStore($focusedStoredSessionId)
   const focusedSessionIsTile = useStore($focusedSessionIsTile)
   const currentView = focusedSessionIsTile ? 'chat' : routeView
-  const { onResumeSession, sessions } = useOfflineFallback(useStore($sessions), resumeSession)
+  const sessions = useStore($sessions)
   const cronSessions = useStore($cronSessions)
   const cronJobs = useStore($cronJobs)
   const messagingSessions = useStore($messagingSessions)
@@ -317,13 +416,9 @@ export function ChatSidebar({
   // `unread` prop mirrors what the dot paints; flip it and let the backend
   // become the truth (optimistic update + rollback in markSessionUnread).
   const toggleUnread = (storedId: string) => {
-    const row = $sessions.get().find(r => r.id === storedId)
+    const row = ownerLookupSessionRows().find(r => r.id === storedId)
 
-    if (!row) {
-      return
-    }
-
-    markSessionUnread(storedId, row.unread !== true).catch(err => notifyError(err, s.row.unreadFailed))
+    row && markSessionUnread(storedId, row.unread !== true).catch(err => notifyError(err, s.row.unreadFailed))
   }
 
   // Only surface the profile switcher when more than one profile exists, so
@@ -333,7 +428,7 @@ export function ChatSidebar({
   // profile while scope is still ALL (persisted), the rail is hidden and they'd
   // otherwise be stuck in the grouped view with no way out.
   const showAllProfiles = multiProfile && profileScope === ALL_PROFILES
-  const messagingProfile = sidebarProfileForScope(profileScope)
+  const [displayScope, messagingProfile, searchScope] = useSidebarDisplayScope(profileScope)
   const agentOrderIds = useStore($sidebarSessionOrderIds)
   const agentOrderManual = useStore($sidebarSessionOrderManual)
   const workspaceOrderIds = useStore($sidebarWorkspaceOrderIds)
@@ -342,7 +437,15 @@ export function ChatSidebar({
   const projects = useStore($projects)
   const projectTree = useStore($projectTree)
   const projectOwners = useStore($projectOwnerBySessionId)
-  const knownProjects = useMemo(() => knownProjectsOf(projectTree), [projectTree])
+
+  // The persisted project filter's storage is shared across profiles, so ids
+  // picked in another profile don't resolve in the active one and the raw
+  // membership whitelist empties every tier of the sidebar (#96246). Narrow
+  // to ids the ACTIVE tree resolves; dead ids are inert, not fatal.
+  const projectFilter = useMemo(
+    () => resolveLiveProjectFilter(persistedProjectFilter, projectTree),
+    [persistedProjectFilter, projectTree]
+  )
 
   const projectTreeLoading = useStore($projectTreeLoading)
   const removedSessionIds = useStore($removedSessionIds)
@@ -351,19 +454,53 @@ export function ChatSidebar({
   const projectScope = useStore($projectScope)
   const gatewayState = useStore($gatewayState)
   const dismissedAutoProjects = useStore($dismissedAutoProjectIds)
+  const newSessionCombo = useStore($bindings)['session.new']?.[0]
+  const newSessionKbd = newSessionCombo ? comboTokens(newSessionCombo) : []
   const [searchQuery, setSearchQuery] = useState('')
-
+  const [newSessionKbdFlash, setNewSessionKbdFlash] = useState(false)
   const [messagingLoadMorePending, setMessagingLoadMorePending] = useState<Record<string, boolean>>({})
   const [recentsLoadMorePending, setRecentsLoadMorePending] = useState(false)
   const messagingOpenIds = useStore($sidebarMessagingOpenIds)
   // Per-platform count of rows currently revealed (starts at NON_SESSION_INITIAL_ROWS).
   const [messagingVisible, setMessagingVisible] = useState<Record<string, number>>({})
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const trimmedQuery = searchQuery.trim()
+
+  // Hotkey (session.focusSearch) → focus the field once it's mounted.
+  useEffect(() => {
+    const onFocus = () => searchInputRef.current?.focus({ preventScroll: true })
+
+    window.addEventListener(SESSION_SEARCH_FOCUS_EVENT, onFocus)
+
+    return () => window.removeEventListener(SESSION_SEARCH_FOCUS_EVENT, onFocus)
+  }, [])
+
+  // Flash the ⌘N hint full-opacity (no transition) for the press, so hitting
+  // the shortcut visibly pings its affordance in the sidebar.
+  useEffect(() => {
+    let timeout: ReturnType<typeof setTimeout> | undefined
+
+    const onShortcut = () => {
+      setNewSessionKbdFlash(true)
+      clearTimeout(timeout)
+      timeout = setTimeout(() => setNewSessionKbdFlash(false), 140)
+    }
+
+    window.addEventListener('hermes:new-session-shortcut', onShortcut)
+
+    return () => {
+      window.removeEventListener('hermes:new-session-shortcut', onShortcut)
+      clearTimeout(timeout)
+    }
+  }, [])
 
   const activeSidebarSessionId = currentView === 'chat' ? selectedSessionId : null
   const profileRailVisible = useStore($profileRailVisible)
 
-  const dndSensors = useSidebarDndSensors()
+  const dndSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+  )
 
   // Profile scope = the "workspace switcher" context. Concrete scope shows only
   // that profile's sessions (clean rows, no per-row tags); ALL fans every
@@ -378,120 +515,87 @@ export function ChatSidebar({
   const scopedSessions = useMemo(() => {
     const pool = showArchived ? archivedSessions : sessions
 
-    return filterSessionsByProfileScope(pool, profileScope)
-  }, [sessions, archivedSessions, showArchived, profileScope])
-
-  // The tree the sidebar renders and filters by: the backend's, plus a Home
-  // node when a fresh row only Home can show arrives before the tree has one.
-  // Built from the unfiltered rows, so filters narrow it like any other node.
-  const visibleProjectTree = useMemo(
-    () =>
-      showArchived
-        ? projectTree
-        : withProvisionalHome(projectTree, scopedSessions, projects, {
-            known: knownProjects,
-            owners: projectOwners,
-            removed: removedSessionIds
-          }),
-    [showArchived, projectTree, scopedSessions, projects, knownProjects, projectOwners, removedSessionIds]
-  )
-
-  // The persisted project filter's storage is shared across profiles, so ids
-  // picked in another profile don't resolve in the active one and the raw
-  // membership whitelist empties every tier of the sidebar (#96246). Narrow
-  // to ids the ACTIVE tree resolves; dead ids are inert, not fatal.
-  const navigationOwners = useSessionOwners()
-
-  const navigationGroups = useMemo(
-    () =>
-      navigation.catalog(
-        visibleProjectTree,
-        scopedSessions,
-        navigationOwners.foreignOwner,
-        activeConnectionId ?? undefined
-      ),
-    [visibleProjectTree, scopedSessions, navigationOwners, activeConnectionId]
-  )
-
-  const projectFilter = useMemo(
-    () => navigation.expandFilter(persistedProjectFilter, navigationGroups),
-    [persistedProjectFilter, navigationGroups]
-  )
+    return filterSessionsByProfileScope(pool, displayScope)
+  }, [sessions, archivedSessions, showArchived, displayScope])
 
   // One predicate for the status/project filters, so the flat list and the
   // project lanes narrow by the same rule. A project lane holds rows the loaded
   // page may not, so it has to be answerable per session rather than by
   // membership in the filtered set. Detached rows file under the Home bucket id
   // (same rule as the overview overlay), so filtering to Home keeps Home's rows.
-  const hiddenGatewayIds = useStore($hiddenGatewayIds)
-  const gatewayRegistry = useStore($connectionsRegistry)
+  const sessionMatchesFilters = useCallback(
+    (session: SessionInfo) => {
+      if (statusFilter.length && !statusFilter.includes(sessionStatusBucket(dotStates[session.id]))) {
+        return false
+      }
 
-  const executionRows = useMemo(
-    () => [sessions, messagingSessions, projectTree],
-    [sessions, messagingSessions, projectTree]
+      // Narrowing to a few of the profiles on screen. Scoped to one profile the
+      // list is already that profile's, so a stale selection can't blank it.
+      if (showAllProfiles && profileFilter.length && !profileFilter.includes(normalizeProfileKey(session.profile))) {
+        return false
+      }
+
+      if (prFilter.length) {
+        const key = sessionPrKey(session)
+
+        if (!prFilter.includes(pullRequestBucket(key ? pullRequests[key] : undefined))) {
+          return false
+        }
+      }
+
+      // Same membership the sidebar groups and colors by (backend owner first,
+      // cwd walk otherwise), so a filtered row lands in the lane the user
+      // picked it from.
+      return sessionMatchesProjectFilter(session, projectFilter, projects, projectOwners)
+    },
+    [
+      statusFilter,
+      projectFilter,
+      profileFilter,
+      showAllProfiles,
+      prFilter,
+      pullRequests,
+      projects,
+      projectOwners,
+      dotStates
+    ]
   )
 
-  const executionNow = useExecutionObservationClock(executionRows)
+  const filtersNarrow =
+    statusFilter.length > 0 ||
+    projectFilter.length > 0 ||
+    prFilter.length > 0 ||
+    (showAllProfiles && profileFilter.length > 0)
 
-  const { filtersNarrow, overviewNarrow, pluginFilters, sessionMatchesFilters, visibleSessions } = useSessionFilters({
-    dotStates,
-    executionNow,
-    gatewayRegistry,
-    hiddenGatewayIds,
-    knownProjects,
-    navigationGroups,
-    pinnedSessionIds,
-    prFilter,
-    profileFilter,
-    projectFilter,
-    projectOwners,
-    projects,
-    pullRequests,
-    scopedSessions,
-    showAllProfiles,
-    showAutomated,
-    statusFilter
-  })
+  const visibleSessions = useMemo(
+    () => (filtersNarrow ? scopedSessions.filter(sessionMatchesFilters) : scopedSessions),
+    [scopedSessions, filtersNarrow, sessionMatchesFilters]
+  )
 
   // Recents by activity (last_active || started_at). User send stamps
   // last_active immediately. Ordering by status doesn't sort here — it re-slots
   // rows *inside* whatever dividers are on, via sortOrderIds below — so the
   // date buckets stay chronological either way.
-  // [daveey] Except under the "created" key, which must not move a row when
-  // it gets a reply — see sessions-section's `timeOf`.
-  const sortedSessions = useMemo(() => {
-    const timeOf = ordering === 'created' ? sessionCreatedAt : sessionTime
-
-    return [...visibleSessions].sort((a, b) => timeOf(b) - timeOf(a))
-  }, [visibleSessions, ordering])
+  const sortedSessions = useMemo(
+    () => [...visibleSessions].sort((a, b) => sessionTime(b) - sessionTime(a)),
+    [visibleSessions]
+  )
 
   const visibleCronSessions = useMemo(
-    () => filterSessionsByProfileScope(cronSessions, profileScope),
-    [cronSessions, profileScope]
+    () => filterSessionsByProfileScope(cronSessions, displayScope),
+    [cronSessions, displayScope]
   )
 
-  // [daveey] A bot profile's platform threads (Slack followers…) are
-  // automated too: same predicate as recents and the project lanes.
   const visibleMessagingSessions = useMemo(
-    () =>
-      filterSessionsByProfileScope(messagingSessions, profileScope).filter(
-        session =>
-          !sessionHiddenAsAutomated(session, showAutomated, {
-            nowSeconds: executionNow,
-            dotState: dotStates[session.id] ?? 'idle',
-            pinnedIds: pinnedSessionIds
-          })
-      ),
-    [messagingSessions, profileScope, showAutomated, dotStates, pinnedSessionIds, executionNow]
+    () => filterSessionsByProfileScope(messagingSessions, displayScope),
+    [messagingSessions, displayScope]
   )
 
-  const sessionByAnyId = sessionPinIndex.useIndex(
-    visibleSessions,
-    visibleCronSessions,
-    visibleMessagingSessions,
-    projectTree,
-    profileScope,
-    sessionMatchesFilters
+  // Index sessions by every id a pin might be stored under — recents, cron,
+  // AND messaging, since all three can be pinned (see session-index.ts).
+  const sessionByAnyId = useMemo(
+    () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
+    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
   )
 
   // Local pin ids first (hand-picked order), then server-flagged pins the
@@ -509,8 +613,26 @@ export function ChatSidebar({
     [pinnedSessionIds, sessionByAnyId, visibleSessions, cronSessions, messagingSessions, unconfirmedPinWrites]
   )
 
-  // Unresolved stored ids must not hide a row that Pinned cannot render.
-  const pinnedIdentitySet = useMemo(() => sessionPinIndex.identities(pinnedSessions), [pinnedSessions])
+  // Every id a pin is reachable under: the raw stored ids, plus BOTH identities
+  // of each session we resolved one to. A pin is stored on the durable lineage
+  // root, but the lists that must filter it out are fed from three independent
+  // fetches (recents, the messaging slice, the backend project tree) and each
+  // can surface the same conversation under either its live tip or its root.
+  // Comparing one identity against the other is how a pinned session ended up
+  // rendered twice — once in Pinned, once in its project group.
+  const pinnedIdentitySet = useMemo(() => {
+    const ids = new Set(pinnedSessionIds)
+
+    for (const session of pinnedSessions) {
+      ids.add(session.id)
+
+      if (session._lineage_root_id) {
+        ids.add(session._lineage_root_id)
+      }
+    }
+
+    return ids
+  }, [pinnedSessionIds, pinnedSessions])
 
   // A pinned session belongs to the Pinned section and nowhere else, so every
   // other list filters it out. Match on either identity the row carries — a
@@ -526,25 +648,25 @@ export function ChatSidebar({
   // anything the active filters exclude, so filtering works the same whether
   // you're looking at the flat list or the lanes.
   const isHiddenFromProjects = useCallback(
-    (s: SessionInfo) => ownerChatPolicy.hiddenFromProjects(s, isPinnedSession, filtersNarrow, sessionMatchesFilters),
+    (session: SessionInfo) => isPinnedSession(session) || (filtersNarrow && !sessionMatchesFilters(session)),
     [isPinnedSession, filtersNarrow, sessionMatchesFilters]
   )
 
-  const { searchPending, serverMatches, searchFailed, retrySearch } = useServerSessionSearch(trimmedQuery, profileScope)
+  const { searchPending, serverMatches } = useServerSessionSearch(trimmedQuery, searchScope)
 
   const searchResults = useMemo(
     () => mergeSearchResults(sortedSessions, trimmedQuery, serverMatches, sessionByAnyId, searchPending),
     [sortedSessions, trimmedQuery, serverMatches, sessionByAnyId, searchPending]
   )
 
-  const agentSessions = useMemo(
-    () => sortedSessions.filter(s => !ownerChatPolicy.outsideOrdinaryLists(s, isPinnedSession)),
+  const unpinnedAgentSessions = useMemo(
+    () => sortedSessions.filter(s => !isPinnedSession(s)),
     [sortedSessions, isPinnedSession]
   )
 
   useEffect(() => {
     const next = resolveManualSessionOrderIds(
-      agentSessions.map(s => s.id),
+      unpinnedAgentSessions.map(s => s.id),
       agentOrderIds,
       agentOrderManual
     )
@@ -562,13 +684,13 @@ export function ChatSidebar({
     if (next.length && !sameIds(next, agentOrderIds)) {
       setSidebarSessionOrderIds(next)
     }
-  }, [agentOrderIds, agentOrderManual, agentSessions])
+  }, [agentOrderIds, agentOrderManual, unpinnedAgentSessions])
 
   // Recents render in recency order. The hand-picked order is layered on per date group inside the
   // section (orderRowsWithinGroups) rather than baked into the list here, so a drag ranks a row
   // among its own day's chats instead of flattening the whole sidebar into an undated manual mode.
-  const { owners, ownerKey, tree: gatewayProjectTree } = useGatewayProjectTree(visibleProjectTree, agentSessions)
-  const ownerSessions = ownerChatPolicy.additionalOwners(sortedSessions, pinnedSessions, ownerKey)
+  const agentSessions = unpinnedAgentSessions
+  const { owners, ownerKey, tree: gatewayProjectTree } = useGatewayProjectTree(projectTree, agentSessions)
 
   // Recents are local-only: messaging-platform sessions are fetched as their
   // own slice ($messagingSessions) and rendered in self-managed per-platform
@@ -769,17 +891,13 @@ export function ChatSidebar({
   )
 
   // ── Projects: the single top-level model (authoritative, from the backend) ──
-  // `projects.tree` unifies explicit projects + auto repos (worktrees folded); the desktop only layers view state
-  // (dismissals, repo/lane order, overview sort). Membership is the backend tree's, never re-derived.
+  // `projects.tree` already unifies explicit projects + auto repos and folds
+  // linked worktrees under their main repo. The desktop only layers local view
+  // state on top: dismissed auto-projects, persisted repo/lane order, and the
+  // overview sort. Membership is the backend tree's (plus other gateways' rows), never re-derived.
   const projectModel = useMemo<SidebarProjectTree[]>(() => {
     const sorted = sortProjectsForOverview(
-      navigation
-        .shown(
-          filterVisibleProjects(gatewayProjectTree, dismissedAutoProjects),
-          projectScope,
-          navigationGroups,
-          dismissedAutoProjects
-        )
+      filterToSessionBearingProjects(filterVisibleProjects(gatewayProjectTree, dismissedAutoProjects))
         // A filtered-out project drops its whole lane, header included — hiding
         // only its rows would leave a row of empty folders behind.
         .filter(project => !projectFilter.length || projectFilter.includes(project.id))
@@ -795,8 +913,7 @@ export function ChatSidebar({
             isHiddenFromProjects
           )
         ),
-      activeProjectId,
-      projectPolicy.order(ordering)
+      activeProjectId
     )
 
     // Manual drag-order over the sorted list; dedupe by id (Windows path casing across profiles).
@@ -812,15 +929,12 @@ export function ChatSidebar({
       return true
     })
 
-    return orderProjectsByIds(deduped, projectOrderIds, projectPolicy.order(ordering))
+    return orderProjectsByIds(deduped, projectOrderIds)
   }, [
     gatewayProjectTree,
-    navigationGroups,
-    projectScope,
     dismissedAutoProjects,
     orderRepos,
     activeProjectId,
-    ordering,
     projectFilter,
     projectOrderIds,
     isHiddenFromProjects,
@@ -838,45 +952,120 @@ export function ChatSidebar({
   const projectsActive = Boolean(agentProjectTree?.length)
 
   // The overview node for the entered project (structure + counts, empty lanes).
-  const {
-    overview: overviewEnteredProject,
-    members: groupedEnteredMembers,
-    grouped
-  } = enteredPresentation(agentProjectTree, projectScope, activeConnectionId)
+  const overviewEnteredProject =
+    projectsActive && projectScope !== ALL_PROJECTS
+      ? agentProjectTree?.find(node => node.id === projectScope)
+      : undefined
 
   const inProject = Boolean(overviewEnteredProject)
   const enteredProjectId = overviewEnteredProject?.id
 
-  const enteredMemberOptions = {
-    gatewayReady,
-    projectTree,
-    scope: `${activeConnectionId}:${profileScope}`,
-    grouped,
-    orderRepos,
-    isHiddenFromProjects,
-    agentSessions,
-    owners,
-    removedSessionIds,
-    projectOwners,
-    projects,
-    knownProjects,
-    ownerKey,
-    showAllProfiles
-  }
-
-  const primaryMember = useEnteredMember(overviewEnteredProject, enteredMemberOptions)
-
+  // Entering a project lazily hydrates its full lanes (repo -> lane -> sessions)
+  // from the backend — same grouping/ids as the overview, just with rows.
   const {
-    project: enteredProject,
-    content: enteredProjectContent,
-    liveSessions: enteredProjectOverlaySessions,
-    repoWorktrees: scopedRepoWorktrees,
+    project: enteredProjectTree,
     failed: projectLoadFailed,
     loading: projectLoading,
     retry: retryProject
-  } = enteredPrimaryChrome(primaryMember, grouped)
+  } = useEnteredProjectSessions(enteredProjectId, gatewayReady, projectTree, `${activeConnectionId}:${profileScope}`)
 
-  const hasEnteredContent = enteredContentExists(enteredProjectContent, groupedEnteredMembers)
+  // Prefer the hydrated tree; fall back to the overview node (empty lanes) while
+  // the drill-in fetch is in flight, so the header/structure render immediately.
+  const enteredProject = useMemo<SidebarProjectTree | undefined>(() => {
+    if (!overviewEnteredProject) {
+      return undefined
+    }
+
+    const hydrated =
+      enteredProjectTree && enteredProjectTree.id === overviewEnteredProject.id
+        ? enteredProjectTree
+        : overviewEnteredProject
+
+    // The live-session overlay (creates/evictions) is applied per-repo in
+    // RepoFlatSection, AFTER the visual git-worktree lanes are merged in (so
+    // out-of-tree worktrees can be placed). Here we just order the snapshot and
+    // drop pinned rows — the hydrated lanes come straight from the backend, so
+    // they haven't been through projectModel's filter.
+    // The label comes from the overview node either way — that's the model's
+    // presentation copy (Home is translated there), not the raw payload's.
+    return excludeProjectSessions(
+      { ...hydrated, label: overviewEnteredProject.label, repos: orderRepos(hydrated.repos) },
+      isHiddenFromProjects
+    )
+  }, [overviewEnteredProject, enteredProjectTree, orderRepos, isHiddenFromProjects])
+
+  const enteredProjectOverlaySessions = useMemo(
+    () => enteredProjectLiveRows(overviewEnteredProject, agentSessions, owners),
+    [agentSessions, overviewEnteredProject, owners]
+  )
+
+  // Overlay live `$sessions` onto the entered project so a just-created session
+  // (which the backend snapshot hasn't folded in yet) counts as content and
+  // renders immediately. Also carry over the overview's current preview rows:
+  // its project tree and the separately hydrated drill-in can resolve at
+  // different times, but a row visible in the overview must not disappear on
+  // entry. The backend seeds each project folder as an (empty) repo, so the
+  // overlay always has a lane to place a missing in-project session into.
+  const enteredProjectContent = useMemo(
+    () =>
+      enteredProject
+        ? overlayLiveLanes(enteredProject, enteredProjectOverlaySessions, removedSessionIds, projectOwners, ownerKey)
+        : undefined,
+    [enteredProject, enteredProjectOverlaySessions, removedSessionIds, projectOwners, ownerKey]
+  )
+
+  const scopedRepoPaths = useMemo(
+    () =>
+      enteredProject ? enteredProject.repos.map(repo => repo.path).filter((path): path is string => Boolean(path)) : [],
+    [enteredProject]
+  )
+
+  // git worktree list is a VISUAL-only enhancer (empty lanes); never membership.
+  const inEnteredProject = Boolean(enteredProject && !showAllProfiles)
+  const [scopedRepoWorktrees] = useRepoWorktreeMap(scopedRepoPaths, inEnteredProject, enteredProject)
+
+  // Re-probe worktree lanes on out-of-band git changes the renderer can't see.
+  // A turn can `git worktree add/remove` in the terminal (e.g. you ask Hermes to
+  // "remove that worktree"), and the window never blurs during an in-app chat,
+  // so nothing would otherwise re-run the visual probe. Re-sync when a working
+  // session settles (its turn finished) or the window refocuses (an external
+  // terminal may have changed things) — only while a project is entered, and
+  // only the cheap per-repo `git worktree list`, never the heavy tree scan.
+  //
+  // Listened to rather than rendered from: a settling turn is a side effect,
+  // and reading it with `useStore` repainted this whole component — every
+  // section, every row — on each status edge, to run an effect that touches no
+  // markup. The rows subscribe to their own status, so nothing above them needs
+  // to re-render for one of them to change color.
+  useEffect(() => {
+    if (!inEnteredProject) {
+      return
+    }
+
+    let previous = $workingSessionIds.get()
+
+    return $workingSessionIds.listen(working => {
+      // A session leaving the working set means its turn just completed.
+      const aTurnSettled = previous.some(id => !working.includes(id))
+
+      previous = working
+
+      if (aTurnSettled) {
+        refreshWorktrees()
+      }
+    })
+  }, [inEnteredProject])
+
+  useEffect(() => {
+    if (!inEnteredProject) {
+      return
+    }
+
+    const onFocus = () => refreshWorktrees()
+    window.addEventListener('focus', onFocus)
+
+    return () => window.removeEventListener('focus', onFocus)
+  }, [inEnteredProject])
 
   const lastProjectCwdSyncRef = useRef<null | string>(null)
 
@@ -914,18 +1103,29 @@ export function ChatSidebar({
   }, [projectScope, projectsActive, enteredProject])
 
   // The project overview (drill-in list) vs. the entered project's content.
-  const overviewCandidates = projectsActive && !inProject ? agentProjectTree : undefined
+  const projectOverview = projectsActive && !inProject ? agentProjectTree : undefined
 
-  const [projectOverview, overviewPreviews] = useOverview(overviewCandidates, agentSessions, projects, {
-    showAllSessions,
-    narrow: overviewNarrow,
-    isHidden: isHiddenFromProjects,
-    ownerPolicy: owners,
-    removed: removedSessionIds,
-    owners: projectOwners,
-    known: knownProjects,
-    rank: sessionRank
-  })
+  // Preview rows come from the backend tree (each project carries its
+  // most-recent sessions), overlaid with live $sessions so a just-created
+  // session shows under its project instantly (and with its working arc),
+  // matching the flat Recents list. Keyed by project id for the rows.
+  const overviewPreviews = useMemo<Record<string, SessionInfo[]>>(
+    () =>
+      overlayLivePreviews(
+        projectOverview ?? [],
+        agentSessions,
+        projects,
+        showAllSessions ? Infinity : PROJECT_PREVIEW_COUNT,
+        {
+          ownerKey,
+          removed: removedSessionIds,
+          // Rank before the trim, so "3 priciest in this project" isn't "3 most
+          // recent, priciest first".
+          rankIds: sortOrderIds
+        }
+      ),
+    [projectOverview, agentSessions, projects, removedSessionIds, sortOrderIds, showAllSessions, ownerKey]
+  )
 
   // A row's "Show all" hydrates raw backend lanes, which — like the drill-in —
   // must go through the same exclusion as the previews above (pins, filter
@@ -938,7 +1138,7 @@ export function ChatSidebar({
     const counts: Record<string, number> = {}
 
     for (const session of sessions) {
-      const projectId = isHidden(session) ? sessionBucketId(session, projects, projectOwners, knownProjects) : null
+      const projectId = isHidden(session) ? sessionBucketId(session, projects, projectOwners) : null
 
       if (projectId) {
         counts[projectId] = (counts[projectId] ?? 0) + 1
@@ -946,9 +1146,20 @@ export function ChatSidebar({
     }
 
     return { isHidden, counts }
-  }, [sessions, projects, projectOwners, knownProjects, isHiddenFromProjects, removedSessionIds])
+  }, [sessions, projects, projectOwners, isHiddenFromProjects, removedSessionIds])
 
-  const onEnterProject = useEnterOverviewProject(projectModel, syncProjectCwd)
+  const onEnterProject = useCallback(
+    (id: string) => {
+      const project = projectModel.find(node => node.id === id)
+
+      if (project) {
+        syncProjectCwd(project)
+      }
+
+      enterProject(id)
+    },
+    [projectModel, syncProjectCwd]
+  )
 
   // The section header must name what the section is showing. Grouped mode
   // reads "Projects" only while there IS a project switcher to show: a real
@@ -969,7 +1180,10 @@ export function ChatSidebar({
   // Mirror the section's skeleton gate (projectsLoading + nothing to show yet):
   // while the skeleton is up there's no point also spinning the header count.
   const projectsSkeletonVisible =
-    worktreeGroupingActive && projectTreeLoading && !projectOverview?.length && !(inProject && hasEnteredContent)
+    worktreeGroupingActive &&
+    projectTreeLoading &&
+    !projectOverview?.length &&
+    !(inProject && (enteredProject?.sessionCount ?? 0) > 0)
 
   const runKeyedLoad = useCallback(
     (
@@ -1064,14 +1278,7 @@ export function ChatSidebar({
   // Recents and every messaging platform resolve owner groups the same way
   // ([connectionId, profile]), so a platform's groups line up with recents.
   const ownerGrouped = profileScope === ALL_PROFILES && grouping === 'profile'
-
-  // [daveey] Hiding automated chats is the fork's default view, not a narrowed one: a profile whose
-  // chats are all automated (or none) still keeps its empty section.
-  const profileListNarrow =
-    [hiddenGatewayIds, statusFilter, projectFilter, prFilter, pluginFilters].some(list => list.length > 0) ||
-    (showAllProfiles && profileFilter.length > 0)
-
-  const profileGroups = useGatewaySessionGroups(agentSessions, ownerGrouped, profileListNarrow)
+  const profileGroups = useGatewaySessionGroups(agentSessions, ownerGrouped, filtersNarrow)
   const connectionsRegistry = useStore($connectionsRegistry)
   const profileColors = useStore($profileColors)
 
@@ -1086,14 +1293,13 @@ export function ChatSidebar({
   // rather than an exact count, so no COUNT(*) runs per refresh.
   const loadedSessionCount = showAllProfiles ? sessions.length : scopedSessions.length
 
-  // The archived view pages its own cursor — paging the live sessions list
-  // from under it would just fold un-archived rows back in.
-  const hasMoreSessions = archive.pick(
-    archive.hasMore,
-    showAllProfiles
+  // The archived view is its own (single, capped) query — paging the live
+  // sessions list from under it would just fold un-archived rows back in.
+  const hasMoreSessions =
+    !showArchived &&
+    (showAllProfiles
       ? Object.values(sessionProfilesTruncated).some(Boolean)
-      : Boolean(sessionProfilesTruncated[profileScope])
-  )
+      : Boolean(sessionProfilesTruncated[displayScope]))
 
   const displayRecentsCountRef = useRef(0)
   const loadedRecentsCountRef = useRef(0)
@@ -1138,6 +1344,14 @@ export function ChatSidebar({
     }
   }, [onLoadMoreSessions, recentsLoadMorePending])
 
+  // Archived rows are excluded from the sessions query, so the view has to
+  // fetch its own set.
+  useEffect(() => {
+    if (showArchived) {
+      void loadArchivedSessions()
+    }
+  }, [showArchived])
+
   // Ranking by size is a question about the whole list ("what did I burn money
   // on"), so it drops the calendar dividers and ranks globally — "Today" above
   // the priciest session you have ever had would be a lie. Time- and
@@ -1168,7 +1382,7 @@ export function ChatSidebar({
   const recentsVirtualizes =
     !displayAgentGroups?.length &&
     !projectOverview?.length &&
-    !(inProject && (enteredProjectContent || groupedEnteredMembers)) &&
+    !(inProject && enteredProjectContent) &&
     displayAgentSessions.length >= VIRTUALIZE_THRESHOLD
 
   // Keep the persisted parent + worktree orders reconciled with what's on screen:
@@ -1201,15 +1415,11 @@ export function ChatSidebar({
   // Skeletons mean "still loading", so they key off the UNFILTERED set. Keyed
   // off the filtered one, a filter that matches nothing showed skeletons on
   // every background refresh instead of the empty state.
-  const showSessionSkeletons = archive.pick(archive.firstLoad, sessionsLoading && scopedSessions.length === 0)
-
-  // [daveey] Cold-start timing: when this launch's sidebar first drew rows, and whether they were live or the boot
-  // snapshot (hub.db rows / last projects tree) painted before the backend was up.
-  useMarkSidebarRows(sortedSessions.length + (projectOverview?.length ?? 0), sessionsLoading)
+  const showSessionSkeletons = sessionsLoading && scopedSessions.length === 0
 
   const showSessionSections = hasSessionArea({
     cronJobs: showsAdvancedChrome ? cronJobs.length : 0,
-    loading: showSessionSkeletons || Boolean(sessionsLoadError) || filtersActive || Boolean(trimmedQuery),
+    loading: showSessionSkeletons || Boolean(sessionsLoadError) || filtersActive,
     messaging: messagingGroups.length,
     profileGroups: profileGroups?.length ?? 0,
     projects: projectModel.length,
@@ -1266,12 +1476,150 @@ export function ChatSidebar({
       data-tip-region=""
       data-tour="sessions-sidebar"
     >
-      {/* Keep only the titlebar clearance. Navigation pages and plugin routes
-          remain registered; their sidebar row block no longer reserves space. */}
-      <SidebarContent className="gap-0 overflow-hidden bg-transparent px-2.5 pt-(--titlebar-height)">
+      <SidebarContent className="gap-0 overflow-hidden bg-transparent px-2.5">
+        <SidebarGroup className="shrink-0 p-0 pb-2 pt-[calc(var(--titlebar-height)+0.375rem)]">
+          <SidebarGroupContent>
+            <SidebarMenu className="gap-px">
+              {navItems.map(item => {
+                const isInteractive = Boolean(item.action) || Boolean(item.route)
+
+                const active = navItemActive(item, currentView, pathname)
+
+                const isNewSession = item.id === 'new-session'
+
+                const button = (
+                  <SidebarMenuButton
+                    aria-disabled={!isInteractive}
+                    className={cn(
+                      // no-drag: these rows sit directly under the titlebar's
+                      // [-webkit-app-region:drag] strips (app-shell.tsx), with only
+                      // 6px of clearance. Drag regions win hit-testing over DOM
+                      // (pointer-events can't override), and on Linux/WSLg the
+                      // resolved region has been observed to swallow clicks on the
+                      // top rows. Same carve-out as USER_BUBBLE_BASE_CLASS in
+                      // thread.tsx.
+                      'flex h-7 w-full justify-start gap-2 rounded-md border border-transparent px-2 text-left text-[0.8125rem] font-medium text-(--ui-text-secondary) transition-colors duration-100 ease-out [-webkit-app-region:no-drag] hover:bg-(--ui-control-hover-background) hover:text-foreground hover:transition-none',
+                      active &&
+                        'border-(--ui-stroke-tertiary) bg-(--ui-control-active-background) text-foreground shadow-none hover:border-(--ui-stroke-tertiary)!',
+                      !isInteractive &&
+                        'cursor-default hover:border-transparent hover:bg-transparent hover:text-inherit'
+                    )}
+                    // A tip anchored to the label points at the end of the
+                    // word; the row is what it's actually about.
+                    data-tip-region=""
+                    onClick={() => {
+                      // A plain new session lands in whatever profile the live
+                      // gateway is on (= the active switcher context). null →
+                      // no swap. The switcher header is the single place to
+                      // change which profile that is.
+                      if (isNewSession) {
+                        $newChatProfile.set(null)
+                      }
+
+                      if (item.keybindActionId) {
+                        recordAction(item.keybindActionId, 'click')
+                      }
+
+                      onNavigate(item)
+                    }}
+                    onPointerDown={event => {
+                      // The "New session" row is a drag source too: drag it onto
+                      // a chat zone's tab strip / edge / center to create the
+                      // session exactly there (stack / split). The pointer drag
+                      // session owns the gesture — a sub-threshold release falls
+                      // through to the onClick above (ordinary new session), and
+                      // an engaged drag suppresses that click so it never
+                      // double-creates. The create callback sets $newChatProfile
+                      // itself (the suppressed click can't), so a dragged new
+                      // session lands in the same profile a click would.
+                      if (!isNewSession) {
+                        return
+                      }
+
+                      startNewSessionDrag(placement => {
+                        $newChatProfile.set(null)
+                        onNewSessionSplit(placement.dir, { anchor: placement.anchor, before: placement.before })
+                      }, event)
+                    }}
+                    tooltip={
+                      item.keybindActionId
+                        ? {
+                            children: (
+                              <TipKeybindLabel actionId={item.keybindActionId} text={s.nav[item.id] ?? item.label} />
+                            )
+                          }
+                        : (s.nav[item.id] ?? item.label)
+                    }
+                    type="button"
+                  >
+                    <item.icon className="size-4 shrink-0 text-[color-mix(in_srgb,currentColor_72%,transparent)]" />
+                    {/* Shrink-to-fit, not flex-1: the label carries the row's
+                        `data-tour` handle, and anything anchored to it should
+                        land at the end of the WORD, not out at the sidebar's
+                        edge. Still truncates — `min-w-0` lets it shrink past
+                        its content when the rail is narrow — and the trailing
+                        chip's `ml-auto` was already doing the pushing that
+                        `flex-1` looked like it was for.
+                        Its own `sidebar-nav-` namespace: the overlay nav owns
+                        `nav-<id>`, and both are on screen with Settings open. */}
+                    <span className="min-w-0 truncate" data-tip-arrow-only="" data-tour={`sidebar-nav-${item.id}`}>
+                      {s.nav[item.id] ?? item.label}
+                    </span>
+                    <NavItemTrailing item={item} />
+                    {isNewSession && (
+                      <KbdGroup
+                        className={cn('ml-auto opacity-55', newSessionKbdFlash && 'opacity-100!')}
+                        keys={newSessionKbd}
+                        size="sm"
+                      />
+                    )}
+                  </SidebarMenuButton>
+                )
+
+                // New session + route-backed pages can open in a split —
+                // right-click for the directional "Open in split" submenu.
+                return (
+                  <SidebarMenuItem key={item.id}>
+                    {isNewSession || item.route ? (
+                      <ContextMenu>
+                        <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
+                        <ContextMenuContent aria-label={s.nav[item.id] ?? item.label}>
+                          <SplitSubmenu
+                            kit={CONTEXT_SPLIT_KIT}
+                            label={s.row.openInSplit}
+                            onSplit={dir => {
+                              if (isNewSession) {
+                                onNewSessionSplit(dir)
+                              } else if (item.route) {
+                                openRouteTile(item.route, dir)
+                              }
+                            }}
+                          />
+                        </ContextMenuContent>
+                      </ContextMenu>
+                    ) : (
+                      button
+                    )}
+                  </SidebarMenuItem>
+                )
+              })}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
         <SidebarStorageCorruptNotice />
 
-        <SessionSearchField onQueryChange={setSearchQuery} query={searchQuery} />
+        {showSessionSections && (
+          <div className="shrink-0 px-2 pb-1 pt-1">
+            <SearchField
+              aria-label={s.searchAria}
+              inputRef={searchInputRef}
+              onChange={setSearchQuery}
+              placeholder={s.searchPlaceholder}
+              value={searchQuery}
+            />
+          </div>
+        )}
 
         {showSessionSections && (
           <div
@@ -1279,12 +1627,19 @@ export function ChatSidebar({
             data-sessions-mode={sessionsMode}
             data-sessions-project={inProject ? (enteredProjectId ?? undefined) : undefined}
           >
-            <SidebarSearchFailure label={s.searchFailedRetry} retry={retrySearch} visible={searchFailed} />
             {trimmedQuery && (
               <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
                 contentClassName={cn('flex min-h-0 flex-1 flex-col gap-px pb-1.75', SCROLL_Y)}
-                emptyState={<SidebarSearchEmpty label={s.noMatch(trimmedQuery)} pending={searchPending} />}
+                emptyState={
+                  searchPending ? (
+                    <SidebarSessionSkeletons />
+                  ) : (
+                    <div className="wrap-anywhere grid min-h-24 place-items-center rounded-lg px-2 text-center text-xs text-(--ui-text-tertiary)">
+                      {s.noMatch(trimmedQuery)}
+                    </div>
+                  )
+                }
                 label={s.results}
                 onArchiveSession={onArchiveSession}
                 onBranchSession={onBranchSession}
@@ -1303,9 +1658,11 @@ export function ChatSidebar({
             )}
 
             {!trimmedQuery && (
-              <SidebarPinnedAndBackgroundSections
+              <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
-                // Pins and background owners share the active row geometry.
+                // Inbox style rides whichever view is active — pinned rows
+                // included, so one column never mixes card and inline
+                // geometry at the section boundary.
                 card={cardRows}
                 contentClassName="flex flex-col gap-px rounded-lg pb-2 pt-1"
                 dndSensors={dndSensors}
@@ -1322,13 +1679,11 @@ export function ChatSidebar({
                 open={pinsOpen}
                 pinned
                 rootClassName="shrink-0 p-0 pb-1"
-                sessions={[...pinnedSessions, ...ownerSessions]}
+                sessions={pinnedSessions}
                 showProfileTags={showAllProfiles}
                 sortable={pinnedSessions.length > 1}
               />
             )}
-
-            {!trimmedQuery && <SidebarDraftSections {...{ projectFilter, enteredProjectId, showArchived }} />}
 
             {!trimmedQuery && inProject && projectLoadFailed && <SidebarLoadErrorState onRetry={retryProject} />}
             {!trimmedQuery && (
@@ -1375,12 +1730,11 @@ export function ChatSidebar({
                 footer={
                   // Hidden only when workspace-grouped — those groups page
                   // themselves. Profile groups don't: this one footer fetches the
-                  // next page, which grows every profile at once. Archived is
-                  // flat whatever the grouping, so it always pages here.
-                  archive.pick(true, !agentsGrouped) && !showSessionSkeletons && hasMoreSessions ? (
+                  // next page, which grows every profile at once.
+                  !agentsGrouped && !showSessionSkeletons && hasMoreSessions ? (
                     <SidebarLoadMoreRow
-                      loading={archive.pick(archive.loadingMore, sessionsLoading || recentsLoadMorePending)}
-                      onClick={() => void archive.pick(archive.loadMore, onLoadMoreRecents)()}
+                      loading={sessionsLoading || recentsLoadMorePending}
+                      onClick={() => void onLoadMoreRecents()}
                       // Recents are post-filtered to non-project sessions, so a
                       // backend page size (50) is not a truthful "rows you'll
                       // see" count. Use the generic label instead of a fake N.
@@ -1424,9 +1778,8 @@ export function ChatSidebar({
                         {enteredProject.path && <StartWorkButton project={enteredProject} />}
                         {/* Home has no folder and no record to rename, theme, or delete. */}
                         {!enteredProject.isNoProject && (
-                          <EnteredPresentationMenu
+                          <ProjectMenu
                             isActive={enteredProject.id === activeProjectId}
-                            members={groupedEnteredMembers}
                             onExitScope={exitProjectScope}
                             project={enteredProject}
                             scoped
@@ -1451,7 +1804,8 @@ export function ChatSidebar({
                       </div>
                     ) : (
                       <>
-                        {/* The flat-list header "+" is a drag source too: drag
+                        {/* The flat-list header "+" is a drag source too — the
+                            same gesture as the nav's "New session" row: drag
                             it onto a chat zone's tab strip / edge / center to
                             create the session exactly there. Project-overview
                             mode drags its "+" (the "New project" button) with
@@ -1480,7 +1834,7 @@ export function ChatSidebar({
                           }}
                         />
                         <div className="grid size-6 place-items-center">
-                          <SidebarFilterMenu className={HEADER_NAV_BTN} projectGroups={navigationGroups} />
+                          <SidebarFilterMenu className={HEADER_NAV_BTN} />
                         </div>
                       </>
                     )}
@@ -1502,7 +1856,7 @@ export function ChatSidebar({
                 onEnterProject={onEnterProject}
                 onNewSessionInWorkspace={onNewSessionInWorkspace}
                 onNewSessionSplit={onNewSessionSplit}
-                onReorderProjects={projectPolicy.reorderHandler(showAllProfiles, reorderProjects)}
+                onReorderProjects={showAllProfiles ? undefined : reorderProjects}
                 onReorderSessions={showAllProfiles ? undefined : reorderSessions}
                 onResumeSession={onResumeSession}
                 onToggle={() => setSidebarRecentsOpen(!agentsOpen)}
@@ -1514,20 +1868,6 @@ export function ChatSidebar({
                   inProject ? <ProjectBackRow label={s.projects.back} onClick={exitProjectScope} /> : undefined
                 }
                 projectContent={inProject ? enteredProjectContent : undefined}
-                projectMemberBody={
-                  groupedEnteredMembers
-                    ? renderRows => (
-                        <EnteredProjectMembers
-                          members={groupedEnteredMembers}
-                          onNewSession={onNewSessionInWorkspace}
-                          onNewSessionSplit={onNewSessionSplit}
-                          options={enteredMemberOptions}
-                          primary={primaryMember}
-                          renderRows={renderRows}
-                        />
-                      )
-                    : undefined
-                }
                 projectOverview={projectOverview}
                 projectOverviewHidden={overviewHidden}
                 projectOverviewPreviews={overviewPreviews}
@@ -1626,7 +1966,6 @@ export function ChatSidebar({
         )}
       </SidebarContent>
       <ProjectDialog />
-      <GlobalSessionRenameDialog />
       {/* One mount for the whole app. The header of WorktreeDialog tells why. */}
       <WorktreeDialog />
     </Sidebar>

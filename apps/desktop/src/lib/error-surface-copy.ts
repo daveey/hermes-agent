@@ -19,8 +19,6 @@ export interface ErrorCardText {
   body: string
 }
 
-const OWN_SENTENCE_CODES: ReadonlySet<string> = new Set(['usage_window', 'route_refused'])
-
 const render = (value: ErrorCardCopy['title'], provider: string, model = '') =>
   typeof value === 'function' ? value(provider, model) : value
 
@@ -75,20 +73,10 @@ export function errorCardText(
 
   if ('code' in key) {
     const copy = thread.errorCodes[key.code]
-    const owner = key.code === 'SESSION_NOT_OWNED' ? surface?.owner : undefined
 
-    // Say WHERE the chat is open when the backend recorded the machine: "another window"
-    // alone sends people hunting through windows on the wrong computer.
-    if (owner?.host) {
-      return {
-        body: thread.errorSessionOwnedElsewhere(owner.surface, owner.host, owner.age ?? ''),
-        title: render(copy.title, provider)
-      }
-    }
-
-    // Free-tier, usage-window and route refusals arrive with the backend's own sentence (the
+    // Free-tier and usage-window refusals arrive with the backend's own sentence (the
     // wait, the model, the way forward); the table body is only the fallback for an older backend.
-    const ownSentence = isFreeTierSurface(surface) || OWN_SENTENCE_CODES.has(key.code)
+    const ownSentence = isFreeTierSurface(surface) || surface?.code === 'usage_window'
 
     const body = surface?.retryable === false && copy.bodyNoRetry ? copy.bodyNoRetry : copy.body
 

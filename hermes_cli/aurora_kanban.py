@@ -255,6 +255,9 @@ def is_enabled(env: Mapping[str, str] | None = None) -> bool:
     )
 
 
+is_aurora_kanban_enabled = is_enabled
+
+
 def control_plane_url(env: Mapping[str, str] | None = None) -> str:
     """Resolve the Aurora control-plane base URL (default ``http://127.0.0.1:8780``)."""
     url = _env_lookup(("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL"), env) or DEFAULT_CP_URL
@@ -393,6 +396,8 @@ class AuroraKanbanClient:
         owning_session_id: str | None = None,
         include_terminal: bool = False,
         limit: int = 500,
+        tenant: str | None = None,
+        include_archived: bool = False,
     ) -> list[dict[str, Any]]:
         clamped_limit = max(1, min(int(limit), 500))
         cache_key = (
@@ -402,20 +407,23 @@ class AuroraKanbanClient:
             owning_session_id or "",
             bool(include_terminal),
             clamped_limit,
+            tenant or "",
+            bool(include_archived),
         )
 
         def _fetch_bytes() -> bytes:
-            payload = self._request(
-                "GET",
-                "/v1/cards",
-                query={
-                    "status": status,
-                    "lane": lane,
-                    "owning_session_id": owning_session_id,
-                    "include_terminal": include_terminal,
-                    "limit": clamped_limit,
-                },
-            )
+            query: dict[str, Any] = {
+                "status": status,
+                "lane": lane,
+                "owning_session_id": owning_session_id,
+                "include_terminal": include_terminal,
+                "limit": clamped_limit,
+            }
+            if tenant:
+                query["tenant"] = tenant
+            if include_archived:
+                query["include_archived"] = "1"
+            payload = self._request("GET", "/v1/cards", query=query)
             cards = payload.get("cards")
             return encode_json_bytes(list(cards) if isinstance(cards, list) else [])
 
@@ -545,6 +553,48 @@ class AuroraKanbanClient:
         )
         invalidate_kanban_cache(card_id)
         return res
+
+    def schedule_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/cards/{id}/schedule``: park with wake/deadline (lease-fenced when the payload carries one)."""
+        res = self._request("POST", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/schedule", body=dict(payload))
+        invalidate_kanban_cache(card_id)
+        return res
+
+    def list_attachments(self, card_id: str) -> list[dict[str, Any]]:
+        out = self._request("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/attachments")
+        items = out.get("attachments", out.get("data")) if isinstance(out, dict) else out
+        return list(items or [])
+
+    def upload_attachment(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._request("POST", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/attachments", body=dict(payload))
+        invalidate_kanban_cache(card_id)
+        return res
+
+    def _lease_post(self, run_id: str, verb: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/{verb}",
+                            body={k: v for k, v in body.items() if v is not None})
+        if verb != "heartbeat":
+            invalidate_kanban_cache()
+        return res
+
+    def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: str | None = None,
+                        lease_ttl_seconds: int | None = None, session_id: str | None = None) -> dict[str, Any]:
+        return self._lease_post(run_id, "heartbeat", {"lease_token": lease_token, "worker_id": worker_id,
+                                                      "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id})
+
+    def lease_complete(self, run_id: str, lease_token: str, *, summary: str | None = None, result: str | None = None,
+                       next_status: str = "done", metadata: dict[str, Any] | None = None,
+                       session_id: str | None = None) -> dict[str, Any]:
+        return self._lease_post(run_id, "complete", {"lease_token": lease_token, "summary": summary, "result": result,
+                                                     "next_status": next_status, "metadata": metadata,
+                                                     "session_id": session_id})
+
+    def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human", question: str = "Blocked",
+                    choices: list[dict[str, Any]] | None = None, human_request: dict[str, Any] | None = None,
+                    session_id: str | None = None) -> dict[str, Any]:
+        return self._lease_post(run_id, "block", {"lease_token": lease_token, "block_kind": block_kind,
+                                                  "question": question, "choices": list(choices or []),
+                                                  "human_request": human_request, "session_id": session_id or None})
 
     def list_lanes(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/lanes")
@@ -1079,6 +1129,8 @@ def _resolve_create_owning_session(
     if isinstance(explicit_sid, str) and explicit_sid.strip():
         return explicit_sid.strip()
     if default_tid and client is not None:
+        from hermes_cli.control_plane import ControlPlaneError
+
         try:
             raw = client.get_card(default_tid)
             parent_card = raw.get("card") if isinstance(raw, Mapping) and isinstance(raw.get("card"), Mapping) else raw
@@ -1090,7 +1142,7 @@ def _resolve_create_owning_session(
                 and not parent_sid.strip().startswith("kanban_owner_")
             ):
                 return parent_sid.strip()
-        except (AuroraKanbanError, OSError, ValueError, TypeError, AttributeError):
+        except (AuroraKanbanError, ControlPlaneError, OSError, ValueError, TypeError, AttributeError):
             _log.debug("aurora_kanban: parent card %s owning session lookup failed", default_tid, exc_info=True)
     try:
         from gateway.session_context import get_session_env
@@ -1129,9 +1181,13 @@ def create_card_from_fields(
     blocking_choices: list[dict[str, Any]] | None = None,
     human_request: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    extra_fields: Mapping[str, Any] | None = None,
     client: AuroraKanbanClient | None = None,
 ) -> dict[str, Any]:
-    """Create a live Aurora-native card via ``POST /v1/cards`` and return Desktop-translated ``task``."""
+    """Create a live Aurora-native card via ``POST /v1/cards`` and return Desktop-translated ``task``.
+
+    ``extra_fields`` carries optional ``POST /v1/cards`` columns (``tenant``, ``project_id``,
+    ``completion_contract``, ``max_runtime_seconds``); ``None``/empty values are omitted."""
     cli = client or AuroraKanbanClient()
     meta = dict(metadata or {})
     meta.setdefault("aurora_native", True)
@@ -1166,6 +1222,9 @@ def create_card_from_fields(
         payload["blocking_choices"] = list(blocking_choices)
     if isinstance(human_request, Mapping) and human_request:
         payload["human_request"] = dict(human_request)
+    for key, value in (extra_fields or {}).items():
+        if value not in (None, "") and key not in payload:
+            payload[key] = value
     resp = cli.create_card(payload)
     card = resp.get("card") or {}
     return {
@@ -1234,6 +1293,9 @@ def patch_card(
         "blocking_choices": "blocking_choices",
         "result": "result",
         "metadata": "metadata",
+        # Worker lease fence: Aurora refuses the write unless this run still holds the card.
+        "expected_run_id": "expected_run_id",
+        "lease_token": "lease_token",
     }
     for src_k, dst_k in field_map.items():
         if src_k in fields and fields[src_k] is not None:
@@ -1323,16 +1385,48 @@ def bulk_cards(
     return {"ok": not errors, "source": "aurora", "applied": len(results), "results": results, "errors": errors}
 
 
+_AWAITING_KINDS = ("card", "ci", "deploy", "external", "clock", "human", "resource", "chat")
+
+
 def _normalize_awaiting(raw: Any, why: Any = None) -> dict[str, Any] | None:
     """Parse ``--awaiting KIND:REF|JSON`` / tool ``awaiting`` (shape only) and fold ``awaiting_why`` into it."""
-    from hermes_cli import kanban_awaiting as kaw
-
-    try:
-        awaiting = kaw.normalize(raw)
-    except kaw.AwaitingError as exc:
-        raise AuroraKanbanError(None, f"invalid awaiting: {exc}") from exc
+    value = raw
+    if value is None or value == "" or value == {}:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{"):
+            try:
+                value = json.loads(stripped)
+            except ValueError as exc:
+                raise AuroraKanbanError(None, f"invalid awaiting: invalid_awaiting: awaiting is not valid JSON: {exc}") from exc
+        else:
+            kind_s, _, ref_s = stripped.partition(":")
+            value = {"kind": kind_s, "ref": ref_s}
+    if not isinstance(value, Mapping):
+        raise AuroraKanbanError(None, "invalid awaiting: invalid_awaiting: awaiting must be an object {kind, ref, why}")
+    kind = str(value.get("kind") or "").strip().lower()
+    if kind not in _AWAITING_KINDS:
+        raise AuroraKanbanError(
+            None,
+            f"invalid awaiting: invalid_awaiting: awaiting.kind must be one of {list(_AWAITING_KINDS)} (got {kind!r})",
+        )
+    awaiting: dict[str, Any] = {"kind": kind}
+    if value.get("auto_card_probe") is True:
+        awaiting["auto_card_probe"] = True
+    for key in ("ref", "why", "gateway", "board"):
+        item = value.get(key)
+        if item is not None and not isinstance(item, str):
+            raise AuroraKanbanError(None, f"invalid awaiting: invalid_awaiting: awaiting.{key} must be a string")
+        if item and item.strip():
+            awaiting[key] = item.strip()[:600]
+    if kind == "card" and ":" in awaiting.get("ref", "") and "gateway" not in awaiting:
+        gw, _, tid = awaiting["ref"].rpartition(":")
+        awaiting["gateway"], awaiting["ref"] = gw, tid
+    if awaiting.get("gateway") == "local":
+        awaiting.pop("gateway", None)
     text = str(why or "").strip()
-    if awaiting is not None and text:
+    if text:
         awaiting["why"] = text[:600]
     return awaiting
 

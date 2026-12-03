@@ -14,10 +14,8 @@ zero coverage is the state this file exists to end.
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import uuid
-from pathlib import Path
 
 import pytest
 
@@ -46,36 +44,6 @@ def docker_task(monkeypatch):
     _teardown(task_id)
 
 
-@pytest.fixture
-def daemon_visible_dir(tmp_path):
-    """A host dir the docker daemon resolves to the same files this process sees.
-
-    The daemon resolves ``-v`` sources on ITS filesystem and silently creates a missing
-    source as an empty dir. On the docker-ci runner the job runs in a container that
-    shares only the runner work dir with the daemon, so pytest's basetemp (/var/tmp/...)
-    reaches containers as an empty mount. ``HERMES_TEST_DOCKER_MOUNT_ROOT`` (forwarded by
-    scripts/run_tests.sh) points at a shared dir there; unset, tmp_path is used, which is
-    shared whenever pytest and the daemon run on the same host.
-    """
-    root = os.environ.get("HERMES_TEST_DOCKER_MOUNT_ROOT")
-    base = Path(root) / f"{tmp_path.name}-{uuid.uuid4().hex[:8]}" if root else tmp_path / "shared"
-    base.mkdir(parents=True)
-    sentinel = f"visible-{uuid.uuid4().hex}"
-    (base / "sentinel").write_text(sentinel, encoding="utf-8")
-    probe = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "-v", f"{base}:/probe:ro", _IMAGE,
-         "cat", "/probe/sentinel"],
-        capture_output=True, text=True, timeout=120, check=False,
-    )
-    assert probe.returncode == 0 and probe.stdout.strip() == sentinel, (
-        f"docker daemon does not see {base} (bind-mount sources must be daemon-visible; set "
-        f"HERMES_TEST_DOCKER_MOUNT_ROOT to a dir shared with the daemon): {probe!r}"
-    )
-    yield base
-    if root:
-        shutil.rmtree(base, ignore_errors=True)
-
-
 def _env_key(task_id) -> str:
     # Without a session key, persistent Docker collapses every task onto the profile's
     # container key ("default" here), exactly as a CLI run does.
@@ -85,8 +53,8 @@ def _env_key(task_id) -> str:
 
 
 def _teardown(task_id):
-    from tools.environments.docker import DockerEnvironment
-    from tools.terminal_tool_lifecycle import cleanup_vm
+    from terminal_backends.docker import DockerEnvironment
+    from terminal_backends.lifecycle import cleanup_vm
 
     cleanup_vm(_env_key(task_id), force_remove=True)
     assert DockerEnvironment.wait_for_all_teardowns(timeout=60)
@@ -136,6 +104,40 @@ def test_cwd_persists_and_workdir_does_not(docker_task):
     once = _run("pwd", docker_task, workdir="/usr")
     assert once["output"].strip() == "/usr"
     assert _run("pwd", docker_task)["output"].strip() == "/workspace/proj"
+
+
+def test_cwd_removed_inside_the_container_falls_back_with_a_notice(docker_task):
+    """#62169: once the session cwd was rm -rf'd every later command exited 126 at the wrapper's cd."""
+    _run("mkdir -p /tmp/gone/sub && cd /tmp/gone/sub", docker_task)
+    _run("rm -rf /tmp/gone", docker_task)
+    recovered = _run("pwd", docker_task)
+    assert recovered["exit_code"] == 0 and recovered["output"].strip() == "/tmp", recovered
+    assert "/tmp/gone/sub no longer exists" in recovered["cwd_fallback"]
+    refused = _run("echo ran", docker_task, workdir="/tmp/typo-dir")  # a named workdir never falls back
+    assert refused["exit_code"] == 126 and "ran" not in refused["output"], refused
+
+
+def test_deleted_container_workdir_does_not_block_exec():
+    """#62169: ``docker exec`` inherits the container's creation-time ``-w``; once that directory is
+    gone the OCI runtime refused every exec (exit 127, chdir error) before the shell's fallback ran."""
+    from terminal_backends import streams
+    from terminal_backends.docker import DockerEnvironment
+
+    env = DockerEnvironment(image=_IMAGE, cwd="/tmp/project", task_id=f"rb-w-{uuid.uuid4().hex[:8]}",
+                            persist_across_processes=False)
+    try:
+        assert env.execute("pwd")["output"].strip() == "/tmp/project"
+        env.execute("rm -rf /tmp/project", cwd="/")
+        recovered = env.execute("pwd", allow_cwd_fallback=True)
+        assert recovered["returncode"] == 0 and recovered["output"].strip() == "/tmp", recovered
+        assert recovered["cwd_fallback"]["requested"] == "/tmp/project", recovered
+        refused = env.execute("echo ran", cwd="/tmp/project")  # a named workdir never falls back
+        assert refused["returncode"] == 126 and "ran" not in refused["output"], refused
+        probe = streams.run_in(env, ["pwd"], timeout=30)  # the stream/long-lived launch path
+        assert probe.returncode == 0 and probe.stdout.strip() == b"/", probe
+    finally:
+        env.cleanup(force_remove=True)
+        assert DockerEnvironment.wait_for_all_teardowns(timeout=60)
 
 
 def test_exported_env_persists_between_commands(docker_task):
@@ -189,17 +191,14 @@ def test_home_survives_a_container_replacement(docker_task):
 
 @pytest.mark.parametrize("mount", [False, True])
 def test_desktop_workspace_selection_and_recreation(
-    daemon_visible_dir, docker_task, monkeypatch, mount
-):  # daemon_visible_dir first: it is torn down after docker_task's container handback
+    docker_task, tmp_path, monkeypatch, mount
+):
     """Desktop shares CLI's original sandbox unless a host workspace is actually selected for mounting."""
-    # Host dirs bind-mounted into the sandbox (workspace, sandboxes) must be ones the
-    # daemon sees too, or the container gets an empty mount instead of identity.txt.
-    tmp_path = daemon_visible_dir
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools import terminal_tool
     from tools.file_tools import read_file_tool
-    from tools.terminal_tool_lifecycle import cleanup_vm
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.lifecycle import cleanup_vm
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
     from tui_gateway import server
 
     monkeypatch.setenv("TERMINAL_CONTAINER_PERSISTENT", "true")

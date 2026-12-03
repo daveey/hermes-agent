@@ -13,6 +13,7 @@ import { $activeSessionId, setSessionOwnerHint, setSessions } from '@/store/sess
 import { $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
+import { beginModelPick, modelPickKey, settleModelPick } from '../../session/hooks/model-pick-ledger'
 import {
   clearSingleFlightSessionResumeState,
   singleFlightSessionResume
@@ -961,39 +962,10 @@ describe('useSessionTileDelegate interruptSession', () => {
     renderTile(requestGateway)
     await sessionTileDelegate()!.interruptSession('runtime-tile-1')
 
-    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { origin: 'tile', session_id: 'runtime-tile-1' })
+    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { session_id: 'runtime-tile-1' })
     // Same 3s cooldown the primary chat's Stop sets: busy reads false while the
     // gateway winds down, so the rewind path must still interrupt-first.
     expect(isSessionRecentlyInterrupted('runtime-tile-1')).toBe(true)
-  })
-})
-
-describe('useSessionTileDelegate takeOverSession', () => {
-  beforeEach(() => {
-    setSessions([])
-    vi.mocked(requestGatewayForProfile).mockReset()
-  })
-
-  afterEach(() => {
-    setSessions([])
-  })
-
-  // session.take_over waits up to 60 s for a live writer to let go (HERMES_SESSION_TAKEOVER_LIVE_WRITER_WAIT_S);
-  // the 30 s default request timeout would cut that wait off on both routes.
-  it('gives session.take_over a request timeout that outlasts the backend live-writer wait', async () => {
-    const requestGateway = vi.fn(async (..._args: unknown[]) => ({ status: 'taken_over', acknowledged: true }) as never)
-    renderTile(requestGateway)
-    await sessionTileDelegate()!.takeOverSession!('runtime-unrouted')
-    expect(requestGateway).toHaveBeenCalledWith('session.take_over', { session_id: 'runtime-unrouted' }, expect.any(Number))
-    expect(requestGateway.mock.calls[0][2]).toBeGreaterThanOrEqual(75_000)
-
-    setSessions([row({ id: 'stored-takeover', profile: 'ai-engineer' })])
-    vi.mocked(requestGatewayForProfile).mockResolvedValueOnce({ status: 'taken_over', acknowledged: true } as never)
-    renderTile(requestGateway, { runtimeIdByStoredSessionIdRef: { current: new Map([['stored-takeover', 'runtime-routed']]) } })
-    await sessionTileDelegate()!.takeOverSession!('runtime-routed')
-    const routed = vi.mocked(requestGatewayForProfile).mock.calls.find(call => call[1] === 'session.take_over')
-    expect(routed?.[0]).toBe('ai-engineer')
-    expect(routed?.[3]).toBeGreaterThanOrEqual(75_000)
   })
 })
 
@@ -1220,5 +1192,143 @@ describe('useSessionTileDelegate read-only cron run (#88443)', () => {
 
     expect(promptSubmitted('still running, send it')).toBe(true)
     expect($notifications.get().some(note => note.kind === 'info')).toBe(false)
+  })
+})
+
+describe('resumeTile revision fence', () => {
+  it('does not let a delayed lower-revision tile resume overwrite a newer event route while preserving transcript', async () => {
+    setSessions([row({ id: 'stored-stale-resume', profile: 'default' })])
+
+    const newerState = {
+      ...createClientSessionState('stored-stale-resume', []),
+      fast: false,
+      model: 'model-new',
+      modelRevision: 7,
+      provider: 'provider-new',
+      reasoningEffort: 'high',
+      reasoningEffortWire: 'high',
+      revision: 7
+    }
+
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-stale-resume', 'runtime-stale-resume']]) }
+
+    const states = {
+      current: new Map<string, ReturnType<typeof createClientSessionState>>([['runtime-stale-resume', newerState]])
+    }
+
+    const update = vi.fn(
+      (
+        id: string,
+        updater: (state: ReturnType<typeof createClientSessionState>) => ReturnType<typeof createClientSessionState>
+      ) => {
+        const next = updater(states.current.get(id) ?? createClientSessionState('stored-stale-resume', []))
+        states.current.set(id, next)
+
+        return next
+      }
+    )
+
+    $sessionTiles.set([{ runtimeId: 'runtime-stale-resume', storedSessionId: 'stored-stale-resume' }] as never)
+    vi.mocked(requestGatewayForProfile).mockResolvedValueOnce({
+      info: {
+        fast: true,
+        model: 'model-old',
+        provider: 'provider-old',
+        reasoning_effort: 'low',
+        reasoning_effort_wire: 'low',
+        revision: 5
+      },
+      messages: [{ content: 'persisted reply', role: 'assistant' }],
+      resumed: 'stored-stale-resume',
+      running: false,
+      session_id: 'runtime-stale-resume'
+    } as never)
+
+    renderTile(vi.fn() as never, {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef: states as never,
+      updateSessionState: update as never
+    })
+
+    await sessionTileDelegate()!.resumeTile('stored-stale-resume', { authoritativeSnapshot: true })
+
+    expect(states.current.get('runtime-stale-resume')).toMatchObject({
+      fast: false,
+      model: 'model-new',
+      modelRevision: 7,
+      provider: 'provider-new',
+      reasoningEffort: 'high',
+      reasoningEffortWire: 'high',
+      revision: 7
+    })
+    expect(states.current.get('runtime-stale-resume')?.messages).toHaveLength(1)
+  })
+
+  it('keeps an in-flight tile pick painted when a replay-gap resume answers with the pre-pick route', async () => {
+    setSessions([row({ id: 'stored-pick-resume', profile: 'default' })])
+    const routeA = { model: 'model-a', provider: 'provider-a' }
+    const routeB = { model: 'model-b', provider: 'provider-b' }
+    const composerSelection = { ...routeA, source: 'default' as const }
+
+    // The tile's own pick of B from A@5 is still in flight (session-tile keys it by its owner route).
+    const pickKey = modelPickKey('runtime-pick-resume', undefined, undefined)
+
+    const token = beginModelPick(
+      pickKey,
+      { composerSelection, ...routeA, reasoningEffortWire: 'high' },
+      { composerSelection, ...routeB, reasoningEffortWire: '' },
+      5
+    )
+
+    const paintedB = {
+      ...createClientSessionState('stored-pick-resume', []),
+      ...routeB,
+      modelRevision: 5,
+      reasoningEffort: 'high',
+      reasoningEffortWire: '',
+      revision: 5
+    }
+
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-pick-resume', 'runtime-pick-resume']]) }
+
+    const states = {
+      current: new Map<string, ReturnType<typeof createClientSessionState>>([['runtime-pick-resume', paintedB]])
+    }
+
+    const update = vi.fn(
+      (
+        id: string,
+        updater: (state: ReturnType<typeof createClientSessionState>) => ReturnType<typeof createClientSessionState>
+      ) => {
+        const next = updater(states.current.get(id) ?? createClientSessionState('stored-pick-resume', []))
+        states.current.set(id, next)
+
+        return next
+      }
+    )
+
+    $sessionTiles.set([{ runtimeId: 'runtime-pick-resume', storedSessionId: 'stored-pick-resume' }] as never)
+    vi.mocked(requestGatewayForProfile).mockResolvedValueOnce({
+      info: { ...routeA, reasoning_effort: 'high', reasoning_effort_wire: 'high', revision: 5 },
+      messages: [{ content: 'persisted reply', role: 'assistant' }],
+      resumed: 'stored-pick-resume',
+      running: false,
+      session_id: 'runtime-pick-resume'
+    } as never)
+
+    renderTile(vi.fn() as never, {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef: states as never,
+      updateSessionState: update as never
+    })
+
+    try {
+      await sessionTileDelegate()!.resumeTile('stored-pick-resume', { authoritativeSnapshot: true })
+
+      expect(states.current.get('runtime-pick-resume')).toMatchObject({ ...routeB, revision: 5 })
+      expect(states.current.get('runtime-pick-resume')?.messages).toHaveLength(1)
+    } finally {
+      settleModelPick(pickKey, token, true)
+    }
   })
 })

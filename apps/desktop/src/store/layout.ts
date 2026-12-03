@@ -1,12 +1,12 @@
 import { atom, computed, type ReadableAtom, type WritableAtom } from 'nanostores'
 
-import { SIDEBAR_COLLAPSE_MEDIA_QUERY } from '@/app/layout-constants'
-import { PANE_TOGGLE_REVEAL_EVENT } from '@/components/pane-shell'
+import { togglePaneReveal } from '@/components/pane-shell'
 import { allPaneIds, type GroupNode } from '@/components/pane-shell/tree/model'
 import {
   $collapsedTreeSides,
   $hiddenTreePanes,
   $layoutTree,
+  isNarrowViewport,
   layoutHasRootSide,
   paneRootSide,
   restoreHiddenTreeSideTabs,
@@ -18,8 +18,7 @@ import {
   shownPanesInGroup,
   type TreeSide
 } from '@/components/pane-shell/tree/store'
-import { $registryVersion, registry } from '@/contrib/registry'
-import { matchesQuery } from '@/hooks/use-media-query'
+import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
 import { connectionScopedAtom } from '@/lib/connection-scoped'
 import { LAYOUT_KEYS } from '@/lib/layout-persistence'
 import { type Codec, Codecs, persistentAtom } from '@/lib/persisted'
@@ -31,7 +30,6 @@ import { $paneStates, ensurePaneRegistered, setPaneOpen, setPaneWidthOverride } 
 import { $showAllProfiles, setShowAllProfiles } from './profile'
 import type { PullRequestBucket } from './pull-requests'
 import type { SessionStatusBucket } from './session-dot-state'
-import { clearSessionFilterContributions, SESSION_FILTER_AREA } from './session-filter'
 
 export const SIDEBAR_DEFAULT_WIDTH = 237
 export const SIDEBAR_MAX_WIDTH = 360
@@ -63,7 +61,6 @@ const SIDEBAR_CARD_ROWS_STORAGE_KEY = 'hermes.desktop.sidebarCardRows'
 const SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY = 'hermes.desktop.sidebarShowAllSessions'
 const SIDEBAR_STATUS_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarStatusFilter'
 const SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY = 'hermes.desktop.sidebarShowArchived'
-const SIDEBAR_SHOW_AUTOMATED_STORAGE_KEY = 'hermes.desktop.sidebarShowAutomated'
 const SIDEBAR_PROJECT_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarProjectFilter'
 const SIDEBAR_PROFILE_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarProfileFilter'
 const SIDEBAR_PR_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarPrFilter'
@@ -356,7 +353,7 @@ export const $sidebarRowMeta = modeBound('sidebarRowMeta', $sidebarRowMetaPref, 
 export const $sidebarCardRows = persistentAtom(SIDEBAR_CARD_ROWS_STORAGE_KEY, false, Codecs.bool)
 
 /** Project overview: two complete recency groups instead of three preview rows. */
-export const $sidebarShowAllSessions = persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, true, Codecs.bool)
+export const $sidebarShowAllSessions = persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, false, Codecs.bool)
 
 export function setSidebarShowAllSessions(on: boolean) {
   $sidebarShowAllSessions.set(on)
@@ -375,12 +372,6 @@ function sameRowMeta(a: SidebarRowMeta[], b: SidebarRowMeta[]): boolean {
 // Archived sessions are a separate backend query (`archived: 'only'`), so this
 // flag both filters the list and drives the fetch.
 export const $sidebarShowArchived = persistentAtom(SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY, false, Codecs.bool)
-
-// [daveey] Rows the backend stamps `automated` (the owning profile's
-// `sessions.automated_sources`: bot / smoke-test traffic) stay out of the
-// sidebar unless this is on. Off is the shipped view, so only ON counts as a
-// filter (see `$sidebarFiltersActive`). Predicate: store/sidebar-automated.ts.
-export const $sidebarShowAutomated = persistentAtom(SIDEBAR_SHOW_AUTOMATED_STORAGE_KEY, false, Codecs.bool)
 
 export const $sidebarStatusFilter = persistentAtom<SessionStatusBucket[]>(
   SIDEBAR_STATUS_FILTER_STORAGE_KEY,
@@ -426,23 +417,9 @@ export const $sidebarOrdering: ReadableAtom<SidebarOrdering> = computed(
 )
 
 export const $sidebarFiltersActive: ReadableAtom<boolean> = computed(
-  [
-    $sidebarStatusFilter,
-    $sidebarProjectFilter,
-    $sidebarProfileFilter,
-    $sidebarPrFilter,
-    $sidebarShowArchived,
-    $sidebarShowAutomated,
-    $registryVersion
-  ],
-  (statuses, projects, profiles, prs, archived, automated) =>
-    statuses.length > 0 ||
-    projects.length > 0 ||
-    profiles.length > 0 ||
-    prs.length > 0 ||
-    archived ||
-    automated ||
-    registry.getArea(SESSION_FILTER_AREA).length > 0
+  [$sidebarStatusFilter, $sidebarProjectFilter, $sidebarProfileFilter, $sidebarPrFilter, $sidebarShowArchived],
+  (statuses, projects, profiles, prs, archived) =>
+    statuses.length > 0 || projects.length > 0 || profiles.length > 0 || prs.length > 0 || archived
 )
 
 /** Anything at all moved off the shipped view — what makes a reset worth
@@ -462,7 +439,7 @@ export const $sidebarViewCustomized: ReadableAtom<boolean> = computed(
     ordering !== SIDEBAR_DEFAULT_ORDERING ||
     !sameRowMeta(rowMeta, SIDEBAR_DEFAULT_ROW_META) ||
     cardRows ||
-    !showAllSessions ||
+    showAllSessions ||
     filtersActive
 )
 
@@ -590,11 +567,11 @@ export function setSidebarWidth(width: number) {
 // caller (titlebar, keybinds, session-search, reveal-file) inherits it instead
 // of re-deriving the narrow branch. Returns true when it handled the intent.
 function revealNarrowPane(id: string, mode: 'close' | 'open' | 'toggle'): boolean {
-  if (typeof window === 'undefined' || !matchesQuery(SIDEBAR_COLLAPSE_MEDIA_QUERY)) {
+  if (typeof window === 'undefined' || !isNarrowViewport()) {
     return false
   }
 
-  window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id, mode } }))
+  togglePaneReveal(id, mode)
 
   return true
 }
@@ -798,7 +775,7 @@ function leftSideShown(group: GroupNode): boolean {
 // to the semantic sidebar flag whenever no leaf column lives left of main
 // (nested split, main leftmost) — the same fallback toggleLeftSide presses.
 export const $leftSideOpen: ReadableAtom<boolean> = computed(
-  [$layoutTree, $collapsedTreeSides, $hiddenTreePanes, $sidebarOpen],
+  [$layoutTree, $collapsedTreeSides, $hiddenTreePanes, $routeCollapsedPanes, $sidebarOpen],
   () => {
     const group = leftSideGroup()
 
@@ -839,11 +816,7 @@ export function requestSessionSearchFocus() {
   setSidebarOpen(true)
 
   if (typeof window !== 'undefined') {
-    window.setTimeout(() => {
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent(SESSION_SEARCH_FOCUS_EVENT))
-      }
-    }, 0)
+    window.setTimeout(() => window.dispatchEvent(new CustomEvent(SESSION_SEARCH_FOCUS_EVENT)), 0)
   }
 }
 
@@ -932,10 +905,6 @@ export function setSidebarShowArchived(show: boolean) {
   $sidebarShowArchived.set(show)
 }
 
-export function setSidebarShowAutomated(show: boolean) {
-  $sidebarShowAutomated.set(show)
-}
-
 function toggleIn<T extends string>($atom: WritableAtom<T[]>, value: T) {
   const current = $atom.get()
 
@@ -968,9 +937,6 @@ function clearSidebarFilters() {
   $sidebarProfileFilter.set([])
   $sidebarPrFilter.set([])
   $sidebarShowArchived.set(false)
-  $sidebarShowAutomated.set(false)
-  // Plugins' own `sessions.filter` selections go with the core ones.
-  clearSessionFilterContributions()
 }
 
 /** Every knob the filter menu owns, back to the sidebar as it ships. Ordering
@@ -987,7 +953,7 @@ export function resetSidebarView() {
   setSidebarOrdering(SIDEBAR_DEFAULT_ORDERING)
   $sidebarRowMeta.set(SIDEBAR_DEFAULT_ROW_META)
   $sidebarCardRows.set(false)
-  $sidebarShowAllSessions.set(true)
+  $sidebarShowAllSessions.set(false)
   clearSidebarFilters()
 }
 

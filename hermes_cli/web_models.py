@@ -65,6 +65,9 @@ class MessagingPlatformUpdate(BaseModel):
     # Explicit body profile beats the switcher's query param (same as other scoped writes).
     profile: Optional[str] = None
 
+class MessagingCatalogInstall(BaseModel):
+    profile: Optional[str] = None
+
 class TelegramOnboardingStart(BaseModel):
     bot_name: Optional[str] = None
 
@@ -260,9 +263,9 @@ class TTSLeaseRequest(BaseModel):
     active: bool = True
 
 class STTLeaseRequest(BaseModel):
-    """POST /api/audio/stt-lease: ``lease`` names the voice-input session holding the lease
-    (``desktop:voice-input:<renderer>``); ``active`` True acquires + pre-loads the local
-    STT model, False releases. Unlike TTS, release never unloads (shared engine)."""
+    """POST /api/audio/stt-lease: ``lease`` names the voice-input session
+    (``desktop:voice-input:<renderer>``); ``active`` True pre-loads the local STT model,
+    False is a no-op. Unlike TTS, nothing unloads (shared engine)."""
     lease: str
     active: bool = True
 
@@ -280,13 +283,6 @@ class SessionImport(BaseModel):
     sessions: list[dict[str, Any]]
     profile: Optional[str] = None
 
-
-class BackgroundProcessStop(BaseModel):
-    """Body of the sidebar's Stop on a row's background process: the row's
-    compression-lineage ids, any of which may own the process. [daveey]"""
-    session_ids: list[str] = Field(default_factory=list, max_length=200)
-
-
 class SessionRename(BaseModel):
     request_id: Optional[str] = None
     expected_revision: Optional[StrictInt] = Field(None, ge=0)
@@ -299,37 +295,16 @@ class SessionRename(BaseModel):
     unread: Optional[StrictBool] = None
     profile: Optional[str] = None  # session owned by another profile (opens its state.db)
 
-class SessionMute(BaseModel):
-    """POST /api/sessions/{id}/mute: the server-side mute flag (whole compression lineage). [daveey]"""
-    muted: bool
-    profile: Optional[str] = None
-
-
-class SessionStripeReport(BaseModel):
-    """POST /api/sessions/{id}/stripe-report: why the Desktop painted the row (its red reasons). [daveey]"""
-    status_version: Optional[int] = None
-    mounted: Optional[StrictBool] = None
-    observation_client: Optional[str] = Field(None, min_length=1, max_length=128)
-    observation_lifetime: Optional[StrictInt] = Field(None, ge=0)
-    observation_order: Optional[StrictInt] = Field(None, ge=0)
-    status: Optional[str] = None
-    identity: Optional[dict] = None
-    revision: Optional[int] = None
-    generation: Optional[int] = None
-    coverage: Optional[dict] = None
-    surface: Optional[str] = None
-    local_override: Optional[str] = Field(None, max_length=32)
-    reason_codes: list[str] = Field(default_factory=list, max_length=64)
-    stripe: Optional[str] = None
-    previous: Optional[str] = None
-    reasons: list[str] = Field(default_factory=list, max_length=64)
-    profile: Optional[str] = None
-
-
 class SessionOwnerBackfill(BaseModel):
     """POST /api/sessions/owner-backfill (legacy migration). ``profile`` scopes WHICH state.db is
     stamped; the stamped value is always that store's own serving-profile identity — the caller
     cannot inject an arbitrary owner."""
+    profile: Optional[str] = None
+
+
+class SessionMute(BaseModel):
+    """POST /api/sessions/{id}/mute: the server-side mute flag (whole compression lineage)."""
+    muted: bool
     profile: Optional[str] = None
 
 class SessionPrune(BaseModel):
@@ -385,6 +360,8 @@ class CronJobCreate(BaseModel):
     grace_minutes: Optional[int | str] = None
     # Missed-run policy: true runs one catch-up, false skips; omitted follows the default.
     catch_up: Optional[StrictBool] = None
+    # Header/footer wrapping: None inherits cron.wrap_response; a bool overrides it per job.
+    wrap_response: Optional[StrictBool] = None
 
 class CronJobUpdate(BaseModel):
     updates: dict
@@ -466,6 +443,8 @@ class ImportRequest(BaseModel):
     # --force: the spawned `hermes import` has stdin=DEVNULL, so its "Continue? [y/N]" prompt would
     # hit EOF and abort; the dashboard confirms in its own modal.
     force: bool = False
+    # --keep-host: replace the agent but keep what its host provisioned (Hermes Cloud transfer/undo).
+    keep_host: bool = False
 
 class HookCreate(BaseModel):
     event: str

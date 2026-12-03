@@ -19,7 +19,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Protocol
+from typing import Any, Dict, Optional, Protocol
 
 from hermes_constants import get_hermes_home
 
@@ -83,7 +83,7 @@ def _publish_first(path: Path, body: bytes) -> None:
         with contextlib.suppress(FileExistsError):
             os.link(tmp, path)
         linked = True
-    except OSError:  # no hard links on this filesystem
+    except (OSError, AttributeError):  # no hard links on this filesystem (or no os.link at all)
         linked = False
     finally:
         with contextlib.suppress(OSError):
@@ -136,23 +136,6 @@ class _CombinedCancelEvent:
                 return getattr(event, "reason", None)
         return None
 
-    @property
-    def shutdown_interrupted(self) -> bool:
-        """Whether the source that fired (same one ``reason`` reads) is a shutdown interrupt."""
-        for event in self._events:
-            if event.is_set():
-                return cancel_is_shutdown(event)
-        return False
-
-    @property
-    def cancel_request(self) -> Optional[CancelRequest]:
-        """The execution's cancel marker when one was written, whichever source latched first:
-        ``remove_job`` writes the marker AND drops the claim, so the claim latch can fire first."""
-        for event in self._events:
-            if (request := requested_cancel(event)) is not None:
-                return request
-        return None
-
 
 class CancelRequest:
     """``_CancelEventLike`` view of one execution's cancel marker.
@@ -182,66 +165,6 @@ class CancelRequest:
         return self._reason
 
 
-SHUTDOWN_INTERRUPT_REASON = "Gateway shutdown interrupted the run"
-
-
-class CronShutdownInterrupted(RuntimeError):
-    """A run stopped because this process's own gateway shutdown marked it interrupted
-    (``mark_running_jobs_interrupted``): an expected stop, not a lost fire claim. Shutdown
-    already wrote the job's interrupted ``last_status``; ``run_job`` logs it without a traceback."""
-
-
-def cancel_is_shutdown(cancel_event: Any) -> bool:
-    """True when the source that fired is this gateway's shutdown interrupt (cron-7c04faf754)."""
-    return bool(getattr(cancel_event, "shutdown_interrupted", False))
-
-
-class CronRunCancelled(RuntimeError):
-    """A run stopped because someone asked (``hermes cron cancel``, Desktop Stop, ``remove_job``):
-    the execution's cancel marker exists. An expected stop booked ``cancelled``, not a failed job;
-    ``run_job`` logs it without a traceback (cron-7c04faf754)."""
-
-
-def requested_cancel(cancel_event: Any) -> Optional[CancelRequest]:
-    """The cancel request behind ``cancel_event`` when its execution's marker exists, else None."""
-    if isinstance(cancel_event, CancelRequest):
-        return cancel_event if cancel_event.is_set() else None
-    return getattr(cancel_event, "cancel_request", None)
-
-
-class ShutdownAwareCancel:
-    """``_CancelEventLike`` around a fire-claim latch that knows when THIS process's shutdown fired it.
-
-    Gateway shutdown marks the execution interrupted (``scheduler._interrupted_job_ids``) and then
-    writes the interrupted outcome, which clears the fire claim. The run's claim heartbeat (and the
-    owner gateway's forwarded ``cron.cancel``) then see a claim that nobody else took. ``interrupted``
-    is that in-process flag check, read when the latch is inspected, so whichever path latched it
-    reports the shutdown instead of "cron fire ownership was lost" — a real takeover leaves the flag
-    unset and keeps the lost-ownership wording.
-    """
-
-    def __init__(self, event: Any, interrupted: Callable[[], bool]) -> None:
-        self._event = event
-        self._interrupted = interrupted
-
-    def is_set(self) -> bool:
-        return self._event.is_set()
-
-    def set(self) -> None:
-        self._event.set()
-
-    def wait(self, timeout: Optional[float] = None) -> bool:
-        return self._event.wait(timeout)
-
-    @property
-    def shutdown_interrupted(self) -> bool:
-        return self._event.is_set() and bool(self._interrupted())
-
-    @property
-    def reason(self) -> Optional[str]:
-        return SHUTDOWN_INTERRUPT_REASON if self.shutdown_interrupted else getattr(self._event, "reason", None)
-
-
 def cancel_reason(cancel_event: Any) -> str:
     """Human-facing cause for a cancelled run; the legacy wording when no source carries one."""
     return getattr(cancel_event, "reason", None) or "cron fire ownership was lost"
@@ -260,8 +183,7 @@ def finish_cancelled_run(job: dict[str, Any], execution_id: str, fire_owner: Opt
         # A stopped ladder re-run re-ran an occurrence that already counted: no second repeat slot.
         rung = {"ladder_rung": True} if is_retry_run(job) else {}
         scheduler.mark_job_run(
-            job["id"], False, f"Cancelled: {reason}", status="cancelled",
-            execution_id=execution_id, **owner, **rung)
+            job["id"], False, f"Cancelled: {reason}", status="cancelled", **owner, **rung)
     scheduler.finish_execution(execution_id, success=False, error=reason, cancelled=True)
 
 

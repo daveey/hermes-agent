@@ -84,13 +84,11 @@ class DeadlineExpired(TimeoutError):
 
 class SuspectableBackend(Protocol):
     """A stateful backend (MCP connection, browser session, LSP client) ``run_bounded_*`` flags via
-    ``mark_suspect`` on timeout so the owner can health-check/recycle it before reuse. ``mark_suspect``
+    ``mark_suspect`` on timeout so the owner can recycle it before reuse. ``mark_suspect``
     MUST be cheap, non-blocking, and must not acquire locks the guarded operation may hold — it runs
     inline on the event loop / caller's thread while the wedged worker is still alive."""
 
     def mark_suspect(self, reason: str) -> None: ...
-
-    def ensure_healthy(self) -> bool: ...
 
 
 def _mark_backend_suspect(backend: object | None, label: str, timeout_s: float) -> None:
@@ -349,15 +347,10 @@ def run_bounded_sync(
     box: dict[str, Any] = {}
     done = threading.Event()
     ctx = contextvars.copy_context()
-    try:
-        from hermes_cli.loop_accounting import scoped_call, scopes_enabled
-        scoped_fn = scoped_call("thread", fn) if scopes_enabled() else fn
-    except Exception:  # health: allow BLE001 -- naming must not prevent the bounded operation
-        scoped_fn = fn
 
     def _worker() -> None:
         try:
-            box["value"] = ctx.run(scoped_fn)
+            box["value"] = ctx.run(fn)
         except BaseException as exc:  # re-raised in caller; must not vanish
             box["exc"] = exc
         finally:
@@ -391,12 +384,6 @@ def run_bounded_sync(
 # --- Whole-tree process termination --------------------------------------------
 
 
-# Budget for stopping a hard-kill target tree. It bounds a target stuck in
-# uninterruptible sleep, not scheduling latency: on a loaded or CPU-throttled host a
-# runnable target can take well over a second to be scheduled and act on SIGSTOP.
-_TREE_STOP_DEADLINE_S = 5.0
-
-
 @contextmanager
 def _process_tree_snapshot(pid: int, *, hard_kill: bool):
     """Stop each hard-kill target before discovering its children: a running
@@ -415,7 +402,7 @@ def _process_tree_snapshot(pid: int, *, hard_kill: bool):
                 pending = [root]
                 seen = {os.getpid()}
                 known = {process.pid: process for process in descendants}
-                stop_deadline = time.monotonic() + _TREE_STOP_DEADLINE_S
+                stop_deadline = time.monotonic() + 1.0
                 while pending:
                     for process in pending:
                         if process.pid in seen:
@@ -430,12 +417,7 @@ def _process_tree_snapshot(pid: int, *, hard_kill: bool):
                             if status != psutil.STATUS_STOPPED:
                                 process.suspend()
                                 stopped.append(process)
-                            # A target that exits after the first read is a zombie until
-                            # reaped, never STOPPED; it cannot fork, so it is as safe as
-                            # stopped. Waiting for STOPPED burned the whole stop budget.
-                            while (status := process.status()) != psutil.STATUS_STOPPED:
-                                if status in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-                                    break
+                            while process.status() != psutil.STATUS_STOPPED:
                                 if time.monotonic() >= stop_deadline:
                                     raise TimeoutError("process did not stop before snapshot deadline")
                                 time.sleep(0.001)
@@ -451,17 +433,6 @@ def _process_tree_snapshot(pid: int, *, hard_kill: bool):
             # Preserve the existing best-effort group fallback when discovery or
             # stopping is unavailable; never strand a successfully stopped target.
             logger.debug("kill_process_tree: snapshot incomplete for pid %s", pid, exc_info=True)
-            # Never fall back to the stale first snapshot: a descendant forked while we
-            # were stopping the tree would escape the signal (and a detached one escapes
-            # the group sweep too). Re-read the live tree, merging what we already know.
-            try:
-                import psutil
-                known = {process.pid: process for process in descendants}
-                for process in psutil.Process(pid).children(recursive=True):
-                    known.setdefault(process.pid, process)
-                descendants = list(known.values())
-            except Exception:
-                logger.debug("kill_process_tree: fallback rescan failed for pid %s", pid, exc_info=True)
         yield descendants
     finally:
         for process in stopped:
@@ -471,23 +442,7 @@ def _process_tree_snapshot(pid: int, *, hard_kill: bool):
                 logger.debug("kill_process_tree: target already gone or resume refused", exc_info=True)
 
 
-def process_create_time(pid: int) -> Optional[float]:
-    """Start time of ``pid``, or None if it is gone or unreadable.
-
-    Compared exactly. A reused PID has a later start time, and psutil returns
-    the same float for one incarnation, so a mismatch means the number no longer
-    names the process that was spawned.
-    """
-    try:
-        import psutil
-        return float(psutil.Process(int(pid)).create_time())
-    except Exception:
-        return None
-
-
-def kill_process_tree(
-    pid: int, *, sig: Optional[int] = None, create_time: Optional[float] = None,
-) -> bool:
+def kill_process_tree(pid: int, *, sig: Optional[int] = None) -> bool:
     """Terminate ``pid`` and all its descendants, portably; True when anything was signalled.
 
     Windows: ``taskkill /F /T`` (``sig`` ignored). POSIX: snapshot descendants via
@@ -495,18 +450,7 @@ def kill_process_tree(
     escape a stale snapshot. Signal identity-checked descendants before their
     parent, then its group when ``pid`` leads one. Stopping is best-effort with a
     bounded wait; unavailable psutil still leaves process-group cleanup. Other
-    signals do not suspend recipients. ``sig`` defaults to ``SIGKILL``.
-
-    ``create_time``, when passed, is the incarnation captured at spawn. A PID
-    that no longer has that start time is not signalled: after the leader exits
-    the number can already belong to an unrelated process group. Without a stamp,
-    the start time is sampled on entry and checked again immediately before the
-    group signal, so a PID reused during the snapshot wait is not killpg'd either.
-    """
-    if create_time is not None and process_create_time(pid) != create_time:
-        # Gone, or the PID now names a different process. Do not snapshot: that
-        # would SIGSTOP the unrelated process before the group signal.
-        return False
+    signals do not suspend recipients. ``sig`` defaults to ``SIGKILL``."""
     if sys.platform == "win32":
         try:
             from hermes_cli._subprocess_compat import windows_hide_flags
@@ -527,9 +471,6 @@ def kill_process_tree(
     import signal as _signal
     if sig is None:
         sig = _signal.SIGKILL
-    # None means the target was already gone on entry. A later getpgid success is
-    # PID reuse, not the process we were asked to kill.
-    identity = create_time if create_time is not None else process_create_time(pid)
 
     with _process_tree_snapshot(int(pid), hard_kill=sig == _signal.SIGKILL) as descendants:
         signalled = False
@@ -543,12 +484,8 @@ def kill_process_tree(
             except Exception:
                 continue
         try:
-            # Recheck immediately before the group signal. The snapshot can spend
-            # seconds waiting for SIGSTOP; on a CPU-throttled host the leader can
-            # exit, be reaped, and have its PID reused in that window. getpgid
-            # succeeding is not identity: a new session leader also has pgid == pid.
-            if identity is None or process_create_time(pid) != identity:
-                return signalled
+            # getpgid→killpg has an inherent TOCTOU shared by every killpg site; the psutil
+            # sweep below is identity-aware (PID + create time) and does not.
             pgid = os.getpgid(pid)
         except (ProcessLookupError, PermissionError, OSError):
             pgid = None

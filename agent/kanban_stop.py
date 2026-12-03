@@ -8,7 +8,6 @@ instead of exiting.
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Iterable, Optional
 
@@ -20,17 +19,14 @@ from agent.delegation_context import owned_kanban_task
 # finalize prompts tell builders to call it) and ``kanban_request_changes`` returns it to
 # ``ready`` (the sdlc-review skill tells reviewers to). Nudging after either asks a worker
 # that did the right thing to ``kanban_complete`` a card it must not close.
-_TERMINAL_KANBAN_TOOLS = frozenset(
-    {
-        "kanban_complete",
-        "kanban_block",
-        "kanban_schedule",
-        "kanban_continue",
-        "kanban_move",
-        "kanban_request_review",
-        "kanban_request_changes",
-    }
-)
+_TERMINAL_KANBAN_TOOLS = frozenset({
+    "kanban_complete",
+    "kanban_continue",
+    "kanban_block",
+    "kanban_schedule",
+    "kanban_request_review",
+    "kanban_request_changes",
+})
 
 _DEFAULT_MAX_ATTEMPTS = 2
 
@@ -39,12 +35,7 @@ def kanban_stop_nudge_enabled() -> bool:
     """On when ``HERMES_KANBAN_TASK`` is set for the dispatcher-owned worker, unless
     ``HERMES_KANBAN_STOP_NUDGE`` disables it. In-process delegate_task children and cron runs
     inherit the env var but own no board task and carry no kanban toolset."""
-    if (os.environ.get("HERMES_KANBAN_STOP_NUDGE") or "").strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }:
+    if (os.environ.get("HERMES_KANBAN_STOP_NUDGE") or "").strip().lower() in {"0", "false", "no", "off"}:
         return False
     return bool(owned_kanban_task())
 
@@ -55,9 +46,7 @@ def _tool_call_name(tc: Any) -> str:
         fn = tc.get("function")
         return str((fn.get("name") if isinstance(fn, dict) else tc.get("name")) or "")
     fn = getattr(tc, "function", None)
-    return str(
-        (getattr(fn, "name", "") if fn is not None else getattr(tc, "name", "")) or ""
-    )
+    return str((getattr(fn, "name", "") if fn is not None else getattr(tc, "name", "")) or "")
 
 
 def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
@@ -65,26 +54,11 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     for msg in filter(lambda m: isinstance(m, dict), messages or ()):
         role = msg.get("role")
         if role == "assistant" and any(
-            _tool_call_name(tc) in _TERMINAL_KANBAN_TOOLS
-            for tc in msg.get("tool_calls") or []
+            _tool_call_name(tc) in _TERMINAL_KANBAN_TOOLS for tc in msg.get("tool_calls") or []
         ):
             return True
         if role == "tool" and str(msg.get("name") or "") in _TERMINAL_KANBAN_TOOLS:
             return True
-        if role == "tool" and msg.get("name") in {"kanban_contain", "kanban_retain"}:
-            # Attempted stops and descendant stops do not end the actor's run.
-            result = msg.get("content")
-            if isinstance(result, str):
-                try:
-                    result = json.loads(result)
-                except (ValueError, TypeError):
-                    result = None
-            if (
-                isinstance(result, dict)
-                and result.get("ok") is True
-                and result.get("terminal_for_run") is True
-            ):
-                return True
     return False
 
 
@@ -104,7 +78,7 @@ def build_kanban_stop_nudge(
     ):
         return None
 
-    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
+    tid = (task_id or owned_kanban_task() or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
     # The transcript is the status source: this text is only reached when the session made no
     # handoff call, so it never tells a worker to close a card it already sent to review.
     return (
@@ -117,18 +91,12 @@ def build_kanban_stop_nudge(
         "1. Finish any remaining deliverable (write the required file(s) now).\n"
         "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work is done "
         "and needs no review, `kanban_request_review(summary=...)` if it is a code "
-        "change that needs same-card review, OR `kanban_block(kind=..., reason=..., "
-        "human_request=...)` if only the user can unblock it (an agent wait is "
-        "`kind='time'` with a wake_check, or `kind='assignment'`). Reviewers approve with "
-        "`kanban_complete` or send the card back with "
+        "change that needs same-card review, OR `kanban_block(reason=...)` if you are "
+        "blocked. Reviewers approve with `kanban_complete` or send the card back with "
         "`kanban_request_changes(reason=...)`.\n\n"
         "Never end a turn with only a promise of future action. Repeated "
         "protocol violations will block this task and require manual intervention.]"
     )
 
 
-__all__ = [
-    "build_kanban_stop_nudge",
-    "kanban_stop_nudge_enabled",
-    "session_called_kanban_terminal",
-]
+__all__ = ["build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "session_called_kanban_terminal"]

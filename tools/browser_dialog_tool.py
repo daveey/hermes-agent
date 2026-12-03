@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Optional
 
-from tools.browser_supervisor import SUPERVISOR_REGISTRY
+from browser.supervisor import SUPERVISOR_REGISTRY
 from tools.registry import registry
 
 BROWSER_DIALOG_SCHEMA: dict[str, Any] = {
@@ -46,8 +46,9 @@ BROWSER_DIALOG_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Response string for a ``prompt()`` dialog. Ignored for "
-                    "other dialog types. Defaults to empty string."
+                    "other dialog types."
                 ),
+                "default": "",
             },
             "dialog_id": {
                 "type": "string",
@@ -80,16 +81,7 @@ def browser_dialog(
                 "/browser connect first."
             ),
         })
-    from tools.browser_agent_lifecycle import ManagedBrowserError, supervisor_in_scope, tool_lease
-    try:
-        # Managed Chrome: the supervisor's socket is lease-scoped; keep the owner lease live meanwhile.
-        with tool_lease("browser_dialog", task_id, 30):
-            if not supervisor_in_scope(supervisor):
-                raise ManagedBrowserError("browser_dialog: the managed browser lease for this task expired, so "
-                                          "the page holding the dialog is gone; open it again (browser_navigate)")
-            result = supervisor.respond_to_dialog(action=action, prompt_text=prompt_text, dialog_id=dialog_id)
-    except ManagedBrowserError as exc:
-        return json.dumps({"success": False, "error": str(exc)})
+    result = supervisor.respond_to_dialog(action=action, prompt_text=prompt_text, dialog_id=dialog_id)
     if result.get("ok"):
         return json.dumps({"success": True, "action": action, "dialog": result.get("dialog", {})})
     return json.dumps({"success": False, "error": result.get("error", "unknown error")})

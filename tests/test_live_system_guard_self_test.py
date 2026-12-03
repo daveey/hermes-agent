@@ -18,7 +18,6 @@ the live systemd unit MUST be exercised below. Adding a new primitive to
 the guard? Add a test here too.
 """
 from __future__ import annotations
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import os
 import signal
@@ -114,99 +113,10 @@ def test_os_kill_blocks_negative_one():
         os.kill(-1, signal.SIGTERM)
 
 
-@pytest.fixture
-def _own_sleeper():
-    """A fixture's own Popen child, killed in teardown (the shape of live_pid in
-    tests/hermes_cli/test_gateway_start_refused.py). A guard that misjudges it
-    as foreign turns the teardown into an ERROR."""
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    try:
-        yield proc
-    finally:
-        proc.kill()
-        proc.wait()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_fixture_popen_child_can_be_killed_under_guard(_own_sleeper):
-    """The test's own direct child is in its subtree, with or without psutil."""
-    os.kill(_own_sleeper.pid, signal.SIGKILL)
-    assert _own_sleeper.wait(timeout=10) == -signal.SIGKILL
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ppid walk")
-def test_subtree_walk_without_psutil_finds_child_and_grandchild():
-    """psutil is a core dep only on Python >= 3.14; the fallback ppid walk must
-    still see our own children and grandchildren (MacBook 3.11 venv, Oct 2026)."""
-    from tests._fixtures.live_system_guard import _pid_in_subtree_without_psutil
-
-    real_check_output = subprocess.check_output  # the guard passes ``ps`` through
-    child = subprocess.Popen(
-        [sys.executable, "-c",
-         "import subprocess, sys, time; "
-         "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-         "print(g.pid, flush=True); time.sleep(60)"],
-        stdout=subprocess.PIPE, text=True,
-    )
-    grandchild = None
-    try:
-        assert child.stdout is not None
-        grandchild = int(child.stdout.readline())
-        me = os.getpid()
-        assert _pid_in_subtree_without_psutil(child.pid, me, real_check_output) is True
-        assert _pid_in_subtree_without_psutil(grandchild, me, real_check_output) is True
-        # Not weakened for foreign pids: init, and our own parent (the pytest launcher).
-        assert _pid_in_subtree_without_psutil(1, me, real_check_output) is False
-        assert _pid_in_subtree_without_psutil(os.getppid(), me, real_check_output) is False
-    finally:
-        if grandchild is not None:
-            os.kill(grandchild, signal.SIGKILL)
-        child.kill()
-        child.wait()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ppid walk")
-def test_subtree_walk_without_psutil_fails_closed_when_ppid_unreadable():
-    from tests._fixtures.live_system_guard import _pid_in_subtree_without_psutil
-
-    def _broken(*a, **k):
-        raise OSError("no ps")
-
-    # /proc may still answer on Linux; a pid that does not exist has no /proc entry.
-    assert _pid_in_subtree_without_psutil(2**22 + 12345, os.getpid(), _broken) is False
-
-
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="killpg POSIX-only")
 def test_os_killpg_blocks_foreign_pgid():
     with pytest.raises(RuntimeError, match="live-system guard"):
         os.killpg(FOREIGN_PID, signal.SIGTERM)
-
-
-@pytest.mark.skipif(not hasattr(os, "killpg"), reason="killpg POSIX-only")
-def test_killpg_allows_own_child_when_parent_walk_loses_it(monkeypatch):
-    """A child that vanishes during the parent walk is a stale PID, not a foreign one.
-
-    Failing closed there is the other half of the LSP reader-exit flake: the
-    server is our session leader, then reaped between getpgid and the walk.
-    """
-    import psutil
-
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        def vanished(self):
-            raise psutil.NoSuchProcess(self.pid)
-
-        monkeypatch.setattr(psutil.Process, "parents", vanished)
-        os.killpg(proc.pid, signal.SIGKILL)
-    finally:
-        proc.kill()
-        proc.wait(timeout=5)
 
 
 # ──────────────────── subprocess regex bypasses ────────────────

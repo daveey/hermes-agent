@@ -5,49 +5,94 @@ model, so a generic 429 for one Claude model says nothing about the same
 credential's standing for its sibling models. Such a 429 is recorded as a
 cooldown on the requested model only, beside the credential-wide status that
 auth, billing and payment failures keep benching the whole credential with.
+
+A Claude subscription 429 that names a spent account-wide plan window is the
+exception: every model on that account is refused until the window resets, so
+the credential is benched as a whole (#149112).
 """
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any, Dict, Iterable, Optional, TYPE_CHECKING
+
+from agent.credential_pool_timestamps import _parse_absolute_timestamp
+from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
 
 if TYPE_CHECKING:
     from agent.credential_pool import PooledCredential
 
-logger = logging.getLogger(__name__)
+# Claude subscription plan windows. A plan 429 carries ``anthropic-ratelimit-unified-status: rejected``
+# and names the refusing window in ``anthropic-ratelimit-unified-representative-claim``. ``five_hour``
+# and ``seven_day`` cap the whole account; a family claim (``seven_day_opus``) caps one model family.
+ACCOUNT_WIDE_PLAN_WINDOWS = frozenset({"five_hour", "seven_day"})
+# Reason codes and messages that say the account's usage allowance is spent.
+_USAGE_LIMIT_REASON_TOKENS = ("usage_limit_reached", "gousagelimit")
+_USAGE_LIMIT_MESSAGE_TOKENS = ("usage limit reached", "usage limit has been reached")
+
+
+def record_plan_window(context: dict[str, Any], headers: Any) -> None:
+    """Record the Claude plan window a rejected response names as ``subscription_window``, and the
+    window's ``anthropic-ratelimit-unified-reset`` as ``reset_at`` when nothing earlier set one. For an
+    account-wide window a future unified reset is authoritative and replaces any earlier value
+    (``retry-after`` times the next request, not the window)."""
+    if str(headers.get("anthropic-ratelimit-unified-status") or "").strip().lower() != "rejected":
+        return
+    claim = str(headers.get("anthropic-ratelimit-unified-representative-claim") or "").strip().lower()
+    if claim:
+        context["subscription_window"] = claim
+    reset_at = _parse_absolute_timestamp(headers.get("anthropic-ratelimit-unified-reset"))
+    if reset_at is not None and (
+            "reset_at" not in context or (claim in ACCOUNT_WIDE_PLAN_WINDOWS and reset_at > time.time())):
+        context["reset_at"] = reset_at
+
+
+def account_window_spent(error_context: Optional[dict[str, Any]]) -> bool:
+    """The 429 names a spent account-wide plan window: no model on the credential is served."""
+    return str((error_context or {}).get("subscription_window") or "") in ACCOUNT_WIDE_PLAN_WINDOWS
+
+
+def usage_allowance_spent(error_context: Optional[dict[str, Any]]) -> bool:
+    """The error says an allowance is spent, so the caller rotates on the first 429 instead of retrying
+    the same credential. Any rejected Claude plan window counts; ``account_window_spent`` decides its
+    scope (whole credential or one model)."""
+    reason = str((error_context or {}).get("reason") or "").lower()
+    message = str((error_context or {}).get("message") or "").lower()
+    return bool((error_context or {}).get("subscription_window")) or any(
+        t in reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(t in message for t in _USAGE_LIMIT_MESSAGE_TOKENS)
+
+
+def first_429_rotates(error_context: Optional[dict[str, Any]], pool: Any, failed: Any, model: Optional[str]) -> bool:
+    """Rotate on the first 429 instead of retrying the same credential: the allowance is spent, or the
+    provider's reset outlasts a live wait AND an idle sibling can take over. A sole credential keeps its
+    one retry for the long wait: benching it first would leave the next selection with nothing (#147070)."""
+    return usage_allowance_spent(error_context) or (
+        _reset_outlasts_live_wait(error_context) and _idle_sibling(pool, failed, model))
+
+
+def _idle_sibling(pool: Any, failed: Any, model: Optional[str]) -> bool:
+    """Another entry, on a different key, that is neither benched nor cooling down for *model*."""
+    from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED
+    failed_id, failed_key = getattr(failed, "id", None), getattr(failed, "runtime_api_key", None)
+    return any(
+        e.id != failed_id and e.runtime_api_key != failed_key
+        and e.last_status not in (STATUS_DEAD, STATUS_EXHAUSTED) and model_cooldown_until(e, model) is None
+        for e in pool.entries())
+
+
+def _reset_outlasts_live_wait(error_context: Optional[dict[str, Any]]) -> bool:
+    """The provider's reset (``reset_at`` as ``extract_api_error_context`` records it from Retry-After, a body
+    field, a reset header or the message) is further out than a live retry waits: the one retry would sleep
+    on a credential that cannot serve this turn while a pooled sibling sits idle (#147070)."""
+    reset_at = _parse_absolute_timestamp((error_context or {}).get("reset_at"))
+    return reset_at is not None and reset_at - time.time() > LIVE_RETRY_WAIT_CAP_S
+
 
 # A Codex ChatGPT-account model entitlement 400 is a plan property, not a window: bench the
 # (credential, model) pair until an explicit ``hermes auth reset`` clears model_cooldowns (#71970).
 MODEL_ENTITLEMENT_BENCH_SECONDS = 365 * 24 * 60 * 60
 # A usage-window plan limit: this model is refused until the allowance resets; every other model
-# (a Free or non-Large one) stays usable on the same credential.
+# (a Free one, or any while another allowance has room) stays usable on the same credential.
 FAILURE_REASON_USAGE_WINDOW = "usage_window"
-
-
-# Anthropic 429 ``details.error_code`` when a model's included subscription allowance is spent (Fable).
-# The body carries no reset, and the allowance does not come back with the 5-hour window, so the model
-# is benched until the account's weekly window reopens. [daveey] MacBook 2026-11-20: a one-hour default
-# bench made a Fable-pinned chat report "out until 17:19" and retry an account with no Fable left.
-CREDITS_REQUIRED = "credits_required"
-
-
-def _weekly_reset(provider: str, entry: PooledCredential) -> Optional[float]:
-    """Epoch of *entry*'s account-wide weekly window reset from the in-process usage cache, or None.
-
-    A stale snapshot still counts: the weekly reset is a fixed point that only moves when the window
-    rolls over, and a reset already past loses to the error's own reset in the caller's ``max``.
-    Model-scoped windows (Opus/Sonnet week) are not the account's week and are skipped."""
-    try:
-        from agent.account_usage_cache import _identity_id_for, cached_account_usage
-        snapshot = cached_account_usage(provider, identity_id=_identity_id_for(provider, entry))
-    except Exception:  # an unreadable cache proves nothing: the error's own bench stands
-        logger.debug("weekly reset unavailable for %s", provider, exc_info=True)
-        return None
-    for window in (snapshot.windows if snapshot else ()):
-        if window.scope == "account" and "week" in str(window.label or "").lower() and window.reset_at:
-            return window.reset_at.timestamp()
-    return None
 
 
 def pool_failure_reason(reason: Any, error_context: Optional[dict[str, Any]], billing_unverified: bool) -> str:
@@ -88,39 +133,50 @@ def merge_model_cooldowns(*maps: Any) -> dict[str, float]:
 
 
 class CredentialPoolModelCooldownMixin:
-    def clear_verified_model_cooldown(self, observed: PooledCredential, model: str) -> bool:
-        """CAS-clear the observed model bench (or Codex 429) after verified recovery.
-
-        The caller owns verification; this method does no network I/O. A changed token,
-        failure generation, disabled account, or auth/billing failure refuses the clear.
-        """
-        from agent.credential_pool_recovery import clear_verified_model_cooldown
-        return clear_verified_model_cooldown(self, observed, model)
-
     def token_is_blocked(self, token: str, *, model: Optional[str] = None) -> bool:
-        """Whether a pool cooldown blocks *token* for *model*.
+        """Whether a pool cooldown blocks *token* for *model*: a cooldown on that model, or a
+        credential-wide 429 bench (a spent plan window refuses every model).
 
         Closes the paths that hand out a native Anthropic token without
         selecting it from the pool (env / borrowed credentials). Tokens the
         pool does not know fail open: no row can attribute a cooldown to them.
         """
-        from agent.credential_pool_disabled import disabled_keys, matches
-        disabled = disabled_keys(self.provider)  # a user-disabled account is blocked for every model
+        from agent.credential_pool import _exhausted_until
+
+        now = time.time()
         with self._lock:
+            sole = self._is_sole_credential()
             return any(
-                entry.runtime_api_key == token
-                and (matches(entry, disabled) or model_cooldown_until(entry, model) is not None)
+                entry.runtime_api_key == token and (
+                    model_cooldown_until(entry, model) is not None
+                    or (entry.last_error_code == 429 and (_exhausted_until(entry, sole_credential=sole) or 0) > now)
+                )
                 for entry in self._entries
             )
 
+    def token_account_reset(self, token: str) -> Optional[float]:
+        """When the latest credential-wide 429 bench on *token* ends (a spent plan window refuses
+        every model until then), or ``None`` when none is active."""
+        from agent.credential_pool import _exhausted_until
+
+        now = time.time()
+        with self._lock:
+            sole = self._is_sole_credential()
+            resets = [until for entry in self._entries
+                      if entry.runtime_api_key == token and entry.last_error_code == 429
+                      and (until := _exhausted_until(entry, sole_credential=sole) or 0) > now]
+        return max(resets) if resets else None
+
     def _is_model_scoped_failure(
         self, status_code: Optional[int], model: Optional[str], failure_reason: Optional[str],
+        error_context: Optional[dict[str, Any]] = None,
     ) -> bool:
         """Anthropic per-model 429s, and a Codex ChatGPT-account model entitlement 400: the
-        account cannot use *model*, but the credential stays valid for every other model (#71970)."""
+        account cannot use *model*, but the credential stays valid for every other model (#71970).
+        A spent account-wide plan window is not: it refuses every model (#149112)."""
         from agent.credential_pool import FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED
 
-        if not model:
+        if not model or account_window_spent(error_context):
             return False
         if failure_reason in ("model_entitlement", FAILURE_REASON_USAGE_WINDOW):
             return True
@@ -150,16 +206,12 @@ class CredentialPoolModelCooldownMixin:
             until = _normalize_error_context(error_context).get("reset_at") or (
                 time.time() + _exhausted_ttl(429, sole_credential=self._is_sole_credential())
             )
-            if (error_context or {}).get("error_code") == CREDITS_REQUIRED and self.provider == "anthropic":
-                until = max(until, _weekly_reset(self.provider, entry) or 0.0)
         failed_key = entry.runtime_api_key
         for scoped in list(self._entries):
             if scoped.id != entry.id and not (failed_key and scoped.runtime_api_key == failed_key):
                 continue
             cooldowns = merge_model_cooldowns(scoped.model_cooldowns, {model: until})
-            recorded = {**(scoped.model_cooldown_recorded_at or {}), model: time.time()}
-            self._adopt(scoped, persist=False, model_cooldowns=cooldowns,
-                        model_cooldown_recorded_at=recorded)
+            self._adopt(scoped, persist=False, model_cooldowns=cooldowns)
         self._persist()
 
     def limit_state(self, models: Iterable[str]) -> Optional[dict[str, Any]]:

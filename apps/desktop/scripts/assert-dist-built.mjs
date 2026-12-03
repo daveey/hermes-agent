@@ -95,26 +95,6 @@ export function checkDistBuilt(distDir) {
   return { ok: true }
 }
 
-// How long the one-process chunk check may run before it counts as stalled. The budget is for a
-// throttled box, not an idle one: the unattended Desktop prebuild runs at macOS background QoS
-// (taskpolicy -b), where CPU and I/O yield to everything else. A check that takes 8 s idle took
-// 35-40 s on a loaded mini and overran the old fixed 300 s during a contended build (daveey-mini
-// 2026-11-13, 764f1731c5: ETIMEDOUT failed a bundle vite had built cleanly, then a 2 h cooldown).
-// A false failure costs a whole rebuild; a real stall only costs this wait, so err long.
-export const DEFAULT_CHUNK_CHECK_TIMEOUT_MS = 30 * 60_000
-
-// The override is an environment variable, not a config key, because this is a build-script knob:
-// the script runs under `pnpm run build` (and the unattended prebuild) before any Hermes runtime or
-// config is loaded, and only whoever runs the build needs to turn it. Same precedent as
-// HERMES_DESKTOP_LIFECYCLE_TIMEOUT_MS in test-desktop.mjs.
-//
-// Only a positive integer counts: spawnSync's `timeout` throws ERR_OUT_OF_RANGE on a fraction
-// (e.g. 1500.5), which would escape checkDistBuilt as an exception instead of a verdict.
-export function chunkCheckTimeoutMs(env = process.env) {
-  const raw = Number(env.HERMES_CHUNK_CHECK_TIMEOUT_MS)
-  return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_CHUNK_CHECK_TIMEOUT_MS
-}
-
 // Renderer chunks are emitted as ESM (`<script type="module">` in index.html).
 // A silent bundler failure can emit syntactically invalid chunks that parse fine
 // as CJS-ish text but throw on module evaluation in Electron — the app then
@@ -131,20 +111,16 @@ export function chunkCheckTimeoutMs(env = process.env) {
 function verifyChunksParse(assetsDir) {
   const nodeBin = process.env.NODE || process.execPath || "node"
   const checker = join(import.meta.dirname, "check-chunks-parse.mjs")
-  const timeoutMs = chunkCheckTimeoutMs()
   const probe = spawnSync(nodeBin, ["--experimental-vm-modules", checker, assetsDir], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    timeout: timeoutMs,
+    timeout: 300_000,
   })
   if (probe.error) {
-    const overran = probe.error.code === "ETIMEDOUT"
-      ? ` (did not finish within ${timeoutMs / 1000} s; HERMES_CHUNK_CHECK_TIMEOUT_MS sets the budget)`
-      : ""
     return {
       ok: false,
       kind: "harness",
-      error: `could not run node to syntax-check the renderer chunks: ${probe.error.message}${overran}`,
+      error: `could not run node to syntax-check the renderer chunks: ${probe.error.message}`,
     }
   }
 
@@ -197,9 +173,6 @@ function main() {
       console.error("  This is a failure of the CHECK, not of the bundle: node did not run to")
       console.error("  completion. On Windows that is usually a stalled process creation")
       console.error("  (antivirus/EDR interference, memory pressure) and clears on a retry.")
-      console.error("  An ETIMEDOUT on a throttled or contended host (a background-QoS")
-      console.error("  prebuild, a loaded box) means the check was slow, not broken: raise")
-      console.error("  HERMES_CHUNK_CHECK_TIMEOUT_MS (milliseconds) or build when it is idle.")
       console.error("  If it repeats, check the node binary and any AV exclusion for the")
       console.error(`    build tree, then re-run: cd ${desktopRoot} && pnpm run build\n`)
       process.exit(1)

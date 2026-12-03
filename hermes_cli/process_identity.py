@@ -5,14 +5,13 @@ Four layers make every long-lived Hermes process positively identifiable, so rea
 update``, Desktop startup sweeps) never guess lineage from PPID archaeology or cmdline matching,
 and make every long-lived CHILD die with the Hermes process that owns it:
 1. spawn tags (``HERMES_SPAWN`` env stamped by the spawner); 2. a ``(pid, create_time)`` ledger;
-3. Windows job-object self-attach with ``KILL_ON_JOB_CLOSE`` so the whole child tree dies with the
-root — no launcher→worker chains left holding ``.pyd`` locks; 4. on POSIX, one supervisor per
+3. on Windows, a ``KILL_ON_JOB_CLOSE`` job every owned child is bound to, so the owned trees die
+with the owner — no launcher→worker chains left holding ``.pyd`` locks; 4. on POSIX, one supervisor per
 Hermes process that reaps the owned children's process groups the moment Hermes dies.
 """
 
 from __future__ import annotations
 
-import errno
 import functools
 import hashlib
 import json
@@ -31,7 +30,6 @@ from pathlib import Path
 from typing import Iterator, Optional, Sequence
 
 from utils import atomic_json_write
-
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +50,9 @@ _IS_WINDOWS = platform.system() == "Windows"
 # Module-global job handle: must live exactly as long as this process so the
 # kernel closes it (and kills the job) when we die. Never close it manually.
 _JOB_HANDLE = None
+# The job every ``spawn_owned`` child is bound to on Windows; same lifetime rule as _JOB_HANDLE.
+_OWNED_JOB_HANDLE = None
+_OWNED_JOB_LOCK = threading.Lock()
 _LEDGER_LOCK = threading.Lock()
 
 
@@ -460,173 +461,9 @@ def _new_entry(
 
 
 # A ledger writer stopped mid-write (SIGSTOP, a debugger) must not stall every spawn_owned on the
-# machine. A waiter counts the holder as stalled once the ledger has sat unchanged this long: a queue of
-# live writers replaces the file with every write, so it never reads as stalled however long it is (a flat
-# 2 s wait gave up behind queued writers on a loaded CI runner and then dropped their rows).
+# machine: past this the write goes ahead under the thread lock alone, as when no lock can be taken.
 _LEDGER_LOCK_TIMEOUT_S = 2.0
-# Upper bound on the whole wait, even while other writers keep making progress (an unfair poll can lose
-# every round to them).
-_LEDGER_LOCK_MAX_WAIT_S = 30.0
-_LEDGER_LOCK_POLL_S = 0.02
 _ledger_lock_warned = False
-# Rows written while the lock is held by a stalled holder wait here (one file each), never in the ledger
-# itself: writing the ledger past a holder lets its later replace drop them. The next locked write folds
-# them in; readers merge them meanwhile.
-_PENDING_SUFFIX = ".pending"
-_pending_folders: dict[Path, threading.Thread] = {}
-_PENDING_FOLD_INTERVAL_S = 1.0
-
-
-def _ledger_progress_key(path: Path) -> Optional[tuple]:
-    """Changes whenever a writer lands a ledger write (atomic replace: a new inode and mtime)."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_ino, st.st_mtime_ns, st.st_size)
-
-
-@contextmanager
-def _ledger_file_lock(path: Path) -> Iterator[None]:
-    """Hold the ledger's cross-process lock. Waits as long as the ledger keeps changing (live writers
-    ahead of us); raises BlockingIOError once it has sat unchanged for ``_LEDGER_LOCK_TIMEOUT_S`` (a
-    stalled holder) or after ``_LEDGER_LOCK_MAX_WAIT_S`` overall. A filesystem without file locks raises
-    another OSError at once."""
-    from pm.filesystem import lock_fd, unlock_fd
-
-    lock_path = path.with_name(path.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        start = last_progress = time.monotonic()
-        seen = _ledger_progress_key(path)
-        while not lock_fd(fd, wait=False):
-            now = time.monotonic()
-            key = _ledger_progress_key(path)
-            if key != seen:
-                seen, last_progress = key, now
-            if now - last_progress >= _LEDGER_LOCK_TIMEOUT_S or now - start >= _LEDGER_LOCK_MAX_WAIT_S:
-                raise BlockingIOError(errno.EWOULDBLOCK, f"spawn ledger lock still held after {now - start:.1f}s")
-            time.sleep(_LEDGER_LOCK_POLL_S)
-        try:
-            yield
-        finally:
-            unlock_fd(fd)
-    finally:
-        os.close(fd)
-
-
-def _pending_dir(path: Path) -> Path:
-    return path.with_name(path.name + _PENDING_SUFFIX)
-
-
-def _read_pending(path: Path) -> list[tuple[Path, dict]]:
-    """Rows queued past a stalled lock holder, oldest first; an unreadable file is skipped (and
-    removed by the next fold, which holds the lock)."""
-    try:
-        files = sorted(_pending_dir(path).glob("*.json"))
-    except OSError:
-        return []
-    rows = []
-    for f in files:
-        try:
-            row = json.loads(f.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError, UnicodeError):
-            row = None
-        rows.append((f, row if isinstance(row, dict) and isinstance(row.get("pid"), int) else None))
-    return rows
-
-
-def _merge_rows(base: list[dict], newer: list[dict]) -> list[dict]:
-    """``base`` with each ``newer`` row replacing any row of the same pid, in order."""
-    out = list(base)
-    for row in newer:
-        out = [e for e in out if e.get("pid") != row["pid"]]
-        out.append(row)
-    return out
-
-
-def _queue_pending(path: Path, entry: LedgerEntry) -> bool:
-    try:
-        from hermes_constants import mkdir_under_hermes_home
-        pending = mkdir_under_hermes_home(_pending_dir(path))
-        # time_ns first so a sorted listing is oldest first; pid keeps names unique across processes.
-        atomic_json_write(pending / f"{time.time_ns():020d}-{os.getpid()}-{entry.pid}.json", asdict(entry),
-                          mode=0o600, ensure_ascii=True)
-    except OSError:
-        logger.debug("spawn ledger pending write failed", exc_info=True)
-        return False
-    _start_pending_folder(path)
-    return True
-
-
-def _start_pending_folder(path: Path) -> None:
-    """Fold queued rows into the ledger once the stalled holder lets go, so readers that only read the
-    ledger file (Desktop, the scratch reaper) see them without waiting for another write."""
-    running = _pending_folders.get(path)
-    if running is not None and running.is_alive():
-        return
-
-    def run() -> None:
-        while True:
-            time.sleep(_PENDING_FOLD_INTERVAL_S)
-            if not _read_pending(path):
-                return
-            if _write_ledger(path, None) is not None:
-                return
-
-    from agent.memory_provider import spawn_context_thread
-
-    thread = spawn_context_thread(run, name="spawn-ledger-fold", daemon=True)
-    try:
-        thread.start()
-    except RuntimeError:  # interpreter shutting down: the next locked write anywhere folds the rows
-        return
-    _pending_folders[path] = thread
-
-
-def _write_ledger(path: Path, entry: Optional[LedgerEntry]) -> Optional[bool]:
-    """Under both locks: fold queued rows, prune dead entries, append ``entry``. ``None`` when the
-    cross-process lock is held by a stalled holder (nothing written)."""
-    with _LEDGER_LOCK, ExitStack() as held:
-        try:
-            held.enter_context(_ledger_file_lock(path))
-        except BlockingIOError:
-            return None
-        except OSError:
-            # No file locks on this filesystem: the thread lock is then the only guard, so a row another
-            # Hermes process writes meanwhile can be lost. Say so once where it shows (agent.log).
-            global _ledger_lock_warned
-            if not _ledger_lock_warned:
-                _ledger_lock_warned = True
-                logger.warning("spawn ledger lock unavailable (no file locks here); writing without it, so "
-                               "concurrent Hermes processes may drop each other's rows")
-            logger.debug("spawn ledger lock unavailable", exc_info=True)
-        entries = _read_ledger_or_quarantine(path) or []
-        pending = _read_pending(path)
-        entries = _merge_rows(entries, [row for _, row in pending if row is not None])
-        # Drop malformed entries, our own stale entry, and provably dead pids.
-        pruned = [
-            e for e in entries
-            if isinstance(e.get("pid"), int)
-            and (entry is None or e["pid"] != entry.pid)
-            and entry_still_running(e)
-        ]
-        if entry is not None:
-            pruned.append(asdict(entry))
-        try:
-            from hermes_constants import mkdir_under_hermes_home
-            mkdir_under_hermes_home(path.parent)
-            # argv may carry surrogate-escaped bytes (non-UTF-8 paths); ensure_ascii keeps the
-            # utf-8 text handle from raising UnicodeEncodeError (a ValueError, not an OSError).
-            atomic_json_write(path, pruned, mode=0o600, ensure_ascii=True)
-        except OSError:
-            logger.debug("spawn ledger write failed", exc_info=True)
-            return False
-        for f, _ in pending:  # only once their rows are in the ledger
-            with suppress(OSError):
-                f.unlink()
-        return True
 
 
 def _append_entry(entry: LedgerEntry) -> bool:
@@ -635,21 +472,43 @@ def _append_entry(entry: LedgerEntry) -> bool:
     Serialized under ``_LEDGER_LOCK`` and, across processes, an exclusive lock on a sidecar file
     (every ``spawn_owned`` writes here, so concurrent Hermes processes otherwise dropped each
     other's rows), with an atomic tmp+replace; no writer touches the file outside this function.
-    Past a stalled lock holder the row is queued in the pending dir instead (see ``_PENDING_SUFFIX``).
 
     See #91660.
     """
+    from hermes_cli.active_sessions import _FileLock
+
     path = _ledger_path()
-    written = _write_ledger(path, entry)
-    if written is not None:
-        return written
-    global _ledger_lock_warned
-    if not _ledger_lock_warned:
-        _ledger_lock_warned = True
-        logger.warning("spawn ledger lock held by a stalled writer; rows are queued in %s until it lets go",
-                       _pending_dir(path))
-    logger.debug("spawn ledger lock stalled", exc_info=True)
-    return _queue_pending(path, entry)
+    with _LEDGER_LOCK, ExitStack() as held:
+        try:
+            held.enter_context(_FileLock(path.with_name(path.name + ".lock"), timeout=_LEDGER_LOCK_TIMEOUT_S))
+        except (RuntimeError, OSError):
+            # Best-effort like the write itself: the thread lock is then the only guard, so a row another
+            # Hermes process writes meanwhile can be lost. Say so once where it shows (agent.log).
+            global _ledger_lock_warned
+            if not _ledger_lock_warned:
+                _ledger_lock_warned = True
+                logger.warning("spawn ledger lock unavailable (a stalled holder, or no file locks here); writing "
+                               "without it, so concurrent Hermes processes may drop each other's rows")
+            logger.debug("spawn ledger lock unavailable", exc_info=True)
+        entries = _read_ledger_or_quarantine(path) or []
+        # Drop malformed entries, our own stale entry, and provably dead pids.
+        pruned = [
+            e for e in entries
+            if isinstance(e.get("pid"), int)
+            and e["pid"] != entry.pid
+            and entry_still_running(e)
+        ]
+        pruned.append(asdict(entry))
+        try:
+            from hermes_constants import mkdir_under_hermes_home
+            mkdir_under_hermes_home(path.parent)
+            # argv may carry surrogate-escaped bytes (non-UTF-8 paths); ensure_ascii keeps the
+            # utf-8 text handle from raising UnicodeEncodeError (a ValueError, not an OSError).
+            atomic_json_write(path, pruned, mode=0o600, ensure_ascii=True)
+            return True
+        except OSError:
+            logger.debug("spawn ledger write failed", exc_info=True)
+            return False
 
 
 def register_child(pid: int, purpose: str, *, project_root: Optional[Path] = None) -> bool:
@@ -692,12 +551,10 @@ def ledger_entries(
     it block the caller either.
     """
     want_install = install_id(project_root)
-    path = _ledger_path()
     with _LEDGER_LOCK:
-        entries = _read_ledger_or_quarantine(path)
+        entries = _read_ledger_or_quarantine(_ledger_path())
     if entries is None:
         return []
-    entries = _merge_rows(entries, [row for _, row in _read_pending(path) if row is not None])
     return [
         e for e in entries
         if (all_installs or e.get("install") == want_install)
@@ -865,7 +722,9 @@ def reap_orphaned_mcp_helpers(*, project_root: Optional[Path] = None, kill_fn=No
     return reaped
 
 
-# Layer 3 — Windows job-object self-attach
+# Layer 3 — Windows job objects
+
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # spawn_owned strips it: an owned child stays in our jobs
 
 
 def _kill_process_tree_windows(proc) -> None:
@@ -899,10 +758,13 @@ def _kill_process_tree_windows(proc) -> None:
 
 
 def attach_self_to_kill_on_close_job() -> bool:
-    """Place this process in a job that dies (whole tree) when we die. Windows-only, idempotent.
+    """Place this process in a kill-on-close job of its own. Windows-only, idempotent.
 
-    ``BREAKAWAY_OK`` keeps children spawned with ``CREATE_BREAKAWAY_FROM_JOB`` (gateway relaunch
-    during update, detached watchers) escaping exactly as before.
+    The job carries ``BREAKAWAY_OK | SILENT_BREAKAWAY_OK``, so it never holds a child: plain
+    children leave it as they leave the job ``python.exe``'s launcher gives every interpreter (a
+    browser the dashboard opens must outlive the dashboard), and ``CREATE_BREAKAWAY_FROM_JOB``
+    children (gateway relaunch during update, detached watchers) escape exactly as before. A child
+    that must die with this process is owned through :func:`spawn_owned`.
     """
     global _JOB_HANDLE
     if not _IS_WINDOWS or _JOB_HANDLE is not None:
@@ -911,44 +773,17 @@ def attach_self_to_kill_on_close_job() -> bool:
         import ctypes
         from ctypes import wintypes
 
+        from hermes_cli.update_lock import new_kill_on_close_job
+
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-        JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
-        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
-        JobObjectExtendedLimitInformation = 9
-
-        class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_ulonglong) for n in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER), ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
-                ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.POINTER(wintypes.ULONG)), ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", IO_COUNTERS),
-                *((n, ctypes.c_size_t) for n in (
-                    "ProcessMemoryLimit", "JobMemoryLimit", "PeakProcessMemoryUsed", "PeakJobMemoryUsed")),
-            ]
-
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            return False
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = (
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-        )
-        ok = kernel32.SetInformationJobObject(job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info))
-        if not ok or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        # Declared, or ctypes passes the 64-bit pseudo-handle -1 as a 32-bit int and the assign fails.
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = new_kill_on_close_job(0x0800 | 0x1000)  # BREAKAWAY_OK | SILENT_BREAKAWAY_OK
+        if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+            logger.debug("job object self-attach refused: winerror %s", ctypes.get_last_error())
             kernel32.CloseHandle(job)
             return False
         _JOB_HANDLE = job  # keep alive for the life of the process — never close
@@ -957,6 +792,45 @@ def attach_self_to_kill_on_close_job() -> bool:
     except Exception:
         logger.debug("job object self-attach failed", exc_info=True)
         return False
+
+
+def _owned_children_job() -> int:
+    """Windows: the kill-on-close job holding this process's owned children, created once and
+    never closed: the kernel closes the handle when this process dies, killing every process still
+    in it. ``BREAKAWAY_OK`` only, so an owned child's descendants stay in it unless spawned with
+    ``CREATE_BREAKAWAY_FROM_JOB`` on purpose. Raises ``OSError``."""
+    global _OWNED_JOB_HANDLE
+    with _OWNED_JOB_LOCK:
+        if _OWNED_JOB_HANDLE is None:
+            from hermes_cli.update_lock import new_kill_on_close_job
+
+            _OWNED_JOB_HANDLE = new_kill_on_close_job(0x0800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        return _OWNED_JOB_HANDLE
+
+
+def _spawn_owned_windows(argv, popen_kwargs) -> subprocess.Popen:
+    """Start ``argv`` suspended, bind it to :func:`_owned_children_job`, then resume it, so it runs
+    no instruction (and starts no descendant) outside the job. ``CREATE_BREAKAWAY_FROM_JOB`` is
+    dropped: an owned child never leaves this process's jobs, and every owned child must land in
+    the same job chain for the shared job to take it. A refused bind is logged and the child runs
+    unbound, as every Windows owned child did before."""
+    from hermes_cli.update_lock import CREATE_SUSPENDED
+
+    flags = (popen_kwargs.pop("creationflags", 0) & ~_CREATE_BREAKAWAY_FROM_JOB) | CREATE_SUSPENDED
+    proc = subprocess.Popen(argv, creationflags=flags, **popen_kwargs)
+    _bind_owned_child(proc)
+    return proc
+
+
+def _bind_owned_child(proc: subprocess.Popen) -> None:
+    """Windows: put the suspended ``proc`` in :func:`_owned_children_job`, then resume it."""
+    from hermes_cli.update_lock import assign_to_job, resume_suspended_child
+
+    try:
+        assign_to_job(_owned_children_job(), proc)
+    except OSError as exc:
+        logger.debug("owned child %s not bound to the owned-children job: %s", proc.pid, exc)
+    resume_suspended_child(proc)
 
 
 # Layer 4 — POSIX owner-death supervisor
@@ -978,7 +852,7 @@ def attach_self_to_kill_on_close_job() -> bool:
 # ``release_process_group_once_empty`` (survivors stay covered); ``release_process_groups`` hands a
 # group back on purpose. ``scripts/check_detached_spawns.py`` flags new detached spawns
 # (start_new_session / process_group / setsid / setpgid; its docstring lists what it misses). POSIX-only: Windows children die
-# through the layer-3 job object instead.
+# through the layer-3 owned-children job object instead.
 
 _supervisor = None  # Optional[subprocess.Popen]; tests rebind it
 _supervisor_lock = threading.Lock()
@@ -1223,13 +1097,12 @@ def spawn_owned(argv, *, purpose: str, **popen_kwargs) -> subprocess.Popen:
     supervisor, so the child and every descendant that stays in its group die the moment this
     process dies by any cause (SIGKILL, OOM, crash). The child is recorded in the spawn ledger under
     ``purpose``. After stopping it yourself, ``release_process_group_once_empty(proc.pid, proc=proc)``.
-    Windows: a plain ``Popen`` with the caller's kwargs (the layer-3 job object covers ownership).
+    Windows: the child is bound to this process's owned-children kill-on-close job before it runs,
+    so it and every descendant that stays in that job die the moment this process dies by any cause.
     """
     if os.name != "posix":
-        return subprocess.Popen(argv, **popen_kwargs)
-    from hermes_cli.worker_drain_fence import popen_worker
-    proc = popen_worker(subprocess.Popen, argv, drain_purpose='process_identity.spawn_owned',
-                        start_new_session=True, **popen_kwargs)
+        return _spawn_owned_windows(argv, popen_kwargs)
+    proc = subprocess.Popen(argv, start_new_session=True, **popen_kwargs)
     own_process_groups([proc.pid])
     register_child(proc.pid, purpose)
     return proc

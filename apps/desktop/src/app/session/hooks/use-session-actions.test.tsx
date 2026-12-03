@@ -21,12 +21,9 @@ import {
   type SessionResumeResult,
   setSessionArchived
 } from '@/hermes'
-import { toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { type OpenTimingRecord, resetOpenTimings } from '@/lib/open-timing'
-import { asleepOpenFor, clearAsleepOpen, markAsleepOpen } from '@/store/asleep-session'
 import { $clarifyRequests, clearClarifyRequest, setClarifyRequest } from '@/store/clarify'
-import { clearSessionDraft, type ComposerAttachment, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { $backgroundStatusBySession, type ComposerStatusItem } from '@/store/composer-status'
 import {
   activeGatewayConnectionId,
@@ -37,7 +34,6 @@ import {
 import { $goalsBySession, type SessionGoal } from '@/store/goals'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $notifications, dismissNotification } from '@/store/notifications'
-import { $offlineSessions } from '@/store/offline-sessions'
 import {
   $activeGatewayProfile,
   $newChatConnectionId,
@@ -69,7 +65,6 @@ import {
   $turnStartedAt,
   _resetSessionOwnerHintsForTests,
   getSessionOwnerHint,
-  getSessionOwnerHints,
   knownSessionOwner,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
@@ -112,7 +107,7 @@ import {
 import { $sessionSeenCounts, $unreadFinishedMarkers } from '@/store/session-unread'
 import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
 import { $retainedTodosBySession, $todosBySession, clearSessionTodos } from '@/store/todos'
-import { clearTranscriptTails, loadTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { loadTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
 
 import sessionResumeActiveTurn from '../../../../../../tests/fixtures/session-resume-active-turn.json'
 import { deferred } from '../../../test/deferred'
@@ -181,7 +176,24 @@ type HarnessHandle = Pick<
 > &
   Pick<ReturnType<typeof useSessionActions>, 'submitTextToNewSession'>
 
-import { storedSession } from './use-session-actions/stored-session-fixture'
+function storedSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
+  return {
+    ended_at: null,
+    id: 'stored-1',
+    input_tokens: 0,
+    is_active: false,
+    last_active: 1,
+    message_count: 0,
+    model: null,
+    output_tokens: 0,
+    preview: null,
+    source: 'desktop',
+    started_at: 1,
+    title: 'stored',
+    tool_call_count: 0,
+    ...overrides
+  }
+}
 
 function Harness({
   activeSessionId = null,
@@ -568,10 +580,10 @@ describe('connection-qualified session deletion', () => {
       await actions?.removeSession('background-session')
     })
 
-    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { origin: 'delete', session_id: 'runtime-bg' })
+    expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { session_id: 'runtime-bg' })
     expect(requestGateway).toHaveBeenCalledWith('session.close', { session_id: 'runtime-bg' })
     // The selected session's runtime must not be touched by another row's delete.
-    expect(requestGateway).not.toHaveBeenCalledWith('session.interrupt', expect.objectContaining({ session_id: 'runtime-foreground' }))
+    expect(requestGateway).not.toHaveBeenCalledWith('session.interrupt', { session_id: 'runtime-foreground' })
     expect(requestGateway).not.toHaveBeenCalledWith('session.close', { session_id: 'runtime-foreground' })
     // Marked interrupted BEFORE the RPCs so a queued blocking-input frame is
     // declined instead of parked.
@@ -2832,10 +2844,7 @@ describe('resumeSession failure recovery', () => {
 
     await runResume(requestGateway)
 
-    // The stale route is gone; what remains is the row's own owner, recorded
-    // so a later resume while the row is momentarily unlisted still routes
-    // to the connection that owns it.
-    expect(getSessionOwnerHints('stored-1')).toEqual([{ connectionId: 'ssh-vps', profile: 'default' }])
+    expect(getSessionOwnerHint('stored-1')).toBeUndefined()
   })
 })
 
@@ -3960,7 +3969,6 @@ describe('resumeSession warm-cache mapping integrity', () => {
     // not-called assertions below only see this describe's traffic.
     vi.mocked(requestGatewayForProfile).mockReset()
     vi.mocked(requestGatewayForAgent).mockReset()
-    clearTranscriptTails()
   })
 
   afterEach(() => {
@@ -4097,7 +4105,6 @@ describe('resumeSession warm-cache mapping integrity', () => {
         resumedA.resolve({ session_id: 'rt-background-A', resumed: rowA.id, messages: [], info: {} } as never)
         await pending
         window.localStorage.clear()
-        clearTranscriptTails()
       }
     }
   )
@@ -4116,24 +4123,26 @@ describe('resumeSession warm-cache mapping integrity', () => {
       const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
       const resumed = deferred<SessionResumeResult>()
 
-      // The durable cache holds raw REST rows; the paint is their conversion.
-      const cachedRows = [{ content: 'cached display history', id: 41, role: 'assistant' as const, timestamp: 1 }]
-      const cachedMessages = toChatMessages(cachedRows)
+      const cachedMessages = [
+        {
+          id: 'cached-answer',
+          role: 'assistant' as const,
+          parts: [{ type: 'text' as const, text: 'cached display history' }]
+        }
+      ]
 
       window.localStorage.clear()
 
-      clearTranscriptTails()
-
       if (metadataOnly) {
         setConnection({ mode: 'remote', connectionId: 'remote-linux' } as never)
-        saveTranscriptTail('stored-first-paint', [{ ...cachedRows[0], content: 'guessed-default' }], {
+        saveTranscriptTail('stored-first-paint', [{ ...cachedMessages[0], id: 'guessed-default' }], {
           connectionId: 'remote-linux',
           profile: 'default'
         })
       }
 
-      saveTranscriptTail('stored-first-paint', cachedRows, { connectionId: 'remote-linux', profile: 'work' })
-      saveTranscriptTail('stored-first-paint', [{ ...cachedRows[0], content: 'wrong-owner' }], 'work')
+      saveTranscriptTail('stored-first-paint', cachedMessages, { connectionId: 'remote-linux', profile: 'work' })
+      saveTranscriptTail('stored-first-paint', [{ ...cachedMessages[0], id: 'wrong-owner' }], 'work')
       vi.mocked(getSession).mockReturnValue(storedLookup.promise)
       vi.mocked(ensureGatewayAgent).mockClear().mockReturnValueOnce(gatewayReady.promise)
       vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
@@ -4195,7 +4204,6 @@ describe('resumeSession warm-cache mapping integrity', () => {
         } as never)
         await pending
         window.localStorage.clear()
-        clearTranscriptTails()
       }
     }
   )
@@ -5164,15 +5172,10 @@ describe('resumeSession warm-cache mapping integrity', () => {
       } else {
         expect(JSON.stringify(stateMap.current.get('rt-A')?.messages)).toContain('durable background A')
         expect(stateMap.current.get('rt-A')?.transcriptProvenance?.source).toBe('persisted-display')
-        // No owner scope on these rows: the durable cache keys by (connection,
-        // profile), and an unscoped entry could never paint, so none is written.
-        expect(loadTranscriptTail('stored-A')).toBeNull()
-        expect(loadTranscriptTail('stored-A', 'default')).toBeNull()
+        expect(JSON.stringify(loadTranscriptTail('stored-A'))).toContain('durable background A')
       }
 
       window.localStorage.clear()
-
-      clearTranscriptTails()
       setMessagingSessions([])
     }
   )
@@ -6046,14 +6049,7 @@ describe('resumeSession warm-cache mapping integrity', () => {
     const publications: Array<{ older: boolean; latest: boolean }> = []
 
     setSessions([storedSession({ message_count: 4, profile: 'default' })])
-    saveTranscriptTail(
-      'stored-1',
-      [
-        { content: 'latest question after long-context completion', id: 3, role: 'user', timestamp: 3 },
-        { content: 'latest answer after long-context completion', id: 4, role: 'assistant', timestamp: 4 }
-      ],
-      'default'
-    )
+    saveTranscriptTail('stored-1', cachedState.messages, 'default')
 
     const stopListening = $messages.listen(messages => {
       const snapshot = JSON.stringify(messages)
@@ -6127,7 +6123,6 @@ describe('resumeSession warm-cache mapping integrity', () => {
 
     stopListening()
     window.localStorage.clear()
-    clearTranscriptTails()
     expect(publications.some(snapshot => snapshot.latest && snapshot.older)).toBe(true)
     expect(
       publications.filter(snapshot => snapshot.latest && !snapshot.older),
@@ -6835,55 +6830,8 @@ describe('removeSession / archiveSession profile routing (#78836)', () => {
       await handle.archiveSession('tg-arch')
     })
 
-    expect(mockSetSessionArchived).toHaveBeenCalledWith('tg-arch', true, { profile: 'winefox' }, expect.any(Function))
+    expect(mockSetSessionArchived).toHaveBeenCalledWith('tg-arch', true, 'winefox')
     expect($messagingSessions.get()).toEqual([])
-  })
-
-  it('archiving the open session hands off to onDeselect instead of a fresh draft', async () => {
-    mockSetSessionArchived.mockResolvedValue({ ok: true })
-    setMessagingSessions([storedSession({ id: 'tg-open', profile: 'winefox', source: 'telegram' })])
-    const navigate = vi.fn()
-    const onDeselect = vi.fn()
-    let handle: HarnessHandle | null = null
-    render(
-      <Harness
-        navigate={navigate}
-        onReady={value => (handle = value)}
-        requestGateway={vi.fn(async () => ({}) as never)}
-        selectedStoredSessionId="tg-open"
-      />
-    )
-    await waitFor(() => expect(handle).not.toBeNull())
-
-    await act(async () => {
-      await handle!.archiveSession('tg-open', { onDeselect })
-    })
-
-    expect(onDeselect).toHaveBeenCalledTimes(1)
-    expect(navigate).not.toHaveBeenCalled()
-    expect(mockSetSessionArchived).toHaveBeenCalledWith('tg-open', true, { profile: 'winefox' }, expect.any(Function))
-  })
-
-  it('archiving the open session without onDeselect still drops to a fresh draft', async () => {
-    mockSetSessionArchived.mockResolvedValue({ ok: true })
-    setMessagingSessions([storedSession({ id: 'tg-open-2', profile: 'winefox', source: 'telegram' })])
-    const navigate = vi.fn()
-    let handle: HarnessHandle | null = null
-    render(
-      <Harness
-        navigate={navigate}
-        onReady={value => (handle = value)}
-        requestGateway={vi.fn(async () => ({}) as never)}
-        selectedStoredSessionId="tg-open-2"
-      />
-    )
-    await waitFor(() => expect(handle).not.toBeNull())
-
-    await act(async () => {
-      await handle!.archiveSession('tg-open-2')
-    })
-
-    expect(navigate).toHaveBeenCalled()
   })
 
   it('restores a failed archive to the messaging slice', async () => {
@@ -7137,29 +7085,6 @@ describe('routed fresh chat keeps its exact owner across turns', () => {
     await handle!.startFreshSessionDraft({ replaceRoute: true, rotateFreshDraftKey: false })
     expect($freshDraftKey.get()).toBe(before)
   })
-
-  it('returns to the pending new-session draft (text + attachments) instead of rotating it away', async () => {
-    let handle: HarnessHandle | null = null
-    const requestGateway = vi.fn(async () => ({}) as never)
-
-    render(<Harness onReady={h => (handle = h)} requestGateway={requestGateway} />)
-    await waitFor(() => expect(handle).not.toBeNull())
-
-    await handle!.startFreshSessionDraft()
-    const pendingKey = $freshDraftKey.get()
-    const image: ComposerAttachment = { id: 'img-1', kind: 'image', label: 'shot.png' }
-    stashSessionDraft(null, 'half-written prompt', [image])
-
-    await handle!.startFreshSessionDraft()
-    expect($freshDraftKey.get()).toBe(pendingKey)
-    expect(takeSessionDraft(null)).toEqual({ attachments: [image], text: 'half-written prompt' })
-
-    // Once the pending draft is emptied (sent / cleared), New Chat rotates again.
-    clearSessionDraft(null)
-    await handle!.startFreshSessionDraft()
-    expect($freshDraftKey.get()).not.toBe(pendingKey)
-    expect(takeSessionDraft(null)).toEqual({ attachments: [], text: '' })
-  })
 })
 
 // ── Branch failure recovery ──────────────────────────────────────────────────
@@ -7317,222 +7242,5 @@ describe('branchStoredSession failure retry', () => {
       expect(errorNotifications[0].message).not.toBe(longRawMessage)
       expect(errorNotifications[0].message.length).toBeLessThan(180)
     })
-  })
-})
-
-describe('[daveey] instant opens from the durable transcript cache', () => {
-  const owner = { connectionId: 'mac-mini', profile: 'default' } as SessionProfileRoute
-  const row = (id: number, role: 'assistant' | 'user', content: string) => ({ content, id, role, timestamp: id })
-  const lastTiming = () => (globalThis as { __hermesOpenTimings?: OpenTimingRecord[] }).__hermesOpenTimings?.at(-1)
-
-  beforeEach(() => {
-    window.localStorage.clear()
-    clearTranscriptTails()
-    clearAsleepOpen()
-    resetOpenTimings()
-    setMessages([])
-    vi.mocked(getSession).mockReset()
-    vi.mocked(ensureGatewayAgent).mockReset().mockResolvedValue(undefined as never)
-    vi.mocked(getLatestSessionMessages).mockReset()
-    vi.mocked(requestGatewayForAgent).mockReset()
-  })
-
-  async function openWith(rest: Promise<unknown>, resumed: Promise<unknown>, storedId = 'stored-mini') {
-    vi.mocked(getSession).mockResolvedValue(
-      storedSession({ connection_id: 'mac-mini', id: storedId, message_count: 3, profile: 'default' })
-    )
-    vi.mocked(getLatestSessionMessages).mockReturnValue(rest as never)
-    vi.mocked(requestGatewayForAgent).mockReturnValue(resumed as never)
-
-    let resume!: Parameters<Parameters<typeof ResumeHarness>[0]['onReady']>[0]
-    render(<ResumeHarness onReady={ready => (resume = ready)} requestGateway={vi.fn(async () => ({}) as never)} />)
-
-    return resume(storedId, true, owner)
-  }
-
-  const resumedAck = (storedId: string) => ({
-    info: {},
-    message_count: 3,
-    messages: [],
-    messages_omitted: true,
-    resumed: storedId,
-    running: false,
-    session_id: `rt-${storedId}`,
-    session_key: storedId
-  })
-
-  it('paints the cached rows before any await, then reconciles new rows without duplicates', async () => {
-    saveTranscriptTail('stored-mini', [row(1, 'user', 'cached question'), row(2, 'assistant', 'cached answer')], owner)
-
-    const rest = deferred<unknown>()
-    const resumed = deferred<unknown>()
-    const pending = openWith(rest.promise, resumed.promise)
-
-    // Synchronously on the click: the cached rows are on screen and the REST
-    // read is already in flight against the clicked row's exact owner.
-    expect(JSON.stringify($messages.get())).toContain('cached answer')
-    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
-    expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-mini', owner)
-
-    rest.resolve({
-      messages: [
-        row(1, 'user', 'cached question'),
-        row(2, 'assistant', 'cached answer'),
-        row(3, 'user', 'fresh follow-up'),
-        row(4, 'assistant', 'fresh reply')
-      ],
-      pagination: { limit: 120, offset: 0, order: 'latest', returned: 4 },
-      session_id: 'stored-mini'
-    })
-    await waitFor(() => expect(JSON.stringify($messages.get())).toContain('fresh reply'))
-    resumed.resolve(resumedAck('stored-mini'))
-    await pending
-
-    const text = JSON.stringify($messages.get())
-
-    for (const content of ['cached question', 'cached answer', 'fresh follow-up', 'fresh reply']) {
-      expect(text.split(content).length - 1).toBe(1)
-    }
-
-    expect($messages.get()).toHaveLength(4)
-
-    expect(lastTiming()).toMatchObject({ changed: true, outcome: 'rest', paint: 'cache', paintRows: 2 })
-    expect(lastTiming()!.paintMs!).toBeLessThanOrEqual(lastTiming()!.reconciledMs!)
-    // The fresh page is now the cached copy for the next open, and it was read once.
-    expect(JSON.stringify(loadTranscriptTail('stored-mini', owner))).toContain('fresh reply')
-    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
-  })
-
-  it('a resume naming no owner of a hub-replica session paints from the cache and skips the owner lookup', async () => {
-    // An Inbox card / route resume of another gateway's session: no click route, no remembered owner, no $sessions
-    // row. The hub replica row carries the owner, so the cached rows paint at once and the owner needs no REST read.
-    saveTranscriptTail('stored-hub', [row(1, 'user', 'hub question'), row(2, 'assistant', 'hub answer')], owner)
-    $offlineSessions.set([
-      { connection_id: 'mac-mini', id: 'stored-hub', message_count: 2, profile: 'default', title: 'Hub chat' } as never
-    ])
-
-    const rest = deferred<unknown>()
-    vi.mocked(getLatestSessionMessages).mockReturnValue(rest.promise as never)
-    vi.mocked(requestGatewayForAgent).mockReturnValue(new Promise(() => {}) as never)
-
-    let resume!: Parameters<Parameters<typeof ResumeHarness>[0]['onReady']>[0]
-    render(<ResumeHarness onReady={ready => (resume = ready)} requestGateway={vi.fn(async () => ({}) as never)} />)
-    void resume('stored-hub', true)
-
-    expect(JSON.stringify($messages.get())).toContain('hub answer')
-    await waitFor(() => expect(lastTiming() ?? (globalThis as any).__hermesOpenTimings).toBeDefined())
-    expect(getSession).not.toHaveBeenCalled()
-    $offlineSessions.set([])
-  })
-
-  it('an asleep gateway\'s replica row does not become the owner of a resume', async () => {
-    saveTranscriptTail('stored-asleep', [row(1, 'user', 'asleep question')], owner)
-    $offlineSessions.set([
-      { connection_id: 'mac-mini', id: 'stored-asleep', offline_cached: true, profile: 'default', title: 'Asleep' } as never
-    ])
-    vi.mocked(getSession).mockReturnValue(new Promise(() => {}) as never)
-
-    let resume!: Parameters<Parameters<typeof ResumeHarness>[0]['onReady']>[0]
-    render(<ResumeHarness onReady={ready => (resume = ready)} requestGateway={vi.fn(async () => ({}) as never)} />)
-    void resume('stored-asleep', true)
-
-    expect(JSON.stringify($messages.get())).not.toContain('asleep question')
-    $offlineSessions.set([])
-  })
-
-  it('shows the fresh page while the owner lookup is still pending', async () => {
-    saveTranscriptTail('stored-slow', [row(1, 'user', 'old question')], owner)
-
-    const lookup = deferred<SessionInfo>()
-    const resumed = deferred<unknown>()
-    vi.mocked(getSession).mockReturnValue(lookup.promise)
-    vi.mocked(getLatestSessionMessages).mockResolvedValue({
-      messages: [row(1, 'user', 'old question'), row(2, 'assistant', 'answer from the gateway')],
-      pagination: { limit: 120, offset: 0, order: 'latest', returned: 2 },
-      session_id: 'stored-slow'
-    } as never)
-    vi.mocked(requestGatewayForAgent).mockReturnValue(resumed.promise as never)
-
-    let resume!: Parameters<Parameters<typeof ResumeHarness>[0]['onReady']>[0]
-    render(<ResumeHarness onReady={ready => (resume = ready)} requestGateway={vi.fn(async () => ({}) as never)} />)
-    const pending = resume('stored-slow', true, owner)
-
-    await waitFor(() => expect(JSON.stringify($messages.get())).toContain('answer from the gateway'))
-    expect(ensureGatewayAgent).not.toHaveBeenCalled() // still waiting on the owner lookup
-    expect(lastTiming()).toMatchObject({ changed: true, id: 'stored-slow', outcome: 'rest', paint: 'cache' })
-
-    lookup.resolve(storedSession({ connection_id: 'mac-mini', id: 'stored-slow', message_count: 2, profile: 'default' }))
-    resumed.resolve(resumedAck('stored-slow'))
-    await pending
-
-    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
-    expect($messages.get()).toHaveLength(2)
-  })
-
-  it('an unchanged session reconciles to the painted transcript without replacing it', async () => {
-    const rows = [row(1, 'user', 'same question'), row(2, 'assistant', 'same answer')]
-    saveTranscriptTail('stored-same', rows, owner)
-
-    const rest = deferred<unknown>()
-    const resumed = deferred<unknown>()
-    const pending = openWith(rest.promise, resumed.promise, 'stored-same')
-    const painted = $messages.get()
-
-    rest.resolve({
-      messages: rows,
-      pagination: { limit: 120, offset: 0, order: 'latest', returned: 2 },
-      session_id: 'stored-same'
-    })
-    await waitFor(() => expect(lastTiming()?.id).toBe('stored-same'))
-    expect($messages.get()).toBe(painted) // no re-render: no flicker
-    resumed.resolve(resumedAck('stored-same'))
-    await pending
-
-    expect(lastTiming()).toMatchObject({ changed: false, outcome: 'rest', paint: 'cache' })
-    expect($messages.get()).toHaveLength(2)
-  })
-
-  it('opens an asleep gateway chat read-only from every cached row without dialing it', async () => {
-    const cached = Array.from({ length: 150 }, (_, index) =>
-      row(index + 1, index % 2 ? 'assistant' : 'user', `asleep row ${index + 1}`)
-    )
-
-    saveTranscriptTail('stored-asleep', cached, owner)
-    markAsleepOpen(
-      storedSession({
-        connection_id: 'mac-mini',
-        id: 'stored-asleep',
-        offline_cached: true,
-        offline_gateway: 'mini',
-        profile: 'default'
-      })
-    )
-
-    let resume!: Parameters<Parameters<typeof ResumeHarness>[0]['onReady']>[0]
-    render(<ResumeHarness onReady={ready => (resume = ready)} requestGateway={vi.fn(async () => ({}) as never)} />)
-    await resume('stored-asleep', true, owner)
-
-    const text = JSON.stringify($messages.get())
-    expect(text).toContain('asleep row 1"') // beyond the 120-row REST page: every cached row
-    expect(text).toContain('asleep row 150')
-    expect(getSession).not.toHaveBeenCalled()
-    expect(ensureGatewayAgent).not.toHaveBeenCalled()
-    expect(getLatestSessionMessages).not.toHaveBeenCalled()
-    expect(requestGatewayForAgent).not.toHaveBeenCalled()
-    expect(lastTiming()).toMatchObject({ id: 'stored-asleep', outcome: 'asleep', paint: 'cache' })
-  })
-
-  it('an asleep row with nothing cached falls back to the normal resume path', async () => {
-    markAsleepOpen(storedSession({ connection_id: 'mac-mini', id: 'stored-uncached', offline_cached: true }))
-
-    const pending = openWith(
-      Promise.resolve({ messages: [row(1, 'user', 'woke up')], session_id: 'stored-uncached' }),
-      Promise.resolve(resumedAck('stored-uncached')),
-      'stored-uncached'
-    )
-
-    await pending
-    expect(getLatestSessionMessages).toHaveBeenCalled()
-    expect(asleepOpenFor('stored-uncached')).toBeNull()
   })
 })

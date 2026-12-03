@@ -32,9 +32,9 @@ from urllib.parse import urlsplit, urlunsplit
 from agent.secret_scope import is_multiplex_active as _is_multiplex_active
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, get_scoped_secret as _shared_scoped_secret, profile_scoped as _profile_scoped,
-    seed_extra_from_env as _seed_extra_from_env, send_error,
+    seed_extra_from_env as _seed_extra_from_env,
 )
-from hermes_cli.ws_logging import ws_logger
+from gateway.platforms._shared import send_error
 
 
 def _get_scoped_secret(name, default=None):
@@ -395,7 +395,7 @@ async def _exec_buzz(
     input_text: Optional[str] = None, timeout: float = _CLI_TIMEOUT,
 ) -> tuple[int, str, str]:
     """Run the buzz CLI (argv, never a shell) -> ``(rc, stdout, stderr)``. Key travels via env only."""
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
     env = hermes_subprocess_env()  # a third-party CLI: its own key only, never Hermes' credentials
     env["HOME"] = env["HERMES_REAL_HOME"]  # its own config and credentials file live under the user's HOME
     env["BUZZ_RELAY_URL"] = relay_url
@@ -1111,7 +1111,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         while True:
             try:
                 async with websockets.connect(
-                    self._websocket_url(), open_timeout=_WS_AUTH_TIMEOUT, close_timeout=5, logger=ws_logger(),
+                    self._websocket_url(), open_timeout=_WS_AUTH_TIMEOUT, close_timeout=5,
                     ping_interval=20, ping_timeout=20, max_size=_WS_MAX_MESSAGE_BYTES,
                     happy_eyeballs_delay=0.25,  # race IPv6/IPv4 in loop.create_connection (#114265)
                 ) as websocket:

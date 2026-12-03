@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 from hermes_cli.steward import UPDATE_MECHANISMS
@@ -51,45 +52,12 @@ def _is_sealed(project_root: Path) -> bool:
 def check_runtime(project_root: Path) -> str | None:
     """One passive startup verdict; callers only choose stderr or logging."""
     import pm
-    from hermes_cli.steward import read_install_stamp
+    from hermes_cli.steward import read_install_stamp, sealed_steward
 
     if (Path(project_root) / ".git").exists() and read_install_stamp(project_root).get("updateMechanism") != "self":
         return None  # A developer's checkout does not owe managed products.
 
-    # Each shortcut below still activates and reports the store's tools: that check
-    # reads no plugin-union inputs and starts no PM, so only the venv verdict is skipped.
-    if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").lower() in ("1", "true", "yes"):
-        return _runtime_problem(project_root, pm.activate(allow_incomplete=True))
-    if Path(project_root).resolve() in _current_roots:
-        # prepare_launch just found the dependencies current in this process.
-        return _runtime_problem(project_root, pm.activate(allow_incomplete=True))
-    if Path(project_root).resolve() in _unknown_roots:
-        # This launch's currency probe already ran out of time; the venv verdict reads
-        # the same inputs, so defer it to a later launch rather than wait again.
-        return _runtime_problem(project_root, pm.activate(allow_incomplete=True))
-    from hermes_cli.launch_probe import probe
-
-    # The diagnostic computes plugin-union inputs (including YAML) and may start PM.
-    # It is advisory: never make command dispatch wait indefinitely for it.
-    if os.name == "nt":
-        problems = pm.activate()  # Windows retains its existing path until native containment is available.
-    else:
-        result = probe(project_root, "runtime")
-        if result is None or result["state"] == "error":
-            # Tool activation has no worker or plugin-union/YAML read; keep bundled
-            # executables available even when the advisory diagnostic times out.
-            problem = _runtime_problem(project_root, pm.activate(allow_incomplete=True))
-            if problem or result is None:
-                return problem
-            return f"runtime check deferred: {result['detail']}"
-        os.environ["PATH"] = result["path"]
-        problems = result["problems"]
-    return _runtime_problem(project_root, problems)
-
-
-def _runtime_problem(project_root: Path, problems: list[str]) -> str | None:
-    from hermes_cli.steward import sealed_steward
-
+    problems = pm.activate()
     if not problems:
         return None
     steward = sealed_steward(Path(project_root))
@@ -190,8 +158,6 @@ def collect_superseded_generations(project_root: Path) -> None:
 #: Answered from the tree alone; a metadata query must never wait on (or fail with)
 #: a network-bound source-update completion.
 _METADATA_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
-# Longer than the currency probe's second: the alternative to an answer is a full dependency sync.
-_BORROWED_PROBE_SECONDS = 5.0
 
 
 def _is_read_only_gateway_status(command: list[str]) -> bool:
@@ -268,7 +234,9 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
     marker alone cannot distinguish "never tried" from "tried and failed N
     times". The attempts record can: success clears both, failure bumps it.
     *inputs* (a failed dependency sync's input digest) restarts the count when
-    the failures before it were for other inputs.
+    the failures before it were for other inputs. A tail attempt (no *inputs*)
+    is charged against the tree it runs on, so failed syncs of other inputs --
+    which ``completion_retry_state`` already ignores -- never carry into it.
     """
     record = _completion_attempts_path(root)
     if not failed:
@@ -278,12 +246,65 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
         attempts, recorded = _read_completion_attempts(record)
     except (OSError, ValueError):
         attempts, recorded = 0, None
-    if inputs is not None and recorded is not None and recorded != inputs:
+    if recorded is not None and recorded != (inputs or _sync_inputs_digest(root)):
         attempts = 0
     try:
         record.write_text(f"{attempts + 1}\n" + (f"{inputs}\n" if inputs else ""), encoding="utf-8")
     except OSError:
         pass  # a read-only install state degrades to unbounded retries, never blocks boot
+
+
+def _charge_completion_attempt(root: Path) -> tuple[bytes, int, int] | None:
+    """Charge the tail attempt BEFORE its child starts (#127284); returns the record it replaced.
+
+    A tail that dies with the launch that started it -- the Desktop stopping its backend at a
+    deadline, the kill-on-close job taking the child down with it, a power loss -- never returns
+    to be counted, so a charge taken only on a non-zero exit left every later launch at attempt
+    0 and the backoff and cap above never engaged. Only success (``clear_completion``) or the
+    user's own interrupt (``_refund_completion_attempt``) takes the charge back; re-arming the
+    pending marker on the stale-dependency path writes the marker alone and never touches it.
+    """
+    record = _completion_attempts_path(root)
+    try:
+        before = record.stat()
+        # Bytes, not text: a damaged record must not stop the owed tail from starting.
+        previous = (record.read_bytes(), before.st_atime_ns, before.st_mtime_ns)
+    except OSError:
+        previous = None
+    _record_completion_attempt(root, failed=True)
+    return previous
+
+
+def _refund_completion_attempt(root: Path, previous: tuple[bytes, int, int] | None) -> None:
+    """A tail the user interrupted (Ctrl+C) did not fail: restore the record its charge replaced,
+    age included, so the failures before it keep their backoff window."""
+    record = _completion_attempts_path(root)
+    try:
+        if previous is None:
+            record.unlink(missing_ok=True)
+            return
+        data, atime_ns, mtime_ns = previous
+        record.write_bytes(data)
+        os.utime(record, ns=(atime_ns, mtime_ns))
+    except OSError:
+        pass  # bookkeeping never blocks a launch; the charge stands
+
+
+def record_failed_sync(project_root: Path) -> None:
+    """A dependency sync of the tree's current inputs failed: count it against those inputs."""
+    root = Path(project_root)
+    _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+
+
+def dependency_sync_failed(project_root: Path) -> bool:
+    """A sync of the tree's current dependency inputs is on record as failed (the attempts record
+    carries their digest until a completion clears or a tail charge replaces it)."""
+    root = Path(project_root)
+    try:
+        attempts, inputs = _read_completion_attempts(_completion_attempts_path(root))
+    except (OSError, ValueError):
+        return False
+    return attempts > 0 and inputs == _sync_inputs_digest(root)
 
 
 def completion_retry_state(project_root: Path, *, now=None) -> tuple[bool, int, int]:
@@ -460,146 +481,6 @@ def _relaunch_target(root: Path, python: Path, *, same: bool) -> Path | None:
     return python
 
 
-def _launchers_intact(root: Path) -> bool:
-    """Would publication leave every checkout launcher as it is? A small file read that,
-    unlike publication, imports no app config.
-
-    Mirrors ensure_install_launchers: a launcher is kept when it execs this root's own
-    store Python, or (for a checkout this home only borrows) a live interpreter outside
-    this root's store. Missing, dead and stale same-store pins republish."""
-    from hermes_cli._launchers import (
-        WINDOWS_BIN_LAUNCHERS, _is_home_checkout, _launcher_python, resolve_store_python)
-    from pm.environments import store_root
-
-    own = resolve_store_python(root, publication=True)  # what stage_launcher writes
-    if own is None:
-        return False
-    own = os.path.normcase(os.path.abspath(own))
-    try:
-        store = store_root(root).resolve()
-        owner = _is_home_checkout(root, store)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    local = root / ".hermes" / "bin"
-    for name in WINDOWS_BIN_LAUNCHERS:
-        # cmd.exe resolves the .exe before the .cmd: judge the form that would run.
-        forms = [local / f"{name}.exe", local / f"{name}.cmd"] if os.name == "nt" else [local / name]
-        running = next((form for form in forms if form.exists()), None)
-        python = None if running is None else _launcher_python(running)
-        try:
-            if python is None or not python.is_file():
-                return False
-            if os.path.normcase(os.path.abspath(python)) == own:
-                continue
-            if owner or any(parent.resolve() == store for parent in python.parents):
-                return False
-        except OSError:
-            return False
-    return True
-
-
-#: Checkouts this process found current at launch; check_runtime reuses the verdict.
-_current_roots: set[Path] = set()
-#: Checkouts whose launch probe timed out in this process: check_runtime defers its own
-#: (equally slow) diagnostic instead of paying a second deadline.
-_unknown_roots: set[Path] = set()
-#: (verdict, checkout) a launch is handing off to the managed interpreter for.
-_handoff: tuple[str, Path] | None = None
-#: One-shot "<verdict>:<pid>:<checkout>" a launch hands its exec'd self (same pid), so the
-#: child neither repeats a fresh probe ("current") nor waits out a second timeout
-#: ("unknown"). Popped first thing: a later re-exec (an early-recovery restore re-runs
-#: sys.orig_argv) and every subprocess check currency for themselves.
-LAUNCH_HANDOFF_ENV = "HERMES_LAUNCH_CURRENT_HANDOFF"
-_HANDOFF_VERDICTS = {"current": True, "unknown": None}
-
-
-def launch_handoff_env() -> dict[str, str]:
-    """Environment for the exec into the managed interpreter (hermes_bootstrap)."""
-    if _handoff is None:
-        return {}
-    verdict, root = _handoff
-    return {LAUNCH_HANDOFF_ENV: f"{verdict}:{os.getpid()}:{root}"}
-
-
-def exec_launch(python: Path, command: list[str], argv: list[str] | None = None) -> None:
-    """POSIX: exec into the managed interpreter, handing it this launch's verdict.
-
-    Only returns by raising. A failed exec keeps running in this process, so the verdict is
-    withdrawn first: it must not reach subprocesses or a later same-pid re-exec (which would
-    then skip its own currency check)."""
-    import sys
-
-    from hermes_cli.launch_malloc import launch_env
-
-    handoff = launch_handoff_env()
-    handoff.update(launch_env(argv or [], os.environ, sys.platform))
-    os.environ.update(handoff)
-    try:
-        os.execv(str(python), command)
-    except BaseException:
-        for name in handoff:
-            os.environ.pop(name, None)
-        raise
-
-
-def _take_handoff(root: Path) -> tuple[bool, bool | None]:
-    """(handed off, verdict) from the parent this process was exec'd from."""
-    verdict, _, rest = os.environ.pop(LAUNCH_HANDOFF_ENV, "").partition(":")
-    if verdict not in _HANDOFF_VERDICTS or rest != f"{os.getpid()}:{root}":
-        return False, None
-    return True, _HANDOFF_VERDICTS[verdict]
-
-
-def _launch_currency(root: Path, command: list[str]) -> bool | None:
-    """Unknown is not stale: a slow passive check must not start a repair.
-
-    `hermes update` (not its report-only forms) is the remedy every deferred launch names,
-    so it waits for the full answer; Windows has no native process-tree containment yet."""
-    import pm
-    from hermes_cli.launch_probe import probe
-
-    explicit_update = command[:1] == ["update"] and not _REPORT_ONLY_UPDATE_FLAGS & set(command)
-    if os.name == "nt" or explicit_update:
-        return pm.venv_is_current(project_root=root)
-    result = probe(root)
-    if result is None:
-        return None
-    if result["state"] == "error":
-        if error := result.get("permission_error"):
-            raise PermissionError(error["errno"], error["strerror"], error["filename"])
-        raise RuntimeError(result["detail"])
-    return result["state"] == "current"
-
-
-def _unknown_launch_target(root: Path, *, announce: bool = True) -> Path | None:
-    """Launch on an unknown currency verdict (the bounded probe gave no answer).
-
-    Unknown is not stale: no repair, no publication, completion debt untouched (a later
-    launch or explicit update retries). Interpreter isolation still holds: a venv or
-    foreign interpreter hands off once to the managed (signed) one, carrying the verdict
-    so the exec'd child does not wait out a second deadline."""
-    global _handoff
-    import sys
-
-    from hermes_cli._launchers import resolve_store_python, signed_python_app
-
-    _unknown_roots.add(root)
-    if announce and completion_pending_path(root).is_file():
-        # Deferred, not dropped: the next launch retries; say so where an operator looks
-        # (once: the exec'd child that inherits this verdict stays quiet).
-        print("hermes: dependency check timed out; a source update is still unfinished "
-              "(retried on the next launch, or run `hermes update` to finish it now)",
-              file=sys.stderr, flush=True)
-    python = resolve_store_python(root)
-    if python is None:
-        return None
-    python = signed_python_app(python) or python
-    if os.path.normcase(os.path.abspath(python)) == os.path.normcase(os.path.abspath(sys.executable)):
-        return None
-    _handoff = ("unknown", root)
-    return python
-
-
 def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     """Finish a self-managed source update before importing app dependencies.
 
@@ -616,10 +497,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     import os
     import sys
 
-    global _handoff
     root = Path(project_root).resolve()
-    handed_off, handed_verdict = _take_handoff(root)
-    _handoff = None
     # sys.argv[0] is this process's script identity; *argv* carries only the command.
     if _is_tail_script(root, sys.argv[0]):
         return None
@@ -638,6 +516,10 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             or not (root / ".git").exists()
             or not (root / "pyproject.toml").is_file()):
         return None
+    from pm.environments import named_install_state_dir
+
+    if named_install_state_dir() is not None:
+        return None  # It keeps the interpreter its launcher chose; the install's update is not its to finish.
     stamp = read_install_stamp(root)
     if not stamp:
         from hermes_cli.post_update import step_adopt_blessed_checkout
@@ -651,10 +533,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     from hermes_cli._launchers import resolve_store_python
     from hermes_cli.update_lock import UpdateLock, read_live_update
 
-    # The parent this process was exec'd from (same pid) probed an instant ago.
-    current = handed_verdict if handed_off else _launch_currency(root, command)
-    if current is None:
-        return _unknown_launch_target(root, announce=not handed_off)
+    current = pm.venv_is_current(project_root=root)
     from pm.environments import owning_home_root
 
     owner = owning_home_root(root)
@@ -681,6 +560,10 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             if not lock.acquired and read_live_update(install_root=root) is not None:
                 if current:
                     return None
+                if dependency_sync_failed(root):
+                    # A sync of these inputs is on record as failed: a gateway the update resumes
+                    # now would repeat it before serving, inside the resume's readiness window (#145470).
+                    raise RuntimeError("a dependency sync for these inputs already failed")
                 # A process the update spawns before its dependencies are current (a restarted
                 # gateway) would boot on a tree built for another interpreter. Sync — never the
                 # tail, which is the updater's — then relaunch below into a current install.
@@ -700,22 +583,15 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     python = resolve_store_python(root)
     if python is None:
         raise RuntimeError("source update has no managed Python; run `hermes pm install`")
-    from hermes_cli._launchers import signed_python_app
-
-    python = signed_python_app(python) or python  # [daveey] stable macOS TCC identity
     # Lexical identity, never resolve(): PM spells the store path through
     # HERMES_HOME (which may carry '..') while sys.executable arrives
     # normalized, so a raw compare re-execs every child forever (#122513). A
     # venv interpreter symlinked to the same binary is still a different
     # interpreter (its own sys.prefix) and must re-exec once.
     same = os.path.normcase(os.path.abspath(python)) == os.path.normcase(os.path.abspath(sys.executable))
-    if not current or not _launchers_intact(root):
-        publish_launchers(root)
     if not current or not same:
-        if current:
-            _handoff = ("current", root)
+        publish_launchers(root)
         return _relaunch_target(root, python, same=same)
-    _current_roots.add(root)
     if owed_to_cli:
         # Left owed, not dropped: say so (once, in the process that boots) where an
         # operator of the unit will read it.
@@ -724,44 +600,16 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     return None
 
 
-def _owner_environment_serves(root: Path) -> bool:
-    """Does the owner's committed generation serve this borrowing root (``pm.install.borrowed_venv_is_current``)?
-
-    Asked through the bounded launch probe: plugin discovery may read this root's config, which
-    needs the owner's packages, and a fresh borrowing root has no PM runtime of its own to ask.
-    No answer (a timeout, a probe error, no owner generation) is no: the borrower builds its own.
-    """
-    from hermes_cli.launch_probe import probe
-    from pm.environments import borrowed_venv
-
-    if borrowed_venv(root) is None:
-        return False
-    result = probe(root, "borrowed", timeout=_BORROWED_PROBE_SECONDS)
-    return result is not None and result["state"] == "current"
-
-
 def _prepare_borrowed_launch(root: Path, owner: Path, *, current: bool) -> Path | None:
     """Launch a checkout that another data root owns (#123238).
 
-    Dependency state is per data root, but a borrowing root -- a test's temporary
-    ``HERMES_HOME``, a per-task home -- that has committed nothing of its own runs the owner's
-    committed generation when that generation serves its request (``pm.borrowed_venv_is_current``:
-    same lock, Python and plugin members, extras including the first-sync request), leased in
-    place (``pm.environments.activate_dependencies``). Otherwise it gets an environment of its
-    own, synced exactly as a process spawned under a live update syncs. The rest is the
-    checkout's, and so the owner's: launchers, product builds, post-update maintenance, the
-    install stamp, the owner's own update markers and its dependency facts. None of it is armed,
-    run, written or published from here, so a borrowing launch cannot rebind the shared
-    launchers, rebuild products another root is serving, or race the owner's tail under a lock
-    that lives in a different home.
-
-    A launch whose dependencies serve it -- its own current generation, or the owner's that
-    serves it -- hands that verdict to the store interpreter it relaunches into (``_handoff``,
-    as ``prepare_launch`` does), so the exec'd child repeats neither the currency probe nor the
-    owner check; on that interpreter it records the root as current, so ``check_runtime`` skips
-    its own probe as well. A borrower's child reads ``current`` as "served" (its own or the
-    owner's) and takes this path again. A launch that just synced its own hands nothing on: its
-    child checks for itself, as a relaunch after the main path's sync does.
+    Dependency state is per data root, so a borrowing root -- a test's temporary
+    ``HERMES_HOME``, a per-task home -- still gets an environment of its own, synced exactly
+    as a process spawned under a live update syncs. The rest is the checkout's, and so the
+    owner's: launchers, product builds, post-update maintenance, the install stamp and the
+    owner's own update markers. None of it is armed, run or published from here, so a
+    borrowing launch cannot rebind the shared launchers, rebuild products another root is
+    serving, or race the owner's tail under a lock that lives in a different home.
     """
     import os
     import sys
@@ -769,9 +617,7 @@ def _prepare_borrowed_launch(root: Path, owner: Path, *, current: bool) -> Path 
     from hermes_cli._launchers import resolve_store_python
     from hermes_cli.update_lock import UpdateLock
 
-    global _handoff
-    served = current or _owner_environment_serves(root)
-    if not served:
+    if not current:
         lock = UpdateLock(install_root=root, checkout_first=False)  # R6, as in prepare_launch
         if not lock.acquire():
             raise RuntimeError("an update is still running; wait for it to exit, then relaunch Hermes")
@@ -786,16 +632,7 @@ def _prepare_borrowed_launch(root: Path, owner: Path, *, current: bool) -> Path 
     if python is None:
         raise RuntimeError("source update has no managed Python; run `hermes pm install`")
     same = os.path.normcase(os.path.abspath(python)) == os.path.normcase(os.path.abspath(sys.executable))
-    # The pre-sync flag used to force a re-exec even when this process already is the store
-    # interpreter. A script that mints a new HERMES_HOME on each start would then sync and
-    # re-exec forever. Activation runs in this process when prepare_launch returns None.
-    if not same:
-        if served:
-            _handoff = ("current", root)
-        return python
-    if served:
-        _current_roots.add(root)
-    return None
+    return python if not current or not same else None
 
 
 def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
@@ -822,7 +659,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             # it, every Desktop relaunch bypasses the retry backoff and starts
             # the same expensive repair again.
             if not completed:
-                _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+                record_failed_sync(root)
             raise
         if completed:
             clear_completion(root)
@@ -853,6 +690,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     # fd; Windows: created suspended and bound to the lock owner's kill-on-close job), so a
     # contender never sees the checkout free while it builds. A child the job refuses never runs:
     # the tail stays owed.
+    charged_over = _charge_completion_attempt(root)
     try:
         code = run(
             [sys.executable, "-I", "-B", "-u",
@@ -864,8 +702,17 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     except CustodyRefused as exc:
         print(f"hermes: {exc.reason}", file=sys.stderr, flush=True)
         code = 1
+    except KeyboardInterrupt:
+        _refund_completion_attempt(root, charged_over)
+        raise
+    except OSError:
+        # A child that could not be spawned did not spend a completion attempt.
+        _refund_completion_attempt(root, charged_over)
+        raise
     if code != 0:
-        _record_completion_attempt(root, failed=True)
+        # Already charged; the backoff window runs from this failure, not from the start.
+        with suppress(OSError):
+            os.utime(_completion_attempts_path(root))
         raise RuntimeError(
             "source update completion failed; run `hermes update` to finish it"
         )
@@ -916,14 +763,6 @@ def relaunch_command(
 
     An old venv may use a different Python ABI. Do not add the new generation
     to that interpreter, and do not depend on its obsolete editable finder.
-
-    The re-entry is ``python -I``, so it does not inherit the launching venv's
-    site-packages. Load this checkout's ``hermes_bootstrap`` before user code
-    so the committed environment is selected first: a borrowed-home script
-    imports application modules (``hermes_state`` → ``ruamel``) before any
-    entry point would. A tree with no bootstrap file is unchanged. Gateway
-    identity matchers require the source to start with ``import sys, runpy;
-    sys.path.insert`` and end with the run_path/run_module/exec body.
     """
     # Preserve interpreter options, not application flags with the same names.
     options: list[str] = []
@@ -937,28 +776,23 @@ def relaunch_command(
         if option in ("-W", "-X") and index < len(original):
             options.append(original[index])
             index += 1
-    # The prefix text is shared with bootstrap attestation (byte-compared there). A restore
-    # re-execs sys.orig_argv and keeps _hermes_relaunched, which is why _relaunch_target re-checks.
-    from hermes_cli._launch_template import relaunch_prefix
-
-    prefix = relaunch_prefix(str(root), argv)
+    # _hermes_relaunched marks the child this starts (not processes it spawns) for _relaunch_target;
+    # a restore re-execs sys.orig_argv and keeps it, which is why that guard re-checks currency.
+    prefix = (f"import sys, runpy; sys.path.insert(0, {str(root)!r}); sys.argv = {argv!r}; "
+              "sys._hermes_relaunched = True; ")
     if argv[0] == "-m" and original[index:index + 1] == ["-m"]:
         # Python is still locating the module (a package's __init__ imported the bootstrap):
         # argv[0] is "-m" and __main__ has no spec yet, so the module name is on the command line.
         module = original[index + 1]
-    trailing: list[str] = []
     if argv[0] == "-c":
         body = f"exec({original[index + 1]!r})"
-        # The prefix assigns sys.argv itself, so these change nothing for the program; they keep the re-entered
-        # process's command line naming what it runs (ps, /proc, `hermes doctor` holder lists).
-        trailing = original[index + 2:]
     elif module and module != "__main__":
         body = f"runpy.run_module({module!r}, run_name='__main__', alter_sys=True)"
     else:
         # distlib .exe launchers are executable zip files with __main__, not
         # importable modules named '__main__'. run_path handles both shapes.
         body = f"runpy.run_path({str(Path(argv[0]).absolute())!r}, run_name='__main__')"
-    return [str(python), *options, "-I", "-c", prefix + body, *trailing]
+    return [str(python), *options, "-I", "-c", prefix + body]
 
 
 def main(argv: list | None = None) -> int:

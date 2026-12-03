@@ -1,12 +1,11 @@
 """Real daemon restart driver; model and preclaim crash barriers are owned fixtures."""
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,8 +14,8 @@ import time
 
 from websockets.asyncio.client import connect
 from tests.gateway.test_normal_runtime_boot import control
-from tests.waiting import async_wait_until, wait_until
-from tests.child_log import ChildLog
+from tests.waiting import async_wait_until
+from tests.fixtures.child_env import hermes_child_env
 
 
 class Model(BaseHTTPRequestHandler):
@@ -48,85 +47,28 @@ class Model(BaseHTTPRequestHandler):
             pass
 
 
-# Windows children need the system environment (Winsock, temp, PATHEXT); POSIX uses PATH/LANG/TZ and
-# TMPDIR, so a child's temp files (the control socket's hermes-gw-<hash> fallback dir included) land
-# in the test run's own prunable temp root instead of the shared /tmp.
-CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'TMPDIR', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT',
+# Windows children need the system environment (Winsock, temp, PATHEXT); POSIX uses the first three.
+CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT',
                   'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')
 
 
 def child_env():
-    return {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
-
-
-def stop_child(proc, timeout=10):
-    """Teardown stop: SIGTERM so the gateway runs its shutdown (control socket + fallback dir
-    cleanup), then SIGKILL only if it has not exited within ``timeout``. A test that needs a
-    crash calls ``proc.kill()`` itself."""
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-            return
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    proc.wait(timeout=10)
-
-
-RPC_DEADLINE = 120  # a hang bound, not a delay: the reply returns at once; a CPU-throttled runner's cold daemon can exceed 20 s
+    return hermes_child_env(CHILD_ENV_KEYS)
 
 
 async def rpc(ws, method, **params):
     await ws.send(json.dumps({'jsonrpc': '2.0', 'id': method, 'method': method, 'params': params}))
-    async with asyncio.timeout(RPC_DEADLINE):
+    async with asyncio.timeout(20):
         while True:
             reply = json.loads(await ws.recv())
             if reply.get('id') == method:
                 return reply
 
 
-async def settled_receipt(ws, sid, admission_id, timeout=RPC_DEADLINE):
-    """``prompt.receipt`` (with its committed result) once the receipt itself reads settled.
-
-    A ``terminal`` row in ``session_admissions`` is not enough: until the owner publishes the
-    completion frame (``live.settling``) the receipt still reads as the started claim and carries
-    no result. Poll the receipt, never the database row, for the result."""
-    async def read():
-        reply = await rpc(ws, 'prompt.receipt', session_id=sid, admission_id=admission_id, include_result=True)
-        assert 'result' in reply, reply
-        return reply if reply['result']['status'] in ('terminal', 'unknown') else None
-    settled = await async_wait_until(read, timeout=timeout, interval=.05, what=f'receipt {admission_id} settled')
-    assert settled is not None
-    return settled
-
-
 def websocket(home, desc, **kw):
-    # These probes test RPC behavior, not heartbeat responsiveness. A CPU-starved
-    # daemon can miss the library's 20s pong deadline before RPC_DEADLINE expires.
-    # Keep pings, but let rpc() own the hang bound; heartbeat tests can opt back in.
-    kw.setdefault('ping_timeout', None)
     grant = control(home, 'session-ticket', {'profile_id': str(home), 'instance_id': desc['instance_id'], 'purpose': 'interactive'})
     return connect(desc['api_origin'].replace('http:', 'ws:') + '/api/ws',
                    subprotocols=['hermes-gateway-v1', 'hermes-gateway-ticket.' + grant['ticket']], **kw)
-
-
-def isolate_host_policy(home):
-    """Point the host worker policy of this probe and every Python child it spawns at its disposable home.
-
-    ``worker_compute_capacity.policy_root()`` is the OS account's ``~/.hermes`` by design, independent of HOME
-    and HERMES_HOME, and conftest's patch of it does not reach a subprocess. On a worker host that root enables
-    ``worker_resources``: the probe's dispatcher claim registered its tmp board in the real account inventory
-    (which ``worker_account_boards`` refuses under test) and the gateway owner placed the card's worker in a
-    CPU slice the run never has. Children load ``host_policy/sitecustomize.py`` through ``PYTHONPATH``, so
-    call this before building the children's environment. Returns the root.
-    """
-    from hermes_cli import worker_compute_capacity as capacity
-    root = Path(home) / 'host-policy'
-    capacity.policy_root = lambda: root
-    os.environ['HERMES_PROBE_HOST_POLICY_ROOT'] = str(root)
-    hook = str(Path(__file__).resolve().parent / 'host_policy')
-    os.environ['PYTHONPATH'] = os.pathsep.join([hook, *filter(None, [os.environ.get('PYTHONPATH')])])
-    return str(capacity.policy_root())
 
 
 def seed_offline_models_dev(home):
@@ -145,7 +87,7 @@ def seed_offline_models_dev(home):
 def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
     seed_offline_models_dev(env.get('HERMES_HOME', home))
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
-    with ChildLog(home / ('first.log' if barrier else 'restart.log')) as log:
+    with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
         proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 120
@@ -158,63 +100,14 @@ def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
                 except (OSError, ValueError):
                     pass
                 time.sleep(.05)
-            assert desc.get('state') == 'ready', log.text()
+            log.flush()
+            log.seek(0)
+            assert desc.get('state') == 'ready', log.read()
             yield proc, desc
         finally:
-            stop_child(proc)
-
-
-def free_port():
-    with closing(socket.socket()) as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
-def _log_text(path):
-    try:
-        return Path(path).read_text(encoding='utf-8', errors='replace')
-    except FileNotFoundError:
-        return ''
-
-
-def api_listener_state(home, desc, log=None):
-    """This daemon's settled ``api_server`` record from its ``gateway_state.json``: ``state`` is
-    ``connected``, or ``fatal`` with its ``error_code`` (``api_server_port_in_use`` when the port was
-    already taken). Keyed on identify's pid, so a killed predecessor's retained record never answers
-    for its successor. A timeout carries the daemon's log (``log``, default ``restart.log``), as
-    ``daemon()``'s ready assert does."""
-    def settled():
-        try:
-            record = json.loads((Path(home) / 'gateway_state.json').read_text())
-        except (OSError, ValueError):
-            return None
-        api = ((record.get('platforms') or {}).get('api_server') or {}) if record.get('pid') == desc['pid'] else {}
-        return api if api.get('state') in ('connected', 'fatal') else None
-    try:
-        return wait_until(settled, timeout=RPC_DEADLINE, what='api_server listener settled')
-    except AssertionError as exc:
-        raise AssertionError(f'{exc}\n{_log_text(log or Path(home) / "restart.log")}') from None
-
-
-@contextmanager
-def api_daemon(root, home, env, write_config, attempts=5):
-    """``daemon`` (no barrier) whose ``api_server`` listener is its own. A port picked free here can
-    be bound by a concurrent test's daemon before this one starts; the loser parks api_server
-    (``api_server_port_in_use``) yet still reports ready, and the winner, built from the same
-    fixtures (API key, model stub), answers every request, so the turns land in its state.db, not
-    this home's. Only that race re-boots on a fresh port; any other fatal fails at once with its
-    own error code. ``write_config(port)`` writes the boot's config.yaml; yields ``(proc, desc, port)``."""
-    for _ in range(attempts):
-        port = free_port()
-        write_config(port)
-        with daemon(root, home, {**env, 'API_SERVER_PORT': str(port)}, barrier=False) as (proc, desc):
-            api = api_listener_state(home, desc)
-            if api['state'] == 'connected':
-                yield proc, desc, port
-                return
-            if api.get('error_code') != 'api_server_port_in_use':
-                raise AssertionError(f'api_server fatal on port {port}: {api}\n{_log_text(Path(home) / "restart.log")}')
-    raise AssertionError(f'api_server never owned a free port in {attempts} boots')
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
 
 
 def probe(tmp_path):
@@ -236,7 +129,7 @@ def probe(tmp_path):
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
     sessions, params, pids, epochs = {}, {}, [], []
     def rows():
-        with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
+        with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
             return dict(db.execute('SELECT request_id,status FROM session_admissions'))
     async def first(desc, proc):
         async with websocket(home, desc) as ws:

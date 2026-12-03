@@ -180,9 +180,9 @@ def _eager_reconcile_own_session_db() -> None:
     """Bring this process's own state.db schema current at startup — read-only first.
 
     The dashboard is a view layer; the gateway owns the writer. A healthy store
-    must never see a second writable ``SessionDB`` from this process (its
-    close-time checkpoint and a possible FTS rebuild in ``_init_fts`` are the
-    two-writer corruption vector, #107688 / #100896). Access-mode semantics
+    must never see a second writer from this process (its close-time checkpoint
+    and a possible FTS rebuild are the two-writer corruption vector, #107688 /
+    #100896). Access-mode semantics
     (no bootstrap of a missing store; one additive catch-up of a store that lags
     SCHEMA_SQL, only while no gateway owns it, #79531 / #140315) live in the routers' own-store opener,
     :func:`hermes_cli.web_server_sessions._open_session_db_at_path`. Never
@@ -190,9 +190,8 @@ def _eager_reconcile_own_session_db() -> None:
     """
     try:
         from hermes_cli.web_server_sessions import _open_session_db_for_profile
-        from hermes_state_registry import release_or_close
 
-        release_or_close(_open_session_db_for_profile(None, read_only=True))
+        _open_session_db_for_profile(None, read_only=True).close()
     except Exception as exc:
         _log.warning(
             "startup schema reconcile of state.db failed (%s); session "
@@ -232,6 +231,8 @@ def _maybe_open_browser(host: str, actual_port: int, open_browser: bool, initial
     if not open_browser:
         return
 
+    import webbrowser
+
     _has_display = sys.platform != "linux" or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     if not _has_display:
         _log.debug(
@@ -251,9 +252,7 @@ def _maybe_open_browser(host: str, actual_port: int, open_browser: bool, initial
     def _open():
         try:
             time.sleep(1.0)
-            from hermes_cli.top_level_env import open_url_for_person
-
-            open_url_for_person(_open_url)  # [daveey] no agent markers in a person's browser
+            webbrowser.open(_open_url)
         except Exception:
             pass
 
@@ -298,38 +297,6 @@ def _is_serve_orphaned(
         return not bool(pid_exists(int(desktop_pid)))
     except Exception:
         return False
-
-
-#: Full marker verification (a ``ps`` spawn on macOS) runs at most this often; polls in
-#: between use the cheap pid-liveness check, which still catches a dead parent.
-_MARKER_RECHECK_S = 30.0
-
-
-def _make_orphan_check(desktop_pid, expected_start_marker=None, *, clock=time.monotonic, recheck_s=None, **probes):
-    """Return a no-arg orphan probe that pays for the start-marker check once per window.
-
-    PID recycling is all the marker defends against; re-verifying it every 2s (one ``ps``
-    fork each) burned idle CPU, while a dead parent is still seen on the next poll.
-    """
-    interval = _MARKER_RECHECK_S if recheck_s is None else recheck_s
-    state = {"verified_at": None}
-
-    def check() -> bool:
-        now = clock()
-        verified = state["verified_at"]
-        if expected_start_marker is not None and verified is not None and now - verified < interval:
-            pid_exists = probes.get("pid_exists")
-            if pid_exists is None:
-                from gateway.status import _pid_exists as pid_exists
-            try:
-                return not bool(pid_exists(int(desktop_pid)))
-            except (OSError, ValueError, TypeError):
-                return False
-        orphaned = _is_serve_orphaned(desktop_pid, expected_start_marker, **probes)
-        state["verified_at"] = None if orphaned else now
-        return orphaned
-
-    return check
 
 
 #: Ceiling on the post-orphan graceful unwind before the hard exit takes over.
@@ -400,8 +367,7 @@ def _start_parent_death_watchdog() -> None:
         poll = 2.0
 
     def _loop() -> None:
-        is_orphaned = _make_orphan_check(desktop_pid, start_marker)
-        while not is_orphaned():
+        while not _is_serve_orphaned(desktop_pid, start_marker):
             time.sleep(poll)
         try:
             _log.warning(
@@ -438,10 +404,15 @@ def _port_bind_conflict(host: str, port: int) -> bool:
 
     ``port == 0`` (ephemeral) never conflicts, so it is skipped. Any probe
     error other than address-in-use returns ``False`` so uvicorn surfaces it
-    with its normal diagnostics (bad host, EACCES, …).
+    with its normal diagnostics (bad host, EACCES, …). After a backend
+    migration retired the old backend, this home's gateway on *port* is a
+    conflict whatever the OS would allow (``web_server_port_holder``).
     """
     if not port:
         return False
+    from hermes_cli.web_server_port_holder import gateway_port_after_migration
+    if gateway_port_after_migration(port) is not None:
+        return True
     import socket as _socket
 
     family = _socket.AF_INET6 if ":" in host else _socket.AF_INET
@@ -488,17 +459,32 @@ def _write_machine_sentinel_line(line: str) -> None:
             pass
 
 
-def _report_port_in_use(host: str, port: int) -> None:
-    """Print the machine sentinel + a human hint naming likely holders."""
+def _report_port_in_use(host: str, port: int, *, headless: Optional[bool] = None) -> int:
+    """Print the machine sentinel + a human hint naming the holder; return the exit code.
+
+    The sentinel line is always first. When this home's gateway holds the address (proved by the
+    gateway itself and its live listener, ``web_server_port_holder``) the hint says so and the code is EX_CONFIG: a
+    retry never frees the port, so a supervisor should stop. Anything else keeps the generic
+    hint and :data:`PORT_IN_USE_EXIT_CODE`."""
+    from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+    from hermes_cli.web_server_port_holder import (
+        describe_gateway_holder, gateway_holding_port, gateway_port_after_migration,
+    )
+
     _write_machine_sentinel_line(_PORT_IN_USE_SENTINEL.format(port=port))
+    # After a backend migration the gateway on *port* is the holder for any address of that port.
+    holder = gateway_holding_port(port, host=host) or gateway_port_after_migration(port)
+    if holder is not None:
+        print("\n".join(describe_gateway_holder(holder, host, port, headless=headless)), flush=True)
+        return GATEWAY_FATAL_CONFIG_EXIT_CODE
     print(
         f"  Port {port} on {host} is already in use — likely another "
         "'hermes serve' / 'hermes dashboard' backend or the Hermes gateway. "
         "Stop the other process, or pass --port <other> "
         "(--port 0 picks a free ephemeral port).",
-        file=sys.stderr,
         flush=True,
     )
+    return PORT_IN_USE_EXIT_CODE
 
 
 _DEFAULT_DASHBOARD_FORWARDED_ALLOW_IPS = ("127.0.0.1", "::1")
@@ -572,15 +558,23 @@ def _uvicorn_console_logging() -> None:
     from uvicorn.logging import AccessFormatter, DefaultFormatter
 
     formats = LOGGING_CONFIG["formatters"]
-    for name, stream, formatter in (
-        ("uvicorn", sys.stderr, DefaultFormatter(formats["default"]["fmt"])),
-        ("uvicorn.access", sys.stdout, AccessFormatter(formats["access"]["fmt"])),
+    for name, stream, formatter_cls, fmt in (
+        ("uvicorn", sys.stderr, DefaultFormatter, formats["default"]["fmt"]),
+        ("uvicorn.access", sys.stdout, AccessFormatter, formats["access"]["fmt"]),
     ):
         logger = logging.getLogger(name)
         logger.propagate = False
+        # No console on this stream (Windows pythonw / a detached service: CPython sets the missing
+        # stdio to None). uvicorn's ColourizedFormatter reads sys.stdout.isatty() when use_colors is
+        # unset, and StreamHandler(None) adopts the same None stream and raises on the first emit --
+        # both crashed the gateway before any adapter started (#144932).
+        if stream is None:
+            continue
         if not logger.handlers:  # a second listener in this process keeps the first one's
             handler = logging.StreamHandler(stream)
-            handler.setFormatter(formatter)
+            # Passed explicitly: the formatter must judge the stream it actually writes to, and the
+            # default would read sys.stdout even for the stderr handler.
+            handler.setFormatter(formatter_cls(fmt, use_colors=getattr(stream, "isatty", lambda: False)()))
             logger.addHandler(handler)
     # LOGGING_CONFIG's level for the parent; uvicorn.Config sets only the child loggers' levels.
     logging.getLogger("uvicorn").setLevel(logging.INFO)
@@ -627,6 +621,8 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
     from hermes_cli.web_server_transport import KEEP_ALIVE_IDLE_S, transport_observed_app
 
     forwarded_allow_ips = _dashboard_forwarded_allow_ips(dash_cfg)
+    # Off by default so _ws_client_is_allowed sees the real peer, not X-Forwarded-For. Gated mode
+    # runs behind a TLS terminator and needs X-Forwarded-Proto for cookie Secure flags.
     served_app = transport_observed_app(
         served_app, proxy_headers=auth_required, forwarded_allow_ips=forwarded_allow_ips)
     config = uvicorn.Config(

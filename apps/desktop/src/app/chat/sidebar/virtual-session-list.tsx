@@ -10,7 +10,6 @@ import { useI18n } from '@/i18n'
 import { type SidebarListRow } from '@/lib/session-date-groups'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { offlineIdentity } from '@/store/offline-sessions'
 import { sessionPinId } from '@/store/session'
 import { $sessionListDensity } from '@/store/session-list-density'
 
@@ -48,6 +47,8 @@ export interface VirtualSessionListProps {
     open: (key: string) => boolean
   }
   rows: SidebarListRow[]
+  /** `session` is the clicked row: its `archived` flag is what the menu
+   *  showed, so it decides Archive vs Unarchive. */
   onArchiveSession: (sessionId: string, session?: SessionInfo) => void
   onBranchSession?: (sessionId: string, profile?: string) => void
   onDeleteSession: (sessionId: string) => void
@@ -102,7 +103,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getItemKey: index => {
       const row = listRows[index]
 
-      return row ? (row.kind === 'divider' ? row.key : offlineIdentity(row.entry.session)) : index
+      return row ? (row.kind === 'divider' ? row.key : row.entry.session.id) : index
     },
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.
@@ -176,9 +177,9 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       unread: session.unread === true
     }
 
-    // Same stored ids on different gateways/profiles are distinct owners;
-    // keep virtualizer and React identity aligned with the selected row.
-    const rowKey = offlineIdentity(session)
+    // Key by (profile, id): twins with the same stored id in two profiles are
+    // distinct rows (#92454) — a bare-id key misattributes rendered state.
+    const rowKey = `${session.profile ?? ''}::${session.id}`
 
     return reorderable ? (
       <div data-index={virtualItem.index} key={rowKey} ref={virtualizer.measureElement} style={itemStyle}>

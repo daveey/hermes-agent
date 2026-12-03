@@ -46,20 +46,29 @@ def _board_slugs(kb: Any) -> list:
     return [b.get("slug") or kb.DEFAULT_BOARD for b in _list_boards(kb)]
 
 
-def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
-    """Parse an optional ``kanban.<key>`` int cap; None when unset or invalid (< 1 is invalid)."""
-    raw = kanban_cfg.get(key)
+def _cap_int(raw: Any) -> Optional[int]:
+    """Parse one ``kanban.*`` concurrency cap: a positive int, else None (unset, invalid or < 1).
+
+    Silent so the dispatcher's per-tick re-read cannot log every tick;
+    :func:`_positive_int_setting` adds the one-time boot log lines.
+    """
     if raw is None:
         return None
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        logger.warning("kanban dispatcher: invalid kanban.%s=%r; ignoring", key, raw)
         return None
-    if value < 1:
-        logger.warning("kanban dispatcher: kanban.%s=%r is below 1; ignoring", key, raw)
-        return None
-    logger.info("kanban dispatcher: %s=%d", key, value)
+    return value if value >= 1 else None
+
+
+def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
+    """Parse an optional ``kanban.<key>`` int cap at boot, logging the outcome once."""
+    raw = kanban_cfg.get(key)
+    value = _cap_int(raw)
+    if raw is not None and value is None:
+        logger.warning("kanban dispatcher: invalid kanban.%s=%r (must be an integer >= 1); ignoring", key, raw)
+    elif value is not None:
+        logger.info("kanban dispatcher: %s=%d", key, value)
     return value
 
 
@@ -87,29 +96,6 @@ def _resolve_auto_decompose_settings(load_config: Callable[[], Any]) -> tuple[bo
     return bool(kcfg.get("auto_decompose", True)), max(per_tick, 1)
 
 
-AUTO_DECOMPOSE_MIN_AGE_DEFAULT = 120
-
-
-def _auto_decompose_min_age_seconds() -> int:
-    """``kanban.auto_decompose_min_age_seconds`` (default 120; 0 = sweep immediately), re-read per tick.
-
-    The auto-decompose sweep skips triage cards younger than this so a creator can park a triage
-    hold with ``kanban_schedule`` before it is specified and dispatched (fixture cards were specified
-    6-16 s after creation and ran, defect kanban-76c77018a6). Manual decompose/specify ignore it.
-    A config read error keeps the default window. [daveey]
-    """
-    try:
-        from hermes_cli.config import load_config
-
-        raw = ((load_config() or {}).get("kanban") or {}).get(
-            "auto_decompose_min_age_seconds", AUTO_DECOMPOSE_MIN_AGE_DEFAULT)
-        return max(int(AUTO_DECOMPOSE_MIN_AGE_DEFAULT if raw is None else raw), 0)
-    except Exception:
-        logger.warning("kanban.auto_decompose_min_age_seconds unreadable; using %ss",
-                       AUTO_DECOMPOSE_MIN_AGE_DEFAULT, exc_info=True)
-        return AUTO_DECOMPOSE_MIN_AGE_DEFAULT
-
-
 def _gc_retention_days() -> int:
     """``kanban.done_sub_retention_days`` (default 30; 0 disables), re-read per sweep; fails safe to 30."""
     try:
@@ -120,34 +106,17 @@ def _gc_retention_days() -> int:
         return 30
 
 
-def _kanban_dispatch_gate() -> Optional[str]:
-    """Why this tick may not spawn: ``"estop"``, ``"drain"`` or ``None`` (free to dispatch).
+def _kanban_dispatch_allowed() -> bool:
+    """False while the global emergency stop (`hermes pause`) is engaged.
 
-    ``"estop"`` (`hermes pause`) skips the whole tick. ``"drain"`` (hermes-sync core-update drain
-    hold) only suppresses NEW claims: wake probes, promotion, stale-claim reclaim and health keep
-    running, so parked chains don't stall for the length of the hold. [daveey]
-    Fails open when either module is unimportable.
+    Checked every tick before spawning, so a pause applies on the next tick;
+    in-flight workers are never touched. Fails open if estop is unimportable.
     """
     try:
         from agent.estop import check_paused
     except ImportError:
-        return None
-    if check_paused("kanban", logger):
-        return "estop"
-    try:
-        from agent.core_update_drain import check_drain_hold
-    except ImportError:
-        return None
-    return "drain" if check_drain_hold("kanban", logger) else None
-
-
-def _kanban_dispatch_allowed() -> bool:
-    """False while the emergency stop or a core-update drain hold forbids NEW claims.
-
-    Checked every tick before spawning, so a pause applies on the next tick;
-    in-flight workers are never touched.
-    """
-    return _kanban_dispatch_gate() is None
+        return True
+    return not check_paused("kanban", logger)
 
 
 def _acquire_singleton_lock(lock_path) -> tuple[Optional[object], str]:

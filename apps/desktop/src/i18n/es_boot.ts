@@ -11,17 +11,21 @@ export const esBoot = {
       loadingSessions: 'Cargando sesiones recientes',
       retryingRemoteBackend: 'Reconectando al backend remoto de Hermes…',
       startingDesktopConnection: 'Iniciando la conexión de escritorio',
-      startingHermesDesktop: 'Iniciando Hermes Desktop…',
-      waitingForRemoteUpdate: 'Esperando a que termine la actualización del Hermes remoto…'
+      startingHermesDesktop: 'Iniciando Hermes Desktop…'
+    },
+    // Los textos de arranque de la Webapp: una pestaña del navegador no nombra la app de escritorio (lib/boot-copy).
+    webapp: {
+      ready: 'Hermes está listo',
+      steps: {
+        startingConnection: 'Iniciando la conexión',
+        startingHermes: 'Iniciando Hermes…'
+      }
     },
     errors: {
       backgroundExited:
         'El servicio que ejecuta tus chats se cerró de forma inesperada. Reinícialo para continuar; tus chats y ajustes están a salvo.',
       backgroundExitedDuringStartup: 'Hermes se detuvo justo después de iniciarse.',
       backendStopped: 'Hermes dejó de funcionar en segundo plano',
-      backendUpdating: 'Actualizando Hermes…',
-      backendUpdatingMessage:
-        'Hermes se está reiniciando para terminar una actualización. Tus chats se reconectarán solos.',
       restartHermes: 'Reiniciar Hermes',
       openLogs: 'Abrir registros',
       desktopBootFailed: 'Hermes no pudo iniciarse',

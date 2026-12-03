@@ -14,7 +14,6 @@ noise in a directory listing and the number belongs in the docstring, where
 """
 
 from __future__ import annotations
-if not __name__.startswith("tests."): raise ImportError("Use scripts/run_tests.sh; unittest discovery bypasses test isolation")  # unittest-discovery guard
 
 import re
 from pathlib import Path
@@ -29,14 +28,19 @@ TESTS_ROOT = REPO_ROOT / "tests"
 # "installation": python driver for the tests/install shell e2e assets.
 # "_fixtures": topic modules tests/conftest.py is split into — suite-wide
 # plumbing (env filtering, live-system guard, platform gating), not tests.
+# "contracts": the storage contract suites, run against every backend of the
+# contracts in persistence/ through one fixture registry.
+# "neutral": the backend-neutral helper modules (session_rules and the modules
+# beside it that import no application package).
+# "persistence_sqlite": the SQLite backend, persistence/sqlite/.
+# "persistence_aurora": the Aurora backend, persistence/aurora/.
 _NON_MIRROR_DIRS = {
-    "compat", "installation", "_fixtures",
-    "origin_transport",  # composed core argv → courier → core adapter transport, across repositories
+    "compat", "installation", "_fixtures", "contracts", "neutral", "persistence_sqlite",
+    "persistence_aurora",
     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
     "fakes", "fixtures", "install", "integration", "manual",
     "monitoring", "perf_guards", "scripts", "secret_sources",
-    "security", "skills", "verify", "website", "computer_use", "hermes_state",
-    "session_state",  # SessionState v2 store/reducer/events/transport: root hermes_session_state_* modules + router
+    "security", "skills", "verify", "website", "computer_use",
 }
 
 # Root-level modules whose tests sit directly in tests/ (no package to mirror).

@@ -79,11 +79,11 @@ def test_client_resolution_prefers_direct_then_pointer(home: Path, tmp_path: Pat
     # pointer file to an existing socket-ish file
     target = tmp_path / "elsewhere.sock"
     target.touch()
-    (home / "gateway.sock.path").write_text(str(target))
+    (home / "gateway.sock.path").write_text(str(target), encoding="utf-8")
     assert resolve_client_socket_path(home) == target
-    # direct file wins over pointer
+    # A private direct file wins over the pointer.
     direct = home / "gateway.sock"
-    direct.touch()
+    direct.touch(mode=0o600)
     assert resolve_client_socket_path(home) == direct
 
 
@@ -124,6 +124,68 @@ def test_server_answers_identify_and_status(home: Path):
     ident, status = _run(scenario())
     assert ident == {"pid": 4242, "code_sha": "abc123", "protocol": 1}
     assert status == {"gateway_state": "running"}
+
+
+def test_identify_answers_from_identity_resolved_before_accepting(home: Path, monkeypatch):
+    """A fresh process's first ``identify`` must not pay the code-identity git walk inside the
+    client's deadline: the listener warms it before it accepts (a loaded Windows runner
+    stretched that walk past the 5 s identify budget)."""
+    from hermes_cli import version_info
+
+    resolved = []
+
+    def _resolve_once():
+        resolved.append(True)
+        return version_info.VersionInfo("1.2.3", "1.2.3", 0, "f" * 40, "main", "git")
+
+    monkeypatch.setattr(version_info, "_cached_version_info", None)
+    monkeypatch.setattr(version_info, "_stamp_or_none", _resolve_once)
+
+    async def scenario():
+        server = GatewayControlServer(home)
+        assert await server.start()
+        try:
+            resolved_at_start = len(resolved)
+            ident = await asyncio.get_running_loop().run_in_executor(None, lambda: identify_gateway(home))
+            return resolved_at_start, ident
+        finally:
+            await server.stop()
+
+    resolved_at_start, ident = _run(scenario())
+    assert resolved_at_start == 1
+    assert ident is not None and ident["code_sha"] == "f" * 40
+    assert len(resolved) == 1
+
+
+def test_process_record_is_built_before_the_listener_opens(home: Path, monkeypatch):
+    """The first psutil process probe (``_build_pid_record``) is the other cold cost of a fresh
+    ``identify``: the listener builds it before it opens, so no client's deadline pays it."""
+    from gateway import control_socket, status
+
+    order = []
+    real_record = status._build_pid_record
+    real_open = control_socket.GatewayControlServer._start_windows if sys.platform == "win32" \
+        else control_socket.GatewayControlServer._start_posix
+
+    def _record():
+        order.append("pid_record")
+        return real_record()
+
+    async def _open(self):
+        order.append("listener")
+        return await real_open(self)
+
+    monkeypatch.setattr(status, "_build_pid_record", _record)
+    monkeypatch.setattr(control_socket.GatewayControlServer,
+                        "_start_windows" if sys.platform == "win32" else "_start_posix", _open)
+
+    async def scenario():
+        server = GatewayControlServer(home)
+        assert await server.start()
+        await server.stop()
+
+    _run(scenario())
+    assert order[:2] == ["pid_record", "listener"], order
 
 
 def test_unknown_verb_and_malformed_request(home: Path):
@@ -228,189 +290,7 @@ def test_stale_socket_file_is_replaced_on_bind(home: Path):
         finally:
             await server.stop()
 
-    try:
-        assert _run(scenario()) == {"pid": 7}
-    finally:
-        if bind.parent != home:  # the test made this fallback dir, so the server must leave it
-            bind.parent.rmdir()
-
-
-def _long_home(tmp_path: Path) -> Path:
-    deep = tmp_path / ("x" * 120) / ".hermes"
-    deep.mkdir(parents=True)
-    return deep
-
-
-def _start_stop(home: Path) -> Path:
-    async def scenario():
-        server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 1}})
-        assert await server.start()
-        bind = server._bind_path
-        assert bind is not None and bind.exists()
-        await server.stop()
-        return bind
-
-    return _run(scenario())
-
-
-def test_stop_removes_the_fallback_dir_it_created(tmp_path: Path):
-    home = _long_home(tmp_path)
-    bind, pointer = resolve_server_socket_path(home)
-    assert pointer is not None and not bind.parent.exists()
-    try:
-        assert _start_stop(home) == bind
-        assert not bind.parent.exists()  # no hermes-gw-<hash> dir left behind
-        assert not pointer.exists()
-    finally:
-        if bind.parent.exists():
-            bind.parent.rmdir()
-
-
-def test_stop_keeps_a_fallback_dir_it_did_not_create(tmp_path: Path):
-    home = _long_home(tmp_path)
-    bind, _ = resolve_server_socket_path(home)
-    bind.parent.mkdir(mode=0o700)  # pre-existing (e.g. another process made it)
-    try:
-        assert _start_stop(home) == bind
-        assert bind.parent.is_dir() and not bind.exists()
-    finally:
-        bind.parent.rmdir()
-
-
-def test_stop_keeps_a_fallback_dir_replaced_or_refilled_after_start(tmp_path: Path):
-    home = _long_home(tmp_path)
-    bind, _ = resolve_server_socket_path(home)
-
-    async def scenario(mutate):
-        server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 1}})
-        assert await server.start()
-        assert server._bind_path is not None
-        mutate(server._bind_path.parent)
-        await server.stop()
-
-    # A file someone else dropped into the dir keeps it (only an empty dir is removed).
-    try:
-        _run(scenario(lambda d: (d / "other").touch()))
-        assert (bind.parent / "other").exists()
-    finally:
-        (bind.parent / "other").unlink()
-        bind.parent.rmdir()
-
-    # A dir swapped for a different inode at the same name is not ours to remove.
-    def swap(d: Path):
-        d.rename(d.with_name(d.name + "-moved"))
-        d.mkdir(mode=0o700)
-
-    moved = bind.parent.with_name(bind.parent.name + "-moved")
-    try:
-        _run(scenario(swap))
-        assert bind.parent.is_dir()
-    finally:
-        for d in (bind.parent, moved):
-            for child in d.iterdir() if d.exists() else ():
-                child.unlink()
-            if d.exists():
-                d.rmdir()
-
-
-# ---------------------------------------------------------------------------
-# Stale fallback dirs left by SIGKILLed gateways are reaped on the next fallback bind
-# ---------------------------------------------------------------------------
-
-@pytest.fixture()
-def shared_tmp(monkeypatch):
-    """A private stand-in for the shared temp dir the fallback lands in (short enough for sun_path)."""
-    import shutil
-    import tempfile
-
-    try:
-        root = Path(tempfile.mkdtemp(prefix="hgw-", dir="/tmp")).resolve()  # no-tmp: ok — sun_path needs a short root
-    except OSError:
-        pytest.skip("/tmp not writable on this host")
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setattr(tempfile, "tempdir", str(root))
-    try:
-        yield root
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def _gw_dir(parent: Path, name: str, *, sock: str | None = "dead", extra: bool = False,
-            mode: int = 0o700, age: float = 3600.0):
-    """Plant ``parent/<name>`` as a gateway fallback dir. ``sock``: "dead" (a socket file nobody
-    listens on, as a SIGKILLed gateway leaves it), "live" (a listener, returned), or None."""
-    import os
-    import time
-
-    d = parent / name
-    d.mkdir(mode=0o700)
-    live = None
-    if sock is not None:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.bind(str(d / "control.sock"))
-        if sock == "live":
-            s.listen(1)
-            live = s
-        else:
-            s.close()  # the inode stays: connect now fails with ECONNREFUSED
-    if extra:
-        (d / "other").write_text("x")
-    d.chmod(mode)
-    stamp = time.time() - age
-    os.utime(d, (stamp, stamp))
-    return d, live
-
-
-def test_reaper_removes_only_dead_aged_private_dirs(shared_tmp: Path):
-    from gateway.control_socket import _reap_stale_fallback_dirs
-
-    dead, _ = _gw_dir(shared_tmp, "hermes-gw-dead")
-    empty, _ = _gw_dir(shared_tmp, "hermes-gw-empty", sock=None)
-    live, listener = _gw_dir(shared_tmp, "hermes-gw-live", sock="live")
-    young, _ = _gw_dir(shared_tmp, "hermes-gw-young", age=30)
-    extra, _ = _gw_dir(shared_tmp, "hermes-gw-extra", extra=True)
-    loose, _ = _gw_dir(shared_tmp, "hermes-gw-loose", mode=0o755)
-    own, _ = _gw_dir(shared_tmp, "hermes-gw-own")
-    other, _ = _gw_dir(shared_tmp, "not-a-gw-dir")
-    target, _ = _gw_dir(shared_tmp, "symlink-target")
-    (shared_tmp / "hermes-gw-link").symlink_to(target)
-    try:
-        assert _reap_stale_fallback_dirs(shared_tmp, keep="hermes-gw-own") == 2
-    finally:
-        listener.close()
-    assert not dead.exists() and not empty.exists()
-    for kept in (live, young, extra, loose, own, other, target):
-        assert kept.is_dir(), kept
-    assert (live / "control.sock").exists() and (target / "control.sock").exists()
-    assert (shared_tmp / "hermes-gw-link").is_symlink()
-
-
-def test_reaper_scan_is_bounded(shared_tmp: Path, monkeypatch):
-    import gateway.control_socket as cs
-
-    for i in range(3):
-        _gw_dir(shared_tmp, f"hermes-gw-{i}")
-    monkeypatch.setattr(cs, "_MAX_FALLBACK_REAP_SCAN", 2)
-    assert cs._reap_stale_fallback_dirs(shared_tmp, keep="none") == 2
-    assert len(list(shared_tmp.glob("hermes-gw-*"))) == 1
-    assert cs._reap_stale_fallback_dirs(shared_tmp, keep="none") == 1
-
-
-def test_fallback_bind_reaps_a_sigkilled_siblings_dir(tmp_path: Path, shared_tmp: Path):
-    """A gateway SIGKILLed mid-run (no cleanup_files) leaves hermes-gw-<hash>/control.sock behind;
-    the next gateway binding a fallback in the same temp dir removes it, and leaves a live one."""
-    home = _long_home(tmp_path)
-    bind, pointer = resolve_server_socket_path(home)
-    assert pointer is not None and bind.parent.parent == shared_tmp
-    dead, _ = _gw_dir(shared_tmp, "hermes-gw-00000000deadbeef")
-    live, listener = _gw_dir(shared_tmp, "hermes-gw-00000000aliveeee", sock="live")
-    try:
-        assert _start_stop(home) == bind
-    finally:
-        listener.close()
-    assert not dead.exists()
-    assert (live / "control.sock").exists()
-    assert not bind.parent.exists()
+    assert _run(scenario()) == {"pid": 7}
 
 
 @pytest.fixture()
@@ -483,7 +363,7 @@ def test_home_refusing_sockets_listens_on_private_fallback_both_clients_reach(sh
         assert await server.start()
         try:
             pointer = home / "gateway.sock.path"
-            target = Path(pointer.read_text(encoding="utf-8"))
+            target = Path(pointer.read_text(encoding="utf-8-sig"))
             assert server._bind_path == target and target.name == "control.sock"
             assert stat.S_IMODE(pointer.lstat().st_mode) == 0o600
             assert stat.S_IMODE(target.parent.lstat().st_mode) == 0o700

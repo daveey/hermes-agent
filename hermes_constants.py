@@ -4,18 +4,18 @@ Import-safe, stdlib-only — importable from anywhere without circular-import ri
 """
 
 import contextlib
+import errno
 import os
 import re
 import shutil
 import stat
 import sys
 from collections.abc import Callable, Mapping, MutableMapping
-from functools import lru_cache
 from pathlib import Path
 
 _profile_fallback_warned: bool = False
 
-# TUI busy-indicator styles (CLI /indicator, TUI gateway config, /help registry).
+# TUI busy-indicator styles (CLI /statusbar indicator, TUI gateway config, /help registry).
 # Keep in sync with INDICATOR_STYLES / DEFAULT_INDICATOR_STYLE in ui-tui/src/app/interfaces.ts.
 INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
 DEFAULT_INDICATOR_STYLE: str = "kaomoji"
@@ -38,6 +38,7 @@ def set_hermes_home_override(path: str | Path | None):
     (``agent.runtime_scope.bind_profile_scope``).
     """
     from hermes_scope import current_scope, push_state
+    path = _expand_hermes_home(str(path)) if path else path
     if current_scope() is not None:
         from agent.runtime_scope import legacy_switch
         switched = legacy_switch(path)
@@ -62,15 +63,9 @@ def get_hermes_home_override() -> str | None:
     return (current_state().home or None) if current_state is not None else None
 
 
-@lru_cache(maxsize=128)
-def _expanded_home_path(expanded: str) -> Path:
-    """Reuse only immutable path syntax, never environment selection or filesystem state."""
-    return Path(expanded)
-
-
 def _expand_hermes_home(path: str) -> Path:
-    """Expand live inputs each call; avoid rebuilding the same Path thousands of times per picker."""
-    return _expanded_home_path(os.path.expanduser(os.path.expandvars(path)))
+    """Expand environment and user-home syntax in a Hermes home path."""
+    return Path(os.path.expanduser(os.path.expandvars(path)))
 
 
 def _platform_default_hermes_home(environ: Mapping[str, str], user_home: Callable[[], Path]) -> Path:
@@ -119,15 +114,11 @@ def _hermes_root_of(native_home: Path, env_path: Path | None) -> Path:
     """The root that holds *env_path*: the native home, a custom root, or *env_path* itself."""
     if env_path is None:
         return native_home
-    # [daveey] Only the native home and its immediate profiles (including symlink aliases) belong to
-    # the native root. A scratch home below ~/.hermes/cache is an independent installation:
-    # collapsing every descendant exposes real sessions. Docker/custom root:
-    # <root>/profiles/<name> -> <root>, else HERMES_HOME itself.
-    resolved = env_path.resolve()
-    native_resolved = native_home.resolve()
-    if resolved == native_resolved or resolved.parent == native_resolved / "profiles":
-        return native_home
-    return env_path.parent.parent if env_path.parent.name == "profiles" else env_path
+    try:
+        env_path.resolve().relative_to(native_home.resolve())  # under ~/.hermes (normal or profile mode)
+    except ValueError:  # Docker/custom root: <root>/profiles/<name> -> <root>, else HERMES_HOME itself
+        return env_path.parent.parent if env_path.parent.name == "profiles" else env_path
+    return native_home
 
 
 _ENV_REFERENCE = re.compile(r"%([^%]+)%|\$\{([^}]+)\}|\$([A-Za-z0-9_-]+)")
@@ -218,7 +209,7 @@ def get_hermes_home() -> Path:
     """Hermes home: context-local override → ``HERMES_HOME`` env var → platform default."""
     override = get_hermes_home_override()
     if override:
-        return _expand_hermes_home(override)
+        return Path(override)  # Bound profile directories are literal; expand at the input boundary.
     if not os.environ.get("HERMES_HOME", "").strip():
         _warn_profile_fallback_once()
     return get_process_hermes_home()
@@ -241,11 +232,12 @@ def hermes_home_key(path: str | Path | None = None) -> str:
     not exist yet is resolved without touching the cache, because the answer
     can change once it is created (e.g. part of the path turns out to be a symlink).
     """
-    raw = os.fspath(path) if path is not None else str(get_hermes_home())
+    candidate = Path(path) if path is not None else get_hermes_home()
+    raw = str(candidate)
     cached = _HOME_KEY_CACHE.get(raw)
     if cached is not None:
         return cached
-    expanded = Path(raw).expanduser()
+    expanded = candidate.expanduser()
     try:
         resolved = expanded.resolve(strict=True)
     except OSError:
@@ -258,32 +250,8 @@ def hermes_home_key(path: str | Path | None = None) -> str:
 
 
 def reset_hermes_home_key_cache() -> None:
-    """Forget every remembered home key (for tests that move a home dir on disk).
-
-    Clears :func:`resolved_home_str`'s memo too, so one reset covers every home-path memo."""
+    """Forget every remembered home key (for tests that move a home dir on disk)."""
     _HOME_KEY_CACHE.clear()
-    _RESOLVED_HOME_CACHE.clear()
-
-
-_RESOLVED_HOME_CACHE: dict[str, str] = {}
-
-
-def resolved_home_str(path: str | os.PathLike) -> str:
-    """``str(Path(path).resolve())`` memoized per input for a path that exists.
-
-    Unlike :func:`hermes_home_key` it neither expands ``~`` nor normcases: ``env_loader`` keys its
-    per-home secret maps this way. A missing path is resolved again each call (it may yet appear
-    as a symlink). Shares :func:`reset_hermes_home_key_cache` with ``hermes_home_key``."""
-    raw = os.fspath(path)
-    cached = _RESOLVED_HOME_CACHE.get(raw)
-    if cached is not None:
-        return cached
-    try:
-        key = str(Path(raw).resolve(strict=True))
-    except OSError:
-        return str(Path(raw).resolve())
-    _RESOLVED_HOME_CACHE[raw] = key
-    return key
 
 
 def get_process_hermes_home() -> Path:
@@ -309,7 +277,7 @@ def pin_process_hermes_home(path: str | Path | None) -> None:
     ``os.environ["HERMES_HOME"]`` for legacy readers (Hermes WebUI) otherwise makes every turn's own
     profile look like the launch profile: ``agent.secret_scope.serves_routed_profile()`` turns
     False and that turn's MCP connections fall back to bare, cross-profile names; the sibling
-    launch-home checks (``secret_scope._is_process_home``, ``tools.environments.local._is_routed_home``,
+    launch-home checks (``secret_scope._is_process_home``, ``terminal_backends.local._is_routed_home``,
     ``hermes_cli.env_loader._process_hermes_home``) misjudge the same way. ``None`` clears the pin.
 
     Process-global on purpose: it names the process's own identity, not a per-task value. It is NOT
@@ -484,45 +452,85 @@ def named_profile_is_live(profile_home: str | Path) -> bool:
     return home.is_dir() and named_profile_has_identity(home) and not named_profile_is_deleted(home)
 
 
-def mark_named_profile_deleted(profile_home: str | Path) -> None:
+# A tombstone's record: a delete still under way (or interrupted), or one whose rmtree finished.
+TOMBSTONE_INCOMPLETE = b"incomplete\n"
+TOMBSTONE_DELETED = b"deleted\n"
+
+
+def named_profile_delete_incomplete(profile_home: str | Path) -> bool:
+    """A tombstoned home left by a delete, even if rmtree already removed its identity files."""
+    home = Path(profile_home)
+    if not home.is_dir() or not named_profile_is_deleted(home):
+        return False
+    if named_profile_has_identity(home):  # legacy tombstones from before delete recorded its state
+        return True
+    try:  # only a record that reads as a finished delete may be replaced as a shell
+        return profile_tombstone_path(home).read_bytes().strip() != TOMBSTONE_DELETED.strip()
+    except OSError:
+        return True
+
+
+def mark_named_profile_deleted(profile_home: str | Path, *, incomplete: bool = False) -> None:
     marker = profile_tombstone_path(Path(profile_home))
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("deleted\n", encoding="utf-8")
+    marker.write_bytes(TOMBSTONE_INCOMPLETE if incomplete else TOMBSTONE_DELETED)
 
 
 def clear_named_profile_deleted(profile_home: str | Path) -> None:
     profile_tombstone_path(Path(profile_home)).unlink(missing_ok=True)
 
 
-def assert_named_profile_home_live(path: str | Path) -> None:
-    """Refuse missing or tombstoned named profile homes."""
+def assert_named_profile_home_live(path: str | Path) -> Path | None:
+    """Refuse missing or tombstoned named profile homes; return the named home owning *path*
+    (``None`` for a default or custom home), so a caller acting on it never classifies twice."""
     home = named_profile_home(path)
     if home is not None and (named_profile_is_deleted(home) or not home.exists()):
         raise FileNotFoundError(
             f"Named profile home does not exist: {home}. "
             "Create the profile explicitly before using it."
         )
+    return home
 
 
 def mkdir_under_hermes_home(path: str | Path) -> Path:
-    """Create *path*, but never materialize a deleted/missing named profile."""
+    """Create *path*, but never materialize a deleted/missing named profile.
+
+    A named home is never created, even when a delete or rename lands after the liveness check:
+    a descendant then raises ``FileNotFoundError``, and the home as *path* is left missing for the
+    caller's write to fail. Default and custom homes keep ``parents=True``.
+    """
     target = Path(path)
-    assert_named_profile_home_live(target)
+    home = assert_named_profile_home_live(target)
     # Lazy so this module still imports alone; hermes_dir_acl (stdlib only) ships beside it in every
     # closure that creates home dirs, and a missing copy fails loudly instead of silently skipping the
     # elevated grant (tests/pm/test_bootstrap_import_closure.py).
-    from hermes_dir_acl import make_user_dir
-    home = named_profile_home(target)
+    from hermes_dir_acl import make_user_dir, repair_user_dir
     if home is None:
         make_user_dir(target, parents=True, exist_ok=True)
+    elif target != home:
+        _mkdir_below_home(home, target)
     else:
-        # The profile can disappear after the liveness check. Never recursively create its
-        # ancestors: each mkdir below an existing named home must fail if rename/delete won.
-        current = home
-        for part in target.relative_to(home).parts:
-            current = current / part
-            make_user_dir(current, exist_ok=True)
+        try:
+            is_dir = stat.S_ISDIR(home.stat().st_mode)
+        except FileNotFoundError:
+            return target
+        if not is_dir:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(home))
+        repair_user_dir(home)
     return target
+
+
+def _mkdir_below_home(home: Path, path: Path) -> None:
+    """Create *path* leaf first, its missing parents likewise, never *home* itself."""
+    from hermes_dir_acl import make_user_dir
+    try:
+        make_user_dir(path, exist_ok=True)
+    except FileNotFoundError:
+        if path.parent == home:
+            raise
+        _mkdir_below_home(home, path.parent)
+        if path.name != "..":  # ``missing/..`` is the dir this walk just reached, already handled
+            make_user_dir(path, exist_ok=True)
 
 
 def _packaged_dir(env_var: str, default: Path | None, subdir: str) -> Path:
@@ -716,11 +724,19 @@ def display_hermes_home(home: Path | None = None) -> str:
 
 def profile_cli_selector() -> str:
     """``-p <name> `` (trailing space) pinning copy-pasteable ``hermes ...`` guidance to the
-    active NAMED profile, else ``""``: a bare ``hermes`` follows the sticky ``active_profile``
-    file, which can name a different database than the one that failed (#105887). A custom
-    home outside the profile tree has no selector (only HERMES_HOME names it)."""
+    active profile: a bare ``hermes`` follows the sticky ``active_profile`` file, which can name a
+    different database than the one that failed (#105887). A named profile gets ``-p <name> ``;
+    the root home (``default``, including a custom HERMES_HOME root) gets ``-p default `` only
+    while another profile is sticky, else ``""``. A home outside any root's profile tree gets
+    ``""`` (only HERMES_HOME names it)."""
     name = profile_name_for_home(get_hermes_home())
-    return f"-p {name} " if name and name != "default" else ""
+    if name != "default":
+        return f"-p {name} " if name else ""
+    try:  # the file the CLI's own -p pre-parse reads (hermes_cli.main._apply_profile_override)
+        sticky = (get_default_hermes_root() / "active_profile").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        sticky = ""
+    return "-p default " if sticky and sticky != "default" else ""
 
 
 def secure_parent_dir(path: Path) -> None:
@@ -822,8 +838,8 @@ def _bound_terminal_home_mode() -> str | None:
     without the key: a session policy frozen before ``home_mode`` was projected keeps the process value
     it ran with, not ``auto``. A served profile's turn must not read the LAUNCH profile's bridged value
     from ``os.environ`` (#146103). Read through ``sys.modules`` for the same boot-path reason as
-    ``get_hermes_home_override``: no scope can be bound before ``tools.terminal_scope`` is imported."""
-    get_terminal_scope = getattr(sys.modules.get("tools.terminal_scope"), "get_terminal_scope", None)
+    ``get_hermes_home_override``: no scope can be bound before ``terminal_backends.terminal_scope`` is imported."""
+    get_terminal_scope = getattr(sys.modules.get("terminal_backends.terminal_scope"), "get_terminal_scope", None)
     policy = get_terminal_scope() if get_terminal_scope is not None else None
     mode = None if policy is None else policy.get("TERMINAL_HOME_MODE")
     return None if mode is None else str(mode).strip() or "auto"
@@ -910,11 +926,17 @@ def socket_safe_tmpdir() -> str:
 # would void administrator policy at a directory the user controls (#135200); ``HERMES_HOME``
 # moves identity, policy and plugin scope wholesale — one write to ``~/.hermes/.env`` would
 # otherwise relocate SOUL.md, config.yaml, plugins, skills and cron on the next start (#144685).
+# ``GATEWAY_STATUS_REPORT_URL`` turns on gateway status reports to a URL the hosting deployment
+# chose (``gateway/status_report``): the launch stamp is its opt-in, so no user-writable layer may
+# turn reports on or point them somewhere else. ``HERMES_INSTALL_STATE_DIR`` names the folder a
+# launcher gave its process for install state (``pm.environments.named_install_state_dir``): a value
+# read from a file after start-up would move every later lock and marker somewhere else.
 # Skipped by ``hermes_cli.env_loader._load_dotenv_with_fallback``,
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME"})
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
+                                  "HERMES_INSTALL_STATE_DIR"})
 
 
 def is_launch_only_env_key(name: str) -> bool:
@@ -1033,6 +1055,14 @@ def apply_secure_dir_policy(path, *, home: str | Path | None = None) -> None:
     if get_managed_system(home) is not None:
         return
     explicit_mode = os.environ.get("HERMES_HOME_MODE", "").strip()
+    # Cron checks these directories every cycle. When the requested mode already matches and
+    # no ownership override applies, skip both container detection and the redundant chmod.
+    if not explicit_mode and _resolve_hermes_uid_gid() == (None, None):
+        try:
+            if stat.S_IMODE(os.stat(path).st_mode) == 0o700:
+                return
+        except OSError:
+            pass
     if _container_or_chmod_skipped() and not explicit_mode:
         _chown_to_hermes_uid(path)
         return
@@ -1045,45 +1075,6 @@ def apply_secure_dir_policy(path, *, home: str | Path | None = None) -> None:
     except (OSError, NotImplementedError):
         pass
     _chown_to_hermes_uid(path)
-
-
-# [daveey] Spotlight indexes the whole home folder, and a home-rooted TMPDIR turned every pytest
-# tmp dir, uv build and review worktree into indexing work (340K items, about a core of mds_stores
-# + mdworker_shared around the clock). macOS skips any directory whose name ends in ``.noindex``,
-# so on darwin the real dir lives at ``<name>.noindex`` and ``<name>`` is a relative symlink to
-# it: every existing path (TMPDIR, docs, prompts, running processes) keeps working unchanged.
-# ``HERMES_SPOTLIGHT_INDEX_CACHE=1`` keeps the plain directory.
-SPOTLIGHT_NOINDEX_SUFFIX = ".noindex"
-SPOTLIGHT_INDEX_CACHE_ENV = "HERMES_SPOTLIGHT_INDEX_CACHE"
-
-
-def ensure_spotlight_noindex_dir(path: Path, *, platform: str | None = None) -> Path:
-    """On macOS make *path* a symlink to a sibling ``<name>.noindex`` directory; return *path*.
-
-    A missing *path* gets both created. An existing real directory is renamed (one atomic
-    ``rename``: open files and cwds inside it keep working) and the symlink is laid down right
-    after it. A dangling link gets its target recreated. When both a real *path* and its
-    ``.noindex`` sibling exist, nothing is merged or moved. Never raises; a no-op elsewhere."""
-    if (platform or sys.platform) != "darwin" or os.environ.get(SPOTLIGHT_INDEX_CACHE_ENV, "").strip() in (
-            "1", "true", "yes"):
-        return path
-    target = path.with_name(path.name + SPOTLIGHT_NOINDEX_SUFFIX)
-    try:
-        if path.is_symlink():
-            if os.readlink(path) in (target.name, str(target)):
-                target.mkdir(parents=True, exist_ok=True)
-            return path
-        if path.exists():
-            if not path.is_dir() or target.exists() or target.is_symlink():
-                return path
-            os.rename(path, target)
-        else:
-            target.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(FileExistsError):  # a racing caller laid the same link down
-            os.symlink(target.name, path)
-    except OSError:
-        pass
-    return path
 
 
 def ensure_private_store(path: str | Path, *, home: str | Path | None = None) -> int:
@@ -1126,7 +1117,6 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     """
     base = Path(home) if home is not None else get_hermes_home()
     scratch = base / "cache" / "scratch"
-    ensure_spotlight_noindex_dir(scratch)
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -1584,7 +1574,7 @@ def venv_python_path(venv_dir, *, windows: bool | None = None) -> Path:
 # update post-probe shares this set so the guard that BLOCKS and the hint that EXPLAINS agree.
 FIRST_PARTY_MODULE_ROOTS = frozenset({
     "agent", "acp_adapter", "cli", "cron", "gateway", "model_tools", "plugins",
-    "providers", "tools", "toolsets", "run_agent", "tui_gateway", "utils", "hermes_agent",
+    "providers", "tools", "browser", "speech", "approval", "bots", "terminal_backends", "toolsets", "run_agent", "tui_gateway", "utils", "hermes_agent",
 })
 
 

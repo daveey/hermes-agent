@@ -1,29 +1,23 @@
-import type { CSSProperties } from 'react'
+import { useStore } from '@nanostores/react'
 
 import { type Translations, useI18n } from '@/i18n'
-import { type OptimisticParkStatus, resolveOptimisticParkStatus } from '@/lib/optimistic-park-status'
-import { canonicalOutcomeStatus } from '@/lib/session-outcome'
-import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
-import { useFreshMuteWrite } from '@/lib/use-session-parked'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import { useCommittedStripe } from '@/store/committed-stripe-report'
-import type { BackgroundDotLabel, SessionDotState } from '@/store/session-dot-state'
-import { useSessionNeedsYou } from '@/store/session-needs-you'
+import { $sessionColorById, sessionColorFor } from '@/store/session-color'
+import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-state'
 import type { SessionInfo } from '@/types/hermes'
-import type { SessionOutcome } from '@/types/session-outcome'
 
 // A pure lookup table: each state maps to its className, aria-label, and title.
-// Live priority comes from $sessionDotStateById; sidebar card activity only promotes passive states.
+// No priority resolution here — $sessionDotStateById already picked one.
 // Label/title resolve from sidebar.row translations, keyed by name.
 type DotVariant = {
   ariaLabel?: (r: Translations['sidebar']['row']) => string
   className: string
   role?: 'status'
-  style?: CSSProperties
   title?: (r: Translations['sidebar']['row']) => string
 }
 
-// Shared size for every dot, including settled sessions.
+// Shared base for every active dot; idle is smaller and uses its own class.
 const DOT_BASE = 'size-1.5 rounded-full'
 
 // Three colors and one fill/hollow axis, none of it moving. Motion on a 6px
@@ -56,6 +50,15 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
     role: 'status',
     title: r => r.sessionRunning
   },
+  // Violet pulse (HADESK-249) — the parent turn is parked waiting on active
+  // background subagents. Distinct from brand-accent `working`, emerald `unread`,
+  // amber `needs-input`, and quiet hollow-grey `background` shell jobs.
+  delegating: {
+    ariaLabel: r => r.backgroundRunning,
+    className: `${DOT_BASE} bg-violet-500 animate-pulse`,
+    role: 'status',
+    title: r => r.backgroundRunning
+  },
   // Hollow muted — a terminal(background=true) process outlived the turn. An
   // outline reads as "still open" without claiming the model is working; a
   // filled grey dot read as finished, the opposite of what this means.
@@ -65,7 +68,6 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
     role: 'status',
     title: r => r.backgroundRunning
   },
-  // Emerald — the turn finished while the user was looking elsewhere. The
   // color is theme-derived (`--ui-success`, a success green rotated toward the
   // accent) so eight finished dots can't sit in the sidebar fighting a palette
   // they don't belong to. Under a green accent it stays emerald.
@@ -84,73 +86,19 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
     className: `${DOT_BASE} border border-(--ui-text-quaternary)`,
     title: r => r.draftSession
   },
-  // Settled: a hollow grey circle, independent of the project's colour.
+  // Settled: the project color when there is one, else the faintest filled
+  // grey. Every session shows SOME mark — a row with nothing in the lead slot
+  // reads as broken next to its neighbours, so "no color" falls back to the
+  // quietest ink rather than to an invisible dot.
   idle: {
-    className: `${DOT_BASE} border border-(--ui-text-quaternary)`
+    className: 'size-1 rounded-full bg-(--ui-text-quaternary)'
   }
 }
 
 /** The dot a state paints, for surfaces that describe a status rather than
- *  render a session — the sidebar's status filter, say. */
+ *  render a session — the sidebar's status filter, say. Idle carries no color
+ *  of its own (it inherits the project's), so callers supply one. */
 export const sessionDotClassName = (state: SessionDotState): string => DOT_VARIANTS[state].className
-
-/** Every session dot consumes the same backend status as the row and tab. Activity is not status authority. */
-export const sessionDotVariant = (
-  _state: SessionDotState,
-  outcome?: null | SessionOutcome,
-  _backgroundLabel: BackgroundDotLabel = 'running',
-  override?: Pick<OptimisticParkStatus, 'localOverride' | 'parkPending' | 'stripe'>
-): DotVariant => {
-  const status = canonicalOutcomeStatus(outcome)
-  const stripe = override ? override.stripe : status.stripe
-  const overridden = Boolean(override?.localOverride)
-  const parkPending = Boolean(override?.parkPending)
-
-  const label = (r: Translations['sidebar']['row']) =>
-    !overridden && status.status === 'unknown'
-      ? r.backgroundUnknown
-      : stripe === 'done'
-        ? r.outcomeDone
-        : stripe === 'stuck'
-          ? outcome?.status?.presentation?.reason_codes?.includes('triage_overdue')
-            ? outcome.status.presentation.reason_codes.includes('linked_work_retained')
-              ? r.outcomeTriageOverdueRetained
-              : r.outcomeTriageOverdue
-            : r.outcomeDecision
-          : stripe === 'blocked'
-            ? r.outcomeMuted
-            : stripe === 'attention'
-              ? r.outcomeUnresolved(null)
-              : stripe === 'external'
-                ? r.outcomeWaiting
-                : stripe === 'waiting'
-                  ? outcome?.status?.kind === 'running'
-                    ? r.outcomeRunning
-                    : r.outcomeWaiting
-                  : r.draftSession
-
-  const isRunning = stripe === 'waiting' && outcome?.status?.kind === 'running'
-
-  return {
-    ariaLabel: label,
-    className: cn(
-      DOT_BASE,
-      parkPending && isRunning
-        ? 'border border-(--color-zinc-400) dark:border-(--color-zinc-500) bg-(--ui-accent)/40'
-        : stripe === 'done'
-          ? 'bg-(--ui-success)'
-          : isRunning
-            ? 'bg-(--ui-accent)'
-            : stripe
-              ? 'bg-(--session-status-color)'
-              : 'border border-(--ui-text-quaternary)',
-      stripe ? sessionStatusStripeColor(stripe) : undefined
-    ),
-    role: 'status',
-    style: stripe === 'external' ? { backgroundColor: '#38bdf8' } : undefined,
-    title: label
-  }
-}
 
 export interface SessionStatusDotProps {
   /** The STORED session id — the key every live-state atom (working /
@@ -161,11 +109,11 @@ export interface SessionStatusDotProps {
    *  Null on a new chat that has yet to reach the backend — no id to key by,
    *  and no turn behind it, which is the draft state by definition. */
   storedSessionId: null | string
-  /** The session row supplies outcome and execution evidence on every surface. */
-  session?: null | (Pick<SessionInfo, 'id' | 'profile' | 'connection_id' | 'outcome' | 'archived' | 'kanban_unknown'> &
-    Partial<Pick<SessionInfo, 'needs_you'>>)
-  /** Sidebar-only activity; other surfaces retain their agent-only presentation. */
-  runningCardCount?: number
+  /** The session row for color resolution — recents OR the project tree. Both
+   *  call sites already hold it; passing it lets the idle dot inherit the
+   *  project color even for a session older than the paginated recents page
+   *  (which has no `$sessionColorById` entry). */
+  session?: null | SessionInfo
   /** TUI-style tree stem for a branched session (`└─ ` / `├─ `). */
   branchStem?: string
   /** Applied to the OUTER wrapper (stem + dot) — e.g. hover-fade on the
@@ -176,40 +124,28 @@ export interface SessionStatusDotProps {
 /**
  * SESSION STATUS DOT — the ONE primitive the sidebar row, the pane tabs, and
  * the session switcher render, so a session's status can never disagree
- * between surfaces. It resolves the live state via `$sessionDotStateById`,
- * already reduced to one mutually exclusive answer. Idle is hollow grey;
- * active states own the dot with their semantic colour.
+ * between surfaces. It resolves everything itself from the stored session id:
+ * the live state (via `$sessionDotStateById`, already reduced to one mutually
+ * exclusive answer) and the color (override → project, via `sessionColorFor`).
+ * An idle session shows its project color; the active states own the dot with
+ * their semantic color so an attention cue is never masked by the tint.
  */
 export function SessionStatusDot({ storedSessionId, session, branchStem, className }: SessionStatusDotProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
 
-  // Missing card observations may not certify passive waiting/idle/done. They do
-  // not erase an independently published own turn or a human decision.
-  const outcome =
-    session?.kanban_unknown && !['running', 'decision', 'muted'].includes(session.outcome?.status?.kind ?? '')
-      ? undefined
-      : session?.outcome
+  // Subscribe to the shared color map for reactivity; sessionColorFor falls
+  // back to the resolver for a session outside the recents page.
+  useStore($sessionColorById)
+  const color = sessionColorFor(session) ?? null
 
-  const sessionId = session?.id ?? storedSessionId
-  const muteWrite = useFreshMuteWrite(session?.archived ? null : sessionId)
-  const needsYou = useSessionNeedsYou(session?.archived ? null : session, session?.archived ? null : sessionId)
-  const status = canonicalOutcomeStatus(outcome)
-
-  const resolved = session?.archived
-    ? { localOverride: null, outcomePainted: status.status === 'canonical', parkPending: false, stripe: status.stripe }
-    : resolveOptimisticParkStatus(outcome, muteWrite, status, undefined, needsYou !== null)
-
-  const variant = sessionDotVariant('idle', outcome, 'running', resolved)
-
-  useCommittedStripe(
-    { connection_id: session?.connection_id, id: sessionId ?? '', profile: session?.profile },
-    session?.outcome,
-    'dot',
-    resolved.stripe,
-    Boolean(session) && !session?.archived,
-    resolved.localOverride
+  // Selector, not a plain useStore: the map is rebuilt whenever any session's
+  // status changes, but a given dot only repaints when ITS OWN state flips.
+  const dotState = useStoreSelector($sessionDotStateById, states =>
+    storedSessionId ? (states[storedSessionId] ?? 'idle') : 'draft'
   )
+
+  const variant = DOT_VARIANTS[dotState]
 
   return (
     <span className={cn('flex items-center gap-0.5', className)}>
@@ -218,15 +154,19 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
           {branchStem}
         </span>
       ) : null}
-      <span
-        aria-label={variant.ariaLabel?.(r)}
-        className={variant.className}
-        data-park-pending={resolved.parkPending ? 'true' : undefined}
-        data-session-status-dot={resolved.stripe ?? 'none'}
-        role={variant.role}
-        style={variant.style}
-        title={variant.title?.(r)}
-      />
+      {dotState === 'idle' ? (
+        // Rendered even with no color to paint: an empty dot of the same size
+        // keeps every row's title on one left edge, so a session finishing
+        // can't shift the list under the pointer.
+        <span aria-hidden="true" className={variant.className} style={color ? { backgroundColor: color } : undefined} />
+      ) : (
+        <span
+          aria-label={variant.ariaLabel?.(r)}
+          className={variant.className}
+          role={variant.role}
+          title={variant.title?.(r)}
+        />
+      )}
     </span>
   )
 }

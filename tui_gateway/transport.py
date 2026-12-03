@@ -63,16 +63,6 @@ def reset_transport(token) -> None:
     _current_transport.reset(token)
 
 
-#: ``/api/ws?client=agent`` marks a connection an agent script opened (gateway_rpc.py and kin), not a person's
-#: client. [daveey]
-AGENT_CLIENT_KIND = "agent"
-
-
-def is_agent_transport(transport: Optional[Transport]) -> bool:
-    """True when *transport* is a websocket an agent opened with the ``client=agent`` marker. [daveey]"""
-    return getattr(transport, "client_kind", None) == AGENT_CLIENT_KIND
-
-
 def _raise_unless_peer_gone(exc: Exception, what: str) -> None:
     """Return when *exc* from a stream write/flush means the peer is gone; re-raise anything else.
     ``False`` from :meth:`StdioTransport.write` is the dispatcher's "broken stdout pipe" signal (``entry.py``
@@ -109,20 +99,14 @@ class StdioTransport:
     """Writes JSON frames to a stream (usually ``sys.stdout``) resolved via a callable, so runtime
     monkey-patches of the stream keep working."""
 
-    __slots__ = ("_enabled", "_lock", "_stream_getter")
+    __slots__ = ("_lock", "_stream_getter")
 
-    def __init__(self, stream_getter: Callable[[], Any], lock: threading.Lock, *,
-                 enabled: Callable[[], bool] = lambda: True) -> None:
+    def __init__(self, stream_getter: Callable[[], Any], lock: threading.Lock) -> None:
         self._stream_getter = stream_getter
         self._lock = lock
-        self._enabled = enabled
 
     def write(self, obj: dict) -> bool:
-        """Return false for a disabled channel or a gone peer; propagate other I/O failures."""
-        # Session records and lifecycle emitters may hold this sink directly, bypassing
-        # write_json. Enforce protocol ownership here, before serializing any payload.
-        if not self._enabled():
-            return False
+        """Return ``True`` on success, ``False`` ONLY when the peer is gone (see :func:`_raise_unless_peer_gone`)."""
         # Serialization is OUTSIDE the lock so a large payload can't block other threads' frames.
         line = serialize_frame(obj, "stdio", logger) + "\n"
         with self._lock:

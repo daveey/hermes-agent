@@ -9,9 +9,8 @@ import threading
 from typing import Optional
 
 from agent.interrupt_compat import request_hard_interrupt
-from tools.interrupt import request_yield as _request_yield
-from tools.interrupt import SURVIVABLE_INTERRUPT_REASONS
-from tools.interrupt import set_interrupt as _set_interrupt
+from tools.context import request_yield as _request_yield
+from tools.context import set_interrupt as _set_interrupt
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -23,9 +22,8 @@ _REASON_HARD_STOP = "explicit stop requested"
 _REASON_NEW_MESSAGE = "user sent a new message"
 _REASON_USER_INTERRUPT = "user interrupt"
 USER_INTERRUPT_REASONS = frozenset({_REASON_HARD_STOP, _REASON_NEW_MESSAGE, _REASON_USER_INTERRUPT})
-# [daveey] ``tool_reason`` of the core-update pause's mid-tool cancel (agent/update_pause_cancel.py). It never
-# relabels any interrupt already pending (a Stop or a redirect wins) and is not a user intervention.
-_REASON_UPDATE_PAUSE = "hermes update pause"
+# ``tool_reason`` the gateway's restart/shutdown stop passes (gateway.run._INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN).
+_REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
 
 
 def interrupt_issuer(agent) -> Optional[str]:
@@ -53,37 +51,6 @@ def interrupted_during_api_call_reason(agent) -> str:
     """Turn exit reason for an API call cut short by an interrupt (``turn_explainers`` matches the prefix)."""
     issuer = interrupt_issuer(agent)
     return f"interrupted_during_api_call({issuer})" if issuer else "interrupted_during_api_call"
-
-
-# Fixed slug per human interrupt category; system producers keep their own issuer slug.
-_USER_REASON_SLUGS = {
-    _REASON_HARD_STOP: "user_stop", _REASON_NEW_MESSAGE: "new_message", _REASON_USER_INTERRUPT: "user_interrupt",
-}
-
-
-def interrupt_reason(agent) -> str:
-    """Fixed slug naming WHY the pending interrupt fired (``user_stop``, ``new_message``, ``backend_exit``,
-    ``ws_orphan``, ...), recorded on the interrupted row so a slow model can be told from a lost turn."""
-    reason = getattr(agent, "_tool_interrupt_reason", None)
-    if not reason:
-        return "unknown"
-    return _USER_REASON_SLUGS.get(reason) or interrupt_issuer(agent) or "unknown"
-
-
-def record_api_interrupt(agent, waited_s: float, messages, *, phase: str = "model_wait") -> dict:
-    """[daveey] Note an interrupt that landed while waiting for the model (``phase="model_wait"``) or in a retry /
-    recovery backoff (``"retry_wait"``): ``{reason, phase, waited_s, prompt_tokens}`` on ``agent._last_api_interrupt``
-    (stamped on the interrupted row and the turn result) and one INFO line in agent.log. Before this every producer
-    saved the same bare text (self-heal agent-38bad5aced)."""
-    from agent.model_metadata import estimate_messages_tokens_rough
-    prompt_tokens = int(estimate_messages_tokens_rough(list(messages or [])))
-    info = {"reason": interrupt_reason(agent), "phase": phase, "waited_s": round(max(0.0, float(waited_s)), 1),
-            "prompt_tokens": prompt_tokens}
-    agent._last_api_interrupt = info
-    logger.info("turn interrupted: reason=%s phase=%s waited=%.1fs prompt_tokens=%d model=%s session=%s",
-                info["reason"], phase, info["waited_s"], prompt_tokens, getattr(agent, "model", None),
-                getattr(agent, "session_id", None) or "none")
-    return info
 
 
 def _fence_cancel_before_commit(fence, *, when_in_flight: bool, failure_log: str) -> None:
@@ -223,22 +190,15 @@ class InterruptControlMixin:
         )
 
         def _publish_interrupt_state() -> None:
-            nonlocal tool_interrupt_reason
-            # A shutdown/backend-exit/update stop never relabels a user Stop already pending (the user's Stop
-            # wins): the turn and its tool threads keep the first cause, so the turn is not announced as
-            # interrupted by the restart and a survivable terminal command still dies [daveey]. A pending
+            # A shutdown stop never relabels a user Stop already pending (the user's Stop wins): the turn
+            # records the first cause, so it is not announced as interrupted by the restart. A pending
             # redirect (a mid-request correction) is not a Stop: the restart drops it and is the cause.
-            # The update pause's mid-tool cancel relabels no pending interrupt at all (a redirect wins too).
-            _pending = getattr(self, "_interrupt_requested", False)
-            if (tool_reason in SURVIVABLE_INTERRUPT_REASONS and _pending
+            if not (tool_reason == _REASON_GATEWAY_SHUTDOWN and getattr(self, "_interrupt_requested", False)
                     and getattr(self, "_tool_interrupt_reason", None) in USER_INTERRUPT_REASONS):
-                tool_interrupt_reason = self._tool_interrupt_reason
-            elif not (_pending and tool_reason == _REASON_UPDATE_PAUSE):
                 self._interrupt_message = message
                 self._tool_interrupt_reason = tool_interrupt_reason
             self._interrupt_requested = True
-            if tool_reason != _REASON_UPDATE_PAUSE:
-                self._turn_user_intervened = True
+            self._turn_user_intervened = True
             # The turn record and the log must agree on WHO asked for the stop (#112647).
             logger.info("Interrupt requested (%s): %s", "hard" if hard_cancel else "soft", tool_interrupt_reason)
             _hard_event = getattr(self, "_hard_interrupt_requested", None) if hard_cancel else None
@@ -315,8 +275,7 @@ class InterruptControlMixin:
         override interrupt(message=None) without hard_cancel."""
         InterruptControlMixin.interrupt(self, message, hard_cancel=True, tool_reason=tool_reason)
 
-    def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False,
-                        only_reason: str | None = None) -> bool:
+    def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False) -> bool:
         """Clear the interrupt request and per-thread tool signal. ``preserve_redirect`` is only for the
         conversation loop rebuilding the same logical turn after cancelling a model request.
         ``hard_cancel`` also drops an unconsumed pending steer: the aborted turn's next tool iteration
@@ -324,13 +283,9 @@ class InterruptControlMixin:
         user. Every other caller (redirect rebuild, error recovery, turn-boundary hygiene) continues
         this session, so the already-accepted steer must survive: it stays buffered for the existing
         drains — the pre-API inject, the post-batch append, or the finalizer's leftover handoff —
-        instead of silently vanishing after the surface was told it was delivered.
-        [daveey] ``only_reason`` clears only while the pending interrupt still carries that ``tool_reason``,
-        checked under the lock ``interrupt`` publishes under, so a Stop that relabelled it is never wiped."""
+        instead of silently vanishing after the surface was told it was delivered."""
         with _ic_lock(self, "_pending_redirect_lock"):
             if preserve_redirect and not _ic_slot(self, "_pending_redirect_lock", "_pending_redirect"):
-                return False
-            if only_reason is not None and getattr(self, "_tool_interrupt_reason", None) != only_reason:
                 return False
             self._interrupt_requested = False
             self._interrupt_message = self._tool_interrupt_reason = None

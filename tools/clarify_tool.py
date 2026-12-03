@@ -107,14 +107,12 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
         responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
                           "status": status, "user_response": value})
     result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
-    if reply.get("reason") and reply["outcome"] != "submitted":
-        result["reason"] = str(reply["reason"])  # a label (interrupted / taken_over / ...), never answer content
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)
 
 
-def clarify_tool(questions, callback: Optional[Callable] = None, *, session_id: str = "", tool_call_id: str = "") -> str:
+def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
     normalized, error = _normalize_questions(questions)
@@ -123,7 +121,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, *, session_id: 
     if callback is None:
         return tool_error(_UNAVAILABLE)
     from agent.redact import redact_approval_display
-    from tools.human_input_hooks import human_input_request
+    from approval.human_input_hooks import human_input_request
 
     def prose(texts):
         if not texts:
@@ -145,15 +143,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, *, session_id: 
     # Observers see the questions only; the answers stay in the tool result.
     with human_input_request("clarify", prompt="\n".join(q["question"] for q in shown)) as human:
         try:
-            from tools import clarify_early
-            reply, early = clarify_early.ask(callback, shown, session_id or "", tool_call_id or "")
-            if early is not None:
-                try:
-                    human.outcome = str(json.loads(early).get("status") or clarify_early.STATUS)
-                except (ValueError, AttributeError):
-                    human.outcome = clarify_early.STATUS
-                return early
-
+            reply = callback(shown)
             human.outcome = str(reply.get("outcome") or "")
             return _result(normalized, reply, shown)
         except Exception as exc:
@@ -171,11 +161,11 @@ CLARIFY_SCHEMA = {
     "description": (
         "Ask the user one or more questions when you need a decision or feedback. "
         "Pass every question "
-        f"in `questions` (1-{MAX_QUESTIONS} entries) — a single question is a "
+        "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). Per question: "
-        f"single-select (up to {MAX_CHOICES} choices — put your recommended "
+        "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
         "open-ended (omit choices). Options go ONLY in `choices`, never "
@@ -185,10 +175,7 @@ CLARIFY_SCHEMA = {
         "Each response has status answered, skipped or unanswered "
         "(user_response is null unless answered); outcome is submitted, "
         "cancelled, timed_out or undelivered, with a notice saying why "
-        "when the wait ended without a submit. If David already answered the "
-        "same ask in the For-you queue, the result is instead "
-        "{status: answered_elsewhere, decisions: [...]}: treat those "
-        "decisions as his answer. Prefer deciding "
+        "when the wait ended without a submit. Prefer deciding "
         "low-stakes questions yourself; don't use this for dangerous-command "
         "confirmation (the terminal tool handles that)."
     ),
@@ -231,9 +218,7 @@ registry.register(
     name="clarify",
     toolset="clarify",
     schema=CLARIFY_SCHEMA,
-    handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback"),
-                                            session_id=kw.get("session_id") or "",
-                                            tool_call_id=kw.get("tool_call_id") or ""),
+    handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback")),
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),

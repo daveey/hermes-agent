@@ -1,13 +1,6 @@
 import type { TranslationOverrides } from './define-locale'
 
 export const zhOnboarding: TranslationOverrides['onboarding'] = {
-  exhaustedProvider: '提供商',
-  exhaustedTitle: (provider: string) => `${provider} 的额度已用尽`,
-  exhaustedBody: '你的账户已连接，但目前没有账户可以处理此请求。请为此聊天选择其他模型或添加账户。',
-  exhaustedReset: (time: string) => `预计重置时间：${time}`,
-  exhaustedResetUnknown: '提供商尚未报告重置时间。',
-  exhaustedChooseModel: '为此聊天选择模型',
-  exhaustedAddAccount: '添加账户',
   headerTitle: '开始设置 Hermes Agent',
   headerDesc: '连接模型提供方即可开始对话。大多数选项只需一次点击。',
   preparingInstall: 'Hermes 正在完成安装。首次运行通常不到一分钟。',
@@ -68,6 +61,8 @@ export const zhOnboarding: TranslationOverrides['onboarding'] = {
   reopenAuthPage: '重新打开授权页面',
   waitingAuthorize: '等待你授权...',
   externalPending: provider => `${provider} 通过自己的 CLI 登录。请在终端运行此命令，然后回来选择“我已登录”：`,
+  qwenOAuthDiscontinued:
+    'Qwen OAuth 登录已停用。请在终端运行此命令，选择使用 API 密钥的 Qwen 提供商，然后回来选择“我已登录”：',
   signedIn: '我已登录',
   deviceCodeOpened: provider => `已在浏览器中打开 ${provider}。请在那里输入此代码：`,
   reopenVerification: '重新打开验证页面',
@@ -79,6 +74,5 @@ export const zhOnboarding: TranslationOverrides['onboarding'] = {
   price: (input, output) => `${input} 输入 / ${output} 输出每 Mtok`,
   change: '更改',
   startChatting: '开始',
-  defaultChangeNote: model => `点击“开始”会将 ${model} 设为新聊天的默认模型。`,
   docs: provider => `${provider} 文档`
 }

@@ -2,9 +2,8 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-import pytest
-pytest.importorskip("acp", reason="optional 'acp' extra not installed")
 import acp
+import pytest
 
 from acp_adapter.gateway_server import GatewayACPAgent
 

@@ -422,7 +422,7 @@ def test_file_panel_mirror_names_the_unnamed_chat_sandbox(monkeypatch, tmp_path)
     profile actually uses, with and without a mounted workspace."""
     from gateway.platforms.docker_media_paths import _docker_sandbox_dir_candidates
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools.environments.path_utils import sanitize_task_id_for_path
+    from terminal_backends.path_utils import sanitize_task_id_for_path
 
     _persistent_docker(monkeypatch)
     monkeypatch.delenv("TERMINAL_DOCKER_SHARED_CONTAINER_KEY", raising=False)
@@ -463,23 +463,14 @@ def test_a_profile_literally_named_custom_keys_its_own_container(monkeypatch, tm
             clear_session_vars(tokens)
 
 
-# [daveey] Fork: only the native home and its immediate profiles belong to the native root
-# (hermes_constants._hermes_root_of), so ``profiles/work/nested`` and ``loose`` are independent
-# installations (named ``default``), not ``custom``. Keep every path covered with its fork identity.
-@pytest.mark.parametrize("home_parts,expected_profile,expected_key", [
-    (("profiles", "work", "nested"), "default", "default"),
-    (("profiles", ".hidden"), "custom", "profile:custom"),
-    (("loose",), "default", "default"),
-])
-def test_a_home_the_tui_stamps_custom_keys_one_container_for_every_path(
-    monkeypatch, tmp_path, home_parts, expected_profile, expected_key,
-):
+@pytest.mark.parametrize("home_parts", [("profiles", "work", "nested"), ("profiles", ".hidden"), ("loose",)])
+def test_a_home_the_tui_stamps_custom_keys_one_container_for_every_path(monkeypatch, tmp_path, home_parts):
     """Inside the Hermes root but not a ``profiles/<name>`` home, the TUI stamps Desktop sessions
     ``custom``; that home's chats and session-less work key the same container, and it is the file
     panel's first candidate (the one a Save may write to), plain and mounted."""
     from gateway.platforms.docker_media_paths import _docker_sandbox_dir_candidates
     from gateway.session_context import clear_session_vars, reset_session_vars, set_session_vars
-    from tools.environments.path_utils import sanitize_task_id_for_path
+    from terminal_backends.path_utils import sanitize_task_id_for_path
 
     import hermes_constants
 
@@ -492,13 +483,13 @@ def test_a_home_the_tui_stamps_custom_keys_one_container_for_every_path(
     monkeypatch.delenv("TERMINAL_DOCKER_SHARED_CONTAINER_KEY", raising=False)
     monkeypatch.setenv("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "true")
     from tui_gateway.server import _current_profile_name
-    assert _current_profile_name() == expected_profile
+    assert _current_profile_name() == "custom"
     reset_session_vars()
     keys = {"worker": terminal_tool._resolve_container_task_id(None)}
     digest = "0123456789abcdef"
     terminal_tool._task_env_overrides["ws"] = {
         "cwd": "/host/proj", "cwd_source": "session", "workspace_key": digest}
-    for label, profile in (("chat", ""), ("desktop", expected_profile)):
+    for label, profile in (("chat", ""), ("desktop", "custom")):
         tokens = set_session_vars(session_key=f"agent:main:{label}:1", profile=profile)
         try:
             keys[label] = terminal_tool._resolve_container_task_id("x")
@@ -506,15 +497,15 @@ def test_a_home_the_tui_stamps_custom_keys_one_container_for_every_path(
         finally:
             clear_session_vars(tokens)
     assert {k: v for k, v in keys.items() if not k.endswith("-ws")} == dict.fromkeys(
-        ("worker", "chat", "desktop"), expected_key)
-    assert keys["chat-ws"] == keys["desktop-ws"] == f"{expected_key}:ws:{digest}"
+        ("worker", "chat", "desktop"), "profile:custom")
+    assert keys["chat-ws"] == keys["desktop-ws"] == f"profile:custom:ws:{digest}"
     assert _docker_sandbox_dir_candidates("agent:main:chat:1")[0] == sanitize_task_id_for_path(keys["chat"])
     assert _docker_sandbox_dir_candidates(
         "agent:main:chat:1", digest)[0] == sanitize_task_id_for_path(keys["chat-ws"])
 
 
 def test_home_profile_name_is_cached_per_home_never_across_homes(monkeypatch, tmp_path):
-    from tools.terminal_tool_config import home_profile_name
+    from terminal_backends.config import home_profile_name
 
     for name in ("tenant-a", "tenant-b", "default", "tenant-a"):
         _use_home(monkeypatch, tmp_path, name)
@@ -524,7 +515,7 @@ def test_home_profile_name_is_cached_per_home_never_across_homes(monkeypatch, tm
 def test_an_unresolvable_home_keeps_the_shared_default_key(monkeypatch):
     import hermes_constants
     from gateway.platforms.docker_media_paths import _docker_sandbox_dir_candidates
-    from tools.terminal_tool_config import home_profile_name
+    from terminal_backends.config import home_profile_name
 
     def _boom():
         raise RuntimeError("no home")

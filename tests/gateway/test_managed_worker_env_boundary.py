@@ -28,13 +28,16 @@ def test_secondary_profile_worker_gets_no_launch_credentials(tmp_path, monkeypat
     finally:
         secret_scope.set_multiplex_active(False)
     # The scrub follows the worker's OWNING profile, not the process-wide multiplex flag.
-    assert env is not None and "OPENROUTER_API_KEY" not in env
+    assert env is not None and env["OPENROUTER_API_KEY"] == "SEC-or"
     assert sorted(k for k, v in env.items() if "LAUNCH" in str(v)) == []
-    assert own is not None and "OPENROUTER_API_KEY" not in own
+    if not multiplex:
+        assert own is None  # single-profile: the launch profile's own worker inherits byte-for-byte
 
 
-def test_launch_profile_worker_drops_undeclared_tool_credentials_under_multiplex(tmp_path, monkeypatch):
-    """An undeclared launch-only tool key is never inherited by either profile's exec."""
+def test_launch_profile_worker_keeps_env_only_tool_credentials_under_multiplex(tmp_path, monkeypatch):
+    """Under multiplex the launch profile's own worker resolves what its owner resolves for that
+    profile (``launch_secret_scope``): a tool key injected only into the launch environment
+    (systemd ``Environment=``, ``op run``) reaches it, while a secondary's worker never sees it."""
     launch = tmp_path / ".hermes"
     sec = launch / "profiles" / "l106742sec"
     sec.mkdir(parents=True)
@@ -55,9 +58,9 @@ def test_launch_profile_worker_drops_undeclared_tool_credentials_under_multiplex
         other = _worker_env(SimpleNamespace(profile_id=str(sec)))
     finally:
         set_multiplex_active(False)
-    assert "FIRECRAWL_API_KEY" not in own and "OPENROUTER_API_KEY" not in own
+    assert own["FIRECRAWL_API_KEY"] == "ENVONLY-fc" and own["OPENROUTER_API_KEY"] == "LAUNCH-or"
     assert "AUXILIARY_VISION_API_KEY" not in own  # Hermes-internal secrets never reach a child
-    assert "FIRECRAWL_API_KEY" not in other and "OPENROUTER_API_KEY" not in other
+    assert "FIRECRAWL_API_KEY" not in other and other["OPENROUTER_API_KEY"] == "SEC-or"
     assert sorted(k for k, v in other.items() if "ENVONLY" in str(v) or "LAUNCH" in str(v)) == []
 
 

@@ -17,14 +17,13 @@ import hmac
 import json
 
 import pytest
-pytest.importorskip("aiohttp.test_utils", reason="aiohttp not installed (optional 'messaging' extra)")
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.webhook import WebhookAdapter
 from gateway.run import GatewayRunner
-from hermes_cli.tools_config import _get_platform_tools
+from tools.toolsets import _get_platform_tools
 
 
 class _Src:

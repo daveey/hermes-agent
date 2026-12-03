@@ -64,16 +64,20 @@ def test_case_variant_of_home_credential_is_not_media_deliverable(hermes_layout)
     assert gateway_base._path_under_denied_prefix((user_home / "report.pdf").resolve()) is False
 
 
+@pytest.mark.parametrize("name", [".env.\u017ftaging", ".env.te\u017ft"])
+def test_case_fold_spellings_of_project_env_are_denied(tmp_path, name):
+    """APFS folds long s to s, so ``.env.ſtaging`` opens ``.env.staging`` (CERT/CC VU#604762)."""
+    assert fs.is_project_env_basename(name)
+    assert fs.get_read_block_error(str(tmp_path / name))
+
+
 @pytest.mark.platforms("linux")
-def test_case_variants_fail_closed_on_linux(hermes_layout):
-    """[daveey] The fork folds credential denies on Linux too (fail closed, see ``deny_key``);
-    upstream keeps Linux exact. Only the exact non-variant sibling stays writable."""
+def test_case_variants_are_distinct_files_on_linux(hermes_layout):
     root, profile, user_home = hermes_layout
-    assert fs.get_read_block_error(str(root / "AUTH.JSON"))
-    assert fs.is_write_denied(str(profile / "MCP-TOKENS" / "new.json")) is True
-    assert fs.is_write_denied(str(user_home / ".SSH" / "authorized_keys")) is True
+    assert fs.get_read_block_error(str(root / "AUTH.JSON")) is None
+    assert fs.is_write_denied(str(profile / "MCP-TOKENS" / "new.json")) is False
+    assert fs.is_write_denied(str(user_home / ".SSH" / "authorized_keys")) is False
     assert fs.is_write_denied(str(user_home / ".ssh" / "authorized_keys")) is True
-    assert fs.is_write_denied(str(user_home / "notes" / "authorized_keys")) is False
 
 
 @pytest.mark.platforms("macos", "windows")

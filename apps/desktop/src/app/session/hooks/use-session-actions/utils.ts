@@ -1,4 +1,3 @@
-
 import { resolveSessionRpcOwner } from '@/app/contrib/wiring-routing'
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
 import { getSession } from '@/hermes'
@@ -7,16 +6,15 @@ import {
   assistantTextPart,
   type ChatMessage,
   chatMessageText,
+  type GatewayEventPayload,
   preserveLocalAssistantErrors,
   textPart,
   toChatMessages
 } from '@/lib/chat-messages'
-import { normalizePersonalityValue } from '@/lib/chat-runtime'
 import { embeddedImageUrls, textWithoutEmbeddedImages } from '@/lib/embedded-images'
 import { parseErrorSurface } from '@/lib/error-surface'
 import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
-import { $sidebarFallbackSessions } from '@/store/boot-snapshot'
 import { requestDesktopOnboardingForCredentialWarning } from '@/store/onboarding'
 import { pendingSnapshotFence, reconcilePendingSubmissions } from '@/store/pending-submissions'
 import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
@@ -57,7 +55,7 @@ import {
   tombstoneLifecycleChanged
 } from '@/store/session-removal'
 import type { SessionProfileRoute } from '@/store/session-request-router'
-import { runtimeSessionOwner, sessionTileOwnerRoute } from '@/store/session-states'
+import { $sessionStates, runtimeSessionOwner, sessionTileOwnerRoute } from '@/store/session-states'
 
 // Re-exported for the many session-actions/tile call sites that already import
 // it from here; the canonical definition lives in @/store/session.
@@ -67,21 +65,21 @@ import { reportBackendContract, reportInstallMethodWarning } from '@/store/updat
 import type { SessionCreateResponse, SessionInfo, SessionResumeResult, SessionRuntimeInfo } from '@/types/hermes'
 
 import type { ClientSessionState } from '../../../types'
+import { modelPickKey } from '../model-pick-ledger'
+import { fenceRuntimeSnapshotPatch, sessionInfoStatePatch } from '../use-message-stream/utils'
 
-import { committedDuringTurn } from './committed-during-turn'
 import {
   committedReplyCovers,
   isStrictAnswerTextExtension,
-  pageReplyCommittingLiveRow,
+  livePlaceOnCommittedPage,
   replyAfterLastTool
 } from './committed-reply'
-import { appendCurrentSegment, projectionCorrections } from './current-segment'
-import { optimisticPromptTwin, retainLiveTurnTools } from './live-turn-tools'
 import { chatMessageArraysEquivalent, chatMessagesEquivalent } from './message-equivalence'
 import {
   isLiveTailRow,
   liveOptimisticUserRun,
   optimisticUserAlreadyRepresented,
+  optimisticUserMatchesCommitted,
   refusedPromptCounterparts
 } from './optimistic-user-dedup'
 import {
@@ -89,10 +87,9 @@ import {
   conflictingTranscriptIdentity,
   transcriptRowIds
 } from './pending-turn-identity'
-import { queuedProjectionMessage } from './queued-projection'
+import { withoutStoredPluginCards } from './plugin-card-overlay'
 import { reconcileOwnerApprovalMode } from './runtime-owner'
 import { publishSessionUsage } from './session-usage'
-
 export {
   chatMessageArraysEquivalent,
   chatMessagesEquivalent,
@@ -141,6 +138,15 @@ function carryRowIdentity(next: ChatMessage, previous: ChatMessage): ChatMessage
     ...(rowId !== undefined ? { rowId } : {}),
     ...(reactions ? { reactions: [...reactions] } : {})
   }
+}
+
+/**
+ * True only when a row was written after the live turn began. Text alone
+ * cannot tell this turn's reply from the previous turn's answer to the same
+ * resent prompt, so a missing timestamp (older runtime) never passes.
+ */
+function committedDuringTurn(turnStartedAt: unknown, committedAt: unknown): boolean {
+  return typeof turnStartedAt === 'number' && typeof committedAt === 'number' && committedAt >= turnStartedAt
 }
 
 /**
@@ -668,8 +674,6 @@ export function preserveLocalPendingTurnMessages(
   // avoids painting both the empty inflight shell and the full stream bubble.
   const replacements = new Map<string, ChatMessage>()
   let crossedUserBoundary = false
-  const lastLocalUser = previousMessages.findLast(message => message.role === 'user')
-  const promptTwins = new Map<ChatMessage, ChatMessage>()
 
   for (const [index, message] of previousMessages.entries()) {
     if (index <= acknowledged.localIndex || isGatewaySystemMarker(message)) {
@@ -678,8 +682,9 @@ export function preserveLocalPendingTurnMessages(
 
     crossedUserBoundary ||= message.role === 'user' || message.role === 'system'
 
-    // A new prompt closes the acknowledged turn's fold ownership; identical
-    // later replies must not be consumed by its already-acknowledged prefix.
+    // A second segment of the acknowledged turn can still be folded into its
+    // final row. A new prompt closes that ownership; identical later replies
+    // must not be consumed by the already-acknowledged prefix.
     const candidates = (crossedUserBoundary ? remainingNext : acknowledgedTurn).filter(
       candidate => !conflictingTranscriptIdentity(message, candidate)
     )
@@ -737,7 +742,10 @@ export function preserveLocalPendingTurnMessages(
       continue
     }
 
-    if (isOptimisticUser && optimisticUserAlreadyRepresented(message, liveOptimisticUsers, contentRefusedCounterparts)) {
+    if (
+      isOptimisticUser &&
+      optimisticUserAlreadyRepresented(message, liveOptimisticUsers, contentRefusedCounterparts)
+    ) {
       continue
     }
 
@@ -772,11 +780,10 @@ export function preserveLocalPendingTurnMessages(
       continue
     }
 
-    const committedTwin = optimisticPromptTwin(message, acknowledgedUserCandidates)
-
-    if (committedTwin) {
-      promptTwins.set(message, committedTwin)
-
+    if (
+      isOptimisticUser &&
+      acknowledgedUserCandidates.some(candidate => optimisticUserMatchesCommitted(message, candidate))
+    ) {
       continue
     }
 
@@ -891,11 +898,10 @@ export function preserveLocalPendingTurnMessages(
   const withReplacements =
     replacements.size > 0 ? nextMessages.map(message => replacements.get(message.id) ?? message) : nextMessages
 
-  return retainLiveTurnTools(
-    preserved.length ? spliceOlderPreservedRows(withReplacements, preserved) : withReplacements,
-    previousMessages,
-    promptTwins.get(lastLocalUser!)
-  )
+  // #120978: a kept run whose rowIds predate the whole hydrated page belongs
+  // earlier — splice it in front of the first newer row instead of appending it
+  // below the newest turn (non-qualifying runs keep the trailing behavior).
+  return preserved.length ? spliceOlderPreservedRows(withReplacements, preserved) : withReplacements
 }
 
 /**
@@ -918,10 +924,6 @@ type ReconciledSessionResumeResult = SessionResumeResult & {
 }
 
 export function appendLiveSessionProjection(messages: ChatMessage[], projection: LiveSessionProjection): ChatMessage[] {
-  if (projection.inflight?.segment_only) {
-    return appendCurrentSegment(messages, projection.session_id, projection.inflight)
-  }
-
   const inflightUser = projection.inflight?.user?.trim() ?? ''
   const inflightAssistant = projection.inflight?.assistant ?? ''
   const inflightStreaming = Boolean(projection.inflight?.streaming)
@@ -931,8 +933,18 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   // streamed when they were typed, before the output they redirected.
   // `correction_offsets` (assistant-text length at each accepted correction)
   // carries that boundary; older gateways omit it.
-  const { entries: inflightCorrectionEntries, texts: inflightCorrections, offsetsUsable: correctionOffsetsUsable } =
-    projectionCorrections(projection)
+  const rawCorrections = projection.inflight?.corrections ?? []
+  const rawOffsets = projection.inflight?.correction_offsets
+
+  const inflightCorrectionEntries = rawCorrections
+    .map((correction, index) => ({ text: correction?.trim() ?? '', offset: rawOffsets?.[index] }))
+    .filter(entry => entry.text)
+
+  const inflightCorrections = inflightCorrectionEntries.map(entry => entry.text)
+
+  const correctionOffsetsUsable =
+    inflightCorrectionEntries.length > 0 &&
+    inflightCorrectionEntries.every(entry => typeof entry.offset === 'number' && entry.offset >= 0)
 
   // A retained failed turn (the gateway keeps error snapshots replayable when
   // the terminal frame may have been lost to a disconnect) — surface the
@@ -1183,7 +1195,11 @@ export function appendLiveSessionProjection(messages: ChatMessage[], projection:
   }
 
   if (queuedUser) {
-    projected.push(queuedProjectionMessage(sessionId, projection.queued!))
+    projected.push({
+      id: `user-queued-${sessionId}`,
+      role: 'user',
+      parts: [textPart(queuedUser)]
+    })
   }
 
   if (foldTarget) {
@@ -1456,7 +1472,7 @@ export function overlayConcurrentMessageChanges(
     // id: the prompt is represented, not a new concurrent row.
     (current.role === 'user' && representedByStoredRow(current))
 
-  for (const current of currentMessages) {
+  for (const current of withoutStoredPluginCards(nextMessages, currentMessages)) {
     const baseline = baselineById.get(current.id)
     const changedSinceBaseline = !baseline || !chatMessagesEquivalent(baseline, current)
 
@@ -1504,11 +1520,11 @@ export function overlayConcurrentMessageChanges(
 
     // The page caught this turn's reply committed before its completion
     // reached the live row: the live row takes that bubble's place.
-    const committedIndex = pageReplyCommittingLiveRow(overlaid, committedNewRow, current, currentMessages)
+    const committed = livePlaceOnCommittedPage(overlaid, committedNewRow, current, currentMessages)
 
-    if (committedIndex >= 0) {
-      nextIndexById.set(current.id, committedIndex)
-      overlaid[committedIndex] = current
+    if (committed) {
+      nextIndexById.set(current.id, committed.index)
+      overlaid[committed.index] = committed.row
       changed = true
 
       continue
@@ -1884,34 +1900,23 @@ function projectTreeSessions(): SessionInfo[] {
     ])
 }
 
-/** Every cached row for a stored id, across every list that can hold one. */
-export function cachedSessionRowCandidates(storedSessionId: string): SessionInfo[] {
-  return [...$sessions.get(), ...$cronSessions.get(), ...$messagingSessions.get(), ...projectTreeSessions()].filter(
-    session => sessionMatchesStoredId(session, storedSessionId)
-  )
-}
-
 // The best cached row for a stored id, across every list that can hold one.
 // "Best" means self-describing: the same conversation can appear both as an
 // ownerless legacy Recents copy and as a profile-stamped project-tree row, and
 // picking the ownerless one throws away the only routing information we have.
 export function cachedSessionRow(storedSessionId: string): SessionInfo | undefined {
-  const candidates = cachedSessionRowCandidates(storedSessionId)
+  const candidates = [
+    ...$sessions.get(),
+    ...$cronSessions.get(),
+    ...$messagingSessions.get(),
+    ...projectTreeSessions()
+  ].filter(session => sessionMatchesStoredId(session, storedSessionId))
 
   return (
     candidates.find(session => session.connection_id?.trim()) ??
     candidates.find(session => session.profile?.trim()) ??
     candidates[0]
   )
-}
-
-/** [daveey] The sidebar's hub-replica row for a stored id (another gateway's session, or the cold-start boot
- *  snapshot), with its owning connection. Opens of those sessions (Inbox cards, resumes, rows of an asleep
- *  gateway) have no `$sessions` row, so without this the owner probe waited on a REST lookup over SSH (4-7 s). */
-export function fallbackSessionRow(storedSessionId: string): SessionInfo | undefined {
-  return $sidebarFallbackSessions
-    .get()
-    .find(session => session.connection_id?.trim() && sessionMatchesStoredId(session, storedSessionId))
 }
 
 export type StoredSessionProbe = { status: 'found'; session: SessionInfo } | { status: 'gone' | 'inconclusive' }
@@ -1948,18 +1953,6 @@ export async function probeStoredSession(
   const cached = cachedSessionRow(storedSessionId)
 
   if (ownerRoute) {
-    const replicaRow = fallbackSessionRow(storedSessionId)
-
-    // [daveey] The hub replica already vouches for this owner: answer now instead of a REST lookup over SSH.
-    if (
-      !cached?.connection_id &&
-      replicaRow &&
-      replicaRow.connection_id === ownerRoute.connectionId &&
-      normalizeProfileKey(replicaRow.profile) === normalizeProfileKey(ownerRoute.profile)
-    ) {
-      return { status: 'found', session: replicaRow }
-    }
-
     const scope = {
       connectionId: ownerRoute.connectionId,
       profile: ownerRoute.targetProfile || ownerRoute.profile
@@ -2113,11 +2106,13 @@ type SessionRuntimeStatePatch = Partial<
     | 'cwd'
     | 'fast'
     | 'model'
+    | 'modelRevision'
     | 'personality'
     | 'provider'
     | 'reasoningEffort'
     | 'reasoningEffortPending'
     | 'reasoningEffortWire'
+    | 'revision'
     | 'serviceTier'
     | 'usage'
     | 'yolo'
@@ -2140,6 +2135,8 @@ interface ApplyRuntimeInfoOptions {
   foreground?: boolean
   /** The backend that produced `info` when it is not the ambient gateway. */
   owner?: SessionOwnerScope
+  /** The main-pane session `info` describes, when the cache may already hold a newer revision of it. */
+  sessionId?: string
 }
 
 /** Paint foreground runtime metadata without persisting its resolved provider
@@ -2196,7 +2193,7 @@ function publishRuntimeToComposer(state: SessionRuntimeStatePatch): void {
 }
 
 /** Session-independent side effects of one runtime info snapshot. */
-function reportRuntimeInfoAppState(info: SessionRuntimeInfo, owner: SessionOwnerScope, foreground = true): void {
+function reportRuntimeInfoAppState(info: SessionRuntimeInfo, owner: SessionOwnerScope): void {
   if (info.stored_session_id) {
     reconcilePendingSubmissions(
       info.stored_session_id,
@@ -2211,72 +2208,30 @@ function reportRuntimeInfoAppState(info: SessionRuntimeInfo, owner: SessionOwner
 
   reconcileOwnerApprovalMode(info, owner)
 
-  // [daveey] Only the foreground runtime raises onboarding, and the runtime
-  // info rides along as failure metadata so an exhausted provider is told
-  // apart from first-run setup.
-  if (foreground) {
-    requestDesktopOnboardingForCredentialWarning(info.credential_warning, info)
-  }
+  requestDesktopOnboardingForCredentialWarning(info.credential_warning)
 
   reportInstallMethodWarning(info.install_warning)
 }
 
 export function applyRuntimeInfo(
   info: SessionRuntimeInfo | undefined,
-  { foreground = true, owner }: ApplyRuntimeInfoOptions = {}
+  { foreground = true, owner, sessionId }: ApplyRuntimeInfoOptions = {}
 ): SessionRuntimeStatePatch | null {
   if (!info) {
     return null
   }
 
-  reportRuntimeInfoAppState(info, owner, foreground)
+  reportRuntimeInfoAppState(info, owner)
 
-  const sessionState: SessionRuntimeStatePatch = {}
+  const sessionState: SessionRuntimeStatePatch = sessionInfoStatePatch(info as GatewayEventPayload)
 
-  if (typeof info.model === 'string') {
-    sessionState.model = info.model
-  }
-
-  if (typeof info.provider === 'string') {
-    sessionState.provider = info.provider
-  }
-
-  // Empty string is authoritative, not "no opinion": a detached/bare session
-  // reports `cwd: ''`, and the truthy-only test left `$currentCwd` — and so the
-  // Files pane — pinned to the PREVIOUS project for the rest of the session
-  // (#71254). Empty is routed through ownership release below rather than
-  // persisted, so the pane hides a path it no longer owns instead of blanking.
-  if (typeof info.cwd === 'string') {
-    sessionState.cwd = info.cwd
+  if (sessionId) {
+    // Before publishing: the composer globals and the caller's spread both read this patch.
+    fenceRuntimeSnapshotPatch(sessionState, $sessionStates.get()[sessionId], modelPickKey(sessionId, null, null))
   }
 
   if (info.branch !== undefined) {
     sessionState.branch = info.branch || ''
-  }
-
-  if (typeof info.personality === 'string') {
-    sessionState.personality = normalizePersonalityValue(info.personality)
-  }
-
-  if (typeof info.reasoning_effort === 'string') {
-    sessionState.reasoningEffort = info.reasoning_effort
-    sessionState.reasoningEffortPending = false
-  }
-
-  if (typeof info.reasoning_effort_wire === 'string') {
-    sessionState.reasoningEffortWire = info.reasoning_effort_wire
-  }
-
-  if (typeof info.service_tier === 'string') {
-    sessionState.serviceTier = info.service_tier
-  }
-
-  if (typeof info.fast === 'boolean') {
-    sessionState.fast = info.fast
-  }
-
-  if (typeof info.yolo === 'boolean') {
-    sessionState.yolo = info.yolo
   }
 
   if (info.usage) {

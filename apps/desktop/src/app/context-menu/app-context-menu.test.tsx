@@ -1,4 +1,4 @@
-import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -7,10 +7,9 @@ import { registerTerminalContextMenu } from '@/app/right-sidebar/terminal/termin
 import { DirectiveContent } from '@/components/assistant-ui/directive-text'
 import { ContextMenu, ContextMenuTrigger, HERMES_CONTEXT_MENU_TRIGGER_ATTR } from '@/components/ui/context-menu'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { en } from '@/i18n/en'
-import { registerBuiltinActionRunner } from '@/lib/keybinds/plugin-actions'
 import { $previewTabs, closeRightRail } from '@/store/preview'
 import { $connection } from '@/store/session'
+import { $shellChoice } from '@/store/shell-variant'
 
 import { AppContextMenu } from './app-context-menu'
 import {
@@ -22,7 +21,6 @@ import {
 } from './store'
 import { resolveDomTarget } from './target'
 
-const NEW_CHAT_LABEL = en.commandCenter.nav.newChat.title
 const desktopWindow = window as unknown as { hermesDesktop?: Window['hermesDesktop'] }
 
 function installBridge(partial: Partial<Window['hermesDesktop']> = {}) {
@@ -53,6 +51,7 @@ function attach(html: string): HTMLElement {
 afterEach(() => {
   $contextMenu.set(null)
   $connection.set(null)
+  $shellChoice.set(null)
   closeRightRail()
   cleanup()
   vi.restoreAllMocks()
@@ -320,6 +319,25 @@ describe('AppContextMenu', () => {
 
     expect(await screen.findByText('Settings')).toBeTruthy()
     expect(electronEvent.defaultPrevented).toBe(false)
+  })
+
+  // The profile rail is the classic sidebar's: the redesign lists agents in its sidebar and has none to toggle.
+  it('offers the agent rail toggle on bare chrome in classic only', async () => {
+    installBridge()
+    $shellChoice.set(false)
+    mountMenu()
+    const host = attach('<p>plain chrome</p>')
+
+    fireEvent.contextMenu(host.querySelector('p')!)
+    expect(await screen.findByText('Toggle profile rail')).toBeTruthy()
+
+    act(() => {
+      $contextMenu.set(null)
+      $shellChoice.set(true)
+    })
+    fireEvent.contextMenu(host.querySelector('p')!)
+    expect(await screen.findByText('Settings')).toBeTruthy()
+    expect(screen.queryByText(/rail/i)).toBeNull()
   })
 
   it('opens the link menu on a chat link right-click', async () => {
@@ -632,22 +650,6 @@ describe('AppContextMenu', () => {
     fireEvent.contextMenu(host.querySelector('p')!)
 
     expect(await screen.findByText('Settings')).toBeTruthy()
-  })
-
-  // [daveey] The shell menu's New chat is ⌘N: it lands on the saved new-session
-  // gateway (session.new), not whichever gateway is on screen.
-  it('runs the session.new action from the shell New chat item', async () => {
-    installBridge()
-    const runner = vi.fn(() => true)
-    const unregister = registerBuiltinActionRunner(runner)
-    mountMenu()
-    const host = attach('<div><p>plain chrome</p></div>')
-
-    fireEvent.contextMenu(host.querySelector('p')!)
-    fireEvent.click(await screen.findByText(NEW_CHAT_LABEL))
-
-    expect(runner).toHaveBeenCalledWith('session.new')
-    unregister()
   })
 
   it('skips plain right-clicks inside a skip-marked surface, but not links in it', async () => {

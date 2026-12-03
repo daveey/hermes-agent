@@ -1,5 +1,3 @@
-import { SessionOwnerSet } from './session-owner-identity'
-
 interface SessionListResponse {
   sessions: unknown[]
   total: number
@@ -182,44 +180,10 @@ function profileSessionId(row: unknown): string | null {
   return `${profile}\0${id}`
 }
 
-/** Owner-qualified twin of {@link profileSessionId}: same profile + id on two canonical gateways are
- *  two sessions. Set-shaped so legacy rows without a canonical gateway still collapse. */
-class RowIdentitySet {
-  private readonly owners = new SessionOwnerSet()
-
-  private split(row: unknown): [string, string] | null {
-    const key = profileSessionId(row)
-
-    if (!key) {
-      return null
-    }
-
-    const at = key.indexOf('\0')
-
-    return [key.slice(0, at), key.slice(at + 1)]
-  }
-
-  /** Rows without an id never match (callers handle them separately). */
-  has(row: unknown): boolean {
-    const parts = this.split(row)
-
-    return parts ? this.owners.has(parts[0], parts[1], row) : false
-  }
-
-  add(row: unknown): void {
-    const parts = this.split(row)
-
-    if (parts) {
-      this.owners.add(parts[0], parts[1], row)
-    }
-  }
-}
-
 export function mergeProfileSessionWindow(rows: unknown[], offset: number, limit: number): unknown[] {
   const window = rows.slice(offset, offset + limit)
   const seenRows = new Set(window)
-  const seenIds = new RowIdentitySet()
-  window.forEach(row => seenIds.add(row))
+  const seenIds = new Set(window.map(profileSessionId).filter((id): id is string => id !== null))
 
   for (const row of rows.slice(offset + limit)) {
     if (!isPinned(row)) {
@@ -228,12 +192,12 @@ export function mergeProfileSessionWindow(rows: unknown[], offset: number, limit
 
     const id = profileSessionId(row)
 
-    if ((id && seenIds.has(row)) || (!id && seenRows.has(row))) {
+    if ((id && seenIds.has(id)) || (!id && seenRows.has(row))) {
       continue
     }
 
     if (id) {
-      seenIds.add(row)
+      seenIds.add(id)
     } else {
       seenRows.add(row)
     }
@@ -285,6 +249,27 @@ export function buildSidebarSessionSliceParams(searchParams: URLSearchParams): S
   }
 }
 
+export type ProfileSessionAggregateRoute = 'global-remote' | 'primary'
+
+export interface ProfileSessionAggregateRouteOptions {
+  globalRemote: boolean
+  primaryProfileRemoteOverride: boolean
+}
+
+export interface ProfileSessionAggregateFetchOptions extends ProfileSessionAggregateRouteOptions {
+  fetchJsonForGlobalRemote: FetchJsonForProfile
+}
+
+// The primary backend normally owns aggregate profile reads. In mixed remote
+// mode, however, the active profile's explicit override owns that backend while
+// the app-global remote remains the authority for inherited/default profiles.
+export function resolveProfileSessionAggregateRoute({
+  globalRemote,
+  primaryProfileRemoteOverride
+}: ProfileSessionAggregateRouteOptions): ProfileSessionAggregateRoute {
+  return globalRemote && primaryProfileRemoteOverride ? 'global-remote' : 'primary'
+}
+
 interface SessionScanError {
   profile: string
   error: string
@@ -296,60 +281,34 @@ function errorsOf(data: unknown): SessionScanError[] | undefined {
   return Array.isArray(errors) && errors.length ? (errors as SessionScanError[]) : undefined
 }
 
-/** The owner tag for a pinned aggregate's base rows [daveey]. The base is the
- *  registry PRIMARY's own aggregate even when another gateway is pinned, and a
- *  bare row means "the gateway that served this list" to the renderer, which
- *  stamps (and resumes) it on the pinned gateway. Name the primary instead.
- *  Null when nothing is pinned or the pin IS the primary: bare stays bare. */
-export function primaryRowsOwnerTag(
-  pinnedConnectionId: string | null | undefined,
-  primaryConnectionId: string | null | undefined
-): string | null {
-  const pinned = String(pinnedConnectionId ?? '').trim()
-  const primary = String(primaryConnectionId ?? '').trim() || 'local'
-
-  return pinned && pinned !== primary ? primary : null
-}
-
 /** Fetch the primary backend's profile-aware session slice. The unified merge
  *  needs the prefix through offset + limit because it sorts and windows again.
  *  A failed read is still an empty page with `errors` naming the scope, so the
- *  renderer keeps the rows it could not re-read instead of clearing them.
- *  `ownerTag` (see primaryRowsOwnerTag) stamps rows that name no owner. */
+ *  renderer keeps the rows it could not re-read instead of clearing them. */
 export async function fetchPrimaryProfileSessions(
   searchParams: URLSearchParams,
   fetchJsonForProfile: FetchJsonForProfile,
-  options: { prefixForMerge?: boolean; ownerTag?: string | null } = {}
+  options: { prefixForMerge?: boolean; aggregate?: ProfileSessionAggregateFetchOptions } = {}
 ): Promise<ProfileSessionsResponse> {
-  try {
-    let response: ProfileSessionsResponse
+  const aggregate = options.aggregate
+  const fetchJson =
+    aggregate && resolveProfileSessionAggregateRoute(aggregate) === 'global-remote'
+      ? aggregate.fetchJsonForGlobalRemote
+      : fetchJsonForProfile
 
+  try {
     if (options.prefixForMerge) {
       const url = new URL(`/api/profiles/sessions?${searchParams}`, 'http://desktop.local')
       const limit = Math.max(1, Number(searchParams.get('limit')) || 20)
       const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
       const profile = (searchParams.get('profile') || 'all').trim() || 'all'
 
-      response = (await readProfileSessionRows(url, profile, limit + offset, (_profile, path) =>
-        fetchJsonForProfile(null, path)
+      return (await readProfileSessionRows(url, profile, limit + offset, (_profile, path) =>
+        fetchJson(null, path)
       )) as ProfileSessionsResponse
-    } else {
-      response = (await fetchJsonForProfile(null, `/api/profiles/sessions?${searchParams}`)) as ProfileSessionsResponse
     }
 
-    const ownerTag = options.ownerTag
-
-    // Copy, never mutate: the primary read may be shared with unpinned callers.
-    return ownerTag
-      ? {
-          ...response,
-          sessions: rowsOf(response).map(row =>
-            row && typeof row === 'object' && !String((row as Record<string, unknown>).connection_id ?? '').trim()
-              ? { ...row, connection_id: ownerTag }
-              : row
-          )
-        }
-      : response
+    return (await fetchJson(null, `/api/profiles/sessions?${searchParams}`)) as ProfileSessionsResponse
   } catch (error) {
     const profile = (searchParams.get('profile') || '').trim() || 'all'
 
@@ -360,89 +319,6 @@ export async function fetchPrimaryProfileSessions(
       errors: [{ profile, error: error instanceof Error ? error.message : String(error) }]
     }
   }
-}
-
-/** The concrete profile whose whole sidebar the primary's batched route can
- *  serve in one read [daveey], or null when the sidebar must fan out per
- *  slice: `all` merges remote/registry rows, an override reads its remote.
- *  Same scope read as buildSidebarSessionSliceParams. */
-export function batchedPrimarySidebarProfile(
-  searchParams: URLSearchParams,
-  hasRemoteOverride: (profile: string) => unknown
-): string | null {
-  const profile = (searchParams.get('recents_profile') || 'all').trim() || 'all'
-
-  return profile !== 'all' && !hasRemoteOverride(profile) ? profile : null
-}
-
-/** Stamp `ownerTag` on every unowned row of a batched sidebar response (the
- *  three slices), as fetchPrimaryProfileSessions does for one slice. Copy,
- *  never mutate; a null tag returns the response as is. */
-export function tagSidebarSlicesOwner(data: unknown, ownerTag: string | null | undefined): unknown {
-  if (!ownerTag || !data || typeof data !== 'object') {
-    return data
-  }
-
-  const response = data as Record<string, unknown>
-  const tagged: Record<string, unknown> = { ...response }
-
-  for (const key of ['recents', 'cron', 'messaging']) {
-    const slice = response[key]
-
-    if (slice && typeof slice === 'object' && Array.isArray((slice as { sessions?: unknown }).sessions)) {
-      tagged[key] = {
-        ...slice,
-        sessions: rowsOf(slice).map(row =>
-          row && typeof row === 'object' && !String((row as Record<string, unknown>).connection_id ?? '').trim()
-            ? { ...row, connection_id: ownerTag }
-            : row
-        )
-      }
-    }
-  }
-
-  return tagged
-}
-
-/** The per-slice sidebar path: the three slice reads from one workspace
- *  scope, reassembled into the batched response shape. */
-export async function fanOutSidebarSessionSlices(
-  searchParams: URLSearchParams,
-  readSlice: (sliceParams: URLSearchParams) => Promise<unknown>
-) {
-  const { recents, cron, messaging } = buildSidebarSessionSliceParams(searchParams)
-  const [recentsData, cronData, messagingData] = await Promise.all([recents, cron, messaging].map(readSlice))
-
-  return assembleSidebarSessionSlices(recentsData, cronData, messagingData)
-}
-
-/** Serve the sidebar while remotes or registry gateways exist [daveey]. A
- *  concrete profile with no remote override lives wholly on the primary, so
- *  one batched `/sidebar` read replaces the three per-slice reads. Any failure
- *  of that read (an older primary 404s the route, timeout, transport) runs
- *  `fanOut`, the per-slice path, for this request only. */
-export async function fetchSidebarSessionsBatchedOrSliced(
-  searchParams: URLSearchParams,
-  deps: {
-    fanOut: () => Promise<unknown>
-    fetchJsonForProfile: FetchJsonForProfile
-    hasRemoteOverride: (profile: string) => unknown
-    ownerTag: string | null
-  }
-): Promise<unknown> {
-  if (batchedPrimarySidebarProfile(searchParams, deps.hasRemoteOverride) !== null) {
-    let data: unknown
-
-    try {
-      data = await deps.fetchJsonForProfile(null, `/api/profiles/sessions/sidebar?${searchParams}`)
-    } catch {
-      return deps.fanOut()
-    }
-
-    return tagSidebarSlicesOwner(data, deps.ownerTag)
-  }
-
-  return deps.fanOut()
 }
 
 /** Reassemble the batched sidebar response from its three per-slice reads,
@@ -489,18 +365,6 @@ export interface RegistrySessionSource {
   /** The connection's gateway install_id, when known. Sources sharing one are the same backend
    *  and count their session totals once; a source without one is never summed with another. */
   backendId?: string
-  /** True when `backends[0]` is the window's running primary descriptor reused
-   *  for this SSH connection (no pooled backend of its own): the primary
-   *  aggregate already read this exact backend, so a merge can reuse it. */
-  reusesPrimary?: boolean
-}
-
-/** The primary aggregate a unified merge already read: rows plus the first
- *  page (for `total`/`profile_totals`). Only offered when that read had no
- *  scan errors, so a degraded primary read is never reused as authoritative. */
-export interface PrimaryAggregateRead {
-  rows: unknown[]
-  first: unknown
 }
 
 type PinnedRegistrySessionSource = Pick<RegistrySessionSource, 'connectionId'> &
@@ -687,8 +551,7 @@ export async function fetchRegistrySessionRows(
   sources: RegistrySessionSource[],
   searchParams: URLSearchParams,
   getJson: GetJsonForDescriptor,
-  reportedTotals?: Map<string, number>,
-  primaryAggregate: PrimaryAggregateRead | null = null
+  reportedTotals?: Map<string, number>
 ): Promise<unknown[]> {
   const rows: unknown[] = []
 
@@ -777,22 +640,6 @@ export async function fetchRegistrySessionRows(
         return
       }
 
-      // The SSH primary reused as this registry source is the backend the
-      // primary aggregate just read with the same window and filters: reuse
-      // that read instead of re-scanning every profile on the remote again
-      // (five paged /api/profiles/sessions calls per refresh). Rows are copied
-      // because tagging stamps connection_id/profile in place.
-      if (source.reusesPrimary && primaryAggregate) {
-        recordTotals(primaryAggregate.first, source.connectionId, null)
-        tag(
-          primaryAggregate.rows.map(row => (row && typeof row === 'object' ? { ...(row as object) } : row)),
-          source.connectionId,
-          null
-        )
-
-        return
-      }
-
       const params = new URLSearchParams(searchParams)
       params.set('profile', 'all')
       const getShared = (path: string) => getJson(shared.descriptor, path)
@@ -829,7 +676,7 @@ export async function fetchRegistrySessionRows(
 }
 
 /** Splice registry-gateway rows into an already-merged unified list: dedupe by
- *  profile + session id (+ canonical gateway when both rows name one; a v1 remote-override splice may already carry a row), keep the
+ *  profile + session id (a v1 remote-override splice may already carry a row), keep the
  *  recency sort, and extend the per-profile totals so truncation flags stay
  *  honest. Mutates and returns `merged`/`profileTotals` the way the v1 splice
  *  does. */
@@ -838,19 +685,18 @@ export function spliceRegistrySessionRows(
   registryRows: unknown[],
   profileTotals: Record<string, number>
 ): { added: number } {
-  const seen = new RowIdentitySet()
-  merged.forEach(row => seen.add(row))
+  const seen = new Set(merged.map(profileSessionId).filter((id): id is string => id !== null))
   let added = 0
 
   for (const row of registryRows) {
     const id = profileSessionId(row)
 
-    if (id && seen.has(row)) {
+    if (id && seen.has(id)) {
       continue
     }
 
     if (id) {
-      seen.add(row)
+      seen.add(id)
     }
 
     merged.push(row)
@@ -999,19 +845,10 @@ export async function mergeRegistrySessionRows(
   getJson: GetJsonForDescriptor,
   merged: unknown[],
   profileTotals: Record<string, number>,
-  identity: Omit<RegistryBackendIdentity, 'backendIds'> & {
-    /** The primary aggregate response this merge already read. A clean one
-     *  (no scan errors) stands in for a `reusesPrimary` source's own read. */
-    base?: unknown
-  } = {}
+  identity: Omit<RegistryBackendIdentity, 'backendIds'> = {}
 ): Promise<number> {
-  const primaryAggregate: PrimaryAggregateRead | null =
-    identity.base && typeof identity.base === 'object' && !errorsOf(identity.base)?.length
-      ? { rows: rowsOf(identity.base), first: identity.base }
-      : null
-
   const reportedTotals = new Map<string, number>()
-  const registryRows = await fetchRegistrySessionRows(sources, searchParams, getJson, reportedTotals, primaryAggregate)
+  const registryRows = await fetchRegistrySessionRows(sources, searchParams, getJson, reportedTotals)
   const before = merged.length
   spliceRegistrySessionRows(merged, registryRows, profileTotals)
 
@@ -1345,15 +1182,14 @@ export function applyRemoteProfileSessionOutcomes(
 
 function archivedOnlyWindow(merged: unknown[], offset: number, limit: number): unknown[] {
   const window = mergeProfileSessionWindow(merged.filter(isArchived), offset, limit)
-  const ids = new RowIdentitySet()
-  window.forEach(row => ids.add(row))
+  const ids = new Set(window.map(profileSessionId).filter((id): id is string => id !== null))
 
   for (const row of merged) {
     const id = profileSessionId(row)
 
-    if (!isArchived(row) && isPinned(row) && !(id && ids.has(row))) {
+    if (!isArchived(row) && isPinned(row) && !(id && ids.has(id))) {
       if (id) {
-        ids.add(row)
+        ids.add(id)
       }
 
       window.push(row)
@@ -1682,15 +1518,6 @@ async function allProfilesSidebar(url: URL, profiles: readonly string[], fetchPa
   return body
 }
 
-/** The profile names a `/api/profiles` listing names, in order (anything unnamed is skipped). */
-export function profileNamesOf(listing: unknown): string[] {
-  const profiles = (listing as { profiles?: unknown } | null)?.profiles
-
-  return (Array.isArray(profiles) ? profiles : [])
-    .map(profile => profile?.name)
-    .filter((name): name is string => typeof name === 'string' && Boolean(name))
-}
-
 /** An all-profiles session list (`/api/profiles/sessions` or the batched sidebar) assembled
  *  from one read per profile.
  *
@@ -1766,8 +1593,6 @@ function mergeTreeById(into: Map<string, any>, entries: any[], childKey: string)
 // One folder's group from a second profile folded into the first: repos/groups by id, totals added,
 // the newest activity and the newest previews across both.
 function mergeProjectInto(existing: any, project: any, previewLimit: number) {
-  existing.sessionMembership = [...(existing.sessionMembership ?? []), ...(project.sessionMembership ?? [])]
-  existing.sessionIds = [...new Set([...(existing.sessionIds ?? []), ...(project.sessionIds ?? [])])]
   const repos = new Map<string, any>((existing.repos ?? []).map((repo: any) => [repo.id, repo]))
   mergeTreeById(repos, project.repos ?? [], 'groups')
   existing.repos = [...repos.values()]

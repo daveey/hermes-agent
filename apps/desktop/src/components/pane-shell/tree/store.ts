@@ -7,8 +7,10 @@
 import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import { SIDEBAR_COLLAPSE_MEDIA_QUERY } from '@/app/layout-constants'
+import { $widthClass, BELOW_WIDE_QUERY, type WidthClass } from '@/app/redesign/breakpoints'
 import { setPluginEnabled } from '@/contrib/plugins-store'
 import { registry } from '@/contrib/registry'
+import { matchesQuery } from '@/hooks/use-media-query'
 import { translateNow } from '@/i18n'
 import { LAYOUT_KEYS } from '@/lib/layout-persistence'
 import { Codecs } from '@/lib/persisted'
@@ -16,11 +18,9 @@ import { writeKey } from '@/lib/storage'
 import { type InterfaceMode, modeLayout } from '@/store/interface-mode'
 import { notify } from '@/store/notifications'
 import { clearAllPaneSizeOverrides } from '@/store/panes'
-import { $tabStripDefault } from '@/store/tabstrip-prefs'
+import { $portalShell, $shellChoice, rendersPortalShell } from '@/store/shell-variant'
 import { isBrowserWindow, isSecondaryWindow } from '@/store/windows'
 
-import { adoptMissingPanes } from './adopt-missing-panes'
-import { shownGroupPanes } from './main-tab-policy'
 import {
   allPaneIds,
   anchorsFirst,
@@ -51,7 +51,7 @@ import {
 import { isTreePaneParked } from './parked-panes'
 import { FLOATING_PLACEMENT } from './renderer/floating-rect'
 import { tabStripVisibleForZone } from './renderer/strip-visibility'
-import { singleTabs } from './single-tab-state'
+import { $routeCollapsedPanes, toggledSet } from './store-route-collapse'
 
 // v2: v1 trees were saved against placeholder panes with index-order zone
 // assignment (chat could land in a corner cell). Retire them wholesale.
@@ -121,24 +121,6 @@ export const NEW_SESSION_DRAG = '__new-session-drag__'
  * Not persisted here — each binding's store owns persistence.
  */
 export const $hiddenTreePanes = atom<ReadonlySet<string>>(new Set())
-
-/** Add/remove `item` in a readonly set, returning a fresh set — or null when
- *  membership already matches `present` (so callers can early-out on a no-op). */
-function toggledSet<T>(set: ReadonlySet<T>, item: T, present: boolean): Set<T> | null {
-  if (set.has(item) === present) {
-    return null
-  }
-
-  const next = new Set(set)
-
-  if (present) {
-    next.add(item)
-  } else {
-    next.delete(item)
-  }
-
-  return next
-}
 
 export function setTreePaneHidden(paneId: string, hidden: boolean) {
   const next = toggledSet($hiddenTreePanes.get(), paneId, hidden)
@@ -821,14 +803,31 @@ export const $newSessionTabAction = atom<(() => void) | null>(null)
  * the raw array made ⌘2 land on what the strip called tab 1 after a hidden
  * pane sat earlier in the list (classic after-⌘W-shift offset).
  */
-export function shownPanesInGroup(group: { active?: string; panes: readonly string[] }): string[] {
-  return shownGroupPanes(
-    group,
-    registry.getArea('panes'),
-    $hiddenTreePanes.get(),
-    typeof window !== 'undefined' && Boolean(window.matchMedia?.(SIDEBAR_COLLAPSE_MEDIA_QUERY).matches),
-    $tabStripDefault.get() === 'single'
-  )
+export function shownPanesInGroup(group: { panes: readonly string[] }): string[] {
+  const hidden = $hiddenTreePanes.get()
+  const routeCollapsed = $routeCollapsedPanes.get()
+  const registered = registry.getArea('panes')
+  const paneFor = (id: string) => registered.find(c => c.id === id)
+
+  return group.panes.filter(id => {
+    const pane = paneFor(id)
+
+    if (!pane) {
+      return false
+    }
+
+    if (hidden.has(id) || routeCollapsed.has(id)) {
+      return false
+    }
+
+    // Match TreeGroup's paneShown for the narrow breakpoint — collapsible
+    // panes drop out of the strip when the viewport collapses them.
+    if (isNarrowViewport() && Boolean((pane.data as { collapsible?: boolean } | undefined)?.collapsible)) {
+      return false
+    }
+
+    return true
+  })
 }
 
 /** Is this zone showing a tab strip right now? The store's adapter over the
@@ -915,7 +914,7 @@ export function removeTreePane(paneId: string) {
 
   if (tree) {
     rememberPaneShare(tree, paneId)
-    commit(singleTabs.remove(tree, paneId))
+    commit(removePane(tree, paneId))
   }
 }
 
@@ -992,7 +991,7 @@ export function dismissTreePane(paneId: string) {
   if (tree) {
     setDismissed(paneId, true)
     rememberPaneShare(tree, paneId)
-    commit(singleTabs.remove(tree, paneId))
+    commit(removePane(tree, paneId))
   }
 }
 
@@ -1214,12 +1213,10 @@ export function revealTreePane(paneId: string) {
 
   // A layout replacement can omit a still-registered pane without dismissing
   // it. Reconcile that saved contribution before claiming to reveal it.
-  // In Single, a pane displaced from its zone is parked: an explicit reveal
-  // takes the slot back (and displaces the then-current tab).
   const currentTree = $layoutTree.get()
 
-  if (currentTree) {
-    singleTabs.reveal(currentTree, paneId, commit, adoptContributedPanes)
+  if (currentTree && !findGroupOfPane(currentTree, paneId)) {
+    adoptContributedPanes()
   }
 
   // Reveal beats a hide too: clear the persisted hide-only record, or the
@@ -1274,18 +1271,31 @@ export function revealTreePane(paneId: string) {
 }
 
 /**
- * Narrow viewport (the app's sidebar-collapse breakpoint): panes whose
- * contribution declares `collapsible: true` leave the grid and become
- * edge overlays (see NarrowOverlays in renderer.tsx).
+ * Narrow viewport: panes whose contribution declares `collapsible: true` leave the grid and become
+ * edge overlays (see NarrowOverlays in renderer.tsx). Classic collapses them below its sidebar dock
+ * point; the redesign keeps them docked only on a wide window (app/redesign/breakpoints.ts), so a
+ * medium window gets a full-width stage with the sidebar as a sheet. This is the pane tree's layout
+ * posture, not the plugin contract: `host.state.viewport.narrow` (sdk/viewport.ts) stays the dock
+ * point in both shells.
  */
-// Optional-chained + `typeof window` guarded like every other matchMedia call
-// site: this module is imported by non-DOM code paths (session actions) whose
-// test env has no `window`/`matchMedia` — an unguarded call throws at load.
-const narrowQuery = typeof window !== 'undefined' ? window.matchMedia?.(SIDEBAR_COLLAPSE_MEDIA_QUERY) : undefined
+export function narrowViewportFor(portal: boolean, width: WidthClass): boolean {
+  return portal ? width !== 'wide' : width === 'compact'
+}
 
-export const $narrowViewport = atom(Boolean(narrowQuery?.matches))
+/** Read at call time (event handlers, toggles), so it agrees with the media queries right now. */
+export function isNarrowViewport(): boolean {
+  return $portalShell.get() ? matchesQuery(BELOW_WIDE_QUERY) : matchesQuery(SIDEBAR_COLLAPSE_MEDIA_QUERY)
+}
 
-narrowQuery?.addEventListener('change', event => $narrowViewport.set(event.matches))
+// Read from the stored choice (`$portalShell` derives from it), so loading this module needs only
+// plain atoms.
+const narrowNow = () => narrowViewportFor(rendersPortalShell($shellChoice.get()), $widthClass.get())
+
+export const $narrowViewport = atom(narrowNow())
+
+const syncNarrowViewport = () => $narrowViewport.set(narrowNow())
+$shellChoice.listen(syncNarrowViewport)
+$widthClass.listen(syncNarrowViewport)
 
 /** The titlebar flip toggle (⌘\): mirror the whole layout left↔right. */
 export function mirrorLayoutTree() {
@@ -1329,6 +1339,33 @@ export const $sessionTileEdgeHover = computed(
   (dragging, hint) =>
     dragging === SESSION_TILE_DRAG && ((hint?.pos !== undefined && hint.pos !== 'center') || hint?.stack !== undefined)
 )
+
+/**
+ * Adopt panes present in `source` but missing from `target`: each joins the
+ * group its source siblings map to in the target (first group as a last
+ * resort). Layout changes never lose panes.
+ */
+function adoptMissingPanes(target: LayoutNode, source: LayoutNode): LayoutNode {
+  const have = new Set(allPaneIds(target))
+  let next = target
+
+  for (const paneId of allPaneIds(source)) {
+    if (have.has(paneId)) {
+      continue
+    }
+
+    const sibling = findGroupOfPane(source, paneId)?.panes.find(p => have.has(p))
+    const targetId = (sibling ? findGroupOfPane(next, sibling)?.id : undefined) ?? groupLeafIds(next)[0]
+
+    if (targetId) {
+      // Silent adoption: don't steal the target zone's active tab (logs).
+      next = insertAtGroup(next, targetId, paneId, 'center', null, false) ?? next
+      have.add(paneId)
+    }
+  }
+
+  return next
+}
 
 /**
  * Declare the app's default tree. Adopted immediately when the user has no
@@ -1504,7 +1541,7 @@ export function adoptContributedPanes(): void {
 
   // Enforced dock invariants run FIRST: they re-home panes that are ALREADY
   // in the tree, so the missing-pane adoption below never sees them.
-  const healed = singleTabs.enforce(enforceDockedPanes(tree, dataOf))
+  const healed = enforceDockedPanes(tree, dataOf)
 
   // `placement: 'floating'` opts OUT of the tree entirely — those panes render
   // as fixed cards above it (renderer/floating-panes.tsx). Adopting one would
@@ -1605,17 +1642,9 @@ function commit(next: LayoutNode | null) {
     return
   }
 
-  next = singleTabs.enforce(next)
   $layoutTree.set(next)
   persist(next)
 }
-
-singleTabs.bind(
-  () => $layoutTree.get(),
-  commit,
-  adoptContributedPanes,
-  () => $dismissedPanes.get()
-)
 
 // ---------------------------------------------------------------------------
 // USER-PLACED panes — "their spot wins". A pane the user has explicitly
@@ -1827,6 +1856,8 @@ export function activateTreePane(groupId: string, paneId: string) {
 
   if (tree) {
     commit(setActivePaneOp(tree, groupId, paneId))
+    // The redesign reopens a hidden pane whose tab is picked; classic only activates it, as main.
+    ;($portalShell.get() ? paneOpeners[paneId] : undefined)?.()
   }
 }
 

@@ -150,7 +150,7 @@ An optional `profile` selector must match the owning daemon's profile. Caller so
 and routing overrides are rejected; another authenticated actor cannot operate the
 session.
 
-Supported read commands are `/help`, `/commands`, `/status`, `/context`, `/version`,
+Supported read commands are `/help` (including `/help <page>`), `/status`, `/context`, `/version`,
 and `/whoami` (`session:read`). `/title` requires `session:control`, even for a query,
 and retains the existing busy rejection. Registry aliases work. Handler results use
 `{type: "exec", output}`.
@@ -391,7 +391,9 @@ run while the host is off.
 Noninteractive setup and imports do not install a missing service, even when the imported
 config says `install`. Existing installed services remain authoritative and can be started
 regardless of the saved preference. To opt in explicitly later, run `hermes gateway install`;
-the choice is recorded only after successful installation. To be asked again during setup,
+the choice is recorded only after successful installation. The installers' step after setup,
+`hermes gateway install --if-missing`, is not a second opt-in: it installs nothing after a
+recorded decline and asks the same question when setup never did. To be asked again during setup,
 reset the choice with `hermes config set gateway.service_install_choice null`.
 
 Setup orchestration lives in `hermes_cli/gateway_setup_service.py`. Its
@@ -436,6 +438,10 @@ queries the actual task XML, principal, and installed launcher.
   arbitrary shell launchers and modified Windows launcher scripts are not
   interpreted by `ensure`. Restore an explicit supported definition through an
   intentional service-management operation before retrying.
+- `profile_runs_elsewhere` (state `inaccessible`): a plugin runs this profile's
+  backend somewhere other than this host and has marked it under
+  `<hermes root>/profiles_run_elsewhere/<profile>.json`. `detail` names the
+  profile and the plugin. Turn it off in that plugin to run the profile here.
 
 These refusals do not start a service, rewrite configuration, or launch an
 unmanaged replacement. Standard explicitly bound default and custom-root installs
@@ -476,14 +482,11 @@ setup do not install a missing service based on an imported preference. See
 
 ## Local control socket (public client contract)
 
-The private, same-peer, diagnostic-only [code-provenance snapshot API](code-provenance-control.md)
-is separate from public/session authorization and never grants capsule permission.
-
 Each gateway listens on a local control socket. It is how a client on the same machine finds the
 gateway that serves its profile and gets a WebSocket ticket, without spawning Python. Three verbs
 are public: `identify` (read-only), `resolve-profile` and the public form of `session-ticket`.
 Every other verb, the `session-ticket` parameters `subject` and `scope`, and purposes other than
-`interactive` and `prompt-receipt` are internal to Hermes (Desktop, the dashboard, the updater) and may change.
+`interactive` are internal to Hermes (Desktop, the dashboard, the updater) and may change.
 Starting or recovering a gateway stays `hermes gateway attach --start` / `--recover`
 ([below](#hermes-gateway-attach)).
 
@@ -520,22 +523,6 @@ and `runtime_protocol: 1`; its `ticket` expires after `expires_in_seconds` (30).
 with no `Origin` header, and check that the server selected `ws_protocol`. Mint a new ticket for
 every connection and reconnect.
 
-For a client that only polls `prompt.receipt`, request `"purpose": "prompt-receipt"`
-instead. This profile-bound ticket carries only `session:receipt`, never
-`session:control` or `session:operator`, and the socket refuses every other RPC.
-The receipt must belong to the caller's admission principal and, for a local
-session, its local owner (including the existing legacy same-owner mappings).
-Receipt reads may include the saved terminal result. They cannot submit, cancel,
-steer, resume, or inspect other session state. A receipt-only ticket cannot use
-host scope. Like an interactive ticket, it does not bypass draining admission;
-machine pollers should send `"restart_wait": "refuse"`.
-
-An older gateway rejects this purpose: do not silently retry with `interactive`
-when least privilege is required. Interactive tickets intentionally retain the
-Desktop/TUI owner's full controls and cross-session operator access. This is
-capability attenuation for a ticket holder, not isolation against the same OS
-user who can request a separate interactive ticket from the private socket.
-
 | Case | `error` |
 |---|---|
 | `resolve-profile`: bad envelope | `PermissionError: invalid resolve envelope` |
@@ -556,8 +543,11 @@ canonicalized like Python's `Path.resolve`:
 
 - **POSIX (Linux, macOS):** the candidate must be a directory you own that others cannot write
   (a group-writable home needs the group-privacy check Python does: use the CLI). Use
-  `<candidate>/gateway.sock` when it exists; it must be a socket you own with no group or other
-  access. Otherwise read `<candidate>/gateway.sock.path` (opened without following links: a
+  `<candidate>/gateway.sock` when it exists and is a socket you own with no group or other access.
+  An owned socket that still has group or other access (a shared mount such as a Docker Desktop
+  bind mount that ignores chmod and cannot remove the node) is replaced by the pointer: when the
+  pointer below passes every check, use its target; otherwise refuse with the direct socket's
+  permission error. Without a direct socket, read `<candidate>/gateway.sock.path` (opened without following links: a
   regular file you own, mode 0600, at most 4096 bytes). Its target must be absolute and end in
   `hermes-gw-<sha256 of the canonical home, 16 hex>/control.sock`, inside a 0700 directory you own,
   and be a 0600 socket you own. Do not compare the target's temp root with your own `TMPDIR`: a
@@ -593,17 +583,6 @@ changed (the only calls that reach outside are resolving the home's path and an 
 same-user lock left at mode 0644 by an older Hermes is narrowed to 0600, as
 `hermes gateway attach` does. None of this protects against code already running as your user,
 or root.
-
-**Home check and its cache.** Before it mints a ticket on POSIX, `_posix_peer_subject` requires
-the gateway's home to be a real directory owned by its uid with a safe mode and no symlinked path
-component. The home itself is `lstat`ed on every connection, so the home turning into a symlink
-or changing owner or mode is refused at once. The "no symlinked component" verdict (a `realpath`,
-one `lstat` per ancestor) is reused for `_HOME_REALPATH_TTL_SECS` (30 s), and only a pass is
-reused: **an ancestor of the home swapped for a symlink is still admitted for up to 30 s**, until
-the cached pass expires. A refusal is never cached, so a repaired home is admitted on the next
-connection. The cache exists because a per-connection `realpath` on the event loop held
-session-ticket bootstraps for 25-45 s under filesystem pressure; changing the TTL or caching
-refusals changes this window.
 
 The contract is pinned by `apps/shared/src/node/control-socket.vectors.json`: request and reply
 pairs a client in any language can replay, run against the gateway by
@@ -653,6 +632,23 @@ owner's `instance_id`, and expires after 30 seconds. `attach` prints it to stdou
 process only; it never logs it. Run `attach` again for each new connection and each reconnect.
 A client that speaks the control socket itself gets the same verdict and ticket without the spawn:
 see [Local control socket](#local-control-socket-public-client-contract).
+A client that reaches the host over SSH also needs HTTP tickets, and a WebSocket ticket that is
+not bound to one profile (`hermes gateway tickets`): see
+[Gateway over SSH: client contract](./gateway-ssh-clients.md).
+
+Every `attach` reply from a parsed invocation, success or refusal, also carries
+`"start_context": {"windows_service_session": <bool>}`. It is `true` when the caller runs elevated
+in Windows session 0, which is what an administrator's OpenSSH login gets, and `false` everywhere
+else, including off Windows. A gateway such a login spawns itself inherits both, so the user's own
+desktop apps are refused with `gateway_other_session` until it exits. A registered Scheduled Task is
+the exception: `--start` runs it, and it starts the gateway in the signed-in user's session at normal
+integrity. `attach --start` still starts the gateway and exits as before, and prints a one-line
+warning on stderr first. A remote client that
+sees `true` should run `attach` without `--start` (a gateway the user's own session started
+serves both), and when none is running ask the user to start Hermes from a normal
+(non-administrator) window on that machine's desktop. Do not suggest `hermes gateway install`
+there: approved through the administrator prompt it can start the gateway elevated, which normal
+windows are refused by as well (`gateway_elevated`).
 
 With no owner to attach, the JSON adds `message` and has no `url` or `ticket`. `message` is
 the verdict Ink shows: `gateway <state>: <reason_code>` (`not ready` when there is no code),
@@ -794,16 +790,12 @@ plugins/platforms/                  # plugin-packaged adapters (one dir each)
 ├── mattermost/adapter.py   # Mattermost WebSocket API
 ├── email/adapter.py        # Email via IMAP/SMTP
 ├── sms/adapter.py          # SMS via Twilio
-├── dingtalk/adapter.py     # DingTalk WebSocket
 ├── feishu/adapter.py       # Feishu/Lark WebSocket or webhook
-├── wecom/adapter.py        # WeCom (WeChat Work) callback
 ├── line/adapter.py         # LINE Messaging API
 ├── teams/adapter.py        # Microsoft Teams
 ├── signal/adapter.py       # Signal via signal-cli HTTP daemon (SSE + JSON-RPC)
 ├── irc/adapter.py          # IRC (canonical scoped-lock example)
 ├── bluebubbles/adapter.py  # Apple iMessage via BlueBubbles macOS server
-├── weixin/adapter.py       # Weixin (personal WeChat) via iLink Bot API
-├── qqbot/                  # QQ Bot (Tencent QQ) via Official API v2
 └── …                       # google_chat, ntfy, photon, raft, simplex, …
 
 gateway/platforms/                  # core base + HTTP ingress adapters
@@ -942,14 +934,6 @@ every producer identity, a "N background process results" header), cancelling th
 the same transaction. Only the tail folds, so a prompt queued after a completion keeps its place
 between them; a waiting row claimed first leaves the new completion to queue alone.
 
-Kanban wakes (producer `kanban-wake`) fold the same way (`gateway/kanban_wake_fold.py`). Each wake
-carries its card (`kanban_cards`: task id, board, kinds, text), so a later wake rebuilds the batch
-from cards instead of concatenating text. Several events for one card collapse to the latest. A card
-whose premise no longer holds when the batch is built (an unclaimed wait that has since been claimed
-or completed, a block that has since been resolved) is relabelled with its live board status. Every
-card keeps its `[kanban] Task <id> <kind>.` line, which the follow-through and ask-gate plugins
-match. A wake never folds into a completion or a prompt, nor a completion into a wake.
-
 Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
 reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
 or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored
@@ -972,7 +956,7 @@ DM the bot can run it. Operators of shared gateways must set it.
 
 The handler returns its ack at once and drains `anon_auth.run_sign_in` on a **private single-worker
 executor** (`_login_executor`), never the shared 10-thread gateway pool — the token poll can last
-the code's full expiry, and a live worker in the shared pool makes shutdown skip the SessionDB
+the code's full expiry, and a live worker in the shared pool makes shutdown skip the session store's
 close/checkpoint. One attempt per process, stamped with the identity that started it: the same
 identity's second `/login` cancels the first (the loser ends with the cancelled copy pushed into its
 own chat); a different identity is refused. `task.cancel()` cannot interrupt a blocking poll inside
@@ -999,7 +983,7 @@ With `gateway.multiplex_profiles: true` one process serves the default profile p
 | Shutdown | `gateway/run_shutdown.py::_finalize_session` |
 | Post-turn media delivery | `gateway/platforms/base.py::_media_delivery_scope` |
 | Cron tick | `cron/scheduler_provider.py::_profile_cron_scope(home)` (one ticker, profiles in sequence) |
-| Child processes (`hermes -p X` workers, relay turns, browser drivers) | `tools/environments/local.py::served_profile_child_env` |
+| Child processes (`hermes -p X` workers, relay turns, browser drivers) | `terminal_backends/local.py::served_profile_child_env` |
 | Background threads | `agent/memory_provider.py::spawn_context_thread` |
 
 Secret reads fail closed (`agent.secret_scope.get_secret` raises `UnscopedSecretError`) only after `set_multiplex_active(True)`, which the gateway, cron, `gateway migrate` and the Desktop/dashboard `serve` backend set. Adapter YAML never reaches `os.environ` under multiplex: `gateway/platforms/_shared.py::apply_yaml_bridge` seeds `PlatformConfig.extra` and skips the environ write under a secondary's scope; gates read through `platform_gate_env`. Shared-ingress platforms (WhatsApp bridge, Relay) run on the default profile only; a secondary that enables one is logged once and stamped into runtime status (`run_adapters.py::_note_unserved_secondary_platform`). Per-profile isolation as the user sees it: [Multi-profile gateways § What is isolated per profile](../user-guide/multi-profile-gateways.md#what-is-isolated-per-profile).

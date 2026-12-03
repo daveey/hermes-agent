@@ -17,10 +17,8 @@ _RUNTIME_KEYS = ("model", "provider", "api_key", "base_url", "api_mode")
 
 def _snapshot_agent_model_runtime(agent) -> dict:
     """Capture the current agent model runtime for a one-turn restore."""
-    from agent.agent_runtime_once import snapshot_runtime
     from agent.route_verdicts import primary_runtime_for_restore
     return {**{k: getattr(agent, k, "") for k in _RUNTIME_KEYS},
-            "runtime": snapshot_runtime(agent),
             "reasoning_config": copy.deepcopy(getattr(agent, "reasoning_config", None)),
             "primary_runtime": primary_runtime_for_restore(agent)}
 
@@ -28,10 +26,6 @@ def _snapshot_agent_model_runtime(agent) -> dict:
 def _restore_agent_model_runtime(agent, snapshot: dict | None) -> None:
     """Restore an agent model runtime captured before a one-turn override."""
     if not snapshot or agent is None:
-        return
-    if "runtime" in snapshot:
-        from agent.agent_runtime_once import restore_runtime
-        restore_runtime(agent, snapshot["runtime"])
         return
     # `/model X --reasoning high --once`: the effort leaves with the model. Set before the
     # runtime restore paths below (primary_runtime may predate a session /reasoning change).
@@ -262,27 +256,14 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
     claim is held for the whole commit (the marker writes the chat's transcript), so the idle reaper cannot
     release the lease between the ownership check and the marker."""
     with _transcript_claim(session):
-        previous_once = getattr(agent, '_one_turn_runtime', None)
-        if snapshot is not None:
-            if hasattr(agent, '_ensure_db_session'):
-                agent._ensure_db_session()
-            agent._one_turn_runtime = snapshot['runtime']
-        else:
-            agent.__dict__.pop('_one_turn_runtime', None)
         try:
             agent.switch_model(
                 new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
                 base_url=result.base_url, api_mode=result.api_mode,
                 capabilities=getattr(result, "runtime_capabilities", None))
         except Exception as exc:
-            if previous_once is None:
-                agent.__dict__.pop('_one_turn_runtime', None)
-            else:
-                agent._one_turn_runtime = previous_once
-            from agent.agent_runtime_switch import TurnAdmittedDuringSwitch
-            if isinstance(exc, TurnAdmittedDuringSwitch):
-                raise  # nothing changed; _apply_model_switch queues the pick for the next turn start
-            # The in-place swap rolled back; restore its temporary ownership too.
+            # The in-place swap rolled the agent back and re-raised. Abort the whole commit (worker
+            # restart, persist, marker, override, config write) or the session pins a broken model.
             # Abort the commit: do NOT restart the slash worker, persist runtime, append the switch marker, set
             # a session model_override, or persist to config — all of which would otherwise leave the session
             # pinned to a broken model and kill the conversation on the next turn (#50163). A failed switch is a
@@ -292,8 +273,7 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
                              f"staying on {getattr(agent, 'model', current_model)}.") from exc
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
-        if snapshot is None:
-            _persist_live_session_system_prompt(session)
+        _persist_live_session_system_prompt(session)
         _append_model_switch_marker(session, model=result.new_model, provider=result.target_provider)
         _emit_session_info(sid, session)
         if snapshot is not None:
@@ -302,15 +282,26 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
             session.pop("one_turn_model_restore", None)
 
 
-LARGE_MODEL_NOTICE_KEY = "model.large_notice"
-
-
-def _preflight_model_switch(
-        model_input: str, explicit_provider: Any, persist_global: bool, agent: Any,
-        current_provider: Any, current_model: Any, current_base_url: Any, current_api_key: Any,
-        *, raw_input: str) -> tuple:
-    """Resolve the switch plan without committing it: ``(result, guard_result, cfg, custom_provs)``."""
-    from hermes_cli.model_switch import switch_model
+def _apply_model_switch(
+    sid: str, session: dict, raw_input: str, *, confirm_expensive_model: bool = False,
+    pin_session_override: bool = True, parsed_flags: Any | None = None,
+    persist_override: bool | None = None, count_switch: bool = True) -> dict:
+    """``count_switch=False``: an internal swap (config adoption, MoA one-shot and its restore), not a
+    user's /model pick, so it stays out of the shared-metrics switch count."""
+    from hermes_cli.model_switch import parse_model_switch_args, switch_model
+    if parsed_flags is None:
+        parsed_flags = parse_model_switch_args(raw_input)
+    if getattr(parsed_flags, "is_reset", False):
+        return _reset_session_model_override(sid, session)
+    model_input, explicit_provider, one_turn, persist_global, reasoning_effort = _switch_request(
+        raw_input, parsed_flags, persist_override)
+    if persist_global:  # refused before switch_model() touches the live session
+        _refuse_managed_model_pick(reasoning_effort)
+    agent = session.get("agent")
+    if one_turn and not agent:
+        raise ValueError("/model --once requires a live session")
+    current_provider, current_model, current_base_url, current_api_key = _current_model_runtime(
+        agent, explicit_provider)
     # User-defined providers let switch_model resolve named custom endpoints
     # (e.g. "ollama-launch") and validate against saved model lists.
     user_provs = custom_provs = cfg = None
@@ -319,34 +310,25 @@ def _preflight_model_switch(
         cfg = load_config()
         user_provs = cfg.get("providers")
         custom_provs = get_compatible_custom_providers(cfg)
-    from agent.model_routing_runtime import temporary_resolution
-    from agent.model_routing import is_class_selector
-    # Preflight validates credentials but must not allocate before confirmation.
-    with temporary_resolution():
-        if is_class_selector(model_input):
-            from hermes_cli.model_switch import ModelSwitchResult
-            from agent.model_routing_runtime import resolve_class_runtime
-            preview = resolve_class_runtime(model_input, explicit_provider or 'auto', session_id='switch-preflight',
-                                            requirements=getattr(agent, '_model_routing_requirements', {}))
-            result = ModelSwitchResult(success=True, new_model=model_input, target_provider='auto',
-                                       is_global=persist_global)
-            from dataclasses import replace
-            guard_result = replace(result, new_model=preview['model'], target_provider=preview['provider'],
-                                   base_url=preview['base_url'], api_key=preview['api_key'], api_mode=preview['api_mode'])
-        else:
-            result = switch_model(
-                raw_input=model_input, current_provider=current_provider, current_model=current_model,
-                current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
-                explicit_provider=explicit_provider, user_providers=user_provs,
-                custom_providers=custom_provs)
-            guard_result = result
-    return result, guard_result, cfg, custom_provs
-
-
-def _commit_recording_composer_profile(
-        sid: str, session: dict, agent: Any, result: Any, current_model: Any, restore_snapshot: Any,
-        records_composer_override: Any) -> None:
-    """Commit the switch to a live ``agent``; a failed commit puts ``composer_override_profile`` back."""
+    result = switch_model(
+        raw_input=model_input, current_provider=current_provider, current_model=current_model,
+        current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
+        explicit_provider=explicit_provider, user_providers=user_provs,
+        custom_providers=custom_provs)
+    if not result.success:
+        raise ValueError(result.error_message or "model switch failed")
+    if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
+        _refuse_managed_model_pick(reasoning_effort, result)
+    restore_snapshot = _snapshot_agent_model_runtime(agent) if (one_turn and agent) else None
+    if agent:
+        _merge_preflight_warning(result, agent, session, cfg, custom_provs)
+    if not confirm_expensive_model:
+        confirm = _expensive_model_confirm(result, current_base_url, current_api_key, agent)
+        if confirm is not None:
+            return confirm
+    records_composer_override = (
+        pin_session_override and isinstance(session, dict) and not one_turn
+        and not persist_global and session.get("follow_profile_config"))
     had_composer_profile = "composer_override_profile" in session
     previous_composer_profile = session.get("composer_override_profile")
     if records_composer_override:
@@ -364,101 +346,13 @@ def _commit_recording_composer_profile(
             else:
                 session.pop("composer_override_profile", None)
         raise
-
-
-def _commit_agentless_switch(session: dict, result, override: dict) -> None:
-    """Commit the explicit pick before publishing overrides or retrying a failed build.
-
-    The allocation belongs to the stored session key, never the UI transport id.
-    Use the same ordered event writer as the canonical model mutation; a missing
-    store must fail closed rather than acknowledge a pick the allocator cannot honour.
-    """
-    from agent.model_routing_switch_intent import record_in_transaction
-    key = session.get("session_key")
-    with session.setdefault("agent_build_lock", threading.Lock()):
-        if key:
-            with _session_db(session) as db:
-                if db is None:
-                    raise ValueError("Cannot persist model switch: session store unavailable")
-                def write(conn):
-                    row = conn.execute('SELECT runtime_generation FROM sessions WHERE id=?', (key,)).fetchone()
-                    record_in_transaction(conn, key, result.new_model, result.target_provider, row[0] if row else 0)
-                db._execute_write(write)
-        # Same lock as retry admission: two picks cannot commit A, commit/publish B,
-        # then publish A and build a tuple that no longer matches the newest intent.
-        session["model_override"] = override
-
-
-def _apply_model_switch(
-    sid: str, session: dict, raw_input: str, *, confirm_expensive_model: bool = False,
-    pin_session_override: bool = True, parsed_flags: Any | None = None,
-    persist_override: bool | None = None, count_switch: bool = True, defer_if_busy: bool = True) -> dict:
-    """``count_switch=False``: an internal swap (config adoption, MoA one-shot and its restore), not a
-    user's /model pick, so it stays out of the shared-metrics switch count."""
-    from hermes_cli.model_switch import parse_model_switch_args
-    if parsed_flags is None:
-        parsed_flags = parse_model_switch_args(raw_input)
-    if getattr(parsed_flags, "is_reset", False):
-        return _reset_session_model_override(sid, session)
-    model_input, explicit_provider, one_turn, persist_global, reasoning_effort = _switch_request(
-        raw_input, parsed_flags, persist_override)
-    if persist_global:  # refused before switch_model() touches the live session
-        _refuse_managed_model_pick(reasoning_effort)
-    agent = session.get("agent")
-    if one_turn and not agent:
-        raise ValueError("/model --once requires a live session")
-    current_provider, current_model, current_base_url, current_api_key = _current_model_runtime(
-        agent, explicit_provider)
-    result, guard_result, cfg, custom_provs = _preflight_model_switch(
-        model_input, explicit_provider, persist_global, agent,
-        current_provider, current_model, current_base_url, current_api_key, raw_input=raw_input)
-    if not result.success:
-        raise ValueError(result.error_message or "model switch failed")
-    if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
-        _refuse_managed_model_pick(reasoning_effort, result)
-    restore_snapshot = None
-    if one_turn and agent:
-        restore_snapshot = session.get('one_turn_model_restore') or _snapshot_agent_model_runtime(agent)
-    if agent:
-        _merge_preflight_warning(guard_result, agent, session, cfg, custom_provs)
-        result.warning_message = guard_result.warning_message
-    if not confirm_expensive_model:
-        confirm = _expensive_model_confirm(guard_result, current_base_url, current_api_key, agent)
-        if confirm is not None:
-            confirm['value'] = result.new_model
-            return confirm
-    records_composer_override = (
-        pin_session_override and isinstance(session, dict) and not one_turn
-        and not persist_global and session.get("follow_profile_config"))
-    from agent.agent_runtime_switch import TurnAdmittedDuringSwitch
-    try:
-        _commit_recording_composer_profile(
-            sid, session, agent, result, current_model, restore_snapshot, records_composer_override)
-    except TurnAdmittedDuringSwitch as exc:
-        if not defer_if_busy:
-            # The caller owns a turn-scoped restore lifecycle, which cannot follow a queued pick
-            # into another turn. Refuse without changing either the live runtime or the queue.
-            raise
-        # The caller's unlocked running check lost to a turn admission: nothing was published and no
-        # session state changed, so queue the pick for the next turn start like a busy-time pick.
-        stashed = _stash_pending_model_switch(
-            None, "model", raw_input, session, confirm_expensive_model, parsed_flags,
-            pin_session_override=pin_session_override, persist_override=persist_override, count_switch=count_switch)
-        if not stashed.get('result', {}).get('deferred'):
-            raise ValueError(f"{exc}; pick {result.new_model} again once the turn ends.") from exc
-        return {"value": result.new_model, "warning": "", "confirm_required": False, "deferred": True,
-                "scope": "once" if one_turn else ("global" if persist_global else "session")}
     # PER-SESSION override so a rebuild of THIS session (/new, resume) re-derives the model.
     # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
     # every same-profile session in one process, so os.environ would leak the switch to all.
     if pin_session_override and isinstance(session, dict) and not one_turn:
-        override = {
+        session["model_override"] = {
             "model": result.new_model, "provider": result.target_provider,
             "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
-        if agent is None:
-            _commit_agentless_switch(session, result, override)
-        else:
-            session["model_override"] = override
     if persist_global:
         from hermes_cli.model_switch import persist_model_selection
         persist_model_selection(result)
@@ -471,12 +365,6 @@ def _apply_model_switch(
             from_provider=_switch_away_provider(agent, explicit_provider, current_provider),
             to_provider=result.target_provider, surface=_session_source(session), from_model=current_model,
             session_id=getattr(agent, "session_id", None))
-    if (notice := getattr(result, "usage_notice", "")) and sid:
-        # Window plans, Large model: a warning, never a confirm. The existing notice event, so desktop
-        # (toast) and TUI (status line) show it for every switch path, live or applied at turn start.
-        _emit("notification.show", sid, {
-            "text": f"⚠ {notice}", "level": "warn", "kind": "ttl", "ttl_ms": 8000,
-            "key": LARGE_MODEL_NOTICE_KEY, "id": LARGE_MODEL_NOTICE_KEY})
     return {
         "value": result.new_model, "warning": result.warning_message or "",
         "confirm_required": False,
@@ -501,12 +389,10 @@ def _reset_session_model_override(sid: str, session: dict) -> dict:
         agent = session.get("agent")
         if model and agent is not None and (
                 model != getattr(agent, "model", "") or (provider and provider != getattr(agent, "provider", ""))):
-            switched = _apply_model_switch(
+            _apply_model_switch(
                 sid, session, f"{model} --provider {provider}" if provider else model,
                 confirm_expensive_model=True, pin_session_override=False, persist_override=False,
                 count_switch=False)
-            if switched.get('deferred'):
-                return switched
         _persist_live_session_runtime(session)
     _emit_session_info(sid, session)
     shown = model or getattr(agent, "model", "") or t("gateway.shared.unknown_value")
@@ -549,11 +435,12 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
     try:
         title = str(getattr(agent, "_session_title_hint", "") or "").strip()
         if not title:
-            db, key = getattr(agent, "_session_db", None), session.get("session_key") or ""
-            title = str((db.get_session_title(key) if (db and key) else None) or "").strip()
+            key = session.get("session_key") or ""
+            with _persistence_for(getattr(agent, "_session_db", None)) as persistence:
+                title = str(persistence.sessions.get_title(key) or "").strip() if persistence is not None and key else ""
         if title != "Bot Chat":
             return
-        from tools.bot_mode_probe import capability_fingerprint
+        from bots.roster_probe import capability_fingerprint
         current = capability_fingerprint(session.get("profile_home") or None)
         if current == "unavailable":
             return
@@ -585,9 +472,6 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     target = _config_model_target()
     if not target[0]:
         return
-    from agent.model_routing import is_class_selector
-    if is_class_selector(target[0]):
-        return  # Class defaults apply to new sessions, never rebalance existing conversations.
     seen = session.get("config_model_seen")
     if target == seen:
         return
@@ -623,11 +507,8 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     except Exception as e:
         logger.warning("Configured model %s could not be adopted for session %s: %s", model, sid, e)
         from gateway.warning_notifications import render_notification
-        from tui_gateway.credential_failure import exception_failure_fields
-        with _session_profile_runtime_scope(session):
-            failure = exception_failure_fields(e, provider)
         render_notification(
-            lambda: _emit("error", sid, {"message": f"Could not switch to configured model {model}: {e}", **failure}),
+            lambda: _emit("error", sid, {"message": f"Could not switch to configured model {model}: {e}"}),
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
 
 

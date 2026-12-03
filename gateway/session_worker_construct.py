@@ -85,6 +85,10 @@ class _PrefillPublication:
         """This attempt's snapshot, read by its commit before the transaction (off the owner loop)."""
         self.box = (_read_prefill(self.authority, self.policy),)
 
+    def hold(self):
+        """Hold this attempt's snapshot before its write, unless the session already has one."""
+        _held_prefill(self.authority).setdefault(self.session_id, self.box)
+
     def publish(self):
         _held_prefill(self.authority)[self.session_id] = self.box
 
@@ -148,82 +152,26 @@ def _dict_list(value):
     return value is None or (isinstance(value, list) and all(isinstance(e, dict) for e in value))
 
 
-def _deferred_class_runtime(frozen, model, provider, key, launch_url):
-    """[daveey] A ``class:`` route is not resolved here: allocation is sticky per session, and only ``AIAgent``
-    (``prepare_agent_route``) holds the session id, so resolving now failed every turn with "Class routing
-    requires a durable session/job identity". Same deferral as the messaging path
-    (``gateway.run_class_routing.class_session_runtime``). A launch key or URL is not deferred: the resolver
-    refuses explicit credentials for a class selector, and that refusal stays."""
-    from agent.model_routing import is_class_selector
-    target = model or (frozen.get('model') or {}).get('default')
-    if key or launch_url or not is_class_selector(target):
-        return None
-    # A class selector never runs on a concrete provider: a frozen ``model.provider`` (a policy frozen
-    # before class launches froze ``auto``, or a profile route under a ``class:`` model override) would
-    # reach AIAgent and fail with "Class selectors require provider auto".
-    del provider
-    return {'provider': 'auto', 'requested_provider': 'auto', 'model': target, 'class_deferred': True,
-            'api_key': None, 'base_url': None, 'api_mode': None}
-
-
-def route_runtime(policy, frozen, model, key, *, fallback=True):
+def route_runtime(policy, frozen, model, key, *, fallback=True, defer_classes=True):
     """``(runtime, fallback_entry)`` for a launch-policy route: the session's FROZEN config and launch
     credential, walking its own fallback chain on an AuthError unless ``fallback=False`` (a session
     control asking which route the session itself runs). The one resolver an in-process turn
-    (``_resolve_policy_agent_runtime``) and a managed worker (``worker_route``) share.
-
-    This is a pre-build lookup: a managed route resolved here has no session identity yet (the resolver
-    mints a random one), so it must not record a standing allocation. The agent's own
-    ``prepare_agent_route`` allocates under the real session id."""
-    from agent.model_routing_runtime import temporary_resolution
-    from agent.model_routing_unavailable import SubscriptionQuotaUnavailable
-    with temporary_resolution():
-        try:
-            return _route_runtime(policy, frozen, model, key, fallback=fallback)
-        except SubscriptionQuotaUnavailable as wall:
-            # [daveey] A router-picked pin walled for hours is rerouted within its class by the agent
-            # build (``resolve_managed_runtime``); this lookup has no standing allocation to do it, so
-            # it defers to the build instead of refusing the turn. David's own pins still refuse here.
-            # A Desktop chat freezes its provider's OWN endpoint into the creation request: that URL
-            # overrides nothing, so only a launch key or a foreign endpoint keeps the refusal here.
-            from agent.model_routing_managed import overrides_endpoint
-            from agent.model_routing_walls import gateway_deferral, log_not_deferred
-            provider = (frozen.get('model') or {}).get('provider')
-            if key or overrides_endpoint(provider, json.loads(policy.request_json).get('base_url'), frozen):
-                log_not_deferred(wall, 'key' if key else 'endpoint')
-                raise
-            deferred = gateway_deferral(wall, model or (frozen.get('model') or {}).get('default'), provider, None)
-            if deferred is None:
-                raise
-            return deferred, None
-
-
-def _route_runtime(policy, frozen, model, key, *, fallback=True):
+    (``_resolve_policy_agent_runtime``) and a managed worker (``worker_route``) share."""
     from hermes_cli.runtime_provider import (
         frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
     provider = (frozen.get('model') or {}).get('provider')
+    from agent.class_routing.gateway import deferred
+    if defer_classes and (pending := deferred(model, provider, frozen)) is not None:
+        return pending, None
     launch_url = json.loads(policy.request_json).get('base_url')
-    deferred = _deferred_class_runtime(frozen, model, provider, key, launch_url)
-    if deferred is not None:
-        return deferred, None
     if launch_url:
         # The creation request is immutable identity, not the current selection: once a canonical
         # model mutation moved the route off the launch endpoint, the policy's selection wins.
         from hermes_cli.route_identity import normalize_route_base_url
         if normalize_route_base_url(launch_url) != normalize_route_base_url((frozen.get('model') or {}).get('base_url')):
             launch_url = None
-    from agent.model_routing import ModelRoutingError, is_class_selector
-    if is_class_selector(model):
-        # [daveey] A class route is the agent's own sticky allocation: AIAgent's prepare_agent_route
-        # resolves it under the session id, as the CLI's ``-m class:<level> --provider auto`` does.
-        # Resolving it here would allocate with no session id, and the concrete credentials it returns
-        # would reach the agent as explicit overrides, which class routing refuses unless managed.
-        if key or launch_url:
-            raise ModelRoutingError('Class selectors cannot use explicit credentials or endpoint overrides')
-        return {'provider': 'auto', 'requested_provider': 'auto', 'api_key': None, 'base_url': None,
-                'api_mode': None}, None
     # Every rung reads the session's FROZEN config, never live config.yaml: a later
     # ``model.base_url`` edit must not carry this route's frozen credential to the new host
     # (R2-M2). The auth-store pool is not config, so refresh/rotation still applies.
@@ -264,7 +212,7 @@ def worker_route(policy, construct):
     frozen, model = policy.effective()
     if 'fallback_model' in construct:
         frozen = {**frozen, 'fallback_providers': construct['fallback_model'] or [], 'fallback_model': None}
-    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'])
+    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'], defer_classes=False)
     if fallback_entry is not None:
         return {}
     api_mode = runtime.get('api_mode')
@@ -275,15 +223,8 @@ def worker_route(policy, construct):
     if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
-    result = {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-              'api_mode': api_mode}
-    # Preserve the resolver's rotation authority, not just its first bearer. Managed
-    # Kanban turns otherwise retry the same account forever while in-process turns rotate.
-    # A bound launch key remains authoritative even if an OAuth resolver also
-    # returns its profile pool. Deferred class routes supply no pool.
-    if not construct['api_key'] and runtime.get('credential_pool') is not None:
-        result['credential_pool'] = runtime['credential_pool']
-    return result
+    return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
+            'api_mode': api_mode}
 
 
 def checkpoint_agent_kwargs(config):

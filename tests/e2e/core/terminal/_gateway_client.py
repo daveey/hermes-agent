@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterable
 from websockets.sync.client import connect as ws_connect
 
 from tests.fakes.fake_llm_provider import FakeLLMServer, write_hermes_home
+from tests.fixtures.child_env import hermes_child_env
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 READY_RE = re.compile(r"HERMES_BACKEND_READY port=(\d+)")
@@ -71,7 +72,7 @@ def _operator_home() -> str:
 
 def _minimal_env(home: Path, hermes_home: Path, token: str, extra: dict[str, str] | None) -> dict[str, str]:
     """A clean child env: nothing Hermes-, provider- or credential-shaped leaks in from the test runner."""
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TERM", "SYSTEMROOT") if k in os.environ}
+    env = hermes_child_env(("PATH", "LANG", "LC_ALL", "TERM", "SYSTEMROOT"))
     tmpdir = home.parent / "tmp"
     tmpdir.mkdir(parents=True, exist_ok=True)
     env.update(
@@ -130,23 +131,7 @@ class Backend:
         except BaseException:
             self.stop()
             raise
-        self._await_services()
         return self
-
-    def _await_services(self) -> None:
-        """The listener line precedes service readiness; /api/status crosses the warmup fence."""
-        import httpx
-
-        from tests.e2e.core._service_readiness import service_response
-
-        try:
-            with httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=60, trust_env=False,
-                              headers={"X-Hermes-Session-Token": self.token}) as client:
-                response = service_response(client, "/api/status")
-            assert response.status_code == 200, f"serve service readiness: {response.status_code} {response.text}"
-        except BaseException:
-            self.stop()
-            raise
 
     @property
     def ws_url(self) -> str:

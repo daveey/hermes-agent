@@ -115,16 +115,6 @@ export interface ComposerAtCompletionItem {
  *  lookups belong behind the source's own cache. */
 export interface ComposerAtCompletionSource {
   provide: (query: string) => ComposerAtCompletionItem[]
-  /** Optional: call `onChange` when rows `provide` would return have changed
-   *  (e.g. a background fetch behind the source's cache landed). An open
-   *  popover re-asks for its current query; without this it keeps what it
-   *  got on the last keystroke. Returns an unsubscribe function. */
-  subscribe?: (onChange: () => void) => () => void
-  /** Set when `provide` matches multi-word names (session titles): while any
-   *  of its rows match, the `@` popover stays open across a space, so
-   *  `@baby bear` keeps narrowing instead of closing at `@baby`. The query
-   *  then carries spaces. Sources without it never see one. */
-  multiWord?: boolean
 }
 
 export interface ComposerAttachmentContext {

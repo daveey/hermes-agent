@@ -10,12 +10,10 @@ recovery action and auto-clears when the failure mode resolves.
 
 from __future__ import annotations
 
-from types import MappingProxyType
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Optional
 import json
 import time
-from hermes_cli.kanban_diagnostic_history import EventHistory
 
 
 # Least → most urgent; sorted outputs put critical first.
@@ -73,31 +71,13 @@ def _task_field(task, name, default=None):
     if task is None:
         return default
     try:
-        # Immutable history mappings and ordinary dictionaries already have O(1)
-        # membership; Row.keys() allocates and linearly scans all task columns.
-        if isinstance(task, (dict, MappingProxyType)):
-            if name in task:
-                return task[name]
-        elif hasattr(task, "keys") and name in task.keys():
+        if hasattr(task, "keys") and name in task.keys():
             return task[name]
     except Exception:
         pass
     if isinstance(task, dict):
         return task.get(name, default)
     return getattr(task, name, default)
-
-
-def _human_request(task) -> dict | None:
-    """Read canonical current evidence, never resurrect an ask from older events."""
-    from hermes_cli.kanban_human_request import validate_human_request
-
-    value = _task_field(task, "human_request")
-    try:
-        if isinstance(value, str):
-            value = json.loads(value)
-        return validate_human_request(value, kind=_task_field(task, "block_kind"))
-    except (ValueError, TypeError):
-        return None
 
 
 def _parse_payload(ev) -> dict:
@@ -127,18 +107,14 @@ def _first_field(task, primary: str, legacy: str, default=None):
     return v if v is not None else _task_field(task, legacy, default)
 
 
-def _latest_event_ts(events: Iterable[Any], kinds: set[str] | frozenset[str]) -> int:
+def _latest_event_ts(events: Iterable[Any], kinds: set[str]) -> int:
     """Max ``created_at`` over events whose kind is in ``kinds`` (0 if none)."""
-    if isinstance(events, EventHistory):
-        return events.latest_ts(kinds)
     return max([0, *(_event_ts(ev) for ev in events if _event_kind(ev) in kinds)])
 
 
 def _latest_gave_up_is_terminal_provider(events: Iterable[Any]) -> bool:
     """True when the most recent breaker trip was a terminal provider error (credential
     revoked, model gone) and nothing has resumed the task since."""
-    if isinstance(events, EventHistory):
-        return events.terminal_provider
     for ev in reversed(list(events)):
         kind = _event_kind(ev)
         if kind == "gave_up":
@@ -167,11 +143,6 @@ def _error_snippet(last_err) -> str:
 def _active_hallucination_events(events: Iterable[Any], kind: str) -> list[Any]:
     """Events of ``kind`` with no ``completed``/``edited`` event strictly after
     them. Requires id-sorted (arrival-order) input, which the DB provides."""
-    if isinstance(events, EventHistory):
-        if kind == "completion_blocked_hallucination":
-            return list(events.active_cards)
-        if kind == "suspected_hallucinated_references":
-            return list(events.active_refs)
     active: list[Any] = []
     for ev in events:
         k = _event_kind(ev)
@@ -218,7 +189,7 @@ def _runs_newest_first(runs) -> list[Any]:
 # Each rule: (task, events, runs, now_ts, config) -> list[Diagnostic].
 # ``events``/``runs`` are kanban_db rows/dataclasses or same-shaped dicts.
 
-RuleFn = Callable[[Any, list[Any] | tuple, list[Any], int, dict], list[Diagnostic]]
+RuleFn = Callable[[Any, list[Any], list[Any], int, dict], list[Diagnostic]]
 
 
 def _aux_slot_explicit(slot: Any) -> bool:
@@ -376,22 +347,15 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
     hits = _active_hallucination_events(events, "suspected_hallucinated_references")
     if not hits:
         return []
-    # Re-resolve at read time: ids that were unknown when the summary landed may be real cards on another
-    # gateway (hub replica), so old false warnings clear. Unknown/stale replica = don't flag.
-    from hermes_cli.kanban_db import unresolved_after_replica
-    phantom = unresolved_after_replica(_unique_payload_ids(hits, "phantom_refs"))
-    if not phantom:
-        return []
     return [Diagnostic(
         kind="prose_phantom_refs", severity="warning",
         title="Completion summary references unknown task ids",
-        detail="The completion summary mentions task ids that don't resolve on this board or in the hub replica "
-               "of other gateways. "
+        detail="The completion summary mentions task ids that don't resolve in this board's database. "
                "The completion itself succeeded, but downstream consumers parsing the summary may be "
                "pointed at cards that never existed.",
         actions=_generic_recovery_actions(task, running=_is_running(task)),
         first_seen_at=_event_ts(hits[0]), last_seen_at=_event_ts(hits[-1]), count=len(hits),
-        data={"phantom_refs": phantom},
+        data={"phantom_refs": _unique_payload_ids(hits, "phantom_refs")},
     )]
 
 
@@ -400,8 +364,7 @@ def _failure_threshold(cfg: dict) -> Any:
     return cfg.get("failure_threshold", cfg.get("spawn_failure_threshold", 3))
 
 
-_OUTCOME_LABELS = {"spawn_failed": "spawn", "timed_out": "timeout", "crashed": "crash",
-                   "oom_killed": "OOM kill", "signaled": "signal kill"}
+_OUTCOME_LABELS = {"spawn_failed": "spawn", "timed_out": "timeout", "crashed": "crash"}
 
 
 def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -430,7 +393,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     # Most recent failure outcome makes the title/action specific.
     most_recent_outcome = next(
         (oc for oc in (_task_field(r, "outcome") for r in _runs_newest_first(runs))
-         if oc in _OUTCOME_LABELS),
+         if oc in {"spawn_failed", "timed_out", "crashed"}),
         None,
     )
 
@@ -440,7 +403,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         doctor, auth = f"hermes -p {assignee} doctor", f"hermes -p {assignee} auth"
         actions.append(_cli_hint(f"Verify profile: {doctor}", doctor, suggested=True))
         actions.append(_cli_hint(f"Fix profile auth: {auth}", auth))
-    elif most_recent_outcome in {"timed_out", "crashed", "oom_killed", "signaled"}:
+    elif most_recent_outcome in {"timed_out", "crashed"}:
         # Worker got off the ground but died: logs diagnose, reclaim/reassign recover.
         task_id = _task_field(task, "id")
         if task_id:
@@ -508,7 +471,7 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     last_err = None
     for r in _runs_newest_first(runs):
         outcome = _task_field(r, "outcome")
-        if outcome in {"crashed", "oom_killed", "signaled"}:
+        if outcome == "crashed":
             consecutive += 1
             if last_err is None:
                 last_err = _task_field(r, "error")
@@ -527,13 +490,13 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     if err_snippet:
         title = f"Agent crashed {consecutive}x: {err_snippet.splitlines()[0][:160]}"
         detail = (
-            f"The last {consecutive} runs crashed or were killed. "
+            f"The last {consecutive} runs ended with outcome=crashed. "
             f"Full last error:\n\n{err_snippet}"
         )
     else:
         title = f"Agent crashed {consecutive}x (no error recorded)"
         detail = (
-            f"The last {consecutive} runs crashed or were killed but "
+            f"The last {consecutive} runs ended with outcome=crashed but "
             f"no error text was captured. Check the worker log for more."
         )
     return [Diagnostic(
@@ -550,8 +513,7 @@ def _rule_review_dependency_deadlock(task, events, runs, now, cfg) -> list[Diagn
     for it to be terminal. Graph-aware; deliberately mutates nothing."""
     if _task_field(task, "status") != "blocked":
         return []
-    latest_block = (events.last_block if isinstance(events, EventHistory) else
-                    next((ev for ev in reversed(list(events)) if _event_kind(ev) == "blocked"), None))
+    latest_block = next((ev for ev in reversed(list(events)) if _event_kind(ev) == "blocked"), None)
     if latest_block is None:
         return []
     reason = str(_parse_payload(latest_block).get("reason") or "").strip()
@@ -649,10 +611,9 @@ def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
         kind="stuck_in_blocked", severity="warning",
         title=f"Task has been blocked for {int(age_hours)}h",
         detail=f"This task transitioned to blocked {int(age_hours)}h ago and has had no comments or "
-               f"unblock attempts since. Owner: {_task_field(task, 'assignee') or 'unassigned'}. "
-               + ("Review the explicit human request and answer it."
-                  if _human_request(task) else "Operational blocker: inspect the cause and record a recovery plan."),
-        actions=[DiagnosticAction(kind="comment", label="Record a response or recovery plan",
+               f"unblock attempts since. Blocked tasks are waiting for human input — check the block "
+               f"reason and either unblock with feedback or answer with a comment.",
+        actions=[DiagnosticAction(kind="comment", label="Add a comment / unblock the task",
                                   suggested=True)],
         first_seen_at=last_blocked_ts, last_seen_at=last_blocked_ts, count=1,
         data={"blocked_at": last_blocked_ts, "age_hours": round(age_hours, 1)},
@@ -680,11 +641,11 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
     seen_unblock_since_last_cycle = False
     initial_blocked_ts = 0
     last_cycle_blocked_ts = 0
-    cycle_inputs = (events.cycle_inputs if isinstance(events, EventHistory)
-                    else ((_event_ts(ev), _event_kind(ev)) for ev in events))
-    for ts, kind in cycle_inputs:
+    for ev in events:
+        ts = _event_ts(ev)
         if ts < cycle_cutoff:
             continue
+        kind = _event_kind(ev)
         if kind == "blocked":
             if initial_blocked_ts == 0:
                 initial_blocked_ts = ts
@@ -718,160 +679,6 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
     )]
 
 
-# Events after which a now-ready, unclaimed task must have (re-)entered ready:
-# the classic ready transitions plus every claim/park/wake on the way back, and a run lost
-# to a gateway restart (booked ``owner_restart_lost``, not ``reclaimed``: without it an 80-min
-# run read as 80 min ready, hermes-hub 2026-11-10). Other run-ending requeues are bounded by
-# the run's ``ended_at`` (``_last_run_end_ts``), never by kinds a pre-claim check may write. [daveey]
-# Compatibility export for diagnostic consumers; the registry lives outside this facade.
-from hermes_cli.kanban_ready_events import READY_WAIT_FLOOR_KINDS as _READY_WAIT_FLOOR_KINDS
-
-
-def _last_run_end_ts(runs: Iterable[Any]) -> int:
-    """Latest ``ended_at`` over ``runs`` (0 if none): a card is never unclaimed-ready while a run is open."""
-    from hermes_cli import kanban_db as kb
-    ends = [kb._to_epoch(_task_field(r, "ended_at", None)) for r in (runs or [])]
-    return int(max([0, *(e for e in ends if e)]))
-
-
-def _last_ready_entry_ts(events: Iterable[Any], runs: Iterable[Any] = ()) -> int:
-    """Latest ready-entry floor; a conditional kind counts only when it named status=ready.
-    The latest run's end bounds it too, whatever event (if any) the requeue left.
-
-    A Board grant returned unused (``kanban_unused_grant``) is a reservation, not execution: its ``claimed``
-    event and its run's end never reset the clock, so a card whose grants keep bouncing keeps its real age
-    (default/t_01a1c6c56a99c3e1, 2026-11-10: ready@1794369068 hid a wait since 1794351914). Actual execution,
-    loss and ready transitions still count. [daveey]"""
-    if isinstance(events, EventHistory):
-        return events.ready_floor(runs)
-    from hermes_cli.kanban_ready_events import READY_ENTRY_CONDITIONAL_KINDS
-    from hermes_cli.kanban_unused_grant import unused_grant_run_ids
-    events, runs = list(events), list(runs)
-    unused = unused_grant_run_ids(runs, events)
-    if unused:
-        events = [ev for ev in events if _task_field(ev, "run_id", None) not in unused]
-        runs = [r for r in runs if _task_field(r, "id", None) not in unused]
-    conditional_ready = [_event_ts(ev) for ev in events
-                         if _event_kind(ev) in READY_ENTRY_CONDITIONAL_KINDS
-                         and _parse_payload(ev).get("status") == "ready"]
-    return max([_latest_event_ts(events, _READY_WAIT_FLOOR_KINDS), *conditional_ready, _last_run_end_ts(runs)])
-
-
-def _guard_clock(events: Iterable[Any], runs: Iterable[Any], cfg,
-                 since: int = 0) -> tuple[Optional[str], Optional[int]]:
-    """``(guard reason, hold-until epoch)`` from the latest ``respawn_guarded`` event of this ready episode
-    (at or after ``since``); the epoch only for a run-end clock hold (owner-restart / rate-limit /
-    infrastructure cooldown), computed like ``kanban_db_dispatch_clock.guard_hold_until`` (quota-episode
-    backoffs are not modelled). Advisory: the live verdict is the dispatcher's."""
-    guarded = [ev for ev in (events or []) if _event_kind(ev) == "respawn_guarded" and _event_ts(ev) >= since]
-    if not guarded:
-        return None, None
-    reason = _parse_payload(max(guarded, key=_event_ts)).get("reason")
-    reason = str(reason) if reason else None
-    end = _last_run_end_ts(runs)
-    if not end or reason not in ("owner_restart_cooldown", "rate_limit_cooldown", "infrastructure_cooldown"):
-        return reason, None
-    from hermes_cli import kanban_db as kb
-    if reason == "owner_restart_cooldown":
-        from hermes_cli.kanban_db_dispatch import OWNER_RESTART_COOLDOWN_SECONDS
-        cooldown = cfg.get("owner_restart_cooldown_seconds") or kb._env_int(
-            "HERMES_KANBAN_OWNER_RESTART_COOLDOWN_SECONDS", OWNER_RESTART_COOLDOWN_SECONDS)
-    else:
-        cooldown = cfg.get("rate_limit_cooldown_seconds") or kb._resolve_rate_limit_cooldown_seconds()
-    return reason, end + int(cooldown)
-
-
-def _foreign_machines(task, cfg) -> list[str]:
-    """``machine:<m>`` runs_on labels naming a machine other than this hub (cfg ``own_machine``)."""
-    raw = _task_field(task, "runs_on")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            raw = [raw]
-    own = str(cfg.get("own_machine", "hub"))
-    return [str(l).split(":", 1)[1] for l in (raw or [])
-            if str(l).startswith("machine:") and str(l).split(":", 1)[1] != own]
-
-
-def _episode_skip(events) -> Mapping:
-    """Payload of the current ready episode's latest ``dispatch_skipped`` (``kanban_dispatch_skip``), or {} when a
-    later episode event (or none) ends it. Same episode bounds as its reader."""
-    if isinstance(events, EventHistory):
-        return events.episode_skip
-    from hermes_cli.kanban_dispatch_skip import EVENT, _episode_kinds
-    bounds = _episode_kinds() | {EVENT}
-    ordered = sorted(events or [], key=lambda ev: (_event_ts(ev), _task_field(ev, "id", 0) or 0), reverse=True)
-    for ev in ordered:
-        if _event_kind(ev) not in bounds:
-            continue
-        return _parse_payload(ev) if _event_kind(ev) == EVENT else {}
-    return {}
-
-
-def _pinned_quota_hold_until(events, now) -> Optional[int]:
-    """Reset time when the current ready episode's latest ``dispatch_skipped`` is a ``pinned_quota_wall``
-    hold still in the future (``kanban_dispatch_skip``); else None."""
-    from hermes_cli.kanban_dispatch_skip import PINNED_QUOTA_WALL
-    payload = _episode_skip(events)
-    until = payload.get("until")
-    if payload.get("reason") == PINNED_QUOTA_WALL and isinstance(until, (int, float)) and until > now:
-        return int(until)
-    return None
-
-
-def _llm_paced_hold(events, now) -> Optional[dict]:
-    """The episode's latest skip when it is an LLM quota-pacing hold (``llm_paced``) whose pool reset, if it named
-    one, is still ahead; else None. A paced pool names no reset: the dispatcher re-reads it every interval."""
-    from hermes_cli.kanban_dispatch_skip import LLM_PACED
-    payload = _episode_skip(events)
-    until = payload.get("until")
-    if payload.get("reason") != LLM_PACED or (isinstance(until, (int, float)) and until <= now):
-        return None
-    return payload
-
-
-def _ready_hold_reason(task, events, cfg, now=None) -> Optional[str]:
-    """Last observed guard or current foreign-machine pin, not a live admission verdict.
-
-    Capacity checks can precede pickup/guard evaluation, leaving old guard history on a
-    replica-only card. A same-second clear must outrank the guard it retired.
-    """
-    if isinstance(events, EventHistory):
-        latest = events.ready_latest
-    else:
-        evs = [ev for ev in (events or []) if _event_kind(ev) != "dispatch_skipped"]  # skip records end no guard
-        latest = max(evs, key=lambda ev: (_event_ts(ev), _task_field(ev, "id", 0) or 0)) if evs else None
-    if latest is not None and _event_kind(latest) == "respawn_guarded":
-        return "respawn_guarded"
-    if _foreign_machines(task, cfg):
-        return "foreign_runs_on"
-    now = time.time() if now is None else now
-    if _pinned_quota_hold_until(events, now):
-        return "pinned_quota_wall"  # a fresh pin held on its live quota wall (kanban-dd62aef001)
-    if _llm_paced_hold(events, now):
-        return "llm_paced"  # the quota-pace governor holds it until its provider pool is back on pace
-    if _episode_skip(events).get("reason") == "start_gate":
-        return "start_gate"  # a plugin start gate (kanban_start_gate) held its last claim; asked again every tick
-    return None
-
-
-def _impossible_runs_on(task, cfg) -> Optional[list[str]]:
-    """The card's runs_on when the Board registry is known and no enrolled machine carries every label (a typo or
-    alias such as ``hermes-hub``), else None. The registry comes from cfg ``registry`` (``{me, machines}``) or, when
-    absent, this process's cached registry read only (never a network fetch from a diagnostic)."""
-    from hermes_cli import kanban_runs_on_capabilities as roc
-    from hermes_cli import kanban_worker_node as wn
-    labels = wn._parse(_task_field(task, "runs_on"))
-    if not labels:
-        return None
-    reg = cfg["registry"] if "registry" in cfg else (wn._REGISTRY.get("value") if wn._REGISTRY.get("at") else None)
-    if not reg:
-        return None
-    me = str(reg.get("me") or "")
-    return labels if roc.impossible(labels, reg.get("machines") or {}, me) else None
-
-
 def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     """Assigned, unclaimed, ``ready`` for >= cfg["stranded_threshold_seconds"]
     (default 30 min). Deliberately age-based and identity-agnostic so it
@@ -887,18 +694,11 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     assignee = _task_field(task, "assignee") or ""
     if not assignee.strip():
         return []
-    # A deliberate hold is reported by _rule_held_in_ready, not as a stranded card.
-    if _ready_hold_reason(task, events, cfg, now):
-        return []
 
     # Most recent event that put the task into ready; with none (old task /
     # truncated events) fall back to created_at — over-flagging an ancient
     # task beats missing a stranded one.
-    # A task that is ready and unclaimed NOW re-entered ready after its last
-    # claim/park, so those events bound the wait from below too. Without them a
-    # card cycling claim -> scheduled -> condition_met -> ready all day read as
-    # "ready 18h with no worker" from its first promotion. [daveey]
-    last_ready_ts = _last_ready_entry_ts(events, runs)
+    last_ready_ts = _latest_event_ts(events, {"created", "promoted", "reclaimed", "unblocked"})
     if last_ready_ts == 0:
         last_ready_ts = int(_task_field(task, "created_at", default=0) or 0)
     if last_ready_ts == 0:
@@ -922,293 +722,17 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
                          payload={"current_assignee": assignee}),
         _cli_hint("Check dispatcher status", "hermes kanban diagnostics"),
     ]
-    detail = (f"This task has been ready for {age_str} but nothing has claimed it. Common causes: "
-              f"assignee {assignee!r} is misspelled, the profile was deleted, or the external worker "
-              f"pool for this lane is down. Confirm the assignee is correct and that a worker is "
-              f"actually polling for it.")
-    title = f"Ready for {age_str} with no worker"
-    impossible = _impossible_runs_on(task, cfg)
-    held: dict = {}
-    if impossible:
-        # [daveey] self-heal agent-7489fcf5cd: a stored label no enrolled machine carries never leases; any
-        # worker may re-route it (kanban_creator_repin.stranded_refusal), so name that instead of a human edit.
-        tid = _task_field(task, "id") or "<task_id>"
-        held = {"held_reason": "impossible_runs_on", "runs_on": impossible}
-        title = f"Ready for {age_str}: runs_on {impossible} matches no enrolled machine"
-        detail = (f"No enrolled Board machine carries every label in runs_on={impossible} (labels_mismatch), so "
-                  f"this card can never be claimed. Any worker can re-route it: kanban_move(task_id='{tid}', "
-                  "runs_on=['machine:<registered-name>' or a real label], reason=...). This is agent work, not "
-                  "an ask for David.")
-        actions.insert(0, _cli_hint("Re-route to a real machine",
-                                    f"hermes kanban move {tid} --runs-on machine:<registered-name>", suggested=True))
     return [Diagnostic(
         kind="stranded_in_ready", severity=severity,
-        title=title,
-        detail=detail,
+        title=f"Ready for {age_str} with no worker",
+        detail=f"This task has been ready for {age_str} but nothing has claimed it. Common causes: "
+               f"assignee {assignee!r} is misspelled, the profile was deleted, or the external worker "
+               f"pool for this lane is down. Confirm the assignee is correct and that a worker is "
+               f"actually polling for it.",
         actions=actions,
         first_seen_at=last_ready_ts, last_seen_at=last_ready_ts, count=1,
         data={"ready_since": last_ready_ts, "age_seconds": int(age_seconds),
-              "assignee": assignee, "threshold_seconds": int(threshold_seconds), **held},
-    )]
-
-
-def _rule_held_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """Unclaimed ``ready`` >= the stranded threshold, but held on purpose (respawn guard, or a
-    ``runs_on`` pin to another machine). Kept apart from ``stranded_in_ready`` so idle sweeps
-    do not nag about cards they cannot unstick. [daveey]"""
-    if _task_field(task, "status") != "ready" or _task_field(task, "claim_lock"):
-        return []
-    if not (_task_field(task, "assignee") or "").strip():
-        return []
-    reason = _ready_hold_reason(task, events, cfg, now)
-    if not reason:
-        return []
-    since = _last_ready_entry_ts(events, runs) or int(_task_field(task, "created_at", 0) or 0)
-    age = now - since
-    if not since or age < float(cfg.get("stranded_threshold_seconds", 30 * 60)):
-        return []
-    guard_reason, hold_until = _guard_clock(events, runs, cfg, since) if reason == "respawn_guarded" else (None, None)
-    if reason == "pinned_quota_wall":
-        hold_until = _pinned_quota_hold_until(events, now)
-    paced = _llm_paced_hold(events, now) if reason == "llm_paced" else None
-    if reason == "start_gate":
-        guard_reason = str(_episode_skip(events).get("detail") or "") or None  # the plugin's word
-    if paced:
-        guard_reason = str(paced.get("detail") or "") or None
-        hold_until = int(paced["until"]) if isinstance(paced.get("until"), (int, float)) else None
-    hold = f"{reason}: {guard_reason}" if guard_reason else reason
-    if hold_until:
-        stamp = time.strftime("%H:%M:%SZ", time.gmtime(hold_until))
-        hold += f", until {stamp}" if hold_until > now else f", expired {stamp}"
-    return [Diagnostic(
-        kind="held_in_ready", severity="warning",
-        title=(f"Ready {int(age / 60)}m, last observed hold ({hold})"
-               if reason in ("respawn_guarded", "llm_paced", "start_gate")
-               else f"Ready {int(age / 60)}m, held ({hold})"),
-        detail=("The last recorded dispatch decision was a guard hold; the current hold is not verified. "
-                "A cleared blocker, capacity limit, or missing pickup can leave this historical event "
-                "unchanged. Check the execution machine's current dispatcher verdict."
-                if reason == "respawn_guarded" else
-                "The LLM quota-pace governor (kanban.llm_pacing) held its claim: the provider's OAuth pool burns "
-                "ahead of its sustainable rate (paced) or every account is past its reserve (held), so the "
-                "dispatcher keeps fewer runs on it. It starts on its own once the pool is back on pace; this "
-                "is the last recorded verdict, not a live one." if reason == "llm_paced" else
-                "Its explicit model pin is quota-walled and no same-class reroute applies; it starts when "
-                "the wall resets." if reason == "pinned_quota_wall" else
-                "A plugin start gate (kanban_start_gate hook, e.g. the token throttle while the fleet is over its "
-                "cap) held its last claim. The dispatcher asks again every tick and starts it when the plugin stops "
-                "holding; this is the last recorded verdict, not a live one." if reason == "start_gate" else
-                "A foreign machine:* pin waits for that machine (or a re-file)."),
-        actions=[_cli_hint("Check dispatcher status", "hermes kanban diagnostics")],
-        first_seen_at=since, last_seen_at=since, count=1,
-        data={"ready_since": since, "age_seconds": int(age), "hold_reason": reason,
-              "foreign_machines": _foreign_machines(task, cfg),
-              **({"guard_reason": guard_reason} if guard_reason else {}),
-              **({"hold_until": hold_until} if hold_until else {})},
-    )]
-
-
-def _rule_overdue_wake(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """A ``scheduled`` card parked by a timed ``kanban_continue`` wait is still parked more than
-    cfg["overdue_wake_grace_seconds"] (default 10 min) after its ``wake_at``: the dispatcher's
-    wake pass is not reaching it (dispatcher down, or a wake bug). [daveey]"""
-    from hermes_cli import kanban_continuation as kc
-
-    if _task_field(task, "status") != "scheduled":
-        return []
-    grace = float(cfg.get("overdue_wake_grace_seconds", kc.OVERDUE_WAKE_GRACE_SECONDS))
-    parking = _latest_parking_event(events)
-    if parking is None:
-        return []
-    payload = kc.pending_wake_payload(_event_kind(parking), _parse_payload(parking))
-    if payload is None:
-        return []
-    wake_at = int(payload["wake_at"])
-    late = now - wake_at
-    if late <= grace:
-        return []
-    late_str = f"{late / 3600:.1f}h" if late >= 3600 else f"{int(late / 60)}m"
-    return [Diagnostic(
-        kind="overdue_wake", severity="critical" if late >= 3600 else "error",
-        title=f"Scheduled wake is {late_str} overdue",
-        detail=f"This task handed off a wait with kanban_continue and should have woken {late_str} "
-               f"ago, but it is still scheduled. Check that the dispatcher is running; unblock the "
-               f"task to resume it now.",
-        actions=[DiagnosticAction(kind="unblock", label="Resume the task now", suggested=True),
-                 _cli_hint("Check dispatcher status", "hermes kanban diagnostics")],
-        first_seen_at=wake_at, last_seen_at=wake_at, count=1,
-        data={"wake_at": wake_at, "late_seconds": int(late)},
-    )]
-
-
-def _latest_parking_event(events):
-    from hermes_cli import kanban_continuation as kc
-
-    if isinstance(events, EventHistory):
-        return events.latest_parking
-    parking = None
-    for idx, ev in enumerate(events or []):
-        if _event_kind(ev) not in kc.SCHEDULED_ENTRY_EVENTS:
-            continue
-        key = (_event_ts(ev), int(_task_field(ev, "id", default=0) or 0), idx)
-        if parking is None or key >= parking[0]:
-            parking = (key, ev)
-    return parking[1] if parking else None
-
-
-def _rule_scheduled_without_wake(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """A ``scheduled`` card whose parking event carries no ``wake_at``: nothing on the board
-    will ever wake it (parked by older code, or its waking cron was deleted). The dispatcher
-    wakes it at the implied time (``kanban_timed_park.implied_wake``) or blocks a human-kind
-    one; this makes the gap visible meanwhile. [daveey]"""
-    from hermes_cli import kanban_continuation as kc
-    from hermes_cli.kanban_timed_park import implied_wake
-
-    if _task_field(task, "status") != "scheduled":
-        return []
-    ev = _latest_parking_event(events)
-    payload = _parse_payload(ev) if ev is not None else {}
-    if ev is not None and kc.pending_wake_payload(_event_kind(ev), payload) is not None:
-        return []
-    parked_at = _event_ts(ev) if ev is not None else int(_task_field(task, "created_at", default=now) or now)
-    wake_at = implied_wake(payload, parked_at)
-    human = _human_request(task) is not None
-    return [Diagnostic(
-        kind="scheduled_without_wake", severity="error" if human or wake_at <= now else "warning",
-        title="Scheduled with no wake time",
-        detail=("This card is parked in scheduled but its park recorded no wake time. "
-                + ("It has an explicit human request; resolve that request before resuming."
-                   if human else "This is an operational scheduling issue; existing execution guards still apply.")),
-        actions=[_cli_hint("Inspect the parked task", f"hermes kanban show {_task_field(task, 'id')}",
-                           suggested=True)],
-        first_seen_at=parked_at, last_seen_at=parked_at, count=1,
-        data={"parked_at": parked_at, "implied_wake_at": wake_at},
-    )]
-
-
-def _rule_clock_only_park(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """A ``scheduled`` card waiting more than 2 h on a clock with no ``wake_check`` and no
-    ``clock_only``: parked before condition wakes existed, so a condition that came true
-    early sits unnoticed until the clock (t_9be6b361). [daveey]"""
-    from hermes_cli import kanban_continuation as kc
-    from hermes_cli.kanban_wake_check import GUARD_SECONDS
-
-    if _task_field(task, "status") != "scheduled" or cfg.get("_wake_check"):
-        return []
-    ev = _latest_parking_event(events)
-    if ev is None:
-        return []
-    payload = _parse_payload(ev)
-    if kc.pending_wake_payload(_event_kind(ev), payload) is None:
-        return []
-    if payload.get("wake_check") or payload.get("clock_only"):
-        return []
-    wake_at = int(payload["wake_at"])
-    if wake_at - now <= GUARD_SECONDS:
-        return []
-    task_id = str(_task_field(task, "id") or "")
-    left = (wake_at - now) / 3600
-    return [Diagnostic(
-        kind="clock_only_park", severity="warning",
-        title=f"Parked {left:.1f}h behind a clock with no wake check",
-        detail=("This card waits on a clock with no wake_check probe and was not marked "
-                "clock_only. If it waits on a readable fact (a DB row, a tag, a file, a log line), "
-                "re-park it with a wake_check so it wakes when the fact turns true; if it waits on "
-                "another card, link it as a parent instead."),
-        actions=[_cli_hint("Re-park with a probe",
-                           f"hermes kanban schedule {task_id} --wake-check '<cmd: exit 0 when ready>'",
-                           suggested=True)],
-        first_seen_at=_event_ts(ev), last_seen_at=_event_ts(ev), count=1,
-        data={"wake_at": wake_at},
-    )]
-
-
-def _rule_wake_check_health(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """A parked card's ``wake_check`` that is failing (not exit 0/1), or has not run long after
-    it was due (dispatcher down or probe pool wedged). [daveey]"""
-    state = cfg.get("_wake_check")
-    if not state or _task_field(task, "status") != "scheduled":
-        return []
-    task_id = str(_task_field(task, "id") or "")
-    out: list[Diagnostic] = []
-    fails = int(state.get("fails") or 0)
-    if fails:
-        out.append(Diagnostic(
-            kind="wake_check_failing", severity="warning",
-            title=f"Wake check failing ({fails} in a row, rc {state.get('last_rc')})",
-            detail=(f"The probe `{state.get('cmd')}` exited with neither 0 nor 1. After 3 failures "
-                    f"in a row the card wakes so a worker can fix it. Last output: "
-                    f"{(state.get('last_out') or '(none)')[-200:]}"),
-            actions=[_cli_hint("Inspect the card", f"hermes kanban show {task_id}", suggested=True)],
-            first_seen_at=state.get("last_at") or now, last_seen_at=state.get("last_at") or now,
-            count=fails, data={"cmd": state.get("cmd"), "last_rc": state.get("last_rc")},
-        ))
-    late = now - int(state.get("next_at") or now)
-    grace = max(600, int(state.get("every") or 0))
-    if late > grace:
-        out.append(Diagnostic(
-            kind="wake_check_overdue", severity="error",
-            title=f"Wake check {late // 60}m overdue",
-            detail=("The probe was due but has not run. Check that the dispatcher is running "
-                    "(`hermes kanban diagnostics`), or resume the task now."),
-            actions=[DiagnosticAction(kind="unblock", label="Resume the task now", suggested=True)],
-            first_seen_at=int(state["next_at"]), last_seen_at=int(state["next_at"]), count=1,
-            data={"next_at": state.get("next_at"), "late_seconds": late},
-        ))
-    return out
-
-
-def _block_loop_ask(events) -> Optional[str]:
-    """Reason of the newest ``block_loop_detected`` event with no human input after it."""
-    latest = None
-    for ev in events or []:
-        kind = _event_kind(ev)
-        if kind == "block_loop_detected":
-            latest = ev
-        elif latest is not None and kind in ("commented", "edited", "status", "unblocked", "promoted"):
-            latest = None
-    if latest is None:
-        return None
-    return str(_parse_payload(latest).get("reason") or "").strip() or "(no reason recorded)"
-
-
-def _rule_escalated_waiting_on_user(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """An escalated triage card needs the user only with explicit current evidence."""
-    request = _human_request(task)
-    if _task_field(task, "status") != "triage" or request is None:
-        return []
-    if _block_loop_ask(events) is None:
-        return []
-    ask = request["action"]
-    ts = _latest_event_ts(events, {"block_loop_detected"}) or now
-    task_id = str(_task_field(task, "id") or "")
-    return [Diagnostic(
-        kind="escalated_waiting_on_user", severity="error",
-        title="Waiting on you (block-loop escalation)",
-        detail=f"The worker re-blocked on the same ask repeatedly, so the card was escalated to triage: {ask}",
-        actions=[_cli_hint("Answer, then return it to work", f"hermes kanban promote {task_id}", suggested=True)],
-        first_seen_at=ts, last_seen_at=ts, count=1, data={"ask": ask},
-    )]
-
-
-def _rule_waiting_behind_user(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """A todo card gated by a parent's explicit human request."""
-    if _task_field(task, "status") != "todo":
-        return []
-    graph = cfg.get("_graph")
-    if not isinstance(graph, dict):
-        return []
-    waiting = [p for p in (graph.get("parents") or []) if isinstance(p, dict)
-               and p.get("status") in ("blocked", "triage") and _human_request(p)]
-    if not waiting:
-        return []
-    ids = [str(p.get("id")) for p in waiting]
-    return [Diagnostic(
-        kind="waiting_behind_user", severity="warning",
-        title=f"Waiting behind {len(ids)} parent(s) that need you",
-        detail="This card cannot start until these parents get a human answer: " + ", ".join(ids),
-        actions=[_cli_hint("Show the blocking parent", f"hermes kanban show {ids[0]}", suggested=True)],
-        first_seen_at=now, last_seen_at=now, count=len(ids), data={"waiting_on": ids},
+              "assignee": assignee, "threshold_seconds": int(threshold_seconds)},
     )]
 
 
@@ -1295,13 +819,6 @@ _RULES: list[RuleFn] = [
     _rule_stuck_in_blocked,
     _rule_block_unblock_cycling,
     _rule_stranded_in_ready,
-    _rule_held_in_ready,
-    _rule_overdue_wake,
-    _rule_scheduled_without_wake,
-    _rule_clock_only_park,
-    _rule_wake_check_health,
-    _rule_escalated_waiting_on_user,
-    _rule_waiting_behind_user,
     _rule_stale_running,
 ]
 
@@ -1363,13 +880,12 @@ def config_from_runtime_config(raw_config: Optional[dict]) -> dict:
 
 def compute_task_diagnostics(
     task,
-    events: list | tuple,
+    events: list,
     runs: list,
     *,
     now: Optional[int] = None,
     config: Optional[dict] = None,
     graph: Optional[dict] = None,
-    wake_check: Optional[dict] = None,
 ) -> list[Diagnostic]:
     """Run every rule for one task; critical first, then error, warning; ties
     broken by most-recent ``last_seen_at``."""
@@ -1378,7 +894,6 @@ def compute_task_diagnostics(
     cfg = {**DEFAULT_CONFIG, **config}
     if graph is not None:
         cfg["_graph"] = graph
-    cfg["_wake_check"] = wake_check
     if not _has_explicit_threshold(config) and "failure_limit" in config:
         cfg["failure_threshold"] = _positive_int(
             config.get("failure_limit"), DEFAULT_CONFIG["failure_threshold"],

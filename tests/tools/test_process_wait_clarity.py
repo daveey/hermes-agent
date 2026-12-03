@@ -2,7 +2,7 @@
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 @pytest.fixture
 def registry(tmp_path, monkeypatch):
@@ -25,13 +25,12 @@ class TestWaitTimeoutClarity:
             registry.kill_process(sid)
 
     def test_clamped_wait_keeps_clamp_note_and_running_semantics(self, registry, monkeypatch):
-        monkeypatch.setenv("TERMINAL_MAX_WAIT", "1")  # the wait's own limit; TERMINAL_TIMEOUT no longer clamps it
+        monkeypatch.setenv("TERMINAL_TIMEOUT", "1")
         sid = _spawn_sleeper(registry)
         try:
             r = registry.wait(sid, timeout=600)
             assert r["status"] == "timeout"
             assert r["process_running"] is True
-            assert "clamped to configured limit of 1s" in r["timeout_note"]
         finally:
             registry.kill_process(sid)
 
@@ -49,7 +48,7 @@ class TestWaitYieldRelease:
         import threading
         import time
 
-        from tools.interrupt import request_yield
+        from tools.context import request_yield
 
         sid = _spawn_sleeper(registry)
         try:
@@ -69,7 +68,7 @@ class TestWaitYieldRelease:
             assert r["process_running"] is True
             # The process was not killed and the yield bit was consumed.
             assert registry.poll(sid)["status"] == "running"
-            from tools.interrupt import is_thread_yield_requested
-            assert not is_thread_yield_requested(t.ident)
+            from tools.context import consume_yield
+            assert not consume_yield(t.ident)
         finally:
             registry.kill_process(sid)

@@ -53,24 +53,6 @@ Lanes:
   sshd container and the runner's Docker daemon (remote-backends.yml). Every
   other test of those backends is mocked, so a change to the backends, the
   terminal tool, or the real-backend tests runs it on the PR.
-* ``hermes_state`` — tests/hermes_state/ on the real macOS mini
-  (hermes-state-macos.yml): the state modules, their tests, the shared pytest
-  harness and the dependency manifests. An empty diff, a list at the compare
-  API's 300-file cap or a CI-config change outside ``.github/`` runs it. Under
-  ``.github/`` only the lane's own wiring (:data:`HERMES_STATE_WIRING`) does: the
-  lane runs no local action, so another workflow edit cannot change what it does
-  on the mini, and 3 of 31 mini runs on 2026-11-13 were for such edits
-  (t_01a1d58663f79436). ci.yaml's ``detect`` turns it off on a non-release main
-  push: the standalone workflow's 4-hourly schedule tests main. On a
-  same-repository PR, ``detect`` also turns it off when this PR already passed
-  the lane on the same lane-surface content (scripts/ci/macos_state_reuse.py).
-* ``native_memory`` — the Darwin memory reader's ABI and no-fork tests on the
-  real macOS mini (native-memory-macos.yml). Those tests are
-  ``platforms("macos")`` and skip on every Linux lane, so a PR that touches one
-  of :data:`NATIVE_MEMORY_PATHS` must run them before it can land. Only those
-  exact paths, an empty diff or a capped list start it: unlike the other lanes,
-  a generic ``.github/`` change does not. ci.yaml's ``detect`` turns it off on a
-  non-release main push: the standalone workflow already runs main.
 
 ``docker``, ``nix`` and the E2E lanes take most of the larger-runner minutes.
 An ordinary product change does not start them on a pull request. Every push
@@ -84,9 +66,7 @@ must never skip one a change could break:
 * The slow lanes above are the one deliberate exception. On a pull request
   they skip changes that could still break them, and main is where those
   changes meet the suite. Their path lists decide which PRs run them early.
-* An empty diff, or any ``.github/`` change, runs everything, except the two
-  mini lanes: a ``.github/`` change starts ``native_memory`` or ``hermes_state``
-  only when it is that lane's own wiring.
+* An empty diff, or any ``.github/`` change, runs everything.
 * ``python`` is a denylist: skipped only when *every* file is provably prose
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
@@ -96,8 +76,8 @@ must never skip one a change could break:
   alone. ``pyproject.toml`` and ``uv.lock`` are flake inputs too, but the
   packaging tests read them, so they keep every Python lane.
 * ``website/static/oauth/`` is python-relevant too: it publishes the OAuth
-  Client ID Metadata Document that ``tests/tools/test_mcp_cimd.py`` checks
-  against the pinned callback ports in ``tools/mcp_oauth.py``.
+  Client ID Metadata Document that ``tests/tools/mcp/test_mcp_cimd.py`` checks
+  against the pinned callback ports in ``tools/mcp/oauth.py``.
 * ``website/docs/`` and ``website/scripts/`` are python-relevant for the same
   reason: the docs tree generates ``llms.txt``, and
   ``tests/website/test_generate_llms_txt.py`` asserts every page reaches it.
@@ -118,22 +98,13 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 from hermes_agent.compat.paths import current_path, original_path
 
 _FRONTEND = ("ui-tui/", "web/", "apps/")  # TS typecheck-matrix packages
-# Shipped inputs outside those packages, exercised by the desktop Electron suite.
-_FRONTEND_FILES = {
-    "scripts/desktop-update/ui.html",
-    "scripts/ci/desktop_build_cache.py",
-    # Shared eslint configuration and install policy affect every workspace.
-    "eslint.config.shared.mjs",
-    ".npmrc",
-}
+# Shipped page outside those packages, exercised by the desktop Electron suite. The desktop cache
+# key owner is checked by tests-js/desktop-build-cache-inputs.test.mjs against the Node graph.
+_FRONTEND_FILES = {"scripts/desktop-update/ui.html", "scripts/ci/desktop_build_cache.py"}
 # The WhatsApp bridge's ``node --test`` suites run in the JS & TS job, so a
 # change to the bridge or to the Python adapter that speaks its protocol
 # selects ``frontend``.
 _WHATSAPP_BRIDGE = ("scripts/whatsapp-bridge/", "plugins/platforms/whatsapp/")
-# Code that tests-js imports or spawns (install drivers, the e2e matrix
-# generator, scripts/generate-icons.mjs): a change there must run the tests that
-# exercise it and the runtime-only install-shape job. [daveey]
-_TESTS_JS_INPUTS = ("tests/install/", "scripts/sandbox/")
 # Shift every package's tree (pnpm-workspace.yaml carries the overrides).
 _ROOT_NPM = {"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"}
 _DOCKER_META = ("docker/", ".hadolint.yaml", "Dockerfile", ".dockerignore") # docker setup
@@ -149,7 +120,7 @@ _CI_CONFIG_FILES = {"justfile", "scripts/hermes-python"}
 _PY_SKIP = ("docs/", "website/") + _FRONTEND
 # Published artifacts that live under website/ but that Python asserts about.
 # The OAuth Client ID Metadata Document is cross-checked against the pinned
-# callback ports in tools/mcp_oauth.py, so editing it alone must still run the
+# callback ports in tools/mcp/oauth.py, so editing it alone must still run the
 # Python lane — otherwise dropping a redirect URI goes green here and breaks
 # every CIMD login on main.
 # website/docs/ and website/scripts/ are asserted about the same way. The docs
@@ -261,7 +232,7 @@ _RUST_FILENAMES = {"Cargo.toml", "Cargo.lock"}
 _REMOTE_BACKEND_PATHS = (
     "tools/environments/",
     "tools/terminal_tool",
-    "tests/tools/test_ssh_environment.py",
+    "tests/terminal_backends/test_ssh_environment.py",
     "tests/tools/test_docker_backend_real.py",
     "scripts/ci/start_test_sshd.sh",
     "scripts/ci/test_sshd_container_setup.sh",
@@ -283,85 +254,9 @@ _PY_TEST_HARNESS = (
     "tests/e2e/core/_",
     "scripts/run_tests.sh",
     "scripts/run_tests_parallel.py",
-    "scripts/run_tests_host_slots.py",
-    "scripts/worker_test_budget.py",
-    "scripts/run_tests_parallel_rss.py",
     "scripts/run_tests_launch.py",
     "scripts/run_tests_fork_child.py",
 )
-# The macOS state lane (hermes-state-macos.yml runs tests/hermes_state/ on the mini):
-# hermes_state.py and every hermes_state_* sibling, their tests, the shared pytest harness
-# that runs them, the dependency manifests they import through, and the first-party
-# modules hermes_state* imports at load time (a break there fails ``import hermes_state``).
-# tests/ci/test_macos_state_import_surface.py reads those imports from the source and
-# fails until this list equals them; lazy imports and their own imports are left out.
-HERMES_STATE_IMPORTS = (
-    "agent/__init__.py",
-    "agent/compaction_display.py",
-    "agent/context_compressor.py",
-    "agent/context_summary_markers.py",
-    "agent/conversation_compression_archive.py",
-    "agent/memory_context.py",
-    "agent/message_metadata.py",
-    "agent/message_sanitization.py",
-    "agent/model_routing_switch_intent.py",
-    "agent/session_activity.py",
-    "agent/skill_commands.py",
-    "hermes_cli/__init__.py",
-    "hermes_cli/sqlite_runtime.py",
-    "hermes_cli/sqlite_safe_read.py",
-    "hermes_cli/timefmt.py",
-    "hermes_constants.py",
-    "hermes_dir_acl.py",
-    "hermes_platform/__init__.py",
-    "hermes_platform/wake_clock.py",
-    "hermes_startup_watchdog.py",
-    "utils.py",
-)
-_HERMES_STATE_PATHS = (
-    "hermes_state", "tests/hermes_state/", *_PY_TEST_HARNESS, *_DEP_MANIFESTS, *HERMES_STATE_IMPORTS,
-)
-# The only .github/ files that change what the macOS state lane runs: the lane itself and
-# its caller. The lane uses no local action (tests/ci/test_macos_state_routing.py checks).
-HERMES_STATE_WIRING = (".github/workflows/hermes-state-macos.yml", ".github/workflows/ci.yaml")
-
-
-def hermes_state_files(files: list[str]) -> list[str]:
-    """The changed files that start the macOS state lane, ignoring the empty-diff and cap rules."""
-    return [f for f in files
-            if f.startswith(_HERMES_STATE_PATHS) or f in HERMES_STATE_WIRING or f in _CI_CONFIG_FILES]
-# The native memory lane (native-memory-macos.yml): the Darwin memory reader, its one
-# caller, their macOS-only tests and the lane's own wiring. Exact files, kept equal to the
-# standalone workflow's ``push.paths`` by tests/ci/test_native_memory_gate.py.
-NATIVE_MEMORY_PATHS = (
-    "hermes_bootstrap.py",
-    "hermes_cli/launch_malloc.py",
-    "hermes_cli/venv_sync.py",
-    "tests/test_bootstrap_malloc.py",
-    "hermes_cli/machine_memory_darwin.py",
-    "hermes_cli/machine_metrics.py",
-    "tests/hermes_cli/test_machine_memory_darwin.py",
-    "tests/hermes_cli/test_machine_memory_nofork.py",
-    ".github/workflows/native-memory-macos.yml",
-    "tests/ci/test_native_memory_workflow.py",
-)
-# The bootstrap lane's own inputs beyond the installer it guards: the scripts its
-# steps run, its pytest suite and the helper that suite imports, and the shared
-# pytest harness. That suite runs in a bare interpreter (four packages, none of
-# Hermes' dependencies), so a harness edit the full suite tolerates can break
-# this lane alone; when only main's push ran it, an autouse fixture that
-# imported httpx turned main red. tests/ci/test_classify_changes.py derives the
-# list from bootstrap-installer.yml and fails until each file starts the lane.
-_BOOTSTRAP_LANE_INPUTS = (
-    "scripts/gen-bootstrap-pins.py",
-    "scripts/verify-bootstrap-version-stamp.py",
-    "scripts/ci/python_packages.py",
-    "tests/scripts/test_fresh_source_install.py",
-    "tests/pm/_fixtures.py",
-    *_PY_TEST_HARNESS,
-)
-# The compare API returns at most this many files, so a list this long may be truncated.
-COMPARE_FILE_CAP = 300
 # Both Desktop suites package the app and share this harness (the update
 # suite imports the core suite's harness and provider).
 _DESKTOP_E2E_SHARED = (
@@ -393,9 +288,6 @@ _UPDATE_PIPELINE = (
     # Prefix: _early_recovery.py and its _early_recovery_* siblings (ZIP swap journal).
     "hermes_cli/_early_recovery",  # interrupted pull / shim restore at launch
     "hermes_cli/venv_sync.py",  # completion obligation + launch-time tail
-    "hermes_cli/_launch_template.py",  # venv_sync's relaunch prefix text
-    "hermes_cli/launch_probe.py",  # venv_sync's bounded launch-time currency probe
-    "hermes_cli/launch_malloc.py",  # venv_sync's launch-time allocator environment
     "hermes_cli/source_",  # source_completion/_build/_releases/_check/_stamp
     "hermes_cli/_launchers.py",
     "hermes_cli/release_channels.py",
@@ -429,6 +321,7 @@ _UPDATE_PIPELINE = (
     "gateway/shutdown_forensics.py",
     "gateway/restart.py",
     "gateway/host_topology.py",  # update --force: the served homes of a host multiplexer
+    "gateway/systemd_scope.py",  # update --force: stops the scopes of a killed gateway's children
     "tools/process_registry.py",  # update --force: sweeps a killed gateway's background processes
     "scripts/desktop-update/",  # the hand-off scripts run `hermes update`
 )
@@ -466,17 +359,6 @@ _UPDATE_DEPENDENCIES = (
     "hermes_cli/_subprocess_compat.py",  # update git env, process-tree kill, PM git exposure
     "hermes_cli/local_runtime/processes.py",  # bounded probes' spawn_server/job custody
     "agent/deadline.py",  # bounded probes' process-tree timeout cleanup
-    "hermes_cli/kanban_db.py",  # update_upstream_conflict files the conflict card
-    "hermes_cli/kanban_capability_registry.py",  # conflict owner requires installed gateway identity
-    "hermes_cli/kanban_hub_admission_placement.py",  # conflict ownership uses the canonical hub predicate
-    "hermes_cli/kanban_placement.py",  # conflict ownership honors configured hub aliases
-    "hermes_cli/kanban_db_connect.py",
-    "hermes_cli/kanban_db_sync.py",  # conflict reporting validates the inventory board
-    "hermes_cli/kanban_sync_client.py",  # authoritative conflict-owner evidence
-    "hermes_cli/config_effective.py",  # fail-closed conflict reporting configuration
-    "hermes_cli/kanban_schema_owner.py",  # post_update reports a board schema only the installed core may migrate
-    "hermes_cli/kanban_capability_routing.py",  # update_pause_siblings names this host's Board gateway
-    "hermes_cli/kanban_foreign_card.py",  # update_pause_siblings reads sibling alarms in the Board replica
     # migrate_all_homes' second-hop provider/profile decisions, run on every update. Its
     # plugin-install branch (plugins_cmd, plugins_cmd_install) runs only for a home whose
     # configured memory provider left core; no update journey's home has one, so those
@@ -490,11 +372,10 @@ _UPDATE_DEPENDENCIES = (
     "hermes_cli/desktop_build_reuse.py",  # source_build keeps the packaged app when no input changed
     "hermes_cli/desktop_release_holders.py",  # main_desktop names/closes a holder of release/ on a failed swap
     "hermes_cli/memory_provider_migration.py",
-    "hermes_cli/left_core_migration.py",  # source_build migrates plugins that left core
+    "hermes_cli/left_core_migration/",  # source_build migrates plugins that left core
     "hermes_cli/default_plugins.py",  # the update tail and boot bootstrap install catalog defaults
     "hermes_cli/config_version_stamp.py",  # post_update converts legacy AGENT_BROWSER_* before stamping
     "hermes_cli/web_build_limits.py",  # source_build caps the dashboard Node build
-    "hermes_cli/top_level_env.py",  # main_desktop.clean_launch_env: scrubs the leaked worker env at launch
     "hermes_cli/desktop_console.py",
     "hermes_cli/bundled_app.py",
     "hermes_cli/gui_uninstall.py",
@@ -502,11 +383,12 @@ _UPDATE_DEPENDENCIES = (
     "hermes_cli/github_api.py",  # source_check's release lookup
     "hermes_cli/build_info.py",
     "hermes_cli/image_provenance.py",
-    "gateway/kanban_singleton.py",  # update_cmd_posix_pause waits for the root's host Kanban locks
-    "hermes_cli/gateway_service_members.py",  # update_cmd_posix_pause believes a wrapper unit's gateway child's ACK
     "hermes_cli/backup.py",  # pre-update backup
     "hermes_cli/backup_cron_prompts.py",  # restore_cron_prompt_fields_if_degraded (update_cmd_config)
     "hermes_cli/backup_restore.py",
+    "hermes_cli/backup_atomic.py",  # the post-update guard fsyncs the copy of the state.db it replaces
+    "gateway/runtime_ownership.py",  # the guard holds the maintenance reservation across copy + restore
+    original_path("sqlite_support.py"),  # the guard opens the restored state.db read-only to check its tables
     "hermes_cli/config_backend.py",  # update_channel writes the channel key through the seam
     "hermes_cli/env_loader.py",  # update_proxy_env keeps proxy keys a .env load wrote
     "agent/proxy_bypass.py",  # update_proxy_env reads NO_PROXY entries with it
@@ -531,9 +413,10 @@ _UPDATE_DEPENDENCIES = (
     "hermes_platform/resolver/__init__.py",  # update_cmd_commit's interpreter lookup
     "hermes_platform/resolver/base.py",
     "hermes_platform/resolver/core.py",
+    "hermes_platform/resolver/git.py",  # macOS CLT git guard used by _subprocess_compat and source_check
     "agent/curator.py",
     "plugins/memory/__init__.py",
-    "tools/checkpoint_maintenance.py",
+    "agent/checkpoints/maintenance.py",
     "tools/skills_sync.py",
     "tools/environments/local_env_policy.py",
     "pm/progress.py",
@@ -547,7 +430,7 @@ _UPDATE_DEPENDENCIES = (
 # General-purpose modules an entry point imports but that half the product
 # imports too (>= HUB_MIN_IMPORTERS product modules, checked by the test). The
 # unit lanes cover them on every PR and the update suites on every push to main;
-# routing each config.py / utils.py edit through the update suites would make
+# routing each config.py / utils edit through the update suites would make
 # them run on most PRs. Never an update-specific module: own those above.
 HUB_MIN_IMPORTERS = 25
 _SHARED_HUBS = frozenset({
@@ -555,8 +438,8 @@ _SHARED_HUBS = frozenset({
     "hermes_cli/config.py",
     "hermes_cli/profiles.py",
     "hermes_cli/version_info.py",
-    "utils.py",
-    "hermes_state.py",
+    "utils/__init__.py",
+    "persistence_assembly.py",
     "agent/__init__.py",
     "cron/jobs.py",
     "tools/environments/local.py",
@@ -573,7 +456,10 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "tests/e2e/",
         # The state.db torture chamber and the compaction/exactly-once
         # suites are the only tests that run real concurrent writers.
-        "hermes_state",
+        "persistence/sqlite/",
+        # journal mode, WAL fallback and durability barriers; MOVES folds hermes_state_wal into it, so the
+        # guards see it under that oldest name
+        original_path("sqlite_support.py"),
         # Messaging-gated gateway cases: only the e2e job installs the real
         # Discord/Telegram SDKs (tests.yml "Run messaging-gated gateway cases").
         "tests/gateway/test_session_terminal_cwd_restart.py",
@@ -595,11 +481,14 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "hermes_cli/update_",
         "hermes_cli/_update_",
         "hermes_cli/old_updater",
-        "gateway/update_checkpoint.py",
-        # The downgrade refusal (hermes_cli/update_downgrade_guard.py) reads state.db through it.
-        "hermes_state_holders.py",
-        # The search-index notice (hermes_cli/update_cmd_maint.py) reads the stored FTS layout through it.
-        "hermes_state_fts.py",
+        # The downgrade refusal (hermes_cli/update_downgrade_guard.py) and the search-index notice
+        # (hermes_cli/update_cmd_maint.py) read state.db through the store admin: its contract, the
+        # ledger probes and read-only URI, and the stored FTS layout read.
+        "persistence/core/admin.py",
+        "persistence/sqlite/admin/_backup.py",
+        "persistence/sqlite/_state/holders.py",
+        "persistence/sqlite/admin/_maintenance.py",
+        "persistence/sqlite/_schema_ddl.py",
         "hermes_cli/_old_updater",
         "hermes_cli/post_update",
         "hermes_cli/config_migrations",
@@ -611,6 +500,10 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "hermes_agent/__init__.py",
         "hermes_agent/compat/",
         "hermes_cli/main_install",
+        # The old-backend notice (hermes_cli/update_backend_notice.py) reads the backend-migration marker.
+        "hermes_cli/backend_migration_marker.py",
+        # The same notice asks whether a plugin runs the profile elsewhere, and prints nothing when one does.
+        "hermes_cli/profiles_run_elsewhere.py",
         *_UPDATE_PIPELINE,
         *_UPDATE_ENTRY_POINTS,
         *_UPDATE_DEPENDENCIES,
@@ -631,8 +524,6 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "apps/desktop/src/app/chat/sidebar/fleet-",
         # reconnect-turn-state.spec.ts: the lost-turn card and Discard live in the queue panel.
         "apps/desktop/src/app/chat/composer/queue-",
-        # kanban-model-requirement.spec.ts: the New task form and the drawer's Model row.
-        "apps/desktop/src/plugins/kanban/",
     ),
     "e2e_desktop_update": (
         *_DESKTOP_E2E_SHARED,
@@ -790,8 +681,7 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
     python_prod = any(not _py_irrelevant(f) and not _py_test_only(f) for f in code)
     frontend = any(
         f.startswith(_FRONTEND) or f in _ROOT_NPM or f in _FRONTEND_FILES
-        or f.startswith(("tests-js/",) + _WHATSAPP_BRIDGE + _TESTS_JS_INPUTS)
-        or f == "scripts/generate-icons.mjs"
+        or f.startswith(("tests-js/",) + _WHATSAPP_BRIDGE)
         or (f.startswith("scripts/build/") and f.endswith((".mjs", ".js", ".ts")))
         for f in files
     )
@@ -810,38 +700,12 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
         "uv_lock": any(f in ("pyproject.toml", "uv.lock") for f in files),
         "npm_lock": npm_lock,
         "bootstrap": any(
-            f.startswith(_BOOTSTRAP_PATHS + _BOOTSTRAP_LANE_INPUTS) or f in _BOOTSTRAP_FILES
-            for f in files
+            f.startswith(_BOOTSTRAP_PATHS) or f in _BOOTSTRAP_FILES for f in files
         ),
         "desktop_updater": any(_is_desktop_updater(f) for f in files),
         "rust": any(_is_rust(f) for f in files),
         "remote_backends": any(f.startswith(_REMOTE_BACKEND_PATHS) for f in files),
         "catalog": catalog,
-        # A capped list may omit the state files, so it runs the lane; so does an empty diff.
-        "hermes_state": not files or len(files) >= COMPARE_FILE_CAP or bool(hermes_state_files(files)),
-        # Exact paths only: an empty diff or a capped list may hide them, so those run it.
-        "macos_bash32": not files or len(files) >= COMPARE_FILE_CAP or any(
-            f.startswith(("tests/cron/test_lifecycle_guard", "cron/lifecycle_guard",
-                          "tools/shell_", "tests/_fixtures/", "scripts/run_tests", "pm/",
-                          "tests/cron/fixtures/lifecycle_guard_heredoc/"))
-            or f in {"tools/terminal_tool_guards.py", "tests/conftest.py", "tests/cron/conftest.py",
-                     "tests/cron/heredoc_shape_corpus.py", "tests/cron/bash_execution.py",
-                     "tools/environments/local.py",
-                     "tools/environments/base_session_env.py", "tools/approval.py",
-                     "tools/approval_detection.py", "tools/code_execution_tool.py",
-                     "tools/terminal_tool.py", "tools/process_registry.py", "hermes_constants.py",
-                     "hermes_cli/sqlite_safe_read.py", "hermes_cli/profiles.py",
-                     "scripts/_activation.sh", "scripts/tool_store_pins.py", "setup-hermes.sh",
-                     "scripts/ci/setup_toolchain.py", "scripts/ci/pm_cache_log.py",
-                     "scripts/ci/bash32_guard.py", "tests/ci/test_macos_bash32_routing.py",
-                     "pyproject.toml", "uv.lock", "scripts/run-in-hermes-env", "scripts/hermes-python",
-                     ".github/actions/setup-pm/action.yml", ".github/actions/detect-changes/action.yml",
-                     ".github/workflows/ci.yaml", ".github/workflows/macos-bash32.yml",
-                     "scripts/ci/classify_changes.py", "scripts/ci/required_results.py"}
-            for f in files
-        ),
-        "native_memory": not files or len(files) >= COMPARE_FILE_CAP
-        or any(f in NATIVE_MEMORY_PATHS for f in files),
         **{lane: run_e2e or on for lane, on in _slow_lanes(files).items()},
     }
     consumers = [c for f in files for c in _SHARED_FIXTURE_CONSUMERS.get(f, ())]
@@ -864,8 +728,6 @@ def classify(files: list[str], run_e2e: bool = False) -> dict[str, bool]:
         ret["rust"] = True
         ret["remote_backends"] = True
         ret["catalog"] = True
-        # hermes_state is not forced here: only its own wiring under .github/ starts it,
-        # and the empty diff and CI-config files already do above.
         ret.update(dict.fromkeys(_slow_lanes([]), True))
     return ret
 

@@ -34,6 +34,10 @@ EVENT_STALL_TIMEOUT = 30
 # queue's only consumer). Bounded: past either cap the reader waits for the consumer again.
 EVENT_OVERFLOW_FRAMES = 16384
 EVENT_OVERFLOW_BYTES = 8 * 1024 * 1024
+# The largest frame a client socket accepts. A ``session.resume`` answer carries the whole history,
+# so this bounds long Bot Chats: any dial that can receive a resume must pass it (``connect_gateway``
+# and ``tui_gateway.owner_forward.connect_owner`` both read it, so the two paths cannot drift).
+DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 def gateway_ws_target(endpoint, ticket):
@@ -46,10 +50,7 @@ def gateway_ws_target(endpoint, ticket):
 
 
 class GatewayClientError(ValueError):
-    # [daveey] Set by kanban_worker_client: the owner never admitted the claim (no turn ran).
-    owner_unavailable = False
-    # [daveey] Set by kanban_worker_client: the owner's service is failed/masked/disabled (kanban_owner_down).
-    owner_down = False
+    pass
 
 
 DISCONNECTED = ("Gateway disconnected; turn outcome is unknown. "
@@ -330,7 +331,7 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 1024, owner_check=None):
+async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
@@ -338,36 +339,32 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
     ``max_size``: the largest frame accepted; a ``session.resume`` answer carries the whole history.
     Inside ``outside_restart_wait()`` an owner in a restart's after-turn wait is refused as
     ``draining`` (``restart_wait``) instead of attached, and the ticket carries that policy so the
-    owner also refuses the socket when the wait opens between discovery and the dial.
-    ``owner_check``: called with the discovered (or given) endpoint before any ticket is minted or
-    socket dialed; it raises to refuse that owner (a capsule card's owner binding). [daveey]"""
+    owner also refuses the socket when the wait opens between discovery and the dial."""
     from websockets.asyncio.client import connect
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_runtime import attachable, ensure_gateway_runtime, gateway_profile_home
+    from hermes_cli.gateway_runtime import (attachable, ensure_gateway_runtime, gateway_profile_home,
+                                           run_elsewhere_verdict)
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     from urllib.parse import urlsplit
 
     remote = "" if endpoint is not None else os.environ.get("HERMES_TUI_GATEWAY_URL", "").strip()
     protocols = None
     if endpoint is not None:
-        if owner_check is not None:
-            owner_check(endpoint)
         ticket = await asyncio.to_thread(_session_ticket, gateway_profile_home(get_hermes_home()), endpoint,
                                          subject=subject)
         url, protocols = gateway_ws_target(endpoint, ticket)
     elif remote:
-        if owner_check is not None:
-            raise GatewayClientError("An explicit gateway URL cannot prove the owner binding; no local fallback")
         parsed = urlsplit(remote)
         if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
             raise GatewayClientError("Invalid explicit gateway WebSocket URL; no local fallback")
         url = remote
     else:
         # A per-task overlay home is served by the profile its symlinked lock names (#138949).
+        refused = run_elsewhere_verdict(get_hermes_home())  # as given: resolving may lead out of the root
         home = gateway_profile_home(get_hermes_home())
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
-        result = await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True)
+        result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:
@@ -377,8 +374,6 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
             raise GatewayUnavailableError(f"Gateway {result.state}: {result.reason_code or 'not_ready'}{detail}",
                                           result.state, result.reason_code)
         endpoint = result.endpoint
-        if owner_check is not None:
-            owner_check(endpoint)
         try:
             policy: dict = {"refuse_restart_wait": True} if _REFUSE_RESTART_WAIT.get() else {}
             ticket = await asyncio.to_thread(_session_ticket, home, endpoint, **policy)

@@ -29,15 +29,13 @@ def _flush(*stores) -> None:
     finished turn starts the background flush/export worker, and a user-path write that meets the
     worker's write transaction past the short busy timeout is deferred in memory until the next
     write. Without joining the worker and draining, an assertion can read the store before the
-    day-closing writes land (seen on a loaded CI runner as ``[] == [...]``). The root-profile stores
-    take the same deferred writes, so they are drained too."""
+    day-closing writes land (seen on a loaded CI runner as ``[] == [...]``)."""
     _join_export_workers()
     runtimes = list(relay_shared_metrics._RUNTIMES.values())
     for runtime in runtimes:
         runtime.relay.subscribers.flush()
-    _join_export_workers()
     live = [r for r in runtimes if isinstance(r, relay_shared_metrics._Runtime)]
-    for store in (*stores, *(r.subscriber.store for r in live), *list(engagement._root_stores.values())):
+    for store in (*stores, *(r.subscriber.store for r in live)):
         store.drain_deferred()
 
 

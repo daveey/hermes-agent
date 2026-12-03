@@ -288,23 +288,6 @@ export const rotateFreshDraftKey = (): string => {
   return key
 }
 
-/** Whether the current fresh-chat lifecycle holds unsent text or attachments. */
-export const freshDraftHasContent = (): boolean => {
-  const draft = draftsBySession.get(freshDraftScope())
-
-  return Boolean(draft && (draft.text.trim() || draft.attachments.length > 0))
-}
-
-/**
- * New Chat entry point: the new-session screen is a place, not a lifecycle.
- * While the pending fresh draft still holds content (text or attachments),
- * ⌘N returns to it instead of rotating to an empty bucket; the key only
- * rotates once that draft was sent (re-homed onto its session) or emptied.
- * Returns the fresh key now in effect.
- */
-export const rotateFreshDraftKeyUnlessPending = (): string =>
-  freshDraftHasContent() ? freshDraftScope() : rotateFreshDraftKey()
-
 // A draft key belongs to a fresh-chat lifecycle when it is the legacy shared
 // bucket or one of its per-instance successors (`__new__:<uuid>`, #66662).
 export const isFreshDraftScope = (key: string | null | undefined): boolean =>
@@ -589,16 +572,12 @@ export const savedDraftAt = (scope: string | null | undefined): number | undefin
 export const clearSessionDraft = (scope: string | null | undefined) => stashSessionDraft(scope, '', [])
 
 /**
- * Stored draft scopes that hold content, excluding every new-chat key. The
+ * Stored draft scopes that hold content, excluding the new-chat key. The
  * dead-session prune sweeps these to discard drafts whose sessions no longer
- * exist on the backend; a new-chat draft is never a session reference. That
- * covers the per-lifecycle `__new__:<uuid>` keys too, not just the legacy
- * `__new__` bucket: the backend 404s on them, so the prune used to delete the
- * unsent new-chat text a few seconds after the user switched to another
- * session, and ⌘N came back empty.
+ * exist on the backend; the new-chat draft is never a session reference.
  */
 export function stashedDraftScopes(): string[] {
-  return [...draftsBySession.keys()].filter(key => !isFreshDraftScope(key))
+  return [...draftsBySession.keys()].filter(key => key !== NEW_SESSION_DRAFT_KEY)
 }
 
 /**
@@ -649,48 +628,16 @@ export function migrateSessionDraft(fromKey: string | null | undefined, toKey: s
  */
 let announcedNewSessionDraftKey: string | null = null
 
-/**
- * Sends from the fresh chat whose `session.create` is still in flight.
- *
- * The cold-start resume-last-session restore may only replace the fresh chat
- * while the user has not acted on it: once they hit Send there, the send owns
- * the window. Restoring mid-create moved the route under the send, which then
- * aborted as a session switch and dropped the message (first-run E2E, launch 2:
- * Enter as soon as the composer enabled, restore landing a second later).
- */
-let freshChatSendsInFlight = 0
-
-/** Mark a fresh-chat send in flight; call the returned release once (idempotent). */
-export function beginFreshChatSend(): () => void {
-  freshChatSendsInFlight += 1
-  let released = false
-
-  return () => {
-    if (!released) {
-      released = true
-      freshChatSendsInFlight = Math.max(0, freshChatSendsInFlight - 1)
-    }
-  }
-}
-
-export const freshChatSendInFlight = (): boolean => freshChatSendsInFlight > 0
-
-/**
- * The current fresh-chat draft as a comparable value (text + attachment ids).
- * Fresh drafts persist across launches, so "has content" alone can't tell a
- * draft typed this launch from one left over; compare against a baseline.
- * Reads the stash: flush the editor first (`requestComposerDraftSync('flush')`)
- * when the last keystrokes must count.
- */
-export const freshDraftSignature = (): string => {
-  const draft = draftsBySession.get(freshDraftScope())
-
-  return draft ? JSON.stringify([draft.text, draft.attachments.map(attachment => attachment.id)]) : ''
-}
-
 export function announceNewSessionDraftKey(toKey: string | null | undefined): void {
   announcedNewSessionDraftKey = toKey?.trim() || null
 }
+
+/** Whether the pending announcement names `toKey` (does not consume it). */
+export const newSessionDraftAnnouncedFor = (toKey: string | null | undefined): boolean =>
+  !!announcedNewSessionDraftKey && announcedNewSessionDraftKey === toKey?.trim()
+
+/** The session a fresh chat's draft is waiting to be adopted by, if any. */
+export const pendingNewSessionDraftKey = (): string | null => announcedNewSessionDraftKey
 
 /** Consume the announcement; move the `__new__` draft when it names `toKey`.
  *  True when the announcement named `toKey` (the caller hands the rest of the

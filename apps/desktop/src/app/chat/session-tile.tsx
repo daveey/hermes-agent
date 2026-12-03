@@ -59,6 +59,7 @@ import {
   sessionMatchesStoredId,
   sessionPinId
 } from '@/store/session'
+import { sessionNeedsInput } from '@/store/session-card-wait'
 import { isSessionRemovalPending } from '@/store/session-removal'
 import { requestForSessionProfile } from '@/store/session-request-router'
 import {
@@ -72,6 +73,7 @@ import {
   type SessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { usePortalShell } from '@/store/shell-variant'
 import type { SessionInfo } from '@/types/hermes'
 
 import type { SessionDragPayload } from './composer/inline-refs'
@@ -81,7 +83,6 @@ import { paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
-import { SessionTabAccent } from './session-tab-accent'
 import { useSessionTileActions } from './session-tile-actions'
 import { tileOwnerRoute } from './session-tile-owner'
 import { reasoningEffortPending, type SessionView, SessionViewProvider } from './session-view'
@@ -92,10 +93,14 @@ import { ChatView } from '.'
 
 const NO_MESSAGES: ChatMessage[] = []
 
+export const WRONG_BACKEND_TILE_ERROR =
+  'Wrong backend — this session lives on another connection. Reconnect to that backend to open it.'
+
 export function sessionTileResumeFailure(
   message: string,
   durableSessionFound: boolean | undefined,
-  tileStillUnbound: boolean
+  tileStillUnbound: boolean,
+  backendIdentityChanged = false
 ): string | undefined {
   if (!tileStillUnbound) {
     return undefined
@@ -105,6 +110,10 @@ export function sessionTileResumeFailure(
     return message
   }
 
+  if (backendIdentityChanged) {
+    return WRONG_BACKEND_TILE_ERROR
+  }
+
   if (durableSessionFound) {
     return 'Session is still available — retry resuming it.'
   }
@@ -112,9 +121,9 @@ export function sessionTileResumeFailure(
   return 'Session unavailable — you can retry resuming it.'
 }
 
-/** Conservative deletion check for restored, missing tiles only. A different
- *  ambient backend is NOT a resume failure: live tiles use their owner route.
- *  An unqualified local boot still counts as the local identity here. */
+/** True when a persisted tile's owner is a different backend than the one that
+ *  just became active. An unqualified local boot (no connectionId, mode local)
+ *  counts as the local identity — that is the post-update empty backend. */
 export function tileBackendIdentityChanged(
   ownerConnectionId: string | null | undefined,
   activeConnection: { connectionId?: string | null; mode?: string | null } | null | undefined
@@ -129,6 +138,33 @@ export function tileBackendIdentityChanged(
     String(activeConnection.connectionId || '').trim() || (activeConnection.mode === 'local' ? 'local' : '')
 
   return Boolean(active) && owner !== active
+}
+
+export function unbindTilesForBackendIdentityChange<
+  T extends { error?: string; ownerRoute?: { connectionId?: string }; runtimeId?: string }
+>(
+  tiles: readonly T[],
+  activeConnection: { connectionId?: string | null; mode?: string | null } | null | undefined
+): T[] {
+  let changed = false
+
+  const next = tiles.map(tile => {
+    if (!tileBackendIdentityChanged(tile.ownerRoute?.connectionId, activeConnection)) {
+      return tile
+    }
+
+    if (!tile.runtimeId && tile.error === WRONG_BACKEND_TILE_ERROR) {
+      return tile
+    }
+
+    changed = true
+    const unbound = { ...tile, error: WRONG_BACKEND_TILE_ERROR }
+    delete unbound.runtimeId
+
+    return unbound
+  })
+
+  return changed ? next : (tiles as T[])
 }
 
 /** Should this tile dispatch a `session.resume`?
@@ -186,6 +222,7 @@ function buildTileView(storedSessionId: string): SessionView {
     $runtimeId,
     // Constant for the tile's lifetime — a plain atom, not a computed.
     $storedId: atom(storedSessionId),
+    $transcriptStoredId: atom(storedSessionId),
     $turnStartedAt: computed($state, state => state?.turnStartedAt ?? null)
   }
 }
@@ -307,7 +344,8 @@ function TileChat({
       target: scope.target,
       update: attachments.update,
       updateIfCurrent: attachments.updateIfCurrent
-    }
+    },
+    storedSessionId
   })
 
   // ChatView is memo()d — every callback prop must be referentially stable or
@@ -422,6 +460,8 @@ function TileChat({
 }
 
 export function SessionTilePane({ storedSessionId }: { storedSessionId: string }) {
+  const { t } = useI18n()
+  const portal = usePortalShell()
   const tiles = useStore($sessionTiles)
   const tile = tiles.find(t => t.storedSessionId === storedSessionId)
   const ownerRoute = tile?.ownerRoute
@@ -525,11 +565,13 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
         // reconnect-time lookup.
         const durableSession = await resolveStoredSession(storedSessionId, ownerRoute).catch(() => undefined)
         const current = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+        const identityChanged = tileBackendIdentityChanged(ownerRoute?.connectionId, $connection.get())
 
         const error = sessionTileResumeFailure(
           message,
           Boolean(durableSession),
-          Boolean(current && !current.runtimeId)
+          Boolean(current && !current.runtimeId),
+          identityChanged
         )
 
         if (error) {
@@ -546,7 +588,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   // retriggers the resume effect: one bounded auto-retry per (re)connect,
   // mirroring the primary path's became-open resync.
   useEffect(() => {
-    if (gatewayOpen && tile?.error) {
+    if (gatewayOpen && tile?.error && tile.error !== WRONG_BACKEND_TILE_ERROR) {
       patchSessionTile(storedSessionId, { error: undefined })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -556,10 +598,13 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
     return (
       <div className="grid h-full place-items-center p-4">
         <div className="max-w-[24rem] space-y-2 text-center font-mono text-[11px]">
-          <div className="text-(--ui-danger,#f87171)">Couldn't open this session</div>
+          {/* Classic keeps its fixed English; the redesign speaks the app's language. */}
+          <div className="text-(--ui-danger,#f87171)">
+            {portal ? t.desktop.sessionOpenFailed : "Couldn't open this session"}
+          </div>
           <div className="break-words text-(--ui-text-quaternary)">{tile.error}</div>
           <Button onClick={() => patchSessionTile(storedSessionId, { error: undefined })} size="sm" variant="outline">
-            Retry
+            {portal ? t.common.retry : 'Retry'}
           </Button>
         </div>
       </div>
@@ -679,6 +724,26 @@ export function startUnrestoredTileTitleBackfill(lookup = probeStoredSession): (
   }
 }
 
+/** Drop persisted tile bindings that belong to a different backend than the
+ *  one that just became active, and latch the wrong-backend error so a later
+ *  resume cannot turn a cross-backend 404 into the durable-session retry copy. */
+export function startTileBackendIdentityGuard(activeConnection = () => $connection.get()): () => void {
+  const run = () => {
+    const connection = activeConnection()
+    const tiles = $sessionTiles.get()
+    const next = unbindTilesForBackendIdentityChange(tiles, connection)
+
+    if (next !== tiles) {
+      $sessionTiles.set(next)
+    }
+  }
+
+  const off = $connection.listen(run)
+  run()
+
+  return off
+}
+
 /** The tab's REGISTERED name. Deliberately the bare placeholder for a draft
  *  rather than its live composer title (`tabTitle` renders that): re-registering
  *  per keystroke would re-render the strip, and holding the draft's text here
@@ -732,12 +797,12 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
 const $confirmCloseTile = atom<null | string>(null)
 
 /** The tile closer, gated: a quiet session closes immediately; a busy or
- *  input-blocked one asks first. One state read — the tile's runtime slice. */
+ *  input-blocked one asks first, and so does one with a folder or site card open. */
 export function requestCloseSessionTile(storedSessionId: string): void {
   const runtimeId = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)?.runtimeId
   const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
 
-  if (state?.busy || state?.awaitingResponse || state?.needsInput) {
+  if (state?.busy || state?.awaitingResponse || (runtimeId && sessionNeedsInput(state, runtimeId))) {
     $confirmCloseTile.set(storedSessionId)
   } else {
     closeSessionTile(storedSessionId)
@@ -875,9 +940,7 @@ export function SessionTabMenu({ children, ...target }: SessionTabMenuTarget & {
 
   return (
     <span className="contents" onContextMenu={event => event.stopPropagation()}>
-      <SessionTabAccent session={tileStoredRow(target.storedSessionId)} storedSessionId={target.storedSessionId}>
-        <SessionContextMenu {...actions}>{children}</SessionContextMenu>
-      </SessionTabAccent>
+      <SessionContextMenu {...actions}>{children}</SessionContextMenu>
     </span>
   )
 }
@@ -919,7 +982,7 @@ export function WorkspaceTabMenu({ children }: { children: React.ReactElement })
   const selected = useStore($selectedStoredSessionId)
 
   if (!selected) {
-    return <SessionTabAccent storedSessionId={null}>{children}</SessionTabAccent>
+    return children
   }
 
   return <SessionTabMenu {...workspaceTabTarget(selected)}>{children}</SessionTabMenu>
@@ -938,6 +1001,14 @@ const tileTabTarget = (storedSessionId: string): SessionTabMenuTarget => ({
   storedSessionId,
   tabPaneId: `session-tile:${storedSessionId}`
 })
+
+function SessionTileTabLead({ storedSessionId }: { storedSessionId: string }) {
+  if (usePortalShell()) {
+    return null
+  }
+
+  return <SessionStatusDot session={tileStoredRow(storedSessionId)} storedSessionId={storedSessionId} />
+}
 
 /** Keep pane contributions mirroring `$sessionTiles` (+ titles from
  *  `$sessions`). Tiles dock against main on the chosen edge, flex width. */
@@ -959,14 +1030,8 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   before: t => t.before,
   minWidth: '20rem',
   title: tileCaption,
-  // The tab's status dot — the SAME primitive the sidebar row renders, keyed by
-  // the stored id, so a session's status/color can never disagree between the
-  // two surfaces. Self-subscribing (live state + resolved color), so the strip
-  // needn't re-sync when it changes.
-  tabLead: storedSessionId => (
-    <SessionStatusDot session={tileStoredRow(storedSessionId)} storedSessionId={storedSessionId} />
-  ),
-  // Until the first turn lists a row there is no title to register, so the tab
+  // Classic keeps the status dot; Portal chat tabs carry no icon/dot (Figma 00 · Global).
+  tabLead: storedSessionId => <SessionTileTabLead storedSessionId={storedSessionId} />,
   // takes its name from the composer instead — live, without re-registering.
   tabTitle: storedSessionId =>
     tileStoredRow(storedSessionId) ||

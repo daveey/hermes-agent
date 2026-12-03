@@ -9,11 +9,13 @@ import { startSessionDrag } from '@/app/chat/session-drag'
 import { PlatformAvatar } from '@/app/messaging/platform-icon'
 import { openSession } from '@/app/open-session'
 import { formatMessageTimestamp } from '@/components/assistant-ui/thread/timestamp'
+import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { RowButton } from '@/components/ui/row-button'
 import { OverflowTip, Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
 import { middleClickHandlers } from '@/lib/middle-click'
@@ -22,28 +24,23 @@ import { sessionProjectLabel } from '@/lib/session-project-label'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { handoffOriginSource, sessionSourceLabel } from '@/lib/session-source'
 import { coarseElapsed } from '@/lib/time'
-import { useExecutionObservationClock } from '@/lib/use-execution-observation-clock'
-import { useSessionDotState } from '@/lib/use-session-dot-state'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import { $connectionsRegistry } from '@/store/connection-registry-state'
-import { rowExecution } from '@/store/execution-observation-row'
-import { sessionGatewayId } from '@/store/gateway-visibility'
 import { $sidebarRowMeta } from '@/store/layout'
 import { normalizeProfileKey } from '@/store/profile'
 import { $projects } from '@/store/projects'
 import { $pullRequestsByBranch, sessionPrKey } from '@/store/pull-requests'
 import { sessionPinId } from '@/store/session'
-import { hasLiveTurn, rowBackgroundProcesses } from '@/store/session-dot-state'
+import { $sessionDotStateById, hasLiveTurn, showsRunningArc } from '@/store/session-dot-state'
 import { $sessionListDensity } from '@/store/session-list-density'
+import { canOpenSessionOwner } from '@/store/session-owner-open'
+import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $openStoredSessionIds } from '@/store/session-states'
 import { sessionCostUsd } from '@/store/sidebar-archive'
 import { $todoProgressBySession } from '@/store/todos'
 
 import { SessionStatusDot } from '../session-status-dot'
 
-import { BackgroundProcessBadge } from './background-process-badge'
-import { useSessionTitle } from './card-counts-context'
 import {
   SIDEBAR_FOCUS_VISIBLE,
   SIDEBAR_ROW_CARD_MIN_H,
@@ -56,16 +53,10 @@ import {
   SidebarRowShell
 } from './chrome'
 import { shellOwnsPress } from './reorderable-list'
-import { SessionContextMenu } from './session-actions-menu'
-import { runningCardCount, useFlatRowCardMarks } from './session-row-card-squares'
-import { SessionRowCardTimers } from './session-row-card-timers'
+import { SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
 import { sessionRowDetails } from './session-row-details'
 import { resolveSessionRowClick } from './session-row-gesture'
-import { RowHoverActions } from './session-row-hover-actions'
-import { sessionRowKanbanCounts } from './session-row-kanban'
-import { gatewayMarks } from './session-row-offline'
 import { SessionRowSlot } from './session-row-slots'
-import { SessionRowStatusStripe, useSessionRowStripe } from './session-row-stripe'
 import { useProfilePrewarm } from './use-profile-prewarm'
 
 interface SidebarSessionRowProps extends React.ComponentProps<'div'> {
@@ -126,43 +117,14 @@ function disarmMarquee(event: React.PointerEvent<HTMLElement>) {
 // The last trailing figure yields its space to the actions button on hover or
 // keyboard focus. The sidebar's tail swap styles keep real PR actions visible
 // while they are hovered or focused.
-// [daveey] min-w-11 = the archive + kebab cluster (two size-5 buttons, gap-1).
-// [daveey] The tail reserves the hover cluster's width: archive + kebab (two
-// size-5 buttons, gap-1), or the kebab alone on an archived row.
-function tailHides(archived: boolean | undefined): string {
-  return cn('session-row-tail transition-opacity', archived ? 'min-w-5' : 'min-w-11')
-}
-
+const TAIL_HIDES = 'session-row-tail min-w-5 transition-opacity'
 const KEBAB_YIELDS = 'session-row-kebab'
-
-// [daveey] How the trailing slot and the hover cluster share the row's end.
-// A PR chip that ends the slot stays visible and clickable: the cluster sits
-// beside it in flow rather than covering it (the cluster is twice the old
-// kebab's width, enough to bury a short chip whole).
-function rowEndLayout(lastKey: string | undefined, chipEndsSlot: boolean, hasPr: boolean, tail: string) {
-  const prEndsSlot = chipEndsSlot && lastKey === 'pr'
-
-  return {
-    cluster: cn(lastKey && !prEndsSlot && 'absolute right-0', hasPr && !prEndsSlot && KEBAB_YIELDS),
-    lastChip: chipEndsSlot && !prEndsSlot ? cn('inline-flex justify-end', tail) : undefined
-  }
-}
 
 function formatAge(seconds: number, r: Translations['sidebar']['row']): string {
   const { unit, value } = coarseElapsed(Date.now() - seconds * 1000)
 
   // Under a minute reads as "now" — the sidebar never shows a seconds tick.
   return unit === 'second' ? r.ageNow : `${value}${r[AGE_KEY[unit]]}`
-}
-
-function rowHasLiveStatus(session: SessionInfo): boolean {
-  return !session.archived && !session.offline_cached
-}
-
-function liveProcessBadge(session: SessionInfo, onResume: () => void) {
-  return rowHasLiveStatus(session) && rowBackgroundProcesses(session).length > 0 ? (
-    <BackgroundProcessBadge onOpen={onResume} session={session} />
-  ) : null
 }
 
 function SidebarSessionRowImpl({
@@ -190,42 +152,25 @@ function SidebarSessionRowImpl({
   const { t } = useI18n()
   const r = t.sidebar.row
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
-  const { title, label } = useSessionTitle(session)
+  const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
-  const fmt = t.sidebar
 
   const details = sessionRowDetails(session, {
-    messageCount: fmt.messageCount,
-    toolCallCount: fmt.toolCallCount
+    messageCount: t.sidebar.messageCount,
+    toolCallCount: t.sidebar.toolCallCount
   })
 
   const timestamp = session.last_active || session.started_at
   const age = formatAge(timestamp, r)
   const timestampDate = new Date(timestamp * 1000)
   const absoluteAge = formatMessageTimestamp(timestampDate, t.assistant.thread)
-  const handleLabel = `Reorder ${title}`
   // Opt-in row metadata from the sidebar's filter menu. Read from the store
   // rather than threaded as props: the subscription re-renders past the memo
   // below, and a toggle should repaint every row at once anyway.
   const rowMeta = useStore($sidebarRowMeta)
-  // [daveey] Which gateway owns this row, as a device glyph after the age.
-  const gatewayRegistry = useStore($connectionsRegistry)
-  const gatewayId = sessionGatewayId(session, gatewayRegistry)
-
-  const gatewayIcon = gatewayMarks(session, gatewayRegistry, gatewayId)
-
-  // Keep the existing expiry clock: unknown evidence must repaint even with no new page.
-  const executionNow = useExecutionObservationClock(session)
-  const executionUnknown = rowExecution(session, executionNow)?.unknown ?? 0
-  const kanbanCounts = sessionRowKanbanCounts(session, executionUnknown, r)
-
-  // [daveey] Live background processes holding this row off green: a process
-  // glyph beside the kanban badge; hover lists them with Stop, click opens.
-  const processBadge = liveProcessBadge(session, onResume)
-
   // Pinned metadata occupies the actions slot and swaps out for the kebab on
   // hover, so the row reserves the same width either way and never reflows.
-  const pinnedAge = card && rowMeta.includes('updated')
+  const pinnedAge = rowMeta.includes('updated')
   // The default profile has no mark worth spending a row slot on — a chip on
   // every row that says "the normal one" is noise. Named profiles only.
   const hasProfileTag = normalizeProfileKey(session.profile) !== 'default'
@@ -259,7 +204,6 @@ function SidebarSessionRowImpl({
   // thing. Chips used to render in the body instead, which left them stranded
   // to the left of the kebab's own column: never flush right, never swapping.
   const trailing: { key: string; node: React.ReactNode }[] = []
-  const tail = tailHides(session.archived)
 
   if ((showProfile || pinnedProfile) && hasProfileTag) {
     trailing.push({ key: 'profile', node: <ProfileTag profile={session.profile} /> })
@@ -269,23 +213,14 @@ function SidebarSessionRowImpl({
     trailing.push({ key: 'pr', node: <PrTag pr={pr} /> })
   }
 
-  // The same resolved state the row's dot paints, so the arc and the dot cannot
-  // contradict each other. A selector, not a plain useStore: the map is rebuilt
-  // whenever any session's status changes, but a row only repaints on its own.
-  // [daveey] The row's own activity stamps count too: a project-tree row (older
-  // than the recents page) is not in $sessions, so the store can't see them.
-  const dotState = useSessionDotState(session.id, session)
+  const showAge = pinnedAge || card
 
-  const liveTurn = hasLiveTurn(dotState)
-  const { outcomePainted, statusStripe } = useSessionRowStripe(session, dotState, rowHasLiveStatus(session))
-  // [daveey] On a light-blue (CI / deploy / timer) row the ETA readout takes the squares' place.
-  const flatMarks = useFlatRowCardMarks(session, executionUnknown, gatewayIcon, statusStripe)
-
-  if (card) {
-    // Card meta uses spacing alone (non-breaking: plain spaces collapse);
-    // one-line rows retain interpuncts between figures.
-    const sep = '\u00A0\u00A0'
-    const head = figures.join(sep)
+  if (figures.length || showAge) {
+    // The card's meta lines separate by spacing alone, so its header figures
+    // match (non-breaking pair — plain spaces collapse to one); the one-line
+    // row keeps the interpunct between joined figures.
+    const sep = card ? '\u00A0\u00A0' : ' · '
+    const head = (showAge ? figures : figures.slice(0, -1)).join(sep)
 
     trailing.push({
       key: 'figures',
@@ -293,40 +228,39 @@ function SidebarSessionRowImpl({
         <span className="pointer-events-none whitespace-nowrap text-[0.625rem] leading-none text-(--ui-text-tertiary)">
           {head}
           {/* The figures own their tail: the separator goes with it. */}
-          <span className={cn('inline-block text-right', tail)}>
+          <span className={cn('inline-block text-right', TAIL_HIDES)}>
             {head && sep}
-            <Tip label={absoluteAge} side="top">
-              <time
-                aria-label={`${age}, ${absoluteAge}`}
-                className="pointer-events-auto"
-                dateTime={timestampDate.toISOString()}
-              >
-                {age}
-              </time>
-            </Tip>
-            {kanbanCounts}
-            {processBadge}
-            <SessionRowCardTimers session={session} />
-            {gatewayIcon}
+            {showAge ? (
+              <Tip label={absoluteAge} side="top">
+                <time
+                  aria-label={`${age}, ${absoluteAge}`}
+                  className="pointer-events-auto"
+                  dateTime={timestampDate.toISOString()}
+                >
+                  {age}
+                </time>
+              </Tip>
+            ) : (
+              figures.at(-1)
+            )}
           </span>
         </span>
       )
     })
-  } else if (flatMarks) {
-    trailing.push({
-      key: 'gateway',
-      node: flatMarks
-    })
   }
 
   // A chip that ends the slot hides whole; the figures handle their own tail.
-  const chipEndsSlot = trailing.length > 0 && !(card && figures.length) && !pinnedAge
-  const end = rowEndLayout(trailing.at(-1)?.key, chipEndsSlot, Boolean(pr), tail)
+  const chipEndsSlot = trailing.length > 0 && !figures.length && !pinnedAge
   // A handed-off session's live source is local, but it originated on a
   // messaging platform — surface that origin as a small badge so e.g. a
   // Telegram thread continued here still reads as Telegram.
   const handoffSource = handoffOriginSource(session.handoff_state, session.handoff_platform)
   const handoffLabel = handoffSource ? (sessionSourceLabel(handoffSource) ?? handoffSource) : null
+  // The same resolved state the row's dot paints, so the arc and the dot cannot
+  // contradict each other. A selector, not a plain useStore: the map is rebuilt
+  // whenever any session's status changes, but a row only repaints on its own.
+  const dotState = useStoreSelector($sessionDotStateById, states => states[session.id] ?? 'idle')
+  const liveTurn = hasLiveTurn(dotState)
 
   // Card header line: the workspace this belongs to — the project when it
   // resolves (same function the session color reads, so name and tint agree;
@@ -339,10 +273,7 @@ function SidebarSessionRowImpl({
   // a row only repaints when its own label actually changes — and one-line
   // rows always select null.
   const context = useStoreSelector($projects, projects =>
-    card
-      ? (sessionProjectLabel(session, projects, t.sidebar.projects.home) ??
-        (pathLeaf(session.cwd) || t.sidebar.projects.home))
-      : null
+    card ? (sessionProjectLabel(session, projects) ?? (pathLeaf(session.cwd) || t.sidebar.projects.home)) : null
   )
 
   // Card footer line: which model worked on it and how big it got. Rendered
@@ -368,22 +299,6 @@ function SidebarSessionRowImpl({
   // against it. In the card it renders INSIDE the header row instead — the
   // shell column would span the card's full height and shave every line,
   // when only the header shares its line with the age and kebab.
-  // One action set feeds the right-click menu and the hover kebab.
-  const menuProps = {
-    archived: Boolean(session.archived),
-    onArchive,
-    onBranch,
-    onDelete,
-    onPin,
-    onToggleUnread,
-    pinned: isPinned,
-    profile: session.profile,
-    selectedRow: session,
-    sessionId: session.id,
-    title,
-    unread
-  }
-
   const actionsNode = (
     <div
       className="relative z-2 flex shrink-0 items-center justify-end gap-1"
@@ -401,21 +316,61 @@ function SidebarSessionRowImpl({
       onPointerDown={event => event.stopPropagation()}
     >
       {trailing.map(({ key, node }, index) => (
-        <span className={index === trailing.length - 1 ? end.lastChip : undefined} key={key}>
+        <span
+          className={
+            chipEndsSlot && index === trailing.length - 1 ? cn('inline-flex justify-end', TAIL_HIDES) : undefined
+          }
+          key={key}
+        >
           {node}
         </span>
       ))}
-      <RowHoverActions
-        actionsLabel={r.sessionActions}
-        archiveLabel={r.archive}
-        className={end.cluster}
-        menu={menuProps}
-      />
+      <SessionActionsMenu
+        archived={Boolean(session.archived)}
+        onArchive={onArchive}
+        onBranch={onBranch}
+        onDelete={onDelete}
+        onPin={onPin}
+        onToggleUnread={onToggleUnread}
+        ownerRoute={sessionOwnerRouteFromRow(session)}
+        pinned={isPinned}
+        profile={session.profile}
+        sessionId={session.id}
+        title={title}
+        unread={unread}
+      >
+        <Button
+          aria-label={r.sessionActions}
+          className={cn(
+            'size-5 rounded-[4px] bg-transparent text-transparent transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground group-hover:text-(--ui-text-tertiary) [&_svg]:size-3.5!',
+            trailing.length > 0 && 'absolute right-0',
+            pr && KEBAB_YIELDS
+          )}
+          data-session-actions
+          size="icon"
+          variant="ghost"
+        >
+          <Codicon name="kebab-vertical" size="0.875rem" />
+        </Button>
+      </SessionActionsMenu>
     </div>
   )
 
   return (
-    <SessionContextMenu {...menuProps}>
+    <SessionContextMenu
+      archived={Boolean(session.archived)}
+      onArchive={onArchive}
+      onBranch={onBranch}
+      onDelete={onDelete}
+      onPin={onPin}
+      onToggleUnread={onToggleUnread}
+      ownerRoute={sessionOwnerRouteFromRow(session)}
+      pinned={isPinned}
+      profile={session.profile}
+      sessionId={session.id}
+      title={title}
+      unread={unread}
+    >
       <SidebarRowShell
         actions={card ? undefined : actionsNode}
         className={cn(
@@ -438,10 +393,6 @@ function SidebarSessionRowImpl({
           className
         )}
         data-glass-opaque={dragging ? '' : undefined}
-        // ⌘⇧] / ⌘⇧[ read the drawn row order from this (sidebar-visible-order).
-        data-sidebar-session-id={session.id}
-        // ⌘] / ⌘[ stop on rows whose painted stripe is done / stuck.
-        data-sidebar-stripe={statusStripe ?? undefined}
         data-working={liveTurn ? 'true' : undefined}
         // The row runs BOTH drags off one press, and each declines outside its
         // own region — so no timing/arbitration rule is needed and neither can
@@ -481,11 +432,7 @@ function SidebarSessionRowImpl({
         style={style}
         {...rest}
       >
-        {/* The travelling arc marks the SELECTED row (what the pane shows),
-            not a working one: with several sessions busy the arcs drowned out
-            the current task. Working state stays on the status dot [daveey]. */}
-        {isSelected && <span aria-hidden="true" className="arc-border arc-row" />}
-        <SessionRowStatusStripe outcomePainted={outcomePainted} session={session} statusStripe={statusStripe} />
+        {showsRunningArc(dotState) && <span aria-hidden="true" className="arc-border arc-row" />}
         {/* #38072 finding 3: the row's body is a DIV, not a button — the
             reorder grabber (dnd-kit role="button" + tabIndex, kept for
             keyboard reorder, #83617) and the ⋯ trigger must be SIBLINGS of
@@ -515,7 +462,9 @@ function SidebarSessionRowImpl({
           // Middle-click = open in a new tab (browser muscle memory).
           {...middleClickHandlers(() => {
             triggerHaptic('selection')
-            openSession(session.id, () => undefined, 'tab')
+            openSession(session.id, () => undefined, 'tab', {
+              workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+            })
           })}
           onClick={event => {
             // Modifier-click gestures on a row (see `resolveSessionRowClick`):
@@ -531,7 +480,9 @@ function SidebarSessionRowImpl({
             const action = resolveSessionRowClick(event, { canOpenWindow: true })
 
             if (action === 'resume') {
-              onResume()
+              if (canOpenSessionOwner(session.id, sessionOwnerRouteFromRow(session))) {
+                onResume()
+              }
 
               return
             }
@@ -545,20 +496,23 @@ function SidebarSessionRowImpl({
             } else if (action === 'pin') {
               onPin()
             } else if (action === 'newTab') {
-              openSession(session.id, () => undefined, 'tab')
+              openSession(session.id, () => undefined, 'tab', {
+                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+              })
             } else {
-              openSession(session.id, () => undefined, 'window')
+              openSession(session.id, () => undefined, 'window', {
+                workspaceMode: 'sessions', ownerRoute: sessionOwnerRouteFromRow(session)
+              })
             }
           }}
         >
           {(() => {
             const leadNode = reorderable ? (
-              <SidebarRowGrab ariaLabel={handleLabel} dragging={dragging} dragHandleProps={dragHandleProps}>
+              <SidebarRowGrab ariaLabel={`Reorder ${title}`} dragging={dragging} dragHandleProps={dragHandleProps}>
                 {lead ?? (
                   <SessionStatusDot
                     branchStem={branchStem}
                     className="transition-opacity group-hover/handle:opacity-0 group-focus-within/handle:opacity-0"
-                    runningCardCount={runningCardCount(session)}
                     session={session}
                     storedSessionId={session.id}
                   />
@@ -566,14 +520,7 @@ function SidebarSessionRowImpl({
               </SidebarRowGrab>
             ) : (
               <SidebarRowLead className="overflow-hidden">
-                {lead ?? (
-                  <SessionStatusDot
-                    branchStem={branchStem}
-                    runningCardCount={runningCardCount(session)}
-                    session={session}
-                    storedSessionId={session.id}
-                  />
-                )}
+                {lead ?? <SessionStatusDot branchStem={branchStem} session={session} storedSessionId={session.id} />}
               </SidebarRowLead>
             )
 
@@ -604,13 +551,13 @@ function SidebarSessionRowImpl({
                         OverflowTip stays on the truncating label so its
                         scrollWidth measurement is unchanged. */}
                     <RowButton className={cn('block w-full rounded-sm text-left', SIDEBAR_FOCUS_VISIBLE)}>
-                      <OverflowTip label={label} placement="row">
+                      <OverflowTip label={title} placement="row">
                         <SidebarRowLabel
                           className="hover-marquee block font-normal group-hover:text-foreground group-data-[working=true]:text-foreground/90"
                           onPointerEnter={armMarquee}
                           onPointerLeave={disarmMarquee}
                         >
-                          <span className="hover-marquee-inner">{label}</span>
+                          <span className="hover-marquee-inner">{title}</span>
                         </SidebarRowLabel>
                       </OverflowTip>
                     </RowButton>
@@ -672,7 +619,7 @@ function SidebarSessionRowImpl({
                       button (same contract as the flat row: no onClick of its
                       own — the click bubbles to the body div's resolver). */}
                   <RowButton className={cn('block w-full rounded-sm text-left', SIDEBAR_FOCUS_VISIBLE)}>
-                    <OverflowTip label={label} placement="row">
+                    <OverflowTip label={title} placement="row">
                       <SidebarRowLabel
                         className={cn(
                           'hover-marquee text-[0.8125rem] font-medium text-(--ui-text-primary) group-data-[working=true]:text-foreground',
@@ -681,7 +628,7 @@ function SidebarSessionRowImpl({
                         onPointerEnter={armMarquee}
                         onPointerLeave={disarmMarquee}
                       >
-                        <span className="hover-marquee-inner">{label}</span>
+                        <span className="hover-marquee-inner">{title}</span>
                       </SidebarRowLabel>
                     </OverflowTip>
                   </RowButton>

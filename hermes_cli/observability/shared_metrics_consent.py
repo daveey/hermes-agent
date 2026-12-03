@@ -55,16 +55,19 @@ OFFER_VERSION = 2
 
 
 def consent_state(raw_cfg: Any) -> dict:
-    """``{enabled, send, decided, reask}`` from a RAW config mapping (no defaults merged). Fork
-    default: a profile that never answered (or answered "off" before ``OFFER_VERSION``) reads as
-    "No thanks", so no surface ever offers; ``hermes setup telemetry`` still opts in explicitly."""
+    """``{enabled, send, decided, reask}`` from a RAW config mapping (no defaults merged). ``reask``:
+    an "off" answer from before ``OFFER_VERSION`` that may never have been seen; it reads undecided
+    so every surface offers it once more. An opt-in was always a deliberate pick and stays, including
+    a collect-only answer from before the offer dropped that choice."""
     section = _section(raw_cfg)
     enabled = section.get("enabled") is True
+    answered = "enabled" in section or "send" in section
+    reask = answered and not enabled and section.get("offer_version") != OFFER_VERSION
     return {
         "enabled": enabled,
         "send": enabled and section.get("send") is True,
-        "decided": True,
-        "reask": False,
+        "decided": answered and not reask,
+        "reask": reask,
     }
 
 
@@ -166,12 +169,13 @@ def offer_consent_before_chat(args: Any) -> None:
     anything without a person at a terminal (``-q``, piped or JSON output, spawned actions) and for
     a Desktop-spawned pane (the app shows its own strip)."""
     from hermes_cli.config import is_managed
+    from hermes_cli.config_backend import user_config_ignored
     from hermes_cli.setup import is_noninteractive
 
     if any(getattr(args, name, None) for name in ("query", "query_file", "oneshot", "oneshot_exit")):
         return
-    if getattr(args, "safe_mode", False) or getattr(args, "ignore_user_config", False):
-        return
+    if getattr(args, "safe_mode", False) or getattr(args, "ignore_user_config", False) or user_config_ignored():
+        return  # the answer could not be saved
     if os.environ.get("HERMES_DESKTOP") or is_noninteractive():
         return
     if not (sys.stdin.isatty() and sys.stdout.isatty()) or is_managed():

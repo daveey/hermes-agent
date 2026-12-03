@@ -71,10 +71,6 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     """Strip machine-local runtime state (claims, PIDs, and above all the
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
-    from hermes_cli.kanban_containment_guard import inert_snapshot
-    from hermes_cli.kanban_usage_protocol import register
-    register(conn)  # Validate known fences; do not drop custody or authorize a summary.
-    inert_snapshot(conn)
     conn.execute("DELETE FROM kanban_notify_subs")
     conn.execute(
         """
@@ -152,7 +148,6 @@ def export_board(
         # Both name a location on the exporting machine; the importer
         # resolves its own.
         meta.pop("db_path", None)
-        meta.pop("dispatch_owner", None)  # Runtime-local, never portable authority.
         meta["default_workdir"] = None
         meta["project_id"] = None
         _write_json(staged / "board.json", meta)
@@ -328,7 +323,6 @@ def import_board(
 
         board_root = kb.board_dir(target)
         board_root.mkdir(parents=True, exist_ok=True)
-        # sqlite-sidecar-open: ok — detached archive extract, new board slug, no open connection.
         shutil.move(str(staged_db), str(board_root / "kanban.db"))
         for tree in ("attachments", "logs"):
             src = extracted / tree

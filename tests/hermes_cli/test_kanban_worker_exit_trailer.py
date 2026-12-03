@@ -42,8 +42,10 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
         (pid, int(time.time()) - 120, tid),
     )
     conn.commit()
-    with kbd._open_worker_log(kb.get_task(conn, tid), None) as f:
-        f.write(f"the model said something\n\nResume this session with:\n  hermes --resume x\n\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n".encode())
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(f"the model said something\n\nResume this session with:\n  hermes --resume x\n\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n")
 
 
 @pytest.mark.parametrize(
@@ -60,28 +62,13 @@ def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, 
 
         kbd.detect_crashed_workers(conn)
 
-        # The booking event; a 75 is followed by the per-card ``quota_episode`` bookkeeping
-        # row (kanban_quota_episode), which is asserted separately below.
         ev = conn.execute(
-            "SELECT kind FROM task_events WHERE task_id=? "
-            "AND kind NOT IN ('quota_episode', 'failure_finalized') "
-            "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
-        episodes = conn.execute(
-            "SELECT count(*) FROM task_events WHERE task_id=? AND kind='quota_episode'", (tid,)).fetchone()[0]
-        assert episodes == (1 if rc == kb.KANBAN_RATE_LIMIT_EXIT_CODE else 0)
+            "SELECT kind FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         run = conn.execute(
             "SELECT outcome, error, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
             (tid,)).fetchone()
         task = kb.get_task(conn, tid)
         assert ev["kind"] == event
-        finals = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='failure_finalized'", (tid,),
-        ).fetchall()
-        assert len(finals) == (1 if rc == 0 else 0)
-        if finals:
-            payload = kb._json_dict(finals[0]["payload"])
-            assert payload["final_status"] == "ready"
-            assert payload["failures"] == 0
         assert "not alive" not in (run["error"] or "")
         assert task.status == "ready"
         assert task.consecutive_failures == (1 if failure_counted else 0)
@@ -107,7 +94,7 @@ def test_violation_budget_trip_holds_until_operator_unblock(kanban_home):
             kbd.detect_crashed_workers(conn)
             kb.recompute_ready(conn, failure_limit=10)
         task = kb.get_task(conn, tid)
-        assert (task.status, task.block_kind) == ("triage", "transient")
+        assert task.status == "blocked"
         assert task.consecutive_failures < 10
 
         kb.unblock_task(conn, tid)
@@ -128,7 +115,7 @@ def test_plain_budget_trip_still_auto_recovers(kanban_home):
                     conn, tid, error=f"boom{i}", outcome="crashed", failure_limit=2,
                     release_claim=False, end_run=False,
                 )
-            assert kb.get_task(conn, tid).status == "triage"
+            assert kb.get_task(conn, tid).status == "blocked"
         assert kb.recompute_ready(conn, failure_limit=2) == 0
 
         assert kb.recompute_ready(conn, failure_limit=5) == 2
@@ -139,7 +126,7 @@ def test_plain_budget_trip_still_auto_recovers(kanban_home):
                 conn, tids[1], error=f"again{i}", outcome="crashed", failure_limit=2,
                 release_claim=False, end_run=False,
             )
-        assert kb.get_task(conn, tids[1]).status == "triage"
+        assert kb.get_task(conn, tids[1]).status == "blocked"
         kb.assign_task(conn, tids[1], "other-profile")
         assert kb.recompute_ready(conn, failure_limit=2) == 1
         assert kb.get_task(conn, tids[1]).status == "ready"

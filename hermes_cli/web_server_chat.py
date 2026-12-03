@@ -41,45 +41,6 @@ except ImportError:  # pragma: no cover - pywinpty / ptyprocess missing
 
     class PtyUnavailableError(RuntimeError):  # type: ignore[no-redef]
         """Stub when the platform PTY bridge cannot be imported."""
-
-
-if PtyBridge is not None:
-    _RawPtyBridge = PtyBridge
-
-    class PtyBridge(_RawPtyBridge):  # type: ignore[no-redef,valid-type,misc]
-        """Platform bridge + local-work custody of the child: reserved BEFORE fork/exec (kind
-        ``pty_child``), released only once ``close()`` has proven the leader exited. A child that
-        outlives close() keeps the token and latches the registry unknown. No registry: no-ops."""
-
-        _local_work_held = None
-
-        @classmethod
-        def spawn(cls, *args, **kwargs):
-            from agent import local_work_agent
-            held = local_work_agent.reserve("pty_child", "web_server_chat.PtyBridge.spawn")
-            try:
-                bridge = super().spawn(*args, **kwargs)
-            except BaseException:
-                local_work_agent.release(held)  # no child was created
-                raise
-            bridge._local_work_held = held
-            return bridge
-
-        def close(self) -> None:
-            try:
-                super().close()
-            finally:
-                held = self._local_work_held
-                if held is not None:
-                    try:
-                        exited = not self._proc.isalive()
-                    except Exception:  # health: allow BLE001 -- liveness unprovable: keep the token and latch unknown
-                        exited = False
-                    if exited:
-                        self._local_work_held = None
-                        held.release()
-                    else:
-                        held.mark_unknown("pty-child-exit-unverified")
 _RESIZE_RE = re.compile(rb"\x1b\[RESIZE:(\d+);(\d+)\]")
 _PTY_READ_CHUNK_TIMEOUT = 0.2
 
@@ -397,12 +358,6 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
     if not token:
         return "no_credential", "none"
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
-        from hermes_cli.web_server import _ssh_bootstrap_session
-
-        session = _ssh_bootstrap_session()
-        if session is not None:
-            ws._hermes_auth_identity = {
-                "user_id": session.user_id, "provider": session.provider}
         track(ws, generation_of(token))
         return None, "token"
     return "token_mismatch", "token"
@@ -566,7 +521,7 @@ def _resolve_chat_argv(
     argv, cwd = _make_tui_argv(PROJECT_ROOT / "ui-tui", tui_dev=False)
     # Secrets kept — the spawned agent needs provider creds.  An explicit profile
     # scope overrides HERMES_HOME before config is bridged into the env.
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=True)
     if profile_dir is not None:
         env["HERMES_HOME"] = str(profile_dir)
@@ -601,12 +556,12 @@ def _resolve_chat_argv(
     env["HERMES_TUI_DASHBOARD"] = "1"
 
     if resume:
-        _resume_db = _open_session_db_for_profile(
-            requested if profile_dir is not None else None, read_only=True)
+        resume_profile = requested if profile_dir is not None else None
+        store = _open_session_db_for_profile(resume_profile, read_only=True)
         try:
-            latest_resume, _latest_path = _session_latest_descendant(resume, _resume_db)
+            latest_resume, _latest_path = _session_latest_descendant(resume, store)
         finally:
-            _resume_db.close()
+            store.close()
         if latest_resume:
             resume = latest_resume
         env["HERMES_TUI_RESUME"] = resume

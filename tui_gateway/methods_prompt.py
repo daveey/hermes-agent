@@ -19,7 +19,7 @@ _GROUP_PROBE_FAILED_MSG = "Could not verify this group. Try again after the gate
 
 def _history_user_indices(history: list) -> list:
     """Indices of canonical live-user turns, including composite carriers."""
-    from agent.context_compressor import user_originated_turn_view
+    from session_rules.turns import user_originated_turn_view
     return [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
 
 
@@ -42,8 +42,7 @@ def _mem_db_pair_agrees(mem, db_msg) -> bool:
     if mem.get("role") != db_msg.get("role"):
         return False
     if mem.get("role") == "user":
-        from agent.context_compressor import user_originated_turn_view
-        from agent.memory_context import sanitize_context
+        from session_rules.turns import user_originated_turn_view, sanitize_context
         mem_view = user_originated_turn_view(mem)
         db_view = user_originated_turn_view(db_msg)
         if (mem_view is None) != (db_view is None):
@@ -80,19 +79,18 @@ def _load_durable_truncation_history(
     session_key = _submit_row_target_key(session) or str(fallback_sid or "")
     if not session_key:
         return []
+    from persistence.conversation.messages import ConversationRequest
     try:
-        with _session_db(session) as db:
-            get_conv = getattr(db, "get_messages_as_conversation", None)
-            if not callable(get_conv):
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None:
                 return None
-            history = get_conv(
-                session_key, repair_alternation=repair_alternation, include_row_ids=True)
+            return [message.as_openai_message() for message in persistence.messages.read_conversation(
+                session_key, ConversationRequest(repair_alternation=repair_alternation, include_row_ids=True))]
     except Exception:
         logger.debug(
             "prompt.submit: failed loading durable history for session %s", session_key,
             exc_info=True)
         return None
-    return history if isinstance(history, list) else None
 
 
 def _resolve_truncate_row_id(session: dict, history: list, target_row_id: int):
@@ -173,8 +171,7 @@ def _merge_carrier_holds_target_text(carrier: dict, db_msg: dict) -> bool:
     empty side drops out), so the target's sanitized text either IS the carrier's
     content or appears in it as a whole ``"\\n\\n"``-delimited part. Both views are
     user-originated by construction (the caller only visits user turns)."""
-    from agent.context_compressor import user_originated_turn_view
-    from agent.memory_context import sanitize_context
+    from session_rules.turns import user_originated_turn_view, sanitize_context
     mem_view = user_originated_turn_view(carrier)
     db_view = user_originated_turn_view(db_msg)
     if mem_view is None or db_view is None:
@@ -214,18 +211,19 @@ def _pending_reaction_notes(session: dict) -> str:
     except Exception:
         return ""
     try:
-        with _session_db(session) as db:
-            pending = None if db is None else db.take_unseen_reactions(session_key, author="user")
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            pending = None if persistence is None else persistence.messages.take_unseen_reactions(
+                session_key, author="user")
     except Exception:
         logger.debug("Failed to read pending reactions", exc_info=True)
         return ""
     notes = []
     for entry in pending or ():
-        snippet = (entry.get("text") or "").strip().replace("\n", " ")
+        snippet = (entry.text or "").strip().replace("\n", " ")
         if len(snippet) > 120:
             snippet = snippet[:120] + "…"
-        emoji = entry.get("emoji") or ""
-        whose = "their own" if entry.get("role") == "user" else "your"
+        emoji = entry.emoji or ""
+        whose = "their own" if entry.role == "user" else "your"
         if snippet:
             notes.append(f'[The user reacted {emoji} to {whose} message: "{snippet}"]')
         else:
@@ -249,7 +247,7 @@ def _consume_typed_stop_phrase(text, sid=None, *, emit: bool = True) -> bool:
         # server-side choke point every TUI submit passes through: this sidecar handler and the shared
         # owner's canonical prompt.submit. (The desktop's voice conversation is renderer-owned and never
         # flips the backend flag, so it handles its own typed stop client-side.)
-        from tools.voice_mode_transcript import is_voice_stop_phrase
+        from speech.voice_mode_transcript import is_voice_stop_phrase
         if not is_voice_stop_phrase(text):
             return False
     except Exception:  # an unreadable voice config never swallows the message: it reaches the agent
@@ -296,15 +294,16 @@ def _legacy_group_fence_error(rid, session, params):
     if not room_id:
         return None
     try:
-        from gateway.hosted_rooms import (
-            HostedRoomError, RoomProbeUnavailableError, default_db_path, probe_hosted_room,
-            probe_peer_room_reservation)
-        hosted = probe_hosted_room(default_db_path(), room_id=room_id)
+        from gateway.hosted_rooms import probe_hosted_room, probe_peer_room_reservation
+        from persistence.gateway.hosted_rooms import HostedRoomError, RoomProbeUnavailableError
+        from tui_gateway.methods_groups import _active_store
+        store = _active_store()
+        hosted = probe_hosted_room(store, placement="shared", room_id=room_id)
         peer = False
         if not hosted:
             from hermes_constants import profile_name_for_home
             peer = probe_peer_room_reservation(
-                default_db_path(), room_id=room_id, target_profile=(
+                store, placement="shared", room_id=room_id, target_profile=(
                     profile_name_for_home(session.get("profile_home"))
                     or str(params.get("profile") or "").strip()
                     or str(_current_profile_name() or "default").strip()))
@@ -462,7 +461,7 @@ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
     (#94486): its turns are counted from the physical durable rows, and every id that cannot be
     classified there counts as a turn (fail closed). On a durable-carrier cut the run's rows
     before the target survive (*survivor_ids*)."""
-    from agent.context_compressor import user_originated_turn_view
+    from session_rules.turns import user_originated_turn_view
     physical = None
     archived = 0
     for h_idx in _history_user_indices(history):
@@ -494,7 +493,7 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     if err is not None:
         return err, {}
     durable_prefix = resolved[3] if len(resolved) > 3 else None
-    from agent.context_compressor import history_before_user_originated_turn
+    from session_rules.turns import history_before_user_originated_turn
     if durable_prefix is not None:
         # Durable-boundary cut: the target row is physically present but merged into
         # a repaired live carrier; the physical rows strictly before it are the
@@ -540,21 +539,22 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     # after the in-memory rewrite would stack the new exchange on the "undone" turns).
     # Writes through _session_db (profile sessions own their state.db).
     fields = {}
-    with _session_db(session) as db:
-        if db is not None:
+    from persistence.conversation.messages import ReplaceMode
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is not None:
             try:
                 # NULL session_key (old CLI-origin sessions) would trip an FK violation.
-                # active_only=True: replace only the live (active=1) rows. In-place compaction (#38763)
+                # ARCHIVE_DROPPED replaces only the live (active=1) rows. In-place compaction (#38763)
                 # keeps the pre-compaction transcript as active=0/compacted=1 rows under this same session
-                # key; a bare replace_messages() would DELETE that durable archive on every edit/regenerate
+                # key; a destructive replace would DELETE that durable archive on every edit/regenerate
                 # — the same bug class #80216 fixed for /retry. On an uncompacted session all rows are
-                # active=1, so this is behaviorally identical to the full replace. archive_dropped: a rewind
+                # active=1, so this is behaviorally identical to the full replace. Archiving: a rewind
                 # overwrites turns the user may not have meant to drop, and this write is the last step
                 # before they are gone — three reported incidents ended here with nothing to restore from
                 # (#70516, #80763, #82756). Soft-archiving keeps them on disk (active=0) and in the FTS
                 # index, so a mis-aimed cut is recoverable instead of terminal. The live transcript is
                 # unchanged. Fall back to session id when session_key is NULL — CLI-origin sessions created
-                # before the session_key default fix have no key, and replace_messages(None) triggers an FK
+                # before the session_key default fix have no key, and a replace under None triggers an FK
                 # violation.
                 truncation_key = session.get("session_key") or sid
                 old_active_row_ids = _row_ids_of(history)
@@ -567,17 +567,29 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                         raise RuntimeError("could not load durable row identities for truncation")
                     old_active_row_ids.update(_row_ids_of(durable_rebind_history))
                 old_survivor_row_ids = [_message_row_id(message) for message in truncated]
-                # active_only: a bare replace would DELETE the compaction archive (active=0
-                # rows) on every edit.  archive_dropped: a mis-aimed cut stays recoverable.
-                db.replace_messages(
-                    truncation_key, truncated, active_only=True, archive_dropped=True,
+                # Only the live rows: a bare replace would DELETE the compaction archive (active=0
+                # rows) on every edit.  Archived, not deleted: a mis-aimed cut stays recoverable.
+                replaced = persistence.messages.replace_transcript(
+                    truncation_key, [_new_message(message) for message in truncated], ReplaceMode.ARCHIVE_DROPPED,
                     reject_active_turn_lease=True)
+                # The row state the write gave each message: a kept row only its id and uid, an inserted row
+                # its stored timestamp, ownership version and tool-call uids as well.
+                for message, row in zip(truncated, replaced.rows):
+                    message["_row_id"] = int(row.id)
+                    if row.message_uid:
+                        message["message_uid"] = row.message_uid
+                    if row.db_row_snapshot is not None:
+                        message.update(timestamp=row.timestamp, _db_row_snapshot=row.db_row_snapshot)
+                        if row.tool_call_uids is not None:
+                            message["_tool_call_uids"] = dict(row.tool_call_uids)
+                        if row.tool_call_uid is not None:
+                            message["_tool_call_uid"] = row.tool_call_uid
             except Exception as exc:
                 logger.error(
                     "prompt.submit: replace_messages failed for session %s (ordinal=%d); refusing "
                     "turn so memory and DB stay aligned: %s",
                     sid, ordinal, exc, exc_info=True)
-                return _err(rid, 5008, f"failed to persist history truncation: {exc}"), {}
+                return _err(rid, 5008, f"failed to persist history truncation: {_store_error_text(exc)}"), {}
             # Surface the survivors' live ids so the client rebinds its cached rowIds
             # (a strict-prefix cut keeps them unchanged since #82956; a divergent
             # rewrite mints new rows).  None entries: the client must drop that turn's id.
@@ -600,7 +612,7 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
 
 def _storage_error_data(failure, raw) -> dict:
     """Machine-readable error data: ``code`` lets a GUI pick a "Run doctor" / "Retry" action."""
-    from hermes_state_user_copy import storage_failure_details
+    from storage_user_copy import storage_failure_details
     return {"code": failure.code, "cause": failure.cause, "details": storage_failure_details(raw)}
 
 
@@ -614,20 +626,23 @@ def _reopen_if_finalized(db, session_id: str) -> None:
     live again. Best-effort: a failed read must not block the send."""
     if not session_id:
         return
-    try:
-        row = db.get_session(session_id)
-    except Exception:
-        logger.debug("finalized-session reopen check failed for %s", session_id, exc_info=True)
-        return
-    if row is not None and row.get("ended_at") is not None:
-        db.reopen_session(session_id)
+    with _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        try:
+            row = persistence.sessions.get(session_id)
+        except Exception:
+            logger.debug("finalized-session reopen check failed for %s", session_id, exc_info=True)
+            return
+        if row is not None and row.ended_at is not None:
+            persistence.sessions.reopen(session_id)
 
 
 def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
     """Lazily persist the DB row now that the user sent a message (a branch becomes real
     here), then the message itself (#111868: a freeze during the first build must leave a
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
-    from hermes_state_user_copy import describe_storage_failure
+    from storage_user_copy import describe_storage_failure
     try:
         if _ensure_session_db_row(session) is False:
             failure = describe_storage_failure(_db_error)
@@ -652,14 +667,14 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
                 rid, 5070,
                 "Session storage could not be written, so this message was not saved: the disk is full. "
                 "Free some disk space, then send your message again.",
-                data=_storage_error_data(failure, exc))
+                data=_storage_error_data(failure, _store_error_text(exc)))
         else:
             logger.warning("prompt.submit: session persist failed: %s", exc, exc_info=True)
             error = _err(
                 rid, 5071,
                 f"Session storage could not be written, so this message was not saved. Cause: {failure.gloss}. "
                 f"{failure.action} Then send your message again.",
-                data=_storage_error_data(failure, exc))
+                data=_storage_error_data(failure, _store_error_text(exc)))
     # No turn thread will start, so neither resume nor the busy queue may see
     # this rejected prompt as live. Release the slot a turn would normally own.
     with session["history_lock"]:
@@ -671,115 +686,31 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
     return error
 
 
-def _agent_init_failure_surface(session: dict, message: str) -> tuple[str, dict, str | None]:
-    """[daveey] ``(message, error_surface, boundary notice)`` for a turn whose agent build failed.
-
-    A build refused by the pinned route's subscription quota wall, or by a fallback chain whose pin and every
-    fallback are walled (``agent_failure.failure_route``, recorded by the build-failure handler), closes like
-    the pre-build refusal of that pin (``gateway/run_turn_runner.py`` ``_resolution_failure_result``): a
-    non-retryable ``route_refused`` card whose body names the reset in PT and /model, and the boundary copy
-    without "Send it again". Everything else stays ``agent_init_failed``."""
-    failure = session.get("agent_failure")
-    route = failure.get("failure_route") if isinstance(failure, dict) else None
-    if isinstance(route, dict):
-        try:
-            from agent.error_surface import _surface
-            from agent.model_routing_walls import walled_reply
-            walls = [(w["provider"], w["model"], w["resets_at"], w.get("kind", "quota"))
-                     for w in route.get("walls") or [route]]  # a record without ``walls`` is one route
-            reply = walled_reply(walls)
-            surface = _surface("gateway", "route_refused", False, walls[0][0], walls[0][1])
-        except Exception:  # health: allow BLE001 -- a malformed record keeps the generic card
-            logger.warning("prompt.submit: unusable failure_route %r", route, exc_info=True)
-        else:
-            from agent.turn_failure_copy import ROUTE_REFUSED_TURN_NOTICE
-            return reply, {**surface, "message": reply}, ROUTE_REFUSED_TURN_NOTICE
-    return message, {"layer": "runtime", "code": "agent_init_failed", "retryable": True}, None
-
-
-def _close_agent_init_failed_turn(
-        session: dict, message: str, error_surface: dict, notice: str | None = None) -> None:
-    """[daveey] Close the accepted user row of a turn whose agent build failed with the failed-turn boundary.
-
-    No agent ran, so neither ``agent/conversation_loop.py::_close_durable_failed_turn`` nor the gateway's
-    ``_hmwa_close_failed_turn`` exists on this path: without this row the chat's durable tail stays the
-    user row and its outcome reads ``unresolved{interrupted}`` forever instead of ``turn_failed``.
-    Idempotent on the DURABLE tail (``OPEN_TURN_TAIL_ROLES``), like the other two closers: a redelivery
-    or a tail another writer already closed is a no-op. No tool ran, so the copy is ``FAILED_TURN_NOTICE``
-    unless *notice* replaces it (a route refusal's ``ROUTE_REFUSED_TURN_NOTICE``).
-    Best-effort: the client frame still goes out when the store cannot be written."""
-    sid = str(session.get("session_key") or "")
-    if not sid:
-        return
-    try:
-        from agent.redact import redact_sensitive_text
-        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, OPEN_TURN_TAIL_ROLES
-        from hermes_state_errors import SessionTurnLeaseLostError
-
-        with _session_db(session) as db:
-            if db is None or db.latest_conversation_role(sid) not in OPEN_TURN_TAIL_ROLES:
-                return
-            error = redact_sensitive_text(str(message or "").strip()[:2000], force=True)
-            row = {"role": "assistant", "content": notice or FAILED_TURN_NOTICE,
-                   "display_kind": FAILED_TURN_DISPLAY_KIND,
-                   "display_metadata": {k: v for k, v in (("error", error), ("error_surface", error_surface)) if v}}
-            try:
-                db.append_message(sid, **row)
-            except SessionTurnLeaseLostError:
-                # Turn parked for an update: the boundary waits on the durable spool and lands after the resume.
-                from gateway.shutdown_flush import defer_row_for_parked_turn
-                if defer_row_for_parked_turn(sid, row) is None:
-                    raise
-    except Exception:  # health: allow BLE001 -- the terminal frame must still reach the client
-        logger.warning("prompt.submit: failed-turn boundary not written for %s", sid, exc_info=True)
-
-
 def _run_after_agent_ready(
     rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None,
-    hosted_images=None, latency_ids=None, *, auto_continue=True
+    hosted_images=None,
 ):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
     # The wait delivers the prompt when the still-running build completes, honors a cancel promptly, notices
     # the user once past the slow threshold, and only errors when the build itself fails or the bounded cap
     # expires. See #63078.
-    input_origin = session.pop("_submit_input_origin", "")  # [daveey] set by prompt.submit for this turn
     err = _wait_agent_for_prompt(session, rid, sid)
-    from tui_gateway.turn_admission import owns
-    with session["history_lock"]:
-        if not owns(session):
-            return
     if err:
-        message = (err.get("error") or {}).get("message", "agent initialization failed")
-        # Every exit before _run_prompt_submit is logged: its "tui prompt accepted" line never comes, and
-        # without this the accepted message reads in agent.log as one that silently never ran. [daveey]
-        logger.warning("prompt.submit: turn for session %s (%s) failed before the agent was ready: %s",
-                       sid, session.get("session_key") or "", str(message)[:300])
-        message, surface, notice = _agent_init_failure_surface(session, message)
-        _close_agent_init_failed_turn(session, message, surface, notice)
         # Terminal frame + retained snapshot (not a bare "error" event): the snapshot is
         # the only way resume shows this to a disconnected client.
-        # [daveey] retire_marker=False: the turn never reached _run_prompt_submit, so it wrote no marker.
-        _emit_terminal_turn_error(sid, session, message, error_surface=surface, retire_marker=False)
+        _emit_terminal_turn_error(
+            sid, session, (err.get("error") or {}).get("message", "agent initialization failed"),
+            error_surface={"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         with session["history_lock"]:
-            if not owns(session):
-                return
             session["running"] = False
             session["last_active"] = time.time()
-        from tui_gateway.turn_outcome import refresh_turn_outcome
-        refresh_turn_outcome(session)
         _emit("session.info", sid, _session_info(session.get("agent"), session))
         return
     with session["history_lock"]:
-        if not owns(session):
-            return
         if session.get("_turn_cancel_requested") or not session.get("running"):
             session["running"] = False
             _clear_inflight_turn(session)
-            reason = ("cancelled" if session.get("_turn_cancel_requested") else "session no longer running")
-            logger.info("prompt.submit: turn for session %s (%s) ended before the agent was ready: %s%s",
-                        sid, session.get("session_key") or "", reason,
-                        " (client gone)" if session.get("_client_gone_interrupt_requested") else "")
             # Without this emit the turn vanishes silently after {"status": "streaming"}.
             _emit("error", sid, {"message": (
                 "Turn cancelled before the agent was ready"
@@ -788,8 +719,7 @@ def _run_after_agent_ready(
             return
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-        image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author,
-        auto_continue=auto_continue, input_origin=input_origin, latency_ids=latency_ids)
+        image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author)
 
 
 _TRUNCATION_PARAMS = (
@@ -803,61 +733,12 @@ SESSION_OWNER_BUSY = "SESSION_OWNER_BUSY"
 SESSION_OWNER_UNCONFIRMED = "SESSION_OWNER_UNCONFIRMED"
 
 
-def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_submit, input_origin: str = "") -> dict:
+def _slot_refusal(rid, sid, session, text, params, refusal, internal_hosted_submit) -> dict:
     """The answer to a refused slot: a ledger refusal of a client submit goes to the owner's FIFO."""
     if getattr(refusal, "ledger_status", None) is not None and not internal_hosted_submit:
         return _submit_to_ledger_owner(rid, sid, session, text, params, refusal)
-    if (_transient_ownership_refusal(refusal) and not internal_hosted_submit
-            and not any(params.get(k) is not None for k in (
-                "truncate_before_row_id", "truncate_before_user_ordinal", "truncate_before_message_id", "rebind_message_ids"))):
-        if (queued := _queue_submit_behind_update_hold(
-                rid, sid, session, text, current_transport() or session.get("transport"),
-                turn_author=params.get("turn_author"), display_kind=params.get("display_kind"),
-                ownership_cause=refusal.ownership_cause,
-                input_origin=input_origin)) is not None:
-            return queued
     reason = getattr(refusal, "reason", None)
-    data = {"reason": reason} if reason else None
-    if reason == "SESSION_NOT_OWNED" and not internal_hosted_submit and params.get("display_kind") is None:
-        # [daveey] Another window's backend holds this chat only for a turn Hermes started itself: the
-        # Desktop takes it over and re-sends at once (its "Take over here" flow) instead of a card.
-        if (kind := _automation_holder_kind(session)) is not None:
-            if (queued := _queue_behind_background_turn(rid, sid, session, text, params, kind)) is not None:
-                return queued
-            data.update(auto_take_over=True, holder_turn_kind=kind)
-    return _err(rid, 4090, str(refusal), data)
-
-
-def _queue_behind_background_turn(rid, sid, session, text, params, kind):
-    """[daveey] The chat is held only by this host's gateway, for a turn Hermes started there (a Kanban notice or
-    close-out, ``gateway_background_holder``): queue the typed prompt in that gateway's FIFO to run right after the
-    turn, instead of the Desktop taking the chat over and killing it (``session_turn_lease_lost``, three hub chats on
-    2026-11-21). The answer is the RT-37 forwarded receipt, which the Desktop shows as a queued row. None (any other
-    holder, a message the FIFO cannot take, an owner that took nothing): the caller keeps the auto take-over."""
-    from tui_gateway import owner_forward
-    from tui_gateway.gateway_background_holder import gateway_background_holder
-    if not owner_forward.prompt_forwardable(session, text, params):
-        return None
-    if (gateway := gateway_background_holder(session, foreign_owner=_foreign_turn_owner)) is None:
-        return None
-    key = session.get("session_key") or sid
-    try:
-        receipt = owner_forward.forward_prompt(sid, session, text, endpoint=gateway.endpoint)
-    except owner_forward.OwnerUnconfirmed:
-        # It may already be queued there: a take-over plus a resend could run it twice.
-        return _err(rid, 4090, "The gateway is running a turn in this chat and did not confirm your message"
-                    " in time. It may already be queued there: check the chat before sending it again.",
-                    {"reason": SESSION_OWNER_UNCONFIRMED})
-    except Exception as exc:  # refused before its write, or never sent: nothing queued, take over as before
-        logger.info("queueing the typed prompt for %s behind the gateway's %s turn failed (%s); taking over instead",
-                    key, kind, exc, exc_info=True)
-        return None
-    if receipt.get("voice_stopped") is True:
-        return _ok(rid, {"voice_stopped": True})
-    logger.info("queued the typed prompt for %s behind the gateway's %s turn: admission=%s",
-                key, kind, receipt.get("admission_id"))
-    return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"), "forwarded": True,
-                     "queued_behind": kind})
+    return _err(rid, 4090, str(refusal), {"reason": reason} if reason else None)
 
 
 def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
@@ -922,10 +803,7 @@ def _lock_in_submit_turn(
     fields = {}
     with _session_turn_admission(session) as admitted:
         if not admitted:
-            from hermes_cli.backend_retirement import refusal_text
-            return _err(rid, 5035, refusal_text()), fields
-        if session.get("running"):
-            return _err(rid, 4009, "session busy", {"reason": "turn_claim_busy"}), fields
+            return _err(rid, 5035, "backend is retiring; reconnect to continue"), fields
         # The ownership check above ran before this lock: the idle reaper (which releases under it) may have
         # freed the lease since, and another surface claimed and extended the transcript. Re-claim here,
         # before the cut and the turn's writes; a refusal (an ActiveSessionRefusal str) writes nothing.
@@ -960,36 +838,19 @@ def _lock_in_submit_turn(
 
 def _claim_submit_turn(
     rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-    internal_hosted_submit, input_origin: str = ""):
+    internal_hosted_submit):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
-        return _slot_refusal(rid, sid, session, text, params, err, internal_hosted_submit, input_origin), {}
+        return _slot_refusal(rid, sid, session, text, params, err, internal_hosted_submit), {}
     return err, fields
 
 
-# Per-turn client surfaces that carry a model-bound note (session_notifications_surface._hud_surface_note);
+# Per-turn client surfaces that carry a model-bound note (session_notifications._hud_surface_note);
 # the canonical admission path shares the same set (gateway.session_surface).
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
-
-
-def _reopen_before_isolated_submit(sid, session):
-    try:
-        with _session_db(session) as db:
-            if db is not None:
-                _reopen_if_finalized(db, str(session.get('session_key') or ''))
-    except Exception:
-        logger.debug('finalized-session reopen before isolated dispatch failed for %s',
-                     sid, exc_info=True)
-
-
-def _submit_display_metadata(params):
-    title_preview = params.get('title_preview')
-    if isinstance(title_preview, str) and title_preview.strip():
-        return {'title_preview': title_preview[:1000]}
-    return None
 
 
 @method("prompt.submit")
@@ -997,30 +858,26 @@ def _(rid, params: dict) -> dict:
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
-    from hermes_cli.web_turn_stages import admit_trace
-    try:
-        latency_ids = admit_trace(params).get("latency_trace")
-    except ValueError as exc:
-        return _err(rid, 4000, str(exc))
     text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
     # Off-screen sends (widget intents) type the row so no client renders a bubble;
     # whitelisted to "hidden" — this RPC must not mint kinds.
     display_kind = "hidden" if params.get("display_kind") == "hidden" else None
-    display_metadata = _submit_display_metadata(params)
-    # [daveey] Stamp the last human-typed prompt (local and desktop-ssh clients) before any refusal: hermes-sync
-    # opens core-update drain windows only while the user is away (tui_gateway/human_input.py).
-    from tui_gateway.human_input import note_submit
-    input_origin = note_submit(rid, params, raw_text, session=_sessions.get(sid) if isinstance(sid, str) else None)
+    title_preview = params.get("title_preview")
+    display_metadata = (
+        {"title_preview": title_preview[:1000]}
+        if isinstance(title_preview, str) and title_preview.strip()
+        else None
+    )
     if (stopped := _typed_stop_phrase_response(rid, text, sid)) is not None:
         return stopped
     if params.get("interrupted"):
         # Client-side barge-in: latch so this turn's model message carries the note.
-        from tools.tts_streaming import mark_speech_interrupted
+        from speech.synthesis.streaming import mark_speech_interrupted
         mark_speech_interrupted()
     session, err = _sess_nowait(params, rid)
     if err:
         return err
-    from tools.bot_relay import DeliveryAuthor
+    from bots.relay import DeliveryAuthor
 
     # Only the relay handler can build a DeliveryAuthor. A dict here is a client claiming a sender.
     raw_author = params.get("_turn_author")
@@ -1040,7 +897,7 @@ def _(rid, params: dict) -> dict:
     if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
         # Refused HERE — before the busy queue, db row and agent build — so a refusal
         # leaves the session untouched.  The reason travels as machine-readable data.
-        return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit, input_origin)
+        return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit)
     # Rewritten every submit: a session alternates app window / HUD / live voice; a stale value misinforms.
     session["client_surface"] = params.get("surface") if params.get("surface") in _CLIENT_SURFACES else ""
     # Live-voice delegations carry the recent spoken transcript for the MODEL INPUT only (the persisted
@@ -1070,30 +927,13 @@ def _(rid, params: dict) -> dict:
     # history_lock is released (a non-interruptible tool may hold it); if the old turn
     # finished between the two acquisitions, retry the claim rather than strand this
     # prompt in a queue whose drain already ran.
-    raw_rebind_ids = params.get("rebind_survivor_row_ids")
-    requested_rebind_ids = (
-        {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
-        if isinstance(raw_rebind_ids, list) else None)
     while True:
         with session["history_lock"]:
-            busy = bool(session.get("running"))
-            busy_transport = t or session.get("transport")
-        if not busy:
-            err, survivor_fields = _claim_submit_turn(
-                rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-                internal_hosted_submit, input_origin)
-            if err is None:
+            if not session.get("running"):
                 break
-            if (err.get("error", {}).get("data") or {}).get("reason") == "turn_claim_busy":
-                continue
-            if (err.get("error", {}).get("code") == 5035 and not has_truncation and not internal_hosted_submit
-                    and (held := _queue_submit_behind_update_hold(
-                        rid, sid, session, text, busy_transport, turn_author=turn_author,
-                        display_kind=display_kind, input_origin=input_origin)) is not None):
-                return held
-            return err
-        if internal_hosted_submit:
-            return _err(rid, 4091, "hosted room member session is busy")
+            if internal_hosted_submit:
+                return _err(rid, 4091, "hosted room member session is busy")
+            busy_transport = t or session.get("transport")
         if has_truncation:
             # A rewind/edit/restore/regenerate must land as a truncation, never as a
             # steered correction or a plain follow-up queued to run after the live
@@ -1104,25 +944,18 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4009, "session busy")
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind, input_origin=input_origin)
+            display_kind=display_kind)
         if busy_response is not None:
             return busy_response
-    from tui_gateway.turn_admission import stage
-    # [daveey] The claimed turn's pre_llm_call input_origin; _run_after_agent_ready consumes it.
-    session["_submit_input_origin"] = input_origin
-    with stage(session):
-        return _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_author,
-            display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images, latency_ids)
-
-
-def _accept_turn_latency(latency_ids, sid, session):
-    from hermes_cli.web_turn_stages import accepted
-    profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
-    accepted(latency_ids, session.get("session_key") or sid, profile)
-
-
-def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_author,
-        display_kind, display_metadata, survivor_fields, hosted_terminal_callback, hosted_images=None, latency_ids=None):
+    raw_rebind_ids = params.get("rebind_survivor_row_ids")
+    requested_rebind_ids = (
+        {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
+        if isinstance(raw_rebind_ids, list) else None)
+    err, survivor_fields = _claim_submit_turn(
+        rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
+        internal_hosted_submit)
+    if err is not None:
+        return err
     if turn_isolation:
         if turn_author:
             logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
@@ -1133,20 +966,19 @@ def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_auth
         # applied inline), and the child's transcript writes must land in a live row
         # (#85303 review: the early return made _reopen_if_finalized unreachable on
         # this path). Best-effort like the helper: a failed read never blocks the send.
-        _reopen_before_isolated_submit(sid, session)
-        # [daveey] The remote turn consumes this submit's origin (prompt.submit's stash); a failed dispatch hands it
-        # back for the inline fallback's _run_after_agent_ready.
-        input_origin = session.pop("_submit_input_origin", "")
-        # Before the dispatch: the child's stages must not precede the hub's; the inline fallback keeps this mark.
-        _accept_turn_latency(latency_ids, sid, session)
+        try:
+            with _session_db(session) as db:
+                if db is not None:
+                    _reopen_if_finalized(db, str(session.get("session_key") or ""))
+        except Exception:
+            logger.debug("finalized-session reopen before isolated dispatch failed for %s",
+                         sid, exc_info=True)
         isolated_response = _submit_prompt_to_compute_host(
-            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-            input_origin=input_origin, latency_ids=latency_ids)
+            rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata)
         if not isolated_response.get("error"):
             # The truncation already happened inline above (memory + DB).
             isolated_response["result"].update(survivor_fields)
             return isolated_response
-        session["_submit_input_origin"] = input_origin
         # An ordinal/id alone is not consent. A client that carries a leftover ordinal into an ORDINARY
         # submit sends a request that is indistinguishable, field by field, from a real rewind — same
         # method, same shape, an in-range target — and the cut it asks for is a destructive
@@ -1167,13 +999,14 @@ def _dispatch_admitted_prompt(rid, sid, session, text, turn_isolation, turn_auth
     # A completed FAILED build must not wedge the session: rebuild, don't replay it.
     if not _restart_completed_failed_agent_build(sid, session, session.get("agent_ready")):
         _start_agent_build(sid, session)
-    if not turn_isolation:
-        _accept_turn_latency(latency_ids, sid, session)
-    _start_session_work(
-        lambda: _run_after_agent_ready(
+    run_thread = threading.Thread(
+        target=lambda: _run_after_agent_ready(
             rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
-            hosted_images, latency_ids),
-        name=f"prompt-wait-{sid}", session=session)
+            hosted_images),
+        daemon=True, name=f"prompt-submit-{sid}")
+    # Handle lets session.interrupt tell a live turn from a stuck `running` flag.
+    session["_run_thread"] = run_thread
+    run_thread.start()
     return _ok(rid, {"status": "streaming", **survivor_fields})
 
 
@@ -1391,8 +1224,8 @@ def _(rid, params: dict) -> dict:
     def body():
         from run_agent import AIAgent
         kwargs = _background_agent_kwargs(session["agent"], task_id)
-        with _side_agent_session_db(kwargs.get("session_db")) as session_db:
-            agent = AIAgent(**{**kwargs, "session_db": session_db})
+        with _side_agent_session_db(kwargs.get("session_db")) as session_db, _persistence_for(session_db) as persistence:
+            agent = AIAgent(**{**kwargs, "session_db": session_db, "persistence": persistence})
             try:
                 result = agent.run_conversation(user_message=text, task_id=task_id)
             finally:
@@ -1665,9 +1498,8 @@ def _spawn_side_agent(
                 cleanup()
             _clear_session_context(session_tokens)
 
-    if _start_session_work(run, name=f"side-agent-{task_id}", home=session.get("profile_home")) is None:
-        from hermes_cli.backend_retirement import refusal_text
-        return _err(rid, 5035, refusal_text())
+    if _start_session_work(run, name=f"side-agent-{task_id}") is None:
+        return _err(rid, 5035, "backend is retiring; reconnect to continue")
     return _ok(rid, {"task_id": task_id})
 
 
@@ -1713,9 +1545,9 @@ _PREVIEW_RESTART_HISTORY_NOTE = (
 # ── approvals ───────────────────────────────────────────────────────────────
 
 def _approval_reply(rid, result_key, call):
-    """``_ok({result_key: call(tools.approval)})``, 5004 on any failure."""
+    """``_ok({result_key: call(approval.gate)})``, 5004 on any failure."""
     try:
-        from tools import approval
+        from approval import gate as approval
         return _ok(rid, {result_key: call(approval)})
     except Exception as e:
         return _err(rid, 5004, str(e))
@@ -1731,7 +1563,7 @@ def _approval_respond_session_fallback(params: dict):
     request_id = str(params.get("request_id") or "")
     if request_id:
         try:
-            from tools.approval import list_gateway_approvals
+            from approval.gate import list_gateway_approvals
             with _sessions_lock:
                 live = list(_sessions.items())
             for sid, session in live:

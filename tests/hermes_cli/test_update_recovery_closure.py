@@ -31,9 +31,8 @@ BOOT = ("hermes_bootstrap.py", "hermes_constants.py", "hermes_cli/__init__.py", 
         "hermes_agent/compat/moves.py",
         "hermes_cli/_early_recovery.py", "hermes_cli/_parser.py", "hermes_cli/runtime_state.py",
         "hermes_cli/venv_sync.py", "hermes_cli/steward.py", "hermes_cli/stderr_timestamp.py",
-        "hermes_cli/launch_malloc.py", "hermes_cli/selection_observations.py", "hermes_cli/startup_observations.py",
         "hermes_cli/update_lock.py", "hermes_cli/update_custody.py", "pm/environments.py",
-        "pm/activation_receipt.py", "pm/filesystem.py", "pm/paths.py")
+        "pm/filesystem.py", "pm/paths.py")
 _HOLDER = ("import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
            "from hermes_cli.update_lock import UpdateLock\n"
            "lock = UpdateLock(path=Path(sys.argv[2]) / 'owner', install_root=Path(sys.argv[2]))\n"
@@ -59,6 +58,9 @@ def _killed_mid_write(tmp_path: Path, rel: str, committed: dict[str, str] | None
         return subprocess.check_output([git_exe, "-C", str(root), *args], env=env, text=True, encoding="utf-8").strip()
 
     git("init", "-q", "-b", "main")
+    # Git 2.55's auto-maintenance can pack this repo's loose objects after a commit (observed with
+    # this tree's hashes, not with main's): the corrupt cells below edit pre's loose blob in place.
+    git("config", "maintenance.auto", "false")
     git("config", "user.name", "t")
     git("config", "user.email", "t@example.invalid")
     git("add", "-A")

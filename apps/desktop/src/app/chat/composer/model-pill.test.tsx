@@ -8,8 +8,14 @@ import { type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import { ModelMenuCloseContext } from '@/app/shell/model-menu-panel'
 import { registry } from '@/contrib/registry'
 import { formatModelPillLabel } from '@/lib/model-status-label'
-import { $activeSessionId, $currentModel, $sessions, setCurrentModel, setCurrentModelSource } from '@/store/session'
-import type { SessionInfo } from '@/types/hermes'
+import {
+  $activeSessionId,
+  $currentModel,
+  setCurrentFastMode,
+  setCurrentModel,
+  setCurrentModelSource,
+  setCurrentServiceTier
+} from '@/store/session'
 
 import { COMPOSER_AREAS, type ComposerModelPillContext, type ComposerModelPillProvider } from './contrib'
 import { requestModelMenuToggle } from './focus'
@@ -26,8 +32,10 @@ const modelState = (over: Partial<ChatBarState['model']> = {}): ChatBarState['mo
 afterEach(() => {
   cleanup()
   $activeSessionId.set(null)
+  setCurrentFastMode(false)
   setCurrentModel('')
   setCurrentModelSource('')
+  setCurrentServiceTier('')
 })
 
 // #62055: a manual composer pick is sticky and silently overrides the
@@ -152,6 +160,7 @@ describe('ModelPill per-surface model label', () => {
       $reasoningEffortWire: atom(''),
       $runtimeId: atom('tile-runtime'),
       $storedId: atom('stored-tile'),
+      $transcriptStoredId: atom('stored-tile'),
       $turnStartedAt: atom<number | null>(null)
     }
 
@@ -269,90 +278,67 @@ describe('ModelPill label providers', () => {
   })
 })
 
-// t_b319a52a: a resumed chat whose agent is not loaded has no live model. The
-// pill used to render only the braille spinner (read as a grip icon, and never
-// said which model the chat was on); it must show the chat's STORED model.
-describe('ModelPill with a stored model and no live agent', () => {
-  const unloadedView = (): SessionView => ({
-    kind: 'tile',
-    $awaitingResponse: atom(false),
-    $busy: atom(false),
-    $cwd: atom(''),
-    $fast: atom(false),
-    $lastVisibleIsUser: atom(false),
-    $messages: atom([]),
-    $messagesEmpty: atom(false),
-    $model: atom(''),
-    $provider: atom(''),
-    $reasoningEffort: atom(''),
-    $reasoningEffortPending: atom(true),
-    $reasoningEffortWire: atom(''),
-    $runtimeId: atom('rt-unloaded'),
-    $storedId: atom('stored-opus'),
-    $turnStartedAt: atom<number | null>(null)
+describe('ModelPill speed-tier gating', () => {
+  it('omits Ultrafast when a live session reports fast=false for an unsupported model', () => {
+    $activeSessionId.set('live-gemini')
+    setCurrentFastMode(false)
+    setCurrentServiceTier('ultrafast')
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'gemini-4-neon', provider: 'gemini' })} />)
+
+    expect(screen.getByText('Gemini 4 Neon')).toBeTruthy()
+    expect(screen.queryByText(/Ultrafast/)).toBeNull()
   })
 
-  afterEach(() => {
-    $sessions.set([])
-  })
+  it('omits Ultrafast on a draft when model capabilities report no ultrafast support', () => {
+    $activeSessionId.set(null)
+    setCurrentFastMode(true)
+    setCurrentServiceTier('ultrafast')
 
-  it('renders the stored model label (not the spinner) with a loading tooltip', () => {
-    $sessions.set([
-      {
-        ended_at: null,
-        id: 'stored-opus',
-        input_tokens: 0,
-        is_active: false,
-        last_active: 0,
-        message_count: 4,
-        model: 'claude-opus-5-5',
-        model_provider: 'anthropic',
-        output_tokens: 0
-      } as unknown as SessionInfo
-    ])
-
-    for (const modelMenuContent of [undefined, <div key="menu" />]) {
-      const { container, unmount } = render(
-        <SessionViewProvider value={unloadedView()}>
-          <ModelPill disabled={false} model={modelState({ model: '', provider: '', modelMenuContent })} />
-        </SessionViewProvider>
-      )
-
-      expect(screen.getByTestId('model-pill-loading').textContent).toBe(formatModelPillLabel('claude-opus-5-5'))
-      expect(container.querySelector('.glyph-spinner')).toBeNull()
-      unmount()
-    }
-  })
-
-  it.each([false, true])('names an empty draft immediately (live menu: %s)', liveMenu => {
-    const view = unloadedView()
-    const liveModel = atom('')
-    view.$model = liveModel
-    view.$storedId = atom<string | null>(null)
-
-    const { container } = render(
-      <SessionViewProvider value={view}>
-        <ModelPill disabled={false} model={modelState({ model: '', provider: '', modelMenuContent: liveMenu ? <div /> : undefined })} />
-      </SessionViewProvider>
+    render(
+      <ModelPill
+        disabled={false}
+        model={modelState({
+          model: 'gemini-4-neon',
+          provider: 'gemini',
+          supportsFast: false,
+          supportsUltrafast: false
+        })}
+      />
     )
 
-    expect(container.querySelector('.glyph-spinner')).toBeNull()
-    expect(container.textContent).toContain('Switch model')
-    act(() => liveModel.set('claude-opus-5-5'))
-    expect(container.textContent).toContain('Opus 5.5')
-    act(() => liveModel.set(''))
-    expect(container.querySelector('.glyph-spinner')).toBeNull()
-    expect(container.textContent).toContain('Switch model')
+    expect(screen.getByText('Gemini 4 Neon')).toBeTruthy()
+    expect(screen.queryByText(/Ultrafast/)).toBeNull()
   })
 
-  it('never spins for a stored chat whose row is not loaded; names itself as the picker', () => {
-    const { container } = render(
-      <SessionViewProvider value={unloadedView()}>
-        <ModelPill disabled={false} model={modelState({ model: '', provider: '', modelMenuContent: <div /> })} />
-      </SessionViewProvider>
+  it('omits Ultrafast on a draft before model capabilities load', () => {
+    $activeSessionId.set(null)
+    setCurrentFastMode(true)
+    setCurrentServiceTier('ultrafast')
+
+    render(<ModelPill disabled={false} model={modelState({ model: 'gemini-4-neon', provider: 'gemini' })} />)
+
+    expect(screen.getByText('Gemini 4 Neon')).toBeTruthy()
+    expect(screen.queryByText(/Ultrafast/)).toBeNull()
+  })
+
+  it('shows Ultrafast when both fastMode and ultrafast support are true', () => {
+    $activeSessionId.set('live-codex')
+    setCurrentFastMode(true)
+    setCurrentServiceTier('ultrafast')
+
+    render(
+      <ModelPill
+        disabled={false}
+        model={modelState({
+          model: 'openai/gpt-6.1-sol',
+          provider: 'openai-codex',
+          supportsFast: true,
+          supportsUltrafast: true
+        })}
+      />
     )
 
-    expect(container.querySelector('.glyph-spinner')).toBeNull()
-    expect(container.textContent).toContain('Switch model')
+    expect(screen.getByText('GPT-6.1-sol · Ultrafast')).toBeTruthy()
   })
 })

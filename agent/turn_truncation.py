@@ -163,7 +163,8 @@ def normalize_response_for_agent(agent: Any, response: Any) -> Any:
     """One OpenAI-style message from any transport; Anthropic strips the OAuth tool prefix."""
     if agent.api_mode == "anthropic_messages":
         return agent._get_transport().normalize_response(
-            response, strip_tool_prefix=agent._is_anthropic_oauth
+            response, strip_tool_prefix=agent._is_anthropic_oauth,
+            tool_names=getattr(agent, "valid_tool_names", None),
         )
     return agent._get_transport().normalize_response(response)
 
@@ -379,12 +380,18 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
 
 
 def _model_output_limit(agent: Any) -> Optional[int]:
-    """The model's real max output tokens when Hermes knows it, else None."""
-    if getattr(agent, "api_mode", None) != "anthropic_messages":
-        return None
-    # Local: only Anthropic-Messages turns need the adapter module.
-    from agent.anthropic_adapter import _get_anthropic_max_output
-    return _get_anthropic_max_output(getattr(agent, "model", None) or "")
+    """The model's real max output tokens when Hermes knows it, else None: Claude on the Messages wire
+    and on Bedrock Converse (the Converse builder sends that same ceiling when no cap is configured)."""
+    model = getattr(agent, "model", None) or ""
+    api_mode = getattr(agent, "api_mode", None)
+    # Local: only these wires need the adapter modules.
+    if api_mode == "anthropic_messages":
+        from agent.anthropic_adapter import _get_anthropic_max_output
+        return _get_anthropic_max_output(model)
+    if api_mode == "bedrock_converse":
+        from agent.bedrock_adapter import claude_output_ceiling
+        return claude_output_ceiling(model)
+    return None
 
 
 def boosted_output_cap(agent: Any, requested_cap: Optional[int], n: int, base: Optional[int] = None) -> int:
@@ -491,6 +498,12 @@ def recover_from_truncation(
     else:
         _banner = "Response truncated (finish_reason='length') - model hit max output tokens"
     agent._vprint(f"{agent.log_prefix}⚠️  {_banner}", force=True, diagnostic=True)
+    logger.info(
+        "%sAPI call #%s truncated: finish_reason=%s out=%s cap=%s model=%s",
+        agent.log_prefix, api_call_count, finish_reason,
+        normalize_usage(getattr(response, "usage", None), provider=agent.provider, api_mode=agent.api_mode).output_tokens,
+        agent._requested_output_cap_from_api_kwargs(api_kwargs), agent.model,
+    )
 
     # #106260: a context-overflow error after partial delivery must not seed a
     # continuation. _partial_stream_stub marks such stubs _overflow_terminal and
@@ -555,22 +568,24 @@ _CODEX_REPLAY_KEYS = (
     "codex_reasoning_items", "codex_message_items",
 )
 
+
+def _position_continuation_after_prior(prior: dict, incoming: dict) -> dict:
+    """A merged partial can keep a checkpoint from a different response's index space."""
+    fields = ("codex_reasoning_items", "codex_message_items")
+    last = max((i["_codex_output_index"] for key in fields for i in prior.get(key) or []
+                if isinstance(i, dict) and type(i.get("_codex_output_index")) is int), default=-1)
+    if last < 0:
+        return incoming
+    rebased = incoming.copy()
+    for key in fields:
+        if items := incoming.get(key):
+            rebased[key] = [dict(i, _codex_output_index=i["_codex_output_index"] + last + 1)
+                            if isinstance(i, dict) and type(i.get("_codex_output_index")) is int else i for i in items]
+    return rebased
+
 # Third return value of ``continue_codex_incomplete``: the reasoning-only stall was handed to a
 # fallback provider — the caller re-syncs the system prompt identity and continues the turn.
 CODEX_FALLBACK_ACTIVATED = "codex_fallback_activated"
-
-
-def _codex_continuation_reason(interim_msg: dict[str, Any], has_content: bool) -> str:
-    """Short label for why a Codex response did not end the turn (log only, never message text)."""
-    if has_content:
-        return "partial_text"
-    phases = {
-        str(item.get("phase") or "").strip().lower()
-        for item in interim_msg.get("codex_message_items") or [] if isinstance(item, dict)
-    }
-    if "commentary" in phases:
-        return "commentary_only"
-    return "reasoning_only" if interim_msg.get("codex_reasoning_items") or interim_msg.get("reasoning") else "empty"
 
 
 def continue_codex_incomplete(
@@ -615,14 +630,6 @@ def continue_codex_incomplete(
     reasoning_only = not interim_has_content and not getattr(assistant_message, "tool_calls", None)
     agent._codex_reasoning_only_streak = agent._codex_reasoning_only_streak + 1 if reasoning_only else 0
     streak = agent._codex_reasoning_only_streak
-    # [daveey] Every extra model call this path makes is otherwise invisible in agent.log (the _vprint
-    # below is diagnostic-only): name why the turn continued, with no message text.
-    _status = getattr(response, "status", None)
-    logger.info(
-        "%sCodex continuation %d/3: reason=%s response_status=%s tools_offered=%s reasoning_only_streak=%d",
-        getattr(agent, "log_prefix", ""), n, _codex_continuation_reason(interim_msg, interim_has_content),
-        _status if isinstance(_status, str) else None, bool(getattr(agent, "valid_tool_names", None)), streak,
-    )
 
     if interim_has_content or interim_has_reasoning or interim_has_codex_reasoning or interim_has_codex_message_items:
         last_msg = messages[-1] if messages else None
@@ -644,6 +651,7 @@ def continue_codex_incomplete(
             and same_visible_output
         ):
             # Duplicate: refresh replay state in place, no re-emitted commentary.
+            interim_msg = _position_continuation_after_prior(last_msg, interim_msg)
             for _key in _CODEX_REPLAY_KEYS:
                 if _key not in interim_msg:
                     continue
@@ -738,10 +746,6 @@ class RefusalVerdict:
     action: str
     result: Optional[dict[str, Any]]
     active_system_prompt: Any
-    # History-triggered refusal (compacted; ``_retry.restart_with_compressed_messages`` armed): the
-    # request to resend.
-    messages: Any = None
-    conversation_history: Any = None
 
 
 def handle_content_policy_refusal(
@@ -749,7 +753,7 @@ def handle_content_policy_refusal(
     messages: list[dict[str, Any]], api_messages: Any, api_kwargs: Any, active_system_prompt: Any,
     conversation_history: Any, api_call_count: int, effective_task_id: Any, turn_id: Any,
     api_request_id: Any, api_start_time: float, retry_count: int, max_retries: int,
-    current_turn_user_idx: Any = None, system_message: Any = None,
+    current_turn_user_idx: Any = None,
 ) -> RefusalVerdict:
     """HTTP-200 refusal (``finish_reason`` ``content_filter`` / ``guardrail_intervened``).
     Deterministic for the unchanged prompt — never retried: one configured-fallback try,
@@ -798,27 +802,9 @@ def handle_content_policy_refusal(
         active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
         return RefusalVerdict("break", None, active_system_prompt)
 
-    # A refusal before any model round judged only history + this message: compact the history once
-    # and resend the same message (agent/turn_refusal_history.py).
-    from agent.turn_refusal_history import HISTORY_REFUSAL_COPY, history_refusal_step
-    _step = history_refusal_step(
-        agent, messages=messages, current_turn_user_idx=current_turn_user_idx, turn_id=turn_id,
-        system_message=system_message,
-        effective_task_id=effective_task_id,
-    )
-    if _step is not None and _step.outcome == "retry":
-        agent._buffer_diagnostic_status(
-            "⚠️ The safety filter refused this chat's earlier history — compacting it and retrying once...")
-        _retry.restart_with_compressed_messages = True
-        if _step.system_prompt:
-            active_system_prompt = _step.system_prompt
-        return RefusalVerdict("break", None, active_system_prompt, messages=_step.messages,
-                              conversation_history=_step.conversation_history)
-
     agent._flush_status_buffer()
     agent._emit_diagnostic_status("⚠️ The model declined to respond to this request (safety refusal).")
-    _copy = HISTORY_REFUSAL_COPY.format if _step is not None else content_policy_copy
-    _refusal_response = "⚠️ " + _copy(
+    _refusal_response = "⚠️ " + content_policy_copy(
         label=provider_label_for(agent.provider),
         summary=_refusal_text or "the model returned no explanation",
     )
@@ -836,22 +822,23 @@ def handle_content_policy_refusal(
     # dropped.
     _db = getattr(agent, "_session_db", None)
     if _db is not None:
+        from agent.agent_init_session import agent_interface
+        _store = agent_interface(agent)
         with suppress(Exception):
-            _db.flush_token_counts()
+            if _store is not None:
+                _store.usage.flush_usage()
+            else:
+                _db.flush_token_counts()
     # Hand back the CLEAN pre-refusal history, not the loop's ``conversation_history``: an in-place
     # compaction this turn rewrote that baseline into ``list(messages)`` — the whole poisoned working
     # set including the refused request + tool rounds — so returning it would re-poison CLI/ACP memory
     # even after the owner cleans the durable transcript (#149708 review). Build it from the real
     # turn boundary, and carry the refused run's durable boundary row so the owner drops the exact turn.
-    from agent.turn_context import (
-        current_turn_ran_actions, history_before_current_turn, refused_turn_boundary_row_id,
-    )
+    from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
     clean_history = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
     _boundary_row_id = refused_turn_boundary_row_id(messages, current_turn_user_idx)
     return RefusalVerdict("return", _content_policy_blocked_result(
         clean_history, api_call_count, final_response=_refusal_response,
         error_detail=_refusal_text or "model declined (content_filter)",
-        refusal_category=_stop_details.get("category") if isinstance(_stop_details, dict) else None,
         boundary_row_id=_boundary_row_id,
-        ran_actions=current_turn_ran_actions(messages, current_turn_user_idx),
     ), active_system_prompt)

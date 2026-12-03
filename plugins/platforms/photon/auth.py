@@ -27,7 +27,7 @@ except ImportError:  # pragma: no cover - httpx is a hermes dependency
     httpx = None  # type: ignore[assignment]
 
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 import contextlib
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ def _load_auth() -> dict[str, Any]:
 
 def _save_auth(data: dict[str, Any]) -> None:
     path = _auth_json_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_under_hermes_home(path.parent)  # a dead profile home raises instead of coming back
     # Random per-process temp name (no collisions / pre-planted symlinks), created 0o600
     # atomically via O_EXCL so the bearer token is never world-readable at umask.
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
@@ -464,8 +464,8 @@ def login_device_flow(
         _safe(lambda: on_user_code(code))
     if open_browser:
         with contextlib.suppress(Exception):
-            from hermes_cli import top_level_env  # late: the clean opener
-            top_level_env.open_url_for_person(code.verification_uri_complete or code.verification_uri, new=2)
+            import webbrowser
+            webbrowser.open(code.verification_uri_complete or code.verification_uri, new=2)
     first_token = poll_for_token(code, client_id=client_id)
     token = _validated_dashboard_token([_DeviceTokenCandidate(source="poll", token=first_token)])
     store_photon_token(token)

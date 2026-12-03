@@ -11,17 +11,21 @@ export const enBoot = {
       loadingSessions: 'Loading recent sessions',
       retryingRemoteBackend: 'Reconnecting to the remote Hermes backend…',
       startingDesktopConnection: 'Starting desktop connection',
-      startingHermesDesktop: 'Starting Hermes Desktop…',
-      waitingForRemoteUpdate: 'Waiting for the remote Hermes update to finish…'
+      startingHermesDesktop: 'Starting Hermes Desktop…'
+    },
+    // The Webapp's boot copy: a browser tab does not name the Desktop app (lib/boot-copy).
+    webapp: {
+      ready: 'Hermes is ready',
+      steps: {
+        startingConnection: 'Starting connection',
+        startingHermes: 'Starting Hermes…'
+      }
     },
     errors: {
       backgroundExited:
         'The service that runs your chats closed unexpectedly. Restart it to keep going — your chats and settings are safe.',
       backgroundExitedDuringStartup: 'Hermes stopped right after it started.',
       backendStopped: 'Hermes stopped working in the background',
-      backendUpdating: 'Updating Hermes…',
-      backendUpdatingMessage:
-        'Hermes is restarting to finish an update. Your chats will reconnect on their own.',
       restartHermes: 'Restart Hermes',
       openLogs: 'Open logs',
       desktopBootFailed: "Hermes couldn't start",

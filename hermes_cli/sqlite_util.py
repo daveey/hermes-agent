@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterator
 
+
 def open_db(
     path: Path | str,
     *,
@@ -36,14 +37,11 @@ def open_db(
     three. Only the transient ``database is locked`` from that pragma is retried (``wal_lock_retries``):
     a first opener initializing a shared DB can make it ignore the busy timeout, notably on Windows.
     """
-    from hermes_constants import mkdir_under_hermes_home
-    from hermes_state_wal import apply_wal_with_fallback
+    from sqlite_support import apply_wal_with_fallback
 
     path = Path(path)
-    # Shared-state is cross-process coordination, not an Aurora transcript replica.
-    # It must retain its on-disk identity even when state.db is served by Aurora.
-    # A detached reader must not reconstruct a retired named profile home.
-    mkdir_under_hermes_home(path.parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
     conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:
         conn.row_factory = row_factory

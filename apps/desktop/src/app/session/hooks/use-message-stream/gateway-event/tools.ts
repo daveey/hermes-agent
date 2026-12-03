@@ -8,9 +8,9 @@ import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
 import { flashPetActivity, setPetActivity } from '@/store/pet'
 import { recordPreviewArtifact, reofferPreviewArtifact } from '@/store/preview-status'
-import { sessionHasOpenInputRequest } from '@/store/prompts'
 import { $sessionStates, storedSessionIdForRuntimeId } from '@/store/session-states'
 import { setupBeatResult } from '@/store/setup-beat'
+import { $setupGuideOnboarding } from '@/store/shell-policy'
 import { isTerminalSubagentCompletion, pruneDelegateFallbackSubagents, upsertSubagent } from '@/store/subagents'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
@@ -43,28 +43,13 @@ function recordToolPreview(ctx: GatewayEventContext, sessionId: string, cwd: str
   }
 }
 
-/** A completed tool drops the session's "needs input" flag — but only when NO input request is still open on it.
- *  "Some tool finished" says nothing about the request the user is looking at: an unrelated, delayed or replayed
- *  completion (a resumed turn re-delivering earlier results, an update cancel + reissue) would otherwise turn a live
- *  question's red into a plain row. The request's own answer / clarify.settled / request.cancel (request-correlated,
- *  input-requests.ts) clears the parked card first, so by the time its own tool.complete lands nothing is open and the
- *  flag drops here as before. */
-function releaseNeedsInputWhenSettled(
-  sessionId: string,
-  updateSessionState: GatewayEventContext['deps']['updateSessionState']
-) {
-  if (!sessionHasOpenInputRequest(sessionId)) {
-    updateSessionState(sessionId, state => (state.needsInput ? { ...state, needsInput: false } : state))
-  }
-}
-
 /** What a completed tool leaves behind outside its row: a preview target or a committed layout. */
 function noteToolOutcome(ctx: GatewayEventContext, sessionId: string, cwd: string, pendingProduction: boolean): void {
   if (!ctx.deps.sessionInterrupted(sessionId)) {
     recordToolPreview(ctx, sessionId, cwd, pendingProduction)
   }
 
-  if (!ctx.event.replayed && appliedLayout(ctx.payload?.name, ctx.payload?.result)) {
+  if (!$setupGuideOnboarding.get() && !ctx.event.replayed && appliedLayout(ctx.payload?.name, ctx.payload?.result)) {
     leaveIntroOnLayout()
   }
 }
@@ -204,7 +189,11 @@ export function handleToolEvent(ctx: GatewayEventContext): boolean {
         }
       }
 
-      releaseNeedsInputWhenSettled(sessionId, updateSessionState)
+      // A pending clarify blocks the turn, so the first tool.complete after
+      // one is the clarify resolving — drop the "needs input" flag here so
+      // the sidebar indicator clears as soon as it's answered, not only at
+      // message.complete.
+      updateSessionState(sessionId, state => (state.needsInput ? { ...state, needsInput: false } : state))
 
       // terminal/process tool calls are the only things that spawn or reap
       // background processes — sync the composer status stack right after,

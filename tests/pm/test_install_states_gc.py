@@ -19,16 +19,7 @@ def _state(installs, key, project_root):
     (state / "inputs").mkdir(parents=True)
     (state / "inputs" / ".project-root").write_text(str(project_root), encoding="utf-8")
     (state / "environments" / "gen" / "venv").mkdir(parents=True)
-    _age(state)
     return state
-
-
-def _age(state):
-    old = time.time() - 7200
-    for parent, dirs, files in os.walk(state):
-        for name in dirs + files:
-            os.utime(os.path.join(parent, name), (old, old))
-    os.utime(state, (old, old))
 
 
 def test_startup_prune_reclaims_only_provably_deleted_checkouts(tmp_path, monkeypatch):
@@ -68,8 +59,6 @@ def test_held_orphan_is_kept(tmp_path):
                       runtime / "pm-runtime" / "generations" / "gen" / ".leases"):
         lease_dir.mkdir(parents=True)
         fds.append(os.open(lease_dir / "reader", os.O_CREAT | os.O_RDWR, 0o600))
-    for state in (locked, leased, runtime):
-        _age(state)
     assert all(lock_fd(fd, wait=False) for fd in fds)
     try:
         assert collect_orphan_install_states(installs) == []
@@ -88,14 +77,12 @@ def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
     state = _state(installs, "aaaa", tmp_path / "gone")
     stuck = state / "environments" / "gen" / "venv"
     (stuck / "pyvenv.cfg").write_text("", encoding="utf-8")
-    _age(state)
     stuck.chmod(0o500)  # its entries cannot be unlinked: the removal stops part-way
     try:
         assert collect_orphan_install_states(installs) == []
         assert orphan_install_states(installs) == [state]
     finally:
         stuck.chmod(0o700)
-    _age(state)  # Partial removal touched dirs; retry after another idle window.
     assert collect_orphan_install_states(installs) == [state] and not state.exists()
 
 
@@ -139,9 +126,7 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
     assert state.exists() is not reclaimed
 
 
-# Fork: renamed from upstream `_age(state, days)`; the merge kept both helpers and the
-# second silently shadowed the fork's one-argument `_age`.
-def _age_days(state, days):
+def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
         os.utime(path, (then, then), follow_symlinks=False)
@@ -165,7 +150,7 @@ def test_retention_comes_from_the_store_owner_not_the_active_profile(tmp_path, r
         installs = pm.environments.installs_root()
         assert installs == root / "installs"
         state = _state(installs, "aaaa", tmp_path / "unmounted" / "checkout")
-        _age_days(state, 30)
+        _age(state, 30)
         assert (collect_orphan_install_states(installs) == [state]) is reclaimed
     finally:
         reset_hermes_home_override(token)
@@ -182,7 +167,7 @@ def test_symlinked_installs_reads_retention_from_the_home_not_the_link_target(tm
     target.mkdir(parents=True)
     (root / "installs").symlink_to(target, target_is_directory=True)
     state = _state(root / "installs", "aaaa", tmp_path / "unmounted" / "checkout")
-    _age_days(state, 30)
+    _age(state, 30)
     assert collect_orphan_install_states(root / "installs") == []
     assert state.exists() and sorted(p.name for p in target.parent.iterdir()) == ["installs"]
 
@@ -197,7 +182,7 @@ def test_state_used_while_another_orphan_is_removed_is_kept(tmp_path, monkeypatc
     deleted = _state(installs, "aaaa", tmp_path / "home" / "cache" / "scratch" / "gone")
     used = _state(installs, "bbbb", tmp_path / "unmounted" / "checkout")
     (used / "environments" / "gen" / ".lease-managed").touch()
-    _age_days(used, 30)
+    _age(used, 30)
     rmtree = pm.install_states.shutil.rmtree
 
     def remove_then_launch(path, *args, **kwargs):

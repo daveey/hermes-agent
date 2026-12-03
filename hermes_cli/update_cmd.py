@@ -33,7 +33,6 @@ from hermes_cli import update_cmd_commit as _commit
 from hermes_cli import update_cmd_posix_pause as _posix_pause
 from hermes_cli.update_cmd_pause_gate import _checkout_move, _moves_for
 from hermes_cli import update_cmd_check as _check
-from hermes_cli import update_up_to as _up_to
 
 # Re-exports: every split-module name stays reachable (and monkeypatchable) as update_cmd.<name>.
 from hermes_cli.update_abort_recovery import (
@@ -83,7 +82,7 @@ from hermes_cli.update_cmd_stash import (
     _reject_unsafe_stash_restore, _resolve_stash_selector, _restore_stashed_changes,
     _restored_python_paths, _stash_apply_failed_only_on_existing_untracked,
     _stash_local_changes_if_needed, _target_would_move_head, _unrestored_autostash_notice,
-    _warn_orphaned_update_autostashes, recover_flipped_bare_checkout)
+    _warn_orphaned_update_autostashes)
 from hermes_cli.update_cmd_config import (
     _LAST_SIBLING_SNAPSHOTS, _check_and_apply_config_migration, _migrate_sibling_profile_configs,
     _print_items, _reload_config_modules, _run_config_check_fresh, _run_migrate_config_fresh)
@@ -104,8 +103,8 @@ from hermes_cli.update_cmd_git import (
     _has_upstream_remote, _is_fork, _locate_real_git, _mark_skip_upstream_prompt,
     _normalize_managed_eol, _park_detached_head, _portable_git_candidates, _print_fetch_failure,
     _print_parked_branch_kept_notice, _print_parked_branch_skip_warning,
-    _prune_orphan_rescue_refs, _prepare_upstream_sync, _push_synced_fork, _should_skip_upstream_prompt,
-    _sync_fork_with_upstream, _sync_with_upstream_if_needed, UpstreamTargetBroken)
+    _prune_orphan_rescue_refs, _push_synced_fork, _should_skip_upstream_prompt, _sync_fork_with_upstream,
+    _sync_with_upstream_if_needed, UpstreamTargetBroken)
 from hermes_cli.update_cmd_maint import (
     _PRE_UPDATE_SNAPSHOT_KEEP, _PRE_UPDATE_SNAPSHOT_MAX_FILE_SIZE,
     _checkout_version, _ensure_acp_launcher, _ensure_fhs_path_guard, _finish_dashboard_update_cleanup,
@@ -210,8 +209,7 @@ def _map_ssl_cert_file_for_git(git_cmd) -> None:
 _UPDATE_CRITICAL_FILES = (
     "hermes_bootstrap.py", "hermes_cli/_parser.py", "hermes_cli/_launchers.py",
     "hermes_cli/_early_recovery.py", "hermes_cli/update_lock.py", "hermes_cli/update_custody.py",
-    "hermes_cli/update_handoff.py", "hermes_cli/venv_sync.py", "hermes_cli/git_fingerprint.py",
-    "pm/__init__.py", "pm/environments.py",
+    "hermes_cli/update_handoff.py", "hermes_cli/venv_sync.py", "pm/__init__.py", "pm/environments.py",
     "hermes_cli/main.py", "hermes_cli/config.py", "hermes_cli/__init__.py",
     "hermes_cli/web_server.py", "cli.py", "run_agent.py", "model_tools.py", "toolsets.py",
     "hermes_constants.py")
@@ -729,7 +727,8 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
     """The command's last resume of gateways it paused; a failure is reported, never raised.
 
     Raising here would replace the run's own exit (a committed update's 0, or the original
-    failure) with the restart's error. Skipped when the post-commit attempt already ran.
+    failure, e.g. the fetch that stopped it) with the restart's error. Skipped when the
+    post-commit attempt already ran.
     """
     if not token or not token.get("resume_needed") or (request or {}).get("windows_resume_settled"):
         return
@@ -737,6 +736,9 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
         _m()._resume_windows_gateways_after_update(token)
     except Exception as exc:  # health: allow BLE001 -- a restart failure is owed, not the update's status
         from hermes_cli.update_receipt import owe_followup
+
+        print(f"  ⚠ The gateway(s) paused for this update did not come back: {exc}")
+        print("    Start them again with: hermes gateway restart")
 
         owe_followup(request["receipt"]["update_id"] if request else None, "windows_resume",
                      f"Windows gateway recovery failed: {exc}")
@@ -1016,13 +1018,12 @@ def _resolved_commit(git_cmd, ref: str) -> str:
     return (_git_run(git_cmd, ["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"]).stdout or "").strip()
 
 
-def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha, *, up_to=False) -> None:
-    """The principal pull's one checkout move onto *target_sha*; exits when it cannot be made.
-    ``up_to``: fast-forward the branch to that first-parent commit; never detach or reset."""
+def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> None:
+    """The principal pull's one checkout move onto *target_sha*; exits when it cannot be made."""
     # merge --ff-only the already-fetched commit instead of `git pull`, which would do a
     # SECOND network fetch. Every move names ``target_sha``, never the ref: a ref that moves
     # after the arm cannot land a commit the marker and the debt do not name (review O3).
-    if merge_ref != f"origin/{branch}" and not up_to:
+    if merge_ref != f"origin/{branch}":
         # Keep detached local commits reachable, too. Named branches are
         # untouched by checkout --detach; an autostash protects dirty files.
         _park_detached_head(git_cmd, _m().PROJECT_ROOT, branch)
@@ -1032,10 +1033,26 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha, *, u
     if merge_result.returncode == 0:
         return
     ancestry = _git_run(git_cmd, ["merge-base", "--is-ancestor", "HEAD", target_sha])
-    if ancestry.returncode == 1 and not up_to:
+    if ancestry.returncode == 1:
         _reconcile_diverged_checkout(git_cmd, branch, pre_pull_sha, target_ref=target_sha)
         return
-    print("✗ Fast-forward failed; refusing to reset because history divergence was not proven.")
+    # A stash can exit 0 and leave a tracked path modified. That is not
+    # divergence: HEAD is an ancestor, so park the leftover and retry once.
+    parked = "untouched"
+    if ancestry.returncode == 0:
+        from hermes_cli.update_cmd_stash import _park_tracked_leftover_for_ff
+
+        parked = _park_tracked_leftover_for_ff(git_cmd, target_sha)
+        if parked == "retry":
+            merge_result = _git_run(git_cmd, ["merge", "--ff-only", target_sha])
+            if merge_result.returncode == 0:
+                return
+    if parked == "untouched":
+        print("✗ Fast-forward failed; refusing to reset because history divergence was not proven.")
+    elif parked == "retry":
+        print("✗ Fast-forward failed again after the tracked leftover was parked.")
+    else:
+        print("✗ Fast-forward failed; a tracked leftover is still dirty after it was stashed.")
     detail = (merge_result.stderr or merge_result.stdout or "").strip()
     if detail:
         print(f"  {detail}")
@@ -1046,10 +1063,12 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha, *, u
         ancestry_detail = (ancestry.stderr or ancestry.stdout or "").strip()
         if ancestry_detail:
             print(f"  {ancestry_detail}")
-    print("  Resolve the Git error and re-run `hermes update`; no reset was attempted.")
-    from hermes_cli.update_receipt import git_output_stop_class, record_ref_lock_identity
+    if parked == "untouched":
+        print("  Resolve the Git error and re-run `hermes update`; no reset was attempted.")
+    else:
+        print("  Resolve the Git error and re-run `hermes update`.")
+    from hermes_cli.update_receipt import git_output_stop_class
 
-    record_ref_lock_identity(detail)
     # The shared classifier: an index.lock that EXISTS is another git's; "Permission denied" on it is not.
     _record_stop(git_output_stop_class(detail, ["merge"], merge_result.returncode) or "checkout_move_failed")
     sys.exit(1)
@@ -1058,7 +1077,7 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha, *, u
 def _pull_updates(
     git_cmd, branch, auto_stash_ref, *, prompt_for_restore, gw_input_fn, discard_local_changes,
     keep_stash, target_ref=None, pre_sync_sha=None, rollback_branch=None, sync_upstream=False, assume_yes=False,
-    in_place_update=False, _windows_gateway_resume=None, expected_sha=None, up_to=False):
+    in_place_update=False, _windows_gateway_resume=None, expected_sha=None):
     """Fast-forward onto ``origin/<branch>`` and settle the autostash. Divergence by shape:
     custom branch -> merge, same branch -> rescue ref then reset; a
     post-pull syntax error in a critical file rolls back. Exits on failure; returns the SHA HEAD had to move off."""
@@ -1099,7 +1118,7 @@ def _pull_updates(
         try:
             # The paused gateways' tree gate must know this move's target before git writes a file.
             with _checkout_move(_windows_gateway_resume, target_sha):
-                _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha, up_to=up_to)
+                _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha)
             _refuse_unselected_head(git_cmd, target_sha, pre_pull_sha)  # before the marker goes
         except KeyboardInterrupt:
             raise  # Ctrl-C reached git too (same process group): the tree may be torn, keep the marker
@@ -1238,7 +1257,7 @@ def _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume) ->
         return
     print(reason)
     print("  No update was applied; your install is unchanged.")
-    _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
+    _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
     sys.exit(1)
 
 
@@ -1323,8 +1342,8 @@ def _apply_parked_branch_guard(
             git_cmd, _m().PROJECT_ROOT, current_branch, branch, switch_block_reason)
         print()
         print(f"⚠ Update finished — code update SKIPPED{_branch_head_suffix(git_cmd, _m().PROJECT_ROOT)}")
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("parked_branch_blocked")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
     if not switch_block_reason.startswith("unmerged:"):
         print(f"  ⚠ Checkout was parked on '{current_branch}' (fully merged) — switching back to {branch}...")
@@ -1350,13 +1369,13 @@ def _apply_parked_branch_guard(
 
 def _prepare_checkout_for_update(
     git_cmd, branch, current_branch, *, is_fork, assume_yes, gateway_mode, gw_input_fn,
-    switch_branch, target_ref=None, _windows_gateway_resume, up_to=False):
+    switch_branch, target_ref=None, _windows_gateway_resume):
     """Parked-branch guard, land on the target, stash, count new commits. Exits when the
     checkout is unsafe to move or the target is missing. ``commit_count`` is 0 when up to
     date, -1 when tips differ but the shallow count is unrecoverable."""
     if target_ref is None:
         target_ref = f"origin/{branch}"
-    release_tag = target_ref != f"origin/{branch}" and not up_to  # --up-to: main, fast-forward
+    release_tag = target_ref != f"origin/{branch}"
     if release_tag:
         # A release lands detached at its exact commit, never merges into or
         # rewrites the user's branch. Branch-policy machinery is main-only.
@@ -1441,7 +1460,7 @@ def _prepare_checkout_for_update(
     # "Already up to date!" and verified nothing). Non-fork checkouts have no upstream question: origin IS
     # the official repo, so "Already up to date!" is fully verified there.
     upstream_checked = True
-    if commit_count == 0 and is_fork and branch == "main" and not release_tag and not up_to:
+    if commit_count == 0 and is_fork and branch == "main" and not release_tag:
         pre_sync_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
         try:
             upstream_checked = _m()._sync_with_upstream_if_needed(
@@ -1596,10 +1615,8 @@ def _prepare_git_command(*, checkout_move=None) -> tuple[bool, list, bool]:
 
     # Before stash/branch logic: npm rewrites package-lock.json non-deterministically and
     # line-ending churn is machine-made dirt; both would otherwise force an autostash every update.
-    from hermes_cli.update_precommit import preparing
-    if not preparing():  # deadline preparation stays read-only until fetch/target validation
-        _discard_lockfile_churn(git_cmd, _m().PROJECT_ROOT, checkout_move=checkout_move)
-        _normalize_managed_eol(git_cmd, _m().PROJECT_ROOT, checkout_move=checkout_move)
+    _discard_lockfile_churn(git_cmd, _m().PROJECT_ROOT, checkout_move=checkout_move)
+    _normalize_managed_eol(git_cmd, _m().PROJECT_ROOT, checkout_move=checkout_move)
 
     origin_url = _m()._get_origin_url(git_cmd, _m().PROJECT_ROOT)
     is_fork = _is_fork(origin_url)
@@ -1635,8 +1652,8 @@ def _verify_head_after_pull(
             "  Reattach to the branch and retry: "
             f"git -C {_m().PROJECT_ROOT} checkout {branch} && hermes update")
         _commit.disarm_commit_obligations()  # nothing moved: no tail is owed (refused if HEAD did)
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("detached_head")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
 
     # HEAD must be on the target or "Code updated!" is a lie; an IN-PLACE update is the one
@@ -1650,8 +1667,8 @@ def _verify_head_after_pull(
         print(
             "  Switch to the target branch and retry: "
             f"git -C {_m().PROJECT_ROOT} checkout {branch} && hermes update")
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("unexpected_branch")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
     return post_pull_sha
 
@@ -1694,8 +1711,6 @@ def _handle_update_called_process_error(
             print(f"  Details: {e}")
             _print_called_process_error_tail(e)
         if stop := _completion_receipt.git_error_stop_class(e):
-            if stop == "ref_lock_stale":
-                _completion_receipt.record_ref_lock_identity(e)
             _record_stop(stop)
         _finalize_receipt("failed", 'Update receipt finalize failed: %s')
         sys.exit(1)
@@ -1714,13 +1729,6 @@ def _finish_already_up_to_date(
     """"Already up to date" path: restore stash, repair the checkout, catch up the fleet.
     ``held_message`` replaces "Already up to date!" when the channel's release was held, not reached.
     ``sys.exit(1)`` when the repair is incomplete (after gateway exit code + partial receipt)."""
-    from hermes_cli import update_precommit as precommit
-    if precommit.preparing():
-        # No Git move does not mean no install: completion repairs dependencies
-        # and launches a detached fleet tail. Adopt restart debt and transfer
-        # custody before stash restore or that tail, using the normal pause gate.
-        with _checkout_move(_windows_gateway_resume):
-            pass
     # A parked branch the update switched off stays on the target: re-parking on the stale branch
     # recreates the incident. No other checkout left current_branch (in-place and release updates
     # never switch), so there is nothing to switch back to.
@@ -1761,8 +1769,8 @@ def _apply_pulled_update(
         pinned = completion_request.get("expected_sha")
         if pinned is not None and observed != pinned:
             print("✗ Checkout no longer matches the selected channel commit. No completion was applied.")
-            _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
             _record_stop("head_moved")
+            _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
             sys.exit(1)
         completion_request["expected_sha"] = pinned or observed
     _complete_source_update(completion_request)
@@ -1785,6 +1793,21 @@ def _update_run_channel(args) -> str:
     except ValueError:  # ChannelError: this install's configured channel is not a valid name
         _record_stop("channel_unresolved")
         raise
+
+
+def _had_desktop_app_before_update(args, desktop_dir: Path) -> bool:
+    """Apply ``--no-desktop-build`` across re-execs and return whether a Desktop build existed."""
+    from hermes_cli.source_build import desktop_build_opted_out
+
+    if getattr(args, "no_desktop_build", False):
+        os.environ["HERMES_UPDATE_NO_DESKTOP_BUILD"] = "1"  # health: allow HX002 -- propagate --no-desktop-build flag across post-update re-exec
+    if desktop_build_opted_out(args):
+        return False
+    return (
+        _m()._desktop_packaged_executable(desktop_dir) is not None
+        or _m()._desktop_dist_exists(desktop_dir)
+        or bool(_m()._installed_desktop_apps())
+    )
 
 
 def _cmd_update_impl(args, gateway_mode: bool):
@@ -1841,18 +1864,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         import atexit as _atexit
         _atexit.register(_m()._resume_windows_gateways_after_update, _windows_gateway_resume)
     desktop_dir = _m().PROJECT_ROOT / "apps" / "desktop"
-    # Decouple headless/hub/CLI --no-desktop-build updates from Electron desktop builds.
-    from hermes_cli.source_build import desktop_build_opted_out
+    # --no-desktop-build (headless hubs/gateways): skip the Electron build here and, through the env, in the
+    # completion stage that runs after the checkout moves.
+    had_desktop_app_before_update = _had_desktop_app_before_update(args, desktop_dir)
 
-    had_desktop_app_before_update = False if desktop_build_opted_out(args) else (
-        _m()._desktop_packaged_executable(desktop_dir) is not None
-        or _m()._desktop_dist_exists(desktop_dir)
-        or bool(_m()._installed_desktop_apps()))
-
-    # Lockfile/EOL churn changes no executable semantics; keep its cleanup before
-    # fetch without stopping gateways. Stash/switch/merge retain the pause gate.
-    use_zip_update, git_cmd, is_fork = _prepare_git_command(
-        checkout_move=_moves_for(_windows_gateway_resume, pause_gate=False))
+    use_zip_update, git_cmd, is_fork = _prepare_git_command(checkout_move=_moves_for(_windows_gateway_resume))
 
     completion_request = _source_completion_request(
         opts, _pre_update_plan, pre_update_snapshot_id, _windows_gateway_resume,
@@ -1861,12 +1877,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
     completion_request["branch"] = branch
     target_ref, release_sha, target_is_head, target_repository = _check.select_apply_target(
         args, branch, completion_request, git_cmd=None if use_zip_update else git_cmd,
-        stop=lambda: _m()._resume_windows_gateways_after_update(_windows_gateway_resume))
+        stop=lambda: _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request))
     branch = completion_request["branch"]
-    up_to = _up_to.requested(args)
-    _up_to.refuse_unsupported_install(
-        up_to, use_zip=use_zip_update, release_sha=release_sha, branch=branch,
-        stop=lambda: _m()._resume_windows_gateways_after_update(_windows_gateway_resume))
 
     if use_zip_update:
         try:
@@ -1880,7 +1892,6 @@ def _cmd_update_impl(args, gateway_mode: bool):
         return
 
     try:
-        recover_flipped_bare_checkout(git_cmd, _m().PROJECT_ROOT)
         _check.report_pack_tidy(_m().PROJECT_ROOT)
         # Shallow installer checkouts collect one `.git/shallow` graft per past depth-1 fetch
         # (#105951); stale grafts break merge-base and push this run into the divergence path.
@@ -1922,17 +1933,13 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 print("✗ git still crashed after marking this checkout's packs. See 'Fetch fails with"
                       " should_include_obj' in https://hermes-agent.nousresearch.com/docs/getting-started/updating")
             _print_fetch_failure(fetch_result.stderr, git_cmd=git_cmd, root=_m().PROJECT_ROOT)
-            _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
             _record_stop("git_timeout" if fetch_result.returncode == 124 else "disk_full"
                          if "No space left on device" in (fetch_result.stderr or "") else "fetch_failed")
+            _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
             sys.exit(1)
 
         _check.fetch_release_tag(git_cmd, _m().PROJECT_ROOT, completion_request)
         current_branch = _current_branch_name(git_cmd, check=True)
-        # --up-to: validated before any tree write; from here on everything names SHA, never the tip.
-        target_ref = _up_to.select_target(
-            git_cmd, _m().PROJECT_ROOT, up_to, current_branch, target_ref, completion_request,
-            stop=lambda: _m()._resume_windows_gateways_after_update(_windows_gateway_resume))
         _commit.record_run_start(git_cmd, _m().PROJECT_ROOT)
         held_message = None
         if release_sha and not target_is_head:
@@ -1942,16 +1949,10 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 target_ref = held
                 held_message = f"✓ Holding at this build until a newer {channel} release ships."
         _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume)
-        # The upstream fetch/compare and the fork merge's off-tree work, before any gateway is paused.
-        sync_upstream = is_fork and branch == "main" and not release_sha and not up_to
-        _prepare_upstream_sync(git_cmd, _m().PROJECT_ROOT, enabled=sync_upstream, assume_yes=assume_yes,
-                               input_fn=gw_input_fn)
-        from hermes_cli.update_precommit import deferred_normalization
-        deferred_normalization(git_cmd, _m().PROJECT_ROOT, _moves_for(_windows_gateway_resume))
         _plan = _prepare_checkout_for_update(
             git_cmd, branch, current_branch, is_fork=is_fork, assume_yes=assume_yes,
             gateway_mode=gateway_mode, gw_input_fn=gw_input_fn, switch_branch=opts.switch_branch,
-            target_ref=target_ref, _windows_gateway_resume=_windows_gateway_resume, up_to=bool(up_to))
+            target_ref=target_ref, _windows_gateway_resume=_windows_gateway_resume)
         commit_count = _plan.commit_count
 
         if commit_count == 0:
@@ -1977,9 +1978,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
             gw_input_fn=gw_input_fn, discard_local_changes=opts.discard_local_changes,
             keep_stash=opts.keep_stash, target_ref=target_ref, pre_sync_sha=_plan.pre_sync_sha,
             rollback_branch=_plan.rollback_branch,
-            sync_upstream=sync_upstream, assume_yes=assume_yes,
+            sync_upstream=is_fork and branch == "main" and not release_sha, assume_yes=assume_yes,
             in_place_update=_plan.in_place_update, _windows_gateway_resume=_windows_gateway_resume,
-            expected_sha=completion_request.get("expected_sha"), up_to=bool(up_to))
+            expected_sha=completion_request.get("expected_sha"))
         _apply_pulled_update(
             git_cmd, branch, movement_baseline, _plan,
             _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)

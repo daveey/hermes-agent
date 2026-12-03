@@ -1,14 +1,6 @@
 import type { Translations } from './types'
 
 export const enOnboarding: Translations['onboarding'] = {
-  exhaustedProvider: 'Provider',
-  exhaustedTitle: (provider: string) => `${provider} capacity is exhausted`,
-  exhaustedBody:
-    'Your accounts are connected, but none can serve this request right now. Choose another model for this chat or add an account.',
-  exhaustedReset: (time: string) => `Expected reset: ${time}`,
-  exhaustedResetUnknown: 'The provider has not reported a reset time.',
-  exhaustedChooseModel: 'Choose model for this chat',
-  exhaustedAddAccount: 'Add account',
   headerTitle: "Let's get you setup with Hermes Agent",
   headerDesc: 'Connect a model provider to start chatting. Most options take one click.',
   preparingInstall: 'Hermes is finishing install. This usually takes under a minute on first run.',
@@ -81,6 +73,8 @@ export const enOnboarding: Translations['onboarding'] = {
   waitingAuthorize: 'Waiting for you to authorize...',
   externalPending: provider =>
     `${provider} signs in through its own CLI. Run this command in a terminal, then come back and pick "I've signed in":`,
+  qwenOAuthDiscontinued:
+    'Qwen OAuth sign-in was discontinued. Run this command in a terminal, pick an API-key Qwen provider, then come back and pick "I\'ve signed in":',
   signedIn: "I've signed in",
   deviceCodeOpened: provider => `We opened ${provider} in your browser. Enter this code there:`,
   reopenVerification: 'Re-open verification page',
@@ -92,6 +86,5 @@ export const enOnboarding: Translations['onboarding'] = {
   price: (input, output) => `${input} in / ${output} out per Mtok`,
   change: 'Change',
   startChatting: 'Begin',
-  defaultChangeNote: model => `Begin sets ${model} as the default model for new chats.`,
   docs: provider => `${provider} docs`
 }

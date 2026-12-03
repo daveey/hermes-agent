@@ -27,18 +27,13 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import gateway_session_store
 
-    # Fork: the fork's --source label rides session.create's ``source`` (gateway_session_store
-    # .create_titled_session(title, source=...)), so the stand-in writes it the way the gateway does.
-    def create_titled(title, source=None):
-        from hermes_state import SessionDB
-        db = SessionDB()
-        try:
+    def create_titled(title):
+        from persistence_assembly import open_persistence, profile_scope
+        from tests.fixtures.storage_seed import seed_session
+        with open_persistence(profile_scope()) as store:
             sid = "local-" + "ab" * 32
-            db.create_session(sid, source=source or "cli")
-            db.set_session_title(sid, title)
+            seed_session(store, sid, "local", title=title)
             return sid
-        finally:
-            db.close()
     monkeypatch.setattr(gateway_session_store, "create_titled_session", create_titled)
     return home
 
@@ -77,29 +72,23 @@ class TestCreateTitledSession:
         sid = _create_titled_session("Bot Chat")
         assert sid, "should return a session id"
 
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        try:
-            session = db.get_session(sid)
+        with open_persistence(profile_scope()) as store:
+            session = store.sessions.get(sid)
             assert session is not None
-            assert db.get_session_title(sid) == "Bot Chat"
-        finally:
-            db.close()
+            assert store.sessions.get_title(sid) == "Bot Chat"
 
     def test_created_session_resolvable_by_title(self, isolated_home):
         """After creation, resolve_session_by_title finds it (idempotent sends)."""
         sid = _create_titled_session("Bot Chat")
         assert sid
 
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        try:
-            resolved = db.resolve_session_by_title("Bot Chat")
+        with open_persistence(profile_scope()) as store:
+            resolved = store.sessions.resolve_by_title("Bot Chat")
             assert resolved == sid
-        finally:
-            db.close()
 
 
 class TestChatCFailLoudlyOnStderr:
@@ -158,8 +147,7 @@ class TestChatCFailLoudlyOnStderr:
 
         created = []
         monkeypatch.setattr(store_mod, "create_titled_session",
-                            lambda title, source=None: created.append(title) or "local-" + "a" * 64,
-                            raising=False)  # Fork: source= carries --source to the gateway
+                            lambda title: created.append(title) or "local-" + "a" * 64, raising=False)
         args = type(
             "Args",
             (),
@@ -184,96 +172,7 @@ class TestChatCFailLoudlyOnStderr:
         main_mod._resolve_continue_arg(args, use_tui=True)
 
         assert args.resume, "resume should be set to the new session id"
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        try:
-            assert db.get_session_title(args.resume) == "Bot Chat"
-        finally:
-            db.close()
-
-
-class TestCreateIfMissingSource:
-    """[daveey] `chat -c X --create-if-missing --source tool` labels the new row with that
-    source (was hardcoded 'cli', so integration threads showed as user chats in the sidebar)."""
-
-    @staticmethod
-    def _args(**extra):
-        base = {"continue_last": "Mac-ops C1 1.2", "resume": None, "create_if_missing": True}
-        base.update(extra)
-        return type("Args", (), base)()
-
-    @staticmethod
-    def _source(sid):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
-        try:
-            return db.get_session(sid)["source"]
-        finally:
-            db.close()
-
-    @pytest.fixture(autouse=True)
-    def _clean_env(self, monkeypatch):
-        monkeypatch.delenv("HERMES_SESSION_SOURCE", raising=False)
-        monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
-
-    def test_source_flag_labels_created_row(self, isolated_home):
-        import hermes_cli.main as main_mod
-
-        args = self._args(source="tool")
-        main_mod._resolve_continue_arg(args, use_tui=False)
-        assert self._source(args.resume) == "tool"
-
-    def test_real_parser_source_flag_reaches_created_row(self, isolated_home):
-        import hermes_cli.main as main_mod
-        from hermes_cli._parser import build_top_level_parser
-
-        parser, _sub, _chat = build_top_level_parser()
-        args = parser.parse_args(
-            ["chat", "-c", "Mac-ops C1 1.2", "--create-if-missing", "--source", "tool", "-q", "hi"]
-        )
-        args.resume = getattr(args, "resume", None)
-        main_mod._resolve_continue_arg(args, use_tui=False)
-        assert self._source(args.resume) == "tool"
-
-    def test_default_stays_cli(self, isolated_home):
-        import hermes_cli.main as main_mod
-
-        args = self._args()
-        main_mod._resolve_continue_arg(args, use_tui=False)
-        assert self._source(args.resume) == "cli"
-
-    def test_inherited_automation_source_is_used(self, isolated_home, monkeypatch):
-        import hermes_cli.main as main_mod
-
-        monkeypatch.setenv("HERMES_SESSION_SOURCE", "kanban")
-        args = self._args()
-        main_mod._resolve_continue_arg(args, use_tui=False)
-        assert self._source(args.resume) == "kanban"
-
-    def test_inherited_ui_source_is_not_used(self, isolated_home, monkeypatch):
-        import hermes_cli.main as main_mod
-
-        monkeypatch.setenv("HERMES_SESSION_SOURCE", "desktop")
-        args = self._args()
-        main_mod._resolve_continue_arg(args, use_tui=False)
-        assert self._source(args.resume) == "cli"
-
-    def test_resume_keeps_tool_source(self, isolated_home):
-        """Second send to the same title resumes the row; the agent's own create_session
-        upsert (source from env, 'cli' fallback) never overwrites the 'tool' label."""
-        import hermes_cli.main as main_mod
-        from hermes_state import SessionDB
-
-        first = self._args(source="tool")
-        main_mod._resolve_continue_arg(first, use_tui=False)
-        second = self._args(source="tool")
-        main_mod._resolve_continue_arg(second, use_tui=False)
-        assert second.resume == first.resume
-        db = SessionDB()
-        try:
-            db.create_session(first.resume, source="cli")
-        finally:
-            db.close()
-        assert self._source(first.resume) == "tool"
+        with open_persistence(profile_scope()) as store:
+            assert store.sessions.get_title(args.resume) == "Bot Chat"

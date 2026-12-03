@@ -4,7 +4,7 @@ notification mode, rich-message fast-path, albums and fallbacks. Wired as the pl
 ``standalone_sender_fn``; core reaches it only through the platform registry.
 
 ``_media_caption_split``, the media extension sets and the result/redaction helpers are small local
-copies of ``tools.send_message_senders``' (private core names a plugin may not import)."""
+copies of ``gateway.outbound.senders``' (private core names a plugin may not import)."""
 
 import asyncio
 import contextlib
@@ -129,8 +129,9 @@ def _telegram_bot(token, extra=None):
     from gateway.platforms.base import describe_proxy_error, resolve_proxy_url, safe_proxy_url_for_log
     proxy = None
     extra = extra or {}
+    from plugins.platforms.telegram.telegram_network import bot_api_urls
     base_url = extra.get("base_url")
-    urls = {"base_url": base_url, "base_file_url": extra.get("base_file_url") or base_url} if base_url else {}
+    urls = bot_api_urls(extra)
     try:
         from telegram.request import HTTPXRequest
         from plugins.platforms.telegram.telegram_network import build_ptb_requests, proxy_target_hosts, telegram_verify
@@ -436,7 +437,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
             media_files = [(path, False) for path in detail.get("refused", ())]
             last_msg = last_msg or (SimpleNamespace(message_id=None) if result.success else None)
         for media_path, is_voice in media_files:
-            if not await asyncio.to_thread(os.path.exists, media_path):
+            if not os.path.exists(media_path):
                 warnings.append(f"Media file not found, skipping: {media_path}")
                 logger.warning(warnings[-1])
                 # Caption mode suppressed the text send; the file is gone, so deliver the words alone.
@@ -445,8 +446,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                         last_msg = await _send_telegram_message_with_retry(
                             bot, chat_id=int_chat_id, text=_tg_caption, parse_mode=send_parse_mode, **text_kwargs)
                         _tg_caption = None  # delivered — don't re-caption a later file
-                    except Exception as _cap_err:  # health: allow BLE001 -- best-effort sender boundary; sanitized diagnostics only, raw tracebacks may contain credentials
-                        # Best-effort fallback boundary: the missing-file warning is already recorded.
+                    except Exception as _cap_err:
                         logger.warning("Telegram caption-fallback send failed for missing media: %s",
                                        _sanitize_error_text(_cap_err))
                 continue
@@ -454,8 +454,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
                 last_msg = await _telegram_send_one_media(
                     bot, int_chat_id, media_path, is_voice, caption=_tg_caption, parse_mode=send_parse_mode,
                     has_html=_has_html, thread_kwargs=thread_kwargs, force_document=force_document)
-            except Exception as e:  # health: allow BLE001 -- per-upload isolation; sanitized warning is returned, raw tracebacks may contain credentials
-                # Per-file boundary: one failed upload becomes a warning; the rest still go out.
+            except Exception as e:
                 last_msg = _record_media_failure(e, media_path, warnings, last_msg)
         if last_msg is None:
             return {"error": _NO_DELIVERABLE, **({"warnings": warnings} if warnings else {})}
@@ -465,9 +464,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
     except ImportError:
         return {"error": "python-telegram-bot not installed. Run: "
                 f"{install_hint('telegram')}", "retryable": True}
-    except Exception as e:  # health: allow BLE001 -- standalone sender contract returns a sanitized error for any transport failure
-        # Sender boundary: the tool/cron caller gets an error result, never a raise.
-        logger.error("Telegram send failed: %s", _sanitize_error_text(e))
+    except Exception as e:
         from plugins.platforms.telegram import telegram_send_errors as kinds
         # Nothing sent (cron may replay it) only when this request never left or was refused, no
         # receipt came back (``last_msg``: a chunk or the album) and ``outcome`` saw no earlier try

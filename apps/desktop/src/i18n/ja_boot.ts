@@ -11,15 +11,20 @@ export const jaBoot = {
       loadingSessions: '最近のセッションを読み込み中',
       retryingRemoteBackend: 'リモート Hermes バックエンドに再接続中…',
       startingDesktopConnection: 'デスクトップ接続を開始中',
-      startingHermesDesktop: 'Hermes Desktop を起動中…',
-      waitingForRemoteUpdate: 'リモート Hermes のアップデート完了を待っています…'
+      startingHermesDesktop: 'Hermes Desktop を起動中…'
+    },
+    // Webapp の起動時テキスト：ブラウザータブはデスクトップアプリを名乗らない（lib/boot-copy）。
+    webapp: {
+      ready: 'Hermes の準備ができました',
+      steps: {
+        startingConnection: '接続を開始中',
+        startingHermes: 'Hermes を起動中…'
+      }
     },
     errors: {
       backgroundExited: 'Hermes バックグラウンドプロセスが終了しました。',
       backgroundExitedDuringStartup: '起動中に Hermes バックグラウンドプロセスが終了しました。',
       backendStopped: 'バックエンドが停止しました',
-      backendUpdating: 'Hermes を更新中…',
-      backendUpdatingMessage: 'アップデートを完了するため Hermes を再起動しています。チャットは自動で再接続されます。',
       desktopBootFailed: 'デスクトップの起動に失敗しました',
       gatewayConnectionLost: 'ゲートウェイへの接続が切断されました',
       gatewayConnectionLostDetail:

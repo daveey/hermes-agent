@@ -176,7 +176,7 @@ def test_default_spawn_hands_the_assignee_owner_only_its_own_values(monkeypatch,
         set_multiplex_active(False)
 
     assert pid == 4243
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     owner_env = served_profile_child_env(base=captured["env"], target_home=str(profile), inherit_credentials=True)
     assert owner_env.get("MY_PASSTHROUGH_VAR") == "elias-value"
     assert owner_env["HERMES_HOME"] == str(profile)
@@ -207,10 +207,6 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(profile))
-    # Fork: dir workspaces need terminal/file/host_repo in the assignee's profile policy; that gate
-    # (hermes_cli.kanban_capabilities) is not what this upstream test covers, so the assignee has them.
-    monkeypatch.setattr("hermes_cli.kanban_capabilities._profile_capabilities",
-                        lambda name, *_required: {"terminal", "file", "git", "host_repo", "kanban"})
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     kb.create_board("owned")  # explicit creation; connect() never creates a board (#43243)

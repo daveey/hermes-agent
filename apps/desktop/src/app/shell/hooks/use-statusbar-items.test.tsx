@@ -1,10 +1,9 @@
-import { act, fireEvent, render, renderHook, screen } from '@testing-library/react'
+import { act, renderHook } from '@testing-library/react'
 import type { WritableAtom } from 'nanostores'
 import { isValidElement, type ReactNode } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { StatusbarControls } from '@/app/shell/statusbar-controls'
 import { group } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { en } from '@/i18n/en'
@@ -27,8 +26,7 @@ import {
 import { $focusedTreePaneId as $focusedTreePaneIdMock } from '@/store/session-focus'
 import { $sessionStates, $sessionTiles } from '@/store/session-states'
 import { $statusbarVisible, setStatusbarItemVisible } from '@/store/statusbar-prefs'
-import { $backendUpdateProgress, $clientUpdateProgress, $desktopVersion, $updateStatus } from '@/store/updates'
-import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
+import { $desktopVersion, $updateStatus } from '@/store/updates'
 import type { ContextBreakdown, FreeTierStatus, UsageStats } from '@/types/hermes'
 
 import { useStatusbarItems } from './use-statusbar-items'
@@ -60,6 +58,11 @@ vi.mock('@/store/session-focus', async () => {
   const TILE_PANE_PREFIX = 'session-tile:'
 
   return {
+    isApprovalContentPane: (paneId?: string) =>
+      paneId === 'workspace' ||
+      Boolean(paneId?.startsWith(TILE_PANE_PREFIX) || paneId?.startsWith('plugin-workspace:')),
+    TILE_PANE_PREFIX,
+    $lastApprovalContentPane: $focusedTreePaneId,
     $focusedTreePaneId,
     $focusedSessionIsTile: computed($focusedTreePaneId, active => Boolean(active?.startsWith(TILE_PANE_PREFIX))),
     $focusedStoredSessionId: computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
@@ -133,28 +136,57 @@ afterEach(() => {
   $tileSessionFocusStartedAt.set(null)
   $desktopVersion.set(null)
   $updateStatus.set(null)
-  $clientUpdateProgress.set(null)
-  $backendUpdateProgress.set(null)
 })
 
-describe('version and update controls live in the Hub, not the footer', () => {
-  it.each(['local', 'remote'])(
-    'contributes neither version pill for %s connections, including pending updates',
-    mode => {
-      $connection.set({ mode } as never)
-      $updateStatus.set({ behind: 4, supported: true, updateAvailable: true })
-      $clientUpdateProgress.set({
-        state: 'applying',
-        stateElapsedS: 1,
-        elapsedS: 1,
-        capS: null,
-        waitingOn: [],
-        fetchedAt: Date.now()
+describe('statusbar update channel vocabulary', () => {
+  it('names a stable release update without presenting its commit distance', () => {
+    act(() => {
+      $desktopVersion.set({
+        appVersion: '0.21.6',
+        electronVersion: '37',
+        hermesRoot: '/h',
+        nodeVersion: '22',
+        platform: 'linux'
       })
-      const items = renderStatusbarItems().statusbarItems
-      expect(items.some(item => item.id.startsWith('version-'))).toBe(false)
-    }
-  )
+      $updateStatus.set({
+        behind: 4,
+        channel: 'stable',
+        latestTag: 'v0.21.7',
+        supported: true,
+        updateAvailable: true
+      })
+    })
+
+    const version = renderStatusbarItems().statusbarItems.find(item => item.id === 'version-client')
+
+    expect(version?.label).toBe('v0.21.6 (update)')
+    expect(version?.title).toContain('v0.21.7 is available')
+  })
+
+  it('names a stable release older than the checkout as a rollback', () => {
+    act(() => {
+      $desktopVersion.set({
+        appVersion: '0.21.7',
+        electronVersion: '37',
+        hermesRoot: '/h',
+        nodeVersion: '22',
+        platform: 'linux'
+      })
+      $updateStatus.set({
+        behind: -1,
+        channel: 'stable',
+        rollback: true,
+        sourceVersion: '0.21.7',
+        supported: true,
+        updateAvailable: true
+      })
+    })
+
+    const version = renderStatusbarItems().statusbarItems.find(item => item.id === 'version-client')
+
+    expect(version?.title).toContain(en.settings.about.channel.rollbackBody('v0.21.7'))
+    expect(version?.title).not.toContain(en.shell.statusbar.update)
+  })
 })
 
 describe('statusbar workspace menu — "Open containing folder"', () => {
@@ -248,45 +280,6 @@ const statusbarOptions = {
   statusSnapshot: null,
   toggleCommandCenter: () => {}
 }
-
-describe('production statusbar visibility contract', () => {
-  it('gives every production control a menu name and locks only Command Center', () => {
-    $connection.set({ mode: 'remote' } as never)
-    const { result } = renderHook(() => useStatusbarItems(statusbarOptions), { wrapper })
-    const items = [...result.current.leftStatusbarItems, ...result.current.statusbarItems]
-    expect(items.length).toBeGreaterThan(15)
-    expect(new Set(items.map(item => item.id)).size).toBe(items.length)
-
-    for (const item of items) {
-      expect(item.toggleLabel, item.id).toBeTruthy()
-      expect(Boolean(item.lockedVisible), item.id).toBe(item.id === 'command-center')
-    }
-  })
-
-  it('does not offer retired version controls in the footer menu', async () => {
-    stubMenuDomApis()
-    stubResizeObserver()
-
-    function Bar() {
-      const { leftStatusbarItems, statusbarItems } = useStatusbarItems(statusbarOptions)
-
-      return <StatusbarControls items={statusbarItems} leftItems={leftStatusbarItems} />
-    }
-
-    render(
-      <MemoryRouter>
-        <Bar />
-      </MemoryRouter>
-    )
-    const bar = screen.getByRole('contentinfo')
-    fireEvent.pointerDown(bar, { button: 2, ctrlKey: false, pointerType: 'mouse' })
-    fireEvent.contextMenu(bar, { button: 2 })
-    expect(await screen.findByRole('menuitemcheckbox', { name: en.shell.statusbar.toggleCommandCenter })).toBeTruthy()
-    expect(screen.queryByRole('menuitemcheckbox', { name: 'Version & updates' })).toBeNull()
-    expect(screen.queryByRole('menuitemcheckbox', { name: 'Backend version' })).toBeNull()
-    expect(screen.queryByRole('menuitem', { name: 'Force update' })).toBeNull()
-  })
-})
 
 function sessionTimerItem() {
   const { result } = renderHook(() => useStatusbarItems(statusbarOptions), { wrapper })

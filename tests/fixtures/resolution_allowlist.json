@@ -1,11 +1,5 @@
 [
   {
-    "path": "tools/terminal_oom.py",
-    "symbol": "prefer_command_victim",
-    "kind": "bare_which",
-    "reason": "choom is an optional system utility, not a Hermes-managed runtime. Only wrap commands when it exists on PATH; otherwise preserve argv. Covered by tests/tools/test_terminal_oom_adj.py."
-  },
-  {
     "path": "agent/anthropic_adapter.py",
     "symbol": "<module>",
     "kind": "known_path_table"
@@ -134,11 +128,6 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/boot_bootstrap.py",
-    "symbol": "_git_binary",
-    "kind": "bare_which"
-  },
-  {
     "path": "hermes_cli/cli_session_mixin.py",
     "symbol": "CLISessionMixin._clear_terminal_on_exit",
     "kind": "bare_which"
@@ -215,29 +204,13 @@
   },
   {
     "path": "hermes_cli/git_credentials.py",
-    "symbol": "_credential_fill",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/git_credentials.py",
     "symbol": "_gh_cli_token",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/kanban_capability_registry.py",
-    "symbol": "hub_cli_path",
     "kind": "bare_which"
   },
   {
     "path": "hermes_cli/kanban_db_dispatch.py",
     "symbol": "_resolve_hermes_argv",
     "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/kanban_worker_scope.py",
-    "symbol": "_probe_oom_policy_continue",
-    "kind": "bare_which",
-    "reason": "systemd-run is a host system binary (not a Hermes-managed runtime); same lookup as process_registry._systemd_run_user_scope_available."
   },
   {
     "path": "hermes_cli/linux_desktop_entry.py",
@@ -305,23 +278,8 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/main_desktop.py",
-    "symbol": "_prebuilt_desktop_app_mismatch",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/main_desktop.py",
-    "symbol": "_prebuilt_signature_error",
-    "kind": "bare_which"
-  },
-  {
     "path": "hermes_cli/main_tui_launch.py",
     "symbol": "_make_tui_argv",
-    "kind": "bare_which"
-  },
-  {
-    "path": "hermes_cli/main_tui_launch.py",
-    "symbol": "_restore_tui_workspace",
     "kind": "bare_which"
   },
   {
@@ -345,9 +303,10 @@
     "kind": "bare_which"
   },
   {
-    "path": "hermes_cli/session_lost_and_found.py",
+    "path": "persistence/sqlite/admin/_lost_and_found.py",
     "symbol": "find_sqlite3_cli",
-    "kind": "bare_which"
+    "kind": "bare_which",
+    "reason": "the SQLite backend's salvage resolves the sqlite3 CLI the way hermes_cli/session_lost_and_found.py::find_sqlite3_cli does"
   },
   {
     "path": "hermes_cli/setup_tts.py",
@@ -466,33 +425,8 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/browser_lightpanda.py",
+    "path": "browser/lightpanda.py",
     "symbol": "find_lightpanda_binary",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_init_store",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_run_git",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_checkout_index",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager.py",
-    "symbol": "_pack_from_repo",
-    "kind": "bare_which"
-  },
-  {
-    "path": "tools/checkpoint_manager_profile_rename.py",
-    "symbol": "migrate_profile_checkpoint_projects",
     "kind": "bare_which"
   },
   {
@@ -511,12 +445,12 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/env_probe.py",
+    "path": "agent/environment_probe.py",
     "symbol": "_build_probe_line",
     "kind": "bare_which"
   },
   {
-    "path": "tools/env_probe.py",
+    "path": "agent/environment_probe.py",
     "symbol": "_py_out",
     "kind": "bare_which"
   },
@@ -528,6 +462,11 @@
   {
     "path": "tools/environments/local.py",
     "symbol": "_resolve_hermes_bin_dir",
+    "kind": "bare_which"
+  },
+  {
+    "path": "tools/environments/local.py",
+    "symbol": "LocalEnvironment._force_kill_process",
     "kind": "bare_which"
   },
   {
@@ -556,25 +495,24 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/process_registry.py",
+    "path": "gateway/systemd_scope.py",
     "symbol": "_build_systemd_scope_argv",
     "kind": "bare_which"
   },
   {
-    "path": "tools/process_registry.py",
+    "path": "gateway/systemd_scope.py",
     "symbol": "_stop_systemd_unit",
     "kind": "bare_which"
   },
   {
-    "path": "tools/process_registry.py",
+    "path": "gateway/systemd_scope.py",
     "symbol": "_systemd_run_user_scope_available",
     "kind": "bare_which"
   },
   {
-    "path": "tools/process_registry_persist_scope.py",
-    "symbol": "persisted_job_scope_argv",
-    "kind": "bare_which",
-    "reason": "systemd-run is a host system binary (not a Hermes-managed runtime); same lookup as process_registry._build_systemd_scope_argv."
+    "path": "gateway/systemd_scope.py",
+    "symbol": "list_systemd_user_scope_units",
+    "kind": "bare_which"
   },
   {
     "path": "tools/read_extract.py",
@@ -587,27 +525,27 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/transcription_audio.py",
+    "path": "speech/transcription/audio.py",
     "symbol": "_convert_caf_to_wav",
     "kind": "bare_which"
   },
   {
-    "path": "tools/transcription_audio.py",
+    "path": "speech/transcription/audio.py",
     "symbol": "_find_binary",
     "kind": "bare_which"
   },
   {
-    "path": "tools/tts_tool_delivery.py",
+    "path": "speech/synthesis/delivery.py",
     "symbol": "_concat_audio_files",
     "kind": "bare_which"
   },
   {
-    "path": "tools/tts_tool_delivery.py",
+    "path": "speech/synthesis/delivery.py",
     "symbol": "_finalize_wav_output",
     "kind": "bare_which"
   },
   {
-    "path": "tools/tts_tool_delivery.py",
+    "path": "speech/synthesis/delivery.py",
     "symbol": "_write_wav_bytes_as",
     "kind": "bare_which"
   },
@@ -642,11 +580,6 @@
     "kind": "bare_which"
   },
   {
-    "path": "tools/working_diff.py",
-    "symbol": "_run",
-    "kind": "bare_which"
-  },
-  {
     "path": "tui_gateway/methods_prompt.py",
     "symbol": "_",
     "kind": "bare_which"
@@ -655,11 +588,6 @@
     "path": "agent/anthropic_adapter.py",
     "symbol": "<module>",
     "kind": "known_path_table"
-  },
-  {
-    "path": "hermes_cli/review_session_activity.py",
-    "symbol": "_gh",
-    "kind": "bare_which"
   },
   {
     "path": "tools/bot_desktop/browser.py",

@@ -40,8 +40,6 @@ def is_secret_env_name(name: str) -> bool:
 # while still inheriting HERMES_HOME.
 _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT",
-    # Non-secret source hints from the current Kanban worker; no board/claim mutation authority.
-    "HERMES_KANBAN_SOURCE_PATH", "HERMES_KANBAN_SOURCE_COMMIT", "HERMES_KANBAN_SOURCE_BRANCH",
 })
 
 # Windows-only: without these the CRT itself fails — socket.socket() raises
@@ -67,7 +65,7 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     OS-essential allowlist passes by exact name.
     """
     try:
-        from tools.env_passthrough import is_env_passthrough, resolve_passthrough_value, scoped_passthrough_additions
+        from terminal_backends.env_passthrough import is_env_passthrough, resolve_passthrough_value, scoped_passthrough_additions
     except Exception:
         is_env_passthrough = lambda _: False
         resolve_passthrough_value = lambda _name, _fallback: None
@@ -118,34 +116,7 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
         for key in (DELEGATED_CHILD_ENV_MARKER, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
             if key in scoped:
                 scrubbed[key] = scoped[key]
-    from hermes_cli.proof_home import stamp_tool_child
-    return stamp_tool_child(delegated_child_subprocess_env(scrubbed))
-
-
-# Session identity (non-secret ids) the sandbox child needs so a script shelling out to
-# `hermes kanban create` stamps the owning chat, exactly like the terminal tool does;
-# without it the card never shows in that chat's task strip / sidebar badge. [daveey]
-_SESSION_IDENTITY_VARS = ("HERMES_SESSION_ID", "HERMES_SESSION_KEY")
-
-
-def _bridge_session_identity(env: dict) -> None:
-    """Copy the turn's session id/key into *env*. ContextVars are authoritative once the
-    session context is engaged (the os.environ mirror may belong to a concurrent turn);
-    an unengaged CLI falls back to os.environ. Empty/unbound values are left out."""
-    try:
-        from gateway.session_context import _UNSET, _VAR_MAP, session_context_engaged
-    except Exception:
-        return
-    engaged = session_context_engaged()
-    for name in _SESSION_IDENTITY_VARS:
-        var = _VAR_MAP.get(name)
-        value = var.get() if var is not None else _UNSET
-        if value is _UNSET:
-            value = None if engaged else os.environ.get(name)
-        if value:
-            env[name] = str(value)
-        else:
-            env.pop(name, None)
+    return delegated_child_subprocess_env(scrubbed)
 
 
 def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
@@ -173,11 +144,6 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     if _tz_name and not _IS_WINDOWS:
         child_env["TZ"] = _tz_name
     child_env.pop("HERMES_TIMEZONE", None)
-    _bridge_session_identity(child_env)
-    # [daveey] The ssh-forwardable agent marker (this turn's session id, else 1): a script's
-    # `ssh <Mac> hermes kanban comment` must not read as a person's.
-    from hermes_cli.kanban_comment_writer import stamp_ssh_agent_marker
-    stamp_ssh_agent_marker(child_env)
     apply_subprocess_home_env(child_env)
     # Multiplexed gateway/Desktop (#110303): the server process env carries the machine-default
     # HERMES_HOME, but this turn runs under a per-profile override (ContextVar bound per turn).
@@ -196,7 +162,7 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     # (PYTHONPATH is in _SAFE_ENV_PREFIXES so it passes the scrub). External project interpreters
     # must not inherit Hermes dependencies (#74817). PM's own interpreter, however, can be a
     # bare bundled Python whose dependencies live in the selected generation, not sys.prefix.
-    from tools.environments.local_pythonpath import (
+    from terminal_backends.local_pythonpath import (
         _strip_hermes_owned_pythonpath, _validated_runtime_venv, _same_path,
     )
     _runtime_path = None
@@ -336,16 +302,15 @@ def _resolve_child_cwd(mode: str, staging_dir: str, task_id: str = "") -> str:
         if recorded and os.path.isdir(recorded):
             return recorded
         try:
-            from tools.file_tools_paths import _registered_task_cwd_override
+            from terminal_backends.workspace_paths import _registered_task_cwd_override
             session_cwd = _registered_task_cwd_override(task_id)
         except Exception:
             session_cwd = None
         if session_cwd and os.path.isdir(session_cwd):
             return session_cwd
-    from agent.runtime_cwd import process_cwd, scope_terminal_cwd
+    from agent.runtime_cwd import scope_terminal_cwd
     raw = scope_terminal_cwd().strip()
-    # process_cwd(): a deleted process cwd (removed worktree) is skipped, not raised.
-    for candidate in (os.path.expanduser(raw) if raw else "", process_cwd()):
+    for candidate in (os.path.expanduser(raw) if raw else "", os.getcwd()):
         if candidate and os.path.isdir(candidate):
             return candidate
     return staging_dir

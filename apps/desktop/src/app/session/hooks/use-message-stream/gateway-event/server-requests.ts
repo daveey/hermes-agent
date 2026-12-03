@@ -1,8 +1,5 @@
-import { JSON_RPC_INTERNAL_ERROR, type SetupBeat } from '@hermes/shared'
+import type { SetupBeat } from '@hermes/shared'
 
-import { backgroundPreviewTabFor } from '@/app/chat/right-rail/preview-active-tab'
-import { previewGuestEpoch, previewGuestState } from '@/app/chat/right-rail/preview-guest-ready'
-import { hasPreviewPaneMount } from '@/app/chat/right-rail/preview-mount'
 import {
   hasLivePreviewSurface,
   requestPopoutPreviewAct,
@@ -20,18 +17,14 @@ import { pendingClarifyToolPayload } from '@/app/session/hooks/use-session-actio
 import { translateNow } from '@/i18n'
 import { restorePendingClarifyToolCall } from '@/lib/chat-messages'
 import { hostHas } from '@/lib/host-capabilities'
-import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import type { PreviewActAction } from '@/lib/preview-act/act-in-page'
-import { reachablePreviewUrl } from '@/lib/preview-reach'
 import type { TourAction, TourStep } from '@/lib/tour'
 import { type AppearanceValues, applyAppearance, THEME_MODES } from '@/store/appearance-apply'
 import { type ClarifyRequest, normalizeQuestions, setClarifyRequest } from '@/store/clarify'
 import type { ScopedServerRequest } from '@/store/gateway'
 import { dispatchNativeNotification } from '@/store/native-notifications'
-import { $offViewPreviewTabs, $previewTabs, openPreview, renderedHtmlTarget } from '@/store/preview'
 import type { PreviewOwner } from '@/store/preview-ownership'
 import {
-  receiveApprovalRequest,
   setSecretRequest,
   setSudoRequest,
   setVaultCodeRequest,
@@ -51,7 +44,14 @@ import { parkThemePick } from '@/store/theme-pick'
 import { requestScrollToBottom } from '@/store/thread-scroll'
 import { $toursEnabled } from '@/store/tours'
 
-import type { GatewayEventDeps } from './types'
+import { approval } from './approval-request'
+import {
+  declineIfSessionStopped,
+  type Handler,
+  markNeedsInput,
+  type ServerRequestContext,
+  str
+} from './server-request-context'
 
 /** The preview engine, loaded on demand so ~25KB of page-injectable source stays
  *  off the boot path (dev: a fresh copy per action so edits reach the guest — see
@@ -72,8 +72,6 @@ const loadPreviewEngine = () => {
 // requests. Keep its module instance stable even in dev HMR; the page script
 // itself remains request data and is never cached here.
 const loadPreviewVault = () => import('@/app/chat/right-rail/preview-vault')
-
-const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
 /** Whose preview tabs a scoped agent request may see: the requesting
  *  runtime's stored id plus the tabs that runtime opened before the id bound,
@@ -96,101 +94,6 @@ const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : und
 /** Answer a string-valued request with a JSON-encoded result ('' = nothing / unavailable). */
 const answerValue = (request: ScopedServerRequest, result: unknown) =>
   request.respond({ value: result ? JSON.stringify(result) : '' })
-
-/** How long a hidden open may take to reach a usable page: under the tool's
- *  15s server-request deadline, so the agent always hears this verdict. */
-const PREVIEW_OPEN_READY_MS = 12_000
-
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-
-/** Wait until `tabId`'s guest can answer: dom-ready for the page this open
- *  asked for (a reused tab steering to a new address must report a NEW
- *  dom-ready, not the previous page's), or a mounted pane for surfaces with
- *  no guest. A main-frame load failure ends the wait with that error. */
-async function waitForPreviewSurface(tabId: string, guest: boolean, sinceEpoch: number | null): Promise<void> {
-  const deadline = performance.now() + PREVIEW_OPEN_READY_MS
-
-  for (;;) {
-    if (!guest) {
-      if (hasPreviewPaneMount(tabId)) {
-        return
-      }
-    } else {
-      const state = previewGuestState(tabId)
-
-      if (state && (sinceEpoch === null || state.epoch > sinceEpoch)) {
-        if (state.status === 'ready') {
-          return
-        }
-
-        if (state.status === 'failed') {
-          throw new Error(state.error)
-        }
-      }
-    }
-
-    if (performance.now() >= deadline) {
-      throw new Error(guest ? 'Preview page did not finish loading before timeout.' : 'Preview surface did not mount before timeout.')
-    }
-
-    await sleep(25)
-  }
-}
-
-const previewOpen: Handler = ({ request, sessionId }) => {
-  void (async () => {
-    try {
-      if (!sessionId) {
-        throw new Error('Preview open requires a session.')
-      }
-
-      const source = str(request.params.url).trim()
-      const label = str(request.params.label).trim()
-      const resolved = await normalizeOrLocalPreviewTarget(source)
-
-      if (!resolved) {
-        throw new Error('Unsupported preview target.')
-      }
-
-      const url = resolved.kind === 'url' ? await reachablePreviewUrl(resolved.url) : resolved.url
-      const target = renderedHtmlTarget({ ...resolved, url, label: label || resolved.label })
-
-      // The same owner (and so the same profile bucket) the follow-up
-      // read/act requests resolve, so they find the page this open mounted.
-      const owner = {
-        profile: previewScopeForRuntime(sessionId),
-        runtimeId: sessionId,
-        sessionId: storedSessionIdForRuntimeId(sessionId)
-      }
-
-      const priorTabs = [...$previewTabs.get(), ...$offViewPreviewTabs.get()]
-      const epoch = previewGuestEpoch()
-      const tabId = openPreview(target, owner.sessionId, sessionId, owner.profile, true)
-      // A reused tab already showing this address loads nothing new: its
-      // current guest state is the answer. Anything else waits for a fresh one.
-      const unchanged = priorTabs.find(tab => tab.id === tabId)?.target.url === target.url
-      const guest = (target.kind === 'url' || target.previewKind === 'html') && !target.dataUrl && !target.transient
-      await waitForPreviewSurface(tabId, guest, unchanged ? null : epoch)
-      answerValue(request, { success: true, url: source, label })
-    } catch (error) {
-      answerValue(request, { success: false, error: error instanceof Error ? error.message : String(error) })
-    }
-  })()
-}
-
-export interface ServerRequestContext {
-  deps: Pick<
-    GatewayEventDeps,
-    'activeSessionIdRef' | 'sessionInterrupted' | 'sessionStateByRuntimeIdRef' | 'updateSessionState' | 'upsertToolCall'
-  >
-  request: ScopedServerRequest
-  /** The session the request names ('' when unscoped). */
-  sessionId: string
-  /** The named session is the one on screen. */
-  isActiveSession: boolean
-}
-
-type Handler = (ctx: ServerRequestContext) => void
 
 type PreviewSessionRoute = 'ignore' | 'retry' | 'run'
 
@@ -218,21 +121,6 @@ const WINDOW_OWNED_REQUESTS = new Set([
  * against a backend that would take the first error as the answer.
  */
 const declineNotShown = (request: ScopedServerRequest) => request.decline?.('This window is not showing the session.')
-
-/** Window-owned requests a window may answer for a session it does NOT show,
- *  from that session's own parked Browser page. */
-const BACKGROUND_PREVIEW_REQUESTS = new Set(['preview.act', 'preview.read'])
-
-/** This window keeps a live, off-screen page owned by `sessionId`. */
-export function windowHoldsBackgroundPreview(sessionId: string): boolean {
-  if (!sessionId) {
-    return false
-  }
-
-  const owner = previewOwnerFor(sessionId)
-
-  return Boolean(backgroundPreviewTabFor(owner)) && hasLivePreviewSurface(owner)
-}
 
 /**
  * Whether a request's `session_id` names the same conversation as the pane's
@@ -369,32 +257,6 @@ export function previewSessionRoute({
   return replayed && !activeSessionId ? 'retry' : 'ignore'
 }
 
-const markNeedsInput = (ctx: ServerRequestContext) => {
-  if (ctx.sessionId) {
-    ctx.deps.updateSessionState(ctx.sessionId, state => ({ ...state, needsInput: true }))
-  }
-}
-
-/**
- * A blocking-input card must not park for a session whose runtime is already
- * interrupted — the user hit Stop, or `removeSession` marked the doomed runtime
- * interrupted before it deletes the row. A frame still in flight would otherwise
- * re-create an overlay (and native notification) for a turn that is gone
- * (#75587). Answer it rather than drop it: the backend blocks on this frame, and
- * an error reply is the same "unanswered" its own `request.cancel` produces, so
- * the tool returns now instead of waiting out its deadline. Sessionless requests
- * (app-level Bot Screen install) are never gated.
- */
-const declineIfSessionStopped = (ctx: ServerRequestContext): boolean => {
-  if (!ctx.sessionId || !ctx.deps.sessionInterrupted(ctx.sessionId)) {
-    return false
-  }
-
-  ctx.request.fail(JSON_RPC_INTERNAL_ERROR, 'session interrupted')
-
-  return true
-}
-
 const notifyInput = (ctx: ServerRequestContext, body: string) => {
   if (!ctx.request.replayed) {
     dispatchNativeNotification({
@@ -485,53 +347,6 @@ const clarify: Handler = ctx => {
     requestId: request.id,
     sessionId: sessionId || null
   })
-}
-
-const approval: Handler = ctx => {
-  const { request, sessionId } = ctx
-  const p = request.params
-  const command = str(p.command)
-  const description = str(p.description) || 'dangerous command'
-
-  if (declineIfSessionStopped(ctx)) {
-    return
-  }
-
-  rememberServerRequest(request)
-  void receiveApprovalRequest(null, {
-    // false only when the backend forbids a permanent allow; it omits the field otherwise.
-    allowPermanent: p.allow_permanent !== false,
-    choices: Array.isArray(p.choices)
-      ? p.choices.filter((choice): choice is string => typeof choice === 'string')
-      : undefined,
-    command,
-    description,
-    // The approval queue's own id — `approval.pending` / `approval.received` / `approval.respond` key on it.
-    requestId: str(p.request_id) || undefined,
-    serverRequestId: request.id,
-    sessionId: sessionId || null,
-    smartDenied: p.smart_denied === true
-  }).catch(() => undefined)
-  markNeedsInput(ctx)
-
-  if (!request.replayed) {
-    dispatchNativeNotification({
-      actions: [
-        {
-          id: str(p.request_id) ? `approve:${str(p.request_id)}` : 'approve',
-          text: translateNow('notifications.native.approveAction')
-        },
-        {
-          id: str(p.request_id) ? `reject:${str(p.request_id)}` : 'reject',
-          text: translateNow('notifications.native.rejectAction')
-        }
-      ],
-      body: command || description,
-      kind: 'approval',
-      sessionId: sessionId || null,
-      title: translateNow('notifications.native.approvalTitle')
-    })
-  }
 }
 
 const sudo: Handler = ctx => {
@@ -655,9 +470,6 @@ const previewAct: Handler = ({ deps, isActiveSession, request, sessionId }) => {
   // offer, don't hijack). Window ownership is settled by WINDOW_OWNED_REQUESTS
   // before this runs, so a refusal here reaches the tool instead of stalling it.
   const p = request.params
-  // The agent drives ITS session's page: with a tile focused, the primary's
-  // agent must not reach into the tile's tabs (#73890).
-  const owner = previewOwnerFor(sessionId)
 
   if (str(p.action) === 'vault') {
     const vault = p.vault && typeof p.vault === 'object' ? (p.vault as Record<string, unknown>) : {}
@@ -769,9 +581,7 @@ const previewAct: Handler = ({ deps, isActiveSession, request, sessionId }) => {
     return
   }
 
-  // A hidden session may drive its OWN parked page, never another session's.
-  // Vault operations above retain their stricter active-session binding.
-  if (!isActiveSession && !backgroundPreviewTabFor(owner)) {
+  if (!isActiveSession) {
     answerValue(request, {
       error: 'The in-app browser only takes actions in the session the user is looking at.',
       success: false
@@ -779,6 +589,10 @@ const previewAct: Handler = ({ deps, isActiveSession, request, sessionId }) => {
 
     return
   }
+
+  // The agent drives ITS session's page: with a tile focused, the primary's
+  // agent must not reach into the tile's tabs (#73890).
+  const owner = previewOwnerFor(sessionId)
 
   // The keystroke loop has to be able to stop when this request is withdrawn
   // (tool timeout or turn interrupt). The local interrupted flag can flip
@@ -1007,7 +821,6 @@ export const SERVER_REQUEST_HANDLERS: Record<string, Handler> = {
   clarify,
   'display.install.sudo': displayInstallSudo,
   'preview.act': previewAct,
-  'preview.open': previewOpen,
   'preview.read': previewRead,
   secret,
   setup_beat: setupBeat,
@@ -1055,22 +868,6 @@ export function handleServerRequest(
     })
 
     if (route === 'ignore') {
-      // A hidden session's own Browser page stays mounted (parked) in the
-      // window it was last shown in. That window claims the session's
-      // preview.read/preview.act so the agent keeps working while the user is
-      // in another chat; the handler only ever reaches that session's own tab.
-      // Vault bindings belong to the visible owner. A parked window must decline,
-      // not race that owner with the vault handler's inactive-session refusal.
-      if (
-        BACKGROUND_PREVIEW_REQUESTS.has(request.method) &&
-        request.params.action !== 'vault' &&
-        windowHoldsBackgroundPreview(sessionId)
-      ) {
-        handler({ deps, request, sessionId, isActiveSession: false })
-
-        return true
-      }
-
       // Silence alone lets the owner win the fanout race (#113348:
       // resolve_response keeps the FIRST response, so a fast empty or
       // wrong-geometry answer from a non-claiming window could beat the

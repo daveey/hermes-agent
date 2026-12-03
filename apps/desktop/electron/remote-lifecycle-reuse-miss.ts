@@ -56,3 +56,21 @@ function reuseMissReasons(lock, { pidAlive, owned, profile, reuseToken, hermesPa
 
   return reasons
 }
+
+export async function probeSshReuseProof(
+  fetchJson: (url: string, token: string) => Promise<unknown>,
+  classifyReuseProof: (proof: unknown, spawnNonce: string) => string,
+  baseUrl: string,
+  token: string,
+  spawnNonce: string
+) {
+  try {
+    return classifyReuseProof(await fetchJson(`${baseUrl}/api/ssh/ownership`, token), spawnNonce)
+  } catch (error: any) {
+    if (/^(401|403|404):/.test(String(error?.message || ''))) {
+      return 'authenticated-stale'
+    }
+
+    throw error
+  }
+}

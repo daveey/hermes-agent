@@ -1,35 +1,12 @@
-import { JsonRpcGatewayError } from '@hermes/shared'
 import { atom } from 'nanostores'
 
-import { $connectionsRegistry } from './connection-registry-state'
+import { gatewayRefusalDetail } from '@/lib/gateway-rpc'
+
 import { $gateway } from './gateway'
 import { refreshSessionGoal } from './goals'
-import { $profiles } from './profile'
-import { $projectTree } from './project-tree'
 import { isSessionGone, isSessionGoneForBackgroundPolling, markSessionGone } from './runtime-gone'
-import {
-  $activeSessionId,
-  $cronSessions,
-  $messagingSessions,
-  $selectedStoredSessionId,
-  $sessions,
-  $unlistedSessionOwnerRows
-} from './session'
 import { ambientRequestFor } from './session-gone-latch'
-import {
-  ambientGatewayOwnsEverySession,
-  isSessionOwnerResolutionError,
-  sessionOwnerIsKnown
-} from './session-owner-resolution'
-import {
-  $sessionStates,
-  $sessionTiles,
-  knownOwnerForSession,
-  requestForOwnedSession,
-  storedSessionIdForRuntimeId
-} from './session-states'
-import { beginWorkSourceRead, reportWorkSourceRead, type WorkSourceRead } from './session-work-source'
-import { qualifiedWorkSourceOwner, workSourceAuthorityForSession } from './work-source-owner'
+import { requestForOwnedSession } from './session-states'
 
 export type SessionControlGoalStatus = 'active' | 'done' | 'paused'
 export type SessionControlLoopMode = 'interval' | 'self_paced'
@@ -166,54 +143,6 @@ const ERROR_LIMIT = 240
 
 const versions = new Map<string, number>()
 const eventVersions = new Map<string, number>()
-const controlAuthority = new Map<string, WorkSourceRead>()
-
-function beginControlAuthority(sessionId: string): WorkSourceRead | undefined {
-  const owner = qualifiedWorkSourceOwner(knownOwnerForSession(sessionId))
-  const storedSessionId = storedSessionIdForRuntimeId(sessionId)
-
-  if (!owner || !storedSessionId) {
-    return undefined
-  }
-  const authority = workSourceAuthorityForSession(owner.connectionId, owner.profile, storedSessionId)
-
-  const read = beginWorkSourceRead({
-    ...owner,
-    storedSessionId,
-    source: 'control',
-    authorityEpoch: authority.runtime ?? undefined
-  })
-
-  controlAuthority.set(sessionId, read)
-
-  return read
-}
-
-function controlAuthorityIsCurrent(sessionId: string, read: WorkSourceRead): boolean {
-  const current = workSourceAuthorityForSession(read.connectionId, read.profile, read.storedSessionId)
-
-  return (
-    read.authorityEpoch !== undefined &&
-    current.runtime === read.authorityEpoch &&
-    storedSessionIdForRuntimeId(sessionId) === read.storedSessionId
-  )
-}
-
-function clearControlAuthority(sessionId: string): void {
-  const read = controlAuthority.get(sessionId)
-
-  if (read) {
-    beginWorkSourceRead(read)
-  }
-  controlAuthority.delete(sessionId)
-}
-
-// An owner miss re-reads once the owner becomes resolvable (t_01a18f128c7f815c).
-// Owner-bearing atoms give the immediate signal; the poll is a local-only
-// backstop for rungs with no atom (owner hints, event-proven runtime owners).
-const OWNER_RETRY_POLL_MS = 2_000
-const OWNER_RETRY_MAX_MS = 15 * 60_000
-const ownerRetries = new Map<string, () => void>()
 
 export const $sessionControlBySession = atom<Record<string, SessionControlEntry>>({})
 
@@ -569,11 +498,8 @@ function currentVersion(sessionId: string): number {
   return versions.get(sessionId) ?? 0
 }
 
-// Resetting the per-session map must not recycle an in-flight request token.
-let nextRequestVersion = 0
-
 function advanceVersion(sessionId: string): number {
-  const next = ++nextRequestVersion
+  const next = currentVersion(sessionId) + 1
   versions.set(sessionId, next)
 
   return next
@@ -682,8 +608,6 @@ export function clearSessionControl(sessionId: string): void {
   }
 
   advanceVersion(sessionId)
-  clearControlAuthority(sessionId)
-  disarmOwnerRetry(sessionId)
   const entries = $sessionControlBySession.get()
 
   if (!(sessionId in entries)) {
@@ -701,16 +625,8 @@ export function clearSessionControl(sessionId: string): void {
  * version bump so a late response cannot repopulate the map.
  */
 export function clearAllSessionControl(): void {
-  for (const sessionId of controlAuthority.keys()) {
-    clearControlAuthority(sessionId)
-  }
-
   for (const sessionId of new Set([...versions.keys(), ...Object.keys($sessionControlBySession.get())])) {
     advanceVersion(sessionId)
-  }
-
-  for (const sessionId of [...ownerRetries.keys()]) {
-    disarmOwnerRetry(sessionId)
   }
 
   $sessionControlBySession.set({})
@@ -745,25 +661,9 @@ function beginAction(sessionId: string, action: SessionControlAction): number {
   return token
 }
 
-interface GatewayRefusalData {
-  detail?: string
-}
-
-// A gateway refusal carries its reason code as the message and the human reason as data.detail.
-function refusalDetail(error: Error): string {
-  if (!(error instanceof JsonRpcGatewayError)) {
-    return ''
-  }
-
-  // SAFETY: `error.data` is the gateway's own refusal data (gateway/session_controls.py::_refusal_data); an absent detail reads as empty.
-  const data = (error.data ?? {}) as GatewayRefusalData
-
-  return data.detail ?? ''
-}
-
 function boundedError(error: unknown): string {
   const message =
-    (error instanceof Error ? refusalDetail(error) : '') ||
+    gatewayRefusalDetail(error) ||
     (error instanceof Error
       ? error.message
       : isRecord(error) && typeof error.message === 'string'
@@ -785,105 +685,6 @@ function publishFailure(sessionId: string, token: number, error: unknown, clearP
     loading: false,
     pendingAction: clearPendingAction ? null : current.pendingAction
   })
-}
-
-function logLine(line: string): void {
-  try {
-    console.warn(line)
-    window.hermesDesktop?.logLine?.(line)
-  } catch {
-    // logging must never break a control read
-  }
-}
-
-/** desktop.log trace for an owner miss: the screenshot-only banner of
- *  t_01a18f128c7f815c left nothing to diagnose from. */
-function logOwnerMiss(sessionId: string, method: string): void {
-  const stored = storedSessionIdForRuntimeId(sessionId)
-
-  logLine(
-    `[session-control] owner unresolved session=${sessionId} stored=${stored ?? '-'} method=${method} ` +
-      `registry=${$connectionsRegistry.get() ? 'yes' : 'pending'} profiles=${$profiles.get().length} ` +
-      `rows=${$sessions.get().length} tree=${$projectTree.get().length}`
-  )
-}
-
-/** Same gate as assertSessionOwnerResolved, without throwing. */
-function ownerResolvable(sessionId: string): boolean {
-  return sessionOwnerIsKnown(knownOwnerForSession(sessionId)) || ambientGatewayOwnsEverySession()
-}
-
-function disarmOwnerRetry(sessionId: string): void {
-  const disarm = ownerRetries.get(sessionId)
-
-  if (disarm) {
-    ownerRetries.delete(sessionId)
-    disarm()
-  }
-}
-
-/**
- * After a read failed closed on an unresolved owner, re-read as soon as the
- * owner becomes resolvable, so the banner cannot outlive the miss. Nothing is
- * sent until then — the gate stays fail-closed; this only re-runs the same
- * owner ladder. Any newer read/action/event (version bump) or a clear
- * supersedes the retry.
- */
-function armOwnerRetry(sessionId: string, token: number): void {
-  disarmOwnerRetry(sessionId)
-
-  const atoms = [
-    $sessions,
-    $cronSessions,
-    $messagingSessions,
-    $unlistedSessionOwnerRows,
-    $projectTree,
-    $sessionTiles,
-    $sessionStates,
-    $selectedStoredSessionId,
-    $activeSessionId,
-    $connectionsRegistry,
-    $profiles
-  ] as const
-
-  const unsubscribers: Array<() => void> = []
-  let timer: ReturnType<typeof setInterval> | undefined
-  let deadline: ReturnType<typeof setTimeout> | undefined
-
-  const stop = () => {
-    unsubscribers.splice(0).forEach(unsubscribe => unsubscribe())
-    clearInterval(timer)
-    clearTimeout(deadline)
-  }
-
-  const check = () => {
-    if (ownerRetries.get(sessionId) !== stop) {
-      return
-    }
-
-    if (!isCurrent(sessionId, token) || isSessionGone(sessionId)) {
-      disarmOwnerRetry(sessionId)
-
-      return
-    }
-
-    if (!ownerResolvable(sessionId)) {
-      return
-    }
-
-    disarmOwnerRetry(sessionId)
-    logLine(`[session-control] owner resolved after miss session=${sessionId}; re-reading`)
-    void refreshSessionControl(sessionId, { background: true })
-  }
-
-  ownerRetries.set(sessionId, stop)
-
-  for (const store of atoms) {
-    unsubscribers.push((store as { listen: (cb: () => void) => () => void }).listen(check))
-  }
-
-  timer = setInterval(check, OWNER_RETRY_POLL_MS)
-  deadline = setTimeout(() => disarmOwnerRetry(sessionId), OWNER_RETRY_MAX_MS)
 }
 
 function finishGoneRequest(sessionId: string, token: number, clearPendingAction: boolean): void {
@@ -952,7 +753,6 @@ export async function refreshSessionControl(
   }
 
   const token = beginRead(sessionId, Boolean(options.background))
-  const authority = beginControlAuthority(sessionId)
 
   try {
     const response = await requestForOwnedSession<unknown>(
@@ -972,13 +772,6 @@ export async function refreshSessionControl(
       publishFailure(sessionId, token, new Error('Invalid session.control.read response'), false)
 
       return $sessionControlBySession.get()[sessionId]
-    }
-
-    if (authority) {
-      if (!controlAuthorityIsCurrent(sessionId, authority)) {
-        return $sessionControlBySession.get()[sessionId]
-      }
-      reportWorkSourceRead({ ...authority, available: true })
     }
 
     return applyParsedSnapshot(sessionId, snapshot)
@@ -1004,11 +797,6 @@ export async function refreshSessionControl(
     }
 
     publishFailure(sessionId, token, error, false)
-
-    if (isSessionOwnerResolutionError(error)) {
-      logOwnerMiss(sessionId, 'session.control.read')
-      armOwnerRetry(sessionId, token)
-    }
 
     return $sessionControlBySession.get()[sessionId]
   }
@@ -1071,13 +859,9 @@ export async function runSessionControlAction(
       finishGoneRequest(sessionId, token, true)
     } else {
       publishFailure(sessionId, token, error, true)
-
-      if (isSessionOwnerResolutionError(error)) {
-        logOwnerMiss(sessionId, 'session.control')
-      }
     }
 
-    const detail = error instanceof Error ? refusalDetail(error) : ''
+    const detail = gatewayRefusalDetail(error)
 
     throw detail ? new Error(detail, { cause: error }) : error
   }

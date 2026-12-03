@@ -27,7 +27,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.control_socket import query_gateway_control
 from tests.e2e.core._pending_fixes import known_failure, known_gate
 from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.core.upgrade.handoff import _handoff as X
@@ -184,6 +183,31 @@ def cron_outputs(inst: X.Install, job_id: str) -> list[str]:
     return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
 
 
+def held_session(inst: X.Install, tid: str) -> str | None:
+    """The managed session the gateway admitted the card's current run into (its ``owner_admitted`` receipt)."""
+    rows = _kanban(inst, "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id AND "
+                         "t.current_run_id = e.run_id WHERE e.task_id = ? AND e.kind = 'owner_admitted' "
+                         "ORDER BY e.id DESC LIMIT 1", (tid,))
+    try:
+        return json.loads(rows[0]["payload"])["session_id"] if rows else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def gateway_boot_time(inst: X.Install, pid: int) -> float | None:
+    """Epoch seconds of gateway ``pid``'s ``gateway.start`` record in ``logs/gateway-exit-diag.log``."""
+    p = inst.hermes_home / "logs" / "gateway-exit-diag.log"
+    boot = None
+    for line in (p.read_text(errors="replace").splitlines() if p.exists() else []):
+        try:
+            rec = json.loads(line)
+            if rec.get("tag") == "gateway.start" and int(rec.get("pid") or 0) == pid:
+                boot = dt.datetime.fromisoformat(rec["ts"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+    return boot
+
+
 def worker_logs(inst: X.Install) -> str:
     return "\n".join(f"--- {p.relative_to(inst.hermes_home)} ---\n{p.read_text(errors='replace')[-2500:]}"
                      for p in sorted(inst.hermes_home.rglob("t_*.log")))
@@ -220,9 +244,8 @@ def _overlap(runs: list[dict]) -> list[tuple[int, int]]:
 
 class WorkerSampler:
     """Samples the sandbox process table once a second while the block runs and records, per card,
-    the most Kanban worker clients alive at the same moment. Legacy workers name the card in
-    ``chat -q``; owner receipt clients carry HERMES_KANBAN_TASK in their environment instead.
-    Two roots at once is a duplicate dispatch, whatever the board says afterwards."""
+    the most kanban workers (``hermes ... chat -q "work kanban task <id>"``) alive at the same moment:
+    two at once is a duplicate spawn, whatever the board says afterwards."""
 
     def __init__(self, inst: X.Install, interval: float = 1.0) -> None:
         self.inst, self.interval = inst, interval
@@ -234,13 +257,9 @@ class WorkerSampler:
         live = [p for p in self.inst.host.procs() if p["state"] not in ("Z", "X")]
         by_card: dict[str, list[dict]] = {}
         for p in live:
-            command = " ".join(p["cmdline"])
-            m = _TASK_RE.search(command)
-            tid = m.group(1) if m else None
-            if "hermes_cli.kanban_worker_client" in command:
-                tid = p.get("env", {}).get("HERMES_KANBAN_TASK")
-            if tid:
-                by_card.setdefault(tid, []).append(p)
+            m = _TASK_RE.search(" ".join(p["cmdline"]))
+            if m:
+                by_card.setdefault(m.group(1), []).append(p)
         for tid, procs in by_card.items():
             pids = {p["pid"] for p in procs}
             roots = sorted(p["pid"] for p in procs if p["ppid"] not in pids)
@@ -275,22 +294,6 @@ def _quiet_wait(pred, *, timeout: float, what: str, interval: float = 1.0):
 
 # -- the scenario ---------------------------------------------------------------------------------
 
-# How long into the update's drain the held kanban turn ends: past the 180 s a worker used to give
-# up on a draining owner (``kanban_worker_client.OWNER_WAIT_S``), well inside the drain's cap. [daveey]
-HOLD_INTO_DRAIN_S = 210
-_DRAIN_STARTED = "Restart requested with"
-
-
-def _release_inside_the_drain(inst, model: Model) -> None:
-    log = inst.hermes_home / "logs" / "gateway.log"
-    deadline = time.monotonic() + 1500
-    while not model.release.is_set() and time.monotonic() < deadline:
-        if log.exists() and _DRAIN_STARTED in log.read_text(errors="replace"):
-            model.release.wait(timeout=HOLD_INTO_DRAIN_S)
-            model.release.set()
-            return
-        time.sleep(1)
-
 
 def run(column: str, root: Path) -> SimpleNamespace:
     """Boot the fleet, update, let everything settle, and record what the user would see."""
@@ -321,24 +324,8 @@ def run(column: str, root: Path) -> SimpleNamespace:
                 f"{worker_logs(inst)}\n{inst.diagnostics()}")
 
             o.boots = len(X.gateway_starts(inst))
+            o.held_session = held_session(inst, o.card1)
             o.target = X.publish_target(inst)
-            if column == "head":
-                # The fork's pre-swap contract is idle-only: never wait for a drain
-                # that a busy update correctly refuses to start. Long drain coverage
-                # lives in test_kanban_long_drain, using the explicit control verb.
-                refused = inst.update()
-                out = refused.stdout + refused.stderr
-                assert "Update deferred" in out and "busy or cannot acknowledge an idle pause" in out, (
-                    f"a busy update did not defer safely\n{inst.diagnostics(refused)}")
-                assert inst.sha() == X.refs().head, "a busy update moved the checkout"
-                ident = X.identify(inst.hermes_home)
-                assert ident and ident["pid"] == o.old_pid, "a busy update stopped the gateway"
-                assert card_status(inst, o.card1) == "running", "the held worker was interrupted"
-                model.release.set()
-                X.wait_for(lambda: card_status(inst, o.card1) == "done", timeout=120,
-                           what="the held worker to finish before the idle update")
-                X.wait_for(lambda: (query_gateway_control(inst.hermes_home, "active-work") or {}).get(
-                    "active_agents") == 0, timeout=120, what="the completed worker's turn to retire")
             due = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(seconds=CRON_DUE_S + 5)
             cp = inst.cli("cron", "create", due.isoformat(), f"Reply with the word done. {model.cron_marker}",
                           "--name", model.cron_marker)
@@ -348,20 +335,18 @@ def run(column: str, root: Path) -> SimpleNamespace:
             o.job_id = job["id"]
             assert not model.cron_calls, "premise: the job ran before it was due"
 
-            # Older upstream releases still drain during update. HEAD now proves the
-            # busy refusal above, then retries idle; its long drain has a separate cell.
-            releaser = threading.Thread(target=_release_inside_the_drain, args=(inst, model), daemon=True)
-            releaser.start()
-            try:
-                o.up = inst.update()
-            finally:
-                model.release.set()
-                releaser.join(timeout=5)
+            o.up = inst.update()
+            # Still mid-turn here: the gateway must be the one that started it, its restart pending.
+            o.old_alive_after_update = inst.host.alive(o.old_pid)
             o.sha_after = inst.sha()
             o.layout_after = {rel: (inst.checkout / rel).is_file() for rel in X.NEXT_MOVE}
 
-            o.ident = X.settle_gateway(inst, o.old_pid)
+            # The held worker has now spanned the whole update. A non-forced update never interrupts
+            # live work (#155532): the gateway stays up with its restart pending and relaunches on
+            # the new commit once that worker finishes, so let it finish before looking for the
+            # relaunched gateway.
             model.release.set()
+            o.ident = X.settle_gateway(inst, o.old_pid)
             o.chat_after = X.chat(inst.port, "hello after the update") if o.ident else (0, "")
             o.card2 = create_card(inst, "created after the update")
 
@@ -398,7 +383,8 @@ def run(column: str, root: Path) -> SimpleNamespace:
             time.sleep(2)  # let the pid-file watch see what the status probes did
         o.pid_history = watch.history
         o.relaunch = X.relaunch_verdict(inst, o.old_pid, o.boots, o.ident, o.up)
-        o.restart_wait = X.restart_wait_verdict(inst)
+        o.restart_pending = X.restart_pending_verdict(o.up.stdout + o.up.stderr, o.old_pid, o.held_session or "?")
+        o.relaunch_boot = gateway_boot_time(inst, o.ident["pid"]) if o.ident else None
         o.pid_file = X.pid_file_verdict(inst, o.ident["pid"], watch.history) if o.ident else "no gateway"
         o.dash_listener = listener_pid(inst, o.dash_port)
         o.dash_roots = dashboards(inst)
@@ -460,10 +446,25 @@ class HandoffProperties:
             assert fleet.layout_after == {old: False, new: True}, (
                 f"NEXT moved {old} to {new}; the checkout has {fleet.layout_after}\n{fleet.diag}")
 
-    def test_restart_wait_ends_within_its_cap(self, fleet):
-        """A gateway that will not drain is stopped at ``agent.restart_after_turn_timeout``: the update
-        moves on in minutes and the report names what held it, instead of the job timing out."""
-        assert not fleet.restart_wait, f"{fleet.restart_wait}\n{fleet.diag}"
+    def test_update_leaves_busy_gateway_pending_and_relaunches_after_the_work(self, fleet):
+        """#155532: a normal update never stops live work on a timer. While the held kanban worker runs,
+        ``hermes update`` leaves the gateway running, reports its restart as pending and names the
+        worker's managed session as what it waits on; once that worker finishes, the gateway
+        relaunches on the new commit."""
+        o = fleet
+        if not X.restarts_when_idle(o.column):
+            pytest.skip(f"the {o.column} gateway predates restart-when-idle (#155532): its own cap stops the wait")
+        assert o.held_session, f"premise: no owner_admitted session for the held card {o.card1}\n{o.diag}"
+        assert o.old_alive_after_update, (f"the update stopped gateway PID {o.old_pid} while its kanban worker was "
+                                          f"still mid-turn\n{o.diag}")
+        assert not o.restart_pending, f"{o.restart_pending}\n{o.diag}"
+        self._relaunched(o)
+        done = [r for r in o.runs[o.card1] if r["outcome"] == "completed"]
+        assert len(o.runs[o.card1]) == 1 and done, (f"the held worker was interrupted instead of waited for: runs "
+                                                    f"{o.runs[o.card1]}\n{o.diag}")
+        assert o.relaunch_boot is not None and o.relaunch_boot >= done[0]["ended_at"] - 1, (
+            f"the gateway relaunched (boot {o.relaunch_boot}) before the held worker finished "
+            f"(ended {done[0]['ended_at']})\n{o.diag}")
 
     def test_gateway_is_relaunched_once_on_the_new_commit(self, fleet):
         o = fleet
@@ -530,11 +531,6 @@ class HandoffProperties:
         # The in-flight worker finishes, or the update interrupts it and it is re-queued exactly once.
         assert len(o.runs[o.card1]) <= 2, f"the in-flight card ran {len(o.runs[o.card1])} times\n{o.diag}"
         assert len(o.runs[o.card2]) == 1, f"the new card ran {len(o.runs[o.card2])} times\n{o.diag}"
-        if o.column == "head":
-            # The busy update refused without interrupting or rerunning this worker.
-            # test_kanban_long_drain separately proves survival beyond the old 180s cap.
-            outcomes = [r["outcome"] for r in o.runs[o.card1]]
-            assert outcomes == ["completed"], f"the drain lost the in-flight run: {outcomes}\n{o.diag}"
 
 
 def dashboard_verdict(o) -> str:

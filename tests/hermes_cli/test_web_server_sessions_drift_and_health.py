@@ -1,22 +1,22 @@
-"""Tests for schema-drift warning deduplication and /api/health handshake metadata."""
+"""Tests for schema-drift warning deduplication and /api/health protocol handshake."""
 
 from __future__ import annotations
 
 import logging
 import re
-import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-import hermes_state
-import hermes_state_reconcile
+import persistence_assembly
 from hermes_cli import config as hermes_config
 from hermes_cli import web_server_sessions
 from hermes_cli.version_info import API_PROTOCOL_VERSION, VersionInfo
 from hermes_cli.web_routers import status as status_router
+from persistence.core.errors import DeclarativeDrift
 
 
 def test_sqlite_schema_drift_warning_is_deduplicated_and_rearms_on_recovery(monkeypatch, tmp_path, caplog):
@@ -26,30 +26,24 @@ def test_sqlite_schema_drift_warning_is_deduplicated_and_rearms_on_recovery(monk
 
     state = {"fail": True}
 
-    class _FakeConn:
-        def execute(self, statement):
+    class _FakeHandle:
+        def ready(self):
             if state["fail"]:
-                raise sqlite3.OperationalError("no such column: foo")
-            return self
-
-        def fetchone(self):
-            return (1,)
-
-    class _FakeSessionDB:
-        def __init__(self, *, db_path, read_only=True):
-            self._conn = _FakeConn()
+                raise DeclarativeDrift("missing column foo")
 
         def close(self):
             return None
 
-    monkeypatch.setattr(hermes_state, "SessionDB", _FakeSessionDB)
-    monkeypatch.setattr(hermes_state_reconcile, "is_declarative_drift_error", lambda exc: True)
+    @contextmanager
+    def _fake_reader(_target, **_kw):
+        yield _FakeHandle()
 
-    def _fail_reconcile(_path):
-        raise hermes_state_reconcile.DeclarativeDriftError("owned by gateway; missing column foo")
+    class _FakeAdmin:
+        def reconcile_drift_for_browse(self):
+            raise DeclarativeDrift("owned by gateway; missing column foo")
 
-    monkeypatch.setattr(hermes_state_reconcile, "reconcile_drift_for_browse", _fail_reconcile)
-    monkeypatch.setattr(web_server_sessions, "_probe_key", lambda *a, **k: None)
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", _fake_reader)
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", lambda *_a, **_k: _FakeAdmin())
 
     with caplog.at_level(logging.WARNING, logger="hermes_cli.web_server"):
         for _ in range(5):
@@ -60,10 +54,9 @@ def test_sqlite_schema_drift_warning_is_deduplicated_and_rearms_on_recovery(monk
         drift_warnings = [r for r in caplog.records if "behind SCHEMA_SQL" in r.getMessage()]
         assert len(drift_warnings) == 1
 
-        # Once a read succeeds, the latch clears so a future regression warns again.
         state["fail"] = False
-        db = web_server_sessions._open_session_db_at_path(db_path, read_only=True)
-        db.close()
+        handle = web_server_sessions._open_session_db_at_path(db_path, read_only=True)
+        handle.close()
         assert not any(k[0] == str(db_path) for k in web_server_sessions._WARNED_SCHEMA_DRIFT)
 
         state["fail"] = True
@@ -85,7 +78,6 @@ def test_health_endpoint_exposes_in_memory_handshake_and_respects_auth_required(
         source="git",
     )
     monkeypatch.setattr(status_router, "get_version_info", lambda: fake_info)
-    # /api/health must stay strictly in-memory and never read config.yaml from disk.
     monkeypatch.setattr(
         hermes_config,
         "load_config_readonly",
@@ -108,9 +100,7 @@ def test_health_endpoint_exposes_in_memory_handshake_and_respects_auth_required(
     assert data["git_sha"] == "deadbeefcafebabe"
     assert data["api_protocol_version"] == API_PROTOCOL_VERSION
     assert data["auth_required"] is False
-    assert "thread_lanes" in data
 
-    # When auth is required, unauthenticated /api/health omits git_branch.
     app.state.auth_required = True
     resp_auth = client.get("/api/health")
     assert resp_auth.status_code == 200
@@ -122,6 +112,9 @@ def test_health_endpoint_exposes_in_memory_handshake_and_respects_auth_required(
 
 def test_desktop_and_backend_api_protocol_version_match():
     ts_path = Path(__file__).resolve().parents[2] / "apps" / "desktop" / "src" / "lib" / "protocol-handshake.ts"
-    match = re.search(r"export const EXPECTED_API_PROTOCOL_VERSION\s*=\s*(\d+)", ts_path.read_text(encoding="utf-8"))
+    match = re.search(
+        r"export const EXPECTED_API_PROTOCOL_VERSION\s*=\s*(\d+)",
+        ts_path.read_text(encoding="utf-8"),
+    )
     assert match is not None
     assert int(match.group(1)) == API_PROTOCOL_VERSION

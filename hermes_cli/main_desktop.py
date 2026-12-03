@@ -143,149 +143,12 @@ def _packaged_desktop_current_for_head(desktop_dir: Path, project_root: Path) ->
     if resources is None:
         return False
     from hermes_cli.steward import read_install_stamp
+    from hermes_cli.version_info import _run_git
 
     commit = read_install_stamp(resources).get("commit")
-    if not _stamp_commit_serves_head(project_root, commit):
+    if not isinstance(commit, str) or commit != _run_git(project_root, "rev-parse", "HEAD"):
         return False
-    if _desktop_build_needed(desktop_dir, project_root, source_mode=False):
-        return False
-    # [daveey] An ancestor commit with identical desktop inputs still ships a different app when a
-    # build at HEAD would bake another stamp (branch, channel, version): upstream's stamp-drift check
-    # decides that. Drift it cannot read keeps the fork's ancestor rule.
-    from hermes_cli.version_info import _run_git
-
-    if commit != _run_git(project_root, "rev-parse", "HEAD"):
-        from hermes_cli.desktop_build_reuse import _stamp_drift
-
-        drift = _stamp_drift(project_root, resources / "install-stamp.json", dict(os.environ))
-        if drift:
-            return False
-    return True
-
-
-# [daveey] What the desktop build reads from the checkout: sourceHash('desktop') in
-# scripts/build/freshness.mjs (test-enforced mirror). The baked install stamp is the one desktop
-# input outside this list, and the only one a commit that touches none of these changes.
-DESKTOP_SOURCE_INPUT_PATHS = (
-    "apps/desktop", "apps/shared", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", "pm/lock.json",
-    "scripts/build", "scripts/generate-icons.mjs", "scripts/generate_icons.py",
-    "assets", "pyproject.toml", "uv.lock",
-)
-
-
-def _stamp_commit_serves_head(project_root: Path, commit: object) -> bool:
-    """True when an app baked from ``commit`` is the app HEAD would build.
-
-    [daveey] Either ``commit`` is HEAD, or it is an ancestor of HEAD and git proves no desktop
-    source input differs between the two. The app then differs from a fresh pack only in the
-    commit its stamp names, which bundle-skew (no runtime-path commits after it) and
-    bundle-swap (it compares the running app with the one on disk) both accept. Anything git
-    cannot answer means False ("build")."""
-    from hermes_cli.version_info import _run_git
-
-    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
-        return False
-    head = _run_git(project_root, "rev-parse", "HEAD")
-    if not head:
-        return False
-    if commit == head:
-        return True
-
-    def git_ok(*args: str) -> bool:
-        try:
-            return subprocess.run(["git", *args], cwd=str(project_root), capture_output=True,
-                                  timeout=10, check=False).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    return (git_ok("merge-base", "--is-ancestor", commit, head)
-            and git_ok("diff", "--quiet", commit, head, "--", *DESKTOP_SOURCE_INPUT_PATHS))
-
-
-# [daveey] A bundle packed off to the side (hermes-sync stages the next origin/main while Desktop turns
-# keep the update deferred) stands in for the update's own pack when it was built from the new HEAD.
-DESKTOP_PREBUILT_APP_ENV = "HERMES_DESKTOP_PREBUILT_APP"
-
-
-def _prebuilt_signature_error(app: Path) -> Optional[str]:
-    """Why ``app``'s signature fails strict verification, or None."""
-    codesign = shutil.which("codesign")
-    if not codesign:
-        return "codesign not found"
-    if _codesign_verify(codesign, app, check=False).returncode != 0:
-        return "signature does not verify (codesign --verify --deep --strict)"
-    return None
-
-
-def _prebuilt_desktop_app_mismatch(app: Path, desktop_dir: Path, project_root: Path) -> Optional[str]:
-    """Why the prebuilt ``Hermes.app`` can't stand in for packing HEAD, or None when it can.
-
-    Same bar as ``_packaged_desktop_current_for_head`` (baked commit is HEAD or an ancestor no
-    desktop input changed since, intact renderer, node-pty present, receipt current for THIS
-    checkout's inputs) plus a verifying signature that does not downgrade the live app's
-    signing team."""
-    if sys.platform != "darwin":
-        return "prebuilt desktop apps are only supported on macOS"
-    if not (app / "Contents" / "MacOS" / "Hermes").is_file():
-        return f"no app at {app}"
-    from hermes_cli.steward import read_install_stamp
-    from hermes_cli.version_info import _run_git
-
-    resources = app / "Contents" / "Resources"
-    commit = read_install_stamp(resources).get("commit")
-    if not _stamp_commit_serves_head(project_root, commit):
-        head = _run_git(project_root, "rev-parse", "HEAD")
-        return f"built from {str(commit)[:10]}, HEAD is {str(head)[:10]} and desktop inputs differ or are unknown"
-    dist = resources / "app.asar.unpacked" / "dist"
-    if not dist.is_dir() or _renderer_bundle_torn(dist):
-        return "renderer bundle missing or incomplete"
-    if _packaged_node_pty_missing(dist):
-        return "no node-pty native binary"
-    from hermes_cli import source_build
-
-    if not source_build.source_product_current(project_root, "desktop", dist):
-        return "its build receipt does not match this checkout's desktop inputs"
-    error = _prebuilt_signature_error(app)
-    if error:
-        return error
-    live_exe = _desktop_packaged_executable(desktop_dir)
-    codesign = shutil.which("codesign")
-    if live_exe is not None and codesign:
-        installed = _macos_signature_summary(codesign, live_exe.parents[2])
-        if installed is not None:
-            downgrade = _macos_signing_downgrade_error(installed, _macos_signature_summary(codesign, app))
-            if downgrade:
-                return downgrade
-    return None
-
-
-def install_prebuilt_desktop_app(desktop_dir: Path, project_root: Path, app: Path) -> Optional[Path]:
-    """Swap a verified prebuilt bundle in through the stage-and-swap path; the live exe, or None
-    (any mismatch or failure: the caller builds as usual, live app untouched). Never raises.
-    The prebuilt is copied, not moved, so a failed apply can retry with it."""
-    try:
-        reason = _prebuilt_desktop_app_mismatch(app, desktop_dir, project_root)
-    except Exception as exc:  # health: allow BLE001 -- optional fast path: any surprise means "build as usual"
-        reason = f"check failed: {exc}"
-    if reason:
-        print(f"  ⚠ Prebuilt desktop app not used ({reason}); building it instead")
-        return None
-    live_exe = _desktop_packaged_executable(desktop_dir)
-    root_name = (_desktop_unpacked_root(live_exe, desktop_dir / "release").name if live_exe is not None
-                 else (app.parent.name if app.parent.name.startswith("mac") else "mac-arm64"))
-    staging_dir = _desktop_staging_dir(desktop_dir)
-    try:
-        _stage_macos_bundle_copy(app, staging_dir / root_name / app.name)
-    except (OSError, subprocess.SubprocessError) as exc:
-        _discard_desktop_staging(staging_dir)
-        print(f"  ⚠ Could not stage the prebuilt desktop app ({exc}); building it instead")
-        return None
-    exe = _swap_staged_desktop_app(desktop_dir, staging_dir)
-    if exe is None:
-        print("  ⚠ Could not swap in the prebuilt desktop app; building it instead")
-        return None
-    print(f"  ✓ Installed the prebuilt desktop app ({app})")
-    return exe
+    return not _desktop_build_needed(desktop_dir, project_root, source_mode=False)
 
 
 def _desktop_packaged_executable(desktop_dir: Path) -> Optional[Path]:
@@ -435,7 +298,6 @@ def _swap_staged_desktop_app(
     if staged_exe is None:
         shutil.rmtree(staging_dir, ignore_errors=True)
         return None
-    relaunch: list[list[str]] = []
     try:
         staged_root = _desktop_unpacked_root(staged_exe, staging_dir)
         live_root = release_dir / staged_root.name
@@ -449,11 +311,9 @@ def _swap_staged_desktop_app(
             # wait for it — only the update hand-offs do). Either way a renderer alive
             # past the rename below keeps fetching its old hashed chunks from disk and
             # dies on the next lazy import, so stop it on every platform (#109643).
-            launches = _desktop_main_launches(desktop_dir)
             stopped = _stop_desktop_processes_locking_build(desktop_dir, also_posix=True)
             if stopped:
                 logger.info("stopped desktop processes before staged app promotion: %s", stopped)
-                relaunch = [argv for pid, argv in launches.items() if pid in stopped]
             _move_live_app_aside(live_root, previous, held_by, consent)
         try:
             _rename_riding_out_file_lock(staged_root, live_root)
@@ -465,88 +325,10 @@ def _swap_staged_desktop_app(
             shutil.rmtree(previous, ignore_errors=True)
     except (OSError, ValueError) as exc:
         logger.warning("desktop stage-and-swap failed, live app kept: %s", exc)
-        _relaunch_stopped_desktops(desktop_dir, relaunch)  # whatever is live now, the user had it open
         return None
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
-    _relaunch_stopped_desktops(desktop_dir, relaunch)
     return live_root / staged_exe.relative_to(staged_root)
-
-
-def _desktop_main_launches(desktop_dir: Path) -> dict[int, list[str]]:
-    """``{pid: argv[1:]}`` of desktop MAIN processes running from this build's ``release`` tree.
-
-    Electron helpers (renderer/GPU/utility/zygote) run the same exe but carry ``--type=``; only the
-    main process is worth reopening. POSIX only; never raises."""
-    if sys.platform == "win32":
-        return {}
-    try:
-        import psutil
-        release_dir = (desktop_dir / "release").resolve()
-        procs = list(psutil.process_iter(["pid", "exe", "cmdline"]))
-    except Exception:
-        return {}
-    launches: dict[int, list[str]] = {}
-    for proc in procs:
-        try:
-            info = proc.info
-            exe, cmdline = info.get("exe"), info.get("cmdline") or []
-            if not exe or release_dir not in Path(exe).resolve().parents:
-                continue
-            if any(str(arg).startswith("--type=") for arg in cmdline[1:]):
-                continue
-            launches[int(info["pid"])] = [str(arg) for arg in cmdline[1:]]
-        except Exception:
-            continue
-    return launches
-
-
-def _desktop_relaunch_after_rebuild_enabled() -> bool:
-    try:
-        from hermes_cli.config import load_config
-        desktop = (load_config() or {}).get("desktop") or {}
-        return bool(isinstance(desktop, dict) and desktop.get("relaunch_after_rebuild"))
-    except Exception:
-        return False
-
-
-def _relaunch_stopped_desktops(desktop_dir: Path, launches: list[list[str]]) -> list[list[str]]:
-    """Reopen desktop apps the swap stopped (``desktop.relaunch_after_rebuild``). A headless update has
-    no other party that will: the in-app Update hand-off already quit the app before we got here, so
-    nothing is ever stopped (and reopened) twice. Detached; never raises. Returns the argv tails opened."""
-    if not launches or sys.platform == "win32" or not _desktop_relaunch_after_rebuild_enabled():
-        return []
-    exe = _desktop_packaged_executable(desktop_dir)
-    if exe is None:
-        logger.warning("desktop app was stopped for the rebuild but no launchable app is left to reopen")
-        return []
-    opened: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-    # ``open`` hands this process's env to the app: from a worker's ``hermes update`` that made
-    # the Desktop a kanban "delegate child" (pid 59331, 2026-10-21). [daveey]
-    from hermes_cli.top_level_env import clean_launch_env
-    launch_env = clean_launch_env()
-    for args in launches:
-        if tuple(args) in seen:  # the single-instance lock would only focus a duplicate
-            continue
-        seen.add(tuple(args))
-        if sys.platform == "darwin":
-            bundle = exe.parents[2]  # Hermes.app/Contents/MacOS/Hermes
-            cmd = ["/usr/bin/open", str(bundle)] + (["--args", *args] if args else [])
-        else:
-            cmd = [str(exe), *args]
-        try:
-            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             # detached-spawn: ok — the reopened desktop app must outlive the update that relaunched it [daveey]
-                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
-                             env=launch_env)
-        except OSError as exc:
-            logger.warning("could not reopen the desktop app after the rebuild: %s", exc)
-            continue
-        logger.info("reopened the desktop app stopped for the rebuild: %s", cmd)
-        print(f"  ✓ Reopened the desktop app that was stopped for the rebuild ({bundle if sys.platform == 'darwin' else exe})")
-        opened.append(args)
-    return opened
 
 
 def _discard_desktop_staging(staging_dir: Path) -> None:
@@ -582,12 +364,24 @@ def _kernel32():
     return ctypes.WinDLL("kernel32", use_last_error=True)
 
 
-# Keep the facade's patchable entry points for executable verification. [daveey]
-from hermes_cli.main_desktop_pe import (
-    _windows_user_runnable_pe_machines,
-    _expected_windows_pe_machines,
-    _parse_pe_machine,
-)
+def _windows_user_runnable_pe_machines() -> Optional[set]:
+    """PE machines this host runs in user mode via GetMachineTypeAttributes (the only API reporting
+    AMD64-on-ARM64 emulation); None when unavailable (pre-Win11 22000) so callers fall back."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = _kernel32()
+    kernel32.GetMachineTypeAttributes.argtypes = [wintypes.USHORT, ctypes.POINTER(ctypes.c_int)]
+    kernel32.GetMachineTypeAttributes.restype = ctypes.c_long
+
+    runnable = set()
+    for machine in (_PE_MACHINE_ARM64, _PE_MACHINE_AMD64, _PE_MACHINE_I386):
+        attributes = ctypes.c_int(0)
+        # HRESULT: zero is success, any nonzero value is a failure.
+        if kernel32.GetMachineTypeAttributes(machine, ctypes.byref(attributes)):
+            continue
+        if attributes.value & _MACHINE_ATTRIBUTE_USER_ENABLED:
+            runnable.add(machine)
+    return runnable or None
 
 
 def _windows_native_machine() -> str:
@@ -597,6 +391,66 @@ def _windows_native_machine() -> str:
             facts.native_arch(), (platform.machine() or "").upper()
         )
     return (platform.machine() or "").upper()
+
+
+def _expected_windows_pe_machines() -> set:
+    """PE machines this Windows host can load: ``GetMachineTypeAttributes``, else by name (AMD64 → x64+x86,
+    ARM64 → ARM64+x64, x86 → x86). Unknown hosts get the full set so the gate can never brick launch."""
+    if sys.platform == "win32":
+        try:
+            runnable = _windows_user_runnable_pe_machines()
+        except (OSError, AttributeError, TypeError, ValueError):
+            runnable = None
+        if runnable:
+            return runnable
+    machine = _windows_native_machine().upper()
+    if machine in ("AMD64", "X86_64", "X64"):
+        return {_PE_MACHINE_AMD64, _PE_MACHINE_I386}
+    if machine in ("ARM64", "AARCH64"):
+        return {_PE_MACHINE_ARM64, _PE_MACHINE_AMD64}
+    if machine in ("X86", "I386", "I486", "I586", "I686"):
+        return {_PE_MACHINE_I386}
+    return {_PE_MACHINE_AMD64, _PE_MACHINE_ARM64, _PE_MACHINE_I386}
+
+
+def _parse_pe_machine(path: Path) -> int:
+    """COFF machine field of the PE at ``path``; ``ValueError`` with a readable reason when it is not a
+    structurally complete PE (bad magic, truncated header, section data past EOF). Header walk only."""
+    import struct
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"unreadable: {exc}")
+    if file_size < 512:
+        raise ValueError(f"file is only {file_size} bytes — far too small to be a Windows executable")
+    with path.open("rb") as fh:
+        head = fh.read(64)
+        if len(head) < 64 or head[:2] != b"MZ":
+            raise ValueError(
+                "missing MZ header — not a Windows executable (a truncated or non-binary file saved as .exe?)"
+            )
+        e_lfanew = struct.unpack_from("<I", head, 0x3C)[0]
+        if e_lfanew <= 0 or e_lfanew + 24 > file_size:
+            raise ValueError("corrupt DOS header: PE header offset points past end of file")
+        fh.seek(e_lfanew)
+        pe_head = fh.read(24)
+        if len(pe_head) < 24 or pe_head[:4] != b"PE\x00\x00":
+            raise ValueError("missing PE signature — corrupt executable header")
+        machine, n_sections = struct.unpack_from("<HH", pe_head, 4)
+        size_of_optional = struct.unpack_from("<H", pe_head, 20)[0]
+        fh.seek(e_lfanew + 24 + size_of_optional)
+        max_section_end = 0
+        for _ in range(n_sections):
+            section = fh.read(40)
+            if len(section) < 40:
+                raise ValueError("truncated PE section table")
+            size_of_raw, pointer_to_raw = struct.unpack_from("<II", section, 16)
+            max_section_end = max(max_section_end, pointer_to_raw + size_of_raw)
+        if file_size < max_section_end:
+            raise ValueError(
+                f"truncated executable: file is {file_size} bytes but its PE sections extend to {max_section_end} bytes"
+            )
+    return machine
 
 
 def _pe_machine_or_none(path: Path) -> Optional[int]:
@@ -1702,8 +1556,8 @@ def _desktop_launch_env(args: argparse.Namespace) -> tuple[dict, list[str]]:
     """Electron child env + config-supplied extra flags. ``desktop.*`` config is bridged to env vars
     Electron already reads; an explicit env var wins over config (and over keychain detection)."""
     from hermes_constants import socket_safe_tmpdir, with_hermes_node_path
-    from hermes_cli.top_level_env import drop_agent_attribution
-    env = drop_agent_attribution(with_hermes_node_path())  # a copy of os.environ, minus the harness
+    # with_hermes_node_path() copies os.environ when called with no arg.
+    env = with_hermes_node_path()
     tmpdir = env.get("TMPDIR", "")
     if sys.platform == "linux" and len(os.fsencode(tmpdir)) > _ELECTRON_TMPDIR_MAX_BYTES:
         # A longer TMPDIR hangs requestSingleInstanceLock(). Only Chromium's socket dir moves:
@@ -1802,18 +1656,19 @@ def _site_packages_install_kind(project_root: Path) -> Optional[str]:
 
 
 def _launch_installed_macos_desktop_app() -> bool:
-    """Return True after launching installed ``/Applications/Hermes.app``; skip the build ladder."""
+    """Launch a separately installed ``/Applications/Hermes.app``, if present.
+
+    Returns True only when the app bundle exists and a detached launch was
+    started — the caller then exits without touching the build ladder.
+    """
     if sys.platform != "darwin":
         return False
     executable = Path("/Applications/Hermes.app/Contents/MacOS/Hermes")
     if not executable.is_file():
         return False
     from hermes_cli.bundled_app import launch_detached
-    from hermes_cli.top_level_env import clean_launch_env
 
-    # [daveey] Electron is not an agent: main()'s HERMES_AGENT/AI_AGENT would otherwise mark
-    # the app, and the Kanban drawer's comments would record as an agent's.
-    pid = launch_detached([str(executable)], env=clean_launch_env(), cwd=executable.parent)
+    pid = launch_detached([str(executable)], cwd=executable.parent)
     print(f"→ Launched the installed Hermes Desktop app: {executable} (pid {pid})")
     return True
 
@@ -2017,34 +1872,12 @@ def cmd_gui(args: argparse.Namespace):
         # macOS/Linux keep the foreground run below: those launches are
         # expected to stay attached to the terminal, and the desktop_console
         # drain is a Windows-only concern.
-        from hermes_cli._subprocess_compat import (
-            windows_detach_flags,
-            windows_detach_flags_without_breakaway,
-        )
+        from hermes_cli._subprocess_compat import popen_detached
 
-        popen_kwargs = dict(
-            cwd=desktop_dir,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-        try:
-            subprocess.Popen(launch_command, creationflags=windows_detach_flags(), **popen_kwargs)
-        except OSError as exc:
-            # Only recover from a denied job breakaway (the parent's job object
-            # lacks JOB_OBJECT_LIMIT_BREAKAWAY_OK), which surfaces as
-            # ERROR_ACCESS_DENIED (winerror == 5). Re-raise every other spawn
-            # failure (bad argv/env, missing exe) so it stays a clear, single
-            # error instead of being masked by a doomed second attempt.
-            if getattr(exc, "winerror", None) != 5:
-                raise
-            subprocess.Popen(
-                launch_command,
-                creationflags=windows_detach_flags_without_breakaway(),
-                **popen_kwargs,
-            )
+        # A job that forbids breakaway is retried without it; any other refusal propagates.
+        # detached-spawn: ok — the Desktop launch outlives the shell that started it
+        popen_detached(launch_command, cwd=desktop_dir, env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
         if deferred_entry is not None:
             deferred_entry.finish()
         desktop_launch_notice("✓ Hermes Desktop launched in a detached window; you can close this shell.")

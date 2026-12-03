@@ -19,11 +19,7 @@ import { translateNow } from '@/i18n'
 import { writeClipboardText } from '@/lib/clipboard'
 import { restOfLongPollGap } from '@/lib/long-poll'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
-import {
-  type CredentialFailureMetadata,
-  evaluateRuntimeReadiness,
-  type RuntimeReadinessResult
-} from '@/lib/runtime-readiness'
+import { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
 import { readKey, writeKey } from '@/lib/storage'
 import {
   $freeTierStatus,
@@ -37,10 +33,12 @@ import { $gatewayBootGeneration } from '@/store/live-sync'
 import { $localModelsEnabled } from '@/store/local-models-flag'
 import { setMainModelAssignment } from '@/store/model-assignment'
 import { dismissNotification, notify, notifyError } from '@/store/notifications'
+import { $setupGuidePhase } from '@/store/onboarding-phase'
 import { afterOnboardingSurfaceClear, onboardingSurfaceOpen } from '@/store/onboarding-presence'
 import { captureOnboardingScope, type OnboardingScope } from '@/store/onboarding-scope'
 import { requestRoute } from '@/store/recovery-requests'
-import { $activeSessionId, setModelPickerOpen } from '@/store/session'
+import { setModelPickerOpen } from '@/store/session'
+import { $setupGuideOnboarding } from '@/store/shell-policy'
 import type { AppHandoffStatus, OAuthPollResponse, OAuthProvider, OAuthStartResponse } from '@/types/hermes'
 
 type PkceStart = Extract<OAuthStartResponse, { flow: 'pkce' }>
@@ -53,7 +51,7 @@ export interface OnboardingSignedIn {
   handoff: AppHandoffStatus | null
 }
 
-function signedInFrom(result: OAuthPollResponse): OnboardingSignedIn | undefined {
+function signedInFrom(result: Pick<OAuthPollResponse, 'account_email' | 'handoff_status'>): OnboardingSignedIn | undefined {
   const email = result.account_email ?? null
   const handoff = result.handoff_status ?? null
 
@@ -77,16 +75,11 @@ export type OnboardingFlow =
       // ModelPickerDialog, which fetches its own model list from
       // /api/model/options — no need to cache the list here.
       currentModel: string
-      // True when the app already has a main model configured: nothing has
-      // been written to config.yaml yet, and the confirm card is the ONLY
-      // thing that changes the default for new chats (Begin writes it,
-      // dismiss writes nothing). Absent on a genuine first run.
-      deferPersist?: boolean
       label: string
-      // Local / custom endpoint connected on a configured install: the
-      // endpoint details to write together with the model on Begin.
-      pendingEndpoint?: { apiKey: string; baseUrl: string }
       providerSlug: string
+      // The pair came from the config a `saved_model` command (`hermes model`) just wrote: Begin
+      // must not write it back (#161244).
+      savedModel?: boolean
       saving: boolean
       // A Nous sign-in's account and what the free tier's apps did, shown on the screen it happened on.
       signedIn?: OnboardingSignedIn
@@ -116,7 +109,6 @@ export interface DesktopOnboardingState {
    *  picker's "Add provider" button). Forces the overlay to show the picker
    *  even when configured === true, and adds a close affordance. */
   manual: boolean
-  exhausted?: CredentialFailureMetadata
   targetScope?: OnboardingScope
   /** True when the overlay was opened specifically to configure a local /
    *  custom OpenAI-compatible endpoint (e.g. from Settings → Model's "Set up
@@ -242,7 +234,7 @@ function clearPollExpiry() {
  * polling a dead session forever. Uses the flow's own `expires_in`; the
  * backend poller may still flip the session to error first, and its message
  * (surfaced by `pollSession`) is preferred whenever it arrives in time. */
-function schedulePollExpiry(start: DeviceStart, onExpire: () => void) {
+function schedulePollExpiry(start: OAuthStartResponse, onExpire: () => void) {
   clearPollExpiry()
   const ttlMs = Math.max(1, Number(start.expires_in) || 0) * 1000
   pollExpiryTimer = window.setTimeout(() => {
@@ -405,6 +397,34 @@ function notifyGatewayTools(tools: string[] | undefined) {
   })
 }
 
+/** Where the model-confirm step takes its provider/model: the first of these provider slugs the
+ *  catalog lists, or {@link SAVED_MODEL}, the pair the config already names. */
+type DefaultsSource = string[] | typeof SAVED_MODEL
+
+const SAVED_MODEL = 'saved_model'
+
+/** A provider/model pair for the confirm card; `label` names the provider when it is not the card's own. */
+interface ModelDefaults {
+  providerSlug: string
+  defaultModel: string
+  label?: string
+}
+
+/** The provider/model the config names now, verbatim (a `hermes model` run just saved it), plus the
+ *  saved provider's display name from its `is_current` catalog row, or null. */
+async function fetchSavedModel(profile?: ProfileScope): Promise<ModelDefaults | null> {
+  try {
+    const options = await getGlobalModelOptions({ includeUnconfigured: true, explicitOnly: false }, profile)
+    const providerSlug = String(options?.provider ?? '').trim()
+    const defaultModel = String(options?.model ?? '').trim()
+    const label = options?.providers?.find(p => p.is_current)?.name?.trim() || providerSlug
+
+    return providerSlug && defaultModel ? { providerSlug, defaultModel, label } : null
+  } catch {
+    return null
+  }
+}
+
 // After credentials are persisted, ask the backend which provider+models
 // are now authenticated. Pick the first curated model for the matching
 // provider as a sensible default, persist it via /api/model/set, and
@@ -417,7 +437,7 @@ function notifyGatewayTools(tools: string[] | undefined) {
 async function fetchProviderDefaultModel(
   preferredSlugs: string[],
   profile?: ProfileScope
-): Promise<null | { defaultModel: string; mainModelConfigured: boolean; providerSlug: string }> {
+): Promise<ModelDefaults | null> {
   let options
 
   try {
@@ -431,10 +451,6 @@ async function fetchProviderDefaultModel(
   if (providers.length === 0) {
     return null
   }
-
-  // The backend reports the model.default/provider currently in config.yaml.
-  // Both set means a default already exists that a silent write would clobber.
-  const mainModelConfigured = Boolean(String(options?.model ?? '').trim() && String(options?.provider ?? '').trim())
 
   // Try each preferred slug (lowercased), fall back to the first provider
   // returned (model.options orders by recency / authenticated state, so
@@ -460,7 +476,7 @@ async function fetchProviderDefaultModel(
     String(options?.provider ?? '').toLowerCase() === String(matched.slug).toLowerCase() &&
     models.map(String).includes(currentModel)
   ) {
-    return { providerSlug: String(matched.slug), defaultModel: currentModel, mainModelConfigured }
+    return { providerSlug: String(matched.slug), defaultModel: currentModel }
   }
 
   // Prefer the backend's recommended default — it mirrors the curation
@@ -486,20 +502,8 @@ async function fetchProviderDefaultModel(
 
   return {
     providerSlug: String(matched.slug),
-    defaultModel,
-    mainModelConfigured
+    defaultModel
   }
-}
-
-// True when the global default must NOT be written until the user confirms on
-// the card: the user opened the picker from a working app (manual), or the
-// install already has a configured main model (credential-failure overlay,
-// runtime-not-ready with a model set). Only a genuine first run — no main model
-// anywhere — may pre-persist.
-function shouldDeferGlobalDefault(mainModelConfigured: boolean) {
-  const state = $desktopOnboarding.get()
-
-  return state.manual || state.configured === true || mainModelConfigured
 }
 
 // After OAuth/API-key success: reload the backend env, verify runtime,
@@ -512,7 +516,7 @@ function shouldDeferGlobalDefault(mainModelConfigured: boolean) {
 async function completeWithModelConfirm(
   ctx: OnboardingContext,
   providerLabel: string,
-  preferredSlugs: string[],
+  defaultsFrom: DefaultsSource,
   onFail: (reason: null | string) => void,
   // When true, a failing runtime check no longer blocks progression — the
   // user is allowed through onboarding regardless. Used by the API-key path,
@@ -535,27 +539,31 @@ async function completeWithModelConfirm(
     return
   }
 
-  const defaults = await fetchProviderDefaultModel(preferredSlugs, ctx.scope)
+  const preferredSlugs = defaultsFrom === SAVED_MODEL ? [] : defaultsFrom
+
+  const defaults =
+    defaultsFrom === SAVED_MODEL
+      ? await fetchSavedModel(ctx.scope)
+      : await fetchProviderDefaultModel(preferredSlugs, ctx.scope)
 
   if (generation !== flowGeneration) {
     return
   }
 
-  // Any overlay on an already-configured install (manual Settings / "Add
-  // provider", or the credential-failure overlay that opens on its own): the
-  // global default must NOT change until the user explicitly confirms a model
-  // on the confirm card. checkRuntime below already passes preferredSlugs[0]
-  // as requestedProvider, so the runtime gate can validate the just-connected
-  // provider without persisting first. confirmOnboardingModel persists on
-  // Begin instead; dismissing leaves the configured default untouched.
-  const defer = shouldDeferGlobalDefault(defaults?.mainModelConfigured ?? false)
+  // Manual connect (Settings / model picker "Add provider" on an already-
+  // configured install): the global default must NOT change until the user
+  // explicitly confirms a model on the confirm card. checkRuntime below
+  // already passes preferredSlugs[0] as requestedProvider, so the runtime
+  // gate can validate the just-connected provider without persisting first.
+  // confirmOnboardingModel persists on Begin instead.
+  const manual = $desktopOnboarding.get().manual
 
-  if (defaults && !defer) {
-    // Genuine first run only (no main model configured anywhere): persist the
-    // chosen provider/model before the runtime gate so a stale config provider
-    // (e.g. anthropic from a prior failed setup) cannot make
-    // setup.runtime_check validate the wrong backend after a fresh OAuth
-    // login. There's no prior default to protect here.
+  // A saved model is already the config's own pair: writing it back could only lose detail.
+  if (defaults && !manual && defaultsFrom !== SAVED_MODEL) {
+    // First-run only: persist the chosen provider/model before the runtime
+    // gate so a stale config provider (e.g. anthropic from a prior failed
+    // setup) cannot make setup.runtime_check validate the wrong backend
+    // after a fresh OAuth login. There's no prior default to protect here.
     try {
       const res = await setMainModelAssignment(
         {
@@ -609,9 +617,10 @@ async function completeWithModelConfirm(
     status: 'confirming_model',
     providerSlug: defaults.providerSlug,
     currentModel: defaults.defaultModel,
-    label: providerLabel,
+    // A saved model names its own provider: the card's provider may be the login it replaced.
+    label: defaults.label ?? providerLabel,
+    savedModel: defaultsFrom === SAVED_MODEL,
     saving: false,
-    ...(defer ? { deferPersist: true } : {}),
     signedIn
   })
 
@@ -692,26 +701,12 @@ async function refreshProviders() {
   await providersRefreshPromise
 }
 
-export function requestDesktopOnboarding(
-  reason = DEFAULT_ONBOARDING_REASON,
-  failure?: CredentialFailureMetadata,
-  profile?: ProfileScope
-) {
-  const targetScope = captureOnboardingScope(profile)
+export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON) {
   // Not over first-run onboarding. The free account may still be in
   // the making, and a credential probe that fires meanwhile would drop the
   // provider picker over it; onboarding hands over to the picker
-  // itself when the account fails. [daveey] An exhausted provider (failure
-  // metadata) opens as such, on the profile that hit it, not as first-run setup.
-  afterOnboardingSurfaceClear(() =>
-    patch({
-      reason: reason.trim() || DEFAULT_ONBOARDING_REASON,
-      requested: true,
-      targetScope,
-      exhausted: failure?.failure_kind === 'exhausted' ? failure : undefined,
-      ...(failure?.failure_kind === 'exhausted' ? { configured: true, manual: false, freeTierReady: false } : {})
-    })
-  )
+  // itself when the account fails.
+  afterOnboardingSurfaceClear(() => patch({ reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true }))
 }
 
 /** Credential warning delivered passively (session create/activate/resume
@@ -723,52 +718,26 @@ export function requestDesktopOnboarding(
  *  doomed send. The latest warning wins; a session event without a warning
  *  clears the stash (the profile became configured, or the user switched
  *  back to a healthy one). */
-interface PendingCredentialFailure {
-  reason: string
-  failure: CredentialFailureMetadata
-  scope: OnboardingScope
-}
-let pendingCredentialWarning: null | string | PendingCredentialFailure = null
-let pendingCredentialScope: OnboardingScope | undefined
-let pendingCredentialSession: string | null = null
+let pendingCredentialWarning: null | string = null
 
-export function requestDesktopOnboardingForCredentialWarning(
-  reason: null | string | undefined,
-  failure?: CredentialFailureMetadata,
-  profile?: ProfileScope,
-  sessionId = $activeSessionId.get()
-) {
+export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined) {
   const warning = reason?.trim()
 
   // Stash while the due check is still undecided: submit consumes it later. Drop only under an open onboarding.
-  if ((!failure?.failure_kind && (!warning || !isProviderSetupErrorMessage(warning))) || onboardingSurfaceOpen()) {
+  if (!warning || !isProviderSetupErrorMessage(warning) || onboardingSurfaceOpen()) {
     pendingCredentialWarning = null
 
     return
   }
 
-  pendingCredentialSession = sessionId
-  pendingCredentialScope = captureOnboardingScope(profile)
-  pendingCredentialWarning = failure?.failure_kind
-    ? { reason: warning || DEFAULT_ONBOARDING_REASON, failure, scope: pendingCredentialScope }
-    : warning || null
+  pendingCredentialWarning = warning
 }
 
 /** Submit-time gate: returns the deferred credential warning (and clears it)
  *  so the caller can open onboarding instead of sending a prompt that the
  *  gateway already said will fail. Null when the active profile is healthy. */
-export function consumePendingCredentialWarning(
-  profile?: ProfileScope,
-  sessionId = $activeSessionId.get()
-): null | string | PendingCredentialFailure {
-  const scope = captureOnboardingScope(profile)
-
-  const warning =
-    pendingCredentialSession === sessionId &&
-    pendingCredentialScope?.connectionId === scope.connectionId &&
-    pendingCredentialScope?.profile === scope.profile
-      ? pendingCredentialWarning
-      : null
+export function consumePendingCredentialWarning(): null | string {
+  const warning = pendingCredentialWarning
 
   pendingCredentialWarning = null
 
@@ -788,7 +757,6 @@ export function startManualOnboarding(
   providersRefreshPromise = null
   patch({
     manual: true,
-    exhausted: undefined,
     targetScope: captureOnboardingScope(profile),
     providers: null,
     requested: true,
@@ -814,7 +782,6 @@ export function startManualLocalEndpoint(reason: null | string = null, profile?:
   pendingProviderOAuthId = null
   patch({
     manual: true,
-    exhausted: undefined,
     targetScope: captureOnboardingScope(profile),
     providers: null,
     requested: true,
@@ -932,10 +899,6 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   // auto-dismiss on runtime-ready — the whole point is to let them add /
   // switch a provider while already configured. Just ensure the provider
   // list is loaded and show the picker.
-  if ($desktopOnboarding.get().exhausted && $desktopOnboarding.get().requested) {
-    return false
-  }
-
   if ($desktopOnboarding.get().manual) {
     await refreshProviders()
 
@@ -960,22 +923,6 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   }
 
   const state = $desktopOnboarding.get()
-
-  if (runtime.failure_kind === 'exhausted') {
-    // Credentials still exist. Never erase the configured cache or fetch the
-    // first-run picker for a capacity limit. A passive refresh must not cover
-    // an already-open chat; submit/error paths explicitly request recovery.
-    patch({
-      configured: true,
-      exhausted: runtime,
-      targetScope: captureOnboardingScope(ctx.scope ?? ctx.profile),
-      requested: state.requested || state.configured !== true,
-      freeTierReady: false,
-      reason: runtime.reason
-    })
-
-    return false
-  }
 
   if (shouldPreserveConfiguredOnFallback(runtime, state)) {
     // Gateway probes timed out — don't downgrade to the blocking onboarding
@@ -1015,7 +962,7 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   }
 
   writeCachedConfigured(false)
-  patch({ configured: false, exhausted: undefined, reason })
+  patch({ configured: false, reason })
 
   if (state.providers !== null && !state.requested) {
     return false
@@ -1024,55 +971,6 @@ export async function refreshOnboarding(ctx: OnboardingContext, stillWanted?: ()
   await refreshProviders()
 
   return false
-}
-
-/**
- * [daveey] Re-check a requested exhausted-provider overlay once its wall should have lifted.
- * Returns whether that overlay is still up, i.e. whether the caller should ask again later.
- *
- * Deliberately not `refreshOnboarding`: this round can only take the overlay down (the route
- * check itself reports the route resolving again) or refresh its wall. It never downgrades the
- * install. An unanswered round
- * proves nothing, and an answered not-ready of another kind (e.g. auth_missing) is not this
- * overlay's verdict to act on: the overlay's own actions and the ordinary submit/launch paths
- * surface it. A user action during the round (picker opened, overlay dismissed, a newer wall)
- * wins over a late answer.
- */
-export async function recheckExhaustedOverlay(ctx: OnboardingContext): Promise<boolean> {
-  const held = $desktopOnboarding.get().exhausted
-
-  const up = () => {
-    const now = $desktopOnboarding.get()
-
-    return now.exhausted === held && now.requested && !now.manual
-  }
-
-  if (!held || !up()) {
-    return false
-  }
-
-  const runtime = await checkRuntime(ctx)
-
-  if (!up()) {
-    return false
-  }
-
-  // Only the route check itself lifts the overlay. `setup.status` saying credentials are
-  // configured was just as true while the wall stood, so a round where the route check did
-  // not answer (still in progress, timed out) is asked again, not taken as resolved.
-  if (runtime.ready && runtime.source === 'runtime_check') {
-    completeDesktopOnboarding()
-    await applyFreeTierIntro(ctx, runtime)
-    ctx.onCompleted?.()
-
-    return false
-  }
-
-  if (runtime.failure_kind === 'exhausted') {
-    patch({ exhausted: runtime, reason: runtime.reason })
-  }
-
-  return true
 }
 
 /**
@@ -1091,11 +989,12 @@ async function applyFreeTierIntro(ctx: OnboardingContext, runtime: RuntimeReadin
   setFreeTierRoute(runtime.freeTier)
   await refreshFreeTierStatus(ctx.requestGateway)
 
-  // The onboarding intro is the introduction: opening it acks the notice
-  // (store/onboarding-run.ts). Read the status when the overlay is free, not
-  // now, so that ack is honoured.
+  // Setup itself introduces the model. Completed/skipped guides must not reopen a second welcome overlay.
   afterOnboardingSurfaceClear(() => {
-    if (freeTierReadyPending($freeTierStatus.get(), runtime.freeTier ?? null)) {
+    if (
+      (!$setupGuideOnboarding.get() || !['done', 'skipped'].includes($setupGuidePhase.get())) &&
+      freeTierReadyPending($freeTierStatus.get(), runtime.freeTier ?? null)
+    ) {
       patch({ freeTierReady: true })
     }
   })
@@ -1169,6 +1068,18 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
     if (start.flow === 'pkce') {
       setFlow({ status: 'awaiting_user', provider, start, code: '' })
 
+      if (start.poll_interval && start.poll_interval > 0) {
+        schedulePollExpiry(start, () =>
+          setFlow({
+            status: 'error',
+            provider,
+            start,
+            message: translateNow('onboarding.signInExpired')
+          })
+        )
+        void pollSession(provider, start, ctx, generation)
+      }
+
       return
     }
 
@@ -1191,13 +1102,22 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
   }
 }
 
-// Long-poll a session-backed device-code flow until it resolves. The loop ends with its flow: a
-// cancel, a newer flow, or the local expiry floor all move the flow off this session's `polling`.
-async function pollSession(provider: OAuthProvider, start: DeviceStart, ctx: OnboardingContext, generation: number) {
+// Long-poll a session-backed device-code or loopback PKCE flow until it resolves. The loop ends with its flow: a
+// cancel, a newer flow, or the local expiry floor all move the flow off this session's `polling`/`awaiting_user`.
+async function pollSession(
+  provider: OAuthProvider,
+  start: OAuthStartResponse,
+  ctx: OnboardingContext,
+  generation: number
+) {
   const live = () => {
     const { flow } = $desktopOnboarding.get()
 
-    return generation === flowGeneration && flow.status === 'polling' && sessionIdFor(flow) === start.session_id
+    return (
+      generation === flowGeneration &&
+      (flow.status === 'polling' || flow.status === 'awaiting_user') &&
+      sessionIdFor(flow) === start.session_id
+    )
   }
 
   try {
@@ -1280,14 +1200,26 @@ export async function submitOnboardingCode(ctx: OnboardingContext) {
       return
     }
 
-    if (resp.ok && resp.status === 'approved') {
+    // The session is settled either way: stop the expiry timer so it cannot
+    // later overwrite the real outcome with "expired".
+    clearPoll()
+
+    // `approved` wins even on a race response (`ok: false`): the loopback
+    // callback may have completed the same session first.
+    if (resp.status === 'approved') {
       setFlow({ status: 'success', provider })
-      await completeWithModelConfirm(ctx, provider.name, [provider.id], reason =>
-        setFlow({
-          status: 'error',
-          provider,
-          message: providerResolutionFailure(reason)
-        })
+      await completeWithModelConfirm(
+        ctx,
+        provider.name,
+        [provider.id],
+        reason =>
+          setFlow({
+            status: 'error',
+            provider,
+            message: providerResolutionFailure(reason)
+          }),
+        false,
+        signedInFrom({ account_email: resp.account_email ?? null })
       )
     } else {
       setFlow({ status: 'error', provider, start, ...signInDidNotFinish(provider, resp.message) })
@@ -1297,6 +1229,7 @@ export async function submitOnboardingCode(ctx: OnboardingContext) {
       return
     }
 
+    clearPoll()
     setFlow({ status: 'error', provider, start, ...signInDidNotFinish(provider, error) })
   }
 }
@@ -1369,7 +1302,10 @@ export async function recheckExternalSignin(ctx: OnboardingContext) {
   }
 
   const { provider } = flow
-  await completeWithModelConfirm(ctx, provider.name, [provider.id], reason =>
+  // A `saved_model` card's command saved its own pick (for a discontinued login, another provider):
+  // confirm that choice instead of writing this card's provider back as the default (#161244).
+  const target: DefaultsSource = provider.completion === 'saved_model' ? SAVED_MODEL : [provider.id]
+  await completeWithModelConfirm(ctx, provider.name, target, reason =>
     setFlow({
       status: 'error',
       provider,
@@ -1537,31 +1473,6 @@ export async function saveOnboardingLocalEndpoint(
   }
 
   try {
-    // On a configured install the endpoint is only written once the user
-    // confirms it on the card (it changes the default for new chats). The
-    // probe above already proved the endpoint answers; the runtime gate can't
-    // validate a custom provider that isn't in config yet, so it is skipped.
-    const needsConfirm = await localEndpointNeedsConfirm(ctx.scope)
-
-    // The options read may outlive dismissal, regardless of which branch it selects.
-    if (generation !== flowGeneration) {
-      return { ok: false }
-    }
-
-    if (needsConfirm) {
-      setFlow({
-        status: 'confirming_model',
-        providerSlug: 'custom',
-        currentModel: model,
-        label: 'Local / custom endpoint',
-        saving: false,
-        deferPersist: true,
-        pendingEndpoint: { apiKey: key, baseUrl: resolvedUrl }
-      })
-
-      return { ok: true }
-    }
-
     await setMainModelAssignment({ provider: 'custom', model, base_url: resolvedUrl, api_key: key }, ctx.scope)
 
     if (generation !== flowGeneration) {
@@ -1600,21 +1511,6 @@ export async function saveOnboardingLocalEndpoint(
   }
 }
 
-async function localEndpointNeedsConfirm(profile?: ProfileScope) {
-  try {
-    const options = await getGlobalModelOptions({ includeUnconfigured: true, explicitOnly: false }, profile)
-
-    // Only an explicitly empty authoritative response proves first run. Missing
-    // fields, partial configuration and failed reads must never authorize a write.
-    const empty = typeof options?.model === 'string' && options.model.trim() === '' &&
-      typeof options?.provider === 'string' && options.provider.trim() === ''
-
-    return shouldDeferGlobalDefault(!empty)
-  } catch {
-    return true
-  }
-}
-
 // User picked a different model from the dropdown on the confirm card.
 // Persists immediately so the displayed value is always what's on disk.
 //
@@ -1636,23 +1532,6 @@ export async function setOnboardingModel(model: string, providerSlug: string, la
   // The picker may not know the provider's display name yet (catalog still
   // loading); keep the current label rather than blanking the card.
   const displayLabel = label || flow.label
-
-  // Deferred (configured install): the pick only changes what the card shows;
-  // Begin writes it. Nothing reaches config.yaml before the user confirms.
-  if (flow.deferPersist) {
-    const { pendingEndpoint } = flow
-
-    setFlow({
-      ...flow,
-      currentModel: model,
-      providerSlug,
-      label: displayLabel,
-      saving: false,
-      pendingEndpoint: providerSlug === 'custom' ? pendingEndpoint : undefined
-    })
-
-    return
-  }
 
   // Optimistic update so the dropdown feels instant; revert on failure.
   const previous = { currentModel: flow.currentModel, label: flow.label, providerSlug: flow.providerSlug }
@@ -1703,22 +1582,18 @@ export async function confirmOnboardingModel(ctx: OnboardingContext) {
     return
   }
 
-  if (manual || flow.deferPersist) {
+  // A saved model is already on disk (and a pick from the picker was saved by setOnboardingModel).
+  if (manual && !flow.savedModel) {
     // Best-effort: the overlay is already on its way out (cinematic exit
     // choreography in the caller isn't gated on this), so a failure here is
     // reported and swallowed rather than left blocking — same as the rest of
     // this file's non-blocking gateway calls. The alternative (silently
     // keeping the previous default) is still safer than the bug this fixes.
     try {
-      const endpoint = flow.pendingEndpoint
-
       const res = await setMainModelAssignment(
-        {
-          provider: flow.providerSlug,
-          model: flow.currentModel,
-          ...(endpoint ? { base_url: endpoint.baseUrl, api_key: endpoint.apiKey } : {})
-        },
-        flowScope ?? $desktopOnboarding.get().targetScope,
+        { provider: flow.providerSlug, model: flow.currentModel },
+        // The profile the flow was opened for: unscoped, multiplex writes it to the window's default.
+        ctx.scope ?? $desktopOnboarding.get().targetScope,
         { skipConfirmPrompt: true }
       )
 

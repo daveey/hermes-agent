@@ -1,14 +1,12 @@
 import { atom, computed } from 'nanostores'
 
 import { translateNow } from '@/i18n'
-import { summarizeExecutionObservations } from '@/lib/execution-observations'
 import { stableArray } from '@/lib/stable-array'
 import { type TodoItem, type TodoStatus, todoTree } from '@/lib/todos'
 
 import { $gateway } from './gateway'
 import { $goalsBySession, type GoalStatus } from './goals'
-import { $kanbanObservationTick } from './kanban-observation'
-import { $liveWorkRoster, noteEventFed, rosterLiveIds, rosterSaysIdle, selectWorkObservations } from './live-work-roster'
+import { $liveWorkRoster, noteEventFed, rosterLiveIds, rosterSaysIdle } from './live-work-roster'
 import { dispatchNativeNotification } from './native-notifications'
 import { notifyError } from './notifications'
 import { isSessionGone, isSessionGoneForBackgroundPolling, markSessionGone, noteRuntimeAlive } from './runtime-gone'
@@ -30,7 +28,6 @@ export type StatusItemState = 'done' | 'failed' | 'running'
 export type StatusItemType = 'background' | 'goal' | 'subagent' | 'todo'
 
 export interface ComposerStatusItem {
-  executionObservations?: unknown[]
   /** background: non-zero exit shown inline when failed. */
   exitCode?: number
   /** subagent: active tool label shown on the right. */
@@ -74,7 +71,7 @@ const backgroundWrittenAt = new WeakMap<readonly ComposerStatusItem[], number>()
 // reference when unchanged so rows reading this don't re-render per token.
 let backgroundRunningIds: readonly string[] = []
 export const $backgroundRunningSessionIds = computed(
-  [$backgroundStatusBySession, $sessionStates, $sessions, $liveWorkRoster, $kanbanObservationTick],
+  [$backgroundStatusBySession, $sessionStates, $sessions, $liveWorkRoster],
   (bg, states, sessions, roster) => {
     const ids = new Set<string>()
     const eventFedAt = new Map<string, number>()
@@ -90,9 +87,7 @@ export const $backgroundRunningSessionIds = computed(
       const writtenAt = backgroundWrittenAt.get(items) ?? -Infinity
       noteEventFed(eventFedAt, aliases, writtenAt)
 
-      const evidence = items.filter(i => i.state === 'running').flatMap(i => i.executionObservations ?? [])
-
-      if (summarizeExecutionObservations(selectWorkObservations(evidence, Date.now() / 1000), Date.now() / 1000, 'sidebar').counts.running > 0 && !rosterSaysIdle(roster, 'background', aliases, writtenAt)) {
+      if (items.some(i => i.state === 'running') && !rosterSaysIdle(roster, 'background', aliases, writtenAt)) {
         for (const alias of aliases) {
           ids.add(alias)
         }
@@ -311,65 +306,10 @@ const writeBackground = (sid: string, items: ComposerStatusItem[], snapshotAt: n
   }
 
   $backgroundStatusBySession.set(next)
-  syncRunningSweep()
 }
 
-// [daveey] Running rows go stale when nobody re-polls them. The status stack
-// polls only while its pane is visible, and a process started without
-// `notify_on_complete` (e.g. watch_patterns only) exits with no
-// `status.update kind=process` event, so a hidden session kept a `running` row
-// forever and its sidebar row read "Background task running" (no stripe) with
-// nothing left alive. This low-rate sweep re-polls every session that still
-// has a running row, visible or not; it stops itself once none remain.
-export const RUNNING_SWEEP_MS = 30_000
-let runningSweep: null | ReturnType<typeof setInterval> = null
-
-const sessionsWithRunningRows = () =>
-  Object.entries($backgroundStatusBySession.get())
-    .filter(([, items]) => items.some(item => item.state === 'running'))
-    .map(([sid]) => sid)
-
-function syncRunningSweep() {
-  const active = sessionsWithRunningRows().length > 0
-
-  if (active && runningSweep === null) {
-    runningSweep = setInterval(() => {
-      const sids = sessionsWithRunningRows()
-
-      for (const sid of sids) {
-        void refreshBackgroundProcesses(sid)
-      }
-
-      if (sids.length === 0) {
-        syncRunningSweep()
-      }
-    }, RUNNING_SWEEP_MS)
-  } else if (!active && runningSweep !== null) {
-    clearInterval(runningSweep)
-    runningSweep = null
-  }
-}
-
-/** [daveey] A gone runtime can never report its processes again, so its
- *  `running` rows would claim the session forever. Drop them; the backend's
- *  `background_active` row stamp (live pids from every processes.json) still
- *  keeps the sidebar busy for anything really alive. Finished rows stay for
- *  their linger/Stop handling. */
-function dropRunningRows(sid: string) {
-  const list = $backgroundStatusBySession.get()[sid] ?? []
-
-  if (list.some(item => item.state === 'running')) {
-    writeBackground(
-      sid,
-      list.filter(item => item.state !== 'running'),
-      backgroundWrittenAt.get(list)
-    )
-  }
-}
-
-// `tui_gateway` process.list entry (tools/process_registry.list_sessions + output_tail).
+// `tui_gateway` process.list entry (terminal_backends/process_registry.list_sessions + output_tail).
 interface GatewayProcessEntry {
-  execution_observations?: unknown[]
   command?: string
   exit_code?: number
   output_tail?: string
@@ -382,7 +322,6 @@ const toBackgroundItem = (proc: GatewayProcessEntry): ComposerStatusItem => {
   const exitCode = typeof proc.exit_code === 'number' ? proc.exit_code : undefined
 
   return {
-    executionObservations: proc.execution_observations,
     exitCode,
     id: proc.session_id ?? '',
     output: proc.output_tail || undefined,
@@ -393,8 +332,7 @@ const toBackgroundItem = (proc: GatewayProcessEntry): ComposerStatusItem => {
 }
 
 const sameItem = (a: ComposerStatusItem, b: ComposerStatusItem) =>
-  a.state === b.state && a.title === b.title && a.output === b.output && a.exitCode === b.exitCode &&
-  JSON.stringify(a.executionObservations) === JSON.stringify(b.executionObservations)
+  a.state === b.state && a.title === b.title && a.output === b.output && a.exitCode === b.exitCode
 
 /**
  * Layout-stable sync of the registry snapshot into the store: existing rows
@@ -494,13 +432,7 @@ export function reconcileBackgroundProcesses(sid: string, procs: GatewayProcessE
 export async function refreshBackgroundProcesses(sid: string): Promise<void> {
   const gateway = $gateway.get()
 
-  if (sid && isSessionGone(sid)) {
-    dropRunningRows(sid)
-
-    return
-  }
-
-  if (!sid || !gateway) {
+  if (!sid || !gateway || isSessionGone(sid)) {
     return
   }
 
@@ -521,7 +453,6 @@ export async function refreshBackgroundProcesses(sid: string): Promise<void> {
     // or the 5s timer hammers the gateway with 4001s for the window's lifetime.
     if (isSessionGoneForBackgroundPolling(error)) {
       markSessionGone(sid)
-      dropRunningRows(sid)
 
       return
     }

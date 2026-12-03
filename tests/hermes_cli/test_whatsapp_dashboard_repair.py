@@ -63,13 +63,8 @@ def pairing(tmp_path, monkeypatch):
             starts.append(self.args)
             workers.append(self)
 
-    # Patch only onboarding's thread consumers, not the process-wide threading
-    # module: async profile preparation needs real executor/shutdown threads.
-    from agent import memory_provider
-
-    onboarding_threads = SimpleNamespace(Thread=Thread, Timer=Timer)
-    monkeypatch.setattr(messaging, "threading", onboarding_threads)
-    monkeypatch.setattr(memory_provider, "threading", onboarding_threads)
+    monkeypatch.setattr(messaging.threading, "Thread", Thread)
+    monkeypatch.setattr(messaging.threading, "Timer", Timer)
 
     def start(**kwargs):
         return asyncio.run(messaging.start_whatsapp_onboarding(web_models.WhatsAppOnboardingStart(**kwargs)))
@@ -379,7 +374,7 @@ def test_cancel_during_process_start_cannot_race_session_backup(pairing, monkeyp
     result = pairing.start(reset_session=True)
     record = messaging._whatsapp_onboarding_sessions[result["pairing_id"]]
 
-    def spawn(session_path, mode):
+    def spawn(session_path, mode, web_version=""):
         asyncio.run(messaging.cancel_whatsapp_onboarding(result["pairing_id"]))
         with pytest.raises(HTTPException) as refused:
             pairing.start(reset_session=True)

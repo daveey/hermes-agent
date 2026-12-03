@@ -22,7 +22,7 @@ import {
 import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 
 const BG_DOT_LABEL = 'Background task running'
-const SESSION_RUNNING_DOT_LABEL = 'Session running'
+const SESSION_RUNNING_DOT_LABEL = 'Chat running'
 // Script indices must line up with real chat turns (see sidebar-states.spec.ts).
 const DISABLE_AUTO_TITLE = 'auxiliary:\n  title_generation:\n    enabled: false'
 
@@ -71,7 +71,7 @@ test.describe('sidebar — background work finishing off screen', () => {
       })
       .toBeGreaterThan(0)
 
-    await page.keyboard.press('ControlOrMeta+n')
+    await page.locator('button:has-text("New session")').first().click()
     await page.waitForTimeout(2000)
     await page.screenshot({ path: 'test-results/offscreen-bg-before-release.png' })
 

@@ -48,20 +48,6 @@ export interface PluginRestOptions {
   /** Single-file multipart upload (see HermesApiRequest.upload). */
   upload?: { filename: string; contentType?: string; bytes: ArrayBuffer }
   timeoutMs?: number
-  /** Read an already-running backend without starting one for a background probe. */
-  passive?: boolean
-  /** [daveey] A read the user asked for just now (opening a detail view), not a timer poll: Desktop never thins,
-   *  holds or skips a 'foreground' request, while an untagged plugin GET may be skipped as a background poll on
-   *  a slow link or after wake (electron/slow-link.ts, power-settle.ts). Interval refetches stay untagged. */
-  priority?: 'foreground'
-  /** [daveey] Send this call to ONE registry connection (its id) instead of
-   *  the active gateway — for plugins that read every gateway at once (the
-   *  Kanban board). The ambient profile is NOT carried: a profile name belongs
-   *  to its own gateway, so the target's default profile answers. */
-  connectionId?: string
-  /** Explicit owner profile on the selected connection. null chooses its
-   * default; omitted preserves existing ambient/connection-only semantics. */
-  profile?: null | string
 }
 
 // Normalize `path` to a leading-slash suffix relative to `/api/plugins/<id>`.
@@ -97,10 +83,7 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     body: opts.body,
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
-    ...(opts.passive ? { passive: true } : {}),
-    ...(opts.connectionId ? { connectionId: opts.connectionId } : {}),
-    ...(opts.profile !== undefined ? profileScoped(opts.profile) : opts.connectionId ? {} : profileScoped()),
-    ...(opts.priority === 'foreground' ? { priority: 'foreground' as const } : {})
+    ...profileScoped()
   })
 }
 

@@ -5,8 +5,7 @@
  *  a model is never shown under a different provider. */
 export function currentPickerSelection(
   store: { model: string; provider: string },
-  options?: { model?: string; provider?: string; providers?: null | { models?: string[]; slug: string }[] },
-  stored?: { model?: null | string; provider?: null | string }
+  options?: { model?: string; provider?: string }
 ): { model: string; provider: string } {
   const storeSelection = {
     model: String(store.model || ''),
@@ -20,24 +19,6 @@ export function currentPickerSelection(
 
   if (storeSelection.model && storeSelection.provider) {
     return storeSelection
-  }
-
-  // The chat's own stored route (sessions row) outranks the catalog's current,
-  // which is the PROFILE default: with the agent not loaded yet, falling to it
-  // painted another model's capabilities (GPT's Ultrafast) as this chat's.
-  const storedModel = String(stored?.model || '')
-
-  if (storedModel && (!storeSelection.model || storeSelection.model === storedModel)) {
-    const provider =
-      storeSelection.provider ||
-      String(stored?.provider || '') ||
-      (optionsSelection.model === storedModel ? optionsSelection.provider : '') ||
-      options?.providers?.find(row => row.models?.includes(storedModel))?.slug ||
-      ''
-
-    // Even unresolved, never borrow the profile default's provider (or its
-    // capabilities): the stored model with no provider reads as "unknown".
-    return { model: storedModel, provider }
   }
 
   if (optionsSelection.model && optionsSelection.provider) {
@@ -238,22 +219,44 @@ export function modelVariantTag(model: string): string {
   return splitTrailingTags(modelBaseId(model)).variant
 }
 
+function pillSpeedTag(options?: {
+  fastMode?: boolean
+  requireCapabilities?: boolean
+  serviceTier?: string
+  supportsFast?: boolean
+  supportsUltrafast?: boolean
+}): string {
+  if (!options?.fastMode) {
+    return ''
+  }
+
+  const requireCaps = options.requireCapabilities === true
+
+  if (options.serviceTier === 'ultrafast') {
+    return (requireCaps ? options.supportsUltrafast === true : options.supportsUltrafast !== false) ? 'Ultrafast' : ''
+  }
+
+  return (requireCaps ? options.supportsFast === true : options.supportsFast !== false) ? 'Fast' : ''
+}
+
 /** Composer model-pill label — model name plus its variant tag (Fast, Flash,
  *  …) when one applies, separated by a `·` so the pill reads as
  *  "name · variant" at a glance. The reasoning level is NOT here: it has its
  *  own pill (`ReasoningPill`), so a long model name can no longer push the
  *  effort out of the truncating span. Fast shows when the speed=fast param is
  *  on OR the active model is a `…-fast` variant — never both. */
-export function formatModelPillLabel(model: string, options?: { fastMode?: boolean; serviceTier?: string }): string {
+export function formatModelPillLabel(
+  model: string,
+  options?: {
+    fastMode?: boolean
+    requireCapabilities?: boolean
+    serviceTier?: string
+    supportsFast?: boolean
+    supportsUltrafast?: boolean
+  }
+): string {
   const name = modelDisplayParts(model).name
-
-  const tag = model.trim()
-    ? options?.serviceTier === 'ultrafast'
-      ? 'Ultrafast'
-      : options?.fastMode
-        ? 'Fast'
-        : modelVariantTag(model)
-    : ''
+  const tag = model.trim() ? pillSpeedTag(options) || modelVariantTag(model) : ''
 
   return tag ? `${name} · ${tag}` : name
 }

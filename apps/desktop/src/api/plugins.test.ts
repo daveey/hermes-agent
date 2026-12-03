@@ -4,55 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS } from '@/lib/with-timeout'
 
-import { activeConnection, pluginRest, pluginSocket } from './plugins'
-
-// Owner pins must survive an ambient profile/gateway change.
-describe('plugin REST qualified owner', () => {
-  afterEach(() => {
-    setApiRequestConnection(null)
-    setApiRequestProfile(null)
-    Reflect.deleteProperty(window, 'hermesDesktop')
-  })
-
-  it.each([
-    { opts: { connectionId: 'local', passive: true }, expected: { connectionId: 'local', passive: true } },
-    { opts: { connectionId: 'local', passive: false }, expected: { connectionId: 'local' } },
-    { opts: {}, expected: { connectionId: 'ambient-gw', profile: 'ambient' } },
-    { opts: { connectionId: 'owner' }, expected: { connectionId: 'owner' } },
-    { opts: { connectionId: 'owner', profile: null }, expected: { connectionId: 'owner' } },
-    { opts: { profile: null }, expected: { connectionId: 'ambient-gw' } },
-    { opts: { profile: 'worker' }, expected: { connectionId: 'ambient-gw', priority: 'foreground', profile: 'worker' } },
-    // A user-driven read (opening a detail view) carries its foreground tag, so main never thins or holds it.
-    { opts: { priority: 'foreground' as const }, expected: { connectionId: 'ambient-gw', priority: 'foreground', profile: 'ambient' } },
-    { opts: { connectionId: 'owner', priority: 'foreground' as const }, expected: { connectionId: 'owner', priority: 'foreground' } }
-  ])('preserves scoped semantics for $opts', async ({ opts, expected }) => {
-    const api = vi.fn().mockResolvedValue({ ok: true })
-    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api } })
-    setApiRequestConnection('ambient-gw')
-    setApiRequestProfile('ambient')
-    await pluginRest('kanban', '/tasks/t_one', opts)
-    expect(api.mock.calls[0][0]).toEqual({
-      body: undefined, method: undefined, path: '/api/plugins/kanban/tasks/t_one',
-      timeoutMs: undefined, upload: undefined, ...expected
-    })
-  })
-
-  it('carries the explicit profile to its owner gateway, including multipart writes', async () => {
-    const api = vi.fn().mockResolvedValue({ ok: true })
-    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api } })
-    setApiRequestConnection('other')
-    setApiRequestProfile('ambient')
-    const upload = { bytes: new ArrayBuffer(0), filename: 'proof.txt' }
-    await pluginRest('kanban', '/tasks/t_one/attachments?board=ops', {
-      connectionId: 'owner', method: 'POST', profile: 'worker', upload
-    })
-    expect(api).toHaveBeenCalledWith({
-      body: undefined, connectionId: 'owner', method: 'POST',
-      path: '/api/plugins/kanban/tasks/t_one/attachments?board=ops',
-      priority: 'foreground', profile: 'worker', timeoutMs: undefined, upload
-    })
-  })
-})
+import { activeConnection, pluginSocket } from './plugins'
 
 // desktop.getConnection/getConnectionFor are IPC round-trips into the main
 // process with no timeout of their own (#93454). A wedged main-process

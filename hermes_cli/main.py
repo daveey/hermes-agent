@@ -97,9 +97,6 @@ def _exit_after_oneshot(rc: object) -> None:
         logging.shutdown()
     except Exception:
         pass
-    observer = sys.modules.get("observer_runtime")
-    if observer is not None:
-        rc = observer.finish_oneshot(rc)
     os._exit(rc if isinstance(rc, int) else (0 if rc is None else 1))
 
 
@@ -149,7 +146,7 @@ def _set_process_title() -> None:
             libc = ctypes.CDLL("libc.so.6", use_errno=True)
             libc.prctl(15, b"hermes", 0, 0, 0)  # PR_SET_NAME = 15
         elif system == "Darwin":
-            libc = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
+            libc = ctypes.CDLL("libc.dylib", use_errno=True)
             libc.pthread_setname_np(b"hermes")
     except Exception:
         pass
@@ -248,9 +245,9 @@ _suppress_mouse_residue_early()
 
 
 _startup_fast.ensure_project_root_on_path()
-from hermes_cli.stdio_pipe import quiet_stdout_pipe
-# Read-only fast commands are answered before config/logging imports.
-if quiet_stdout_pipe(_startup_fast.try_fast_readonly)():
+
+# ``hermes --version`` is answered before config/logging imports.
+if _startup_fast.try_fast_version():
     raise SystemExit(0)
 
 import argparse
@@ -261,7 +258,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-
+from hermes_cli.main_ignored_config import run_command
+from hermes_cli.main_resume_args import apply_in_dir as _apply_in_dir
 from hermes_cli.subcommands.cron import build_cron_parser
 from hermes_cli.subcommands.gateway import build_gateway_parser
 from hermes_cli.subcommands.profile import build_profile_parser
@@ -350,13 +348,6 @@ _startup_fast.ensure_project_root_on_path()
 # `hermes desktop` with no flag must not overwrite Desktop's stored profile.
 _explicit_cli_profile: str | None = None
 
-# Import-time-safe sibling: it does not read HERMES_HOME. The scanner lives
-# here so this file does not grow; re-exported for existing callers.
-from hermes_cli.main_profile_argv import (
-    _looks_like_hermes_invocation,
-    _scan_profile_flag,
-)
-
 
 def _resolve_sudo_user_profile_env(name: str) -> str | None:
     """Resolve `sudo hermes -p <name>` against the invoking user's home.
@@ -413,7 +404,8 @@ def _s6_supervised_gateway_run(argv: list) -> bool:
     current profile, and it is the image's own CMD. Following the sticky ``active_profile`` there
     started that profile's named slot on every container boot: the one the boot reconciler just
     registered down, because a started named slot is a second gateway beside the multiplexer.
-    ``--no-supervise`` (or an argparse abbreviation) keeps the foreground run on ``active_profile`` (#22502).
+    ``--no-supervise`` (or any abbreviation argparse accepts) keeps the foreground run, which follows
+    ``active_profile`` as before (#22502).
     """
     words = [a for a in argv if not a.startswith("-")]
     if words[:2] != ["gateway", "run"]:
@@ -437,22 +429,13 @@ def explicit_cli_profile() -> str | None:
 
 
 def _apply_profile_override() -> None:
-    """Pre-parse --profile/-p and set HERMES_HOME before imports.
-
-    Only a Hermes CLI process owns ``-p``/``--profile``. That includes the
-    POSIX source launcher (``python -c``, argv[0] ``-c``, pin flag set).
-    Importing this module from pytest (or any other entry point) must ignore
-    that argv: a separate ``-p usage_guard_probe`` is a plugin flag, not a
-    profile, and resolving it ``sys.exit``s the importer. Sticky
-    ``active_profile`` is unchanged.
-    """
+    """Pre-parse --profile/-p and set HERMES_HOME before imports."""
     global _explicit_cli_profile
     _explicit_cli_profile = None
     argv = sys.argv[1:]
-    if _looks_like_hermes_invocation():
-        profile_name, consume, profile_index = _scan_profile_flag(argv)
-    else:
-        profile_name, consume, profile_index = None, 0, None
+    from hermes_cli._parser import scan_profile_flag
+
+    profile_name, consume, profile_index = scan_profile_flag(argv)
     from_sticky_profile = False
 
     # HERMES_HOME already set with no explicit flag: trust it only when it
@@ -507,9 +490,9 @@ def _apply_profile_override() -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
-        # A bug in profiles.py must NEVER prevent hermes from starting
-        print(f"Warning: profile override failed ({exc}), using default", file=sys.stderr)
-        return
+        # A profile WAS requested: the default would read/write the wrong profile (#152716)
+        print(f"Error: profile override failed ({exc})", file=sys.stderr)
+        sys.exit(1)
     os.environ["HERMES_HOME"] = hermes_home
     if consume > 0:
         _explicit_cli_profile = profile_name
@@ -571,7 +554,7 @@ load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
 # .env value still wins — this is config.yaml fallback only. network.force_ipv4
 # is read from the same parse to avoid a second full load_config() (~17ms).
 _FORCE_IPV4_EARLY = False
-from hermes_cli.config_backend import config_exists
+from hermes_cli.config_backend import config_exists, user_config_ignored
 try:
     # The effective-config cache (shared raw parse with read_raw_config()) means this SAME parse
     # serves hermes_logging, hermes_time and later raw reads: 3-4 config.yaml parses become one.
@@ -629,8 +612,29 @@ import logging
 import threading
 from datetime import datetime
 
-
-
+from hermes_cli.model_setup_flows import (
+    _model_flow_openrouter,
+    _model_flow_nous,
+    _model_flow_openai_codex,
+    _model_flow_xai_oauth,
+    _model_flow_qwen_oauth,
+    _model_flow_minimax_oauth,
+    _model_flow_custom,
+    _model_flow_azure_foundry,
+    _model_flow_named_custom,
+    _model_flow_kimi,
+    _model_flow_stepfun,
+    _model_flow_bedrock,
+    _model_flow_vertex,
+    _model_flow_api_key_provider,
+    _model_flow_anthropic,
+    _model_flow_moa,
+    _model_flow_ai_gateway,
+    _model_flow_plugin_provider,
+    _is_profile_plugin_flow_provider,
+    _profile_model_setup_flow,
+)
+from hermes_cli.model_setup_flows_local import _model_flow_local
 logger = logging.getLogger(__name__)
 from hermes_cli.main_agent_cmds import (
     cmd_acp,
@@ -653,9 +657,9 @@ from hermes_cli.main_dashboard import (
     _install_hangup_protection,
     _is_electron_packaged_web_dist,
     _maybe_setup_dashboard_auth_interactively,
+    _start_dashboard_server,
     _dashboard_validate_serve_args,
     _read_ssh_session_token_file,
-    _ssh_bootstrap_server_kwargs,
     _report_dashboard_status,
     _resolve_dashboard_web_dist,
     _route_named_profile_dashboard,
@@ -663,7 +667,19 @@ from hermes_cli.main_dashboard import (
 from hermes_cli.main_dashboard import (  # frozen updater surface: update_cmd*.py resolve these via _m()
     _respawn_dashboard_processes,
 )
-
+from hermes_cli.main_provider_setup import (
+    _GENERIC_API_KEY_PROVIDERS,
+    _aux_config_menu,
+    _build_provider_picker_rows,
+    _clear_stale_openai_base_url,
+    _is_profile_api_key_provider,
+    _model_choice_save_count,
+    _named_custom_provider_map,
+    _offer_reasoning_after_pick,
+    _prompt_main_reasoning_effort,
+    _prompt_provider_choice,
+    _remove_custom_provider,
+)
 # Frozen external updater API: old in-memory siblings still import these names
 # after a checkout swap. Keep their inert shims separate from live launch helpers.
 from hermes_cli.old_updater_main import (
@@ -751,12 +767,67 @@ def _is_termux_startup_environment(env: dict[str, str] | None = None) -> bool:
     )
 
 
-# Moved to the stdlib-only hermes_cli.git_fingerprint so hermes_bootstrap can read the boot revision
-# before any other in-tree import; the private names stay for existing callers and test patches.
-from hermes_cli.git_fingerprint import (
-    read_git_revision_fingerprint as _read_git_revision_fingerprint,
-    read_packed_ref as _read_packed_ref,
-)
+def _read_packed_ref(common_dir: Path, ref: str) -> str | None:
+    """Look up a ref in .git/packed-refs without spawning git.
+
+    packed-refs lines look like ``<sha> <ref>`` with optional ``^<sha>``
+    peel lines and ``#``-prefixed comments / ``# pack-refs with:`` header.
+    """
+    try:
+        text = (common_dir / "packed-refs").read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line or line.startswith("#") or line.startswith("^"):
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip() == ref:
+            return parts[0].strip()
+    return None
+
+
+def _read_git_revision_fingerprint(repo_root: Path) -> str | None:
+    """Return a cheap checkout fingerprint without spawning git."""
+    git_dir = repo_root / ".git"
+    try:
+        if git_dir.is_file():
+            for line in git_dir.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "gitdir" and value.strip():
+                    git_dir = (repo_root / value.strip()).resolve()
+                    break
+        # Worktrees point HEAD at a per-worktree gitdir but pack their refs
+        # in the main repo's gitdir (referenced via ``commondir``). Resolve
+        # that up front so packed-refs lookups hit the right file.
+        common_dir = git_dir
+        commondir_file = git_dir / "commondir"
+        if commondir_file.exists():
+            try:
+                rel = commondir_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+                if rel:
+                    common_dir = (git_dir / rel).resolve()
+            except OSError:
+                pass
+        head = (git_dir / "HEAD").read_text(encoding="utf-8-sig", errors="replace").strip()
+        if head.startswith("ref:"):
+            ref = head.split(":", 1)[1].strip()
+            # Loose refs may live in the worktree gitdir OR the common dir
+            # (branches created via `git worktree add` typically live in the
+            # common dir's refs/heads/).
+            for candidate in (git_dir, common_dir):
+                ref_file = candidate / ref
+                if ref_file.exists():
+                    return f"git:{ref}:{ref_file.read_text(encoding='utf-8-sig', errors='replace').strip()}"
+            packed_sha = _read_packed_ref(common_dir, ref)
+            if packed_sha:
+                return f"git:{ref}:{packed_sha}"
+            # Ref name is known but unresolved — still stable across launches,
+            # and the version/release fallback in the caller will invalidate
+            # after `hermes update`.
+            return f"git:{ref}:unresolved"
+        return f"git:HEAD:{head}"
+    except OSError:
+        return None
 
 
 def _termux_bundled_skills_fingerprint() -> str:
@@ -857,21 +928,19 @@ def _auth_store_logged_in(auth_file: Path, registry, strict_profile_scope: bool)
         if active and not (
             strict_profile_scope and active_config and active_config.auth_type == "api_key"
         ):
-            return bool(get_auth_status(active).get("logged_in"))
+            return bool((st := get_auth_status(active)).get("logged_in") or st.get("needs_refresh"))
     except Exception:
         pass
     return False
 
 
 def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
-    """Check if at least one inference provider is usable. Never creates one: the Nous free tier
-    counts only once its identity exists, and the boot bootstrap (``hermes_cli.free_tier_bootstrap``)
-    creates it at boot (a first connector use can too); ``cmd_chat`` runs the bootstrap before asking.
+    """Check if at least one inference provider is usable. Never creates one: a claimed Nous welcome
+    trial counts (``anon_auth.free_inference_active``) even when nothing selects ``nous`` yet.
 
-    ``strict_profile_scope``: the caller has bound a NAMED profile's home and
-    secret scope and wants an answer for that profile only — launch-process
-    env and host-wide fallbacks (gh auth, Claude Code credentials) must not
-    make it appear ready. Unscoped callers keep the legacy behavior.
+    ``strict_profile_scope``: the caller has bound a NAMED profile's home and secret scope and wants
+    an answer for that profile only — launch-process env and host-wide fallbacks (gh auth, Claude
+    Code credentials) must not make it appear ready. Unscoped callers keep the legacy behavior.
     """
     from hermes_cli.config import DEFAULT_CONFIG, get_env_path, get_hermes_home, load_config
     from hermes_cli.auth import PROVIDER_REGISTRY, get_auth_status
@@ -915,7 +984,9 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
     # Cheap on-disk checks (auth.json, config.yaml) first: the PROVIDER_REGISTRY
     # sweep below spawns subprocesses (gh) and can take 15-20s — long enough
     # that desktop setup.status calls time out.
-    if _auth_store_logged_in(get_hermes_home() / "auth.json", PROVIDER_REGISTRY, strict_profile_scope):
+    from hermes_cli.anon_auth import own_trial_active
+    if own_trial_active(strict_profile_scope) or _auth_store_logged_in(
+            get_hermes_home() / "auth.json", PROVIDER_REGISTRY, strict_profile_scope):
         return True
 
     # model as a dict with provider/base_url/api_key means setup ran (fresh
@@ -981,8 +1052,6 @@ def _confirm_startup_expensive_model_override(args) -> None:
     config = _dict(config)
     model_cfg = _dict(config.get("model"))
     security_cfg = _dict(config.get("security"))
-    from hermes_cli.main_model_arg import reject_startup_spaced_model
-    reject_startup_spaced_model(explicit_model, explicit_provider, model_cfg)
 
     model = explicit_model or (model_cfg.get("default") or "").strip()
     if not model:
@@ -1050,16 +1119,11 @@ def _resolve_workspace_key() -> Optional[str]:
     subdirs/worktrees group together), else the CWD itself. Returns None when
     neither can be determined — callers fall back to the global MRU then.
     """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-            check=False,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return os.path.abspath(result.stdout.strip())
-    except Exception:
-        pass
+    from hermes_cli._subprocess_compat import bounded_git_probe
+    # The user's own environment: a GIT_DIR/GIT_WORK_TREE pair names the workspace they resume in.
+    top = bounded_git_probe(["git", "rev-parse", "--show-toplevel"], timeout=5, env=os.environ)
+    if top:
+        return os.path.abspath(top)
     try:
         return os.getcwd()
     except Exception:
@@ -1068,30 +1132,27 @@ def _resolve_workspace_key() -> Optional[str]:
 
 @contextlib.contextmanager
 def _session_db():
-    """Yield a read-only ``SessionDB`` (lazy import, so test patches on ``hermes_state``
-    intercept). Every caller is a lookup (last session, title → id, recorded cwd), so it
-    never opens a writer beside the one the CLI acquires from the registry a moment later.
-    Open failures yield None and any error raised by the ``with`` body is swallowed —
-    callers fall through to their ``return None``."""
-    db = None
+    """Yield main's read-only session reads over a storage interface reader on the current profile's store, or None
+    when it cannot open (lazy imports, so test patches on ``persistence_assembly`` intercept). Every caller is a lookup
+    (last session, title → id, recorded cwd), so it never opens a writer beside the one the CLI opens a moment later.
+    Open failures yield None and any error raised by the ``with`` body is swallowed: callers fall through to their
+    ``return None``."""
+    reader, handles = None, contextlib.ExitStack()
     try:
-        from hermes_state import SessionDB
-
-        db = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
+        from persistence_assembly import open_persistence_reader
+        store = handles.enter_context(open_persistence_reader(get_hermes_home()))
+        store.ready()
+        # Gateway rows the CLI/TUI created are labelled ``local``; source-scoped lookups read main's labels.
+        from hermes_cli.gateway_session_store import SurfaceLabelReader
+        reader = SurfaceLabelReader(store)
     except Exception:
         pass
     try:
-        # Gateway rows the CLI/TUI created are labelled ``local``; source-scoped lookups read main's labels.
-        from hermes_cli.gateway_session_store import SurfaceLabelReader
-        yield SurfaceLabelReader(db) if db is not None else None  # body errors (incl. AttributeError on a None db) are swallowed
+        yield reader  # body errors (incl. AttributeError on a None reader) are swallowed
     except Exception:
         pass
     finally:
-        if db is not None:
-            try:
-                db.close()
-            except Exception:
-                pass
+        handles.close()
 
 
 def _latest_session_id(use_tui: bool) -> Optional[str]:
@@ -1133,61 +1194,42 @@ def _resolve_session_by_name_or_id(name_or_id: str) -> Optional[str]:
     old root ID (exit summary, notes) resumes at the live tip.
     """
     with _session_db() as db:
+        store = db.persistence
         # Exact session ID first, then title (with auto-latest for lineage).
-        session = db.get_session(name_or_id)
-        resolved_id = session["id"] if session else db.resolve_session_by_title(name_or_id)
+        session = store.sessions.get(name_or_id)
+        resolved_id = session.session_id if session else store.sessions.resolve_by_title(name_or_id)
         if not resolved_id and name_or_id.startswith("local-"):
             # The TUI epilogue prints a canonical session's unique 22-char prefix.
-            resolved_id = db.resolve_session_id(name_or_id)
+            resolved_id = store.sessions.resolve_id(name_or_id)
         if resolved_id:
             # Project forward through compression chain so resumes land on
             # the live tip instead of a dead compressed parent.
             try:
-                resolved_id = db.get_compression_tip(resolved_id) or resolved_id
+                resolved_id = store.lineage.tip(resolved_id) or resolved_id
             except Exception:
                 pass
         return resolved_id
     return None
 
 
-def _titled_session_source(explicit: Optional[str] = None) -> str:
-    """Source label for a ``chat -c <title> --create-if-missing`` row. [daveey]
-
-    ``--source`` wins; else an inherited ``HERMES_SESSION_SOURCE`` (automation labels such as
-    ``tool``/``kanban``/``cron`` are inherited on purpose, but a ``tui``/``desktop`` label leaked
-    from a parent UI session is not, unless marked explicit — same rule as
-    ``agent.session_source.session_source_for``); else ``cli``. Without this every
-    create-if-missing row was ``cli`` = a normal user chat in the Desktop sidebar, even for
-    ``--source tool`` integrations.
-    """
-    source = str(explicit or "").strip()
-    if source:
-        return source
-    source = str(os.environ.get("HERMES_SESSION_SOURCE", "") or "").strip()
-    if source:
-        try:
-            from agent.session_source import UI_TRANSPORT_SOURCES
-        except Exception:
-            UI_TRANSPORT_SOURCES = frozenset({"tui", "desktop"})
-        explicit_env = os.environ.get("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1"
-        if source not in UI_TRANSPORT_SOURCES or explicit_env:
-            return source
-    return "cli"
-
-
-def _create_titled_session(title: str, source: Optional[str] = None, **kwargs) -> Optional[str]:
+def _create_titled_session(title: str) -> Optional[str]:
     """Create a fresh titled session (``chat -c <title> --create-if-missing``).
-
-    ``source`` (from ``--source``) labels the row; see :func:`_titled_session_source`. [daveey]
 
     The gateway is the single writer: it creates the session and records the title with user
     provenance, so auto-titling never overwrites it (gateway_session_store.create_titled_session).
+
+    Used by ``chat -c <title> --create-if-missing`` (#86794): programmatic callers (plugins, scripts) that
+    want "send to this named thread, making it if needed" get a deterministic outcome instead of a silent
+    no-op.
     """
     try:
         from hermes_cli.gateway_session_store import create_titled_session
-        return create_titled_session(title, source=_titled_session_source(source), **kwargs)
+        return create_titled_session(title)
     except Exception:
-        # Programmatic callers rely on --create-if-missing being deterministic; log to errors.log (#86794).
+        # Programmatic callers rely on --create-if-missing being deterministic;
+        # swallow the failure but log the cause so it lands in errors.log
+        # (DB lock, I/O error, import error — all otherwise invisible).
+        # See #86794.
         logger.exception("Failed to create titled session %r", title)
         return None
 
@@ -1209,13 +1251,16 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
             if resolved:
                 args.resume = resolved
             elif getattr(args, "create_if_missing", False):
-                from hermes_cli.gateway_session_store import create_titled_session, titled_create_kwargs
-                extra = titled_create_kwargs(args)
+                # "send to this named thread, making it if needed" — without it
+                # a quiet send to a not-yet-existing session silently no-ops.
+                # --create-if-missing: no session matches the title — create a new session with that title
+                # and proceed. See #86794. The classic CLI's gateway writes it (the single writer);
+                # the TUI keeps main's local row.
                 if use_tui:
-                    new_sid = _create_titled_session(continue_val, source=getattr(args, "source", None), **extra)
+                    new_sid = _create_titled_session(continue_val)
                 else:
-                    new_sid = create_titled_session(
-                        continue_val, source=_titled_session_source(getattr(args, "source", None)), **extra)
+                    from hermes_cli.gateway_session_store import create_titled_session
+                    new_sid = create_titled_session(continue_val)
                 if new_sid:
                     args.resume = new_sid
                 else:
@@ -1267,48 +1312,6 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
                     sys.exit(1)
 
 
-def _apply_in_dir(args) -> None:
-    """--in DIR: chdir first so workspace-scoped lookups key off DIR; pins the session there."""
-    in_dir = getattr(args, "in_dir", None)
-    if not in_dir:
-        return
-    # Git Bash / MSYS hands us POSIX-style paths (`--in ~` → `/c/Users/x`);
-    # translate drive-root spellings to native Windows form. No-op elsewhere.
-    from tools.environments.local import _msys_to_windows_path
-
-    _target_dir = os.path.abspath(os.path.expanduser(_msys_to_windows_path(in_dir)))
-    if not os.path.isdir(_target_dir):
-        print(f"Error: --in directory not found: {in_dir}")
-        sys.exit(1)
-    try:
-        os.chdir(_target_dir)
-    except OSError as e:
-        print(f"Error: cannot enter --in directory {in_dir}: {e}")
-        sys.exit(1)
-    args._resolved_in_dir = os.path.realpath(_target_dir)
-    # Every cwd consumer (resolve_agent_cwd -> Codex app-server thread cwd, the
-    # terminal tool, context-file discovery) prefers TERMINAL_CWD over the process
-    # cwd, so a value inherited from a parent surface, the shell or .env outlives
-    # this chdir and re-homes the session in the old directory (#106220). Refresh
-    # it. An unset variable stays unset: the backends then derive from the new
-    # process cwd (local exports it at cli import, docker mounts it, ssh and
-    # container backends keep their own remote/sandbox default).
-    if os.environ.get("TERMINAL_CWD", "").strip():
-        os.environ["TERMINAL_CWD"] = _target_dir
-    args.no_restore_cwd = True
-
-
-def _refuse_moved_session(session_id: str) -> None:
-    """``hermes --resume <id>`` (chat, TUI and ``-z``) of a chat handed over to another gateway exits 1 with the
-    ``SESSION_MOVED`` refusal (hermes_cli.session_owner, the same check the TUI admission gate runs). [daveey]"""
-    from hermes_cli.session_owner import refusal
-    from hermes_cli.active_sessions import format_refusal_stderr
-    message = refusal(session_id)
-    if message is not None:
-        print(format_refusal_stderr(message), file=sys.stderr)
-        sys.exit(1)
-
-
 def _resolve_chat_session_args(args, use_tui: bool) -> None:
     """Normalize --in / --resume / --continue on ``args`` before agent init.
 
@@ -1343,7 +1346,6 @@ def _resolve_chat_session_args(args, use_tui: bool) -> None:
     if resume_val:
         # On miss keep the original so _init_agent reports "Session not found" with it.
         args.resume = _resolve_session_by_name_or_id(resume_val) or resume_val
-        _refuse_moved_session(args.resume)
 
     recreate_resumed_tui_worktree(args)
 
@@ -1355,7 +1357,8 @@ def _resolve_chat_session_args(args, use_tui: bool) -> None:
         and not getattr(args, "worktree", False)
     ):
         with _session_db() as db:  # never let cwd-restore break a resume
-            _saved_cwd = ((db.get_session(args.resume) or {}).get("cwd") or "").strip()
+            session = db.persistence.sessions.get(args.resume)
+            _saved_cwd = ((session.cwd if session else None) or "").strip()
             if _saved_cwd and not os.path.isdir(_saved_cwd):
                 print(f"⚠ session's recorded dir is gone ({_saved_cwd}); staying in {os.getcwd()}")
             elif _saved_cwd and os.path.realpath(_saved_cwd) != os.path.realpath(os.getcwd()):
@@ -1364,26 +1367,12 @@ def _resolve_chat_session_args(args, use_tui: bool) -> None:
 
 
 def _warn_retired_xai_models() -> None:
-    """One-shot xAI retirement warning on stderr; non-blocking, never fails startup."""
+    """One-shot retired-model warnings (xAI, retired Codex primary) on stderr; never fails startup."""
     try:
-        from hermes_cli.xai_retirement import (
-            MIGRATION_GUIDE_URL,
-            RETIREMENT_DATE,
-            find_retired_xai_refs,
-            format_issue,
-        )
-        from hermes_cli.config import load_config as _load_config_for_xai_check
+        from hermes_cli.config import load_config
+        from hermes_cli.model_retirement import warn_retired_models_at_startup
 
-        _retired_xai_refs = find_retired_xai_refs(_load_config_for_xai_check())
-        if _retired_xai_refs:
-            sys.stderr.write(
-                f"\033[33m⚠ xAI retires {len(_retired_xai_refs)} model(s) "
-                f"in your config on {RETIREMENT_DATE}:\033[0m\n"
-            )
-            for _ref in _retired_xai_refs:
-                sys.stderr.write(f"  \033[33m⚠\033[0m {format_issue(_ref)}\n")
-            sys.stderr.write(f"  \033[2mMigration guide: {MIGRATION_GUIDE_URL}\033[0m\n")
-            sys.stderr.write("  \033[2mRun 'hermes doctor' for details.\033[0m\n\n")
+        warn_retired_models_at_startup(load_config())
     except Exception:
         pass
 
@@ -1483,8 +1472,6 @@ _CHAT_PASSTHROUGH = (
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
-    if getattr(args, 'visible', False):  # health: allow HX002 -- CLI flag also applies to classic /new and /branch
-        os.environ['HERMES_CHAT_VISIBLE'] = '1'  # health: allow HX002 -- launch-only visibility opt-out
     from hermes_cli.stream_json import stream_json_requested
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the
     # classic CLI (interactive, -q/-Q) is main's HermesCLI with a gateway-backed agent (gateway_agent.py).
@@ -1505,7 +1492,7 @@ def cmd_chat(args):
     # The TUI owns its first-run state: it renders "Setup Required" with in-place /setup.
     # The classic prompt only fronts the classic CLI.
     provider_configured = _has_any_provider_configured()
-    if not use_tui and not provider_configured:
+    if not use_tui and not provider_configured and not user_config_ignored():  # setup is refused under the flag
         _first_run_setup_guard(args)
         return
 
@@ -1517,15 +1504,17 @@ def cmd_chat(args):
     # callers that invoke cmd_chat directly (e.g. subcommand dispatch).
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
-    # --ignore-rules skips project rules, memory and preloaded skills.
+    # --ignore-rules: skip AGENTS.md/SOUL.md/.cursorrules injection, memory
+    # entries and preloaded skills (AIAgent(skip_context_files, skip_memory)).
     if getattr(args, "ignore_rules", False):
         os.environ["HERMES_IGNORE_RULES"] = "1"
+    # --source: tag session source for filtering (e.g. 'tool' for integrations)
     if getattr(args, "source", None):
         os.environ["HERMES_SESSION_SOURCE"] = args.source
-        # Explicit, not inherited: one-shot runs keep it (agent.session_source.session_source_for).
+        # Explicit flag, not a label inherited from a parent TUI/Desktop session — one-shot
+        # runs must keep it (see agent.session_source.session_source_for).
         os.environ["HERMES_SESSION_SOURCE_EXPLICIT"] = "1"
-    from hermes_cli.main_chat_origin import configure_chat_origin
-    configure_chat_origin(args)
+
     _pin_kanban_board_env()
     from hermes_cli.observability.shared_metrics_consent import offer_consent_before_chat
 
@@ -1674,22 +1663,22 @@ def cmd_model(args):
 # ``custom:*``, remove-custom and the generic API-key set are the fallthrough
 # branches in select_provider_and_model.
 _PROVIDER_MODEL_FLOWS = {
-    "openrouter": lambda c, m, a: _command_export('_model_flow_openrouter')(c, m),
-    "moa": lambda c, m, a: _command_export('_model_flow_moa')(c, m),
-    "ai-gateway": lambda c, m, a: _command_export('_model_flow_ai_gateway')(c, m),
-    "nous": lambda c, m, a: _command_export('_model_flow_nous')(c, m, args=a),
-    "openai-codex": lambda c, m, a: _command_export('_model_flow_openai_codex')(c, m),
-    "xai-oauth": lambda c, m, a: _command_export('_model_flow_xai_oauth')(c, m, args=a),
-    "qwen-oauth": lambda c, m, a: _command_export('_model_flow_qwen_oauth')(c, m),
-    "minimax-oauth": lambda c, m, a: _command_export('_model_flow_minimax_oauth')(c, m, args=a),
-    "custom": lambda c, m, a: _command_export('_model_flow_custom')(c),
-    "llamacpp": lambda c, m, a: _command_export('_model_flow_local')(c, m),
-    "anthropic": lambda c, m, a: _command_export('_model_flow_anthropic')(c, m),
-    "kimi-coding": lambda c, m, a: _command_export('_model_flow_kimi')(c, m),
-    "stepfun": lambda c, m, a: _command_export('_model_flow_stepfun')(c, m),
-    "bedrock": lambda c, m, a: _command_export('_model_flow_bedrock')(c, m),
-    "vertex": lambda c, m, a: _command_export('_model_flow_vertex')(c, m),
-    "azure-foundry": lambda c, m, a: _command_export('_model_flow_azure_foundry')(c, m),
+    "openrouter": lambda c, m, a: _model_flow_openrouter(c, m),
+    "moa": lambda c, m, a: _model_flow_moa(c, m),
+    "ai-gateway": lambda c, m, a: _model_flow_ai_gateway(c, m),
+    "nous": lambda c, m, a: _model_flow_nous(c, m, args=a),
+    "openai-codex": lambda c, m, a: _model_flow_openai_codex(c, m),
+    "xai-oauth": lambda c, m, a: _model_flow_xai_oauth(c, m, args=a),
+    "qwen-oauth": lambda c, m, a: _model_flow_qwen_oauth(c, m),
+    "minimax-oauth": lambda c, m, a: _model_flow_minimax_oauth(c, m, args=a),
+    "custom": lambda c, m, a: _model_flow_custom(c),
+    "llamacpp": lambda c, m, a: _model_flow_local(c, m),
+    "anthropic": lambda c, m, a: _model_flow_anthropic(c, m),
+    "kimi-coding": lambda c, m, a: _model_flow_kimi(c, m),
+    "stepfun": lambda c, m, a: _model_flow_stepfun(c, m),
+    "bedrock": lambda c, m, a: _model_flow_bedrock(c, m),
+    "vertex": lambda c, m, a: _model_flow_vertex(c, m),
+    "azure-foundry": lambda c, m, a: _model_flow_azure_foundry(c, m),
 }
 
 
@@ -1760,10 +1749,10 @@ def _pick_provider(config, active, provider_labels, custom_provider_map):
     """Provider picker (+ group member sub-picker) -> concrete slug, or None on cancel."""
     # Group rows drill into a member sub-picker that resolves back to a
     # concrete slug, so the flow dispatch is unchanged.
-    ordered, default_idx = _command_export('_build_provider_picker_rows')(
+    ordered, default_idx = _build_provider_picker_rows(
         config, active, provider_labels, custom_provider_map
     )
-    provider_idx = _command_export('_prompt_provider_choice')(
+    provider_idx = _prompt_provider_choice(
         [label for _, label, _ in ordered],
         default=default_idx,
     )
@@ -1774,7 +1763,7 @@ def _pick_provider(config, active, provider_labels, custom_provider_map):
         return selected_key
     # Default to the active member when it lives in this group. The group row
     # carries the descriptive text, so member rows show only their short label.
-    member_idx = _command_export('_prompt_provider_choice')(
+    member_idx = _prompt_provider_choice(
         [provider_labels.get(m, m) for m in selected_members],
         default=selected_members.index(active) if active in selected_members else 0,
         title=f"Select {group_label.split(' ▸', 1)[0]} provider:",
@@ -1803,7 +1792,7 @@ def select_provider_and_model(args=None):
     effective_provider = config_provider or os.getenv("HERMES_INFERENCE_PROVIDER") or "auto"
 
     # User-defined custom providers from config.yaml: key → {name, base_url, api_key}
-    _custom_provider_map = _command_export('_named_custom_provider_map')(config)
+    _custom_provider_map = _named_custom_provider_map(config)
     active = _resolve_active_provider(config, model_cfg, effective_provider, _custom_provider_map)
 
     from hermes_cli.models import _PROVIDER_LABELS
@@ -1824,47 +1813,47 @@ def select_provider_and_model(args=None):
         print("No change.")
         return
     if selected_provider == "aux-config":
-        _command_export('_aux_config_menu')()
+        _aux_config_menu()
         return
     if selected_provider == "reasoning":
         # Effort for the CURRENT default model, no model change.
-        _command_export('_prompt_main_reasoning_effort')(current_model, active or "")
+        _prompt_main_reasoning_effort(current_model, active or "")
         return
 
     # Provider-specific setup + model selection. Flows resolve the
     # _model_flow_* names at call time so test monkeypatches on
     # hermes_cli.main keep intercepting.
-    saves_before = _command_export('_model_choice_save_count')()
+    saves_before = _model_choice_save_count()
     from hermes_cli.observability.shared_metrics_setup import cli_provider_setup
     with cli_provider_setup(selected_provider):
         # Bespoke core flow, else the profile's own (``model_setup_flow``), else the generic one.
-        flow = _PROVIDER_MODEL_FLOWS.get(selected_provider) or _command_export('_profile_model_setup_flow')(selected_provider)
-        if flow is None and _command_export('_is_profile_plugin_flow_provider')(selected_provider):
+        flow = _PROVIDER_MODEL_FLOWS.get(selected_provider) or _profile_model_setup_flow(selected_provider)
+        if flow is None and _is_profile_plugin_flow_provider(selected_provider):
             # Registered plugin profile with no bespoke flow: the generic one, keyed by its auth_type.
-            flow = lambda c, m, a: _command_export('_model_flow_plugin_provider')(c, selected_provider, m)
+            flow = lambda c, m, a: _model_flow_plugin_provider(c, selected_provider, m)
         if flow is not None:
             flow(config, current_model, args)
         elif (
             selected_provider.startswith("custom:")
             or selected_provider in _custom_provider_map
         ):
-            provider_info = _command_export('_named_custom_provider_map')(load_config()).get(selected_provider)
+            provider_info = _named_custom_provider_map(load_config()).get(selected_provider)
             if provider_info is None:
                 print(
                     "Warning: the selected saved custom provider is no longer available. "
                     "It may have been removed from config.yaml. No change."
                 )
                 return
-            _command_export('_model_flow_named_custom')(config, provider_info)
+            _model_flow_named_custom(config, provider_info)
         elif selected_provider == "remove-custom":
-            _command_export('_remove_custom_provider')(config)
+            _remove_custom_provider(config)
         elif (
-            selected_provider in _command_export('_GENERIC_API_KEY_PROVIDERS')
-            or _command_export('_is_profile_api_key_provider')(selected_provider)
+            selected_provider in _GENERIC_API_KEY_PROVIDERS
+            or _is_profile_api_key_provider(selected_provider)
         ):
-            _command_export('_model_flow_api_key_provider')(config, selected_provider, current_model)
+            _model_flow_api_key_provider(config, selected_provider, current_model)
 
-    _command_export('_offer_reasoning_after_pick')(current_model, saves_before)
+    _offer_reasoning_after_pick(current_model, saves_before)
 
     # Post-switch cleanup: switching to a named provider (anything except
     # "custom") leaves a stale OPENAI_BASE_URL in ~/.hermes/.env that poisons
@@ -1874,7 +1863,7 @@ def select_provider_and_model(args=None):
         "cancel",
         "remove-custom",
     } and not selected_provider.startswith("custom:"):
-        _command_export('_clear_stale_openai_base_url')()
+        _clear_stale_openai_base_url()
 
 
 def _detect_venv_python_processes(*, exclude_pids: set[int] | None = None) -> list[tuple[int, str, str]]:
@@ -1925,22 +1914,8 @@ _FROZEN_ATTR_SOURCES: dict[str, str] = {
 }
 
 
-# Command-only compatibility exports. Not the frozen updater surface.
-from hermes_cli.main_command_exports import COMMAND_ATTR_SOURCES as _COMMAND_ATTR_SOURCES
-
-def _command_export(name):
-    # LOAD_GLOBAL does not invoke module __getattr__. Preserve call-time patches.
-    if name in globals():
-        return globals()[name]
-    return __getattr__(name)
-
 def __getattr__(name):
     """Resolve the frozen updater surface on first read (see _FROZEN_UPDATER_SURFACE)."""
-    command_module = _COMMAND_ATTR_SOURCES.get(name)
-    if command_module is not None:
-        import importlib
-        value = getattr(importlib.import_module(command_module), name)
-        return globals().setdefault(name, value)
     module = _FROZEN_ATTR_SOURCES.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -2091,15 +2066,11 @@ def _update_preflight_handled(args) -> bool:
     from hermes_cli.config import is_managed, managed_error
     from hermes_cli.update_channel import handle_metadata_args
     from hermes_cli.update_cmd_common import _record_stop
-    from hermes_cli.update_up_to import refuse, refuse_unsupported_invocation, requested
 
-    refuse_unsupported_invocation(args)  # --up-to with another target or a read-only mode: exit 1
     if handle_metadata_args(args, PROJECT_ROOT):
         sys.exit(0)
     if is_managed():
         managed_error("update Hermes Agent")
-        if up_to := requested(args):
-            refuse(up_to, "this install is package-managed", without_receipt="refused")
         if not any(getattr(args, flag, False) for flag in ("plan", "check", "list_venv_holders")):
             _record_stop("managed_install", without_receipt="refused")  # an update attempt: a metrics row only
         return True
@@ -2119,9 +2090,16 @@ def _update_preflight_handled(args) -> bool:
         return True
 
     if getattr(args, "list_venv_holders", False):
-        # Read-only twin of the Windows venv-holder refusal (#117246): same scan and classifiers.
-        from hermes_cli.update_cmd_windows import print_venv_holders
-        print_venv_holders()
+        # Read-only twin of the Windows venv-holder refusal (#117246): same scan and classifiers,
+        # machine-readable, exit 3 when holders remain so automation can stop those PIDs and retry.
+        import json
+
+        from hermes_cli.update_cmd_windows import VENV_HOLDERS_EXIT, list_venv_holders
+
+        holders = list_venv_holders()
+        print(json.dumps(holders, indent=2))
+        if holders:
+            sys.exit(VENV_HOLDERS_EXIT)
         return True
 
     # Image/package-managed admission gate (#91277 Phase 3): baked provenance marker first (fail-closed
@@ -2137,8 +2115,6 @@ def _update_preflight_handled(args) -> bool:
     if refusal is not None:
         print(refusal.message)
         record_refusal_receipt(refusal)
-        if up_to := requested(args):  # docker/nix/apt: not a git source install
-            refuse(up_to, "this install is not updated from a git checkout", without_receipt="refused")
         sys.exit(2)
 
     if getattr(args, "check", False):
@@ -2161,9 +2137,9 @@ from hermes_cli.update_receipt import update_receipt_scope
 @update_receipt_scope()
 def cmd_update(args):
     """Update Hermes Agent: hangup protection + update lock around ``_cmd_update_impl``."""
-    from hermes_cli.update_precommit import run_if_requested
-    run_if_requested(args, PROJECT_ROOT)
-    # Current frame distinguishes this updater from retired historical shims (_old_updater).
+    # Marks this frame as the CURRENT updater for
+    # _old_updater.in_historical_update(); historical on-disk updaters do not
+    # declare this local, so only they hand off through retired shims.
     _hermes_current_updater_frame = True
     from hermes_cli.update_owning_install import retarget_to_owning_install
 
@@ -2239,6 +2215,7 @@ def cmd_update(args):
         _finalize_update_output(_update_io_state)
 
 
+
 def _coalesce_session_name_args(argv: list) -> list:
     """Join unquoted multi-word session names after -c/--continue and -r/--resume: ``hermes -c Pokemon
     Agent Dev`` → ``['-c', 'Pokemon Agent Dev']``, up to the next flag or known top-level subcommand."""
@@ -2247,7 +2224,7 @@ def _coalesce_session_name_args(argv: list) -> list:
         "auth", "status", "cron", "doctor", "config", "pairing", "skills", "tools", "mcp",
         "sessions", "insights", "update", "uninstall", "profile", "dashboard", "serve", "webapp",
         "desktop", "gui", "claw", "plugins", "security", "acp", "webhook", "peer",
-        "memory", "dump", "debug", "backup", "import", "completion", "logs", "usage", "producer-mode",
+        "memory", "dump", "debug", "backup", "import", "completion", "logs", "usage",
     }
     _SESSION_FLAGS = {"-c", "--continue", "-r", "--resume"}
     if _SESSION_FLAGS.intersection(argv):  # the active memory provider registers ``hermes <name>``
@@ -2285,35 +2262,12 @@ def _dashboard_lifecycle_flags(args, token_file) -> None:
     if token_file and (getattr(args, "status", False) or getattr(args, "stop", False)):
         raise SystemExit("--ssh-session-token-file cannot be used with --status or --stop")
     if getattr(args, "status", False):
-        _report_dashboard_status()
+        _report_dashboard_status(args.host, args.port)
         sys.exit(0)  # status is informational, always 0
     if getattr(args, "stop", False):
-        # Scoped to the invoking home (`-p` applied by _apply_profile_override): another
-        # install's or profile's backend on this machine is never a target (#113978).
-        from hermes_constants import get_hermes_home
-
-        own_home = str(get_hermes_home())
-        pids = _find_stale_dashboard_pids(scope_home=own_home)
-        if not pids:
-            print("No hermes dashboard processes running for this profile.")
-            sys.exit(0)
         from hermes_cli import dashboard_procs as _procs
 
-        # Backends a running Hermes Desktop owns are its lifecycle, not --stop's: killing one SIGTERMs
-        # the app's backend and interrupts every turn in it (quit the app to stop them).
-        desktop = _procs._desktop_owned_backend_pids(pids)
-        if desktop:
-            print(f"Leaving {len(desktop)} Hermes Desktop backend(s) running (PID "
-                  f"{', '.join(map(str, sorted(desktop)))}); quit the app to stop them.")
-        if not [p for p in pids if p not in desktop]:
-            sys.exit(0)
-        # Reuse the same SIGTERM-grace-SIGKILL path used after `hermes update`;
-        # it prints outcomes itself. Exit 1 only if a pid was unkillable — judged
-        # from the kill result, not a re-scan: a launchd KeepAlive job respawns
-        # its backend on a fresh PID, which is not a failed stop.
-        result = _procs._kill_stale_dashboard_processes(
-            reason="requested via --stop", scope_home=own_home, exclude_pids=desktop)
-        sys.exit(1 if result["failed"] else 0)
+        sys.exit(_procs._stop_profile_dashboards(find_pids=_find_stale_dashboard_pids))
 
 
 def _dashboard_sanitize_desktop_env(headless_backend) -> None:
@@ -2464,34 +2418,44 @@ def cmd_dashboard(args):
     _attach_to_host_backend(args, _headless_backend)
     _route_named_profile_dashboard(args, _headless_backend, _ssh_owner_nonce, _token_file)
 
-    # Apply final nofile policy after routing/re-exec, before web imports/state;
-    # this includes isolated Desktop SSH serves. A higher named-profile limit
-    # must not leak into the default dashboard, whose lower limit cannot undo it.
-    from hermes_cli.resource_limits import apply_server_nofile_policy
+    # Apply the final process/profile policy after dashboard routing, but before
+    # importing the web server or opening dashboard state. Applying it before a
+    # named-profile re-exec could leak that profile's higher limit into the
+    # machine/default dashboard, whose lower policy intentionally cannot undo it.
+    # This also covers Desktop SSH's isolated `serve` child, which does not route.
+    from hermes_cli.resource_limits import apply_nofile_soft_limit
 
-    apply_server_nofile_policy(role='backend')
+    apply_nofile_soft_limit()
 
-    if _headless_backend:
-        # [daveey] Never boot a backend on a tree a core update is about to swap: wait out a live
-        # update or hermes-sync's admission hold (bounded, logged) before the one-shot SSH token is
-        # consumed and before the agent stack is imported (hermes_cli/serve_update_wait.py).
-        # If the checkout moved while this process waited (or its cached identity is not HEAD),
-        # re-exec in place so the modules and the /api/health commit all come from the new tree.
-        from hermes_cli import serve_update_wait as _update_gate
-
-        _before_wait = _update_gate.checkout_fingerprint()
-        _update_gate.reexec_if_checkout_moved(_update_gate.wait_for_update_clear(), _before_wait)
-
-    from hermes_cli.serve_producer_admission import supported_launch
-    supported_launch('serve' if _headless_backend else 'dashboard')
     _ssh_session_token = _read_ssh_session_token_file(_token_file) if _token_file else None
-    from hermes_cli.dashboard_server_start import prepare_and_run_server
-    prepare_and_run_server(
-        args, headless=_headless_backend,
-        prepare_runtime=_dashboard_prepare_runtime,
-        prepare_auth=_maybe_setup_dashboard_auth_interactively,
-        bootstrap=_ssh_bootstrap_server_kwargs(_token_file, _ssh_session_token, _ssh_owner_nonce),
-    )
+    _mcp_discovery_after_bind = _dashboard_prepare_runtime(args, _headless_backend)
+
+    from hermes_cli.dashboard_procs import BACKEND_LOCK_NAME
+    from hermes_cli.web_server import start_server
+
+    # Interactive auth setup: a gated bind with no provider offers to configure one (TTY only).
+    # Non-interactive callers (Docker/s6, CI) get start_server's fail-closed refusal.
+    _maybe_setup_dashboard_auth_interactively(args)
+    if _headless_backend:
+        from hermes_cli.observability.shared_metrics_process import begin_process
+        begin_process("serve")
+
+    # The in-browser Chat tab (embedded TUI over PTY/WebSocket) is always
+    # available — desktop and dashboard both rely on `/api/ws` + `/api/pty`.
+    _start_dashboard_server(
+        start_server,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+        allow_public=getattr(args, "insecure", False),
+        initial_profile=getattr(args, "open_profile", "") or "",
+        headless=_headless_backend,
+        isolated=getattr(args, "isolated", False),
+        ssh_session_token=_ssh_session_token,
+        ssh_owner_nonce=_ssh_owner_nonce,
+        start_mcp_discovery_after_bind=_mcp_discovery_after_bind,
+        ssh_lock_path=Path(_token_file).parent / BACKEND_LOCK_NAME if _token_file else None,  # Desktop's lock
+        external_supervisor=getattr(args, "external_supervisor", False))
 
 
 def cmd_completion(args, parser=None):
@@ -2651,8 +2615,11 @@ def _chat_runs_at_gateway(args) -> bool:
 
 def _prepare_agent_startup(args) -> None:
     """Discover plugins/MCP/hooks for commands that can run an agent turn."""
-    # Set YOLO before discovery freezes tools.approval; direct Termux launchers
-    # also reach this chokepoint without main(). See #7994.
+    # --yolo chokepoint: HERMES_YOLO_MODE must be set before any discovery
+    # below imports approval.gate, which freezes _YOLO_MODE_FROZEN at import.
+    # main() sets it earlier too, but other launchers (Termux fast-CLI) reach
+    # here directly, so the guarantee lives where the import is triggered.
+    # See #7994.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
     if args.command in {None, "chat"} and _bypass_chat_launch(args):
@@ -2666,9 +2633,16 @@ def _prepare_agent_startup(args) -> None:
 
     if not (args.command in _AGENT_COMMANDS or _agent_subcommand_selected(args)):
         return
+    # Before any banner, TUI, discovery or gateway contact. `gateway run` gets the gateway's own refusal here (exit 78,
+    # EX_CONFIG, and the verdict in the profile's logs): in gateway.run_bootstrap it only comes after the discovery
+    # below and run_gateway's host-gateway guards.
+    from hermes_cli.profiles_run_elsewhere import exit_if_profile_runs_elsewhere, run_elsewhere_for_home
+    if args.command == "gateway" and (_elsewhere := run_elsewhere_for_home(get_hermes_home())) is not None:
+        logger.error("Refusing to start the gateway: %s", _elsewhere.message())
+        print(_elsewhere.message(), file=sys.stderr)
+        raise SystemExit(78)
+    exit_if_profile_runs_elsewhere(args.command)  # returns for `gateway`, handled above
 
-    from hermes_cli.serve_producer_admission import supported_launch
-    supported_launch('gateway' if args.command == 'gateway' else 'agent_startup')
     _accept_hooks = bool(getattr(args, "accept_hooks", False))
     if not (_is_tui_chat_launch(args) or _chat_runs_at_gateway(args)):
         # The TUI backend and the gateway (chat turns, plugin commands, pre_command) discover their own.
@@ -2680,10 +2654,7 @@ def _prepare_agent_startup(args) -> None:
             # which joins this thread first (incl. model_tools at import time).
             start_background_plugin_discovery()
         except Exception:
-            logger.warning(
-                "plugin discovery failed at CLI startup",
-                exc_info=True,
-            )
+            logger.warning("plugin discovery failed at CLI startup", exc_info=True)
     # -t/--toolsets narrows which configured MCP servers get spawned, on
     # every discovery path (background thread, TUI/desktop
     # deferred start). Built-in toolset names never match a server key, so
@@ -2709,10 +2680,7 @@ def _prepare_agent_startup(args) -> None:
                 thread_name="cli-mcp-discovery",
             )
         except Exception:
-            logger.debug(
-                "Background MCP tool discovery failed at CLI startup",
-                exc_info=True,
-            )
+            logger.debug("Background MCP tool discovery failed at CLI startup", exc_info=True)
     try:
         from hermes_cli.config import load_config
         from agent.shell_hooks import register_from_config
@@ -2725,10 +2693,7 @@ def _prepare_agent_startup(args) -> None:
             accept_for_process()
         register_outbound_webhooks(_hooks_cfg)
     except Exception:
-        logger.debug(
-            "shell-hook registration failed at CLI startup",
-            exc_info=True,
-        )
+        logger.debug("shell-hook registration failed at CLI startup", exc_info=True)
 
 
 def _apply_safe_mode(args) -> None:
@@ -2798,11 +2763,6 @@ def _run_oneshot_from_args(args) -> None:
     Bypasses cli.py entirely; the transport launcher never returns.
     """
     from hermes_cli.gateway_chat_startup import launch_gateway_chat
-    # [daveey] -z --resume of a chat handed over to another gateway fails fast with SESSION_MOVED before
-    # any turn, as chat and the TUI do (_resolve_chat_session_args); upstream's gateway route skipped it.
-    resume_val = getattr(args, "resume", None)
-    if isinstance(resume_val, str) and resume_val.strip() and resume_val.strip().lower() != "latest":
-        _refuse_moved_session(_resolve_session_by_name_or_id(resume_val) or resume_val)
     sys.exit(launch_gateway_chat(args))
 
 
@@ -2835,7 +2795,7 @@ def _try_fast_serve_launch() -> bool:
     thousands of filesystem-backed lookups on Windows. Unknown or global
     arguments fall back to normal parsing so error reporting is unchanged.
     """
-    if os.environ.get("HERMES_DISABLE_FAST_SERVE_LAUNCH") == "1":
+    if os.environ.get("HERMES_DISABLE_FAST_SERVE_LAUNCH") == "1" or user_config_ignored():
         return False
 
     argv = sys.argv[1:]
@@ -2844,9 +2804,9 @@ def _try_fast_serve_launch() -> bool:
 
     # Container routing is top-level policy and must run before host dispatch.
     try:
-        from hermes_cli.config import get_container_exec_info
+        from hermes_cli.main_container import container_exec_info
 
-        if get_container_exec_info():
+        if container_exec_info():
             return False
     except Exception:
         return False
@@ -2883,8 +2843,8 @@ def _try_fast_chat_launch() -> bool:
         return False
     # Container routing must win: NixOS container mode forwards EVERY invocation.
     try:
-        from hermes_cli.config import get_container_exec_info
-        if get_container_exec_info():
+        from hermes_cli.main_container import container_exec_info
+        if container_exec_info():
             return False
     except Exception:
         return False
@@ -3023,8 +2983,8 @@ def _advertise_agent_env() -> None:
     other agents set it — earendil-works/pi#7493) so generic tooling can attribute subprocesses to the
     harness that spawned them. Hermes running inside another agent's terminal).
     """
-    for key, value in (("AI_AGENT", "hermes-agent"), ("HERMES_AGENT", "true"), ("LC_HERMES_AGENT", "1")):
-        os.environ.setdefault(key, value)  # LC_: ssh-forwardable twin (SendEnv/AcceptEnv LANG LC_*)
+    os.environ.setdefault("AI_AGENT", "hermes-agent")
+    os.environ.setdefault("HERMES_AGENT", "true")
 
 
 def _attach_plugin_cli_command(subparsers, cmd_info) -> None:
@@ -3117,8 +3077,6 @@ def _build_cli_parser():
     build_auth_parser(subparsers, cmd_auth=cmd_auth)
     build_status_parser(subparsers, cmd_status=cmd_status)
     build_pause_parser(subparsers)
-    from hermes_cli.always_on_dashboard import build_always_on_dashboard_parser
-    build_always_on_dashboard_parser(subparsers)
     build_cron_parser(subparsers, cmd_cron=cmd_cron)
     build_webhook_parser(subparsers, cmd_webhook=cmd_webhook)
 
@@ -3231,20 +3189,13 @@ def _default_to_chat(args) -> None:
     cmd_chat(args)
 
 
-@quiet_stdout_pipe
 def main():
     """Main entry point for hermes CLI."""
-    # A Desktop/serve/dashboard/gateway launched from inside a kanban worker must not inherit
-    # the worker's identity env (it fences every chat's kanban tools). Before any fast path. [daveey]
-    try:
-        from hermes_cli.top_level_env import scrub_for_top_level_launch
-        scrub_for_top_level_launch(sys.argv[1:])
-    except Exception:
-        pass
     _set_process_title()
     _warn_if_unsupervised_pid1()
     _advertise_agent_env()
 
+    # Force UTF-8 stdio on Windows before anything prints.  No-op elsewhere.
     try:
         from hermes_cli.stdio import configure_windows_stdio
         configure_windows_stdio()
@@ -3308,9 +3259,9 @@ def main():
     # NixOS container mode routes ALL invocations into the managed container.
     # MUST run before parse_args() so --help, unrecognised flags and every
     # subcommand are forwarded instead of intercepted by argparse on the host.
-    from hermes_cli.config import get_container_exec_info
+    from hermes_cli.main_container import container_exec_info
 
-    container_info = get_container_exec_info()
+    container_info = container_exec_info()  # None for a profile a plugin runs elsewhere
     if container_info:
         from hermes_cli.main_container import exec_in_container
 
@@ -3324,7 +3275,7 @@ def main():
         cmd_version(args)
         return
 
-    # --yolo must be set *before* plugin discovery: tools.approval freezes
+    # --yolo must be set *before* plugin discovery: approval.gate freezes
     # _YOLO_MODE_FROZEN at import; set later (inside cmd_chat) it does nothing.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
@@ -3346,7 +3297,7 @@ def main():
 
     # A handler's int return code becomes the exit code (None = success).
     if hasattr(args, "func"):
-        rc = args.func(args)
+        rc = run_command(args)
         if isinstance(rc, int) and rc != 0:
             sys.exit(rc)
     else:

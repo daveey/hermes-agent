@@ -30,8 +30,6 @@ interface DockHint {
 export interface PaneMirror<T> {
   /** Reactive source list. */
   source: ReadableAtom<T[]>
-  /** Tiles born offscreen, registered without adopting into a zone. */
-  initiallyParked?: ReadableAtom<T[]>
   /** Extra atoms whose changes should re-sync (e.g. titles living elsewhere). */
   also?: ReadableAtom<unknown>[]
   /** Stable key + pane-id seed for a tile. */
@@ -45,6 +43,11 @@ export interface PaneMirror<T> {
   /** Center docks: the strip slot (stack before this pane id). */
   before?: (tile: T) => null | string | undefined
   minWidth: string
+  /** A declared width (a fixed track), read on every sync: a change re-registers the tiles. */
+  width?: () => string | undefined
+  /** Chrome flag: the tile leaves the grid on a narrow viewport and is revealed as an edge
+   *  overlay instead (see NarrowOverlays). Read on every sync like `width`. */
+  collapsible?: (tile: T) => boolean | undefined
   title: (key: string) => string
   /** Custom lead NODE for the tile's tab (rendered before the label). A live,
    *  self-subscribing component (e.g. a session's status dot) so the strip needn't
@@ -54,6 +57,9 @@ export interface PaneMirror<T> {
    *  as `tabLead` — a name that moves faster than re-registration (see
    *  PaneChrome.tabTitle). Falls back to `title`. */
   tabTitle?: (key: string) => ReactNode
+  /** The plain-text twin of `tabTitle`, read when a menu lists the tab (see PaneChrome.tabTitleText).
+   *  Absent, those readers fall back to `title`. */
+  tabTitleText?: (key: string) => string
   /** Mint another tile of this kind — the strip's "+" (see PaneChrome.newTab).
    *  Per tile so a mirror can offer it for some of its tabs and not others. */
   newTab?: (key: string) => (() => void) | undefined
@@ -84,10 +90,12 @@ export interface PaneMirror<T> {
 /** Build a `watch*` fn: syncs once, then re-syncs on every source/also change.
  *  Module-level state lives in the returned closure, so call it once per app. */
 export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
-  const registered = new Map<string, { dispose: () => void; dock: DockHint; title: string }>()
+  const registered = new Map<
+    string,
+    { collapsible?: boolean; dispose: () => void; dock: DockHint; title: string; width?: string }
+  >()
   // Retained tiles, oldest first (Set order = the order they were parked).
   const parked = new Set<string>()
-  const parkOwner = `mirror:${cfg.prefix}`
 
   const paneId = (key: string) => `${cfg.prefix}:${key}`
 
@@ -106,6 +114,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       : undefined,
     tabLead: cfg.tabLead ? () => cfg.tabLead!(key) : undefined,
     tabTitle: cfg.tabTitle ? () => cfg.tabTitle!(key) : undefined,
+    tabTitleText: cfg.tabTitleText ? () => cfg.tabTitleText!(key) : undefined,
     tabWrap: cfg.tabWrap ? (tab: ReactElement) => cfg.tabWrap!(key, tab) : undefined
   })
 
@@ -113,37 +122,34 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     registered.get(key)?.dispose()
     registered.delete(key)
     parked.delete(key)
-    setTreePaneParked(paneId(key), false, parkOwner)
+    setTreePaneParked(paneId(key), false)
     removeTreePane(paneId(key))
   }
 
-  const registerTiles = (tiles: T[], wanted: Set<string>) => {
+  const sync = () => {
+    const tiles = cfg.source.get()
+    const wanted = new Set(tiles.map(cfg.key))
     let unparked = false
 
-    const hidden = (cfg.initiallyParked?.get() ?? []).filter(tile => !wanted.has(cfg.key(tile)))
+    const width = cfg.width?.()
 
-    for (const tile of [...tiles, ...hidden]) {
+    for (const tile of tiles) {
       const key = cfg.key(tile)
       const title = cfg.title(key)
+      const collapsible = cfg.collapsible?.(tile)
       const current = registered.get(key)
-      const isHidden = !wanted.has(key)
-
-      if (isHidden && !current) {
-        parked.add(key)
-        setTreePaneParked(paneId(key), true, parkOwner)
-      }
 
       // A retained tile coming back keeps its registration — re-registering
       // would remount its body — and re-docks where it fits NOW (its old
       // anchor may have left the tree), before the tiles leaving below go.
-      if (!isHidden && current && parked.delete(key)) {
+      if (current && parked.delete(key)) {
         Object.assign(current.dock, dockFor(tile))
-        setTreePaneParked(paneId(key), false, parkOwner)
+        setTreePaneParked(paneId(key), false)
         unparked = true
       }
 
       // register() replaces same-id in place — safe for live title refreshes.
-      if (current && current.title === title) {
+      if (current && current.title === title && current.width === width && current.collapsible === collapsible) {
         continue
       }
 
@@ -155,9 +161,11 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
         title,
         data: {
           ...tabChrome(key),
+          collapsible,
           dock,
           lifecycleKeepAlive: cfg.lifecycleKeepAlive?.(key),
           minWidth: cfg.minWidth,
+          width,
           newTab: cfg.newTab?.(key),
           // Every mirrored tile is a full workspace surface docked beside main —
           // and closeable, which is what keeps its tab when it lands in a zone of
@@ -168,7 +176,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
         render: () => cfg.render(key)
       })
 
-      registered.set(key, { dispose: disposeRegistration, dock, title })
+      registered.set(key, { collapsible, dispose: disposeRegistration, dock, title, width })
 
       if (!current) {
         registerPaneCloser(paneId(key), () => cfg.close(key))
@@ -178,12 +186,6 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     if (unparked) {
       adoptContributedPanes()
     }
-  }
-
-  const sync = () => {
-    const tiles = cfg.source.get()
-    const wanted = new Set(tiles.map(cfg.key))
-    registerTiles(tiles, wanted)
 
     for (const key of [...registered.keys()]) {
       if (wanted.has(key)) {
@@ -193,7 +195,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       if (cfg.retain?.(key)) {
         if (!parked.has(key)) {
           parked.add(key)
-          setTreePaneParked(paneId(key), true, parkOwner)
+          setTreePaneParked(paneId(key), true)
           removeTreePane(paneId(key))
         }
 
@@ -221,7 +223,6 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
   return () => {
     sync()
     cfg.source.listen(sync)
-    cfg.initiallyParked?.listen(sync)
     cfg.also?.forEach(atom => atom.listen(sync))
   }
 }

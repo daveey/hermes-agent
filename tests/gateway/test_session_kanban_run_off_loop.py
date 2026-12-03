@@ -17,6 +17,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
     from hermes_cli.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import run_task
+    from persistence_assembly import profile_scope
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
@@ -24,10 +25,6 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
     monkeypatch.delenv('HERMES_DELEGATED_CHILD', raising=False)
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env',
                         lambda name: str(tmp_path) if name == 'default' else str(tmp_path / name))
-    # Fork: dir workspaces need terminal/file/host_repo in the assignee's profile policy; that gate
-    # (hermes_cli.kanban_capabilities) is not what this upstream test covers, so the assignee has them.
-    monkeypatch.setattr('hermes_cli.kanban_capabilities._profile_capabilities',
-                        lambda name, *_required: {'terminal', 'file', 'git', 'host_repo', 'kanban'})
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     kb.create_board('owned')
@@ -37,7 +34,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
         task = kb.claim_task(conn, task_id)
         board_db = conn.execute('PRAGMA database_list').fetchone()[2]
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
-    monkeypatch.setattr('gateway.session_kanban_usage_config.load_config', lambda: config)
+    monkeypatch.setattr('gateway.run._load_gateway_config', lambda: config)
     monkeypatch.setattr('gateway.session_local.create_local_session', lambda *a, **k: SimpleNamespace(
         session_id='owner-session', profile_id=str(tmp_path)))
     calls = []
@@ -48,8 +45,8 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
 
     async def resume(ref, params):
         calls.append('resume')
-    db = SimpleNamespace(get_session=lambda sid: None, db_path=str(tmp_path / 'state.db'))
-    authority = SimpleNamespace(profile_id=str(tmp_path), db=db, submit=submit)
+    store = SimpleNamespace(scope=profile_scope(home=tmp_path), sessions=SimpleNamespace(get=lambda sid: None))
+    authority = SimpleNamespace(profile_id=str(tmp_path), persistence=store, submit=submit)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
     connection = SimpleNamespace(authority=authority, actor=actor, native_owner=True, resume=resume)
     params = dict(board='owned', task_id=task_id, run_id=task.current_run_id, claim_lock=task.claim_lock)
@@ -84,7 +81,7 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
         await asyncio.to_thread(writer.join, 10)
         return max(b - a for a, b in pairwise(ticks))
     gap = asyncio.run(scenario())
-    assert calls == ['submit']  # dispatcher admission does not mount a transcript viewer
+    assert calls == ['resume', 'submit']
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 1
     assert gap < HOLD_S / 2, f'the owner loop stalled {gap:.2f}s behind a held Kanban writer'

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import functools
 import logging
 from contextvars import copy_context
 from dataclasses import dataclass, replace
@@ -74,18 +73,6 @@ def _without_slug(rows: list[dict], slug: str) -> list[dict]:
 # ─── Public: payload builder ────────────────────────────────────────────
 
 
-def _in_profile_ids_pass(fn):
-    """Run *fn* inside one models.dev profile-id pass: the map is read once per payload, not per probe."""
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        from agent.models_dev import profile_ids_scope
-
-        with profile_ids_scope():
-            return fn(*args, **kwargs)
-    return wrapper
-
-
-@_in_profile_ids_pass
 def build_models_payload(
     ctx: ConfigContext, *, explicit_only: bool = False, include_unconfigured: bool = False,
     picker_hints: bool = False, canonical_order: bool = False, pricing: bool = False,
@@ -115,23 +102,7 @@ def build_models_payload(
         non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
     )
 
-    # Managed local runtime: staged GGUFs are selectable like any provider's models, but
-    # list_authenticated_providers can't know about them (no credential — reachability is the
-    # credential), so inject the row here where every picker surface inherits it.
-    local_row = _local_runtime_row(ctx)
-    if local_row is not None:
-        rows = _without_slug(rows, "llamacpp") + [local_row]
-        # A live session on the managed server reports provider "custom" (raw base_url label), which
-        # would materialize a duplicate "Custom endpoint" row with the same staged models stealing the
-        # checkmark. The Local row owns the managed server's identity — drop such custom rows.
-        if local_row.get("is_current"):
-            staged = set(local_row["models"])
-
-            def _is_managed_custom(row: dict) -> bool:
-                models = {str(m) for m in (row.get("models") or [])}
-                return _slug(row) == "custom" and bool(models) and models <= staged
-
-            rows = [r for r in rows if not _is_managed_custom(r)]
+    rows, local_row = inject_local_runtime_row(rows, ctx)
 
     moa_row = _moa_provider_row(ctx.current_provider)
     if moa_row is not None:
@@ -158,7 +129,6 @@ def build_models_payload(
         _apply_picker_hints(rows)
     if canonical_order:
         rows = _reorder_canonical(rows)
-    rows = _prefer_subscription_rows(rows)
     if pricing:
         _apply_pricing(rows, force_fresh_nous_tier=force_fresh_nous_tier, cached_only=pricing_cache_only)
     # Both metadata decorators consult ``model_overrides``.  Snapshot the
@@ -238,7 +208,7 @@ def _strip_aggregator_overlaps(rows: list[dict]) -> None:
             row["total_models"] = len(filtered)
 
 
-def _build_model_options_payload_uncached(
+def build_model_options_payload(
     ctx: ConfigContext, *, explicit_only: bool = False, include_unconfigured: bool = False,
     refresh: bool = False,
 ) -> dict:
@@ -267,174 +237,6 @@ def _build_model_options_payload_uncached(
     if not refresh:
         _prewarm_pricing_async(payload["providers"], current_provider=ctx.current_provider,
                                current_base_url=ctx.current_base_url)
-    return payload
-
-
-# --- whole-payload memo -----------------------------------------------------------------------------
-# A warm ``model.options`` rebuilds ~25 provider rows from ~60 credential-pool, config and env reads whose
-# answer only moves when one of a handful of inputs does. ``_STAMP_PARTS`` names each input; the payload
-# is served from the memo while every part is unchanged AND the entry is younger than ``_MEMO_TTL_S``.
-# The TTL bounds inputs that have no cheap stamp (wall-clock cooldown expiry, pricing and live-probe
-# state) and re-arms the side effects a build starts (catalog and pricing warmers, usage refresh) at most
-# once per TTL. ``refresh=True`` never reads or writes the memo.
-_MEMO_TTL_S = 5.0
-_MEMO_MAX_ENTRIES = 8
-_MEMO_ENABLED = True
-_memo_lock = Lock()
-_memo: dict[tuple, tuple[float, dict]] = {}
-
-
-def _memo_clock() -> float:
-    import time
-    return time.monotonic()
-
-
-def reset_model_options_memo() -> None:
-    with _memo_lock:
-        _memo.clear()
-
-
-def _file_bytes(path) -> Optional[bytes]:
-    """Content, not stat: a same-size rewrite inside one mtime tick must still change the stamp."""
-    try:
-        return path.read_bytes() if path is not None else None
-    except OSError:
-        return None
-
-
-def _file_stat(path) -> Optional[tuple]:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
-
-
-def _stamp_home():
-    from hermes_constants import get_hermes_home
-    return str(get_hermes_home())
-
-
-def _stamp_config():
-    from hermes_cli.config import get_config_path
-    from hermes_cli.config_backend import config_cache_version_or_none
-    return config_cache_version_or_none(get_config_path())
-
-
-def _stamp_dotenv():
-    from hermes_constants import get_hermes_home
-    return _file_bytes(get_hermes_home() / ".env")
-
-
-def _stamp_auth():
-    from hermes_cli.auth import _auth_file_path, _global_auth_file_path
-    return (_file_bytes(_auth_file_path()), _file_bytes(_global_auth_file_path()))
-
-
-def _stamp_environ():
-    import os
-    return tuple(sorted(os.environ.items()))
-
-
-def _stamp_catalog_files():
-    from hermes_constants import get_hermes_home
-    home = get_hermes_home()
-    try:
-        listing = tuple(sorted((e.name, e.stat().st_mtime_ns, e.stat().st_size) for e in (home / "models").iterdir()))
-    except OSError:
-        listing = None
-    return (_file_stat(home / "provider_models_cache.json"), _file_stat(home / "ollama_cloud_models_cache.json"),
-            _file_stat(home / "cache" / "model_catalog.json"), listing)
-
-
-def _external_credential_paths() -> list:
-    """Borrowed credential stores a signed-in check can see (CLI logins outside the Hermes home)."""
-    from pathlib import Path
-    from hermes_constants import get_hermes_home
-    home, user = get_hermes_home(), Path.home()
-    return [home / ".anthropic_oauth.json", home / "credentials.json", user / ".claude" / ".credentials.json",
-            user / ".codex" / "auth.json", user / ".qwen" / "oauth_creds.json",
-            user / ".minimax" / "credentials.json"]
-
-
-def _stamp_external_creds():
-    return tuple(_file_stat(p) for p in _external_credential_paths())
-
-
-def _stamp_plugins():
-    import providers
-    return providers.bound_registry_key()
-
-
-def _stamp_usage():
-    from agent.account_usage_cache import snapshot_generation
-    return snapshot_generation()
-
-
-def _stamp_pricing():
-    from hermes_cli.models import get_cached_nous_free_tier
-    from hermes_cli.models_pricing import pricing_cache_version
-    return pricing_cache_version(), get_cached_nous_free_tier()
-
-
-_STAMP_PARTS: dict[str, Any] = {
-    "home": _stamp_home, "config": _stamp_config, "dotenv": _stamp_dotenv, "auth": _stamp_auth,
-    "environ": _stamp_environ, "catalog_files": _stamp_catalog_files, "external_creds": _stamp_external_creds,
-    "plugins": _stamp_plugins, "usage": _stamp_usage, "pricing": _stamp_pricing,
-}
-
-
-def _memo_stamp() -> Optional[tuple]:
-    """Every part's current value, or None when one cannot be read (then nothing is memoized)."""
-    try:
-        return tuple((name, fn()) for name, fn in _STAMP_PARTS.items())
-    except Exception:
-        logging.getLogger(__name__).debug("model.options memo stamp unavailable", exc_info=True)
-        return None
-
-
-def build_model_options_payload(
-    ctx: ConfigContext, *, explicit_only: bool = False, include_unconfigured: bool = False,
-    refresh: bool = False,
-) -> dict:
-    """The memoized payload, narrowed on every open to the pins this host's managed subscription policy
-    runs: the policy is read fresh, so no memo entry outlives a policy edit (``model_options_managed``)."""
-    from hermes_cli.model_options_managed import drop_refused_managed_pins
-
-    payload = _memoized_model_options_payload(
-        ctx, explicit_only=explicit_only, include_unconfigured=include_unconfigured, refresh=refresh)
-    drop_refused_managed_pins(payload.get("providers") or [])
-    return payload
-
-
-def _memoized_model_options_payload(
-    ctx: ConfigContext, *, explicit_only: bool = False, include_unconfigured: bool = False,
-    refresh: bool = False,
-) -> dict:
-    """``_build_model_options_payload_uncached`` behind the whole-payload memo (see ``_STAMP_PARTS``)."""
-    explicit_only, include_unconfigured, refresh = bool(explicit_only), bool(include_unconfigured), bool(refresh)
-    kwargs = dict(explicit_only=explicit_only, include_unconfigured=include_unconfigured, refresh=refresh)
-    if refresh or not _MEMO_ENABLED:
-        if refresh:
-            reset_model_options_memo()
-        return _build_model_options_payload_uncached(ctx, **kwargs)
-    import copy
-    stamp = _memo_stamp()
-    if stamp is None:
-        return _build_model_options_payload_uncached(ctx, **kwargs)
-    # ConfigContext holds unhashable dicts/lists: its repr is a complete, deterministic value key.
-    key = (repr(ctx), explicit_only, include_unconfigured, stamp)
-    now = _memo_clock()
-    with _memo_lock:
-        hit = _memo.get(key)
-        if hit is not None and now - hit[0] < _MEMO_TTL_S:
-            return copy.deepcopy(hit[1])
-    payload = _build_model_options_payload_uncached(ctx, **kwargs)
-    with _memo_lock:
-        _memo.pop(key, None)
-        while len(_memo) >= _MEMO_MAX_ENTRIES:
-            _memo.pop(next(iter(_memo)))
-        _memo[key] = (now, copy.deepcopy(payload))
     return payload
 
 
@@ -476,8 +278,8 @@ def _apply_usage(rows: list[dict]) -> None:
     from the cache only, and ask for a background refresh, so the picker never waits on a usage API
     and a chip can warn before the wall instead of at it.
 
-    Providers without a persisted pool keep the legacy gauge (``usage.windows``). Every
-    nonempty credential pool reports ``usage.accounts`` instead — one row per account, each with
+    Single-account providers keep the legacy gauge (``usage.windows``). A provider with a
+    MULTI-ENTRY credential pool reports ``usage.accounts`` instead — one row per account, each with
     its own windows/state/resets_at — because one account's quota says nothing about its siblings;
     a provider-wide percentage there would be a fabricated average. A snapshot older than the
     staleness bound renders ``unknown``/``unavailable``, never a confident stale gauge. Nothing here
@@ -513,15 +315,16 @@ def _apply_usage(rows: list[dict]) -> None:
 
     wanted: list[str] = []
     entry_requests: list[dict] = []
-    pooled = {slug for slug, entries in read_credential_pool().items() if entries}
+    pooled_sizes = {slug: len(entries) for slug, entries in read_credential_pool().items() if entries}
     for row in rows:
         slug = str(row.get("slug") or "")
         if not slug or row.get("is_user_defined") or row.get("authenticated") is False:
             continue
         supports_usage = has_account_usage(slug)
-        # Persisted account identity must not disappear with missing telemetry, even for
-        # one entry. Only genuinely non-pooled providers may use ambient legacy credentials.
-        if slug not in pooled:
+        # A single-entry pool (or no pool) is the single-account case: the legacy gauge stays
+        # (chip contract unchanged). Only a genuinely multi-entry pool gets per-account rows —
+        # there, a provider-wide percentage would be a fabricated average across logins.
+        if pooled_sizes.get(slug, 0) < 2:
             if not supports_usage:
                 continue
             wanted.append(slug)
@@ -530,6 +333,8 @@ def _apply_usage(rows: list[dict]) -> None:
             if windows and not snapshot_is_stale(snapshot):
                 row["usage"] = {"windows": windows}
             continue
+        if supports_usage:
+            wanted.append(slug)
         accounts = _pool_usage_accounts(slug, _wire_windows, _account_resets_at, entry_requests)
         if accounts is not None:
             row["usage"] = {"accounts": accounts}
@@ -539,50 +344,6 @@ def _apply_usage(rows: list[dict]) -> None:
 
 # A window this spent counts as exhausted when computing an account's recovery time.
 _EXHAUSTED_WINDOW_PERCENT = 100.0
-
-# Provider error reasons that mean the account's quota/usage window is spent (a real exhaustion
-# that waits for the provider's reset), as opposed to a short rate-limit cooldown.
-_QUOTA_ERROR_REASONS = frozenset({
-    "usage_limit_reached", "usage_limit", "insufficient_quota", "quota_exceeded", "quota_exhausted",
-    "rate_limit_exceeded_quota", "billing_hard_limit_reached",
-})
-
-
-def _cooldown_cause(entry) -> tuple[str, str]:
-    """``(limit_kind, reason)`` for a live credential-wide cooldown, from persisted classified
-    fields only (status code, classifier verdict, provider reason code) — never the raw message.
-
-    ``quota``: the provider says the account is out (402, billing verdict, a usage/quota reason
-    code such as Codex ``usage_limit_reached``) — it waits for the provider's reset. ``cooldown``:
-    a temporary bench (rate limit, transient auth) that ends on its own."""
-    code = entry.last_error_code
-    failure_reason = str(getattr(entry, "failure_reason", "") or "").strip().lower()
-    error_reason = str(entry.last_error_reason or "").strip().lower()
-    if code == 402 or failure_reason == "billing":
-        return "quota", "billing"
-    if error_reason in _QUOTA_ERROR_REASONS:
-        return "quota", "usage_limit"
-    if code == 401 or failure_reason in {"auth", "auth_permanent"}:
-        return "cooldown", "auth"
-    if code == 429 or failure_reason in {"rate_limit", "billing_unverified"}:
-        return "cooldown", "rate_limit"
-    return "cooldown", "cooldown"
-
-
-def _live_model_cooldowns(entry, now: float) -> list[dict]:
-    """Live per-model rate-limit cooldowns of *entry* (the credential stays usable for other
-    models). Entitlement benches (a plan lacking the model, a year long) are not windows and are
-    left out, matching ``CredentialPoolModelCooldownMixin.limit_state``."""
-    from agent.credential_pool_model_cooldowns import MODEL_ENTITLEMENT_BENCH_SECONDS
-
-    rows = []
-    for model, until in sorted((entry.model_cooldowns or {}).items()):
-        if not isinstance(until, (int, float)) or until <= now:
-            continue
-        if until - now >= MODEL_ENTITLEMENT_BENCH_SECONDS / 2:
-            continue
-        rows.append({"model": str(model), "until": _iso_from_epoch(until)})
-    return rows
 
 
 def _iso_from_epoch(epoch: float) -> str:
@@ -638,15 +399,10 @@ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
         quota_exhausted = bool(windows) and any(
             w.get("scope") == "account" and w.get("used_percent") is not None
             and float(w["used_percent"]) >= _EXHAUSTED_WINDOW_PERCENT for w in windows)
-        limit_kind = reason = None
         if is_dead:
             state = "unavailable"
-            reason = "auth"
         elif live_cooldown is not None or quota_exhausted:
             state = "limited"
-            # Exhausted quota windows are the account's real state; a live cooldown says why the
-            # pool benched it. Quota (red) outranks a temporary cooldown (amber); both block.
-            limit_kind, reason = ("quota", "quota_window") if quota_exhausted else _cooldown_cause(entry)
         elif snapshot is None or stale or not windows:
             # No numeric live windows (failed/empty fetch, stale snapshot, non-supporting
             # provider): unknown — including a "ready-looking" account with nothing to show.
@@ -656,25 +412,13 @@ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
         account_row = {
             "id": identity_id, "label": str(entry.label or ""), "windows": windows,
             "state": state, "resets_at": account_resets_at(snapshot, live_cooldown),
-            # Additive, sanitized cause fields: classified codes and timestamps only.
-            "limit_kind": limit_kind, "reason": reason,
-            "cooldown_until": _iso_from_epoch(live_cooldown) if live_cooldown is not None else None,
-            "model_cooldowns": [] if is_dead else _live_model_cooldowns(entry, now),
         }
         if dedupe_key in seen:
-            # Same account under a second credential: never duplicate the account. Both rows share
-            # the account's usage windows, so a 'ready' row means the live windows have quota left
-            # and this credential is usable: the pool can serve the account, and a sibling's
-            # leftover bench (e.g. an old usage_limit_reached) must not paint it red. Otherwise
-            # keep the row that says more (ready > limited > unknown > unavailable; a quota limit
-            # outranks a cooldown). [daveey]
+            # Same account under a second credential: keep the row that says more (state rank
+            # limited > ready > unknown > unavailable), but never duplicate the account.
             existing = seen[dedupe_key]
-            rank = {"ready": 3, "limited": 2, "unknown": 1, "unavailable": 0}
-
-            def _rank(row: dict) -> tuple[int, int]:
-                return rank.get(row["state"], 0), 1 if row.get("limit_kind") == "quota" else 0
-
-            if _rank(account_row) > _rank(existing):
+            rank = {"limited": 3, "ready": 2, "unknown": 1, "unavailable": 0}
+            if rank.get(account_row["state"], 0) > rank.get(existing["state"], 0):
                 accounts[accounts.index(existing)] = account_row
                 seen[dedupe_key] = account_row
             continue
@@ -780,13 +524,6 @@ def _reasoning_catalog_reader(slug: str):
 
 
 def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None) -> None:
-    from agent.codex_service_tiers import account_token_scope
-
-    with account_token_scope():  # one stored-login read per pass, not one per Codex model
-        _apply_capabilities_rows(rows, metadata_config=metadata_config)
-
-
-def _apply_capabilities_rows(rows: list[dict], *, metadata_config: dict | None = None) -> None:
     """Attach ``{model: {fast, reasoning, ...}}`` per row. ``reasoning`` defaults True when the catalog is
     silent (the dial is a no-op on models that ignore it; hiding it from a capable model is worse). A
     serving aggregator's detail overrides models.dev (adds ``can_disable_reasoning``). ``supported_efforts``
@@ -1108,44 +845,6 @@ def _apply_picker_hints(rows: list[dict]) -> None:
                           else f"run `hermes model` to configure ({auth_type})")
 
 
-SUBSCRIPTION_PROVIDERS = frozenset({"openai-codex"})
-METERED_OPENAI_PROVIDERS = frozenset({"openai", "openai-api"})
-
-
-def _prefer_subscription_rows(rows: list[dict]) -> list[dict]:
-    """Label billing and put the ChatGPT/Codex subscription ahead of the metered OpenAI API.
-
-    A model both can run (gpt-6-astra) must default to the subscription: the metered row stays
-    selectable but is marked ``billing="metered"`` and lists ``subscription_overlap_models`` (the
-    ids the subscription also serves) so a client can show "billed per token" next to them and never
-    pick it by accident. Rows are only labelled/reordered, never dropped."""
-    sub_rows = [r for r in rows if _slug(r) in SUBSCRIPTION_PROVIDERS]
-    for r in rows:
-        if _slug(r) in METERED_OPENAI_PROVIDERS:
-            r["name"] = "OpenAI API (billed per token)"
-    if not sub_rows:
-        return rows
-    for r in sub_rows:
-        r["name"] = "ChatGPT subscription (Codex)"
-        r["billing"] = "subscription"
-    sub_models = {str(m).lower() for r in sub_rows for m in (r.get("models") or [])}
-    for r in rows:
-        if _slug(r) in METERED_OPENAI_PROVIDERS:
-            r["billing"] = "metered"
-            r["subscription_overlap_models"] = [m for m in (r.get("models") or []) if str(m).lower() in sub_models]
-    metered_idx = [i for i, r in enumerate(rows) if _slug(r) in METERED_OPENAI_PROVIDERS]
-    if not metered_idx:
-        return rows
-    first_metered = min(metered_idx)
-    codex_idx = [i for i, r in enumerate(rows) if _slug(r) in SUBSCRIPTION_PROVIDERS]
-    if all(i < first_metered for i in codex_idx):
-        return rows
-    moved = [rows[i] for i in codex_idx]
-    rest = [r for i, r in enumerate(rows) if i not in set(codex_idx)]
-    insert_at = min(i for i, r in enumerate(rest) if _slug(r) in METERED_OPENAI_PROVIDERS)
-    return rest[:insert_at] + moved + rest[insert_at:]
-
-
 def _reorder_canonical(rows: list[dict]) -> list[dict]:
     """Canonical slugs in ``CANONICAL_PROVIDERS`` order, truly-custom rows last. Keys on slug membership,
     NOT ``is_user_defined`` — ``providers:`` config rows carry that flag even for canonical slugs."""
@@ -1290,13 +989,65 @@ def _apply_pricing(rows: list[dict], *, force_fresh_nous_tier: bool = False, cac
                 row["free_tier"] = False
                 row["unavailable_models"] = []
             if plan_usage is not None:
-                from hermes_cli.model_picker_usage import usage_levels
-                # The gateway's per-plan word per model (free / low / medium / top_tier).
-                row["usage_levels"] = usage_levels(list(models), raw_pricing)
-                # Top-tier marks from the gateway (it decides, not the client).
+                from hermes_cli.model_picker_usage import usage_basis, usage_free_models, usage_multiplier
+                # Window plans: the gateway's cost multiplier per priced model (as sent, already rounded) and
+                # the base model they are against, with its name; the client never derives either from prices.
+                row["usage_multipliers"] = {m: v for m in models if (v := usage_multiplier(raw_pricing.get(m))) is not None}
+                basis = usage_basis() if row["usage_multipliers"] else None
+                row["usage_basis"] = basis["model_id"] if basis else None
+                row["usage_basis_name"] = basis["name"] if basis else None
+                # Rows that draw nothing from the window (never dimmed; "Free" unless subscription-billed).
+                row["usage_free_models"] = usage_free_models(list(models), raw_pricing)
                 row["plan_usage"] = plan_usage.with_pricing({m: raw_pricing.get(m) for m in models}).to_payload()
-                # Window plans: the picker shows the usage word, not per-token prices.
+                # Window plans: the picker shows the multiplier, not per-token prices.
                 row.pop("pricing", None)
+
+
+def inject_local_runtime_row(rows: list[dict], ctx: ConfigContext) -> tuple[list[dict], dict | None]:
+    """Add the managed local runtime's ``llamacpp`` row to authenticated-provider ``rows`` — every
+    picker (desktop/CLI payload and the chat-platform ``/model`` picker) goes through here.
+    ``list_authenticated_providers`` can't know about staged GGUFs (no credential — reachability is
+    the credential). Returns ``(rows, local_row)``; ``local_row`` is ``None`` when nothing is staged."""
+    if _local_runtime_excluded(ctx):
+        return rows, None  # ``model_catalog.excluded_providers`` hides it like any provider row
+    local_row = _local_runtime_row(ctx)
+    if local_row is None:
+        return rows, None
+    rows = _without_slug(rows, "llamacpp") + [local_row]
+    # A live session on the managed server reports provider "custom" (raw base_url label), which
+    # would materialize a duplicate "Custom endpoint" row with the same staged models stealing the
+    # checkmark. The Local row owns the managed server's identity — drop such custom rows, but only
+    # one pointing AT the managed server: a saved endpoint elsewhere that shares model names is a
+    # different provider the user must still be able to switch back to.
+    managed_url = _managed_runtime_url() if local_row.get("is_current") else ""
+    if managed_url:
+        staged = set(local_row["models"])
+
+        def _is_managed_custom(row: dict) -> bool:
+            models = {str(m) for m in (row.get("models") or [])}
+            return (_slug(row) == "custom" and bool(models) and models <= staged
+                    and str(row.get("api_url") or "").strip().rstrip("/") == managed_url)
+
+        rows = [r for r in rows if not _is_managed_custom(r)]
+    return rows, local_row
+
+
+def _local_runtime_excluded(ctx: ConfigContext) -> bool:
+    from hermes_cli.providers import LLAMACPP_ALIASES
+
+    excluded = {str(p).strip().lower() for p in (ctx.excluded_providers or []) if p}
+    return bool(excluded & set(LLAMACPP_ALIASES))
+
+
+def _managed_runtime_url() -> str:
+    """The running managed server's base URL (normalized), ``""`` when none is recorded."""
+    try:
+        from hermes_cli.local_runtime.endpoint import _state_endpoint
+
+        managed = _state_endpoint()
+    except Exception:  # health: allow BLE001 -- a torn/legacy runtime state file must degrade to "no managed server" (as _local_runtime_row does), never break the picker
+        return ""
+    return str((managed or {}).get("base_url") or "").strip().rstrip("/")
 
 
 def _local_runtime_row(ctx: ConfigContext) -> dict | None:

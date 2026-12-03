@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -112,8 +111,6 @@ class ParityHome:
             # (hermes_state_guard) would refuse it. This is the guard's documented
             # child-process escape hatch; the path is tmp_path by construction.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
-            # Fresh fixture homes must not start detached plugin downloads.
-            "HERMES_DISABLE_LAZY_INSTALLS": "1",
         })
         env.update(extra or {})
         return env
@@ -149,7 +146,7 @@ def build_parity_home(root: Path, base_url: str, *, grandchild: bool = True,
     cfg = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
     cfg["agent"]["disabled_toolsets"] = [DISABLED_TOOLSET]
     cfg["hooks"] = {"pre_llm_call": [{
-        "command": f"{shlex.quote(sys.executable)} {shlex.quote(str(hermes_home / 'agent-hooks' / 'shell_hook.py'))}",
+        "command": f"{sys.executable} {hermes_home / 'agent-hooks' / 'shell_hook.py'}",
         "timeout": 30,
     }]}
     cfg["hooks_auto_accept"] = True
@@ -329,7 +326,7 @@ def collect_observation(entrypoint: str, ph: ParityHome, srv: FakeLLMServer,
 
 
 def disabled_tool_names() -> set[str]:
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     return set(resolve_toolset(DISABLED_TOOLSET))
 
@@ -341,7 +338,7 @@ _FEATURE_TOOLS = ("terminal", "read_file", "write_file", "patch", "search_files"
 
 def required_tool_names(toolset: str) -> set[str]:
     """The core feature tools the surface's documented toolset promises, plus the MCP tool."""
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     promised = set(resolve_toolset(toolset))
     return {t for t in _FEATURE_TOOLS if t in promised} | {MCP_TOOL_NAME}

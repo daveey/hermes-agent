@@ -8,6 +8,7 @@ OpenRouter/bare-custom, Bedrock and external-process builders in
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from contextlib import contextmanager
@@ -19,23 +20,24 @@ logger = logging.getLogger(__name__)
 
 from hermes_cli import auth as auth_mod
 from agent.credential_pool import (  # custom_provider_pool_key_candidates is read via origin by runtime_provider_custom
-    CredentialPool, PooledCredential, credential_pool_matches_provider, custom_provider_pool_key_candidates,
-    load_pool,
+    AUTH_TYPE_OAUTH, CredentialPool, PooledCredential, _is_manual_source, credential_pool_matches_provider,
+    custom_provider_pool_key_candidates, load_pool,
 )
 from agent.secret_scope import get_secret_str
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
-    ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, AuthError, DEFAULT_CODEX_BASE_URL, DEFAULT_QWEN_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL,
+    ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, AuthError, DEFAULT_CODEX_BASE_URL, MODEL_RATE_LIMITED_CODE, DEFAULT_QWEN_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL,
     PROVIDER_REGISTRY, _agent_key_is_usable, _nous_inference_env_override, _qwen_base_url, format_auth_error, resolve_provider,
     resolve_nous_runtime_credentials, resolve_codex_runtime_credentials, resolve_xai_oauth_runtime_credentials,
     resolve_qwen_runtime_credentials, resolve_api_key_provider_credentials,
     resolve_external_process_provider_credentials,
     has_usable_secret, is_actual_local_base_url, looks_like_openrouter_key, normalize_actual_base_url,
 )
+from hermes_cli.auth_declared_providers import provider_env_base_url
 from hermes_cli import config as _config_mod
 from hermes_cli import models as _models  # attribute access keeps ``hermes_cli.models.<name>`` patches effective
 from hermes_constants import OPENROUTER_BASE_URL
 from hermes_cli.providers import determine_api_mode, get_provider, is_actual_route, is_official_openai_host, nous_api_mode
-from utils import base_url_host_matches, base_url_hostname, base_url_path, env_int
+from utils import base_url_host_matches, base_url_hostname, base_url_path, env_int, same_base_url_origin
 
 
 # A frozen session route's config (``frozen_runtime_config``); None = the live profile config.
@@ -378,6 +380,18 @@ def _config_base_url_for_provider(model_cfg: dict[str, Any], provider: str) -> s
     return str(model_cfg.get("base_url") or "").strip().rstrip("/") if _same_registered_provider(provider, configured_provider) else ""
 
 
+def pool_row_route_override(provider: str, row_url: Any) -> str:
+    """The endpoint a ``provider`` pool row is called at when the profile overrides its canonical URL, else "".
+    openai-codex: ``HERMES_CODEX_BASE_URL``. openrouter: while the row keeps the canonical URL, an https
+    ``model.base_url`` on OpenRouter's own domain (eu.openrouter.ai): the pool authenticates, config routes (#91591)."""
+    if provider == "openai-codex":
+        return get_secret_str("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+    if str(row_url or "").rstrip("/") not in ("", OPENROUTER_BASE_URL.rstrip("/")):
+        return ""
+    cfg_url = _config_base_url_for_provider(_get_model_config(), "openrouter")
+    return cfg_url if base_url_host_matches(cfg_url, "openrouter.ai") and cfg_url.lower().startswith("https://") else ""
+
+
 def is_foreign_provider_endpoint(provider: Optional[str], base_url: Optional[str]) -> bool:
     """True when ``base_url`` is another built-in provider's canonical endpoint, not ``provider``'s.
 
@@ -413,14 +427,33 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     from agent.anthropic_credentials import resolve_anthropic_token
     token = resolve_anthropic_token(model=model)
     if not token:
-        # A key the pool benched for *this* model is not a missing credential; telling the
-        # user to re-authenticate would send them chasing a cooldown that lifts on its own.
-        if model and resolve_anthropic_token():
-            raise AuthError(f"Anthropic credentials are rate-limited for {model}; "
-                            "other Claude models remain available (see `hermes auth list`).")
-        from hermes_cli.runtime_provider_anthropic_diagnostics import unavailable_pool_message
-        raise AuthError(unavailable_pool_message(_NO_ANTHROPIC_CREDENTIALS_MSG))
+        # A benched key is not a missing credential; telling the user to re-authenticate
+        # would send them chasing a cooldown that lifts on its own.
+        from agent.auxiliary_unavailable import pool_cooldown_message
+        if cooldown := pool_cooldown_message("anthropic", rate_limited_only=True):
+            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+        if model and (unscoped := resolve_anthropic_token()):
+            raise AuthError(_anthropic_model_refusal(unscoped, model), provider="anthropic",
+                            code=MODEL_RATE_LIMITED_CODE)
+        raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG)
     return token
+
+
+def _anthropic_model_refusal(token: str, model: str) -> str:
+    from agent.auxiliary_unavailable import format_local_reset
+    from agent.credential_pool import load_pool
+
+    reset = None
+    try:
+        reset = load_pool("anthropic").token_account_reset(token)
+    except Exception:
+        logger.debug("Failed to read the Anthropic cooldown for %s", model, exc_info=True)
+    if reset is not None:
+        return (f"The Anthropic credential in use is rate-limited for every Claude model (a credential-wide "
+                f"429) until {format_local_reset(reset)}. Wait for the reset, use a different Anthropic "
+                "key or login, or switch provider with `hermes model`.")
+    return (f"Anthropic credentials are rate-limited for {model}; "
+            "other Claude models remain available (see `hermes auth list`).")
 
 
 def _host_derived_api_key(base_url: str) -> str:
@@ -488,7 +521,8 @@ def _finalize_base_url(provider: str, api_mode: str, base_url: str) -> str:
     if _models.opencode_provider_family(provider) is not None:
         base_url = _models.normalize_opencode_base_url(provider, api_mode, base_url)
     if provider == "lmstudio":
-        base_url = auth_mod._normalize_lmstudio_runtime_base_url(base_url)
+        from hermes_cli.auth_declared_providers import resolve_provider_base_url
+        base_url = resolve_provider_base_url("lmstudio", "", base_url, base_url, bundled_only=True)
     if provider == "actual":
         base_url = normalize_actual_base_url(base_url)
     return base_url
@@ -692,30 +726,114 @@ def _refresh_nous_pool_entry(pool: CredentialPool, entry: Any, pool_api_key: str
     return entry, pool_api_key
 
 
+@dataclass
+class PoolKey:
+    """One credential a pool chose for a request: the pool, the entry and the key that goes out."""
+    pool: CredentialPool
+    entry: PooledCredential
+    api_key: str
+
+
+def choose_pool_key(pool: Optional[CredentialPool], provider: str, *, model: Optional[str] = None,
+                    endpoint_url: Optional[str] = None, as_called: Any = None,
+                    mode: str = "select") -> Optional[PoolKey]:
+    """The key ``pool`` serves for ``provider``, taken the way a direct pick of the provider takes it:
+    the pool's choice among the entries for ``endpoint_url`` (compared through ``as_called``, see
+    ``credential_pool_selection.AsCalled``), the provider profile's preparation of its secret, and a
+    usable-secret check. ``mode``: ``select`` counts and rotates as the pick is made; ``choose`` makes
+    the same pick without touching the pool (the caller ``pool.commit``s it once the key is sent);
+    ``peek`` reads the entry the pool is already on. None when no entry qualifies."""
+    if pool is None or not pool.has_credentials():
+        return None
+    model = model or None
+    where = {"endpoint_url": endpoint_url} if endpoint_url else {}  # a direct pick calls the pool exactly as before
+    if mode == "select":
+        entry = pool.select(model=model, **where)
+    elif mode == "choose":
+        entry = pool.choose(model=model, as_called=as_called, **where)
+    else:
+        entry = pool.peek(model=model, **where)
+    if entry is None:
+        return None
+    api_key = _pool_entry_api_key(entry)
+    if provider == "nous":
+        if mode == "select":  # a refresh writes the pool; the read-only modes leave it alone
+            entry, api_key = _refresh_nous_pool_entry(pool, entry, api_key)
+    else:
+        from providers import get_provider_profile
+        if (profile := get_provider_profile(provider)) is not None:
+            api_key = profile.prepare_pool_entry(entry, api_key)
+    return PoolKey(pool, entry, api_key) if has_usable_secret(api_key) else None
+
+
+class PoolChoice:
+    """``resolve_provider_client``'s opt-in for a registry API-key provider: its key comes from its
+    credential pool the way a direct pick takes it, instead of ``.env`` first. ``choose`` runs inside
+    the resolver, once the endpoint is known, and leaves the pool untouched; the caller ``commit``s
+    once the route is in use, so a route it then refuses moves nothing. ``commit=False`` callers
+    (a readiness probe) never commit."""
+
+    def __init__(self, model: Optional[str] = None):
+        self.model, self.picked, self._endpoint_url = model or None, None, None
+
+    @property
+    def pool(self) -> Optional[CredentialPool]:
+        return self.picked.pool if self.picked is not None else None
+
+    def choose(self, pool_name: str, provider: str, model: Optional[str], endpoint_url: str) -> Optional[PoolKey]:
+        """The pool entry for ``endpoint_url`` a direct pick would send. ``pool_name`` is the provider as
+        the caller named it (an alias keeps its own pool, which recovery after a 429 matches against)."""
+        from agent.auxiliary_client import _normalize_resolved_model, _to_openai_base_url
+        from providers import get_provider_profile
+        profile = get_provider_profile(provider)
+        resolver_key_providers = frozenset({"kimi-coding", "kimi-coding-cn", "zai", "lmstudio", "actual"})
+        if (provider in resolver_key_providers
+                or (profile is not None and profile.resolve_api_key_secret() is not None)):
+            return None
+        try:
+            pool = load_pool(pool_name)
+        except Exception as exc:  # health: allow BLE001 -- an unreadable pool leaves the resolver's own key
+            logger.warning("Could not load the %s credential pool: %s", pool_name, exc)
+            return None
+        self.model = _normalize_resolved_model(model or self.model, provider)  # the model recovery benches under
+        self.picked = choose_pool_key(pool, provider, model=self.model, endpoint_url=endpoint_url,
+                                      as_called=_to_openai_base_url, mode="choose")
+        self._endpoint_url = endpoint_url
+        return self.picked
+
+    def commit(self) -> None:
+        """Record the chosen entry as used (request count, round-robin order), as a direct pick does."""
+        if self.picked is None:
+            return
+        from agent.auxiliary_client import _to_openai_base_url
+        if self.picked.pool.commit(self.picked.entry.id, model=self.model, endpoint_url=self._endpoint_url,
+                                   as_called=_to_openai_base_url) is None:
+            logger.info("Credential pool entry %s left the pool before its first request", self.picked.entry.id)
+
+
 def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[str, Any], explicit_api_key, explicit_base_url,
                        target_model) -> Optional[dict[str, Any]]:
     """Runtime from the provider's credential pool, or None to continue down the ladder."""
+    if _is_external_process_provider(provider):
+        return None  # its own rung reads the pool and keeps the launch command (background review reads rt["command"])
+    # A Foundry endpoint rejects Claude Code OAuth tokens, and pairing an OAuth row with a
+    # config-stored Foundry model.base_url presents the subscription token to a non-Anthropic host:
+    # select from (and attach, for 429/401 recovery) only the rows bound to that Foundry origin;
+    # with none, the env rung's Azure key answers (#154242).
+    cfg_url = _anthropic_cfg_base_url(model_cfg) if provider == "anthropic" else ""
     should_use_pool = provider != "openrouter" or _openrouter_should_use_pool(requested_provider, model_cfg, explicit_api_key,
                                                                              explicit_base_url)
     try:
         pool = load_pool(provider) if should_use_pool else None
     except Exception:
         pool = None
-    if not (pool and pool.has_credentials()):
+    if base_url_host_matches(cfg_url, "azure.com"):
+        pool = anthropic_foundry_pool(pool, cfg_url)
+    picked = choose_pool_key(pool, provider, model=target_model)
+    if picked is None:
         return None
-    entry = pool.select(model=_effective_model(model_cfg, target_model) or None)
-    if entry is None:
-        return None
-    pool_api_key = _pool_entry_api_key(entry)
-    if provider == "nous":
-        entry, pool_api_key = _refresh_nous_pool_entry(pool, entry, pool_api_key)
-    else:
-        from providers import get_provider_profile
-        if (profile := get_provider_profile(provider)) is not None:
-            pool_api_key = profile.prepare_pool_entry(entry, pool_api_key)
-    if not has_usable_secret(pool_api_key):
-        return None
-    if pool_api_key and credential_pool_matches_provider(pool, provider, base_url=_pool_entry_base_url(entry)):
+    pool, entry = picked.pool, picked.entry
+    if credential_pool_matches_provider(pool, provider, base_url=_pool_entry_base_url(entry)):
         return _resolve_runtime_from_pool_entry(provider=provider, entry=entry, requested_provider=requested_provider,
                                                 model_cfg=model_cfg, pool=pool, target_model=target_model)
     return None
@@ -726,6 +844,9 @@ def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[s
 
 def _explicit_anthropic(requested_provider, model_cfg, api_key, base_url, target_model):
     base_url = base_url or _anthropic_cfg_base_url(model_cfg) or _ANTHROPIC_DEFAULT_BASE_URL
+    if base_url_host_matches(base_url, "azure.com"):  # every alias (claude, claude-code) lands here: never OAuth on Foundry
+        if not (api_key := api_key or anthropic_foundry_key(model_cfg, base_url, target_model)):
+            raise AuthError(_NO_AZURE_KEY)
     api_key = api_key or _anthropic_token_or_raise(model=target_model)
     return _runtime("anthropic", "anthropic_messages", base_url, api_key, source="explicit", requested_provider=requested_provider)
 
@@ -785,8 +906,7 @@ def _explicit_api_key_provider(provider, pconfig, requested_provider, model_cfg,
         elif provider in {"kimi-coding", "kimi-coding-cn"}:
             base_url = resolve_api_key_provider_credentials(provider).get("base_url", "").rstrip("/")
         else:
-            env_url = get_secret_str(pconfig.base_url_env_var, "").strip().rstrip("/") if pconfig.base_url_env_var else ""
-            base_url = env_url or pconfig.inference_base_url
+            base_url = provider_env_base_url(pconfig).rstrip("/") or pconfig.inference_base_url
     base_url = _actual_url(provider, base_url)
     if not api_key:
         creds = resolve_api_key_provider_credentials(provider)
@@ -859,10 +979,6 @@ def _resolve_oauth_runtime(provider, requested_provider, model_cfg, target_model
     stale/revoked/benched (``_ladder_rungs`` decides whether an "auto" request falls through)."""
     spec = _OAUTH_RUNTIME_PROVIDERS[provider]
     creds = spec.resolve()
-    from agent.credential_pool_disabled import token_disabled
-    if token_disabled(provider, creds.get("api_key")):  # the singleton is the disabled pool row's account
-        raise AuthError(f"The {provider} account is disabled (hermes auth enable)", provider=provider,
-                        code="credentials_disabled")
     api_mode = spec.api_mode(_effective_model(model_cfg, target_model)) if callable(spec.api_mode) else spec.api_mode
     return _runtime(provider, api_mode, (creds.get("base_url") or "").rstrip("/") or spec.default_base_url,
                     creds.get("api_key", ""), source=creds.get("source", spec.default_source),
@@ -892,6 +1008,86 @@ def _azure_anthropic_env_key(model_cfg: dict[str, Any]) -> str:
             or get_secret_str("ANTHROPIC_API_KEY", "").strip())
 
 
+_NO_AZURE_KEY = ("No Azure Anthropic API key found. Set AZURE_ANTHROPIC_KEY or ANTHROPIC_API_KEY, or point "
+                 "key_env/api_key_env in your config.yaml model section at a custom env var.")
+
+
+def anthropic_foundry_entry_ok(entry: Any, base_url: str) -> bool:
+    """Whether an anthropic pool row may be sent to the Azure Foundry ``base_url``: a key the user
+    added (`hermes auth add anthropic --api-key`) and recorded for that origin. An unrecorded row's
+    address is api.anthropic.com (``recorded_address``, #130410). Never an OAuth row, which Foundry
+    rejects, nor a seeded env row (ANTHROPIC_API_KEY would outrank the Foundry key_env/api_key)."""
+    from agent.anthropic_credentials import _is_oauth_token
+    from agent.custom_entry_pool import recorded_address
+    return (_is_manual_source(str(getattr(entry, "source", "") or "")) and getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH
+            and not _is_oauth_token(str(_pool_entry_api_key(entry) or ""))
+            and same_base_url_origin(recorded_address(entry, "anthropic"), str(base_url or "")))
+
+
+def anthropic_foundry_pool(pool: Optional[CredentialPool], base_url: str) -> Optional[CredentialPool]:
+    """The rows of the ``anthropic`` pool that may serve the Foundry ``base_url``
+    (``anthropic_foundry_entry_ok``): the pool itself when all qualify, else a view sharing its rows
+    and token baselines (persisting it merges into the stored pool), None when none does. Selection
+    and recovery both read it, so a rotation never reaches a row meant for another host (#154242)."""
+    if pool is None:
+        return None
+    rows = pool.entries()
+    kept = [row for row in rows if anthropic_foundry_entry_ok(row, base_url)]
+    if len(kept) == len(rows):
+        return pool
+    if not kept:
+        return None
+    view = CredentialPool(pool.provider, kept)
+    view._persisted_token_pairs = pool._persisted_token_pairs
+    return view
+
+
+def anthropic_foundry_key(model_cfg: Any, base_url: str, model: Optional[str] = None) -> str:
+    """Key for a native-anthropic client at an Azure Foundry ``base_url``; never an OAuth token (#154242):
+    a pool row bound to that origin, else the ``model`` section's key/key_env when ``model`` configures
+    anthropic at this very URL (another provider's inline key, or one meant for another resource,
+    stays put), else the fixed Azure env names."""
+    try:
+        picked = choose_pool_key(anthropic_foundry_pool(load_pool("anthropic"), base_url), "anthropic", model=model)
+    except Exception as exc:  # health: allow BLE001 -- an unreadable pool leaves the env/config key
+        logger.debug("Could not read the anthropic pool for a Foundry key: %s", exc)
+        picked = None
+    if picked is not None and (key := str(picked.api_key or "").strip()):
+        return key
+    cfg = model_cfg if isinstance(model_cfg, dict) else {}
+    if not (_cfg_provider(cfg) == "anthropic" and _anthropic_cfg_base_url(cfg) == (base_url or "").strip().rstrip("/")):
+        return _azure_anthropic_env_key({})
+    return _azure_anthropic_env_key(cfg)
+
+
+def anthropic_discovery_token(api_key: Optional[str], base_url: Optional[str]) -> Optional[str]:
+    """Key for an Anthropic ``/v1/models`` read: the caller's, else at an Azure Foundry host the
+    Foundry key (None when there is none: send nothing, #154242), else ``resolve_anthropic_token()``."""
+    if (key := str(api_key or "").strip()) or not base_url_host_matches(str(base_url or ""), "azure.com"):
+        from agent.anthropic_credentials import resolve_anthropic_token
+        return key or resolve_anthropic_token() or ""
+    return anthropic_foundry_key(_get_model_config(), str(base_url)) or None
+
+
+def anthropic_catalog_route(model_cfg: dict[str, Any]) -> dict[str, Optional[str]]:
+    """``base_url``/``api_key`` kwargs the Anthropic picker discovers with: ``model.*`` only when the
+    configured provider is anthropic, so another provider's endpoint never reaches the probe."""
+    if _models.normalize_provider(str(model_cfg.get("provider", "") or "")) != "anthropic":
+        return {"base_url": None, "api_key": None}
+    return {key: str(model_cfg.get(key, "") or "").strip() or None for key in ("base_url", "api_key")}
+
+
+def anthropic_catalog_headers_identity(model_cfg: dict[str, Any]) -> str:
+    """Catalog-cache identity part: every endpoint discovery may probe (the configured one, and the
+    read-only pool key's own endpoint it falls back to) with the route ``extra_headers`` sent there
+    (``anthropic-workspace-id`` picks the workspace). Read-only: deciding which endpoint wins would
+    resolve OAuth tokens, which may refresh. The caller hashes it; never log it."""
+    pool_key, pool_base = _models._resolve_anthropic_pool_catalog_credentials()
+    endpoints = [anthropic_catalog_route(model_cfg)["base_url"]] + ([pool_base] if pool_key else [])
+    routes = [(url, _config_mod.get_custom_provider_extra_headers(url or _ANTHROPIC_DEFAULT_BASE_URL)) for url in endpoints]
+    return "anthropic_catalog_routes=" + json.dumps([pool_key, routes], sort_keys=True)
+
+
 def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], target_model: str | None = None) -> dict[str, Any]:
     """Native Anthropic (Messages API) from env/auth store; ``model.base_url`` honoured only when
     the configured provider is anthropic (else a Codex endpoint would leak into Anthropic requests)."""
@@ -905,8 +1101,7 @@ def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], t
     if base_url_host_matches(base_url, "azure.com"):
         token = _azure_anthropic_env_key(model_cfg)
         if not token:
-            raise AuthError("No Azure Anthropic API key found. Set AZURE_ANTHROPIC_KEY or ANTHROPIC_API_KEY, or point "
-                            "key_env/api_key_env in your config.yaml model section at a custom env var.")
+            raise AuthError(_NO_AZURE_KEY)
     else:
         token = _anthropic_token_or_raise(model=target_model)
     return _runtime("anthropic", "anthropic_messages", base_url, token, source="env", requested_provider=requested_provider)
@@ -1017,8 +1212,10 @@ def _resolve_requested_shortcuts(requested_provider, explicit_api_key, explicit_
     # bypass _resolve_named_custom_runtime (which would yield custom/chat_completions/no key).
     eff_base = (explicit_base_url or "").strip()
     if requested_provider == "anthropic" and base_url_host_matches(eff_base, "azure.com"):
-        return _runtime("anthropic", "anthropic_messages", eff_base.rstrip("/"),
-                        (explicit_api_key or "").strip() or _azure_anthropic_env_key({}), source="azure-explicit",
+        # No key is an error, not "": callers fill an empty native-anthropic key with the OAuth token.
+        if not (key := (explicit_api_key or "").strip() or _azure_anthropic_env_key({})):
+            raise AuthError(_NO_AZURE_KEY)
+        return _runtime("anthropic", "anthropic_messages", eff_base.rstrip("/"), key, source="azure-explicit",
                         requested_provider=requested_provider)
     # Azure Foundry resolves before the custom-runtime / pool / generic paths so its config is
     # always picked up from model.base_url + model.api_mode, with or without explicit_* args.
@@ -1068,18 +1265,8 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
-def _bypass_class_router_for_pool_llm(managed: Optional[dict[str, Any]], requested: Optional[str]) -> bool:
-    if managed is not None:
-        return False
-    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
-    return resolve_requested_provider(requested) in POOL_LLM_PROVIDERS
-
-
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
-                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None,
-                             routing_session_id=None, routing_parent_session_id=None,
-                             routing_requirements=None, routing_config=None, routing_excluded=(),
-                             routing_replace: bool | str = False) -> dict[str, Any]:
+                             explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
     rung returns or raises, else falls to the next):
       1. disabled-provider guard (``providers.<name>.enabled: false``)
@@ -1096,31 +1283,6 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
-    from agent.model_routing import ModelRoutingError, is_class_selector
-    from agent.model_routing_managed import managed_config, overrides_endpoint, resolve_managed_runtime
-    managed = managed_config(routing_config)
-    if managed is not None and not target_model:
-        model_config = managed.get("model", {})
-        target_model = model_config.get("default") if isinstance(model_config, dict) else model_config
-        if not requested and isinstance(model_config, dict):
-            requested = model_config.get("provider")
-    if managed is not None and not is_class_selector(target_model):
-        if explicit_api_key or overrides_endpoint(requested, explicit_base_url, managed):
-            raise ModelRoutingError("Managed subscription pins cannot override credentials or endpoint")
-        return resolve_managed_runtime(target_model, requested, config=managed,
-                                       session_id=routing_session_id, requirements=routing_requirements,
-                                       replace=routing_replace)
-    if is_class_selector(target_model) and not _bypass_class_router_for_pool_llm(managed, requested):
-        from agent.model_routing_runtime import resolve_class_runtime
-        if explicit_api_key or explicit_base_url:
-            raise ModelRoutingError("Class selectors cannot use explicit credentials or endpoint overrides")
-        try:
-            return resolve_class_runtime(target_model, requested or "auto", config=routing_config,
-                                         session_id=routing_session_id, parent_session_id=routing_parent_session_id,
-                                         requirements=routing_requirements, excluded=routing_excluded,
-                                         replace=routing_replace)
-        except AuthError as exc:
-            raise ModelRoutingError("Class routing credentials unavailable; legacy fallback is prohibited") from exc
     requested_provider = resolve_requested_provider(requested)
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
@@ -1134,12 +1296,6 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
     runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)
-    # Pool exhaustion must not fall through to a free singleton for an account-gated model.
-    if runtime.get("provider") == "openai-codex":
-        from agent.codex_entitlements import codex_entry_entitled_for_model
-        if not codex_entry_entitled_for_model(runtime.get("api_key"), _effective_model(_get_model_config(), target_model)):
-            raise AuthError("No entitled Codex account is available for this model",
-                            provider="openai-codex", code="model_not_entitled")
     # model.openai_runtime is applied ONCE, after the ladder: every rung (pool, OAuth store,
     # explicit --api-key/--base-url, env key) hardcodes the wire api_mode for openai/openai-codex,
     # so applying the opt-in inside one rung left the others on codex_responses (#115169).
@@ -1232,7 +1388,6 @@ def format_runtime_provider_error(error: Exception) -> str:
 def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested: Optional[str] = None,
                                   target_model: Optional[str] = None, explicit_base_url: Optional[str] = None,
                                   explicit_api_key: Optional[str] = None,
-                                  routing_session_id=None, routing_parent_session_id=None, routing_requirements=None,
                                   ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
     """``resolve_runtime_provider`` plus resolution-time fallback: ``(runtime, fallback_entry_or_None)``.
 
@@ -1240,41 +1395,29 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
     walks ``get_fallback_chain(config)`` in order and returns the first entry that resolves — the single
     resolution-time walker shared by the gateway and oneshot. ``ValueError``/other errors are genuine
     misconfiguration (unknown ``--provider`` ...) and propagate unchanged, so a typo is never silently
-    rerouted onto a provider the operator did not ask for. When attempted fallbacks all fail,
-    ProviderFallbackError retains every cause; with no attempts the primary is re-raised. The entry's
+    rerouted onto a provider the operator did not ask for. When every entry fails, the *primary* error is
+    re-raised: a fallback entry's failure is not what the operator configured first (#81209). The entry's
     ``model`` is the model the caller must send.
     """
     from hermes_cli.auth import AuthError, primary_failure_wording
-    from agent.model_routing import is_class_selector
-    if is_class_selector(target_model):
-        return resolve_runtime_provider(requested=requested, target_model=target_model,
-                                        explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key,
-                                        routing_config=config, routing_session_id=routing_session_id,
-                                        routing_parent_session_id=routing_parent_session_id,
-                                        routing_requirements=routing_requirements), None
     try:
         return resolve_runtime_provider(requested=requested, target_model=target_model,
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
         from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
-        from hermes_cli.fallback_errors import ProviderFallbackError
-        model_config = (config or {}).get("model") or {}
-        if not isinstance(model_config, dict):
-            model_config = {}
-        failures = [(requested or model_config.get("provider") or "",
-                     target_model or model_config.get("default") or "", primary_exc)]
         for entry in get_fallback_chain(config):
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:
                 continue
             try:
-                # Inside the try: a key_env lookup that raises is this entry's failure, not the walk's.
                 runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
+            except AuthError as fb_exc:
+                logger.debug("Fallback entry %s/%s failed: %s", provider, model, fb_exc)
+                continue
             except Exception as fb_exc:
-                failures.append((provider, model, fb_exc))
-                logger.warning("Fallback entry %s/%s failed: %s: %s",
-                               provider, model, type(fb_exc).__name__, fb_exc)
+                # Not a credential problem: a mistyped provider/base_url must be visible, not silently skipped.
+                logger.warning("Fallback entry %s/%s is misconfigured and was skipped: %s", provider, model, fb_exc)
                 continue
             # Named custom entries resolve to the bare "custom" class; persist the configured identity (#98739).
             runtime["provider"] = effective_runtime_provider(entry, runtime)
@@ -1282,7 +1425,11 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
             # mislabel it as an auth failure (#32790).
             logger.warning("Primary provider %s (%s). Falling back to %s/%s",
                            primary_failure_wording(primary_exc)[0], primary_exc, provider, model)
+            # Carry the primary's failed login forward: if the backup then fails, the turn's copy must
+            # lead with the re-login, not only the backup's error.
+            from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
+            if failure := primary_auth_failure_from_exc(primary_exc, resolve_requested_provider(requested),
+                                                        runtime["provider"]):
+                runtime[RUNTIME_KEY] = failure
             return runtime, entry
-        if len(failures) > 1:
-            raise ProviderFallbackError(failures) from primary_exc
         raise primary_exc
