@@ -190,3 +190,65 @@ def test_full_unpaginated_page_refuses(adapter):
 def test_terminal_metrics_do_not_count(adapter):
     client = FakeClient([card('t_a', 'todo')], metrics={'cards_by_status': {'todo': 1, 'done': 9, 'archived': 3}})
     assert aurora.report(client, now=NOW)['aurora_nonterminal_count'] == 1
+
+
+def test_metrics_change_retries_until_whole_status_vector_converges(adapter):
+    # Same total, different status: total-only comparison must not certify it.
+    todo = {'cards_by_status': {'todo': 1}}
+    blocked = {'cards_by_status': {'blocked': 1}}
+    client = FakeClient([card('t_a', 'todo')], metrics_seq=[blocked, todo, todo, todo])
+    result = aurora.report(client, now=NOW)
+    assert result['per_status'] == {'todo': 1}
+    assert result['scanned_count'] == 1
+    assert client.calls.count('metrics') == 4
+    assert client.calls.count(('list', 'todo')) == 2
+
+
+def test_continuously_changing_metrics_refuses_instead_of_false_complete(adapter):
+    todo = {'cards_by_status': {'todo': 1}}
+    blocked = {'cards_by_status': {'blocked': 1}}
+    client = FakeClient([card('t_a', 'todo')], metrics_seq=[todo, blocked] * 3)
+    with pytest.raises(aurora.AuroraCensusError, match='did not converge after 3 attempts'):
+        aurora.report(client, now=NOW)
+    assert client.calls.count('metrics') == 6
+
+
+def test_lane_census_uses_only_matching_lane_counts_and_rows(adapter):
+    metrics = {'cards_by_status': {'todo': 900}, 'open_cards_by_lane': [
+        {'lane': 'wanted', 'status': 'todo', 'count': 1},
+        {'lane': 'other', 'status': 'todo', 'count': 899},
+        {'lane': 'other', 'status': 'paused', 'count': 'unknown'},
+    ]}
+    client = FakeClient([card('t_a', 'todo', lane='wanted'), card('t_b', 'todo', lane='other')], metrics=metrics)
+    result = aurora.report(client, lane='wanted', now=NOW)
+    assert result['board'] == 'wanted'
+    assert result['total_nonterminal'] == result['scanned_count'] == 1
+    assert [row['task_id'] for row in result['rows']] == ['t_a']
+
+
+def test_foreign_lane_row_refuses_even_when_count_matches(adapter, monkeypatch):
+    client = FakeClient([card('t_foreign', 'todo', lane='other')], metrics={
+        'open_cards_by_lane': [{'lane': 'wanted', 'status': 'todo', 'count': 1}]})
+    original = client.list_cards
+    monkeypatch.setattr(client, 'list_cards', lambda **kw: original(**{**kw, 'lane': None}))
+    with pytest.raises(aurora.AuroraCensusError, match='from lane'):
+        aurora.report(client, lane='wanted', now=NOW)
+
+
+def test_probe_only_wait_stays_unknown_and_read_only(adapter, monkeypatch):
+    from copy import deepcopy
+    import subprocess
+
+    # This is recorded text, never a command the diagnostic is allowed to run.
+    client = FakeClient([card('t_probe', 'scheduled', assignee=None,
+                              metadata={'wake_check': 'fixture-probe --ready'})])
+    before = deepcopy(client.cards)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('census executed wake_check'))
+    result = aurora.report(client, now=NOW)
+    row = result['rows'][0]
+    assert row['evidence_state'] == 'unknown'
+    assert 'scheduled_wake_missing' in row['violations']
+    assert row['summary']['owner'] == row['summary']['deadline'] == 'UNKNOWN'
+    assert result['read_only'] is True and result['admission_authority'] is False
+    assert client.cards == before
+    assert all(call == 'metrics' or call[0] == 'list' for call in client.calls)
