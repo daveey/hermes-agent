@@ -137,10 +137,24 @@ def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attemp
     _update(home, session_key, lambda entries: {**_prune(entries, now), session_key: entry}, "record")
 
 
-def clear_turn_marker(home: Path | str, session_key: str) -> None:
-    """Remove the marker once its turn concluded (any outcome the client saw)."""
+def clear_turn_marker(home: Path | str, session_key: str, *, owner_only: bool = False) -> None:
+    """Remove the marker once its turn concluded (any outcome the client saw).
+
+    ``owner_only``: delete only a marker this process wrote or whose writer is dead; a live sibling's
+    marker belongs to its running turn and must not be wiped by a dying or refused writer.
+    """
+    def mutate(entries):
+        if session_key not in entries:
+            return None
+        entry = entries[session_key]
+        if owner_only and entry.get("writer_pid") != os.getpid() and marker_writer_state(entry) != "dead":
+            logger.info("turn marker for session %s kept: writer pid %s is not this process (%s) nor known dead",
+                        session_key, entry.get("writer_pid"), os.getpid())
+            return None
+        return {k: v for k, v in entries.items() if k != session_key}
+
     if session_key:
-        _update(home, session_key, lambda e: {k: v for k, v in e.items() if k != session_key} if session_key in e else None, "clear")
+        _update(home, session_key, mutate, "clear")
 
 
 def read_turn_marker(home: Path | str, session_key: str) -> dict[str, Any] | None:

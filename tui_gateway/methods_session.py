@@ -513,7 +513,7 @@ class _Resume:
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
-        self.db, self.owns_db, self.found, self.profile_resume_cwd = None, False, None, ""
+        self.db, self.owns_db, self.found, self.retired, self.profile_resume_cwd = None, False, None, False, ""
         self.cols = _int_param(params, "cols", 80)
         # ``profile`` (app-global remote mode): resume from another local profile's state.db.
         self.profile = (params.get("profile") or "").strip() or None
@@ -521,6 +521,7 @@ class _Resume:
         self.lazy, self.defer_history = _flag(params, "lazy"), _flag(params, "defer_history")
         # Desktop hydrates over REST; suppress the duplicate WS copy only when asked.
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
+        self.materialize = "materialize" not in params or _flag(params, "materialize")
         # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
         self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
 
@@ -677,6 +678,7 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
     the exact key. ``create_session`` is an upsert, so a concurrently persisted row is
     not clobbered (only its NULL model/source columns would fill in).
     """
+    from persistence import RetiredSessionError
     from persistence.conversation.sessions import NewSession
     try:
         ctx.persistence.sessions.create(NewSession(
@@ -686,10 +688,10 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
             profile_name=profile_name_for_home(ctx.profile_home) or _response_profile_name(ctx.profile),
         ))
         ctx.found = _row_of(ctx.persistence.sessions.get(ctx.target))
-        logger.info(
-            "materialized session row for minted-but-unpersisted key %s (resume no longer 4007s)",
-            ctx.target,
-        )
+        logger.info("materialized session row for minted-but-unpersisted key %s (resume no longer 4007s)", ctx.target)
+    except RetiredSessionError:
+        ctx.retired = True
+        logger.info("resume of %s: deleted while materializing; the deletion fence held", ctx.target)
     except Exception:
         logger.warning("failed to materialize session row for %s", ctx.target, exc_info=True)
 
@@ -713,10 +715,17 @@ def _resume_locate(ctx: _Resume) -> dict | None:
         return _resume_live_unpersisted(ctx, live_sid, live)
     if ctx.owns_db:
         _resume_adopt_stranded(ctx)
-    if not ctx.found and not ctx.lazy and _is_server_minted_key(ctx.target) \
+    if not ctx.found and not ctx.lazy:
+        with contextlib.suppress(Exception):
+            ctx.retired = bool(ctx.persistence.runtime.retired_session(ctx.target))
+    if not ctx.found and ctx.materialize and not ctx.lazy and not ctx.retired and _is_server_minted_key(ctx.target) \
             and not _any_live_session_claims_key(ctx.target):
         _resume_materialize_minted(ctx)
-    return None if ctx.found else _err(ctx.rid, 4007, "session not found")
+    if ctx.found:
+        return None
+    if ctx.retired:  # typed terminal refusal: startup recovery retires the stale turn marker on it
+        return _err(ctx.rid, 4007, "session not found", {"reason": "session_deleted"})
+    return _err(ctx.rid, 4007, "session not found")
 
 
 def _resume_follow_tip(ctx: _Resume) -> None:
@@ -771,24 +780,6 @@ def _resume_reuse_live(ctx: _Resume, sid: str, session: dict) -> dict:
         return _resume_reuse_live_locked(ctx, sid, session)
 
 
-def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
-    """Reuse with _session_resume_lock already held (including the eager double-check)."""
-    if (refusal := _reattach_refusal(ctx.rid, sid, session)) is not None:
-        return refusal
-    _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
-    payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
-                                    transport=current_transport() or _stdio_transport,
-                                    inline_images=ctx.inline_images)
-    payload["resumed"] = ctx.target
-    if ctx.defer_history:
-        payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
-                       message_count=int(session.get("resume_message_count") or payload["message_count"]))
-    # A lazy watch session never owns a run loop — overlay the child-run registry.
-    if session.get("agent") is None and _child_run_active(ctx.target, ctx.profile_home):
-        payload.update(running=True, status="streaming")
-    return _ok(ctx.rid, payload)
-
-
 def _resume_response(
     ctx: _Resume, sid: str, record: dict, *, info: dict, display: list = (), count_source: list | None = None,
     messages: list | None = None, message_count: int | None = None, running: bool = False,
@@ -805,6 +796,8 @@ def _resume_response(
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
         payload["auto_continue"] = auto_continue
+    if record.get("source") == "bot_room":
+        payload["source"] = "bot_room"
     return _ok(ctx.rid, _attach_todo_state(payload, record))
 
 

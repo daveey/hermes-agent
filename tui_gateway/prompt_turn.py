@@ -195,9 +195,10 @@ def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
                           **({"notification_category": "diagnostic"}
                              if notification_category == "diagnostic" else {}))
         with session["history_lock"]:
-            marker_cancelled = bool(session.get("_turn_cancel_requested"))
+            # The backend exit's own interrupt is not a Stop: like _retire_turn_marker, keep the marker it raced.
+            marker_cancelled = bool(session.get("_turn_cancel_requested")) and not session.get("_exit_keeps_turn_marker")
         if marker_cancelled:
-            clear_turn_marker(marker_home, marker_key)
+            clear_turn_marker(marker_home, marker_key, owner_only=True)
     return marker_key
 
 

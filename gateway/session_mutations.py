@@ -40,6 +40,46 @@ def _authorize_import(authority, actor, ref, params):
     return tuple(item['session']['id'] for item in normalized)
 
 
+def _authorize_aurora_cold_control(authority, store, actor, ref, operation):
+    """Authorize a cold metadata/delete control directly against a remote store (Aurora).
+
+    Under remote persistence (``store.capabilities.remote``), host-local ``state_meta``
+    bindings do not hold receipts for pre-restart or other-host sessions, so
+    ``authority.authorize()`` cannot cold-mount them (returning ``not_found`` for legacy
+    timestamp-ID rows and ``storage_unavailable`` for ``local-*`` rows). Metadata and
+    delete mutations commit atomically on the remote store without requiring a live
+    session mount, so authorize directly against the remote session row.
+    """
+    from gateway.session_authorities import require_serving
+    require_serving(authority)
+    if operation in {'delete', 'archive', 'sidebar'} and 'session:read' not in actor.capabilities:
+        raise AuthorityRefusal('permission_denied')
+    row = store.sessions.get(ref.session_id)
+    if row is None:
+        if operation == 'delete':
+            # Allow store.runtime.mutate to replay a committed delete receipt (or 404).
+            return
+        raise AuthorityRefusal('not_found')
+    own_profile = (getattr(getattr(store, 'scope', None), 'name', None) or 'default').strip() or 'default'
+    row_profile = (row.profile_name or '').strip()
+    if row_profile and row_profile != own_profile:
+        raise AuthorityRefusal('profile_mismatch')
+    from gateway.owner_identity import same_owner
+    from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+    from session_rules.legacy_local import legacy_account_label
+    row_dict = {'source': row.source, 'user_id': row.user_id}
+    is_local_row = (
+        row.source in LEGACY_LOCAL_SOURCES | {'local'}
+        or str(row.chat_id or '').startswith('local-')
+        or ':local:' in str(row.session_key or '')
+    )
+    user_id = row.user_id
+    if (is_local_row and user_id and not legacy_account_label(row_dict)
+            and not same_owner(user_id, actor.subject)
+            and 'session:operator' not in actor.capabilities):
+        raise AuthorityRefusal('permission_denied')
+
+
 def _authorize_control(authority, actor, ref, params, owner=None):
     """Control authorization; True when the session is cold history the write must claim. *owner* is
     ``_owner_ref``'s answer when the caller already resolved it (one read per mutation, not two)."""
@@ -53,6 +93,12 @@ def _authorize_control(authority, actor, ref, params, owner=None):
     store = authority_persistence(authority)
     if not store.runtime.has_mutation_receipt(actor.subject, ref.session_id, params['request_id']):
         ref = owner or _owner_ref(authority, ref, params)
+        operation = params.get('operation')
+        if (getattr(getattr(store, 'capabilities', None), 'remote', False)
+                and ref.session_id not in authority.sessions
+                and operation in _OWNER_AUTHORIZED):
+            _authorize_aurora_cold_control(authority, store, actor, ref, operation)
+            return False
         if ref.session_id not in authority.sessions:
             # Import receipts confer ownership; merely knowing an old ID does not: unclaimed history needs the
             # login that created it or a same-profile native transport (the registry's answer).
@@ -62,7 +108,6 @@ def _authorize_control(authority, actor, ref, params, owner=None):
                 native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
                 owner=owner_rule())
         if not cold_history:
-            operation = params.get('operation')
             if operation in {'delete', 'archive', 'sidebar'}:
                 # The read gate mounts a cold row first, so the checks below see what it is.
                 authority.authorize(actor, ref, 'session:read')

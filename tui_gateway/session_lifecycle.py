@@ -973,9 +973,9 @@ def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> Non
     _attach_session_transport(session, transport)
     # Every transport that showed this session (pop-outs resume the same sid); on disconnect the last
     # viewer becomes the transport instead of the drop sentinel.
-    session.setdefault("viewers", {})[transport] = time.time()
-    # See #83716.
     if transport is not _detached_ws_transport:
+        session.setdefault("viewers", {})[transport] = time.time()
+        # See #83716.
         _cancel_ws_orphan_reap(sid)  # the client is back — a pending ws-orphan reap must not fire
 
 

@@ -99,6 +99,17 @@ async def standalone_lifespan(app: "FastAPI"):
     )
     hosted_room_start_thread.start()
 
+    # desktop.auto_continue.resume_on_startup: continue every turn the last backend died in the
+    # middle of, instead of waiting for the user to re-open each session (tui_gateway/startup_resume.py).
+    startup_resume_stop = threading.Event()
+    if not os.environ.get("HERMES_TEST_ISOLATION"):
+        try:
+            from tui_gateway.startup_resume import start_startup_resume_sweep
+
+            start_startup_resume_sweep(stop=startup_resume_stop)
+        except Exception:
+            logger.warning("startup resume sweep did not start", exc_info=True)
+
     # Desktop-spawned backends fire cron jobs themselves, since the app has no
     # gateway running the scheduler. Server `hermes dashboard` is unaffected —
     # it relies on its own gateway.
@@ -169,6 +180,7 @@ async def standalone_lifespan(app: "FastAPI"):
         except Exception:
             logger.debug("TUI message injector clear skipped", exc_info=True)
         hosted_room_start_cancel.set()
+        startup_resume_stop.set()
         _hosted_groups.stop_hosted_room_service(timeout=5.0)
         hosted_room_start_thread.join(timeout=1.0)
         if cron_stop is not None:

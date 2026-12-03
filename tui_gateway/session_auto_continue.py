@@ -19,6 +19,39 @@ from .method_ctx import bind_module
 _AUTO_CONTINUE_FRESHNESS_MINUTES_DEFAULT = 15
 
 
+def _resume_reuse_live_locked(ctx, sid: str, session: dict) -> dict:
+    """Reuse an already-live session with ``_session_resume_lock`` already held (including eager double-check)."""
+    if (refusal := _reattach_refusal(ctx.rid, sid, session)) is not None:
+        return refusal
+    transport = current_transport() or _stdio_transport
+    if transport is not _detached_ws_transport:
+        _cancel_ws_orphan_reap(sid)  # unconditionally for attaching clients: never race the reap Timer
+    payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
+                                    transport=transport,
+                                    inline_images=ctx.inline_images)
+    payload["resumed"] = ctx.target
+    # A boot sweep can race Desktop's mount: retry auto-continue on warm reuse too,
+    # unless code skew means this backend is stale and waiting for its replacement.
+    if (not getattr(ctx, "lazy", False) and not session.get("lazy")
+            and not session.get("running") and not session.get("resume_hydrating")):
+        from gateway.code_skew import detect_code_skew
+        if detect_code_skew() is None:
+            continuation = _maybe_schedule_auto_continue(sid, session, ctx.target)
+            if continuation is not None:
+                payload["auto_continue"] = continuation
+            elif session.get("_auto_continue_scheduled"):
+                payload["auto_continue_pending"] = True
+    if session.get("source") == "bot_room":
+        payload["source"] = "bot_room"
+    if ctx.defer_history:
+        payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
+                       message_count=int(session.get("resume_message_count") or payload["message_count"]))
+    # A lazy watch session never owns a run loop — overlay the child-run registry.
+    if session.get("agent") is None and _child_run_active(ctx.target, ctx.profile_home):
+        payload.update(running=True, status="streaming")
+    return _ok(ctx.rid, payload)
+
+
 def _auto_continue_config() -> tuple[bool, float, int]:
     """(enabled, freshness window in seconds, max attempts) from ``desktop.auto_continue`` in config.yaml."""
     desktop = _load_cfg().get("desktop")
@@ -40,11 +73,14 @@ def _session_home(session: dict) -> Path:
 def _retire_turn_marker(session: dict, *keys: str) -> None:
     """Drop the crash marker right before the terminal frame (not at turn-thread end: post-turn work outlives the
     client's answer, and quitting in that window would leave a marker that re-runs a finished turn). Extra ``keys``
-    cover a session_key that compression rotated mid-turn."""
+    cover a session_key that compression rotated mid-turn. A turn stopped by backend shutdown keeps its marker
+    (``_stop_turns_before_exit`` flags it) so the next boot auto-continues it like a crash."""
+    if session.get("_exit_keeps_turn_marker"):
+        return
     home = _session_home(session)
     for key in dict.fromkeys((*keys, str(session.get("session_key") or ""))):
         if key:
-            clear_turn_marker(home, key)
+            clear_turn_marker(home, key, owner_only=True)
 
 
 def _auto_continue_note(prompt: str) -> str:
@@ -82,9 +118,10 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
     if not enabled or age > freshness_secs or marker["attempts"] >= max_attempts:
         clear_turn_marker(home, session_key)  # stale/disabled/crash-looping: a manual message continues
         return None
-    if session.get("_auto_continue_scheduled"):
-        return None
-    session["_auto_continue_scheduled"] = True
+    with session.setdefault("history_lock", threading.Lock()):
+        if session.get("_auto_continue_scheduled") or session.get("_finalized"):
+            return None
+        session["_auto_continue_scheduled"] = True
     attempt, text = marker["attempts"] + 1, _auto_continue_note(marker["prompt"])
 
     def kickoff() -> None:
@@ -133,7 +170,8 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
             _notif_log_failure("auto-continue dispatch failed", exc)
             _notif_release_claim(session, claim)  # a user turn admitted after a refusal keeps its ``running``
     if _start_session_work(kickoff, name=f"auto-continue-{sid}") is None:
-        session["_auto_continue_scheduled"] = False
+        with session.setdefault("history_lock", threading.Lock()):
+            session["_auto_continue_scheduled"] = False
         return None
     logger.info("auto-continue scheduled for session %s (attempt %d, interrupted %.0fs ago, writer pid %s: %s, "
                 "reader pid %s)", session_key, attempt, age, marker.get("writer_pid"), writer_state, os.getpid())
