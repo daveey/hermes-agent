@@ -1011,6 +1011,8 @@ def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
 
     hr = {
         "action": "Pick how to proceed with BB CI production reuse",
+        "situation": "PR #1033 landed, but train validates only changed packages.",
+        "tried": "Measured releases #137-#139.",
         "why_human": "Tried: measured releases #137-#139. Only you can: choose scope.",
         "interaction": "reply",
         "scope": (
@@ -1719,11 +1721,15 @@ def _recording_client(*, lease_status: int | None = 0, lease_fail: bool = False)
             super().__init__("http://127.0.0.1:8780")
 
         def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
-            calls.append((method, path, dict(body or {})))
-            if path.startswith("/v1/leases/") and lease_fail:
+            payload = dict(body or {})
+            calls.append((method, path, payload))
+            is_fenced_card_write = path.endswith(("/waits", "/holds", "/schedule")) and (
+                "expected_run_id" in payload or "lease_token" in payload
+            )
+            if (path.startswith("/v1/leases/") or is_fenced_card_write) and lease_fail:
                 raise ak.AuroraKanbanError(lease_status, "stale lease")
             if method == "PATCH":
-                return {"card": {"id": path.rsplit("/", 1)[-1], "status": (body or {}).get("status", "ready")}}
+                return {"card": {"id": path.rsplit("/", 1)[-1], "status": payload.get("status", "ready")}}
             return {"ok": True, "card": {"id": "t_lease_1", "status": "done"}}
 
     return FakeClient(), calls
@@ -1739,16 +1745,38 @@ _LEASE_ENV = {
 
 @pytest.mark.parametrize("status", [409, 403, 404, 500, None])
 @pytest.mark.parametrize(
-    ("tool", "args", "suffix"),
-    [("kanban_complete", {"result": "done"}, "complete"), ("kanban_block", {"reason": "need input"}, "block")],
+    ("tool", "args", "expected_paths"),
+    [
+        ("kanban_complete", {"result": "done"}, ["/v1/leases/run%2F1%20x/complete"]),
+        ("kanban_block", {"reason": "transient upstream 503", "kind": "transient"}, ["/v1/leases/run%2F1%20x/block"]),
+        (
+            "kanban_wait",
+            {"wait": {"kind": "clock"}, "deadline_at": "2026-12-03T12:00:00Z"},
+            ["/v1/cards/t_lease_1/waits", "/v1/cards/t_lease_1/schedule"],
+        ),
+        (
+            "kanban_schedule",
+            {"reason": "soak SCHEDULED_UNTIL=2026-12-03T12:00:00Z"},
+            ["/v1/cards/t_lease_1/schedule"],
+        ),
+    ],
 )
-def test_lost_lease_never_falls_back_to_unfenced_patch(tool: str, args: dict, suffix: str, status: int | None) -> None:
+def test_lost_lease_never_falls_back_to_unfenced_patch(
+    tool: str, args: dict, expected_paths: list[str], status: int | None
+) -> None:
     fc, calls = _recording_client(lease_status=status, lease_fail=True)
     out = json.loads(ak.try_tool_dispatch(tool, {"task_id": "t_lease_1", **args}, client=fc, env=_LEASE_ENV) or "{}")
     assert out["ok"] is False and out["source"] == "aurora"
     assert out["status"] == status
-    assert [(m, p) for m, p, _ in calls] == [("POST", f"/v1/leases/run%2F1%20x/{suffix}")]  # id URL-encoded
-    assert not [c for c in calls if c[0] == "PATCH" or c[1].startswith("/v1/cards")]
+    if tool == "kanban_wait" and status == 404:
+        assert [(m, p) for m, p, _ in calls] == [("POST", expected_paths[0]), ("POST", expected_paths[1])]
+    else:
+        assert [(m, p) for m, p, _ in calls] == [("POST", expected_paths[0])]
+    for _m, path, payload in calls:
+        assert path != "/v1/cards/t_lease_1"
+        if path.endswith(("/waits", "/schedule")):
+            assert payload["expected_run_id"] == "run/1 x"
+            assert payload["lease_token"] == "tok-1"
 
 
 @pytest.mark.parametrize("tool", ["kanban_complete", "kanban_block"])

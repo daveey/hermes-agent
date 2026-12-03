@@ -119,7 +119,7 @@ def build_structural_tool_schemas(
     ask_human_schema = schema_fn(
         "kanban_ask_human",
         (
-            "Place a structural human hold on this card and end the run. "
+            "Place a typed structural human hold on this card and end the worker run. "
             "Use when only the human owner can make a decision, grant approval, or perform a physical/OS step. "
             "Creates a typed card_holds row + structured session_asks entry with actionable choices and consequences."
         ),
@@ -141,7 +141,10 @@ def build_structural_tool_schemas(
             "archive_effect": prop_fn("string", "Exact effect of archiving this card."),
             "choices": {
                 "type": "array",
-                "description": "Structured decision buttons with explicit consequences.",
+                "description": (
+                    "Structured decision buttons with explicit consequences "
+                    "(at least 2 choices required for decision, approval, and pr_approval asks)."
+                ),
                 "items": {
                     "type": "object",
                     "required": ["id", "label", "consequence"],
@@ -167,9 +170,9 @@ def build_structural_tool_schemas(
     wait_schema = schema_fn(
         "kanban_wait",
         (
-            "Park this card on a typed structural wait and release the run. "
+            "Park this card on a typed structural wait and release the worker run. "
             "Supports timer, card_state, card_comment, github_pr_checks, github_run, merge_queue, "
-            "release_sha, git_ancestor, named_probe, ci, or deploy waits without posting noisy schedule comments."
+            "release_sha, git_ancestor, named_probe, ci, and deploy without posting noisy schedule comments."
         ),
         {
             "task_id": prop_fn("string", desc_task_id_default),
@@ -197,9 +200,8 @@ def build_structural_tool_schemas(
     depend_on_schema = schema_fn(
         "kanban_depend_on",
         (
-            "Declare prerequisite cards and wait until they finish. "
-            "Links one or more prerequisite cards in card_dependencies and cleanly releases the current worker "
-            "run into dependency wait so the card automatically promotes to ready once all prerequisites finish."
+            "Link prerequisite cards and release this worker run into dependency wait. "
+            "The card automatically promotes to ready once all prerequisites in card_dependencies finish."
         ),
         {
             "task_id": prop_fn("string", desc_task_id_default),

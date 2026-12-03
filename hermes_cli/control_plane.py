@@ -249,7 +249,8 @@ class ControlPlaneClient:
     def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human",
                     question: str = "Blocked", choices: Optional[list[dict[str, Any]]] = None,
                     human_request: Optional[dict[str, Any]] = None,
-                    session_id: Optional[str] = None) -> dict[str, Any]:
+                    session_id: Optional[str] = None,
+                    clear_authority: Optional[str] = None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "lease_token": lease_token, "block_kind": block_kind,
             "question": question, "choices": list(choices or []),
@@ -258,6 +259,8 @@ class ControlPlaneClient:
             body["human_request"] = human_request
         if session_id:
             body["session_id"] = session_id
+        if clear_authority:
+            body["clear_authority"] = clear_authority
         return self.request("POST", f"/v1/leases/{_q(run_id)}/block", body=body)
 
     # -- drawer state ------------------------------------------------------------------------

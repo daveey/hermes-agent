@@ -175,32 +175,36 @@ KANBAN_COMPLETE_SCHEMA = _schema(
 KANBAN_BLOCK_SCHEMA = _schema(
     "kanban_block",
     (
-        "Stop work on this task and route it according to WHY you're stuck. "
-        "Set ``kind`` to say which: 'dependency' (waiting on another task — "
-        "goes to todo and auto-resumes when that task finishes, no human "
-        "needed), 'needs_input' (you need a human decision/answer), "
-        "'capability' (a hard wall: no access, missing credentials, an action "
-        "no agent can do), or 'transient' (a flaky failure that may clear). "
-        "``reason`` is shown to the human on the board. If a task keeps "
-        "getting unblocked and re-blocked for the same reason, it is "
-        "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "Record an internal Repo Manager escalation or non-human operational block. "
+        "Do NOT use ``kanban_block`` to ask the human a question or wait on CI/timers/cards. "
+        "For ANY human decision, approval, or physical step, call ``kanban_ask_human`` (with "
+        "structured ``title``, ``situation``, ``tried``, ``why_human``, and ``choices``). "
+        "For CI/PR/deploy/timer waits call ``kanban_wait``; for prerequisite cards call "
+        "``kanban_depend_on``. Reserve ``kanban_block`` strictly for internal Repo Manager / "
+        "``clear_authority='owning_session'`` escalations or non-human operational blocks "
+        "(e.g. ``kind='transient'`` or ``kind='dependency'``)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-                "What you need answered or what stopped you, in one or "
-                "two sentences. Don't paste the whole conversation; the "
-                "human has the board and can ask follow-ups via comments."
+                "Operational block reason or Repo Manager escalation note, in one or "
+                "two sentences. Do NOT use this to ask the human an unstructured question — "
+                "call kanban_ask_human instead."
         )),
         "kind": {
             "type": "string",
             "enum": ["dependency", "needs_input", "capability", "transient"],
             "description": (
-                "Why you're blocked. 'dependency' waits in todo and "
-                "resumes automatically when an incomplete parent finishes; "
-                "if no parent is open it is recorded as needs_input instead. "
-                "The others surface to a human. Omit only if none apply."
+                "Operational block category. Prefer kanban_depend_on for card dependencies "
+                "and kanban_ask_human for any human input or approval."
+            ),
+        },
+        "clear_authority": {
+            "type": "string",
+            "enum": ["human", "owning_session"],
+            "description": (
+                "Optional clear authority. Set ``'owning_session'`` when escalating internally "
+                "to the owning session / Repo Manager rather than paging the human."
             ),
         },
     },
@@ -210,10 +214,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' while it waits for a time or external event. This ends the current run and makes the "
-        "task non-dispatchable until an orchestrator unblocks it; it does not "
-        "create a timer. Put any wake-up marker such as "
-        "``SCHEDULED_UNTIL=<ISO8601>`` in ``reason``."
+        "Park your task as 'scheduled' while it waits for a time or external event. "
+        "Prefer ``kanban_wait`` for typed structural waits; this ends the current run and records structured wait metadata."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -231,10 +233,9 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
             "Alias for deadline_at / scheduled_until."
         )),
         "wait": STRUCTURAL_WAIT_OBJECT_SCHEMA,
-        "watch": {
-            "type": "boolean",
-            "description": "True for a later check that needs nothing from David before it reports.",
-        },
+        "watch": _prop("boolean", (
+            "True when this scheduled wait is a passive background watch that needs nothing from the human before reporting."
+        )),
     },
     [],
 )

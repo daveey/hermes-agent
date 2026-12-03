@@ -166,8 +166,10 @@ def _lease_creds(tid: str, default_tid: str, env: Mapping[str, str]) -> tuple[st
     """Return ``(run_id, lease_token)`` only when this worker owns the lease on ``tid``."""
     if not is_dispatcher_owned_worker_context():
         return "", ""
-    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_token = str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() if is_dispatcher_owned_worker_context() else ""
+    lease_token = (
+        str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip() if is_dispatcher_owned_worker_context() else ""
+    )
     if run_id and lease_token and default_tid and tid == default_tid:
         return run_id, lease_token
     return "", ""
@@ -175,7 +177,10 @@ def _lease_creds(tid: str, default_tid: str, env: Mapping[str, str]) -> tuple[st
 
 def _run_fence(run_id: str, lease_token: str) -> dict[str, str]:
     if run_id and lease_token:
-        return {"expected_run_id": run_id, "lease_token": lease_token}
+        from hermes_cli.aurora_structural import parse_uuid_pair
+
+        cid_run, cid_tok = parse_uuid_pair(run_id, lease_token) or (run_id, lease_token)
+        return {"expected_run_id": cid_run, "lease_token": cid_tok}
     return {}
 
 
@@ -299,7 +304,9 @@ def _lease_block(
     choices: list[dict[str, Any]],
     human_request: Optional[dict[str, Any]],
     session_id: Optional[str],
+    clear_authority: Optional[str] = None,
 ) -> dict[str, Any]:
+    extra = {"clear_authority": clear_authority} if clear_authority else {}
     if hasattr(cli, "lease_block"):
         return cli.lease_block(
             run_id,
@@ -309,6 +316,7 @@ def _lease_block(
             choices=choices,
             human_request=human_request,
             session_id=session_id,
+            **extra,
         )
     body: dict[str, Any] = {
         "lease_token": lease_token,
@@ -320,6 +328,8 @@ def _lease_block(
         body["human_request"] = human_request
     if session_id:
         body["session_id"] = session_id
+    if clear_authority:
+        body["clear_authority"] = clear_authority
     return cli._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block", body=body)
 
 
@@ -789,8 +799,10 @@ def _tool_continue(
     checkpoint, after, wake_check, check_every, awaiting = parsed
     if not tid:
         return _err("task_id is required")
-    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_token = str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() if is_dispatcher_owned_worker_context() else ""
+    lease_token = (
+        str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip() if is_dispatcher_owned_worker_context() else ""
+    )
     refusal = _continue_refusal(tid, default_tid, run_id, cli)
     if refusal is not None:
         return _err(refusal, task_id=tid)
@@ -888,8 +900,12 @@ def _tool_block(
     actor: str,
     env: Mapping[str, str],
 ) -> str:
+    from hermes_cli.aurora_structural import HUMAN_ASK_BLOCK_KINDS, is_structural_v1_human_request
+    from hermes_cli.run_exit_envelope import write_run_exit_envelope
+
     if not tid:
         return _err("task_id is required")
+    clear_authority = str(a.get("clear_authority") or "").strip()
     choices, hr = _normalize_human_request_and_choices(a.get("choices"), a.get("human_request"))
     hr_action = str(hr.get("action") or hr.get("question") or "").strip() if hr else ""
     question = _redact_opt(a.get("reason") or a.get("question") or hr_action)
@@ -897,12 +913,32 @@ def _tool_block(
         return _err("reason is required — explain what input you need")
     raw_kind = str(a.get("block_kind") or a.get("kind") or "").strip()
     if not raw_kind:
-        if hr is not None:
+        if clear_authority == "owning_session" and (hr is None or set(hr.keys()) <= {"clear_authority"}):
+            raw_kind = "assignment"
+        elif hr is not None:
             raw_kind = "needs_input"
         elif _SCHEDULED_UNTIL_RE.search(question):
             raw_kind = "time"
         else:
             raw_kind = "human"
+
+    is_worker_run = is_dispatcher_owned_worker_context() and bool(
+        str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() or default_tid
+    )
+    if (
+        is_worker_run
+        and raw_kind.lower() in HUMAN_ASK_BLOCK_KINDS
+        and clear_authority != "owning_session"
+        and not is_structural_v1_human_request(hr, choices)
+    ):
+        return _err(
+            "Unstructured human asks via kanban_block are retired. Call kanban_ask_human with structured "
+            "title, situation, tried, why_human, and choices (or use kanban_wait for CI/deploy/timer waits, "
+            "kanban_depend_on for card dependencies, or clear_authority='owning_session' for Repo Manager triage).",
+            code="use_kanban_ask_human",
+            task_id=tid,
+        )
+
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
         resp = _lease_block(
@@ -914,11 +950,10 @@ def _tool_block(
             choices=choices,
             human_request=hr,
             session_id=_current_session_id(env),
+            clear_authority=clear_authority or None,
         )
         _ak().invalidate_kanban_cache(tid)
         _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
-        from hermes_cli.run_exit_envelope import write_run_exit_envelope
-
         landed_status = str(((resp or {}).get("card") or {}).get("status") or "").strip()
         env_kind = "scheduled" if (raw_kind == "time" or landed_status == "scheduled") else "blocked"
         write_run_exit_envelope(env_kind, summary=question, env=env)

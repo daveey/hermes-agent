@@ -3,6 +3,7 @@
 Implements:
   - Strict write-time ``wait`` normalization & HTTP 400 validation (no ``wake_check`` regex inference)
   - Structured ``wait`` reader extraction from ``card.waits`` and ``metadata.wait``
+  - Structural human-ask validation for retiring unstructured worker ``kanban_block`` asks
   - First-class tool dispatchers: ``kanban_ask_human``, ``kanban_wait``, ``kanban_depend_on``
 """
 from __future__ import annotations
@@ -10,17 +11,21 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import json
 import re
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 import urllib.parse
 import uuid
 
+from agent.redact import redact_sensitive_text
+from agent.redact_structured import redact_structured
+from hermes_cli.control_plane import ControlPlaneError
 from hermes_cli.run_exit_envelope import write_run_exit_envelope
-
-if TYPE_CHECKING:
-    from hermes_cli.aurora_kanban import AuroraKanbanClient
 
 VALID_ASK_KINDS: frozenset[str] = frozenset(
     {"decision", "approval", "physical_step", "user_terminal", "pr_approval", "free_text"}
+)
+NO_CHOICE_REQUIRED_ASK_KINDS: frozenset[str] = frozenset({"physical_step", "user_terminal", "free_text"})
+HUMAN_ASK_BLOCK_KINDS: frozenset[str] = frozenset(
+    {"human", "needs_input", "human_decision", "human_physical_step", "capability"}
 )
 VALID_CHOICE_ACTIONS: frozenset[str] = frozenset(
     {"release", "retry", "archive", "keep_parked", "select_value"}
@@ -70,6 +75,7 @@ _STALE_WAIT_REASON_RE = re.compile(
     r"(?:\bdeferred\b|\bquota\b|\btransient\s+auth\b|\bcooldown\b)",
     re.IGNORECASE,
 )
+_DOMAIN_CARD_NOT_FOUND_RE = re.compile(r"\bcard\b.+\bnot\s+found\b", re.IGNORECASE)
 
 
 def _ak():
@@ -78,27 +84,93 @@ def _ak():
     return aurora_kanban
 
 
-def _cli_request(
-    cli: Any,
-    method: str,
-    path: str,
-    *,
-    query: Mapping[str, Any] | None = None,
-    body: Any = None,
-) -> dict[str, Any]:
-    """Call ``_request`` (AuroraKanbanClient / test fakes) or ``request`` (ControlPlaneClient)."""
-    if hasattr(cli, "_request"):
-        return cli._request(method, path, query=query, body=body)
-    return cli.request(method, path, query=query, body=body)
+def _redact(value: Any) -> str:
+    return redact_sensitive_text(str(value), force=True)
 
 
-def _is_http_status(exc: Exception, status: int) -> bool:
-    return getattr(exc, "status", None) == status
+def _redact_opt(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return _redact(text) if text else None
+
+
+def _redact_dict(data: Mapping[str, Any]) -> dict[str, Any]:
+    redacted = redact_structured(dict(data))
+    return dict(redacted) if isinstance(redacted, Mapping) else {}
+
+
+def _is_domain_not_found_404(exc: Exception) -> bool:
+    detail = getattr(exc, "detail", None)
+    parts = [str(exc)]
+    if isinstance(detail, Mapping):
+        parts.extend(str(detail.get(k) or "") for k in ("detail", "message", "error"))
+    elif detail is not None:
+        parts.append(str(detail))
+    return any(_DOMAIN_CARD_NOT_FOUND_RE.search(p) for p in parts if p)
 
 
 def _bad_request(code: str, message: str) -> Exception:
     ak = _ak()
     return ak.AuroraKanbanError(400, message, detail={"code": code, "message": message})
+
+
+def _cp_request(
+    cli: Any,
+    method: str,
+    path: str,
+    *,
+    query: Mapping[str, Any] | None = None,
+    body: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Perform an Aurora REST call across ``ControlPlaneClient``, ``AuroraKanbanClient``, and test doubles."""
+    if hasattr(cli, "_request"):
+        out = cli._request(method, path, query=query, body=body)
+    else:
+        out = cli.request(method, path, query=query, body=body)
+    return out if isinstance(out, dict) else {"card": out}
+
+
+def _cp_patch_card(cli: Any, tid: str, fields: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
+    ak = _ak()
+    if hasattr(cli, "patch_card"):
+        res = cli.patch_card(tid, fields, actor=actor)
+        ak.invalidate_kanban_cache(tid)
+        return res if isinstance(res, dict) else {"card": res}
+    return ak.patch_card(tid, dict(fields), actor=actor, client=cli)
+
+
+def _cp_add_dependency(cli: Any, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
+    ak = _ak()
+    if hasattr(cli, "add_dependency"):
+        res = cli.add_dependency(waiting_card_id, prerequisite_card_id)
+    else:
+        res = _cp_request(
+            cli,
+            "POST",
+            f"/v1/cards/{urllib.parse.quote(waiting_card_id, safe='')}/dependencies",
+            body={"child_id": prerequisite_card_id},
+        )
+    ak.invalidate_kanban_cache(waiting_card_id)
+    ak.invalidate_kanban_cache(prerequisite_card_id)
+    return res if isinstance(res, dict) else {"card": res}
+
+
+def is_structural_v1_human_request(
+    hr: Mapping[str, Any] | None,
+    choices: Sequence[Any] | None = None,
+) -> bool:
+    """Return True iff ``hr`` carries structured v1 human-ask fields and valid choice count."""
+    if not isinstance(hr, Mapping):
+        return False
+    for req_key in ("situation", "tried", "why_human"):
+        if not str(hr.get(req_key) or "").strip():
+            return False
+    ask_kind = str(hr.get("ask_kind") or "").strip().lower()
+    if ask_kind in NO_CHOICE_REQUIRED_ASK_KINDS:
+        return True
+    eff_choices = choices if choices is not None else hr.get("choices")
+    return isinstance(eff_choices, Sequence) and not isinstance(eff_choices, (str, bytes)) and len(eff_choices) >= 2
 
 
 def parse_uuid_pair(run_id: str, lease_token: str) -> tuple[str, str] | None:
@@ -271,7 +343,12 @@ def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> di
             "missing_wait_target",
             "github_pr_checks wait requires repo and pr_number >= 1 (or target='owner/repo#pr')",
         )
-    out: dict[str, Any] = {"kind": "github_pr_checks", "repo": repo, "pr_number": pr_num, "target": raw_target or f"{repo}#{pr_num}"}
+    out: dict[str, Any] = {
+        "kind": "github_pr_checks",
+        "repo": repo,
+        "pr_number": pr_num,
+        "target": raw_target or f"{repo}#{pr_num}",
+    }
     raw_sha = str(data.get("git_sha") or "").strip()
     if raw_sha:
         out["git_sha"] = raw_sha
@@ -536,10 +613,11 @@ def extract_structured_card_wait(card: Mapping[str, Any], meta: Mapping[str, Any
     return None
 
 
-def _normalize_ask_choices(
+def normalize_ask_choices(
     raw_choices: Any,
     *,
     recommended_choice_id: str | None = None,
+    redact_text: bool = True,
 ) -> list[dict[str, Any]]:
     if raw_choices is None:
         return []
@@ -563,12 +641,13 @@ def _normalize_ask_choices(
         seen.add(cid)
         entry: dict[str, Any] = {
             "id": cid,
-            "label": label,
+            "label": _redact(label) if redact_text else label,
             "value": str(ch.get("value") or cid).strip(),
-            "consequence": consequence,
+            "consequence": _redact(consequence) if redact_text else consequence,
         }
         if ch.get("cost_estimate") is not None and str(ch["cost_estimate"]).strip():
-            entry["cost_estimate"] = str(ch["cost_estimate"]).strip()
+            raw_cost = str(ch["cost_estimate"]).strip()
+            entry["cost_estimate"] = _redact(raw_cost) if redact_text else raw_cost
         is_rec = bool(ch.get("recommended")) or (recommended_choice_id is not None and cid == recommended_choice_id)
         if is_rec:
             entry["recommended"] = True
@@ -584,6 +663,9 @@ def _normalize_ask_choices(
             entry["choice_action"] = "archive" if cid.lower() == "archive" else "release"
         out.append(entry)
     return out
+
+
+_normalize_ask_choices = normalize_ask_choices
 
 
 def _build_legacy_human_request_projection(
@@ -637,6 +719,88 @@ def _build_legacy_human_request_projection(
     return hr
 
 
+def _resolve_env(env: Mapping[str, str] | None, src_env: Mapping[str, str] | None) -> Mapping[str, str]:
+    if env is not None:
+        return env
+    return src_env or {}
+
+
+def _resolve_lease_fence(
+    tid: str,
+    default_tid: str,
+    eff_env: Mapping[str, str],
+) -> tuple[bool, str, str, tuple[str, str] | None]:
+    from hermes_cli import kanban_aurora_tools as kat
+
+    run_id, lease_tok = kat._lease_creds(tid, default_tid, eff_env)
+    leased = bool(run_id and lease_tok)
+    fence_pair = (parse_uuid_pair(run_id, lease_tok) or (run_id, lease_tok)) if leased else None
+    return leased, run_id, lease_tok, fence_pair
+
+
+def _submit_ask_human_hold_or_block(
+    cli: Any,
+    tid: str,
+    *,
+    actor: str,
+    leased: bool,
+    run_id: str,
+    lease_tok: str,
+    sid: str,
+    question: str,
+    choices: list[dict[str, Any]],
+    legacy_hr: dict[str, Any],
+    hold_payload: dict[str, Any],
+) -> dict[str, Any]:
+    ak = _ak()
+    resp: dict[str, Any] | None = None
+    try:
+        resp = _cp_request(
+            cli,
+            "POST",
+            f"/v1/cards/{urllib.parse.quote(tid, safe='')}/holds",
+            body=hold_payload,
+        )
+        ak.invalidate_kanban_cache(tid)
+    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
+        if exc.status != 404 or _is_domain_not_found_404(exc):
+            raise
+        resp = None
+
+    if resp is not None:
+        return resp
+    if leased:
+        block_body: dict[str, Any] = {
+            "lease_token": lease_tok,
+            "block_kind": "needs_input",
+            "question": question,
+            "choices": choices,
+            "human_request": legacy_hr,
+        }
+        if sid:
+            block_body["session_id"] = sid
+        resp = _cp_request(
+            cli,
+            "POST",
+            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
+            body=block_body,
+        )
+        ak.invalidate_kanban_cache(tid)
+        return resp
+    return _cp_patch_card(
+        cli,
+        tid,
+        {
+            "status": "blocked",
+            "block_kind": "needs_input",
+            "blocking_question": question,
+            "blocking_choices": choices,
+            "human_request": legacy_hr,
+        },
+        actor=actor,
+    )
+
+
 def tool_ask_human(
     a: dict[str, Any],
     *,
@@ -644,18 +808,15 @@ def tool_ask_human(
     tid: str,
     default_tid: str,
     actor: str,
-    src_env: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
+    src_env: Mapping[str, str] | None = None,
 ) -> str:
     """Dispatch ``kanban_ask_human`` to ``POST /v1/cards/{tid}/holds`` (with 404 fallback to ``/block``)."""
-    ak = _ak()
     from hermes_cli import kanban_aurora_tools as kat
-    from hermes_cli.control_plane import ControlPlaneError
 
-    resolved_env = env if env is not None else (src_env or {})
-
+    eff_env = _resolve_env(env, src_env)
     if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
+        return json.dumps({"ok": False, "source": "aurora", "error": "task_id is required"})
 
     ask_kind = str(a.get("ask_kind") or "").strip().lower()
     if ask_kind not in VALID_ASK_KINDS:
@@ -671,24 +832,31 @@ def tool_ask_human(
         val = str(a.get(req_field) or "").strip()
         if not val:
             return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": f"{req_field} is required"})
-        required_text[req_field] = val
+        required_text[req_field] = _redact(val)
 
     title = required_text["title"]
     situation = required_text["situation"]
     tried = required_text["tried"]
     why_human = required_text["why_human"]
-    question = str(a.get("question") or title).strip() or title
-    if_skipped = str(a.get("if_skipped") or "").strip() or None
+    raw_q = str(a.get("question") or "").strip()
+    question = _redact(raw_q) if raw_q else title
+    if_skipped = _redact_opt(a.get("if_skipped"))
     rec_id = str(a.get("recommended_choice_id") or "").strip() or None
-    unblock_eff = str(a.get("unblock_effect") or "").strip() or None
-    archive_eff = str(a.get("archive_effect") or "").strip() or None
+    unblock_eff = _redact_opt(a.get("unblock_effect"))
+    archive_eff = _redact_opt(a.get("archive_effect"))
 
     raw_ctx = a.get("context")
     if raw_ctx is not None and not isinstance(raw_ctx, Mapping):
         return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": "context must be an object"})
-    context = dict(raw_ctx) if isinstance(raw_ctx, Mapping) else {}
+    context = _redact_dict(raw_ctx) if isinstance(raw_ctx, Mapping) and raw_ctx else {}
 
-    choices = _normalize_ask_choices(a.get("choices"), recommended_choice_id=rec_id)
+    choices = normalize_ask_choices(a.get("choices"), recommended_choice_id=rec_id, redact_text=True)
+    if ask_kind not in NO_CHOICE_REQUIRED_ASK_KINDS and len(choices) < 2:
+        raise _bad_request(
+            "missing_choices",
+            f"ask_kind={ask_kind!r} requires at least 2 structured choices (each with id, label, and consequence); "
+            "use ask_kind='free_text' or 'physical_step' only when discrete options do not apply",
+        )
     hold_kind = "human_physical_step" if ask_kind in ("physical_step", "user_terminal") else "human_decision"
 
     legacy_hr = _build_legacy_human_request_projection(
@@ -706,6 +874,16 @@ def tool_ask_human(
         context=context,
     )
 
+    optional_meta = {
+        k: v
+        for k, v in (
+            ("if_skipped", if_skipped),
+            ("recommended_choice_id", rec_id),
+            ("unblock_effect", unblock_eff),
+            ("archive_effect", archive_eff),
+        )
+        if v is not None
+    }
     ask_obj: dict[str, Any] = {
         "ask_kind": ask_kind,
         "question": question,
@@ -715,16 +893,8 @@ def tool_ask_human(
         "why_human": why_human,
         "choices": choices,
         "context": context,
+        **optional_meta,
     }
-    for opt_k, opt_v in (
-        ("if_skipped", if_skipped),
-        ("recommended_choice_id", rec_id),
-        ("unblock_effect", unblock_eff),
-        ("archive_effect", archive_eff),
-    ):
-        if opt_v is not None:
-            ask_obj[opt_k] = opt_v
-
     hold_payload: dict[str, Any] = {
         "kind": hold_kind,
         "question": question,
@@ -738,77 +908,33 @@ def tool_ask_human(
         "context": context,
         "details": {"human_request": legacy_hr},
         "actor": actor,
+        **optional_meta,
     }
-    for opt_k, opt_v in (
-        ("if_skipped", if_skipped),
-        ("recommended_choice_id", rec_id),
-        ("unblock_effect", unblock_eff),
-        ("archive_effect", archive_eff),
-    ):
-        if opt_v is not None:
-            hold_payload[opt_k] = opt_v
 
-    sid = str(resolved_env.get("HERMES_SESSION_ID") or "").strip()
+    sid = str(kat._current_session_id(eff_env) or "").strip()
     if sid:
         hold_payload["session_id"] = sid
 
-    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    leased = bool(run_id and lease_tok and tid == default_tid)
-    uuid_fence = parse_uuid_pair(run_id, lease_tok) if leased else None
-    if uuid_fence is not None:
-        hold_payload["expected_run_id"], hold_payload["lease_token"] = uuid_fence
+    leased, run_id, lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
+    if fence_pair is not None:
+        hold_payload["expected_run_id"], hold_payload["lease_token"] = fence_pair
 
-    resp: dict[str, Any] | None = None
-    if not leased or uuid_fence is not None:
-        try:
-            resp = _cli_request(
-                cli,
-                "POST",
-                f"/v1/cards/{urllib.parse.quote(tid, safe='')}/holds",
-                body=hold_payload,
-            )
-            ak.invalidate_kanban_cache(tid)
-        except (ak.AuroraKanbanError, ControlPlaneError) as exc:
-            if not _is_http_status(exc, 404):
-                raise
-            resp = None
-
-    if resp is None:
-        if leased:
-            block_body: dict[str, Any] = {
-                "lease_token": lease_tok,
-                "block_kind": "needs_input",
-                "question": question,
-                "choices": choices,
-                "human_request": legacy_hr,
-            }
-            if sid:
-                block_body["session_id"] = sid
-            resp = _cli_request(
-                cli,
-                "POST",
-                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
-                body=block_body,
-            )
-            ak.invalidate_kanban_cache(tid)
-        else:
-            resp = kat._patch_card(
-                cli,
-                tid,
-                {
-                    "status": "blocked",
-                    "block_kind": "needs_input",
-                    "blocking_question": question,
-                    "blocking_choices": choices,
-                    "human_request": legacy_hr,
-                },
-                actor=actor,
-            )
-
+    resp = _submit_ask_human_hold_or_block(
+        cli,
+        tid,
+        actor=actor,
+        leased=leased,
+        run_id=run_id,
+        lease_tok=lease_tok,
+        sid=sid,
+        question=question,
+        choices=choices,
+        legacy_hr=legacy_hr,
+        hold_payload=hold_payload,
+    )
     kat._stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
     if leased:
-        write_run_exit_envelope("blocked", summary=question, env=resolved_env)
+        write_run_exit_envelope("blocked", summary=question, env=eff_env)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
 
 
@@ -873,7 +999,7 @@ def _build_cp_wait_request_body(
 
 
 def _fallback_schedule_wait(
-    cli: AuroraKanbanClient,
+    cli: Any,
     tid: str,
     normalized_wait: Mapping[str, Any],
     *,
@@ -919,14 +1045,12 @@ def _fallback_schedule_wait(
         woc["card_id"] = normalized_wait["target_card_id"]
         sched_body["wake_on_card"] = woc
         meta["wake_on_card"] = woc
-    resp = _cli_request(
-        cli,
-        "POST",
-        f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule",
-        body=sched_body,
-    )
+    if hasattr(cli, "schedule_card"):
+        resp = cli.schedule_card(tid, sched_body)
+    else:
+        resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=sched_body)
     ak.invalidate_kanban_cache(tid)
-    return resp
+    return resp if isinstance(resp, dict) else {"card": resp}
 
 
 def tool_wait(
@@ -936,60 +1060,60 @@ def tool_wait(
     tid: str,
     default_tid: str,
     actor: str,
-    src_env: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
+    src_env: Mapping[str, str] | None = None,
 ) -> str:
-    """Dispatch ``kanban_wait`` to ``POST /v1/cards/{tid}/waits`` (falling back to ``/schedule`` on 404).
+    """Dispatch ``kanban_wait`` to ``POST /v1/cards/{tid}/waits`` (falling back to ``/schedule`` on route-missing 404).
 
     Never posts noisy ``Scheduled: ...`` comments.
     """
     ak = _ak()
-    from hermes_cli.control_plane import ControlPlaneError
+    from hermes_cli import kanban_aurora_tools as kat
 
-    resolved_env = env if env is not None else (src_env or {})
+    eff_env = _resolve_env(env, src_env)
     if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
+        return json.dumps({"ok": False, "source": "aurora", "error": "task_id is required"})
     raw_wait = a.get("wait")
     if not isinstance(raw_wait, Mapping):
         return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": "wait object is required"})
 
     deadline_at = parse_iso_deadline(a.get("deadline_at"), field_name="deadline_at")
     eff_wc = clean_wake_check(a.get("wake_check") or raw_wait.get("wake_check"))
-    normalized_wait = normalize_and_validate_wait(raw_wait=raw_wait, wake_check=eff_wc, until=deadline_at)
+    normalized_wait = dict(normalize_and_validate_wait(raw_wait=raw_wait, wake_check=eff_wc, until=deadline_at))
     if normalized_wait["kind"] not in CP_WAITS_ENDPOINT_KINDS:
         raise _bad_request("invalid_wait_kind", f"kanban_wait does not support kind {normalized_wait['kind']!r}")
+    if isinstance(normalized_wait.get("args"), Mapping) and normalized_wait["args"]:
+        normalized_wait["args"] = _redact_dict(normalized_wait["args"])
+    if normalized_wait.get("note"):
+        normalized_wait["note"] = _redact(normalized_wait["note"])[:600]
 
     check_every = _pos_int(a.get("check_every_seconds"))
     if a.get("check_every_seconds") is not None and check_every is None:
         raise _bad_request("invalid_check_every", "check_every_seconds must be a positive integer")
 
-    note = str(a.get("note") or normalized_wait.get("note") or "").strip() or None
+    note = _redact_opt(a.get("note") or normalized_wait.get("note"))
     watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
-    sid = str(resolved_env.get("HERMES_SESSION_ID") or "").strip() or None
-    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    leased = bool(run_id and lease_tok and tid == default_tid)
-    uuid_fence = parse_uuid_pair(run_id, lease_tok) if leased else None
+    sid = str(kat._current_session_id(eff_env) or "").strip() or None
+    leased, _run_id, _lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
 
     resp: dict[str, Any] | None = None
-    if not leased or uuid_fence is not None:
-        wait_body = _build_cp_wait_request_body(
-            normalized_wait,
-            deadline_at=deadline_at,
-            check_every_seconds=check_every,
-            note=note,
-            watch=watch,
-            wake_check=eff_wc,
-            actor=actor,
-            session_id=sid,
-            uuid_fence=uuid_fence,
-        )
-        try:
-            resp = _cli_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
-            ak.invalidate_kanban_cache(tid)
-        except (ak.AuroraKanbanError, ControlPlaneError) as exc:
-            if not _is_http_status(exc, 404):
-                raise
+    wait_body = _build_cp_wait_request_body(
+        normalized_wait,
+        deadline_at=deadline_at,
+        check_every_seconds=check_every,
+        note=note,
+        watch=watch,
+        wake_check=eff_wc,
+        actor=actor,
+        session_id=sid,
+        uuid_fence=fence_pair,
+    )
+    try:
+        resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
+        ak.invalidate_kanban_cache(tid)
+    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
+        if exc.status != 404 or _is_domain_not_found_404(exc):
+            raise
 
     if resp is None:
         resp = _fallback_schedule_wait(
@@ -1002,7 +1126,7 @@ def tool_wait(
             watch=watch,
             eff_wc=eff_wc,
             actor=actor,
-            uuid_fence=uuid_fence,
+            uuid_fence=fence_pair,
         )
 
     if leased:
@@ -1010,7 +1134,7 @@ def tool_wait(
             "scheduled",
             summary=note or f"Waiting on {normalized_wait['kind']}",
             retry_after_at=deadline_at,
-            env=resolved_env,
+            env=eff_env,
         )
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
 
@@ -1022,16 +1146,16 @@ def tool_depend_on(
     tid: str,
     default_tid: str,
     actor: str,
-    src_env: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
+    src_env: Mapping[str, str] | None = None,
 ) -> str:
     """Link prerequisite cards via ``card_dependencies`` and release any active worker lease into dependency wait."""
     ak = _ak()
     from hermes_cli import kanban_aurora_tools as kat
 
-    resolved_env = env if env is not None else (src_env or {})
+    eff_env = _resolve_env(env, src_env)
     if not tid:
-        return json.dumps({"ok": False, "error": "task_id is required"})
+        return json.dumps({"ok": False, "source": "aurora", "error": "task_id is required"})
     raw_prereqs = a.get("prerequisite_card_ids")
     if not isinstance(raw_prereqs, Sequence) or isinstance(raw_prereqs, (str, bytes)):
         return json.dumps({
@@ -1056,16 +1180,23 @@ def tool_depend_on(
             "error": f"card {tid} cannot depend on itself",
         })
 
-    note = str(a.get("note") or "").strip()
+    leased, run_id, lease_tok, _fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
+    if leased:
+        card_rec = kat._get_card_record(cli, tid)
+        cur_run = str(card_rec.get("current_run_id") or "").strip()
+        if card_rec.get("status") != "running" or cur_run != run_id:
+            raise ak.AuroraKanbanError(
+                409,
+                f"run {run_id} no longer holds {tid} (status={card_rec.get('status')!r}, current_run_id={cur_run or None!r})",
+                detail={"code": "stale_lease_token"},
+            )
+
+    note = _redact_opt(a.get("note")) or ""
     dep_summary = note or f"Waiting on prerequisite card(s): {', '.join(prereqs)}"
 
     last_link_res: dict[str, Any] = {}
     for prereq_id in prereqs:
-        last_link_res = ak.link_cards(prereq_id, tid, client=cli)
-
-    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
-    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
-    leased = bool(run_id and lease_tok and tid == default_tid)
+        last_link_res = _cp_add_dependency(cli, tid, prereq_id)
 
     final_resp: dict[str, Any] = last_link_res
     if leased:
@@ -1076,14 +1207,14 @@ def tool_depend_on(
             and int(linked_card.get("unmet_dependencies") or 0) == 0
         )
         if all_already_done:
-            final_resp = _cli_request(
+            final_resp = _cp_request(
                 cli,
                 "POST",
                 f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/release",
                 body={"lease_token": lease_tok, "reason": dep_summary, "outcome": "released"},
             )
         else:
-            final_resp = _cli_request(
+            final_resp = _cp_request(
                 cli,
                 "POST",
                 f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
@@ -1095,7 +1226,7 @@ def tool_depend_on(
                 },
             )
         ak.invalidate_kanban_cache(tid)
-        write_run_exit_envelope("scheduled", summary=dep_summary, env=resolved_env)
+        write_run_exit_envelope("scheduled", summary=dep_summary, env=eff_env)
 
     kat._stamp_link(cli, tid, final_resp, actor=actor)
     card_out = final_resp.get("card") if isinstance(final_resp, Mapping) else None

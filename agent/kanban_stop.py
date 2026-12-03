@@ -22,11 +22,11 @@ from agent.delegation_context import owned_kanban_task
 _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_complete",
     "kanban_continue",
-    "kanban_block",
-    "kanban_schedule",
     "kanban_ask_human",
     "kanban_wait",
     "kanban_depend_on",
+    "kanban_block",
+    "kanban_schedule",
     "kanban_request_review",
     "kanban_request_changes",
 })
@@ -88,14 +88,17 @@ def build_kanban_stop_nudge(
         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
         "terminal state for the board.\n\n"
         f"Task `{tid}` has not been handed off: this session made no terminal board "
-        "call (`kanban_complete` / `kanban_request_review` / `kanban_block`). Ending now "
+        "call (`kanban_complete` / `kanban_request_review` / `kanban_ask_human` / `kanban_wait` / "
+        "`kanban_depend_on` / `kanban_block`). Ending now "
         "causes a protocol violation (clean exit with the card still `running`).\n\n"
         "Do this immediately in your next response — do not narrate intent:\n"
         "1. Finish any remaining deliverable (write the required file(s) now).\n"
         "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work is done "
         "and needs no review, `kanban_request_review(summary=...)` if it is a code "
-        "change that needs same-card review, OR `kanban_block(reason=...)` if you are "
-        "blocked. Reviewers approve with `kanban_complete` or send the card back with "
+        "change that needs same-card review, `kanban_ask_human(...)` if you need a human "
+        "decision/approval/physical step, `kanban_wait(...)` to wait on CI/deploy/timers, "
+        "`kanban_depend_on(...)` for prerequisite cards, OR `kanban_block(reason=...)` for "
+        "non-human operational blocks. Reviewers approve with `kanban_complete` or send the card back with "
         "`kanban_request_changes(reason=...)`.\n\n"
         "Never end a turn with only a promise of future action. Repeated "
         "protocol violations will block this task and require manual intervention.]"

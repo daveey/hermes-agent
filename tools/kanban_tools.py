@@ -155,13 +155,14 @@ _UNDECLARED_ARGS: dict[str, frozenset[str]] = {
     # ``title`` is the pre-schema alias of ``filename`` that ``_handle_attach_url`` still honours.
     "kanban_attach_url": frozenset({"title"}),
     # Aurora control-plane fields honoured when routing through hermes_cli.kanban_aurora_tools.
-    "kanban_block": frozenset({"choices", "human_request", "block_kind", "question"}),
+    "kanban_block": frozenset({"choices", "human_request", "block_kind", "question", "clear_authority"}),
     "kanban_schedule": frozenset({
-        "scheduled_until", "until", "wake_check", "wake_every_seconds",
+        "deadline_at", "scheduled_until", "until", "wait", "watch",
+        "wake_check", "wake_every_seconds",
         "wake_every", "check_every", "wake_on_card", "note",
         "awaiting", "awaiting_why", "clock_only", "check", "check_cmd",
     }),
-    "kanban_continue": frozenset({"summary", "wake_every_seconds", "awaiting_why"}),
+    "kanban_continue": frozenset({"summary", "wake_every_seconds", "awaiting_why", "wait"}),
     "kanban_list": frozenset({"session_id", "include_terminal", "all", "lane"}),
 }
 
@@ -922,6 +923,9 @@ def _handle_schedule(args: dict, **kw) -> str:
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
+    reason, norm_wait = _structural.resolve_sqlite_schedule_reason_and_wait(
+        args, base_reason=reason, redact_fn=_redact
+    )
     with _board(args.get("board")) as (kb, conn):
         # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
         # parking would bypass the completion judge (see kanban_block, #38696).
@@ -933,7 +937,10 @@ def _handle_schedule(args: dict, **kw) -> str:
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
-        return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
+        extra = {"reason": reason}
+        if norm_wait is not None:
+            extra["wait"] = norm_wait
+        return _ok_landed(kb, conn, tid, "scheduled", **extra)
 
 
 @_kanban_handler("kanban_request_review")
@@ -1370,12 +1377,22 @@ def _handle_continue(args: dict, **kw) -> str:
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
-# kanban_list / kanban_unblock route the board and are hidden from task workers.
 from tools import kanban_tools_structural as _structural
 
+_STRUCTURAL_RUNTIME = _structural.SqliteStructuralRuntime(
+    worker_guard=_worker_guard,
+    board=_board,
+    worker_run_id=_worker_run_id,
+    check=_check,
+    redact=_redact,
+    ok=_ok,
+    ok_landed=_ok_landed,
+)
+
+# kanban_list / kanban_unblock route the board and are hidden from task workers.
 _ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
 _TOOLS = (
-    *_structural.entries(_kanban_handler, worker_guard=_worker_guard, worker_run_id=_worker_run_id),
+    *_structural.entries(_kanban_handler, _STRUCTURAL_RUNTIME),
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),

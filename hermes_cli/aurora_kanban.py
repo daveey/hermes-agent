@@ -587,10 +587,15 @@ class AuroraKanbanClient:
 
     def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human", question: str = "Blocked",
                     choices: list[dict[str, Any]] | None = None, human_request: dict[str, Any] | None = None,
-                    session_id: str | None = None) -> dict[str, Any]:
-        return self._lease_post(run_id, "block", {"lease_token": lease_token, "block_kind": block_kind,
-                                                  "question": question, "choices": list(choices or []),
-                                                  "human_request": human_request, "session_id": session_id or None})
+                    session_id: str | None = None, clear_authority: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "lease_token": lease_token, "block_kind": block_kind,
+            "question": question, "choices": list(choices or []),
+            "human_request": human_request, "session_id": session_id or None,
+        }
+        if clear_authority:
+            body["clear_authority"] = clear_authority
+        return self._lease_post(run_id, "block", body)
 
     def list_lanes(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/lanes")

@@ -150,6 +150,21 @@ def aurora_server():
                     entry = {"id": len(state.attachments.get(cid, [])) + 1, "filename": body["filename"], "sha256": body["sha256"]}
                     state.attachments.setdefault(cid, []).append(entry)
                     return self._send(201, {"attachment": entry})
+                if action == "holds":
+                    card = state.cards[cid]
+                    card["status"] = "blocked"
+                    card["red"] = True
+                    card["block_kind"] = "needs_input"
+                    card["blocking_question"] = body["question"]
+                    card["blocking_choices"] = body.get("choices") or []
+                    card["current_run_id"] = None
+                    return self._send(200, {"hold": {"id": "hold-1", "kind": body["kind"], "state": "active"}, "card": card})
+                if action == "waits":
+                    card = state.cards[cid]
+                    card["status"] = "scheduled"
+                    card["current_run_id"] = None
+                    card["metadata"] = {**(card.get("metadata") or {}), "scheduled_until": body["wake_deadline_at"]}
+                    return self._send(200, {"wait": {"id": "wait-1", "kind": body["kind"], "state": "waiting"}, "card": card})
                 if action == "unblock":
                     state.cards[cid]["status"] = "ready"
                     return self._send(200, {"card": state.cards[cid]})
@@ -347,13 +362,13 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
     assert patches[-1]["expected_run_id"] == aurora_server.run_id
     assert patches[-1]["lease_token"] == aurora_server.lease_token
 
-    # Re-arm running for probe-only continue -> 24h backstop via /schedule
+    # Re-arm running for probe-backed continue -> 24h backstop via /schedule with explicit wait
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
     res2 = json.loads(registry.dispatch("kanban_continue", {
         "checkpoint": "Waiting on CI run #42",
-        "wait": {"kind": "github_run", "gh_run_id": 42},
         "wake_check": "gh run view 42 --json status -q '.status == \"completed\"'",
+        "wait": {"kind": "github_run", "gh_run_id": 42, "repo": "softmax-universe/daveey-hermes"},
         "check_every": 300,
     }))
     assert res2["ok"] is True and res2["status"] == "scheduled" and res2["wake_at"]
@@ -402,24 +417,44 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     atts = json.loads(registry.dispatch("kanban_attachments", {}))
     assert atts["ok"] is True and len(atts["attachments"]) == 1
 
-    # Schedule extracts SCHEDULED_UNTIL from reason
+    # Schedule extracts SCHEDULED_UNTIL from reason with zero Scheduled: comment spam
+    comments_before_sched = len(aurora_server.comments)
     sched = json.loads(registry.dispatch("kanban_schedule", {
         "reason": "Hold for release window SCHEDULED_UNTIL=2026-12-02T00:00:00Z",
     }))
     assert sched["ok"] is True and sched["status"] == "scheduled"
+    assert len(aurora_server.comments) == comments_before_sched
     sched_req = [extra["body"] for m, p, _q, extra in aurora_server.requests
                  if m == "POST" and p == "/v1/cards/t_aaa/schedule"][-1]
     assert sched_req["scheduled_until"] == "2026-12-02T00:00:00Z"
 
-    # Block clamps long choice labels to <= 60 chars
+    # Unstructured human ask via kanban_block is rejected for worker runs in favor of kanban_ask_human
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    unstructured = json.loads(registry.dispatch("kanban_block", {
+        "reason": "Pick rollout option",
+        "kind": "needs_input",
+    }))
+    assert unstructured["ok"] is False and unstructured["code"] == "use_kanban_ask_human"
+
+    # Structured v1 human_request (or kanban_ask_human) clamps long choice labels to <= 60 chars
     long_label = "A" * 90
     blocked = json.loads(registry.dispatch("kanban_block", {
         "reason": "Pick rollout option",
         "kind": "needs_input",
-        "choices": [{"label": long_label, "value": "opt_a"}],
+        "choices": [
+            {"label": long_label, "value": "opt_a"},
+            {"label": "Hold rollout", "value": "opt_b"},
+        ],
         "human_request": {
             "action": "Pick rollout option",
-            "choices": [{"label": long_label, "value": "opt_a"}],
+            "situation": "Staging checks green.",
+            "tried": "Verified canary metrics.",
+            "why_human": "Production cutover requires owner selection.",
+            "choices": [
+                {"label": long_label, "value": "opt_a"},
+                {"label": "Hold rollout", "value": "opt_b"},
+            ],
         },
     }))
     assert blocked["ok"] is True and blocked["status"] == "blocked"
@@ -427,6 +462,37 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
                  if m == "POST" and p == f"/v1/leases/{aurora_server.run_id}/block"][-1]
     assert len(block_req["choices"][0]["label"]) == 60
     assert len(block_req["human_request"]["choices"][0]["label"]) == 60
+
+    # End-to-end kanban_ask_human, kanban_wait, and kanban_depend_on over live HTTP ControlPlaneClient
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    asked = json.loads(registry.dispatch("kanban_ask_human", {
+        "ask_kind": "decision",
+        "title": "Select rollout target",
+        "situation": "Staging validated.",
+        "tried": "Ran smoke suite.",
+        "why_human": "Owner picks region.",
+        "choices": [
+            {"id": "west", "label": "us-west-2", "consequence": "Primary region"},
+            {"id": "east", "label": "us-east-1", "consequence": "Secondary region"},
+        ],
+    }))
+    assert asked["ok"] is True and aurora_server.cards["t_aaa"]["status"] == "blocked"
+
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    waited = json.loads(registry.dispatch("kanban_wait", {
+        "wait": {"kind": "github_pr_checks", "repo": "softmax-universe/daveey-hermes", "pr_number": 5075},
+        "deadline_at": "2026-12-03T06:00:00Z",
+    }))
+    assert waited["ok"] is True and aurora_server.cards["t_aaa"]["status"] == "scheduled"
+
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    dep = json.loads(registry.dispatch("kanban_depend_on", {
+        "prerequisite_card_ids": ["t_bbb"],
+    }))
+    assert dep["ok"] is True and ("t_aaa", "t_bbb") in aurora_server.dependencies
 
     # Runtime hooks never open SQLite under Aurora
     assert kt.register_current_worker_from_env() is True
@@ -449,8 +515,8 @@ def test_explicit_aurora_flag_without_url_never_falls_back(monkeypatch, no_sqlit
 
 @pytest.mark.parametrize("missing", ["HERMES_CONTROL_PLANE_RUN_ID", "HERMES_CONTROL_PLANE_LEASE_TOKEN"])
 @pytest.mark.parametrize("tool_name", [
-    "kanban_complete", "kanban_continue", "kanban_block", "kanban_schedule",
-    "kanban_ask_human", "kanban_wait", "kanban_depend_on",
+    "kanban_complete", "kanban_continue", "kanban_block", "kanban_ask_human",
+    "kanban_schedule", "kanban_wait", "kanban_depend_on",
     "kanban_request_review", "kanban_request_changes", "kanban_heartbeat", "kanban_attach",
 ])
 def test_partial_worker_binding_fails_closed(aurora_server, monkeypatch, no_sqlite, missing, tool_name):
