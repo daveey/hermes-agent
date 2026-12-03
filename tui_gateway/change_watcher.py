@@ -298,15 +298,40 @@ def _sessions_sig():
     return tuple(None if location is None else _session_db_content_sig(location) for location in locations)
 
 
+_project_home_signals: dict[str, tuple[object, int]] = {}
+
+
 def _projects_sig():
-    """Per-file stat signature of projects.db (+ WAL) for the watcher home and every served
-    sibling profile. The CLI and other windows write projects.db directly — nothing in
-    their process touches this gateway's transports — so the file is the only shared
-    signal, exactly like state.db (#53046, #56757)."""
-    return _files_sig(
-        root / name
-        for root in _watched_homes()
-        for name in ("projects.db", "projects.db-wal"))
+    """Watch the writer-selected store for every served home, never a SQLite shadow.
+
+    Aurora revisions are committed and profile-scoped. A failed read leaves the
+    watcher's prior baseline intact; it is not evidence of a changed project.
+    SQLite keeps the existing database/WAL stat contract.
+    """
+    from .project_changes import project_revision
+
+    signatures = []
+    roots = _watched_homes()
+    active = {str(root) for root in roots}
+    for stale in _project_home_signals.keys() - active:
+        del _project_home_signals[stale]
+    for root in roots:
+        key = str(root)
+        previous, generation = _project_home_signals.get(key, (None, 0))
+        try:
+            revision = _under_home(key, lambda: project_revision(root))
+            if revision is None:
+                revision = _files_sig(root / name for name in ("projects.db", "projects.db-wal"))
+        except Exception:  # health: allow BLE001 -- isolate an unavailable home's authoritative store; never fall back to its SQLite shadow
+            signatures.append((key, generation))
+            continue
+        if previous is not None and revision != previous:
+            generation += 1
+        # First success (including after initial outage) establishes a baseline,
+        # not committed-change evidence. Later recovery compares the last good read.
+        _project_home_signals[key] = (revision, generation)
+        signatures.append((key, generation))
+    return tuple(signatures)
 
 
 def _pairing_sig():

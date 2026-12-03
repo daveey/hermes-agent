@@ -26,6 +26,21 @@ IDs are preserved for kanban `project_id` linkage. The sqlite-shaped adapter
 supports rows, cursors, explicit transactions, commit/rollback and close; schema
 creation belongs to CP migrations, not client opens.
 
+Projects list invalidation follows the same primary selection, not SQLite shadow
+mtimes. CP migration `021_projects_revision.sql` adds one `change_revisions` row
+per changed profile. Row triggers on all four project tables advance it inside
+the writer's transaction; rollbacks, unchanged updates, zero-row writes and
+conflict-ignore inserts do not advance it. The bridge role can only read its own
+profile's revision, not forge it. The gateway checks the scalar on its existing
+2-second `projects.changed` watch (0.5-second HTTP socket timeout per profile),
+retains a separate last-successful baseline per active home on CP errors, and
+retries on the next tick without blocking healthy Aurora or SQLite homes. A first
+successful read seeds its baseline without claiming a committed change; recovery
+compares any existing last-good baseline. Unwatched homes are pruned from the cache.
+SQLite mode retains database/WAL stats. No local SQLite writes carry notifications.
+Deploy the revision migration before this watcher; an older CP without it cannot
+provide Aurora invalidations, but its failed probe never falls back to SQLite.
+
 Deploy the CP before the core caller. Backfill each profile in a rolled-back dry
 run first, then `INSERT ... ON CONFLICT DO NOTHING` and verify key/count parity.
 Observe the original SQLite database and WAL for at least 24 hours after actual
