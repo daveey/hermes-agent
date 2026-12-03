@@ -142,10 +142,20 @@ async function startFakeGateway(name: string, health: Record<string, unknown>): 
 
 const clientLabel = (page: Page) =>
   page.evaluate(() => {
-    const text = document.body.innerText
-    const match = text.match(/client v(\S+)/)
+    const texts = [
+      document.body.innerText,
+      ...Array.from(document.querySelectorAll('[aria-label]'), el => el.getAttribute('aria-label') || '')
+    ]
 
-    return match ? match[1] : null
+    for (const text of texts) {
+      const match = text.match(/client v(\S+)/)
+
+      if (match) {
+        return match[1]
+      }
+    }
+
+    return null
   })
 
 test('client version label follows a switch to another connection', async () => {

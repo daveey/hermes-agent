@@ -796,3 +796,21 @@ def test_review_requested_does_not_wake_a_notify_only_subscription(
     assert adapter.handled == [], (
         "notify-only subscriptions must not be woken by a review handoff"
     )
+
+
+def test_kanban_watchers_disabled_when_aurora_kanban_enabled(tmp_path, monkeypatch):
+    """HERMES_AURORA_KANBAN=1 disables both notifier and dispatcher loops without touching SQLite."""
+    db_path = tmp_path / "should-not-open.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_CP_URL", raising=False)
+
+    monkeypatch.setattr("hermes_cli.kanban_db_connect.connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("SQLite opened")))
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    runner._active_profile_name = lambda: "default"
+
+    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    assert runner._kanban_dispatcher_boot() is None
+    assert not db_path.exists()

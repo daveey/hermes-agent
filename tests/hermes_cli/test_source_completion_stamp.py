@@ -313,3 +313,82 @@ def test_full_checkout_refreshes_release_tags_before_publishing_identity(tmp_pat
     assert stamp is not None
     assert (stamp["baseVersion"], stamp["distance"]) == (versions[1][1], 1)
     assert stamp["commit"] == commit == git(checkout, "rev-parse", "HEAD")
+
+
+def test_finish_update_waits_for_checkout_build_lock_without_update_marker(tmp_path, monkeypatch):
+    """--finish-update waits boundedly when DesktopBuildLock/hermes-update.lock is held without an update marker."""
+    root = _repo(tmp_path)
+    (root / "hermes_cli").mkdir()
+    (root / "hermes_cli" / "source_completion.py").touch()
+    marker = _sandboxed_marker(tmp_path, monkeypatch)
+    _completion_dependencies(monkeypatch, lambda **_kwargs: True)
+    monkeypatch.setattr("pm.environments.activate_dependencies", lambda root: None)
+
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from pathlib import Path\n"
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+                "from hermes_cli.update_lock import UpdateLock\n"
+                "lock = UpdateLock(install_root=Path(sys.argv[1]))\n"
+                "assert lock.acquire_checkout(Path(sys.argv[1]))\n"
+                "sys.stdout.write('locked\\n'); sys.stdout.flush()\n"
+                "sys.stdin.read()\n"
+                "lock._drop_checkout()\n"
+            ),
+            str(root),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout.readline().strip() == "locked"
+    assert not marker.exists()
+
+    refused = threading.Event()
+    acquire = UpdateLock.acquire
+
+    def observed_acquire(lock):
+        taken = acquire(lock)
+        if not taken:
+            refused.set()
+        return taken
+
+    monkeypatch.setattr(UpdateLock, "acquire", observed_acquire)
+    outcome: dict = {}
+
+    def run_finish():
+        try:
+            outcome["exit"] = main(["--source", str(root), "--finish-update", "--prepared"])
+        except BaseException as exc:  # health: allow BLE001 -- reported below
+            outcome["error"] = repr(exc)
+
+    worker = threading.Thread(target=run_finish)
+    worker.start()
+    try:
+        wait_until(lambda: refused.is_set() or not worker.is_alive(), timeout=30,
+                   what="--finish-update to observe the held checkout lock")
+    finally:
+        holder.communicate("")
+    worker.join(timeout=60)
+
+    assert outcome == {"exit": 0}
+    assert (root / "install-stamp.json").is_file()
+
+
+def test_finish_update_refuses_immediately_when_update_marker_is_live(tmp_path, monkeypatch, foreign_pid):
+    """--finish-update must not wait when a live .hermes-update-in-progress updater owns the marker."""
+    root = _repo(tmp_path)
+    (root / "hermes_cli").mkdir()
+    (root / "hermes_cli" / "source_completion.py").touch()
+    marker = _sandboxed_marker(tmp_path, monkeypatch)
+    marker.write_text(f"{foreign_pid}\n{int(time.time())}\n", encoding="utf-8")
+    _completion_dependencies(monkeypatch, lambda **_kwargs: True)
+    monkeypatch.setattr("pm.environments.activate_dependencies", lambda root: None)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="an update is still running"):
+        main(["--source", str(root), "--finish-update", "--prepared"])
+    assert time.monotonic() - started < 5.0

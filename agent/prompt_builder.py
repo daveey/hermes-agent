@@ -262,10 +262,10 @@ SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skil
 
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
-    "You have been assigned ONE task from the shared board at `~/.hermes/kanban.db`. Your task id is in "
-    "`$HERMES_KANBAN_TASK`; your workspace is `$HERMES_KANBAN_WORKSPACE`. The `kanban_*` tools in your schema are your "
-    "primary coordination surface — they write directly to the shared SQLite DB and work regardless of terminal "
-    "backend (local/docker/modal/ssh).\n"
+    "You have been assigned ONE task from the shared Kanban board (Aurora control plane when configured, or the "
+    "local profile board). Your task id is in `$HERMES_KANBAN_TASK`; your workspace is `$HERMES_KANBAN_WORKSPACE`. "
+    "The `kanban_*` tools in your schema are your primary coordination surface — they route directly to the active "
+    "Kanban store and work regardless of terminal backend (local/docker/modal/ssh).\n"
     "\n"
     "## Lifecycle\n\n"
     "1. **Orient.** Call `kanban_show()` first (no args — it defaults to your task). The response includes title, "

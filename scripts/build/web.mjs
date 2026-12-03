@@ -154,6 +154,7 @@ if (isMain(import.meta.url)) {
       : frontendArgs(process.argv.slice(2), { icons: { type: 'string' } })
     const result = await buildWeb(options)
     console.log(`built ${result.index}`)
+    process.exit(0)
   } catch (error) {
     console.error(error)
     process.exitCode = 1

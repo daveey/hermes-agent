@@ -759,6 +759,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'developer-guide/contributing',
         'developer-guide/worktree-ui-dev',
+        'developer-guide/upstream-merge',
         {
           type: 'category',
           label: 'Architecture',

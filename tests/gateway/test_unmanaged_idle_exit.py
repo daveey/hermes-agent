@@ -159,3 +159,28 @@ def test_secondary_local_session_adapter_does_not_count_as_messaging(tmp_path, m
         assert "telegram" in run_idle_exit.busy_reason(runner, window=0.2)
     finally:
         db.close()
+
+
+def test_kanban_busy_skips_sqlite_when_aurora_owns_kanban(tmp_path, monkeypatch):
+    """Aurora-owned kanban never scans local kanban.db; non-Aurora scans stay read-only."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_CP_URL", raising=False)
+
+    conn = kbc.connect()
+    try:
+        kb.create_task(conn, title="pending local work", assignee="worker")
+    finally:
+        conn.close()
+
+    assert run_idle_exit._kanban_busy() == "kanban work on board default"
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setattr(kb, "list_boards", lambda **_kw: (_ for _ in ()).throw(AssertionError("scanned local boards")))
+    assert run_idle_exit._kanban_busy() is None

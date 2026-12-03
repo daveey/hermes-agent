@@ -9,7 +9,7 @@ Two failure modes this file pins (independent review R15):
   ``import``/``step()`` literals) and every module they reach must start the
   suite that runs it, or be one of the classifier's declared shared hubs.
 * **Dead dispatch.** A lane the classifier sets can still never reach its job:
-  ``desktop_updater=true`` with ``python=false`` used to skip ``tests-os``
+  an unmatched lane with ``python=false`` used to skip ``tests-os``
   entirely. Here the REAL classifier's output is replayed through the REAL
   workflow files (composite action -> ``ci.yaml`` detect outputs -> job
   ``if:``/``with:`` -> the called workflow's job ``if:`` -> the rendered step),
@@ -262,7 +262,7 @@ def test_replay_evaluator_follows_actions_semantics():
                          ids=lambda c: "-".join(n for n, on in zip(_GATED, c) if on) or "none")
 def test_every_set_lane_reaches_its_consumer_whatever_the_other_lanes_say(combo):
     """The R15 hole was a parent ``if:`` keyed on ``python`` alone: a TypeScript-only
-    change to the hand-off's marker reader set ``desktop_updater`` and nothing ran it."""
+    change to the hand-off's marker reader could miss its suite."""
     lanes = {k: False for k in cc.classify(["README.md"])}
     lanes.update(zip(_GATED, combo))
     run = _ci_run(lanes)
@@ -304,8 +304,7 @@ def test_update_owner_change_dispatches_its_suites_end_to_end(path, lanes):
 # Review R6 m11: update-path files whose suites the classifier left off. Some land in a sibling
 # PR of the update stack (update-marker-gate.ts), so the table routes paths, not files on disk.
 _R6_CASES = {
-    # The Desktop gate's marker reader: the hand-off script's contract (desktop_updater) and the
-    # Desktop update E2E that drives the gate.
+    # The Desktop gate's marker reader: the Desktop update E2E that drives the gate.
     "apps/desktop/electron/update-marker-gate.ts": ("e2e_desktop_update",),
     # Stops the backend before a remote update: typecheck/vitest and the hand-off script tests.
     "apps/desktop/electron/remote-lifecycle.ts": ("frontend",),
@@ -392,10 +391,9 @@ def _fixture_lanes_reached(fixture: str) -> dict[str, bool]:
 
 
 def test_marker_corpus_change_runs_every_language_that_reads_it():
-    """The corpus is A7 rule 7's single source of truth for four readers. Classified by
-    path alone it selected ``python`` only: cargo (marker_tests.rs), vitest
-    (update-marker-corpus.test.ts) and the PowerShell corpus test (desktop_updater on
-    the Windows lane) never ran on the PR that edited their expected answers."""
+    """The corpus is A7 rule 7's single source of truth for its readers. Classified by
+    path alone it selected ``python`` only: cargo (marker_tests.rs) and vitest
+    (update-marker-corpus.test.ts) never ran on the PR that edited their expected answers."""
     reached = _fixture_lanes_reached(_CORPUS)
     assert all(reached.values()), f"{_CORPUS}: a corpus consumer's lane never runs: {reached}"
 

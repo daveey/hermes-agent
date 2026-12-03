@@ -348,3 +348,11 @@ class TestNotificationPollerLoopKanbanWiring:
         assert any(tid in text for text in submits), submits
         assert session["_kanban_pending"] == []
         assert session["running"] is True
+
+    def test_aurora_enabled_short_circuits_without_touching_sqlite(self, monkeypatch):
+        tid = _create_subscribed_task()
+        _complete(tid, summary="local row ignored under aurora")
+        monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+        with patch.object(kb, "list_boards", side_effect=AssertionError("local boards queried")), \
+             patch.object(kbc, "connect", side_effect=AssertionError("SQLite opened")):
+            assert _collect_kanban_notifications(_session()) == []

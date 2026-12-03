@@ -30,6 +30,18 @@ _PREPARED = "--prepared"
 #: gateway's background child relaunched onto the new tree); it waits for it, up to this long.
 INSTALLER_LOCK_WAIT_SECONDS = 30 * 60
 
+#: Bounded wait on ``--finish-update`` when a Desktop/build lock holds ``hermes-update.lock``
+#: without an active ``.hermes-update-in-progress`` updater marker.
+FINISH_UPDATE_LOCK_WAIT_SECONDS = 120.0
+
+
+def _finish_update_lock_wait(root: Path) -> float:
+    from hermes_cli.update_lock import checkout_lock_held, read_live_update
+
+    if read_live_update(install_root=root) is None and checkout_lock_held(root):
+        return FINISH_UPDATE_LOCK_WAIT_SECONDS
+    return 0.0
+
 
 def complete_source_checkout(
     root: Path,
@@ -223,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             complete_source_checkout(
                 root, desktop=args.desktop, assume_yes=True,
                 completion_message=None, announce="\n✓ Code updated!", followups=owed,
+                lock_wait=_finish_update_lock_wait(root),
             )
             ok = not owed
         else:

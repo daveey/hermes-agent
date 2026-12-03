@@ -65,7 +65,7 @@ def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict
 EXPOSED_TOOLS: tuple[str, ...] = (
     "web_search", "web_extract",
     "vision_analyze", "image_generate", "skill_view", "skills_list", "text_to_speech",
-    # Kanban handoff tools: stateless (read HERMES_KANBAN_TASK, write kanban.db).
+    # Kanban handoff tools: stateless (read HERMES_KANBAN_TASK / control-plane card env, write active Kanban store).
     # Without them a codex-runtime worker can't report completion and hangs.
     "kanban_complete", "kanban_continue", "kanban_ask_human", "kanban_wait", "kanban_depend_on",
     "kanban_block", "kanban_schedule", "kanban_request_review",

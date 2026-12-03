@@ -89,4 +89,25 @@ describe('compact statusbar items', () => {
 
     expect(screen.getByText('Cache live · 4m')).toBeTruthy()
   })
+
+  it('renders a tooltip on a compact menu trigger even without item.title', async () => {
+    bar([
+      {
+        compact: true,
+        detail: 'Switch connection',
+        icon,
+        id: 'connection-menu',
+        label: 'Gateway A',
+        menuItems: [{ id: 'local', label: 'This device' }],
+        variant: 'menu'
+      }
+    ])
+
+    const trigger = screen.getByRole('button', { name: 'Gateway A' })
+    fireEvent.pointerMove(trigger)
+    fireEvent.mouseEnter(trigger)
+    const tooltip = await screen.findByRole('tooltip')
+    expect(tooltip.textContent).toContain('Gateway A')
+    expect(tooltip.textContent).toContain('Switch connection')
+  })
 })

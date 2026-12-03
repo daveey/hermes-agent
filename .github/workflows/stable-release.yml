@@ -266,7 +266,6 @@ jobs:
     timeout-minutes: 10
     environment: release-signing
     outputs:
-      windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
       baseline: ${{ steps.plan.outputs.baseline }}
     steps:

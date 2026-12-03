@@ -105,6 +105,7 @@ if (isMain(import.meta.url)) {
       ? await buildDeveloperTui()
       : await buildTui(frontendArgs(process.argv.slice(2)))
     console.log(`built ${result.entry}`)
+    process.exit(0)
   } catch (error) {
     console.error(error)
     process.exitCode = 1

@@ -94,11 +94,12 @@ class _FailingClient(_CreateClient):
         return super()._request(method, path, query=query, body=body)
 
 
-def test_aurora_failure_leaves_the_stdin_body_for_the_sqlite_fallback(monkeypatch):
-    """Stdin is read once; when Aurora fails the SQLite create must still see the body."""
+def test_aurora_failure_surfaces_error_instead_of_falling_back(monkeypatch, capsys):
+    """Aurora errors must surface to stderr with non-zero exit rather than returning None."""
     from hermes_cli.kanban_cli_body import read_body
 
     monkeypatch.setattr("sys.stdin", io.StringIO("full body"))
     args = _args(body_file="-")
-    assert try_cli_dispatch("create", args, client=_FailingClient()) is None
+    assert try_cli_dispatch("create", args, client=_FailingClient()) == 1
+    assert "request_id_conflict" in capsys.readouterr().err
     assert read_body(args) == ("full body", None)

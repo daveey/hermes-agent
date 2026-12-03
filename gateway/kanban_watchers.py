@@ -30,7 +30,7 @@ from gateway.kanban_watchers_dispatcher import (
     _log_spawn_results,
     _resolve_dispatcher_settings,
 )
-from hermes_cli import control_plane
+from hermes_cli import aurora_kanban, control_plane
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
@@ -78,8 +78,8 @@ class GatewayKanbanWatchersMixin:
         except Exception as exc:
             logger.warning("kanban notifier: cannot load config (%s); continuing enabled", exc)
             kanban_cfg = {}
-        if control_plane.configured_url(cfg):
-            logger.info("kanban notifier: disabled because Aurora control_plane is configured")
+        if aurora_kanban.is_enabled() or control_plane.configured_url(cfg):
+            logger.info("kanban notifier: disabled because Aurora Kanban owns cards")
             return
         if not kanban_cfg.get("notify_in_gateway", True):
             logger.info("kanban notifier: disabled via config kanban.notify_in_gateway=false")
@@ -232,8 +232,8 @@ class GatewayKanbanWatchersMixin:
         except Exception as exc:
             logger.warning("kanban dispatcher: cannot load config (%s); disabled", exc)
             return None
-        if control_plane.configured_url(cfg):
-            logger.info("kanban dispatcher: disabled because Aurora control_plane is configured")
+        if aurora_kanban.is_enabled() or control_plane.configured_url(cfg):
+            logger.info("kanban dispatcher: disabled because Aurora Kanban owns cards")
             return None
         kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
         if not kanban_cfg.get("dispatch_in_gateway", True):

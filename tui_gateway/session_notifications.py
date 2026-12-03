@@ -573,6 +573,9 @@ def _collect_kanban_notifications(session: dict) -> list:
     session_key = str(session.get("session_key") or "")
     if not session_key or session.get("_finalized"):
         return []
+    from hermes_cli import aurora_kanban, control_plane
+    if aurora_kanban.is_enabled() or control_plane.configured_url():
+        return []
     try:
         from hermes_cli import kanban_db as _kb
     except Exception:

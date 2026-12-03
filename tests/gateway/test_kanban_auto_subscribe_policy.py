@@ -151,3 +151,26 @@ async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkey
         # Restoring the backend leaves the same owner able to serve the next command.
         follow_up = await runner._handle_kanban_command(MessageEvent(text="/kanban list", source=source))
         assert ("survives" in follow_up) is (phase == "subscription")
+
+
+@pytest.mark.asyncio
+async def test_slash_auto_subscribe_skips_sqlite_when_aurora_owns_kanban(tmp_path, monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner, _profile_runtime_scope
+    from hermes_cli import kanban_db_connect as kbc
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = tmp_path / "home"
+    _write_config(home, True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setattr(
+        kbc, "connect",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("SQLite kanban_db opened under Aurora")),
+    )
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    event = MessageEvent(text='/kanban create "aurora" --assignee alice', source=_source())
+    with _profile_runtime_scope(home):
+        assert await runner._kanban_auto_subscribe(event, "t_0123456789abcdef", None) is False

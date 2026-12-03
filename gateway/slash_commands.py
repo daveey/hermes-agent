@@ -410,13 +410,17 @@ class GatewaySlashCommandsMixin(
             return False
 
         def _sub():
+            from hermes_cli import aurora_kanban, control_plane
             from hermes_cli.config import load_config
             from hermes_cli import kanban_db_connect as _kbc
             from hermes_cli import kanban_db_notify as _kbn
 
             # Match kanban_create's opt-out. Read inside the worker so config
             # I/O stays off-loop; asyncio.to_thread carries the profile scope.
-            if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
+            cfg = load_config()
+            if aurora_kanban.is_enabled() or control_plane.configured_url(cfg):
+                return False
+            if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):
                 return False
             conn = _kbc.connect(board=requested_board)
             try:

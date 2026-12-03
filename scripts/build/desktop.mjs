@@ -92,9 +92,16 @@ export async function buildDesktop({ source, out, icons, stamp, nativeDeps, type
 }
 
 if (isMain(import.meta.url)) {
-  const args = frontendArgs(process.argv.slice(2), {
-    icons: { type: 'string' }, stamp: { type: 'string' }, 'native-deps': { type: 'string' },
-    typecheck: { type: 'boolean' }, platform: { type: 'string' },
-  })
-  await buildDesktop({ ...args, nativeDeps: args['native-deps'] })
+  try {
+    const args = frontendArgs(process.argv.slice(2), {
+      icons: { type: 'string' }, stamp: { type: 'string' }, 'native-deps': { type: 'string' },
+      typecheck: { type: 'boolean' }, platform: { type: 'string' },
+    })
+    const result = await buildDesktop({ ...args, nativeDeps: args['native-deps'] })
+    console.log(`built ${result.out}`)
+    process.exit(0)
+  } catch (error) {
+    console.error(error)
+    process.exitCode = 1
+  }
 }

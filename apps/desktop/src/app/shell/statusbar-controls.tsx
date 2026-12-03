@@ -352,7 +352,7 @@ export const StatusbarItemView = memo(function StatusbarItemView({
 
     return (
       <DropdownMenu onOpenChange={setMenuOpen} open={menuOpen}>
-        {item.title ? (
+        {tooltipLabel ? (
           <TooltipProvider delayDuration={0}>
             <Tooltip>
               <TooltipTrigger asChild>{trigger}</TooltipTrigger>
