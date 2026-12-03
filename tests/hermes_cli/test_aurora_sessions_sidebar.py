@@ -5,7 +5,8 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from hermes_cli import aurora_sessions
+from hermes_cli import aurora_sessions, projects_db
+from hermes_constants import get_hermes_home
 from hermes_cli.web_routers import profiles as profiles_router
 from tui_gateway import server as gateway_server
 from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane, _sample_cp_session
@@ -14,6 +15,10 @@ from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane, _sample_cp_sessi
 @pytest.fixture
 def fake_cp(monkeypatch):
     cp = _FakeControlPlane()
+    # This double implements sessions, not the projects SQL bridge. Keep the
+    # unrelated project inventory explicitly disposable and profile-scoped.
+    monkeypatch.setattr(projects_db, "projects_db_path", lambda: get_hermes_home() / "fixture-projects.db")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
     client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(cp.handler))
     aurora_sessions.set_http_client_for_tests(client)
     monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
