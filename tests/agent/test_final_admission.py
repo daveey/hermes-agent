@@ -22,6 +22,23 @@ def register(ctx):
 '''
 
 
+def test_foreground_gate_buffers_without_background_opt_in(held, monkeypatch):
+    from agent.delegation_context import KANBAN_ENV_KEYS, owned_kanban_task
+
+    for key in (*KANBAN_ENV_KEYS, 'HERMES_DELEGATED_CHILD_CONTEXT'):
+        monkeypatch.delenv(key, raising=False)
+    assert owned_kanban_task() == ''
+    plugin = PLUGIN.replace('gate.include_background = True\n', '')
+    result, shown, displayed, server, _ = held(
+        [Text('UNADMITTED request'), Text('Accepted answer.')], plugin_body=plugin)
+    assert result['final_response'] == 'Accepted answer.'
+    assert shown == []
+    assert helpers._assistant_texts(displayed) == ['Accepted answer.']
+    assert len(server.main_requests()) == 2
+    assert 'UNADMITTED request' in str(server.main_requests()[1]['messages'])
+    assert 'UNADMITTED' not in str(result['messages'])
+
+
 def test_hold_retries_privately_and_cleans_history(held):
     result, shown, displayed, server, _ = held(
         [Text('UNADMITTED request'), Text('Accepted answer.')], plugin_body=PLUGIN)

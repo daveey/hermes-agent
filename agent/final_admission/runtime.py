@@ -41,13 +41,13 @@ def _eligible(agent: Any, cb: Callable, background: bool) -> bool:
 
 def begin_turn(agent: Any) -> None:
     """Freeze eligible gates before inference; never read a different profile's manager."""
-    from agent.delegation_context import is_dispatcher_owned_worker_context
+    from agent.delegation_context import owned_kanban_task
     from hermes_cli.plugins import get_plugin_manager
 
     manager = get_plugin_manager()
     background = ((getattr(agent, "platform", "") or "") == "cron"
                   or (getattr(agent, "_delegate_depth", 0) or 0) > 0
-                  or is_dispatcher_owned_worker_context())
+                  or bool(owned_kanban_task()))
     with manager._discovery_lock:
         callbacks = tuple(cb for cb in manager.iter_hook_callbacks(HOOK) if _eligible(agent, cb, background))
         agent._final_admission = Admission(manager, callbacks)

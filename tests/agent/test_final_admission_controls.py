@@ -1,6 +1,10 @@
 """Admission selection and failure controls through the real PluginManager dispatch."""
+import os
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
+
+from agent.delegation_context import delegated_child_context, owned_kanban_task
 
 import pytest
 
@@ -14,7 +18,10 @@ from agent.conversation_compression import _is_real_user_message
 def runtime(monkeypatch):
     manager = plugins.PluginManager()
     monkeypatch.setattr(plugins, 'get_plugin_manager', lambda: manager)
-    monkeypatch.setattr('agent.delegation_context.is_dispatcher_owned_worker_context', lambda: False)
+    for key in tuple(os.environ):
+        if key.startswith(('HERMES_KANBAN', 'HERMES_CONTROL_PLANE')) or key == 'HERMES_DELEGATED_CHILD_CONTEXT':
+            monkeypatch.delenv(key)
+    assert owned_kanban_task() == ''
     monkeypatch.setattr(plugins, '_resolve_hook_callback_timeout', lambda: 0.1)
     agent = SimpleNamespace(platform='cli', session_id='test', model='fake', _hold_stream=False)
     return agent, manager
@@ -27,7 +34,8 @@ def test_capabilities_are_readonly_and_versioned():
         PRE_FINAL_GATE_CAPABILITIES['replace'] = False
 
 
-@pytest.mark.parametrize('context', ['foreground', 'cron', 'child', 'worker', 'fork', 'disabled-persistence'])
+@pytest.mark.parametrize('context', ['foreground', 'desktop', 'empty-worker', 'cron', 'child', 'worker',
+                                     'aurora-worker', 'fork', 'disabled-persistence'])
 @pytest.mark.parametrize('opt_in', [False, True])
 def test_background_and_fork_opt_ins(runtime, monkeypatch, context, opt_in):
     agent, manager = runtime
@@ -35,18 +43,23 @@ def test_background_and_fork_opt_ins(runtime, monkeypatch, context, opt_in):
         return {'replace': 'safe'}
     guard.include_background = opt_in
     guard.include_forks = opt_in
-    attributes = {'cron': ('platform', 'cron'), 'child': ('_delegate_depth', 1),
-                  'fork': ('_turn_origin', 'review'), 'disabled-persistence': ('_persist_disabled', True)}
+    attributes = {'cron': ('platform', 'cron'), 'desktop': ('platform', 'desktop'),
+                  'child': ('_delegate_depth', 1), 'fork': ('_turn_origin', 'review'),
+                  'disabled-persistence': ('_persist_disabled', True)}
     if context in attributes:
         setattr(agent, *attributes[context])
-    if context == 'worker':
-        monkeypatch.setattr('agent.delegation_context.is_dispatcher_owned_worker_context', lambda: True)
+    if context in {'worker', 'child', 'empty-worker'}:
+        monkeypatch.setenv('HERMES_KANBAN_TASK', '   ' if context == 'empty-worker' else 'test-worker')
+    if context == 'aurora-worker':
+        monkeypatch.setenv('HERMES_CONTROL_PLANE_CARD_ID', 'test-worker')
     manager._hooks[admission.HOOK] = [guard]
-    admission.begin_turn(agent)
-    eligible = opt_in or context == 'foreground'
-    assert bool(agent._final_admission.callbacks) is eligible
-    assert agent._hold_stream is eligible
-    assert admission.terminal_text(agent, 'raw') == ('safe' if eligible else 'raw')
+    with delegated_child_context() if context == 'child' else nullcontext():
+        assert owned_kanban_task() == ('test-worker' if context in {'worker', 'aurora-worker'} else '')
+        admission.begin_turn(agent)
+        eligible = opt_in or context in {'foreground', 'desktop', 'empty-worker'}
+        assert agent._final_admission.callbacks == ((guard,) if eligible else ())
+        assert agent._hold_stream is eligible
+        assert admission.terminal_text(agent, 'raw') == ('safe' if eligible else 'raw')
 
 
 def test_snapshot_survives_reload_and_resets_next_turn(runtime):
