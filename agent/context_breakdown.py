@@ -8,8 +8,11 @@ provenance; category estimates are not exact tokenizer counts or gate authority.
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from agent.i18n import t
 
@@ -217,7 +220,7 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
     if context_max:
         context_used = min(context_used, context_max)
 
-    return {
+    payload = {
         **breakdown,
         "context_max": context_max,
         "context_percent": max(0, min(100, round(context_used / context_max * 100))) if context_max else 0,
@@ -227,6 +230,100 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
         "model": getattr(agent, "model", "") or "",
         "prompt_cache": cache_window_payload(agent),
     }
+    sweeper = read_sweeper_telemetry_summary(session_id=str(getattr(agent, "session_id", "") or "").strip() or None)
+    if sweeper:
+        payload["sweeper"] = sweeper
+    return payload
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def _validated_grafana_sweeper_url(hermes_home: Path) -> Optional[str]:
+    from hermes_cli.config_backend import config_exists, read_config_doc_readonly
+
+    cfg_path = hermes_home / "config.yaml"
+    if not config_exists(cfg_path):
+        return None
+    try:
+        cfg = read_config_doc_readonly(cfg_path)
+    except (OSError, ValueError):
+        return None
+    telemetry_cfg = cfg.get("telemetry") if isinstance(cfg, dict) else None
+    base = telemetry_cfg.get("grafana_url") if isinstance(telemetry_cfg, dict) else None
+    if not isinstance(base, str) or not base.strip():
+        return None
+    try:
+        parsed = urlsplit(base.strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or "@" in parsed.netloc:
+        return None
+    clean_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+    return f"{clean_base}/d/hermes-sweeper?from=now-24h"
+
+
+def read_sweeper_telemetry_summary(session_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Read local compaction, session-rotate, and agy-sweeper JSON rollups for detail popovers."""
+    from hermes_constants import get_hermes_home
+
+    hermes_home = Path(get_hermes_home())
+    comp = _read_json_dict(hermes_home / "cache" / "compaction_telemetry.json")
+    rot = _read_json_dict(hermes_home / "session-rotate" / "metrics.json")
+    agy_env = os.environ.get("AGY_SWEEPER_SUMMARY_PATH")
+    agy_path = Path(agy_env).expanduser() if agy_env else (Path.home() / ".local" / "state" / "agy-sweeper" / "telemetry_summary.json")
+    agy = _read_json_dict(agy_path)
+    grafana_url = _validated_grafana_sweeper_url(hermes_home)
+
+    if not comp and not rot and not agy and not grafana_url:
+        return None
+
+    sid = str(session_id or "").strip()
+    per_comp_map = comp.get("per_session")
+    per_rot_map = rot.get("per_session")
+    raw_comp = per_comp_map.get(sid) if sid and isinstance(per_comp_map, dict) else None
+    raw_rot = per_rot_map.get(sid) if sid and isinstance(per_rot_map, dict) else None
+    per_comp = raw_comp if isinstance(raw_comp, dict) else {}
+    per_rot = raw_rot if isinstance(raw_rot, dict) else {}
+    session_reclaimed = int(per_comp.get("reclaimed") or 0) + int(per_rot.get("tokens_saved") or 0)
+    session_compactions = int(per_comp.get("count") or 0)
+
+    summary: dict[str, Any] = {
+        "session_reclaimed": session_reclaimed,
+        "session_compactions": session_compactions,
+        "compactions_total": int(comp.get("compactions_total") or 0),
+        "tokens_reclaimed_total": int(comp.get("tokens_reclaimed_total") or 0),
+        "prepared_hits_total": int(comp.get("prepared_hits_total") or 0),
+        "sessions_affected": int(comp.get("sessions_affected") or 0),
+        "session_hits_max": int(comp.get("session_hits_max") or 0),
+        "session_hits_avg": float(comp.get("session_hits_avg") or 0.0),
+        "rotations_total": int(rot.get("rotations_total") or 0),
+        "handoffs_prestaged_total": int(rot.get("handoffs_prestaged_total") or 0),
+        "rotation_tokens_saved_total": int(rot.get("rotation_tokens_saved_total") or 0),
+    }
+    if agy:
+        hits = agy.get("session_hits") if isinstance(agy.get("session_hits"), dict) else {}
+        summary["agy_sweeper"] = {
+            "sweeps_total": int(agy.get("sweeps_total") or 0),
+            "sweep_interval_s": float(agy.get("sweep_interval_s") or 0.0),
+            "total_actions": int(agy.get("total_actions") or 0),
+            "sessions_affected": int(agy.get("sessions_affected") or 0),
+            "session_hits_max": int(hits.get("max") or 0),
+            "session_hits_avg": float(hits.get("avg") or 0.0),
+            "prestaged_handoffs": int(agy.get("prestaged_handoffs") or 0),
+            "prestaged_tokens": int(agy.get("prestaged_tokens") or 0),
+            "rotations_tokens_saved_total": int(agy.get("rotations_tokens_saved_total") or 0),
+        }
+    if grafana_url:
+        summary["grafana_url"] = grafana_url
+    return summary
 
 
 def compute_context_details(agent: Any) -> dict[str, Any]:

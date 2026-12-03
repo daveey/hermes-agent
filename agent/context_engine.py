@@ -216,6 +216,9 @@ class ContextEngine(ABC):
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.compression_count = 0
+        self.compaction_tokens_reclaimed = 0
+        self.last_compaction_tokens_reclaimed = 0
+        self._compaction_reclaimed_sid = ""
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """Tool schemas this engine exposes to the agent (default: none)."""

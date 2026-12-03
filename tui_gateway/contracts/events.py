@@ -346,6 +346,8 @@ class SessionUsagePayload(Payload):
     config_context_length: int | None = None
     context_source: str | None = None
     compression_count: int | None = None
+    compaction_tokens_reclaimed: int | None = None
+    last_compaction_tokens_reclaimed: int | None = None
     avg_latency_s: float | None = None
     tokens_per_s: float | None = None
     last_turn_tokens: int | None = None

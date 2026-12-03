@@ -4,6 +4,7 @@ import { useContext, useMemo } from 'react'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
+import { openExternalLink } from '@/lib/external-link'
 import { Loader2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import type { ContextBreakdown, ContextUsageCategory, UsageStats } from '@/types/hermes'
@@ -92,7 +93,128 @@ export function ContextUsagePanel({ breakdown, compact, loading, usage }: Contex
 
       {!loading && !categories.length && <p className="text-[0.6875rem] text-muted-foreground">{copy.empty}</p>}
 
+      <ContextSweeperTelemetrySection breakdown={breakdown} usage={usage} />
+
       {compact && <CompactConversationRow compact={compact} />}
+    </div>
+  )
+}
+
+interface SweeperRow {
+  testId: string
+  label: string
+  value: string
+}
+
+function buildSweeperRows(
+  breakdown: ContextBreakdown | null,
+  usage: UsageStats,
+  copy: ReturnType<typeof useI18n>['t']['shell']['statusbar']['contextUsagePanel']['sweeper']
+): SweeperRow[] {
+  const sweeper = breakdown?.sweeper
+  const rows: SweeperRow[] = []
+  const sessionReclaimed = Math.max(sweeper?.session_reclaimed ?? 0, usage.compaction_tokens_reclaimed ?? 0)
+  if (sessionReclaimed > 0) {
+    rows.push({
+      testId: 'context-panel-session-reclaimed',
+      label: copy.sessionReclaimed,
+      value: `~${compactNumber(sessionReclaimed)}`
+    })
+  }
+  if (!sweeper) {
+    return rows
+  }
+  const agy = sweeper.agy_sweeper
+  if (agy && agy.sweeps_total > 0) {
+    rows.push({
+      testId: 'context-panel-sweep-cadence',
+      label: copy.sweepCadence,
+      value: copy.sweepValue(Math.round(agy.sweep_interval_s), compactNumber(agy.sweeps_total))
+    })
+  }
+  const totalSaved = sweeper.tokens_reclaimed_total + sweeper.rotation_tokens_saved_total
+  const totalOps = sweeper.compactions_total + sweeper.rotations_total
+  if (totalSaved > 0 || totalOps > 0) {
+    rows.push({
+      testId: 'context-panel-total-compacted',
+      label: copy.totalCompacted,
+      value: copy.compactedValue(compactNumber(totalSaved), compactNumber(totalOps))
+    })
+  }
+  const affected = Math.max(sweeper.sessions_affected, agy?.sessions_affected ?? 0)
+  if (affected > 0) {
+    const staged = agy ? agy.prestaged_handoffs : sweeper.handoffs_prestaged_total
+    rows.push({
+      testId: 'context-panel-sessions-affected',
+      label: copy.sessionsAffected,
+      value:
+        staged > 0
+          ? copy.sessionsStagedValue(compactNumber(affected), compactNumber(staged))
+          : compactNumber(affected)
+    })
+  }
+  const maxHits = Math.max(sweeper.session_hits_max, agy?.session_hits_max ?? 0)
+  if (maxHits > 0) {
+    const avgHits =
+      agy && agy.sessions_affected >= sweeper.sessions_affected ? agy.session_hits_avg : sweeper.session_hits_avg
+    rows.push({
+      testId: 'context-panel-session-hits',
+      label: copy.sessionHits,
+      value: copy.hitsValue(maxHits, avgHits.toFixed(1))
+    })
+  }
+  return rows
+}
+
+function ContextSweeperTelemetrySection({
+  breakdown,
+  usage
+}: {
+  breakdown: ContextBreakdown | null
+  usage: UsageStats
+}) {
+  const { t } = useI18n()
+  const closeMenu = useContext(StatusbarMenuCloseContext)
+  const copy = t.shell.statusbar.contextUsagePanel.sweeper
+  const sweeper = breakdown?.sweeper
+  const rows = buildSweeperRows(breakdown, usage, copy)
+
+  if (rows.length === 0 && !sweeper?.grafana_url) {
+    return null
+  }
+
+  return (
+    <div
+      className="flex flex-col gap-1 border-t border-(--ui-stroke-tertiary) pt-2 text-[0.6875rem]"
+      data-slot="context-sweeper-telemetry"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-muted-foreground">{copy.title}</span>
+
+        {sweeper?.grafana_url && (
+          <button
+            className="inline-flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+            data-testid="context-panel-grafana-link"
+            onClick={() => {
+              closeMenu()
+              openExternalLink(sweeper.grafana_url!)
+            }}
+            type="button"
+          >
+            {copy.grafana}
+            <Codicon aria-hidden="true" name="link-external" size="0.625rem" />
+          </button>
+        )}
+      </div>
+
+      {rows.map(row => (
+        <div className="flex items-center justify-between gap-2" key={row.testId}>
+          <span className="text-muted-foreground">{row.label}</span>
+          <span className="tabular-nums text-foreground" data-testid={row.testId}>
+            {row.value}
+          </span>
+        </div>
+      ))}
     </div>
   )
 }

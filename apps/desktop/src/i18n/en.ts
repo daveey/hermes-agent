@@ -4333,6 +4333,19 @@ export const en: Translations = {
         empty: 'No context data yet',
         loading: 'Loading breakdown…',
         percentFull: percent => `${percent}% Full`,
+        sweeper: {
+          title: 'Sweeper & Compaction',
+          grafana: 'Grafana',
+          sessionReclaimed: 'Reclaimed here',
+          sweepCadence: 'Sweep cadence',
+          sweepValue: (intervalSec, runs) => `Every ${intervalSec}s · ${runs} runs`,
+          totalCompacted: 'Total compacted',
+          compactedValue: (saved, ops) => `${saved} saved · ${ops} ops`,
+          sessionsAffected: 'Chats affected',
+          sessionsStagedValue: (sessions, staged) => `${sessions} · ${staged} staged`,
+          sessionHits: 'Hits / chat',
+          hitsValue: (max, avg) => `max ${max} · avg ${avg}`
+        },
         title: 'Context Usage',
         tokenSummary: (used, max) => `${used} / ${max} Tokens`
       },

@@ -941,6 +941,10 @@ export interface UsageStats {
   calls: number
   /** Successful context compressions in the current live agent runtime. */
   compressions?: number
+  /** Cumulative tokens reclaimed by context compression in this live session. */
+  compaction_tokens_reclaimed?: number
+  /** Tokens reclaimed by the most recent context compression in this live session. */
+  last_compaction_tokens_reclaimed?: number
   context_max?: number
   context_percent?: number
   context_estimated?: boolean
@@ -1014,6 +1018,34 @@ export interface ContextFileSource {
   status: string
 }
 
+export interface AgySweeperFleetSummary {
+  sweeps_total: number
+  sweep_interval_s: number
+  total_actions: number
+  sessions_affected: number
+  session_hits_max: number
+  session_hits_avg: number
+  prestaged_handoffs: number
+  prestaged_tokens: number
+  rotations_tokens_saved_total: number
+}
+
+export interface SweeperTelemetrySummary {
+  session_reclaimed: number
+  session_compactions: number
+  compactions_total: number
+  tokens_reclaimed_total: number
+  prepared_hits_total: number
+  sessions_affected: number
+  session_hits_max: number
+  session_hits_avg: number
+  rotations_total: number
+  handoffs_prestaged_total: number
+  rotation_tokens_saved_total: number
+  agy_sweeper?: AgySweeperFleetSummary
+  grafana_url?: string
+}
+
 export interface ContextBreakdown {
   categories: ContextUsageCategory[]
   context_max: number
@@ -1024,6 +1056,7 @@ export interface ContextBreakdown {
   estimated_total: number
   model?: string
   context_files?: ContextFileSource[]
+  sweeper?: SweeperTelemetrySummary
 }
 
 export interface AnalyticsDailyEntry {

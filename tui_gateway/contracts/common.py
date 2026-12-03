@@ -37,6 +37,8 @@ class Usage(OpenModel):
     total: int = 0
     calls: int = 0
     compressions: int | None = None
+    compaction_tokens_reclaimed: int | None = None
+    last_compaction_tokens_reclaimed: int | None = None
     context_used: int | None = None
     context_max: int | None = None
     context_percent: int | None = None

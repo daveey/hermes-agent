@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -117,6 +117,59 @@ describe('ContextUsagePanel', () => {
       rerender(<ContextUsagePanel breakdown={breakdown} loading={false} usage={{ ...usage, compressions }} />)
       expect(screen.getByTestId('context-panel-compressions').textContent).toBe(`Compressions: ${compressions}`)
     }
+  })
+
+  it('renders sweeper and compaction telemetry metrics and opens Grafana link when clicked', () => {
+    const openExternal = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('hermesDesktop', { openExternal })
+
+    const sweeperBreakdown: ContextBreakdown = {
+      ...breakdown,
+      sweeper: {
+        session_reclaimed: 120_000,
+        session_compactions: 2,
+        compactions_total: 42,
+        tokens_reclaimed_total: 2_500_000,
+        prepared_hits_total: 30,
+        sessions_affected: 14,
+        session_hits_max: 6,
+        session_hits_avg: 3.0,
+        rotations_total: 8,
+        handoffs_prestaged_total: 10,
+        rotation_tokens_saved_total: 500_000,
+        agy_sweeper: {
+          sweeps_total: 689,
+          sweep_interval_s: 20,
+          total_actions: 144,
+          sessions_affected: 33,
+          session_hits_max: 17,
+          session_hits_avg: 4.36,
+          prestaged_handoffs: 11,
+          prestaged_tokens: 3_354_585,
+          rotations_tokens_saved_total: 0
+        },
+        grafana_url: 'https://hermes-hub.tail0f4a29.ts.net:8443/d/hermes-sweeper?from=now-24h'
+      }
+    }
+
+    render(
+      <ContextUsagePanel
+        breakdown={sweeperBreakdown}
+        loading={false}
+        usage={{ ...usage, compressions: 2, compaction_tokens_reclaimed: 120_000 }}
+      />
+    )
+
+    expect(screen.getByTestId('context-panel-session-reclaimed').textContent).toBe('~120k')
+    expect(screen.getByTestId('context-panel-sweep-cadence').textContent).toBe('Every 20s · 689 runs')
+    expect(screen.getByTestId('context-panel-total-compacted').textContent).toBe('3M saved · 50 ops')
+    expect(screen.getByTestId('context-panel-sessions-affected').textContent).toBe('33 · 11 staged')
+    expect(screen.getByTestId('context-panel-session-hits').textContent).toBe('max 17 · avg 4.4')
+
+    fireEvent.click(screen.getByTestId('context-panel-grafana-link'))
+    expect(openExternal).toHaveBeenCalledWith(
+      'https://hermes-hub.tail0f4a29.ts.net:8443/d/hermes-sweeper?from=now-24h'
+    )
   })
 })
 

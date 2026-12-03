@@ -602,6 +602,8 @@ export interface Usage {
   total?: number
   calls?: number
   compressions?: number | null
+  compaction_tokens_reclaimed?: number | null
+  last_compaction_tokens_reclaimed?: number | null
   context_used?: number | null
   context_max?: number | null
   context_percent?: number | null
@@ -3701,6 +3703,8 @@ export interface SessionUsageResult {
   total?: number
   calls?: number
   compressions?: number | null
+  compaction_tokens_reclaimed?: number | null
+  last_compaction_tokens_reclaimed?: number | null
   context_used?: number | null
   context_max?: number | null
   context_percent?: number | null
@@ -3738,6 +3742,7 @@ export interface SessionContextBreakdownResult {
   model: string
   context_files?: ContextFileSource[]
   prompt_cache?: PromptCacheWindow | null
+  sweeper?: SweeperTelemetrySummary | null
 }
 export interface ContextCategory {
   color: string
@@ -3766,6 +3771,34 @@ export interface PromptCacheWindow {
   warming_off?: boolean
   tier_pending?: boolean
   learned?: string | null
+}
+/** ``agent.context_breakdown.read_sweeper_telemetry_summary``. */
+export interface SweeperTelemetrySummary {
+  session_reclaimed?: number
+  session_compactions?: number
+  compactions_total?: number
+  tokens_reclaimed_total?: number
+  prepared_hits_total?: number
+  sessions_affected?: number
+  session_hits_max?: number
+  session_hits_avg?: number
+  rotations_total?: number
+  handoffs_prestaged_total?: number
+  rotation_tokens_saved_total?: number
+  agy_sweeper?: AgySweeperFleetSummary | null
+  grafana_url?: string | null
+}
+/** Fleet summary read from ``agy-sweeper/telemetry_summary.json``. */
+export interface AgySweeperFleetSummary {
+  sweeps_total?: number
+  sweep_interval_s?: number
+  total_actions?: number
+  sessions_affected?: number
+  session_hits_max?: number
+  session_hits_avg?: number
+  prestaged_handoffs?: number
+  prestaged_tokens?: number
+  rotations_tokens_saved_total?: number
 }
 export interface SessionCompressParams {
   session_id: string
@@ -5036,6 +5069,8 @@ export interface SessionStats {
   config_context_length?: number | null
   context_source?: string | null
   compression_count: number
+  compaction_tokens_reclaimed?: number | null
+  last_compaction_tokens_reclaimed?: number | null
   avg_latency_s?: number | null
   tokens_per_s?: number | null
   last_turn_tokens: number
@@ -6199,6 +6234,8 @@ export interface SessionUsagePayload {
   config_context_length?: number | null
   context_source?: string | null
   compression_count?: number | null
+  compaction_tokens_reclaimed?: number | null
+  last_compaction_tokens_reclaimed?: number | null
   avg_latency_s?: number | null
   tokens_per_s?: number | null
   last_turn_tokens?: number | null

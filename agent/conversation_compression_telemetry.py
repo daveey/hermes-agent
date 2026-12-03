@@ -10,13 +10,127 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+from pathlib import Path
+import threading
 import time
 import uuid
 from typing import Any
 
 from agent.compaction_events import publish_attempt
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger("agent.conversation_compression")
+_ROLLUP_LOCK = threading.Lock()
+_MAX_ROLLUP_SESSIONS = 500
+
+
+def _flock_ex(fh: Any) -> None:
+    try:
+        import fcntl
+    except ImportError:
+        return
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+
+def _flock_un(fh: Any) -> None:
+    try:
+        import fcntl
+    except ImportError:
+        return
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _record_compaction_rollup(agent: Any, compressor: Any, payload: dict[str, Any]) -> None:
+    """Persist cumulative compaction & reclaimed-token rollup + update live compressor counters."""
+    reclaimed = max(0, int(payload.get("tokens_reclaimed") or 0))
+    sid = str(payload.get("session_id") or getattr(agent, "session_id", "") or "").strip()
+    if compressor is not None:
+        prev_sid = getattr(compressor, "_compaction_reclaimed_sid", "")
+        cur_count = getattr(compressor, "compression_count", 0)
+        cur_count_int = cur_count if isinstance(cur_count, int) and not isinstance(cur_count, bool) else 0
+        prev_count = getattr(compressor, "_compaction_reclaimed_count", 0)
+        reset_seen = (sid != prev_sid and bool(sid or prev_sid)) or cur_count_int < prev_count
+        prev_total = 0 if reset_seen else int(getattr(compressor, "compaction_tokens_reclaimed", 0) or 0)
+        compressor.compaction_tokens_reclaimed = prev_total + reclaimed
+        compressor.last_compaction_tokens_reclaimed = reclaimed
+        compressor._compaction_reclaimed_sid = sid
+        compressor._compaction_reclaimed_count = cur_count_int
+
+    cache_dir = Path(get_hermes_home()) / "cache"
+    rollup_path = cache_dir / "compaction_telemetry.json"
+    lock_path = cache_dir / "compaction_telemetry.lock"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    with _ROLLUP_LOCK:
+        with lock_path.open("a+", encoding="utf-8") as lf:
+            _flock_ex(lf)
+            try:
+                data: dict[str, Any] = {}
+                if rollup_path.is_file():
+                    try:
+                        parsed = json.loads(rollup_path.read_text(encoding="utf-8-sig"))
+                        if isinstance(parsed, dict):
+                            data = parsed
+                    except (OSError, json.JSONDecodeError):
+                        data = {}
+
+                data["compactions_total"] = int(data.get("compactions_total") or 0) + 1
+                data["tokens_reclaimed_total"] = int(data.get("tokens_reclaimed_total") or 0) + reclaimed
+                data["tokens_before_total"] = int(data.get("tokens_before_total") or 0) + max(
+                    0, int(payload.get("tokens_before") or 0)
+                )
+                data["tokens_after_total"] = int(data.get("tokens_after_total") or 0) + max(
+                    0, int(payload.get("tokens_after") or 0)
+                )
+                if payload.get("prepared_summary"):
+                    data["prepared_hits_total"] = int(data.get("prepared_hits_total") or 0) + 1
+                else:
+                    data["prepared_hits_total"] = int(data.get("prepared_hits_total") or 0)
+
+                per = data.get("per_session")
+                if not isinstance(per, dict):
+                    per = {}
+                now_ts = int(time.time())
+                if sid:
+                    entry = per.get(sid) if isinstance(per.get(sid), dict) else {}
+                    entry["count"] = int(entry.get("count") or 0) + 1
+                    entry["reclaimed"] = int(entry.get("reclaimed") or 0) + reclaimed
+                    entry["last_reclaimed"] = reclaimed
+                    entry["at"] = now_ts
+                    per[sid] = entry
+                    if len(per) > _MAX_ROLLUP_SESSIONS:
+                        oldest = sorted(per.items(), key=lambda kv: int(kv[1].get("at") or 0) if isinstance(kv[1], dict) else 0)
+                        for old_k, _ in oldest[: len(per) - _MAX_ROLLUP_SESSIONS]:
+                            per.pop(old_k, None)
+
+                counts = [
+                    int(v.get("count") or 0)
+                    for v in per.values()
+                    if isinstance(v, dict) and int(v.get("count") or 0) > 0
+                ]
+                affected = len(counts)
+                data["per_session"] = per
+                data["sessions_affected"] = affected
+                data["session_hits_max"] = max(counts) if counts else 0
+                data["session_hits_avg"] = round(sum(counts) / affected, 2) if affected else 0.0
+                data["session_hits"] = {
+                    "sum": sum(counts),
+                    "count": affected,
+                    "buckets": {
+                        "le_1": sum(1 for c in counts if c <= 1),
+                        "le_2": sum(1 for c in counts if c <= 2),
+                        "le_5": sum(1 for c in counts if c <= 5),
+                        "le_10": sum(1 for c in counts if c <= 10),
+                        "le_inf": affected,
+                    },
+                }
+                data["updated_at"] = now_ts
+                tmp = rollup_path.with_name(f".{rollup_path.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp, rollup_path)
+            finally:
+                _flock_un(lf)
 
 
 # Caller-side abort verdicts that only restate an outcome the compressor already classified more precisely:
@@ -141,6 +255,8 @@ def _emit_compression_attempt_telemetry(
         )
         _log_attempt_record(payload)
         publish_attempt(agent, payload)
+        if commit_status == "committed" or history_rewritten:
+            _record_compaction_rollup(agent, compressor, payload)
         from hermes_cli.observability.shared_metrics_events import finish_compression_attempt
 
         finish_compression_attempt(

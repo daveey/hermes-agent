@@ -3775,6 +3775,19 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
         empty: string
         loading: string
         percentFull: (percent: number) => string
+        sweeper: {
+          title: string
+          grafana: string
+          sessionReclaimed: string
+          sweepCadence: string
+          sweepValue: (intervalSec: number, runs: string) => string
+          totalCompacted: string
+          compactedValue: (saved: string, ops: string) => string
+          sessionsAffected: string
+          sessionsStagedValue: (sessions: string, staged: string) => string
+          sessionHits: string
+          hitsValue: (max: number, avg: string) => string
+        }
         title: string
         tokenSummary: (used: string, max: string) => string
       }

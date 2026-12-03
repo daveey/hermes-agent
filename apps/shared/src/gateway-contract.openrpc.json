@@ -5393,6 +5393,59 @@
         "title": "AgentsListResult",
         "type": "object"
       },
+      "AgySweeperFleetSummary": {
+        "additionalProperties": false,
+        "description": "Fleet summary read from ``agy-sweeper/telemetry_summary.json``.",
+        "properties": {
+          "sweeps_total": {
+            "default": 0,
+            "title": "Sweeps Total",
+            "type": "integer"
+          },
+          "sweep_interval_s": {
+            "default": 0.0,
+            "title": "Sweep Interval S",
+            "type": "number"
+          },
+          "total_actions": {
+            "default": 0,
+            "title": "Total Actions",
+            "type": "integer"
+          },
+          "sessions_affected": {
+            "default": 0,
+            "title": "Sessions Affected",
+            "type": "integer"
+          },
+          "session_hits_max": {
+            "default": 0,
+            "title": "Session Hits Max",
+            "type": "integer"
+          },
+          "session_hits_avg": {
+            "default": 0.0,
+            "title": "Session Hits Avg",
+            "type": "number"
+          },
+          "prestaged_handoffs": {
+            "default": 0,
+            "title": "Prestaged Handoffs",
+            "type": "integer"
+          },
+          "prestaged_tokens": {
+            "default": 0,
+            "title": "Prestaged Tokens",
+            "type": "integer"
+          },
+          "rotations_tokens_saved_total": {
+            "default": 0,
+            "title": "Rotations Tokens Saved Total",
+            "type": "integer"
+          }
+        },
+        "title": "AgySweeperFleetSummary",
+        "type": "object"
+      },
       "ApprovalAccessLevel": {
         "enum": [
           "read",
@@ -38999,6 +39052,17 @@
               }
             ],
             "default": null
+          },
+          "sweeper": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SweeperTelemetrySummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -41732,6 +41796,30 @@
             "title": "Compression Count",
             "type": "integer"
           },
+          "compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Compaction Tokens Reclaimed"
+          },
+          "last_compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Compaction Tokens Reclaimed"
+          },
           "avg_latency_s": {
             "anyOf": [
               {
@@ -42275,6 +42363,30 @@
             "default": null,
             "title": "Compression Count"
           },
+          "compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Compaction Tokens Reclaimed"
+          },
+          "last_compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Compaction Tokens Reclaimed"
+          },
           "avg_latency_s": {
             "anyOf": [
               {
@@ -42453,6 +42565,30 @@
             ],
             "default": null,
             "title": "Compressions"
+          },
+          "compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Compaction Tokens Reclaimed"
+          },
+          "last_compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Compaction Tokens Reclaimed"
           },
           "context_used": {
             "anyOf": [
@@ -47129,6 +47265,92 @@
         "title": "SudoRequestParams",
         "type": "object"
       },
+      "SweeperTelemetrySummary": {
+        "additionalProperties": false,
+        "description": "``agent.context_breakdown.read_sweeper_telemetry_summary``.",
+        "properties": {
+          "session_reclaimed": {
+            "default": 0,
+            "title": "Session Reclaimed",
+            "type": "integer"
+          },
+          "session_compactions": {
+            "default": 0,
+            "title": "Session Compactions",
+            "type": "integer"
+          },
+          "compactions_total": {
+            "default": 0,
+            "title": "Compactions Total",
+            "type": "integer"
+          },
+          "tokens_reclaimed_total": {
+            "default": 0,
+            "title": "Tokens Reclaimed Total",
+            "type": "integer"
+          },
+          "prepared_hits_total": {
+            "default": 0,
+            "title": "Prepared Hits Total",
+            "type": "integer"
+          },
+          "sessions_affected": {
+            "default": 0,
+            "title": "Sessions Affected",
+            "type": "integer"
+          },
+          "session_hits_max": {
+            "default": 0,
+            "title": "Session Hits Max",
+            "type": "integer"
+          },
+          "session_hits_avg": {
+            "default": 0.0,
+            "title": "Session Hits Avg",
+            "type": "number"
+          },
+          "rotations_total": {
+            "default": 0,
+            "title": "Rotations Total",
+            "type": "integer"
+          },
+          "handoffs_prestaged_total": {
+            "default": 0,
+            "title": "Handoffs Prestaged Total",
+            "type": "integer"
+          },
+          "rotation_tokens_saved_total": {
+            "default": 0,
+            "title": "Rotation Tokens Saved Total",
+            "type": "integer"
+          },
+          "agy_sweeper": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgySweeperFleetSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "grafana_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Grafana Url"
+          }
+        },
+        "title": "SweeperTelemetrySummary",
+        "type": "object"
+      },
       "SystemBatteryParams": {
         "additionalProperties": false,
         "properties": {
@@ -48691,6 +48913,30 @@
             ],
             "default": null,
             "title": "Compressions"
+          },
+          "compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Compaction Tokens Reclaimed"
+          },
+          "last_compaction_tokens_reclaimed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Compaction Tokens Reclaimed"
           },
           "context_used": {
             "anyOf": [

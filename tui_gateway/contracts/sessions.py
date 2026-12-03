@@ -563,6 +563,38 @@ class PromptCacheWindow(Result):
     learned: str | None = None
 
 
+class AgySweeperFleetSummary(Result):
+    """Fleet summary read from ``agy-sweeper/telemetry_summary.json``."""
+
+    sweeps_total: int = 0
+    sweep_interval_s: float = 0.0
+    total_actions: int = 0
+    sessions_affected: int = 0
+    session_hits_max: int = 0
+    session_hits_avg: float = 0.0
+    prestaged_handoffs: int = 0
+    prestaged_tokens: int = 0
+    rotations_tokens_saved_total: int = 0
+
+
+class SweeperTelemetrySummary(Result):
+    """``agent.context_breakdown.read_sweeper_telemetry_summary``."""
+
+    session_reclaimed: int = 0
+    session_compactions: int = 0
+    compactions_total: int = 0
+    tokens_reclaimed_total: int = 0
+    prepared_hits_total: int = 0
+    sessions_affected: int = 0
+    session_hits_max: int = 0
+    session_hits_avg: float = 0.0
+    rotations_total: int = 0
+    handoffs_prestaged_total: int = 0
+    rotation_tokens_saved_total: int = 0
+    agy_sweeper: AgySweeperFleetSummary | None = None
+    grafana_url: str | None = None
+
+
 class SessionContextBreakdownResult(Result):
     """``agent.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds)
     plus the per-file context manifest (empty until the agent exists)."""
@@ -577,6 +609,7 @@ class SessionContextBreakdownResult(Result):
     model: str
     context_files: list[ContextFileSource] = []
     prompt_cache: PromptCacheWindow | None = None
+    sweeper: SweeperTelemetrySummary | None = None
 
 
 method("session.context_breakdown", params=SessionContextBreakdownParams, result=SessionContextBreakdownResult,

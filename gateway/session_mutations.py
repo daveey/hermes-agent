@@ -371,6 +371,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
         note_compression(authority, ref, live)
     elif operation == 'reset' and applied and live is not None:
         live.compression_count = 0  # a fresh conversation, as main's /new builds a fresh agent
+        live.compaction_tokens_reclaimed = 0
     if editor_servers is not None and (operation == 'branch' or owns_projection):
         # Before the policy publication below, so no execution sees the policy without them.
         from gateway.session_local_mcp import install_editor_mcp

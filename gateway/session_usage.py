@@ -27,6 +27,11 @@ def _finite(value):
     return round(float(value), 2) if value is not None and value == value and 0 < value < 1e6 else None
 
 
+def _int_attr(obj, attr: str) -> int:
+    value = getattr(obj, attr, 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def _context(agent, compressor) -> dict:
     """Main's status-bar context figures (``_get_status_bar_snapshot``), clamped the same way."""
     if compressor is None:
@@ -44,11 +49,17 @@ def _context(agent, compressor) -> dict:
         if anchored is not None and anchored > 0:
             tokens = anchored
     length = max(0, getattr(compressor, "context_length", 0) or 0)
-    return {"last_prompt_tokens": last, "context_tokens": min(tokens, length) if length else tokens,
-            "context_length": length or None,
-            "config_context_length": getattr(compressor, "_config_context_length", None),
-            "context_source": context_display_source(compressor),
-            "compression_count": getattr(compressor, "compression_count", 0) or 0}
+    ctx = {"last_prompt_tokens": last, "context_tokens": min(tokens, length) if length else tokens,
+           "context_length": length or None,
+           "config_context_length": getattr(compressor, "_config_context_length", None),
+           "context_source": context_display_source(compressor),
+           "compression_count": getattr(compressor, "compression_count", 0) or 0}
+    if (ctx["compression_count"] or 0) > 0:
+        if reclaimed := _int_attr(compressor, "compaction_tokens_reclaimed"):
+            ctx["compaction_tokens_reclaimed"] = reclaimed
+        if last_reclaimed := _int_attr(compressor, "last_compaction_tokens_reclaimed"):
+            ctx["last_compaction_tokens_reclaimed"] = last_reclaimed
+    return ctx
 
 
 def _rate_limit(agent):
@@ -152,19 +163,34 @@ def carried_compression_count(live, agent=None) -> int:
     return max(carried if isinstance(carried, int) else 0, own if isinstance(own, int) else 0)
 
 
+def carried_compaction_reclaimed(live, agent=None) -> int:
+    own = _int_attr(getattr(agent, "context_compressor", None), "compaction_tokens_reclaimed")
+    carried = getattr(live, "compaction_tokens_reclaimed", 0)
+    return max(carried if isinstance(carried, int) and not isinstance(carried, bool) else 0, own)
+
+
 def note_compression(authority, ref, live) -> None:
     """A committed (never an exact-retried) compress: one more compaction than the evicted agent saw."""
     agent = None
     with contextlib.suppress(AttributeError, KeyError):  # a runner without an agent cache has none
         agent = authority.agent(ref)
     live.compression_count = carried_compression_count(live, agent) + 1
+    live.compaction_tokens_reclaimed = carried_compaction_reclaimed(live, agent)
 
 
 def seed_compression_count(live, agent) -> None:
     compressor = getattr(agent, "context_compressor", None)
     if live is not None and compressor is not None:
         with contextlib.suppress(Exception):
-            compressor.compression_count = carried_compression_count(live, agent)
+            count = carried_compression_count(live, agent)
+            compressor.compression_count = count
+            reclaimed = carried_compaction_reclaimed(live, agent)
+            if reclaimed > 0:
+                compressor.compaction_tokens_reclaimed = reclaimed
+            compressor._compaction_reclaimed_count = count
+            sid = str(getattr(agent, "session_id", "") or getattr(live, "session_id", "") or "").strip()
+            if sid:
+                compressor._compaction_reclaimed_sid = sid
 
 
 def tui_usage(stats: dict) -> dict:
@@ -186,6 +212,12 @@ def tui_usage(stats: dict) -> dict:
                      context_source=source, context_estimated=source != "provider_usage")
     if stats.get("context_source") is not None:  # a compressor, sized or not (``_get_usage``'s ``if comp``)
         usage["compressions"] = stats.get("compression_count") or 0
+        reclaimed = stats.get("compaction_tokens_reclaimed")
+        if isinstance(reclaimed, int) and not isinstance(reclaimed, bool) and reclaimed > 0:
+            usage["compaction_tokens_reclaimed"] = reclaimed
+        last_reclaimed = stats.get("last_compaction_tokens_reclaimed")
+        if isinstance(last_reclaimed, int) and not isinstance(last_reclaimed, bool) and last_reclaimed > 0:
+            usage["last_compaction_tokens_reclaimed"] = last_reclaimed
     prompt_total, cache_read = stats.get("prompt_tokens") or 0, stats.get("cache_read_tokens") or 0
     if prompt_total > 0 and cache_read > 0:
         usage["cache_hit_pct"] = max(0, min(100, round(cache_read / prompt_total * 100)))
@@ -285,8 +317,11 @@ def snapshot_usage(authority, ref, agent) -> dict | None:
     called the model answers as its ``session.usage`` frames do; otherwise (no agent since a restart, or one
     not used yet) the stored row answers, with no ``t/s`` since latency is not stored."""
     if agent is not None and getattr(agent, "session_api_calls", 0):
+        live = authority.sessions.get(ref.session_id)
         result = usage_stats(agent)
-        result["compression_count"] = carried_compression_count(authority.sessions.get(ref.session_id), agent)
+        result["compression_count"] = carried_compression_count(live, agent)
+        if reclaimed := carried_compaction_reclaimed(live, agent):
+            result["compaction_tokens_reclaimed"] = reclaimed
         return tui_usage(result)
     from gateway.session_persistence import authority_persistence
     row = authority_persistence(authority).sessions.get(ref.session_id)
@@ -341,8 +376,11 @@ async def stats(connection, ref, params):
         raise AuthorityRefusal("invalid_params")
     await connection.authority.resolve(connection.actor, ref)
     agent = connection.authority.agent(ref)
+    live = connection.authority.sessions.get(ref.session_id)
     result = usage_stats(agent)
-    result["compression_count"] = carried_compression_count(connection.authority.sessions.get(ref.session_id), agent)
+    result["compression_count"] = carried_compression_count(live, agent)
+    if reclaimed := carried_compaction_reclaimed(live, agent):
+        result["compaction_tokens_reclaimed"] = reclaimed
     if agent is None:
         warm_until = await asyncio.to_thread(stored_warm_until, connection.authority, ref)
         if warm_until is not None:

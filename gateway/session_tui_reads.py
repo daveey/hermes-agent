@@ -159,7 +159,7 @@ async def context_breakdown(connection, ref, params) -> dict:
     from gateway.session_commands import _session_workspace
 
     def build():
-        from agent.context_breakdown import compute_session_context_breakdown
+        from agent.context_breakdown import compute_session_context_breakdown, read_sweeper_telemetry_summary
         from agent.context_file_sources import context_file_sources_for_agent
         store = authority_persistence(authority)
         with owner_scope(authority), _session_workspace(authority.runner, live.source):
@@ -174,15 +174,20 @@ async def context_breakdown(connection, ref, params) -> dict:
                      if row is not None else (None,) * 5))
             cached = live.context_breakdown
             if cached is not None and cached[0] == key:
-                return dict(cached[1])
-            conversation = _model_history(store, tip)
-            if agent is None:
-                payload = _stored_breakdown(row, conversation, usage, tip=tip, store=store)
+                result = dict(cached[1])
             else:
-                payload = compute_session_context_breakdown(agent, conversation)
-                payload['context_files'] = context_file_sources_for_agent(agent)
-            live.context_breakdown = (key, payload)
-            return dict(payload)
+                conversation = _model_history(store, tip)
+                if agent is None:
+                    payload = _stored_breakdown(row, conversation, usage, tip=tip, store=store)
+                else:
+                    payload = compute_session_context_breakdown(agent, conversation)
+                    payload['context_files'] = context_file_sources_for_agent(agent)
+                live.context_breakdown = (key, payload)
+                result = dict(payload)
+            sweeper = read_sweeper_telemetry_summary(session_id=tip)
+            if sweeper:
+                result['sweeper'] = sweeper
+            return result
     return await asyncio.to_thread(build)
 
 
