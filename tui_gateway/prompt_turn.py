@@ -1583,6 +1583,11 @@ def _run_admitted_prompt(
             _recover_turn_exception(sid, session, st, e)
             automation_replay.plan_for_turn(st, {"error": f"{type(e).__name__}: {e}"})
             automation_replay.schedule_for_turn(session, st)
+        except BaseException:
+            # SystemExit (ConfigBackendUnavailable) / KeyboardInterrupt still run finally;
+            # do not record those exits as a successful turn_total.
+            _turn_err = True
+            raise
         finally:
             _et.record(
                 "turn_stages",
