@@ -27,6 +27,8 @@ REQUIRED_FILES: tuple[str, ...] = (
     "apps/desktop/src/app/chat/sidebar/owner-chats.ts",
     "apps/desktop/src/app/chat/sidebar/owner-chats.test.ts",
     "apps/desktop/src/app/chat/sidebar/use-plugin-session-filters.ts",
+    "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.tsx",
+    "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.test.tsx",
     "apps/desktop/src/app/chat/sidebar/filter-menu.tsx",
     "apps/desktop/src/app/chat/sidebar/gateway-device-icon.tsx",
     "apps/desktop/src/app/chat/sidebar/session-row-card-squares.tsx",

@@ -22,6 +22,7 @@ import {
   useState
 } from 'react'
 
+import { SessionStatusFilterStrip } from '@/app/chat/sidebar/session-status-filter-strip'
 import { ShellMenuItems } from '@/app/context-menu/shell-menu-items'
 import { PORTAL_CHAT_BAR_HEIGHT, TITLEBAR_DRAG_HANDLE_WIDTH } from '@/app/shell/titlebar'
 import { ActionsContextMenu, type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
@@ -110,7 +111,6 @@ import { KeepAlivePaneSlot, useStablePaneHosts } from './keep-alive-panes'
 import { MainPaneTop } from './main-pane-top'
 import { PaneBody } from './pane-body'
 import { usePanelTitlebar } from './panel-titlebar'
-import { SessionsTabStripSlot } from './sessions-tab-strip'
 import { useActiveTabVisible } from './tab-strip-scroll'
 import { paneChrome } from './track-model'
 import { useZoneFrameAttrs, zoneFrameStyle } from './zone-frame'
@@ -532,7 +532,7 @@ export function TreeGroupStripTrailing({
 }) {
   return (
     <>
-      <SessionsTabStripSlot minimized={minimized} panes={shown} />
+      <SessionStatusFilterStrip minimized={minimized} panes={shown} />
       {stripTrailing}
       {minimizable && (
         <button

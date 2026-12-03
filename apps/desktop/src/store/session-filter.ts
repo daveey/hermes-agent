@@ -1,64 +1,64 @@
 import { atom } from 'nanostores'
 
-import { registry } from '@/contrib/registry'
-import type { Contribution } from '@/contrib/types'
 import type { SessionInfo } from '@/hermes'
+import { Codecs, persistentAtom } from '@/lib/persisted'
 
-// Session-list filters — the `sessions.filter` registry area. A plugin (the
-// lanes strip) narrows the desktop session list by CONTRIBUTING a predicate;
-// core still owns rendering and ANDs every contribution with its own filters.
-// Same shape as `sidebarNav.prefs` (./sidebar-nav.ts): a contribution is
-// attributed and dropped by the loader's per-plugin disposer on disable /
-// reload, so the rows come back on their own.
+export const CARD_FILTER_CATEGORIES = [
+  'red',
+  'pink',
+  'orange',
+  'green',
+  'amber',
+  'deploy',
+  'blue',
+  'grey',
+  'violet'
+] as const
 
-export const SESSION_FILTER_AREA = 'sessions.filter'
+export type CardFilterCategory = (typeof CARD_FILTER_CATEGORIES)[number]
 
-/** Payload (`data`) of a `sessions.filter` contribution. */
-export interface SessionFilterContribution {
-  /** Whether the session stays listed. Contributions AND together. A `match`
-   *  that is not a function or throws counts as matching (fail-open). */
-  match: (session: SessionInfo) => boolean
-  /** Human label for the filter (reserved for the filter indicator). */
-  label?: string
-  /** Called when the user clears the sidebar filters, so the plugin can drop
-   *  its own selection. Errors are swallowed. */
-  onClear?: () => void
-}
+const VALID_CARD_FILTER_CATEGORIES = new Set<string>(CARD_FILTER_CATEGORIES)
 
-const warned = new Set<string>()
-
-function warnOnce(id: string, reason: string, error?: unknown): void {
-  if (warned.has(id)) {
-    return
-  }
-
-  warned.add(id)
-  console.warn(`[sessions.filter] contribution "${id}" ${reason}; treating it as matching`, error ?? '')
-}
-
-/** AND over every contribution's `data.match`. Pure. An empty list matches
- *  everything; a contribution whose `match` is not a function or throws counts
- *  as matching (console.warn once per contribution id). */
-export function applySessionFilters(session: SessionInfo, contributions: readonly Contribution[]): boolean {
-  for (const c of contributions) {
-    const match = (c.data as Partial<SessionFilterContribution> | undefined)?.match
-
-    if (typeof match !== 'function') {
-      warnOnce(c.id, '`match` is not a function')
-
-      continue
-    }
-
+const cardFilterCategoriesCodec = {
+  decode: (raw: string): readonly CardFilterCategory[] => {
     try {
-      if (!match(session)) {
-        return false
-      }
-    } catch (error) {
-      warnOnce(c.id, '`match` threw', error)
-    }
-  }
+      const parsed = JSON.parse(raw) as unknown
 
-  return true
+      if (!Array.isArray(parsed)) {
+        return []
+      }
+
+      return parsed.filter((item): item is CardFilterCategory => typeof item === 'string' && VALID_CARD_FILTER_CATEGORIES.has(item))
+    } catch {
+      return []
+    }
+  },
+  encode: (value: readonly CardFilterCategory[]): string => JSON.stringify(value)
+}
+
+/** Selected card-status categories in the Sessions tab strip (multi-select). */
+export const $cardStatusFilter = persistentAtom<readonly CardFilterCategory[]>(
+  'hermes.desktop.cardStatusFilter',
+  [],
+  cardFilterCategoriesCodec
+)
+
+/** Whether sessions with no open kanban cards are selected in the Sessions tab strip. */
+export const $cardNoCardsFilter = persistentAtom<boolean>('hermes.desktop.cardNoCardsFilter', false, Codecs.bool)
+
+export function toggleCardStatusFilter(category: CardFilterCategory): void {
+  const prev = $cardStatusFilter.get()
+
+  $cardStatusFilter.set(prev.includes(category) ? prev.filter(k => k !== category) : [...prev, category])
+}
+
+export function toggleCardNoCardsFilter(): void {
+  $cardNoCardsFilter.set(!$cardNoCardsFilter.get())
+}
+
+export function clearCardStatusFilters(): void {
+  $cardStatusFilter.set([])
+  $cardNoCardsFilter.set(false)
 }
 
 /** Whether the session has any open kanban card: the fields the row's card
@@ -74,26 +74,9 @@ export function sessionHasOpenCards(session: SessionInfo): boolean {
   )
 }
 
-/** Run every contribution's `onClear` (each in its own try/catch). */
-export function clearSessionFilterContributions(): void {
-  for (const c of registry.getArea(SESSION_FILTER_AREA)) {
-    const onClear = (c.data as Partial<SessionFilterContribution> | undefined)?.onClear
-
-    if (typeof onClear !== 'function') {
-      continue
-    }
-
-    try {
-      onClear()
-    } catch (error) {
-      console.warn(`[sessions.filter] contribution "${c.id}" onClear threw`, error)
-    }
-  }
-}
-
-/** The sidebar's session list with core filters applied but WITHOUT plugin
- *  session filters. Published by ChatSidebar while mounted; read via the SDK's
- *  `useSidebarSessions`. */
-export const $sidebarSessionsPrePlugin = atom<readonly SessionInfo[]>([])
+/** The sidebar's session list with core & gateway filters applied, BEFORE the
+ *  card-status tab-strip filter. Published by ChatSidebar while mounted and
+ *  read by SessionStatusFilterStrip. */
+export const $sidebarSessionsPreCardFilter = atom<readonly SessionInfo[]>([])
 
 export { $renderedSidebarSessions } from './sidebar-rendered-sessions'

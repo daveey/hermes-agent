@@ -4,12 +4,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { SessionTabAccent } from '@/app/chat/session-tab-accent'
 import { resolveSessionStripe, SessionRowStatusStripe } from '@/app/chat/sidebar/session-row-stripe'
 import { usePluginSessionFilters } from '@/app/chat/sidebar/use-plugin-session-filters'
-import { registry } from '@/contrib/registry'
 import type { DesktopConnectionsRegistry } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $hiddenGatewayIds } from '@/store/gateway-visibility'
-import { $sidebarSessionsPrePlugin, SESSION_FILTER_AREA, type SessionFilterContribution } from '@/store/session-filter'
+import { $cardNoCardsFilter, $cardStatusFilter, $sidebarSessionsPreCardFilter, clearCardStatusFilters } from '@/store/session-filter'
 import { $renderedSidebarSessions } from '@/store/sidebar-rendered-sessions'
 
 function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionInfo {
@@ -35,7 +34,8 @@ afterEach(() => {
   cleanup()
   $hiddenGatewayIds.set([])
   $connectionsRegistry.set(null)
-  $sidebarSessionsPrePlugin.set([])
+  $sidebarSessionsPreCardFilter.set([])
+  clearCardStatusFilters()
 })
 
 describe('resolveSessionStripe & SessionRowStatusStripe', () => {
@@ -104,7 +104,7 @@ describe('resolveSessionStripe & SessionRowStatusStripe', () => {
 })
 
 describe('usePluginSessionFilters', () => {
-  it('filters by hidden gateways and SESSION_FILTER_AREA contributions and publishes pre-plugin sessions', () => {
+  it('filters by hidden gateways and core card-status filters and publishes pre-card-filter sessions', () => {
     $connectionsRegistry.set({
       connections: [
         { id: 'hub', kind: 'ssh', label: 'hub', tokenPreview: '', tokenSet: false },
@@ -127,26 +127,14 @@ describe('usePluginSessionFilters', () => {
       return null
     }
 
-    const filterData: SessionFilterContribution = {
-      label: 'Active cards only',
-      match: session => (session.kanban_active ?? 0) > 0
-    }
+    $cardStatusFilter.set(['blue'])
+    $cardNoCardsFilter.set(false)
 
-    const unregister = registry.register({
-      area: SESSION_FILTER_AREA,
-      data: filterData,
-      id: 'test-filter'
+    act(() => {
+      render(<Probe sessions={[s1, s2, s3]} />)
     })
 
-    try {
-      act(() => {
-        render(<Probe sessions={[s1, s2, s3]} />)
-      })
-
-      expect(latest.map(s => s.id)).toEqual(['s1'])
-      expect($sidebarSessionsPrePlugin.get().map(s => s.id)).toEqual(['s1', 's2'])
-    } finally {
-      unregister()
-    }
+    expect(latest.map(s => s.id)).toEqual(['s1'])
+    expect($sidebarSessionsPreCardFilter.get().map(s => s.id)).toEqual(['s1', 's2'])
   })
 })

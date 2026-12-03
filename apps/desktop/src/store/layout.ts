@@ -19,7 +19,6 @@ import {
   type TreeSide
 } from '@/components/pane-shell/tree/store'
 import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
-import { $registryVersion, registry } from '@/contrib/registry'
 import { connectionScopedAtom } from '@/lib/connection-scoped'
 import { LAYOUT_KEYS } from '@/lib/layout-persistence'
 import { type Codec, Codecs, persistentAtom } from '@/lib/persisted'
@@ -32,7 +31,7 @@ import { $paneStates, ensurePaneRegistered, setPaneOpen, setPaneWidthOverride } 
 import { $showAllProfiles, setShowAllProfiles } from './profile'
 import type { PullRequestBucket } from './pull-requests'
 import type { SessionStatusBucket } from './session-dot-state'
-import { clearSessionFilterContributions, SESSION_FILTER_AREA } from './session-filter'
+import { $cardNoCardsFilter, $cardStatusFilter, clearCardStatusFilters } from './session-filter'
 
 export const SIDEBAR_DEFAULT_WIDTH = 237
 export const SIDEBAR_MAX_WIDTH = 360
@@ -435,16 +434,18 @@ export const $sidebarFiltersActive: ReadableAtom<boolean> = computed(
     $sidebarPrFilter,
     $sidebarShowArchived,
     $hiddenGatewayIds,
-    $registryVersion
+    $cardStatusFilter,
+    $cardNoCardsFilter
   ],
-  (statuses, projects, profiles, prs, archived, hiddenGateways) =>
+  (statuses, projects, profiles, prs, archived, hiddenGateways, cardStatuses, cardNoCards) =>
     statuses.length > 0 ||
     projects.length > 0 ||
     profiles.length > 0 ||
     prs.length > 0 ||
     archived ||
     hiddenGateways.length > 0 ||
-    registry.getArea(SESSION_FILTER_AREA).length > 0
+    cardStatuses.length > 0 ||
+    cardNoCards
 )
 
 /** Anything at all moved off the shipped view — what makes a reset worth
@@ -965,7 +966,7 @@ function clearSidebarFilters() {
   $sidebarPrFilter.set([])
   $sidebarShowArchived.set(false)
   $hiddenGatewayIds.set([])
-  clearSessionFilterContributions()
+  clearCardStatusFilters()
 }
 
 /** Every knob the filter menu owns, back to the sidebar as it ships. Ordering
