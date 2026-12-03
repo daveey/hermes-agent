@@ -10,6 +10,31 @@ description: "Durable SQLite-backed task board for coordinating multiple Hermes 
 
 Hermes Kanban is a durable task board, shared across all your Hermes profiles, that lets multiple named agents collaborate on work without fragile in-process subagent swarms. Every task is a row in `~/.hermes/kanban.db`; every handoff is a row anyone can read and write; every worker is a full OS process with its own identity.
 
+### Read-only Aurora actionability census
+
+With `control_plane.url` configured, run:
+
+```bash
+hermes kanban --board default stranded --json --limit 1000
+```
+
+This GET-only operational report uses the selected Aurora client, never a local SQLite
+board. It proves listing completeness against metrics before and after the census;
+transport errors, malformed counts, nonconvergence and full unpaginated API pages
+produce a nonzero exit without a success report. The default board is the global
+Aurora census; another board selects its named lane. `--after` paginates displayed
+rows only: counts still cover the entire census.
+
+Rows expose the accountable owner, next action, blocker, trigger, recorded deadline
+and independent unknown/violation flags. Missing deadlines remain `UNKNOWN`; a zero
+known-violation count with unknown evidence is not verified closure. Existing recorded
+obligations count only while their revision, owner and episode binding remain valid.
+The report does not backfill deadlines, reopen cards, release holds, retry work, or
+change providers. It is not a replacement for native-panel QA or an authorized
+legacy-card custody handoff. A legacy card absent from Aurora must be reconciled by
+its existing authorized owner; absence from this report does not prove data loss.
+Without configured Aurora, this command refuses rather than certifying a local board.
+
 ### Completion checkpoints before the iteration cap
 
 Dispatcher-owned workers get one checkpoint notice near 90% of their finite iteration

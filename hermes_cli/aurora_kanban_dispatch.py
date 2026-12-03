@@ -428,7 +428,13 @@ def _cli_governors(_args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | 
     return 0
 
 
+def _cli_stranded(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
+    from hermes_cli.stranded.cli import command
+    return command(args, cli, as_json)
+
+
 _CLI_HANDLERS: dict[str, Callable[[Any, AuroraKanbanClient, bool], int | None]] = {
+    "stranded": _cli_stranded,
     "list": _cli_list,
     "ls": _cli_list,
     "show": _cli_show,

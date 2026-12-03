@@ -187,6 +187,11 @@ _BOARD_SPECS = [
 
 # Top-level ``hermes kanban <action>`` records, in ``--help`` order.
 _SPECS = [
+    _cmd("stranded", [
+        _json_flag(),
+        _arg("--limit", type=int, default=100, help="Displayed rows (1..1000); counts cover the complete census"),
+        _arg("--after", default="", help="Exclusive task-id cursor for displayed rows"),
+    ], help="Read-only canonical Aurora actionability census; unknown evidence is not success"),
     _cmd("init", help="Create kanban.db if missing (idempotent)"),
     _cmd("boards", children=("boards_action", _BOARD_SPECS),
          help="Manage kanban boards (one board per project / workstream)",

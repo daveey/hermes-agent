@@ -167,6 +167,9 @@ def kanban_command(args: argparse.Namespace) -> int:
                 return aurora_rc
         return kanban_aurora.run(args)
 
+    if action == "stranded":
+        return _cmd_stranded_unavailable(args)
+
     # `boards …` manages board metadata and the current-board pointer itself, so it must ignore
     # the `--board` routing override (else `--board beta boards show` reports beta).
     if action == "boards":
@@ -1352,7 +1355,13 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
                              ("task_id", "ok", "reason", "fanout", "child_ids", "new_title"), _decompose_ok_line)
 
 
+def _cmd_stranded_unavailable(args: argparse.Namespace) -> int:
+    from hermes_cli.stranded.cli import unavailable
+    return unavailable(args)
+
+
 _HANDLERS = {
+    "stranded": _cmd_stranded_unavailable,
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
