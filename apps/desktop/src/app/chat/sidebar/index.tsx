@@ -144,6 +144,7 @@ import { type AppView, SIDEBAR_NAV_AREA, type SidebarNavContribution } from '../
 import type { SidebarNavItem } from '../../types'
 import { type NewSessionSplitHandler, startNewSessionDrag } from '../new-session-drag'
 
+import { SidebarPinnedAndBackgroundSections } from './background-section'
 import { SidebarSectionAddButton } from './chrome'
 import { SidebarContributedSections } from './contributed-sections'
 import { SidebarCronJobsSection } from './cron-jobs-section'
@@ -152,6 +153,7 @@ import { buildGatewaySessionGroups, scopeGatewaySessionGroups, useGatewaySession
 import { SidebarLoadMoreRow } from './load-more-row'
 import { navItemActive, NavItemTrailing, useSidebarNavItems } from './nav-items'
 import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
+import { ownerChatPolicy } from './owner-chats'
 import { filterSessionsByProfileScope } from './profile-scope'
 import { ProfileRail } from './profile-switcher'
 import { ProjectDialog } from './project-dialog'
@@ -645,11 +647,10 @@ export function ChatSidebar({
     [pinnedIdentitySet]
   )
 
-  // What the project tree drops: pins (they live in their own section) plus
-  // anything the active filters exclude, so filtering works the same whether
-  // you're looking at the flat list or the lanes.
+  // What the project tree drops: pins, synthetic kanban owners, and filtered-out rows.
   const isHiddenFromProjects = useCallback(
-    (session: SessionInfo) => isPinnedSession(session) || (filtersNarrow && !sessionMatchesFilters(session)),
+    (session: SessionInfo) =>
+      ownerChatPolicy.hiddenFromProjects(session, isPinnedSession, filtersNarrow, sessionMatchesFilters),
     [isPinnedSession, filtersNarrow, sessionMatchesFilters]
   )
 
@@ -661,7 +662,7 @@ export function ChatSidebar({
   )
 
   const unpinnedAgentSessions = useMemo(
-    () => sortedSessions.filter(s => !isPinnedSession(s)),
+    () => sortedSessions.filter(s => !ownerChatPolicy.outsideOrdinaryLists(s, isPinnedSession)),
     [sortedSessions, isPinnedSession]
   )
 
@@ -1659,7 +1660,7 @@ export function ChatSidebar({
             )}
 
             {!trimmedQuery && (
-              <SidebarSessionsSection
+              <SidebarPinnedAndBackgroundSections
                 activeSessionId={activeSidebarSessionId}
                 // Inbox style rides whichever view is active — pinned rows
                 // included, so one column never mixes card and inline
