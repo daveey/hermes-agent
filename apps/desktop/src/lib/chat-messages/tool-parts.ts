@@ -972,6 +972,55 @@ export function sealOpenToolParts(messages: ChatMessage[]): ChatMessage[] {
   return changed ? next : messages
 }
 
+/**
+ * Unseal a transiently sealed-without-result tool call (cleared `completedAt`,
+ * message re-marked `pending`) when live progress proves it is still running.
+ * Returns the input array unchanged when nothing matches.
+ */
+export function unsealToolPart(messages: ChatMessage[], toolId: string): ChatMessage[] {
+  if (!toolId) {
+    return messages
+  }
+
+  let changed = false
+
+  const next = messages.map(message => {
+    if (message.role !== 'assistant') {
+      return message
+    }
+
+    let partChanged = false
+
+    const parts = message.parts.map(part => {
+      if (
+        part.type !== 'tool-call' ||
+        part.toolCallId !== toolId ||
+        part.result !== undefined ||
+        part.completedAt === undefined ||
+        part.isError ||
+        part.interrupted
+      ) {
+        return part
+      }
+
+      partChanged = true
+      const { completedAt: _completedAt, ...unsealed } = part
+
+      return unsealed
+    })
+
+    if (!partChanged) {
+      return message
+    }
+
+    changed = true
+
+    return { ...message, parts, pending: true }
+  })
+
+  return changed ? next : messages
+}
+
 // ── Stored-tool conversion (hydration path) ────────────────────────────────
 
 export function textFromUnknown(value: unknown, depth = 0): string {

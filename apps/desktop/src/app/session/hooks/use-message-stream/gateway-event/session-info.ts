@@ -754,6 +754,7 @@ export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
             // empty placeholders; on the normal path message.complete
             // already settled everything and this is a no-op.
             heartbeatSettledStreamId,
+            lastActivityDescription: null,
             messages,
             pendingBranchGroup: null,
             streamId: null,

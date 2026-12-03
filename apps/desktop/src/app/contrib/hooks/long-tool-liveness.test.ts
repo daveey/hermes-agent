@@ -51,6 +51,24 @@ describe('long-running tool liveness in Desktop UI', () => {
     expect($sessionStates.get()[RUNTIME]?.lastActivityDescription).toBeNull()
   })
 
+  it('treats authoritative active_turn_state waiting_tool as working even if status lags as idle', () => {
+    rehydrateLiveSessionStatuses({
+      sessions: [
+        {
+          active_turn_state: 'waiting_tool',
+          id: RUNTIME,
+          last_active: Math.floor(Date.now() / 1000),
+          last_activity_description: 'terminal command running (90s elapsed)',
+          session_key: STORED,
+          status: 'idle'
+        }
+      ]
+    })
+
+    expect($sessionStates.get()[RUNTIME]?.busy).toBe(true)
+    expect($sessionStates.get()[RUNTIME]?.lastActivityDescription).toBe('terminal command running (90s elapsed)')
+  })
+
   it('unseals a sealed-without-result tool call and updates lastActivityDescription when tool.progress arrives', () => {
     publishSessionState(RUNTIME, {
       ...createClientSessionState(STORED),

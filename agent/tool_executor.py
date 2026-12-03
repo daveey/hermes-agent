@@ -604,12 +604,9 @@ def _run_tool_activity_heartbeat(
     label: str,
     interval: float = _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S,
     worker_tid: int | None = None,
-    progress_reporter=None,
 ) -> None:
     from agent.activity_tracking import run_tool_activity_heartbeat  # health: allow PLC0415 -- sibling module
-    run_tool_activity_heartbeat(
-        agent, stop_event, label, interval=interval, worker_tid=worker_tid, progress_reporter=progress_reporter,
-    )
+    run_tool_activity_heartbeat(agent, stop_event, label, interval=interval, worker_tid=worker_tid)
 
 
 def _run_with_activity_heartbeat(agent, function_name: str, fn):

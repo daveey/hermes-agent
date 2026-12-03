@@ -42,6 +42,7 @@ export {
   stripPendingClarifyProjectionForCache,
   toolCallOwnerMessageId,
   toolEventOwnerMessageId,
+  unsealToolPart,
   upsertToolPart,
   withUniqueToolCallIdsWithinMessage
 } from './tool-parts'

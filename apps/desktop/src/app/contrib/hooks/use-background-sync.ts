@@ -811,6 +811,15 @@ export function resetTypingActivityTracking(): void {
  * `running: false` edge, so the row keeps spinning and the busy→idle transition
  * that paints the green "your turn" dot never fires. Reaping runtimes that
  * vanish between polls restores both. */
+function isLiveSessionWorking(session: LiveSessionStatusItem, needsInput: boolean): boolean {
+  return (
+    session.status === 'working' ||
+    needsInput ||
+    session.active_turn_state === 'running' ||
+    session.active_turn_state === 'waiting_tool'
+  )
+}
+
 function resolveLiveActivityDescription(
   working: boolean,
   session: LiveSessionStatusItem,
@@ -852,7 +861,7 @@ export function rehydrateLiveSessionStatuses(
     const runtimeSessionId = session.id?.trim()
     const storedSessionId = session.session_key?.trim()
     const needsInput = session.status === 'waiting'
-    const working = session.status === 'working' || needsInput
+    const working = isLiveSessionWorking(session, needsInput)
 
     if (!runtimeSessionId || !storedSessionId) {
       continue

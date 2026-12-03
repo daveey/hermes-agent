@@ -2,7 +2,7 @@ import type { ToolCallMessagePart } from '@assistant-ui/react'
 
 import { isPreviewableTarget, toolPreviewOutcome } from '@/components/assistant-ui/tool/fallback-model'
 import { leaveIntroOnLayout } from '@/components/onboarding/first-run/intro'
-import { toolCallOwnerMessageId } from '@/lib/chat-messages'
+import { toolCallOwnerMessageId, unsealToolPart } from '@/lib/chat-messages'
 import { connectorText, recordOf } from '@/lib/connector-tools'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
@@ -105,44 +105,8 @@ export function handleToolProgressEvent({ deps, event, payload, sessionId }: Gat
     // tool row for the same toolId so it never stays stuck on "Result unavailable".
     if (progressMessage || toolId) {
       deps.updateSessionState(sessionId, state => {
-        let messagesChanged = false
-
-        const messages = toolId
-          ? state.messages.map(message => {
-              if (message.role !== 'assistant') {
-                return message
-              }
-
-              let partChanged = false
-
-              const parts = message.parts.map(part => {
-                if (
-                  part.type === 'tool-call' &&
-                  part.toolCallId === toolId &&
-                  part.result === undefined &&
-                  part.completedAt !== undefined &&
-                  !part.isError &&
-                  !part.interrupted
-                ) {
-                  partChanged = true
-                  const { completedAt: _completedAt, ...unsealed } = part
-
-                  return unsealed
-                }
-
-                return part
-              })
-
-              if (!partChanged) {
-                return message
-              }
-
-              messagesChanged = true
-
-              return { ...message, parts, pending: true }
-            })
-          : state.messages
-
+        const messages = unsealToolPart(state.messages, toolId)
+        const messagesChanged = messages !== state.messages
         const nextActivity = progressMessage ?? state.lastActivityDescription ?? null
 
         if (!messagesChanged && (state.lastActivityDescription ?? null) === nextActivity) {

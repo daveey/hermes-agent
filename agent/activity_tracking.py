@@ -176,10 +176,9 @@ def run_tool_activity_heartbeat(
     label: str,
     interval: float = 30.0,
     worker_tid: int | None = None,
-    progress_reporter=None,
 ) -> None:
     """Stamp ``agent._touch_activity`` and emit ``tool.progress`` every ``interval`` seconds."""
-    from tools.context import is_thread_interrupted  # health: allow PLC0415 -- avoid agent <-> tools import cycle
+    from tools.context import current_tool_progress, is_thread_interrupted  # health: allow PLC0415 -- avoid agent <-> tools import cycle
 
     started = time.monotonic()
     try:
@@ -189,16 +188,17 @@ def run_tool_activity_heartbeat(
             elapsed = int(time.monotonic() - started)
             desc = f"{label} ({elapsed}s elapsed)"
             agent._touch_activity(desc)
-            if progress_reporter is not None:
+            reporter = current_tool_progress()
+            if reporter is not None:
                 with suppress(Exception):
-                    progress_reporter(elapsed, None, desc)
+                    reporter(elapsed, None, desc)
     except Exception:
         logger.debug("tool activity heartbeat failed (ignored)", exc_info=True)
 
 
 def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: float = 30.0):
     """Run ``fn()`` under the activity heartbeat and Aurora ``waiting_tool`` turn state."""
-    from tools.context import current_tool_progress  # health: allow PLC0415 -- avoid agent <-> tools import cycle
+    from agent.memory_provider import spawn_context_thread  # health: allow PLC0415 -- sibling module
 
     session_id = getattr(agent, "session_id", None)
     with _activity_lock(agent):
@@ -206,18 +206,13 @@ def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: floa
         agent._active_tool_count = prev_count + 1
     if prev_count == 0:
         sync_turn_state_safe(session_id, "waiting_tool")
-    progress_reporter = current_tool_progress()
     stop = threading.Event()
-    thread = threading.Thread(
-        target=run_tool_activity_heartbeat,
-        args=(agent, stop, f"tool running: {function_name}"),
-        kwargs={
-            "interval": interval,
-            "worker_tid": threading.current_thread().ident,
-            "progress_reporter": progress_reporter,
-        },
-        daemon=True,
+    thread = spawn_context_thread(
+        run_tool_activity_heartbeat,
         name=f"tool-activity-hb-{function_name[:24]}",
+        daemon=True,
+        args=(agent, stop, f"tool running: {function_name}"),
+        kwargs={"interval": interval, "worker_tid": threading.current_thread().ident},
     )
     thread.start()
     try:
