@@ -6,7 +6,8 @@ import pytest
 from hermes_cli import projects_db
 from hermes_cli.project_store.aurora import Connection
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from tests.hermes_cli.test_projects_aurora import cp_server, home
+
+pytest_plugins = ("tests.hermes_cli.test_projects_aurora",)
 
 
 @pytest.mark.parametrize("linked", [False, True])
