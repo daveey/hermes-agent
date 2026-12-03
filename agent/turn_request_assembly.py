@@ -192,6 +192,13 @@ def assemble_api_request(
 
     evict_stale_outbound_tool_images(api_messages, outbound_retired_image_ids(agent))
 
+    # Rehydrate Aurora Control Plane ``blob://<id>`` image URIs on the wire copy
+    # only; persisted history keeps the lightweight blob ref. Unresolvable blobs
+    # degrade to ``[screenshot]`` so no provider ever receives a raw ``blob://`` URL.
+    from agent.blob_image_hydration import hydrate_blob_image_urls
+
+    hydrate_blob_image_urls(api_messages)
+
     # One-time repeated-heal notice goes out via the status/warning callback, NEVER
     # appended to messages: the cached prompt prefix stays byte-identical.
     try:

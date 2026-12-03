@@ -162,6 +162,43 @@ class ControlPlaneClient:
         except ValueError as exc:
             raise ControlPlaneError(f"{method} {path}: non-JSON response") from exc
 
+    def get_blob(self, blob_id: str, *, max_bytes: Optional[int] = None) -> tuple[bytes, str]:
+        """Fetch raw bytes and Content-Type for a blob stored at ``/v1/blobs/{blob_id}``.
+
+        When *max_bytes* is set, reads at most ``max_bytes + 1`` bytes so callers can
+        detect and reject oversized payloads without buffering unbounded responses.
+        """
+        path = f"/v1/blobs/{_q(blob_id)}"
+        read_limit = (max_bytes + 1) if max_bytes is not None and max_bytes >= 0 else None
+        try:
+            from hermes_cli import aurora_sessions as _aurora_sessions
+            test_client = getattr(_aurora_sessions, "_TEST_CLIENT_OVERRIDE", None)
+        except ImportError:
+            test_client = None
+        if test_client is not None:
+            try:
+                resp = test_client.request("GET", path)
+            except Exception as exc:
+                raise ControlPlaneError(f"GET {path} failed: {exc}") from exc
+            if resp.status_code >= 400:
+                raw = resp.text
+                try:
+                    detail: Any = json.loads(raw)
+                except ValueError:
+                    detail = raw
+                raise ControlPlaneError(
+                    f"HTTP {resp.status_code} GET {path}: {raw[:300]}",
+                    status=resp.status_code,
+                    detail=detail,
+                )
+            ct = str(resp.headers.get("content-type") or "application/octet-stream")
+            raw_content = bytes(resp.content)
+            return (raw_content[:read_limit] if read_limit is not None else raw_content), ct
+        with self._open("GET", path, accept="*/*") as resp:
+            raw_bytes = resp.read(read_limit) if read_limit is not None else resp.read()
+            ct = str(resp.headers.get("Content-Type") or "application/octet-stream")
+        return raw_bytes, ct
+
     # -- cards -------------------------------------------------------------------------------
     def list_cards(self, *, status: Optional[str] = None, lane: Optional[str] = None,
                    tenant: Optional[str] = None, session: Optional[str] = None,

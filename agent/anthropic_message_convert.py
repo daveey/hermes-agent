@@ -170,6 +170,12 @@ def _image_block_from_openai_url(url: str) -> dict[str, Any]:
     rasterizer is installed, anything else unsupported becomes a text placeholder."""
     from tools.vision_tools_image_prep import rasterize_svg_data_url, unsupported_inline_image_media_type
     url = str(url or "").strip()
+    if url.startswith("blob://"):
+        from agent.blob_image_hydration import resolve_blob_image_url
+        resolved = resolve_blob_image_url(url)
+        if resolved is None:
+            return _text_block("[screenshot]")
+        url = resolved
     if not url.startswith("data:"):
         return {"type": "image", "source": {"type": "url", "url": url}}
     unsupported = unsupported_inline_image_media_type(url)

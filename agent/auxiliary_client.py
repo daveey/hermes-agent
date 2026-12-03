@@ -6286,16 +6286,10 @@ def _convert_openai_images_to_anthropic(messages: list) -> list:
             if block_type not in _ANTHROPIC_MEDIA_BLOCKS:
                 new_content.append(block)
                 continue
+            from agent.blob_image_hydration import convert_media_url_to_anthropic_block
             url = (block.get(block_type) or {}).get("url", "")
             anth_type, media_type = _ANTHROPIC_MEDIA_BLOCKS[block_type]
-            if url.startswith("data:"):
-                header, _, b64data = url.partition(",")
-                if ":" in header and ";" in header:
-                    media_type = header.split(":", 1)[1].split(";", 1)[0]
-                source = {"type": "base64", "media_type": media_type, "data": b64data}
-            else:
-                source = {"type": "url", "url": url}
-            new_content.append({"type": anth_type, "source": source})
+            new_content.append(convert_media_url_to_anthropic_block(url, anth_type, media_type))
             changed = True
         converted.append({**msg, "content": new_content} if changed else msg)
     return converted
