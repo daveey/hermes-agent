@@ -1,6 +1,7 @@
 """Cron primary selection never falls back to SQLite; fixtures stay local."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -57,6 +58,47 @@ def test_explicit_fixture_path_stays_sqlite(store, override, filename, tmp_path,
 def test_notepad_clear_without_file_still_visits_primary():
     with pytest.raises(sqlite3.OperationalError):
         notepad.clear_notepad("gone-job")
+
+
+@pytest.mark.parametrize("link_kind", ["directory", "database"])
+def test_symlinked_live_store_never_falls_back(tmp_path, monkeypatch, link_kind):
+    home = tmp_path / "active-home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    target = tmp_path / "linked-store"
+    target.mkdir()
+    cron_dir = home / "cron"
+    if link_kind == "directory":
+        cron_dir.symlink_to(target, target_is_directory=True)
+    else:
+        cron_dir.mkdir()
+        (cron_dir / "executions.db").symlink_to(target / "executions.db")
+    conn = executions._connect()
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT 1")
+    finally:
+        conn.close()
+    assert not (target / "executions.db").exists()
+
+
+@pytest.mark.parametrize("declaration", [
+    "HERMES_AURORA_PRIMARY=1 # primary store",
+    "export HERMES_AURORA_PRIMARY='1'",
+])
+@pytest.mark.parametrize("filename", [".env", "aurora-cp.env"])
+def test_dotenv_primary_syntax_is_not_sqlite_fallback(tmp_path, monkeypatch, declaration, filename):
+    from cron.storage.config import primary_config
+
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    (tmp_path / filename).write_text(declaration + "\n")
+    config = primary_config(tmp_path)
+    assert config is not None
+    assert config.url == "http://127.0.0.1:1"
+    # Parsing must not install file values in the multiplexed process environment.
+    assert "HERMES_AURORA_PRIMARY" not in os.environ
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    assert primary_config(tmp_path) is None
 
 
 def test_config_files_and_scope_bind_active_home(tmp_path, monkeypatch):

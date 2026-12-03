@@ -7,6 +7,8 @@ import socket
 from dataclasses import dataclass
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 
 @dataclass(frozen=True)
 class PrimaryConfig:
@@ -16,16 +18,8 @@ class PrimaryConfig:
 
 
 def _read_env(path: Path) -> dict[str, str]:
-    try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
-    except FileNotFoundError:
-        return {}
-    values = {}
-    for raw in lines:
-        key, sep, value = raw.strip().partition("=")
-        if sep and key and not key.startswith("#"):
-            values[key.strip()] = value.strip().strip("\"'")
-    return values
+    return {key: value for key, value in dotenv_values(path, encoding="utf-8-sig").items()
+            if value is not None}
 
 
 def primary_config(home: Path) -> PrimaryConfig | None:

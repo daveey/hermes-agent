@@ -11,7 +11,7 @@ from hermes_constants import get_hermes_home
 def connect_primary(path: Path) -> Connection | None:
     """Only exact active-home store paths are eligible; explicit fixture paths remain SQLite."""
     home = get_hermes_home().resolve()
-    if path.resolve() not in {home / "cron" / name for name in (
+    if path.resolve() not in {(home / "cron" / name).resolve() for name in (
         "executions.db", "notepad.db", "deliveries.db"
     )}:
         return None
