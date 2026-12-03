@@ -387,6 +387,76 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
     assert len(aurora_server.comments) == before_comments
 
 
+@pytest.mark.parametrize("phase", ["starting", "implementing", "testing", "judging", "pr_open", "merge_queue", None])
+def test_heartbeat_phase_dispatch_to_cp(aurora_server, monkeypatch, no_sqlite, phase):
+    from tools import kanban_tools as kt
+    from tools.registry import registry
+
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    args = {"phase": phase, "phase_detail": "x" * 120} if phase else {"note": "alive"}
+    result = json.loads(registry.dispatch("kanban_heartbeat", args))
+    assert result["ok"] is True
+    body = aurora_server.requests[-1][3]["body"]
+    assert aurora_server.requests[-1][1] == f"/v1/leases/{aurora_server.run_id}/heartbeat"
+    assert body["lease_token"] == aurora_server.lease_token
+    if phase:
+        assert body["phase"] == phase
+        assert body["phase_detail"] == "x" * 120
+    else:
+        assert "phase" not in body and "phase_detail" not in body
+
+
+@pytest.mark.parametrize("client_kind", ["aurora", "control_plane"])
+@pytest.mark.parametrize("fields, expected", [
+    ({}, {}),
+    ({"phase": "testing"}, {"phase": "testing"}),
+    ({"phase_detail": "orphan"}, {}),
+    ({"phase": "testing", "phase_detail": ""}, {"phase": "testing", "phase_detail": ""}),
+])
+def test_heartbeat_clients_optional_fields(aurora_server, no_sqlite, client_kind, fields, expected):
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+
+    client_type = AuroraKanbanClient if client_kind == "aurora" else control_plane.ControlPlaneClient
+    client = client_type(aurora_server.url)
+    client.lease_heartbeat(aurora_server.run_id, aurora_server.lease_token, **fields)
+    body = aurora_server.requests[-1][3]["body"]
+    assert body == {"lease_token": aurora_server.lease_token, **expected}
+
+
+def test_heartbeat_phase_public_schema():
+    from tools.kanban_tools_schemas import KANBAN_HEARTBEAT_SCHEMA
+
+    params = KANBAN_HEARTBEAT_SCHEMA["parameters"]
+    assert params["properties"]["phase"]["enum"] == [
+        "starting", "implementing", "testing", "judging", "pr_open", "merge_queue",
+    ]
+    assert params["properties"]["phase_detail"]["maxLength"] == 120
+    assert "phase" not in params["required"] and "phase_detail" not in params["required"]
+
+
+@pytest.mark.parametrize("args, field", [
+    ({"phase": "unknown"}, "phase"),
+    ({"phase": []}, "phase"),
+    ({"phase": "testing", "phase_detail": "x" * 121}, "phase_detail"),
+    ({"phase": "testing", "phase_detail": 123}, "phase_detail"),
+])
+def test_heartbeat_phase_direct_dispatch_rejects_invalid(aurora_server, monkeypatch, no_sqlite, args, field):
+    from hermes_cli.kanban_aurora_tools import try_tool_dispatch
+
+    env = {
+        "HERMES_CONTROL_PLANE_CARD_ID": "t_aaa",
+        "HERMES_CONTROL_PLANE_RUN_ID": aurora_server.run_id,
+        "HERMES_CONTROL_PLANE_LEASE_TOKEN": aurora_server.lease_token,
+        "HERMES_CONTROL_PLANE_URL": aurora_server.url,
+    }
+    result = json.loads(try_tool_dispatch("kanban_heartbeat", args, env=env))
+    assert result["ok"] is False and field in result["error"]
+    assert aurora_server.requests == []
+
+
 def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server, monkeypatch, no_sqlite):
     from agent.delegation_context import delegated_child_context
     from tools import kanban_tools as kt

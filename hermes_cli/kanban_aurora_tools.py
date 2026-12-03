@@ -1164,6 +1164,17 @@ def _tool_heartbeat(
 ) -> str:
     if not tid:
         return _err("task_id is required")
+    from tools.kanban_tools_schemas import HEARTBEAT_PHASES
+
+    phase = a.get("phase")
+    detail = a.get("phase_detail")
+    if "phase" in a and (not isinstance(phase, str) or phase not in HEARTBEAT_PHASES):
+        return _err(f"phase must be one of {', '.join(HEARTBEAT_PHASES)}")
+    if "phase_detail" in a and (not isinstance(detail, str) or len(detail) > 120):
+        return _err("phase_detail must be a string of at most 120 characters")
+    phase_fields = {"phase": phase} if phase is not None else {}
+    if phase is not None and detail is not None:
+        phase_fields["phase_detail"] = detail
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
         resp = cli.lease_heartbeat(
@@ -1171,6 +1182,7 @@ def _tool_heartbeat(
             lease_token,
             lease_ttl_seconds=90,
             session_id=_current_session_id(env),
+            **phase_fields,
         )
         return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "noop": True})

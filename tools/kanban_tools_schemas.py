@@ -310,6 +310,8 @@ KANBAN_REQUEST_CHANGES_SCHEMA = _schema(
     ["reason"],
 )
 
+HEARTBEAT_PHASES = ("starting", "implementing", "testing", "judging", "pr_open", "merge_queue")
+
 KANBAN_HEARTBEAT_SCHEMA = _schema(
     "kanban_heartbeat",
     (
@@ -319,6 +321,10 @@ KANBAN_HEARTBEAT_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "phase": {"type": "string", "enum": list(HEARTBEAT_PHASES),
+                  "description": "Optional current worker phase, reported directly to the control plane."},
+        "phase_detail": {"type": "string", "maxLength": 120,
+                         "description": "Optional phase detail (up to 120 characters); sent only with phase."},
         "note": _prop("string", (
                 "Optional short note describing current progress. "
                 "Shown in the event log."

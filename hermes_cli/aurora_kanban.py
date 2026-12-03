@@ -572,9 +572,12 @@ class AuroraKanbanClient:
         return res
 
     def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: str | None = None,
-                        lease_ttl_seconds: int | None = None, session_id: str | None = None) -> dict[str, Any]:
+                        lease_ttl_seconds: int | None = None, session_id: str | None = None,
+                        phase: str | None = None, phase_detail: str | None = None) -> dict[str, Any]:
         return self._lease_post(run_id, "heartbeat", {"lease_token": lease_token, "worker_id": worker_id,
-                                                      "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id})
+                                                      "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id,
+                                                      "phase": phase,
+                                                      "phase_detail": phase_detail if phase is not None else None})
 
     def lease_complete(self, run_id: str, lease_token: str, *, summary: str | None = None, result: str | None = None,
                        next_status: str = "done", metadata: dict[str, Any] | None = None,

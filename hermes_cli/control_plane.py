@@ -226,10 +226,12 @@ class ControlPlaneClient:
     # -- worker leases -----------------------------------------------------------------------
     def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: Optional[str] = None,
                         lease_ttl_seconds: Optional[int] = None,
-                        session_id: Optional[str] = None) -> dict[str, Any]:
+                        session_id: Optional[str] = None, phase: Optional[str] = None,
+                        phase_detail: Optional[str] = None) -> dict[str, Any]:
         body = {k: v for k, v in {
             "lease_token": lease_token, "worker_id": worker_id,
             "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id,
+            "phase": phase, "phase_detail": phase_detail if phase is not None else None,
         }.items() if v is not None}
         return self.request("POST", f"/v1/leases/{_q(run_id)}/heartbeat", body=body)
 
