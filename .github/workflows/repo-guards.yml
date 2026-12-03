@@ -138,6 +138,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/check_agents_md_size.py
 
+      # Custom [daveey] fork invariants across Desktop UI/keybinds/sidebar, Aurora cold-session
+      # control, shutdown auto-resume, and class routing must survive upstream/main syncs.
+      # Local: `python scripts/check --only fork-invariants`.
+      - name: Preserve [daveey] fork invariants and contract tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_fork_invariants.py
+
       # Any binary over 500 KiB added or modified, or any new file over 500 KiB: every blob a
       # merge adds stays in every clone forever. Exact-path exceptions live in
       # .github/blob-size-allowlist.txt (CODEOWNERS-reviewed). Local: `python scripts/check --only blob-size`.

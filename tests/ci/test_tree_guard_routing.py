@@ -20,6 +20,7 @@ _TREE_GUARDS = {
     "no-tmp": "scripts/check_no_tmp_literals.py",
     "shebangs": "scripts/check_bash_shebangs.py",
     "agents-md": "scripts/ci/check_agents_md_size.py",
+    "fork-invariants": "scripts/check_fork_invariants.py",
 }
 _DIFFS = (
     "plugin-catalog/memtomem.yaml",

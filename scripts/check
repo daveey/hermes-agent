@@ -122,6 +122,7 @@ _GUARDS = {
     "profile-archives": ["scripts/ci/check_profile_archive_boundary.py"],
     "desktop-design-tokens": ["scripts/check_desktop_design_tokens.py"],
     "backend-imports": ["scripts/ci/check_backend_imports.py"],
+    "fork-invariants": ["scripts/check_fork_invariants.py"],
 }
 # Guards that judge a diff, not a tree: they get the same base/head as the ratchet
 # (the blob-size step of repo-guards.yml).
