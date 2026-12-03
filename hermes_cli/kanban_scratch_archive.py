@@ -45,7 +45,9 @@ Shapes that used to refuse forever archive too (``kanban_scratch_archive_shapes`
 * a linked worktree or submodule (a ``.git`` gitlink file): a gitdir inside the
   tree is archived as a nested repo; a gitdir outside it gets ``tracked.diff``,
   ``untracked.tar`` and HEAD/branch in meta.json, read through a private copy of
-  its index so git never writes to the outside gitdir;
+  its index so git never writes to the outside gitdir. An external HEAD not
+  reachable from remote-tracking refs refuses (``external_gitdir``): push it first,
+  because the outside object store is not preserved by the filesystem payload;
 * a fifo, socket or device node: the manifest records its path, type and mode
   (a device also its ``rdev`` [major, minor]); it has no content to archive;
 * entries owned by another user (a root build under sudo): with passwordless
@@ -341,6 +343,8 @@ def archive_repo(repo: Path, dest: Path, *, task_id: str, completed_at: Optional
     *gitdir* ``(pointer, inside)`` marks a gitlinked worktree: inside the tree it
     archives like a standalone repo; outside it, only the worktree diff,
     untracked files and HEAD/branch are recorded, and git never writes there.
+    An external HEAD not reachable from remote-tracking refs refuses: its
+    objects are outside the payload and would otherwise be lost on node removal.
     """
     from hermes_cli import kanban_scratch_archive_shapes as shapes
     env = _env(repo)
@@ -368,7 +372,13 @@ def archive_repo(repo: Path, dest: Path, *, task_id: str, completed_at: Optional
         extra.update(objects_omitted=omitted["reason"], objects_restore=RESTORE_STEPS,
                      omitted_remote_refs=omitted["remote_refs"], supplement_pack=omitted["pack"])
     unpushed: list[str] = []
-    if not outside:  # an outside gitdir's commits stay in that repository
+    if outside and head:
+        # The complete payload contains only the gitlink, not the outside object store.
+        # Do not certify custody of local-only history by assuming that store will survive.
+        if _git(repo, env, "rev-list", "--max-count=1", head, "--not", "--remotes").stdout.strip():
+            raise ArchiveRefused(f"external_gitdir: unpushed HEAD {head} in {repo}; "
+                                 "push its history before archiving this linked worktree")
+    if not outside:
         # Commits neither reachable from a remote-tracking ref nor fetched from a promisor remote.
         unpushed, more = shapes.select_unpushed(repo, env, _git, head, partial=_is_partial_clone(repo, env))
         extra.update(more)
