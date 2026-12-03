@@ -93,10 +93,10 @@ def _decision(state: Admission, agent: Any, text: str, messages: list[dict], bud
             nudges.append(nudge.strip() if isinstance(nudge, str) and nudge.strip() else "Revise the withheld draft.")
         else:
             return WITHHELD, ""
-    if replacements:
-        return (replacements[0] if len(set(replacements)) == 1 else WITHHELD), ""
     if nudges:
         return WITHHELD, "\n\n".join(nudges)
+    if replacements:
+        return (replacements[0] if len(set(replacements)) == 1 else WITHHELD), ""
     return text, ""
 
 
@@ -117,6 +117,19 @@ def evaluate_candidate(agent: Any, text: str, messages: list[dict], *, retry: bo
         agent._session_messages = messages
         return WITHHELD, True
 
+    if admitted != text and not nudge:
+        # A replacement is a new candidate, not permission to bypass another gate.
+        # Recheck at zero hold budget; conflicting/cyclic rewrites fail closed.
+        for _ in range(2):
+            checked, pending = _decision(state, agent, admitted, messages, 0)
+            if pending:
+                admitted = WITHHELD
+                break
+            if checked == admitted:
+                break
+            admitted = checked
+        else:
+            admitted = WITHHELD
     state.replaced = admitted != text
     state.approved = admitted
     return admitted, False

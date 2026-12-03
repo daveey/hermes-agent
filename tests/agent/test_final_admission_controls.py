@@ -83,7 +83,8 @@ def test_replacement_consensus(runtime, second):
     manager._hooks[admission.HOOK] = [first, other]
     admission.begin_turn(agent)
     assert admission.terminal_text(agent, 'raw') == ('safe' if second == 'safe' else admission.WITHHELD)
-    assert inspected == ['raw', 'raw']
+    assert inspected == ['raw', 'raw', ('safe' if second == 'safe' else admission.WITHHELD),
+                         ('safe' if second == 'safe' else admission.WITHHELD)]
 
 
 def test_hold_at_zero_and_interrupt_cannot_release(runtime):

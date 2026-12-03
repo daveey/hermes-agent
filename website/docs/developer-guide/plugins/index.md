@@ -1896,7 +1896,9 @@ Callbacks receive `session_id`, `platform`, `model`, `final_response`, `turn_mes
 Return `None` to accept, `{"replace": "nonempty safe text"}` to replace, or
 `{"hold": True, "nudge": "private revision instruction"}` to retry. Malformed directives,
 exceptions, timeouts, suppressed callbacks and conflicting replacements withhold the draft.
-Every callback sees the same candidate; a replacement takes precedence over ordinary holds.
+Every callback sees the same candidate; a hold takes precedence over replacements.
+Replacement text is rechecked by every callback at zero hold budget before release;
+at most two replacement rechecks are allowed, and nonconvergent rewrites withhold the draft.
 All registered admission callbacks buffer the turn before inference, including callbacks
 declaring `needs_buffer = True`. No rejected draft or retry nudge is persisted or shown.
 At most two private retries are allowed, using the existing loop's budgets and admission
