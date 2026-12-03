@@ -13,6 +13,7 @@ PRE_FINAL_GATE_CAPABILITIES = MappingProxyType({
     "accepts_hold_budget": True,
     "needs_buffer": True,
     "post_transform_release": True,
+    "interrupt_precedence": True,
 })
 
 __all__ = ["PRE_FINAL_GATE_CAPABILITIES", "begin_turn", "evaluate_candidate", "terminal_text"]

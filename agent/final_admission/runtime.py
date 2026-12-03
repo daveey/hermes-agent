@@ -73,9 +73,18 @@ def _decision(state: Admission, agent: Any, text: str, messages: list[dict], bud
     payload = dict(session_id=getattr(agent, "session_id", "") or "",
                    platform=getattr(agent, "platform", "") or "", model=getattr(agent, "model", "") or "",
                    final_response=text, turn_messages=_turn_rows(messages), attempt=state.attempts,
-                   hold_budget=budget, turn_id=getattr(agent, "_current_turn_id", "") or "")
+                   hold_budget=budget, turn_id=getattr(agent, "_current_turn_id", "") or "",
+                   interrupt_requested=bool(getattr(agent, "_interrupt_requested", False)))
+    # Stop is a refusal, not a zero-budget validation request. In particular it
+    # must not start auxiliary inference in a gate, even on replacement rechecks.
+    if payload["interrupt_requested"]:
+        return WITHHELD, ""
     try:
-        results = state.manager._run_hook_callbacks(HOOK, state.callbacks, payload)
+        results = []
+        for callback in state.callbacks:
+            results.extend(state.manager._run_hook_callbacks(HOOK, (callback,), payload))
+            if getattr(agent, "_interrupt_requested", False):
+                return WITHHELD, ""
     except (Exception, SystemExit):  # health: allow BLE001 -- admission dispatch failure must withhold the unvalidated draft
         logger.warning("Final-answer admission dispatch failed", exc_info=True)
         return WITHHELD, ""
@@ -104,7 +113,7 @@ def evaluate_candidate(agent: Any, text: str, messages: list[dict], *, retry: bo
     state = getattr(agent, "_final_admission", None)
     if not isinstance(state, Admission) or not state.callbacks:
         return text, False
-    if state.approved == text:
+    if state.approved == text and not getattr(agent, "_interrupt_requested", False):
         return text, False
     state.turn_rows = list(messages)
     budget = MAX_HOLDS if retry and not getattr(agent, "_interrupt_requested", False) else 0

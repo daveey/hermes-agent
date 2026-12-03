@@ -8,6 +8,78 @@ from tests.agent import test_final_admission_controls as helpers
 runtime = helpers.runtime
 
 
+@pytest.mark.parametrize('cached', [False, True])
+def test_stop_refuses_before_judge_even_after_cached_acceptance(runtime, cached):
+    agent, manager = runtime
+    judged = []
+    def judge(final_response, hold_budget, interrupt_requested=False):
+        judged.append((final_response, hold_budget, interrupt_requested))
+    manager._hooks[admission.HOOK] = [judge]
+    admission.begin_turn(agent)
+    if cached:
+        assert admission.terminal_text(agent, 'private') == 'private'
+    before = list(judged)
+    agent._interrupt_requested = True
+    assert admission.terminal_text(agent, 'private') == admission.WITHHELD
+    assert judged == before
+    assert agent._final_admission.replaced
+    # A new turn has independent custody and is not permanently vetoed.
+    agent._interrupt_requested = False
+    admission.begin_turn(agent)
+    assert admission.terminal_text(agent, 'next') == 'next'
+    assert judged[-1] == ('next', 0, False)
+
+
+@pytest.mark.parametrize('directive', [None, {'hold': True}, {'replace': 'rewritten'}])
+def test_stop_during_gate_refuses_without_retry_or_replacement_judge(runtime, directive):
+    agent, manager = runtime
+    calls = []
+    def judge(**kwargs):
+        calls.append(kwargs)
+        agent._interrupt_requested = True
+        return directive
+    def later_judge(**kwargs):
+        calls.append(kwargs)
+    manager._hooks[admission.HOOK] = [judge, later_judge]
+    admission.begin_turn(agent)
+    rows = [{'role': 'user', 'content': 'question'}]
+    assert admission.evaluate_candidate(agent, 'private', rows) == (admission.WITHHELD, False)
+    assert len(calls) == 1
+    assert rows == [{'role': 'user', 'content': 'question'}]
+
+
+def test_stop_after_private_hold_never_judges_or_releases_draft(runtime):
+    agent, manager = runtime
+    judged = []
+    def judge(**kwargs):
+        judged.append(kwargs)
+        return {'hold': True, 'nudge': 'private nudge'}
+    manager._hooks[admission.HOOK] = [judge]
+    admission.begin_turn(agent)
+    rows = [{'role': 'user', 'content': 'question'}]
+    assert admission.evaluate_candidate(agent, 'private draft', rows)[1]
+    assert rows[-2]['display_kind'] == 'hidden'
+    agent._interrupt_requested = True
+    assert admission.terminal_text(agent, 'private draft') == admission.WITHHELD
+    assert len(judged) == 1
+    admission.end_turn(agent, {'messages': rows})
+    assert rows == [{'role': 'user', 'content': 'question'}]
+
+
+@pytest.mark.parametrize('directive,expected', [(None, 'raw'), ({'hold': True}, admission.WITHHELD),
+                                               ({'replace': 'safe'}, 'safe')])
+def test_non_stop_zero_budget_still_dispatches_judge(runtime, directive, expected):
+    agent, manager = runtime
+    calls = []
+    def judge(hold_budget, interrupt_requested, **kwargs):
+        calls.append((hold_budget, interrupt_requested))
+        return directive
+    manager._hooks[admission.HOOK] = [judge]
+    admission.begin_turn(agent)
+    assert admission.terminal_text(agent, 'raw') == expected
+    assert calls and all(call == (0, False) for call in calls)
+
+
 @pytest.mark.parametrize('directive,expected,retry', [
     (None, 'raw', False), ({'replace': 'safe'}, 'safe', False),
     ({'hold': True}, None, True),

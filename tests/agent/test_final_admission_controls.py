@@ -29,7 +29,8 @@ def runtime(monkeypatch):
 
 def test_capabilities_are_readonly_and_versioned():
     assert dict(PRE_FINAL_GATE_CAPABILITIES) == dict(version=1, replace=True, accepts_hold_budget=True,
-                                                   needs_buffer=True, post_transform_release=True)
+                                                   needs_buffer=True, post_transform_release=True,
+                                                   interrupt_precedence=True)
     with pytest.raises(TypeError):
         PRE_FINAL_GATE_CAPABILITIES['replace'] = False
 
@@ -154,7 +155,7 @@ def test_hold_at_zero_and_interrupt_cannot_release(runtime):
     rows = [{'role': 'user', 'content': 'question'}]
     assert admission.evaluate_candidate(agent, 'raw', rows) == (admission.WITHHELD, False)
     assert rows == [{'role': 'user', 'content': 'question'}]
-    assert observed == [0]
+    assert observed == []
 
 
 def test_raising_dispatch_and_callback_fail_closed(runtime, monkeypatch):

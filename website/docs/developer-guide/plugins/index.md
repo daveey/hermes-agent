@@ -1888,11 +1888,13 @@ Every session in the profile that loads the plugin then stops streaming its repl
 
 Register `pre_final_gate` for policy validation before a finished answer becomes visible.
 The canonical capability contract is `agent.final_admission.PRE_FINAL_GATE_CAPABILITIES`
-(version 1: `replace`, `accepts_hold_budget`, `needs_buffer`, `post_transform_release`).
+(version 1: `replace`, `accepts_hold_budget`, `needs_buffer`, `post_transform_release`,
+`interrupt_precedence`).
 This is a real runtime contract, not a retired-module compatibility alias.
 
 Callbacks receive `session_id`, `platform`, `model`, `final_response`, `turn_messages`,
-`attempt`, `hold_budget`, and `turn_id` as keyword arguments (narrow signatures are supported).
+`attempt`, `hold_budget`, `turn_id`, and `interrupt_requested` as keyword arguments
+(narrow signatures are supported).
 Return `None` to accept, `{"replace": "nonempty safe text"}` to replace, or
 `{"hold": True, "nudge": "private revision instruction"}` to retry. Malformed directives,
 exceptions, timeouts, suppressed callbacks and conflicting replacements withhold the draft.
@@ -1904,6 +1906,13 @@ declaring `needs_buffer = True`. No rejected draft or retry nudge is persisted o
 At most two private retries are allowed, using the existing loop's budgets and admission
 checks; summaries, interrupts and post-transform rechecks receive `hold_budget=0` and cannot
 authorize continuation. An exhausted hold produces a neutral withheld notice, not the draft.
+With `interrupt_precedence`, an observed interrupt/Stop refuses the candidate with that
+same notice before callback dispatch, including cached approvals and replacement rechecks.
+It never starts an auxiliary judge after observing Stop; a callback already in flight may
+finish, but its result cannot approve the stopped turn or authorize a private retry.
+This is not a blanket zero-budget bypass: non-interrupted terminal candidates still run
+every gate. `interrupt_requested` is a boolean sampled at dispatch (false for dispatched
+callbacks); plugins need not infer Stop from candidate wording or `hold_budget=0`.
 Replacements do not skip the verification or worker stop gates. Output transformed after an
 earlier acceptance is checked before release. Tool execution authority is unchanged.
 
