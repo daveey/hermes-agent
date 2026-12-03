@@ -131,6 +131,24 @@ def context_display_source(compressor: Any) -> str:
     return "local_estimate" if isinstance(real, (int, float)) and shown > 0 and shown != real else "provider_usage"
 
 
+def positive_int(value: Any) -> int:
+    """Return value when it is a strict positive integer (excluding bools), else 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def compaction_reclaimed_fields(compressor: Any, *, compression_count: Optional[int] = None) -> dict[str, int]:
+    """Return compaction token reclamation fields when compactions have occurred."""
+    count = (getattr(compressor, "compression_count", 0) or 0) if compression_count is None else (compression_count or 0)
+    if count <= 0:
+        return {}
+    fields: dict[str, int] = {}
+    if reclaimed := positive_int(getattr(compressor, "compaction_tokens_reclaimed", 0)):
+        fields["compaction_tokens_reclaimed"] = reclaimed
+    if last_reclaimed := positive_int(getattr(compressor, "last_compaction_tokens_reclaimed", 0)):
+        fields["last_compaction_tokens_reclaimed"] = last_reclaimed
+    return fields
+
+
 def context_usage_fields(compressor: Any) -> dict[str, Any]:
     """Current occupancy only; lifetime throughput is never a context fallback."""
     used = max(0, getattr(compressor, "last_prompt_tokens", 0) or 0)

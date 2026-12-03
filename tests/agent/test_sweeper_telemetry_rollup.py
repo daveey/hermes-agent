@@ -254,3 +254,26 @@ def test_micro_compaction_rollup_and_logging_shutdown_and_quiet_load(tmp_path, m
     with caplog.at_level(logging.INFO, logger="hermes_cli.plugin_capabilities"):
         assert ctx._tool_override_allowed("") is False
     assert not [r for r in caplog.records if r.levelno >= logging.INFO and "capability_check" in r.getMessage()]
+
+
+def test_compaction_reclaimed_fields_filters_invalid_and_zero_counts():
+    from agent.context_breakdown import compaction_reclaimed_fields, positive_int
+    from tui_gateway.server import _get_usage
+
+    assert [positive_int(v) for v in (True, False, 0, -5, "10", 42)] == [0, 0, 0, 0, 0, 42]
+
+    zero_comp = SimpleNamespace(
+        last_prompt_tokens=10_000, context_length=200_000,
+        compression_count=0, compaction_tokens_reclaimed=5_000, last_compaction_tokens_reclaimed=5_000,
+    )
+    assert compaction_reclaimed_fields(zero_comp) == {}
+    assert "compaction_tokens_reclaimed" not in _context(None, zero_comp)
+
+    bad_vals = SimpleNamespace(
+        last_prompt_tokens=10_000, last_real_prompt_tokens=10_000, context_length=200_000,
+        compression_count=1, compaction_tokens_reclaimed=True, last_compaction_tokens_reclaimed=-10,
+    )
+    assert compaction_reclaimed_fields(bad_vals) == {}
+    embedded = _get_usage(SimpleNamespace(model="m", context_compressor=bad_vals))
+    assert "compaction_tokens_reclaimed" not in embedded
+    assert "last_compaction_tokens_reclaimed" not in embedded

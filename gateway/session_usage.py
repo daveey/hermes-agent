@@ -28,8 +28,8 @@ def _finite(value):
 
 
 def _int_attr(obj, attr: str) -> int:
-    value = getattr(obj, attr, 0)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    from agent.context_breakdown import positive_int
+    return positive_int(getattr(obj, attr, 0))
 
 
 def _context(agent, compressor) -> dict:
@@ -37,7 +37,7 @@ def _context(agent, compressor) -> dict:
     if compressor is None:
         return {"last_prompt_tokens": 0, "context_tokens": 0, "context_length": None,
                 "config_context_length": None, "context_source": None, "compression_count": 0}
-    from agent.context_breakdown import context_display_source
+    from agent.context_breakdown import compaction_reclaimed_fields, context_display_source
     last = max(0, getattr(compressor, "last_prompt_tokens", 0) or 0)
     tokens = last
     with contextlib.suppress(Exception):
@@ -54,11 +54,7 @@ def _context(agent, compressor) -> dict:
            "config_context_length": getattr(compressor, "_config_context_length", None),
            "context_source": context_display_source(compressor),
            "compression_count": getattr(compressor, "compression_count", 0) or 0}
-    if (ctx["compression_count"] or 0) > 0:
-        if reclaimed := _int_attr(compressor, "compaction_tokens_reclaimed"):
-            ctx["compaction_tokens_reclaimed"] = reclaimed
-        if last_reclaimed := _int_attr(compressor, "last_compaction_tokens_reclaimed"):
-            ctx["last_compaction_tokens_reclaimed"] = last_reclaimed
+    ctx.update(compaction_reclaimed_fields(compressor, compression_count=ctx["compression_count"]))
     return ctx
 
 
