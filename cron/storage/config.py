@@ -31,12 +31,14 @@ def primary_config(home: Path) -> PrimaryConfig | None:
     or renaming a host requires an explicit data migration; restarts and profile multiplexing do not.
     """
     home = home.expanduser().resolve()
-    files = _read_env(home / "aurora-cp.env") | _read_env(home / ".env")
-    values = files | dict(os.environ)
+    aurora_file = _read_env(home / "aurora-cp.env")
+    home_file = _read_env(home / ".env")
+    values = aurora_file | home_file | dict(os.environ)
     if values.get("HERMES_AURORA_PRIMARY", "").strip().lower() not in {"1", "true", "yes", "on"}:
         return None
     token_keys = ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
-    token = next((source[k].strip() for source in (os.environ, files)
+    # Resolve aliases within each source before considering a lower-precedence source.
+    token = next((source[k].strip() for source in (os.environ, home_file, aurora_file)
                   for k in token_keys if source.get(k, "").strip()), "")
     identity = socket.gethostname() + "\0" + str(home)
     scope = "home-" + hashlib.sha256(identity.encode()).hexdigest()

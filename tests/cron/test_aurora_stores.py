@@ -310,3 +310,51 @@ def test_bom_activation_receipt_selects_same_primary():
     receipt = home / "cron-aurora-primary.json"
     receipt.write_bytes(b"\xef\xbb\xbf" + receipt.read_bytes())
     assert live_primary_config(home) == primary_config(home)
+
+
+_TOKEN_KEYS = ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
+
+
+@pytest.mark.parametrize("lower_key", _TOKEN_KEYS)
+@pytest.mark.parametrize("higher_key", _TOKEN_KEYS)
+@pytest.mark.parametrize("higher_source", [".env", "process"])
+def test_token_source_precedence_before_alias_precedence(
+        tmp_path, monkeypatch, lower_key, higher_key, higher_source):
+    from cron.storage.config import primary_config
+
+    for key in _TOKEN_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "aurora-cp.env").write_text(f"{lower_key}=stale-token\n")
+    if higher_source == ".env":
+        (tmp_path / ".env").write_text(f"{higher_key}= fresh-token \n")
+    else:
+        monkeypatch.setenv(higher_key, " fresh-token ")
+    before = dict(os.environ)
+    assert primary_config(tmp_path).token == "fresh-token"
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("source", [".env", "process"])
+def test_blank_token_aliases_fall_through_to_lower_source(tmp_path, monkeypatch, source):
+    from cron.storage.config import primary_config
+
+    for key in _TOKEN_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "aurora-cp.env").write_text("HERMES_CONTROL_PLANE_TOKEN=fallback-token\n")
+    if source == ".env":
+        (tmp_path / ".env").write_text("HERMES_AURORA_CP_TOKEN='  '\nHERMES_CP_API_TOKEN=\n")
+    else:
+        monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "  ")
+        monkeypatch.setenv("HERMES_CP_API_TOKEN", "")
+    assert primary_config(tmp_path).token == "fallback-token"
+
+
+def test_same_source_token_alias_order_is_preserved(tmp_path, monkeypatch):
+    from cron.storage.config import primary_config
+
+    for key in _TOKEN_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / ".env").write_text(
+        "HERMES_AURORA_CP_TOKEN=canonical\nHERMES_CP_API_TOKEN=alias\n"
+        "HERMES_CONTROL_PLANE_TOKEN=legacy\n")
+    assert primary_config(tmp_path).token == "canonical"
