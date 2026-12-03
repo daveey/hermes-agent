@@ -672,15 +672,17 @@ class PluginDispatchMixin:
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in self._hooks.get(hook_name, []):
             callback_name = getattr(cb, "__name__", repr(cb))
-            timeout = _callback_timeout(cb, default_timeout, hook_name)
-            use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
-            if use_timeout and not inspect.iscoroutinefunction(cb):
-                results.extend(await asyncio.to_thread(self._run_hook_callbacks, hook_name, (cb,), kwargs))
-                continue
-            effective_timeout = timeout if use_timeout else 0.0
-            token = _CURRENT_HOOK_CALL.set(HookCall(
-                hook_name, effective_timeout, time.monotonic() + effective_timeout if use_timeout else None))
+            token = None
+            timeout = default_timeout
             try:
+                timeout = _callback_timeout(cb, default_timeout, hook_name)
+                use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
+                if use_timeout and not inspect.iscoroutinefunction(cb):
+                    results.extend(await asyncio.to_thread(self._run_hook_callbacks, hook_name, (cb,), kwargs))
+                    continue
+                effective_timeout = timeout if use_timeout else 0.0
+                token = _CURRENT_HOOK_CALL.set(HookCall(
+                    hook_name, effective_timeout, time.monotonic() + effective_timeout if use_timeout else None))
                 ret = cb(**self._hook_callback_kwargs(cb, kwargs))
                 if inspect.isawaitable(ret):
                     ret = await (asyncio.wait_for(ret, timeout) if use_timeout else ret)
@@ -697,7 +699,8 @@ class PluginDispatchMixin:
                 if fail_closed:
                     results.append(_policy_error_block_directive(hook_name, cb, exc))
             finally:
-                _CURRENT_HOOK_CALL.reset(token)
+                if token is not None:
+                    _CURRENT_HOOK_CALL.reset(token)
         return results
 
     def iter_hook_callbacks(self, hook_name: str) -> tuple[Callable, ...]:

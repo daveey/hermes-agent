@@ -35,3 +35,25 @@ def test_effective_context_deadline_and_immutability(monkeypatch, asynchronous, 
     else:
         assert remaining is None
     assert dispatch.current_hook_call() is None
+
+
+@pytest.mark.parametrize('asynchronous,failure,reason', [
+    (False, RuntimeError, 'metadata unavailable'), (True, RuntimeError, 'metadata unavailable'),
+    (False, TimeoutError, 'metadata unavailable'), (True, TimeoutError, 'timed out'),
+])
+def test_raising_timeout_metadata_fails_closed_without_context_leak(monkeypatch, asynchronous, failure, reason):
+    manager = plugins.PluginManager()
+    monkeypatch.setattr(plugins, '_resolve_hook_callback_timeout', lambda: 0.1)
+    class Guard:
+        @property
+        def hermes_hook_timeout(self):
+            raise failure('metadata unavailable')
+
+        def __call__(self, **kwargs):
+            pytest.fail('must not execute a guard with failed metadata')
+    manager._hooks['pre_tool_call'] = [Guard()]
+    result = (asyncio.run(manager.ainvoke_hook('pre_tool_call')) if asynchronous
+              else manager.invoke_hook('pre_tool_call'))
+    assert result[0]['action'] == 'block'
+    assert reason in result[0]['message']
+    assert dispatch.current_hook_call() is None
