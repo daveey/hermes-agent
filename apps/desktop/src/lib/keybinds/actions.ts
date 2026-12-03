@@ -217,7 +217,7 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   // irreversible-feeling, mouse-only action doesn't silently claim a chord for
   // every user — surfaced in the panel for opt-in binding (the issue suggests
   // ⌘⇧⌫ / Ctrl+Shift+⌫).
-  { id: 'session.archive', category: 'session', defaults: [] },
+  { id: 'session.archive', category: 'session', defaults: ['mod+shift+a'] },
   // ⌘⇧B — "b" for branch: spin up a new git worktree from the active repo.
   { id: 'workspace.newWorktree', category: 'session', defaults: ['mod+shift+b'] },
   // ⌘O — the editor-standard "open folder" chord (VS Code ⌘O, Zed's

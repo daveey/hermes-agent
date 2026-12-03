@@ -3159,7 +3159,7 @@ export function useSessionActions({
   )
 
   const archiveSession = useCallback(
-    async (storedSessionId: string, ownerRow?: SessionInfo) => {
+    async (storedSessionId: string, ownerRow?: SessionInfo, options?: { onDeselect?: () => void }) => {
       clearNotifications()
 
       const listed = findListedSession(storedSessionId)
@@ -3192,7 +3192,7 @@ export function useSessionActions({
       $pinnedSessionIds.set(previousPinned.filter(id => id !== storedSessionId && id !== archivedPinId))
 
       if (wasSelected) {
-        startFreshSessionDraft(true)
+        ;(options?.onDeselect ?? (() => startFreshSessionDraft(true)))()
       }
 
       try {

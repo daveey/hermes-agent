@@ -191,6 +191,7 @@ import { type AmbientGatewayRequest, createSessionRpcDispatcher } from './sessio
 import { SimplifiedNavigationSurface } from './simplified-navigation-surface'
 import { ChatRoutesSurface, SidebarSurface, StatusbarSurface, TerminalSurface } from './surfaces'
 import type { WiringActions, WiringApi } from './types'
+import { useArchiveHotkey } from './use-archive-hotkey'
 import {
   useCreditsNoticeDemo,
   useFreshSessionRequest,
@@ -279,6 +280,7 @@ function useStatusbarSurfaces(
     [actions, agentsOpen, chatOpen, commandCenterOpen, renderStatusbar]
   )
 }
+
 // Recovery actions raised by toast buttons (Restart Hermes, Open Billing, cron
 // review) fire from stores with no router context. Each counter is
 // consumed here: the ref skips the initial mount value, and only a fresh
@@ -1018,16 +1020,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // The tab-strip "+" and ⌘T share one action (see `openNewSessionTab`).
   const openNewSessionTab = useCallback(() => openNewSessionTabAction(openNewSessionTile), [openNewSessionTile])
 
-  // Archive the selected session (rebindable `session.archive` hotkey).
-  const archiveSelectedSession = useCallback(() => {
-    const sessionId = $selectedStoredSessionId.get()
-
-    if (!sessionId) {
-      return
-    }
-
-    void archiveSession(sessionId)
-  }, [archiveSession])
+  const archiveSelectedSession = useArchiveHotkey(archiveSession, navigate)
 
   // Single global listener for every rebindable hotkey plus the on-screen
   // keybind editor's capture mode (same as DesktopController).

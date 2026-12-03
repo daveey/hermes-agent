@@ -24,6 +24,7 @@ import {
   runPluginAppAction
 } from '@/lib/keybinds/plugin-actions'
 import { readKey, writeKey } from '@/lib/storage'
+import { type ArchiveHotkeyHandler, openNextSessionFrom, registerArchiveHotkeyHandler } from '@/store/archive-hotkey'
 import { dispatchPluginNativeNotification, type PluginNativeNotificationInput } from '@/store/native-notifications'
 import { $petActive } from '@/store/pet'
 import { clearPetMessages, type PetSayOptions, sayPetMessage } from '@/store/pet-plugin-messages'
@@ -165,6 +166,11 @@ export interface PluginContext {
    *  plugin and cleared when it unloads. Feature-detect on older hosts:
    *  `ctx.pet?.say(...)`. */
   pet: PluginPet
+  /** Claim the ⌘⇧A archive-and-advance hotkey for sessions owned by this plugin.
+   *  Removed on unload. Feature-detect: `ctx.registerArchiveHotkeyHandler?.(...)`. */
+  registerArchiveHotkeyHandler: (handler: ArchiveHotkeyHandler) => () => void
+  /** Step to the next sidebar session after archiving a plugin-owned session. */
+  openNextSession: (fromId: string) => boolean
   /** Run a built-in app action (toggle the browser panel, open Settings,
    *  focus the composer, …) through the same handler its keyboard shortcut
    *  and palette entry use, so rebinding or unbinding the shortcut changes
@@ -397,6 +403,8 @@ export function createPluginContext(
     socket: (path, onMessage) => track(pluginSocket(pluginId, path, onMessage)),
     os: createPluginOs(pluginId),
     pet: createPluginPet(pluginId, track),
+    registerArchiveHotkeyHandler: handler => track(registerArchiveHotkeyHandler(source, handler)),
+    openNextSession: fromId => openNextSessionFrom(fromId),
     runAction: id => runPluginAppAction(pluginId, id),
     listActions: listPluginAppActions,
     preview: createPluginPreview(pluginId, capabilities),

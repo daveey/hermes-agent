@@ -19,6 +19,7 @@ import {
   type TreeSide
 } from '@/components/pane-shell/tree/store'
 import { $routeCollapsedPanes } from '@/components/pane-shell/tree/store-route-collapse'
+import { $registryVersion, registry } from '@/contrib/registry'
 import { connectionScopedAtom } from '@/lib/connection-scoped'
 import { LAYOUT_KEYS } from '@/lib/layout-persistence'
 import { type Codec, Codecs, persistentAtom } from '@/lib/persisted'
@@ -31,7 +32,7 @@ import { $paneStates, ensurePaneRegistered, setPaneOpen, setPaneWidthOverride } 
 import { $showAllProfiles, setShowAllProfiles } from './profile'
 import type { PullRequestBucket } from './pull-requests'
 import type { SessionStatusBucket } from './session-dot-state'
-import { clearSessionFilterContributions } from './session-filter'
+import { clearSessionFilterContributions, SESSION_FILTER_AREA } from './session-filter'
 
 export const SIDEBAR_DEFAULT_WIDTH = 237
 export const SIDEBAR_MAX_WIDTH = 360
@@ -354,8 +355,8 @@ export const $sidebarRowMeta = modeBound('sidebarRowMeta', $sidebarRowMetaPref, 
  *  grouping is active. Off by default; dense tree surfaces never use it. */
 export const $sidebarCardRows = persistentAtom(SIDEBAR_CARD_ROWS_STORAGE_KEY, false, Codecs.bool)
 
-/** Project overview: two complete recency groups instead of three preview rows. */
-export const $sidebarShowAllSessions = persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, false, Codecs.bool)
+/** Project overview: show all sessions by default instead of three preview rows. */
+export const $sidebarShowAllSessions = persistentAtom(SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY, true, Codecs.bool)
 
 export function setSidebarShowAllSessions(on: boolean) {
   $sidebarShowAllSessions.set(on)
@@ -425,7 +426,8 @@ export const $sidebarFiltersActive: ReadableAtom<boolean> = computed(
     $sidebarProfileFilter,
     $sidebarPrFilter,
     $sidebarShowArchived,
-    $hiddenGatewayIds
+    $hiddenGatewayIds,
+    $registryVersion
   ],
   (statuses, projects, profiles, prs, archived, hiddenGateways) =>
     statuses.length > 0 ||
@@ -433,7 +435,8 @@ export const $sidebarFiltersActive: ReadableAtom<boolean> = computed(
     profiles.length > 0 ||
     prs.length > 0 ||
     archived ||
-    hiddenGateways.length > 0
+    hiddenGateways.length > 0 ||
+    registry.getArea(SESSION_FILTER_AREA).length > 0
 )
 
 /** Anything at all moved off the shipped view — what makes a reset worth
@@ -453,7 +456,7 @@ export const $sidebarViewCustomized: ReadableAtom<boolean> = computed(
     ordering !== SIDEBAR_DEFAULT_ORDERING ||
     !sameRowMeta(rowMeta, SIDEBAR_DEFAULT_ROW_META) ||
     cardRows ||
-    showAllSessions ||
+    !showAllSessions ||
     filtersActive
 )
 
@@ -969,7 +972,7 @@ export function resetSidebarView() {
   setSidebarOrdering(SIDEBAR_DEFAULT_ORDERING)
   $sidebarRowMeta.set(SIDEBAR_DEFAULT_ROW_META)
   $sidebarCardRows.set(false)
-  $sidebarShowAllSessions.set(false)
+  $sidebarShowAllSessions.set(true)
   clearSidebarFilters()
 }
 
