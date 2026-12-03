@@ -20,6 +20,7 @@ dispatch-time env for the exemption: a process that itself holds ``HERMES_KANBAN
 dispatcher-owned run — the one legitimate supervised continuation — and may proceed.
 """
 
+import contextlib
 import logging
 import os
 
@@ -68,3 +69,44 @@ def kanban_resume_refusal(db, session_id: str, *, persistence=None):
         return None
     from agent.i18n import t
     return t("cli.resume.kanban_owned", session_id=session_id)
+
+
+def _is_kanban_session_id(persistence, session_id: str) -> bool:
+    with contextlib.suppress(Exception):
+        return persistence.sessions.is_kanban_owned(session_id) is True
+    return False
+
+
+def _is_kanban_tip(persistence, tip_id: str, tip_row: dict | None) -> bool:
+    if tip_id.startswith("card_sess_") or _is_kanban_session_id(persistence, tip_id):
+        return True
+    if not tip_row:
+        return False
+    meta = tip_row.get("metadata")
+    return tip_row.get("source") == "kanban" or (
+        isinstance(meta, dict) and meta.get("session_role") == "card_working_session"
+    )
+
+
+def resume_redirect_refusal_reason(
+    persistence, target_id: str, found_row: dict, tip_id: str, tip_row: dict | None,
+) -> str | None:
+    """Return a refusal reason if following ``target_id -> tip_id`` crosses a kanban or visibility boundary."""
+    if not _is_kanban_session_id(persistence, target_id) and _is_kanban_tip(persistence, tip_id, tip_row):
+        return "target is kanban-owned while requested session is not"
+    if not bool(found_row.get("hidden")) and tip_row is not None and bool(tip_row.get("hidden")):
+        return "target is hidden while requested session is visible"
+    return None
+
+
+def apply_guarded_resume_tip(
+    persistence, target_id: str, found_row: dict, tip_id: str, row_of, log=logger,
+) -> tuple[str, dict]:
+    """Resolve *tip_id* and apply the redirect unless it crosses a kanban or visibility boundary."""
+    tip_row = None
+    with contextlib.suppress(Exception):
+        tip_row = row_of(persistence.sessions.get(tip_id))
+    if (reason := resume_redirect_refusal_reason(persistence, target_id, found_row, tip_id, tip_row)) is not None:
+        log.warning("Refusing resume redirect %s -> %s: %s; keeping original session", target_id, tip_id, reason)
+        return target_id, found_row
+    return tip_id, tip_row or found_row

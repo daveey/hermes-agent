@@ -729,9 +729,7 @@ def _resume_locate(ctx: _Resume) -> dict | None:
 
 
 def _resume_follow_tip(ctx: _Resume) -> None:
-    """Rebind a rotated-out parent id to its compression tip (resuming the original reloads the parent
-    transcript and loses the post-compression reply). Skipped for lazy watch windows (exact child); Bot Chat
-    follows proven compression edges only."""
+    """Rebind a rotated-out parent id to its compression tip; never cross kanban or visibility boundaries."""
     if not ctx.found or ctx.lazy:
         return
     tip = ctx.target
@@ -742,8 +740,9 @@ def _resume_follow_tip(ctx: _Resume) -> None:
         else:
             tip = ctx.persistence.lineage.resolve_resume_target(ctx.target)
     if tip and tip != ctx.target:
-        ctx.target = tip
-        ctx.found = _row_of(ctx.persistence.sessions.get(tip)) or ctx.found
+        from hermes_cli.kanban_resume_guard import apply_guarded_resume_tip
+        ctx.target, ctx.found = apply_guarded_resume_tip(
+            ctx.persistence, ctx.target, ctx.found, tip, _row_of, logger)
 
 
 def _resume_guard(ctx: _Resume) -> dict | None:
