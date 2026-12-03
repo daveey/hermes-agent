@@ -108,11 +108,14 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
                     HERMES_NOTICE_FIXTURE_PROFILE='default', HERMES_NOTICE_FIXTURE_EVENT=str(event_ids[0]))
                 root = Path(__file__).resolve().parents[2]
                 # Use the activated/pinned Node and pnpm supplied by the runner.
-                proof = subprocess.run(['pnpm', '--filter', 'hermes', 'exec', 'vitest', 'run', '--project', 'ui',
-                    'src/app/chat/index.test.tsx', '-t',
-                    'composed authenticated gateway'], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
-                assert proof.returncode == 0, proof.stdout + proof.stderr
-                print(proof.stdout)
+                # A second Node interpreter has no projection cache: replay must
+                # recover the same single keyed row through the real ChatView.
+                for attempt in range(2):
+                    proof = subprocess.run(['pnpm', '--filter', 'hermes', 'exec', 'vitest', 'run', '--project', 'ui',
+                        'src/app/chat/index.test.tsx', '-t',
+                        'composed authenticated gateway'], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
+                    assert proof.returncode == 0, proof.stdout + proof.stderr
+                    print(f'Fresh UI interpreter {attempt + 1}:\n{proof.stdout}')
                 # The same authenticated production gateway exposes read-only inbox replay.
                 with httpx.Client(base_url=gateway_origin, trust_env=False) as gateway_client:
                     assert gateway_client.get(f'/api/sessions/{sid}/notices').status_code == 401
