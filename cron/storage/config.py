@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import socket
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,3 +42,26 @@ def primary_config(home: Path) -> PrimaryConfig | None:
     scope = "home-" + hashlib.sha256(identity.encode()).hexdigest()
     url = values.get("HERMES_AURORA_CP_URL", "").strip() or "http://127.0.0.1:8780"
     return PrimaryConfig(url.rstrip("/"), token, scope)
+
+
+def live_primary_config(home: Path) -> PrimaryConfig | None:
+    """Gate live selection on this home's verified-import receipt, not inherited PRIMARY.
+
+    primary_config remains available for the offline/quiesced importer before activation.
+    Receipt publication is an operator handoff AFTER committed full-value parity, never a
+    side effect of opening a store. Unmigrated homes keep SQLite across fleet deployment.
+    """
+    home = home.expanduser().resolve()
+    config = primary_config(home)
+    if config is None:
+        return None
+    try:
+        receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise sqlite3.OperationalError("cannot read cron activation receipt") from None
+    if (not isinstance(receipt, dict) or type(receipt.get("version")) is not int
+            or receipt.get("version") != 1 or receipt.get("scope") != config.scope):
+        raise sqlite3.OperationalError("invalid cron activation receipt for this home")
+    return config

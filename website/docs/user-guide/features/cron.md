@@ -56,6 +56,44 @@ Recovery never creates another admission for it. Paused jobs are not automatical
 when their completed result is recovered. `hermes cron run` exits nonzero for a known synchronous
 execution failure; background dispatch is not a terminal success/failure verdict.
 
+## Aurora cron-store cutover (operators)
+
+Cron's execution/incident ledger, notepad and durable delivery queue can use the control
+plane's scoped `hermes_cron` schema. Live selection requires BOTH the existing Aurora
+primary setting and a per-home `cron-aurora-primary.json` activation receipt. PRIMARY
+alone does not switch cron storage: an unmigrated root, named profile or another host
+continues using its SQLite files. Explicit noncanonical test-store paths also stay SQLite.
+
+The receipt is operational migration state, not a setting to enable before import. Its
+JSON shape is `{"version":1,"scope":"home-<sha256>"}`; obtain the exact scope from
+`cron.storage.config.primary_config(home).scope` in the importing host's runtime.
+Scope binds the canonical home path and hostname. Do not copy a receipt to a different
+home/host or delete it after activation/quarantine. A present malformed or mismatched
+receipt refuses store access, rather than opening a new local database. Moving a home
+or renaming its host requires migrating its scope and receipt together.
+
+Cut over one home at a time:
+
+1. Deploy the CP schema and independently review the core selector and importer. Keep
+   the activation receipt absent; deployment alone leaves that home's writers on SQLite.
+2. Quiesce every writer/reader for that home's three databases, including gateway cron,
+   external workers and maintenance. Maintain quiescence through the final handoff.
+3. Run a rolled-back dry-run, then import using `INSERT ... ON CONFLICT DO NOTHING`.
+   Refuse conflicting values or extra destination keys. Verify keys, counts and full values
+   for all five tables again in a fresh committed transaction. Preparation uses
+   `primary_config` and `Connection` directly; it does not require a live activation receipt.
+4. Only after parity, atomically publish the receipt for that exact home/scope; resume
+   writers using reviewed core code through the supported drain-first deployment path.
+   Never resume an old-core writer after this publication. Verify actual process adoption
+   and primary selection, not merely an installed source revision.
+5. Observe all three SQLite databases and WALs for 24 hours without writes before
+   quarantining them; retain the quarantine for at least 14 days. Keep the receipt in place.
+
+A selected primary that is unavailable never falls back to SQLite. Durable deliveries
+are observed between housekeeping ticks using short read-only pending-key snapshots,
+so remote enqueue still wakes prompt delivery without local database stamps. Stable
+queues do not repeatedly drain; failed observations preserve the previous stamp.
+
 ## Creating scheduled tasks
 
 ### In chat with `/cron`

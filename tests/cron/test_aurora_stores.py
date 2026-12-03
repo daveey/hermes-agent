@@ -1,6 +1,7 @@
 """Cron primary selection never falls back to SQLite; fixtures stay local."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -9,6 +10,14 @@ import pytest
 
 from cron import delivery_queue, executions, incidents, notepad
 from hermes_constants import get_hermes_home
+
+
+def _activate(home):
+    from cron.storage.config import primary_config
+    home.mkdir(parents=True, exist_ok=True)
+    config = primary_config(home)
+    assert config is not None
+    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +29,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(incidents, "EXECUTIONS_FILE", None)
     monkeypatch.setattr(notepad, "NOTEPAD_FILE", None)
     monkeypatch.setattr(delivery_queue, "DELIVERY_DB", None)
+    _activate(get_hermes_home())
 
 
 @pytest.mark.parametrize("store,filename", [
@@ -65,6 +75,7 @@ def test_symlinked_live_store_never_falls_back(tmp_path, monkeypatch, link_kind)
     home = tmp_path / "active-home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    _activate(home)
     target = tmp_path / "linked-store"
     target.mkdir()
     cron_dir = home / "cron"
@@ -225,3 +236,69 @@ def test_delivery_drain_does_not_skip_quarantined_primary(monkeypatch):
     monkeypatch.setattr(delivery_queue, "drain", lambda *a, **kw: seen.append(True) or 0)
     assert scheduler.drain_delivery_queue(None, None) == 0
     assert seen == [True]
+
+@pytest.mark.parametrize("store,filename", [
+    (executions, "executions.db"), (incidents, "executions.db"),
+    (notepad, "notepad.db"), (delivery_queue, "deliveries.db"),
+])
+def test_primary_environment_alone_does_not_switch_unmigrated_home(store, filename):
+    home = get_hermes_home()
+    (home / "cron-aurora-primary.json").unlink()
+    from cron.storage.config import primary_config
+    # The reviewed importer can prepare a remote connection BEFORE live activation.
+    assert primary_config(home) is not None
+    conn = store._connect()
+    try:
+        assert isinstance(conn, sqlite3.Connection)
+    finally:
+        conn.close()
+    assert (home / "cron" / filename).exists()
+
+
+@pytest.mark.parametrize("receipt", ["not-json", "[]", "{}",
+    '{"version": true, "scope": "$scope"}', '{"version": 2, "scope": "$scope"}',
+    '{"version": 1, "scope": "other-home"}'])
+def test_invalid_activation_receipt_fails_closed_without_sqlite(receipt):
+    from cron.storage.config import primary_config
+    home = get_hermes_home()
+    config = primary_config(home)
+    assert config is not None
+    receipt = receipt.replace("$scope", config.scope)
+    (home / "cron-aurora-primary.json").write_text(receipt)
+    with pytest.raises(sqlite3.OperationalError, match="cron activation receipt"):
+        executions._connect()
+    assert not (home / "cron" / "executions.db").exists()
+
+
+def test_activation_receipt_cannot_be_copied_to_another_home(tmp_path):
+    from cron.storage import connect_primary
+    home = get_hermes_home()
+    other = tmp_path / "other"
+    other.mkdir()
+    path = other / "cron" / "executions.db"
+    assert connect_primary(path, home=other) is None
+    (other / "cron-aurora-primary.json").write_text(
+        (home / "cron-aurora-primary.json").read_text())
+    with pytest.raises(sqlite3.OperationalError, match="cron activation receipt"):
+        connect_primary(path, home=other)
+    _activate(other)
+    assert connect_primary(path, home=other) is not None
+
+
+
+def test_process_primary_false_still_overrides_valid_activation(monkeypatch):
+    from cron.storage.config import live_primary_config
+    home = get_hermes_home()
+    assert live_primary_config(home) is not None
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    assert live_primary_config(home) is None
+
+
+def test_unreadable_activation_receipt_does_not_reopen_sqlite():
+    home = get_hermes_home()
+    receipt = home / "cron-aurora-primary.json"
+    receipt.unlink()
+    receipt.mkdir()
+    with pytest.raises(sqlite3.OperationalError, match="cannot read cron activation receipt"):
+        executions._connect()
+    assert not (home / "cron" / "executions.db").exists()

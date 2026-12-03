@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cron.storage.config import primary_config
+from cron.storage.config import live_primary_config
 from cron.storage.connection import Connection
 from hermes_constants import get_hermes_home
 
@@ -15,7 +15,7 @@ def connect_primary(path: Path, *, home: Path | None = None) -> Connection | Non
         "executions.db", "notepad.db", "deliveries.db"
     )}:
         return None
-    config = primary_config(home)
+    config = live_primary_config(home)
     return Connection(config) if config is not None else None
 
 

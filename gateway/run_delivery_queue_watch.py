@@ -78,7 +78,13 @@ class DeliveryQueueWatch:
         return tuple(stamps)
 
     def changed(self) -> bool:
-        current = self._stamp()
+        try:
+            current = self._stamp()
+        except sqlite3.Error:
+            # Invalid activation is a closed store, not permission to reopen SQLite or
+            # terminate unrelated gateway housekeeping. Keep the last observation.
+            logging.getLogger(__name__).debug("Cron queue selection unavailable", exc_info=True)
+            return False
         if self._seen is None:
             self._seen = current
             return False

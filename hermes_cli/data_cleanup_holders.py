@@ -92,10 +92,10 @@ def _refuse_backend_writers(home: Path) -> None:
 def _cron_owner_rows(home: Path) -> list[dict]:
     from contextlib import closing
     import sqlite3
-    from cron.storage.config import primary_config
+    from cron.storage.config import live_primary_config
     from cron.storage.connection import Connection
 
-    config = primary_config(home)
+    config = live_primary_config(home)
     if config is not None:
         with closing(Connection(config)) as conn:
             return [dict(row) for row in conn.execute(

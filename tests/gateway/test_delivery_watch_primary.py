@@ -12,6 +12,14 @@ from gateway.run_delivery_queue_watch import DeliveryQueueWatch
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
+def _activate(home):
+    import json
+    from cron.storage.config import primary_config
+    config = primary_config(home)
+    assert config is not None
+    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
+
+
 @pytest.fixture
 def remote_queue(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -20,6 +28,7 @@ def remote_queue(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(delivery_queue, "DELIVERY_DB", None)
+    _activate(home)
     databases, requests = {}, []
     lock = threading.RLock()
 
@@ -87,6 +96,7 @@ def test_primary_watch_uses_each_explicit_home_not_launch_scope(remote_queue):
     home, _requests = remote_queue
     secondary = home / "profiles" / "other"
     secondary.mkdir(parents=True)
+    _activate(secondary)
     launch_watch = DeliveryQueueWatch(lambda: [home], lambda: None)
     secondary_watch = DeliveryQueueWatch(lambda: [secondary], lambda: None)
     token = set_hermes_home_override(str(secondary))
@@ -115,6 +125,7 @@ def test_one_unavailable_home_does_not_hide_another_queue(remote_queue, monkeypa
     home, _requests = remote_queue
     other = home / "profiles" / "healthy"
     other.mkdir(parents=True)
+    _activate(other)
     watch = DeliveryQueueWatch(lambda: [home, other], lambda: None)
     original = Connection._post
     from cron.storage.config import primary_config
@@ -196,3 +207,11 @@ def test_malformed_observation_is_a_sqlite_error(monkeypatch, response):
     with pytest.raises(sqlite3.OperationalError, match="invalid cron queue observation"):
         conn.pending_delivery_keys()
     conn.close()
+
+
+def test_invalid_receipt_keeps_housekeeping_alive_without_local_fallback(remote_queue):
+    home, _requests = remote_queue
+    watch = DeliveryQueueWatch(lambda: [home], lambda: None)
+    (home / "cron-aurora-primary.json").write_text("not-json")
+    assert watch.changed() is False
+    assert not list(home.rglob("*.db"))
