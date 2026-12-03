@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -47,7 +49,19 @@ def _query_keys(request: Request, allowed: set[str]) -> None:
         raise HTTPException(422, detail="duplicate_notice_parameter")
 
 
+_UNENROLLED_TTL_S = 120.0
+_UNENROLLED_LOCK = threading.Lock()
+_UNENROLLED_CACHE: dict[tuple[int, str, str, bool], tuple[float, dict[str, object]]] = {}
+
+
 def _call(scope, session_id: str, *, receive: bool, **params):
+    cache_key = (id(open_persistence), scope.name, session_id, bool(params.get("include_lineage", True)))
+    if receive:
+        now = time.monotonic()
+        with _UNENROLLED_LOCK:
+            cached = _UNENROLLED_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _UNENROLLED_TTL_S:
+                raise HTTPException(409, detail=dict(cached[1]))
     try:
         handle = open_persistence(scope) if receive else open_persistence_reader(scope.profile_dir)
         with handle as store:
@@ -63,7 +77,13 @@ def _call(scope, session_id: str, *, receive: bool, **params):
         raise HTTPException(404, detail="Session not found") from exc
     except AuthorityRefusal as exc:
         status = 409 if exc.reason == "notice_receiver_not_enrolled" else 403
-        raise HTTPException(status, detail={"code": exc.reason, "detail": exc.detail}) from exc
+        detail = {"code": exc.reason, "detail": exc.detail}
+        if receive and exc.reason == "notice_receiver_not_enrolled":
+            with _UNENROLLED_LOCK:
+                if len(_UNENROLLED_CACHE) >= 512:
+                    _UNENROLLED_CACHE.clear()
+                _UNENROLLED_CACHE[cache_key] = (time.monotonic(), detail)
+        raise HTTPException(status, detail=detail) from exc
     except Conflict as exc:
         raise HTTPException(409, detail="notice_receiver_conflict") from exc
     except PersistenceError as exc:

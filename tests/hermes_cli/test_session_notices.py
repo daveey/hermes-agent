@@ -174,3 +174,18 @@ def test_scope_and_delivery_pagination_forwarded(tmp_path):
                                                    limit=1000, after_delivery_id=37)
     assert result['next_delivery_id'] == 37
     assert wire.calls[0][2] == dict(profile_name='default', include_lineage=False, limit=1000, after_delivery_id=37)
+
+
+def test_unenrolled_409_is_cached_on_receive_endpoint(gateway):
+    client, wire = gateway
+    wire.failure = ControlPlaneError(
+        'fixture', status=409, detail={'detail': {'code': 'notice_receiver_not_enrolled', 'detail': 'unenrolled'}},
+    )
+    headers = {'Authorization': 'Bearer notice-fixture-token'}
+    r1 = client.post('/api/sessions/unenrolled_sid/notices/receive', json={}, headers=headers)
+    r2 = client.post('/api/sessions/unenrolled_sid/notices/receive', json={}, headers=headers)
+    assert r1.status_code == 409 and r2.status_code == 409
+    assert r1.json()['detail']['code'] == 'notice_receiver_not_enrolled'
+    assert r2.json()['detail']['code'] == 'notice_receiver_not_enrolled'
+    assert len(wire.calls) == 1
+

@@ -125,6 +125,7 @@ export function SessionNotices({ sessionId, profile, connectionId, includeLineag
     let timer: ReturnType<typeof setTimeout>
 
     const refresh = async () => {
+      let terminalRefusal = false
       try {
         const notices = await receiveNoticeProjection(
           { sessionId, profile, connectionId, includeLineage },
@@ -135,9 +136,18 @@ export function SessionNotices({ sessionId, profile, connectionId, includeLineag
       } catch (error) {
         // Do not turn missing enrollment, transport or ownership refusal into
         // an empty successful feed. Nor display stale rows after revocation.
-        if (!stopped) {setState({ key: scopeKey, notices: [], error: String(error) })}
+        const msg = String(error)
+        if (
+          msg.includes('notice_receiver_not_enrolled') ||
+          msg.includes('notice_receiver_conflict') ||
+          msg.includes('notice_receiver_requires_aurora') ||
+          msg.includes('409')
+        ) {
+          terminalRefusal = true
+        }
+        if (!stopped) {setState({ key: scopeKey, notices: [], error: msg })}
       } finally {
-        if (!stopped)
+        if (!stopped && !terminalRefusal)
           {timer = setTimeout(() => {
             void refresh()
           }, 15_000)}

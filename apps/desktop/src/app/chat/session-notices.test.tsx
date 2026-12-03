@@ -131,6 +131,23 @@ describe('production ChatView SessionNotices', () => {
     expect(mounted.container.querySelector('[data-session-notices]')).toBeNull()
   })
 
+  it('stops 15s retry polling after 409 unenrolled refusal until scope changes', async () => {
+    vi.useFakeTimers()
+    const api = vi.spyOn(window.hermesDesktop, 'api').mockRejectedValue(new Error('409 notice_receiver_not_enrolled'))
+    const mounted = render(<SessionNotices {...scope} />)
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(api).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(api).toHaveBeenCalledTimes(1)
+    mounted.unmount()
+  })
+
   it('discards in-flight foreign-scope results and fails closed on owner mismatch', async () => {
     const api = wire()
     let release!: (value: unknown) => void

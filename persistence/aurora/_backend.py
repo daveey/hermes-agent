@@ -9,6 +9,7 @@ instead of reading an empty answer or touching SQLite.
 from __future__ import annotations
 
 import threading
+import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -52,6 +53,50 @@ def _unsupported(name: str, protocol: Any, ctx: Context) -> UnsupportedRepositor
     return type(f"Unsupported_{name}", (UnsupportedRepository,), {"_name": name, "_protocol": protocol})(ctx)
 
 
+_PROBE_OK_TTL_S = 15.0
+_PROBE_OK_LOCK = threading.Lock()
+_PROBE_OK_CACHE: dict[tuple[str, str], float] = {}
+
+
+def _probe_cache_key(transport: Any, profile_name: str) -> Optional[tuple[str, str]]:
+    if type(transport) is not AuroraTransport:
+        return None
+    client = getattr(transport, "_client", None)
+    if client is not None and type(client).__name__ != "ControlPlaneClient":
+        return None
+    url = transport.base_url
+    if not url:
+        from hermes_cli.control_plane import configured_url
+
+        from ._transport import DEFAULT_CONTROL_PLANE_URL
+
+        url = configured_url() or DEFAULT_CONTROL_PLANE_URL
+    return (url.rstrip("/"), profile_name)
+
+
+def _probe_cached_ok(key: Optional[tuple[str, str]]) -> bool:
+    if key is None:
+        return False
+    now = time.monotonic()
+    with _PROBE_OK_LOCK:
+        ts = _PROBE_OK_CACHE.get(key)
+        return ts is not None and (now - ts) < _PROBE_OK_TTL_S
+
+
+def _probe_record_ok(key: Optional[tuple[str, str]]) -> None:
+    if key is None:
+        return
+    with _PROBE_OK_LOCK:
+        _PROBE_OK_CACHE[key] = time.monotonic()
+
+
+def _probe_invalidate(key: Optional[tuple[str, str]]) -> None:
+    if key is None:
+        return
+    with _PROBE_OK_LOCK:
+        _PROBE_OK_CACHE.pop(key, None)
+
+
 class AuroraStorageHealth:
     """Readiness of the control plane for one profile: one ``limit=0`` listing, no row read, nothing written."""
 
@@ -63,10 +108,17 @@ class AuroraStorageHealth:
         return StorageState.OK
 
     def probe(self) -> StorageProbe:
+        if getattr(self._transport, "_closed", False):
+            return StorageProbe("degraded", "StoreUnavailable")
+        key = _probe_cache_key(self._transport, self._scope.name)
+        if _probe_cached_ok(key):
+            return StorageProbe("ok", None)
         try:
             self._transport.request("GET", "/v1/sessions", query={"profile_name": self._scope.name, "limit": 0})
         except Exception as exc:  # health: allow BLE001 -- a probe reports any failure by class name, never raises
+            _probe_invalidate(_probe_cache_key(self._transport, self._scope.name) or key)
             return StorageProbe("degraded", type(exc).__name__)
+        _probe_record_ok(_probe_cache_key(self._transport, self._scope.name) or key)
         return StorageProbe("ok", None)
 
 
@@ -98,7 +150,18 @@ class AuroraStore:
 
     def ready(self) -> None:
         """Open eagerly: one cheap listing, raising the typed error of an unreachable or refusing control plane."""
-        self._backend.transport.request("GET", "/v1/sessions", query={"profile_name": self.scope.name, "limit": 0})
+        transport = self._backend.transport
+        if getattr(self._backend, "_closed", False) or getattr(transport, "_closed", False):
+            raise StoreUnavailable("aurora backend is closed")
+        key = _probe_cache_key(transport, self.scope.name)
+        if _probe_cached_ok(key):
+            return
+        try:
+            transport.request("GET", "/v1/sessions", query={"profile_name": self.scope.name, "limit": 0})
+        except Exception:
+            _probe_invalidate(_probe_cache_key(transport, self.scope.name) or key)
+            raise
+        _probe_record_ok(_probe_cache_key(transport, self.scope.name) or key)
 
     def serves_same_store(self, other: Any) -> bool:
         return (

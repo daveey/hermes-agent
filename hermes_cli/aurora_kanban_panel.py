@@ -1044,12 +1044,17 @@ def _hydrate_panel_upstream(
         if row.get("status") in ak.TERMINAL_STATUSES or int(row.get("unmet_dependencies") or 0) <= 0:
             continue
         cid = str(row["id"])
-        try:
-            detail_raw = cli.get_card(cid)
-        except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
-            _log.debug("aurora_kanban: card detail fetch failed for %s", cid, exc_info=True)
-            continue
-        deps = detail_raw.get("dependencies") if isinstance(detail_raw, Mapping) else None
+        raw_card = raw_by_id.get(cid)
+        unmet_ids = raw_card.get("unmet_dependency_ids") if isinstance(raw_card, Mapping) else None
+        if isinstance(unmet_ids, list):
+            deps: Any = unmet_ids
+        else:
+            try:
+                detail_raw = cli.get_card(cid)
+            except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
+                _log.debug("aurora_kanban: card detail fetch failed for %s", cid, exc_info=True)
+                continue
+            deps = detail_raw.get("dependencies") if isinstance(detail_raw, Mapping) else None
         if not isinstance(deps, list) or not deps:
             continue
         for pid in deps:

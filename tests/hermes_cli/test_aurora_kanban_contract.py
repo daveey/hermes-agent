@@ -1640,5 +1640,42 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(self_w["waiting_on"], "producer card t_abc123")
         self.assertEqual(len(rows[2]["kanban_timed_cards"]), 1)
 
+    def test_hydrate_panel_upstream_uses_unmet_dependency_ids_without_n_plus_1_get_card(self) -> None:
+        producer = {
+            "id": "t_parent_inline",
+            "title": "Upstream build",
+            "status": "running",
+            "lane": "default",
+            "owning_session_id": "sess-inline-a",
+            "updated_at": _iso(NOW_S - 10),
+            "metadata": {"board": "default"},
+        }
+        child = {
+            "id": "t_child_inline",
+            "title": "Downstream deploy",
+            "status": "ready",
+            "lane": "default",
+            "owning_session_id": "sess-inline-b",
+            "unmet_dependencies": 1,
+            "unmet_dependency_ids": ["t_parent_inline"],
+            "updated_at": _iso(NOW_S - 20),
+            "metadata": {"board": "default"},
+        }
+        cli = FakeAuroraClient(cards=[producer, child], dependencies={"t_child_inline": ["t_parent_inline"]})
+        get_card_calls: list[str] = []
+        orig_get_card = cli.get_card
+
+        def tracked_get_card(cid: str):
+            get_card_calls.append(cid)
+            return orig_get_card(cid)
+
+        cli.get_card = tracked_get_card  # type: ignore[method-assign]
+        with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+            tasks = ak.session_tasks_for_panel(["sess-inline-a", "sess-inline-b"], ["ready", "running", "todo"], client=cli)
+        by_id = {t["id"]: t for t in tasks}
+        self.assertEqual(by_id["t_child_inline"]["status"], "todo")
+        self.assertEqual(by_id["t_child_inline"]["upstream"]["id"], "t_parent_inline")
+        self.assertEqual(get_card_calls, [])
+
 if __name__ == "__main__":
     unittest.main()

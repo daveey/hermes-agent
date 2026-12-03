@@ -516,7 +516,7 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
     "platforms.changed": (2.0, _platforms_sig, dict),
-    "projects.changed": (2.0, _projects_sig, dict),
+    "projects.changed": (10.0, _projects_sig, dict),
     "pairing.changed": (2.0, _pairing_sig, dict),
     "skills.changed": (2.0, _skills_sig, dict),
     # 1s so a queued DM envelope reaches the Desktop's push-triggered drain fast.
