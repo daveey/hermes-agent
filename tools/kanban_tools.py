@@ -122,6 +122,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
     "kanban_complete", "kanban_continue", "kanban_block", "kanban_schedule",
+    "kanban_ask_human", "kanban_wait", "kanban_depend_on",
     "kanban_request_review", "kanban_request_changes",
 })
 _READ_ONLY_TOOLS = frozenset({"kanban_show", "kanban_list", "kanban_attachments"})
@@ -1370,8 +1371,11 @@ def _handle_continue(args: dict, **kw) -> str:
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
+from tools import kanban_tools_structural as _structural
+
 _ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
 _TOOLS = (
+    *_structural.entries(_kanban_handler, worker_guard=_worker_guard, worker_run_id=_worker_run_id),
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),

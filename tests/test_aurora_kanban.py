@@ -876,6 +876,13 @@ def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
             "unmet_dependencies": 0,
             "owning_session_id": "sess-bb",
             "metadata": {
+                "wait": {
+                    "kind": "named_probe",
+                    "probe_name": "pr_state_closed",
+                    "repo": "softmax-universe/babybear",
+                    "pr_number": 1164,
+                    "target": "softmax-universe/babybear#1164",
+                },
                 "wake_check": 'test "$(gh pr view 1164 --repo softmax-universe/babybear --json state --jq .state)" = CLOSED',
             },
         },
@@ -1190,21 +1197,29 @@ def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None
     out = json.loads(ak.try_tool_dispatch(
         "kanban_continue",
         {"checkpoint": "Waiting on CI\nmore", "resume_after_seconds": 1200, "wake_check": "gh pr checks 1",
-         "check_every": 120, "awaiting": {"kind": "ci"}, "metadata": {"pr": 1}},
+         "check_every": 120, "awaiting": {"kind": "ci", "ref": "softmax-universe/daveey-hermes#1"}, "metadata": {"pr": 1}},
         client=fc, env=_CONT_ENV) or "{}")
     assert out["ok"] is True and out["status"] == "scheduled" and out["wake_at"]
     sched = next(b for m, p, b in fc.calls if p == "/v1/cards/t_cont/schedule")
     assert sched["scheduled_until"] == out["wake_at"] and sched["wake_check"] == "gh pr checks 1"
     assert sched["wake_every_seconds"] == 120 and sched["schedule_reason"] == "kanban_continue: Waiting on CI"
     cont = sched["metadata"]["continuation"]
-    assert cont["resume_after_seconds"] == 1200 and cont["awaiting"] == {"kind": "ci"} and cont["metadata"] == {"pr": 1}
+    assert cont["resume_after_seconds"] == 1200
+    assert cont["awaiting"] == {"kind": "ci", "ref": "softmax-universe/daveey-hermes#1"}
+    assert cont["wait"] == {"kind": "ci", "target": "softmax-universe/daveey-hermes#1", "repo": "softmax-universe/daveey-hermes"}
+    assert cont["metadata"] == {"pr": 1}
     assert sched["metadata"]["actionability_deadline"]["policy"] == "scheduled-wake-grace-v1"
     assert sched["metadata"]["scheduled_until"] == sched["scheduled_until"]
     assert not any(m == "PATCH" for m, _, _ in fc.calls)
-    # wake_check alone parks with the fixed 24 h clock backstop (t_98fddbcad25344d6), and a card wait gets wake_on_card
+    # wake_check with explicit card wait parks with the fixed 24 h clock backstop (t_98fddbcad25344d6) and wake_on_card
     fc2 = _ContinueClient()
     json.loads(ak.try_tool_dispatch(
-        "kanban_continue", {"checkpoint": "c", "wake_check": "hermes kanban wait-check task t_abc123 --until done"},
+        "kanban_continue",
+        {
+            "checkpoint": "c",
+            "wake_check": "hermes kanban wait-check task t_abc123 --until done",
+            "wait": {"kind": "card", "target": "t_abc123", "until_statuses": ["done"]},
+        },
         client=fc2, env=_CONT_ENV) or "{}")
     sched2 = next(b for m, p, b in fc2.calls if p.endswith("/schedule"))
     assert sched2["scheduled_until"] and sched2["wake_every_seconds"] == 900

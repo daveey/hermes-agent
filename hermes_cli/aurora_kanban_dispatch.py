@@ -268,25 +268,31 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int | No
     reason = _join_text_arg(raw_reason) if raw_reason else ""
     wake_check = str(getattr(args, "wake_check", None) or getattr(args, "check", None) or "").strip()
     wake_every = getattr(args, "every", None) or getattr(args, "wake_every", None)
-    until = str(getattr(args, "until", None) or getattr(args, "scheduled_until", None) or "").strip()
+    until = str(
+        getattr(args, "deadline_at", None)
+        or getattr(args, "until", None)
+        or getattr(args, "scheduled_until", None)
+        or ""
+    ).strip()
+    raw_awaiting = getattr(args, "awaiting", None)
     try:
-        awaiting = ak._normalize_awaiting(getattr(args, "awaiting", None), getattr(args, "awaiting_why", None))
+        awaiting = ak._normalize_awaiting(raw_awaiting, getattr(args, "awaiting_why", None))
+        fields = _schedule_fields(
+            reason=reason,
+            wake_check=wake_check,
+            wake_every=wake_every,
+            until=until,
+            awaiting=awaiting,
+            raw_awaiting=raw_awaiting,
+            wait=getattr(args, "wait", None),
+            awaiting_why=getattr(args, "awaiting_why", None),
+            check_every=getattr(args, "check_every", None),
+            clock_only=bool(getattr(args, "clock_only", False)),
+        )
     except ak.AuroraKanbanError as exc:
         print(f"kanban schedule: {exc}", file=sys.stderr)
         return 2
-    fields = _schedule_fields(
-        reason=reason,
-        wake_check=wake_check,
-        wake_every=wake_every,
-        until=until,
-        awaiting=awaiting,
-        awaiting_why=getattr(args, "awaiting_why", None),
-        check_every=getattr(args, "check_every", None),
-        clock_only=bool(getattr(args, "clock_only", False)),
-    )
     res = ak.patch_card(tid, fields, actor="cli", client=cli)
-    if reason:
-        ak.post_card_comment(tid, f"Scheduled: {reason}", author="cli", client=cli)
     if as_json:
         print(json.dumps(res, indent=2))
     else:

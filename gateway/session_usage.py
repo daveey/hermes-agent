@@ -176,7 +176,7 @@ def tui_usage(stats: dict) -> dict:
              "reasoning": stats.get("reasoning_tokens") or 0, "prompt": stats.get("prompt_tokens") or 0,
              "completion": stats.get("completion_tokens") or 0, "total": stats.get("total_tokens") or 0,
              "calls": stats.get("api_calls") or 0}
-    used, maximum = stats.get("last_prompt_tokens") or 0, stats.get("context_length") or 0
+    used, maximum = max(0, stats.get("last_prompt_tokens") or 0), max(0, stats.get("context_length") or 0)
     if used and maximum:
         # ``agent/context_breakdown.py::context_usage_fields``: current occupancy, clamped.
         used = min(used, maximum)

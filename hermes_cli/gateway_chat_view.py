@@ -523,6 +523,11 @@ class GatewayChatView:
         """One-shot cannot go on without a human: say why on stderr, exit 3, and in stream-json
         mode close the protocol with a failed ``result`` (a consumer parsing stdout must never be
         left without a terminal record)."""
+        from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+        write_cli_failure_envelope(
+            model=getattr(self, "model", None),
+            fallback_summary=message,
+        )
         print(message, file=sys.stderr)
         if self.emitter is not None:
             return self.emitter.emit_result({"failed": True, "error": message}, session_id=self.session_id, exit_code=3)
@@ -590,6 +595,17 @@ class GatewayChatView:
         failure = None if outcome in ("completed", "cancelled") else (result.get("error") or outcome or "failed")
         _write_usage_file(self.usage_file, result, failure=failure)
 
+    def _maybe_write_failure_envelope(self, exit_code, result, terminal, text, outcome):
+        if exit_code in (0, 130):
+            return
+        from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+        write_cli_failure_envelope(
+            result=result,
+            terminal_event=terminal,
+            model=getattr(self, "model", None),
+            fallback_summary=text or (str(outcome) if outcome else None),
+        )
+
     async def run(self, query=None, *, oneshot=False):
         self.quiet = self.quiet or oneshot
         self.finite = oneshot
@@ -638,6 +654,7 @@ class GatewayChatView:
                               interrupted=bool(result.get("interrupted")) or outcome == "cancelled")
                 exit_code = (_oneshot_exit_code(text, result) if self.unattended
                              else turn_exit_code(result, kanban_worker=False))
+                self._maybe_write_failure_envelope(exit_code, result, terminal, text, outcome)
                 if self.usage_file:
                     self._write_usage_file(result, outcome)
                 if self.emitter is not None:

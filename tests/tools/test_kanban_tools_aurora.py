@@ -352,6 +352,7 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
     res2 = json.loads(registry.dispatch("kanban_continue", {
         "checkpoint": "Waiting on CI run #42",
+        "wait": {"kind": "github_run", "gh_run_id": 42},
         "wake_check": "gh run view 42 --json status -q '.status == \"completed\"'",
         "check_every": 300,
     }))
@@ -449,6 +450,7 @@ def test_explicit_aurora_flag_without_url_never_falls_back(monkeypatch, no_sqlit
 @pytest.mark.parametrize("missing", ["HERMES_CONTROL_PLANE_RUN_ID", "HERMES_CONTROL_PLANE_LEASE_TOKEN"])
 @pytest.mark.parametrize("tool_name", [
     "kanban_complete", "kanban_continue", "kanban_block", "kanban_schedule",
+    "kanban_ask_human", "kanban_wait", "kanban_depend_on",
     "kanban_request_review", "kanban_request_changes", "kanban_heartbeat", "kanban_attach",
 ])
 def test_partial_worker_binding_fails_closed(aurora_server, monkeypatch, no_sqlite, missing, tool_name):

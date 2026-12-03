@@ -20,7 +20,12 @@ from agent.secret_scope import set_multiplex_active
 from hermes_cli import control_plane
 from tui_gateway import server
 
-URL_ALIASES = ("HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_URL")
+URL_ALIASES = (
+    "HERMES_AURORA_PUBLIC_URL",
+    "HERMES_CONTROL_PLANE_PUBLIC_URL",
+    "HERMES_CONTROL_PLANE_URL",
+    "HERMES_AURORA_CP_URL",
+)
 TOKEN_ALIASES = ("HERMES_CONTROL_PLANE_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN")
 
 
@@ -100,6 +105,38 @@ def test_alias_precedence_matches_control_plane(launch, monkeypatch):
 
     assert _result() == {"base_url": control_plane.configured_url(), "token": control_plane.configured_token()}
     assert _result() == {"base_url": "https://first.example", "token": "t2"}
+
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_PUBLIC_URL", "https://public-second.example")
+    assert _result() == {"base_url": "https://public-second.example", "token": "t2"}
+    monkeypatch.setenv("HERMES_AURORA_PUBLIC_URL", "https://public-first.example")
+    assert _result() == {"base_url": "https://public-first.example", "token": "t2"}
+
+
+def test_public_url_beats_loopback_cp_url_for_remote_ssh_desktop(launch, monkeypatch):
+    """EC2 hub keeps HERMES_AURORA_CP_URL=http://127.0.0.1:8780 for local Python processes
+    while advertising HERMES_AURORA_PUBLIC_URL or control_plane.public_url to SSH Desktop clients."""
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    (launch / "aurora-cp.env").write_text(
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:8780\n"
+        "HERMES_AURORA_PUBLIC_URL=http://100.104.201.88:8780/\n"
+        "HERMES_CP_API_TOKEN=hub-tok\n",
+        encoding="utf-8",
+    )
+    assert _result() == {"base_url": "http://100.104.201.88:8780", "token": "hub-tok"}
+
+    # config.yaml control_plane.public_url also beats private/loopback HERMES_AURORA_CP_URL and control_plane.url
+    (launch / "aurora-cp.env").write_text(
+        "HERMES_AURORA_CP_URL=http://127.0.0.1:8780\nHERMES_CP_API_TOKEN=hub-tok\n",
+        encoding="utf-8",
+    )
+    _write_config(
+        launch,
+        {
+            "url": "http://127.0.0.1:8780",
+            "public_url": "http://100.104.201.88:8780/",
+        },
+    )
+    assert _result() == {"base_url": "http://100.104.201.88:8780", "token": "hub-tok"}
 
 
 def test_dotenv_of_the_profile_supplies_the_token(launch):

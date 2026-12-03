@@ -1,0 +1,1108 @@
+"""Typed structural holds, waits, dependencies, and structured wait validation for Aurora Kanban (v1).
+
+Implements:
+  - Strict write-time ``wait`` normalization & HTTP 400 validation (no ``wake_check`` regex inference)
+  - Structured ``wait`` reader extraction from ``card.waits`` and ``metadata.wait``
+  - First-class tool dispatchers: ``kanban_ask_human``, ``kanban_wait``, ``kanban_depend_on``
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import json
+import re
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+import urllib.parse
+import uuid
+
+from hermes_cli.run_exit_envelope import write_run_exit_envelope
+
+if TYPE_CHECKING:
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+
+VALID_ASK_KINDS: frozenset[str] = frozenset(
+    {"decision", "approval", "physical_step", "user_terminal", "pr_approval", "free_text"}
+)
+VALID_CHOICE_ACTIONS: frozenset[str] = frozenset(
+    {"release", "retry", "archive", "keep_parked", "select_value"}
+)
+VALID_WAIT_KINDS: frozenset[str] = frozenset(
+    {
+        "clock",
+        "timer",
+        "ci",
+        "deploy",
+        "card",
+        "card_state",
+        "card_comment",
+        "github_pr_checks",
+        "github_run",
+        "merge_queue",
+        "release_sha",
+        "git_ancestor",
+        "named_probe",
+        "external",
+        "chat",
+    }
+)
+CP_WAITS_ENDPOINT_KINDS: frozenset[str] = frozenset(
+    {
+        "clock",
+        "timer",
+        "ci",
+        "deploy",
+        "card",
+        "card_state",
+        "card_comment",
+        "github_pr_checks",
+        "github_run",
+        "merge_queue",
+        "release_sha",
+        "git_ancestor",
+        "named_probe",
+    }
+)
+CLOCK_WAIT_KINDS: frozenset[str] = frozenset({"clock", "timer"})
+CARD_WAIT_KINDS: frozenset[str] = frozenset({"card", "card_state"})
+CI_DELIVERY_WAIT_KINDS: frozenset[str] = frozenset({"ci", "github_pr_checks", "github_run", "merge_queue"})
+DEPLOY_DELIVERY_WAIT_KINDS: frozenset[str] = frozenset({"deploy", "release_sha", "git_ancestor"})
+
+_STALE_WAIT_REASON_RE = re.compile(
+    r"(?:\bdeferred\b|\bquota\b|\btransient\s+auth\b|\bcooldown\b)",
+    re.IGNORECASE,
+)
+
+
+def _ak():
+    from hermes_cli import aurora_kanban
+
+    return aurora_kanban
+
+
+def _cli_request(
+    cli: Any,
+    method: str,
+    path: str,
+    *,
+    query: Mapping[str, Any] | None = None,
+    body: Any = None,
+) -> dict[str, Any]:
+    """Call ``_request`` (AuroraKanbanClient / test fakes) or ``request`` (ControlPlaneClient)."""
+    if hasattr(cli, "_request"):
+        return cli._request(method, path, query=query, body=body)
+    return cli.request(method, path, query=query, body=body)
+
+
+def _is_http_status(exc: Exception, status: int) -> bool:
+    return getattr(exc, "status", None) == status
+
+
+def _bad_request(code: str, message: str) -> Exception:
+    ak = _ak()
+    return ak.AuroraKanbanError(400, message, detail={"code": code, "message": message})
+
+
+def parse_uuid_pair(run_id: str, lease_token: str) -> tuple[str, str] | None:
+    """Return canonical ``(run_id, lease_token)`` UUID strings when both parse as valid UUIDs."""
+    if not run_id or not lease_token:
+        return None
+    try:
+        return str(uuid.UUID(run_id)), str(uuid.UUID(lease_token))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def clean_wake_check(raw: Any) -> str:
+    """Normalize an opaque ``wake_check`` shell command without regex-parsing its contents."""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s or s.lower() in ("/bin/false", "false", "/usr/bin/false"):
+        return ""
+    return s
+
+
+def parse_iso_deadline(raw: Any, *, field_name: str = "deadline_at") -> str:
+    """Validate an ISO-8601 timestamp (supporting ``Z`` and ``[+-]HH:MM`` offsets) and return normalized ISO text."""
+    if raw is None or isinstance(raw, bool):
+        raise _bad_request("invalid_wake_deadline", f"{field_name} must be a valid ISO-8601 timestamp string")
+    text = str(raw).strip()
+    if not text:
+        raise _bad_request("invalid_wake_deadline", f"{field_name} is required and cannot be empty")
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise _bad_request("invalid_wake_deadline", f"Invalid ISO-8601 {field_name}: {text!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return text if ("Z" in text or "+" in text[10:] or "-" in text[10:]) else dt.isoformat()
+
+
+def _parse_wait_input(raw_wait: Any) -> dict[str, Any] | None:
+    if raw_wait is None:
+        return None
+    if isinstance(raw_wait, Mapping):
+        return dict(raw_wait)
+    if isinstance(raw_wait, str):
+        s = raw_wait.strip()
+        if not s:
+            return None
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+            except ValueError as exc:
+                raise _bad_request("invalid_wait_payload", f"Invalid JSON wait payload: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise _bad_request("invalid_wait_payload", "wait JSON must decode to an object")
+            return parsed
+        if ":" in s:
+            k_part, t_part = s.split(":", 1)
+            return {"kind": k_part.strip().lower(), "target": t_part.strip()}
+        return {"kind": s.lower()}
+    raise _bad_request("invalid_wait_payload", "wait must be an object or KIND:TARGET string")
+
+
+def _pos_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+        return val
+    return None
+
+
+def _clean_status_list(raw_sts: Any) -> list[str] | None:
+    if isinstance(raw_sts, Sequence) and not isinstance(raw_sts, (str, bytes)):
+        cleaned = [str(s).strip().lower() for s in raw_sts if str(s).strip()]
+        return cleaned or None
+    return None
+
+
+def _validate_clock_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"kind": str(data["kind"])}
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    if raw_target:
+        out["target"] = raw_target
+    return out
+
+
+def _validate_card_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    kind = str(data["kind"])
+    tcid = str(data.get("target_card_id") or data.get("target") or data.get("ref") or "").strip()
+    if not tcid:
+        raise _bad_request("missing_wait_target", f"{kind} wait requires explicit target or target_card_id")
+    out: dict[str, Any] = {"kind": kind, "target": tcid, "target_card_id": tcid}
+    for st_key in ("until_statuses", "from_statuses"):
+        cleaned = _clean_status_list(data.get(st_key))
+        if cleaned:
+            out[st_key] = cleaned
+    return out
+
+
+def _validate_card_comment_wait(data: Mapping[str, Any], eff_wc: str) -> dict[str, Any]:
+    tcid = str(data.get("target_card_id") or data.get("target") or data.get("ref") or "").strip()
+    if eff_wc and not tcid:
+        raise _bad_request("missing_wait_target", "card_comment wait with wake_check requires target_card_id")
+    out: dict[str, Any] = {"kind": "card_comment"}
+    if tcid:
+        out["target"] = tcid
+        out["target_card_id"] = tcid
+    authors = _clean_status_list(data.get("author_kinds"))
+    if authors:
+        out["author_kinds"] = authors
+    return out
+
+
+def _validate_ci_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    raw_repo = str(data.get("repo") or "").strip()
+    tgt = raw_target or raw_repo
+    if not tgt:
+        raise _bad_request("missing_wait_target", "ci wait requires explicit non-empty wait.target (or repo)")
+    out: dict[str, Any] = {"kind": "ci", "target": tgt}
+    if raw_repo:
+        out["repo"] = raw_repo
+    elif "/" in tgt and "://" not in tgt:
+        out["repo"] = tgt.split("#", 1)[0].split("@", 1)[0].split(":", 1)[0].strip()
+    pr_num = _pos_int(data.get("pr_number"))
+    if pr_num is not None:
+        out["pr_number"] = pr_num
+    raw_sha = str(data.get("git_sha") or "").strip()
+    if raw_sha:
+        out["git_sha"] = raw_sha
+    run_id = _pos_int(data.get("gh_run_id"))
+    if run_id is not None:
+        out["gh_run_id"] = run_id
+    return out
+
+
+def _validate_deploy_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    raw_repo = str(data.get("repo") or "").strip()
+    raw_sha = str(data.get("git_sha") or "").strip()
+    tgt = raw_target or raw_repo or raw_sha
+    if not tgt:
+        raise _bad_request(
+            "missing_wait_target",
+            "deploy wait requires explicit non-empty wait.target (or repo / git_sha)",
+        )
+    out: dict[str, Any] = {"kind": "deploy", "target": tgt}
+    if raw_repo:
+        out["repo"] = raw_repo
+    if raw_sha:
+        out["git_sha"] = raw_sha
+    return out
+
+
+def _split_repo_hash_pr(raw_target: str, repo: str, pr_num: int | None) -> tuple[str, int | None]:
+    if (not repo or pr_num is None) and raw_target and "#" in raw_target:
+        r_part, p_part = raw_target.rsplit("#", 1)
+        repo = repo or r_part.strip()
+        if pr_num is None and p_part.strip().isdigit():
+            pr_num = int(p_part.strip())
+    return repo, pr_num
+
+
+def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    repo, pr_num = _split_repo_hash_pr(
+        raw_target,
+        str(data.get("repo") or "").strip(),
+        _pos_int(data.get("pr_number")),
+    )
+    if not repo or pr_num is None:
+        raise _bad_request(
+            "missing_wait_target",
+            "github_pr_checks wait requires repo and pr_number >= 1 (or target='owner/repo#pr')",
+        )
+    out: dict[str, Any] = {"kind": "github_pr_checks", "repo": repo, "pr_number": pr_num, "target": raw_target or f"{repo}#{pr_num}"}
+    raw_sha = str(data.get("git_sha") or "").strip()
+    if raw_sha:
+        out["git_sha"] = raw_sha
+    return out
+
+
+def _validate_github_run_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    raw_repo = str(data.get("repo") or "").strip()
+    run_num = _pos_int(data.get("gh_run_id"))
+    if run_num is None and raw_target.isdigit():
+        run_num = int(raw_target)
+    if run_num is None:
+        raise _bad_request("missing_wait_target", "github_run wait requires gh_run_id >= 1")
+    out: dict[str, Any] = {
+        "kind": "github_run",
+        "gh_run_id": run_num,
+        "target": raw_target or (f"{raw_repo}:{run_num}" if raw_repo else str(run_num)),
+    }
+    if raw_repo:
+        out["repo"] = raw_repo
+    raw_sha = str(data.get("git_sha") or "").strip()
+    if raw_sha:
+        out["git_sha"] = raw_sha
+    return out
+
+
+def _validate_merge_queue_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    raw_repo = str(data.get("repo") or "").strip()
+    repo = raw_repo or (raw_target.split("#", 1)[0].strip() if raw_target else "")
+    if not repo:
+        raise _bad_request("missing_wait_target", "merge_queue wait requires repo or target")
+    _, pr_num = _split_repo_hash_pr(raw_target, repo, _pos_int(data.get("pr_number")))
+    out: dict[str, Any] = {
+        "kind": "merge_queue",
+        "repo": repo,
+        "target": raw_target or (f"{repo}#{pr_num}" if pr_num else repo),
+    }
+    if pr_num is not None:
+        out["pr_number"] = pr_num
+    raw_sha = str(data.get("git_sha") or "").strip()
+    if raw_sha:
+        out["git_sha"] = raw_sha
+    return out
+
+
+def _split_repo_at_sha(raw_target: str, repo: str, sha: str) -> tuple[str, str]:
+    if (not repo or not sha) and raw_target and "@" in raw_target:
+        r_part, s_part = raw_target.split("@", 1)
+        repo = repo or r_part.strip()
+        sha = sha or s_part.strip()
+    return repo, sha
+
+
+def _validate_release_sha_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    repo, sha = _split_repo_at_sha(
+        raw_target,
+        str(data.get("repo") or "").strip(),
+        str(data.get("git_sha") or "").strip(),
+    )
+    sha = sha or raw_target
+    if not sha:
+        raise _bad_request("missing_wait_target", "release_sha wait requires git_sha or target")
+    out: dict[str, Any] = {
+        "kind": "release_sha",
+        "git_sha": sha,
+        "target": raw_target or (f"{repo}@{sha}" if repo else sha),
+    }
+    if repo:
+        out["repo"] = repo
+    return out
+
+
+def _validate_git_ancestor_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    repo, sha = _split_repo_at_sha(
+        raw_target,
+        str(data.get("repo") or "").strip(),
+        str(data.get("git_sha") or "").strip(),
+    )
+    if not repo or not sha:
+        raise _bad_request("missing_wait_target", "git_ancestor wait requires repo and git_sha")
+    out: dict[str, Any] = {
+        "kind": "git_ancestor",
+        "repo": repo,
+        "git_sha": sha,
+        "target": raw_target or f"{repo}@{sha}",
+    }
+    if data.get("branch"):
+        out["branch"] = str(data["branch"]).strip()
+    return out
+
+
+def _validate_named_probe_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    probe = str(data.get("probe_name") or "").strip() or raw_target
+    if not probe:
+        raise _bad_request("missing_wait_target", "named_probe wait requires probe_name or target")
+    out: dict[str, Any] = {"kind": "named_probe", "probe_name": probe, "target": raw_target or probe}
+    raw_repo = str(data.get("repo") or "").strip()
+    if raw_repo:
+        out["repo"] = raw_repo
+    return out
+
+
+def _validate_external_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    if not raw_target:
+        raise _bad_request("missing_wait_target", "external wait requires non-empty target/ref")
+    return {"kind": "external", "target": raw_target}
+
+
+def _validate_chat_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    note_s = str(data.get("note") or data.get("why") or "").strip()
+    if not raw_target and not note_s:
+        raise _bad_request("missing_wait_target", "chat wait requires target or note/why")
+    out: dict[str, Any] = {"kind": "chat"}
+    if raw_target:
+        out["target"] = raw_target
+    return out
+
+
+_KIND_VALIDATORS = {
+    "clock": _validate_clock_wait,
+    "timer": _validate_clock_wait,
+    "card": _validate_card_wait,
+    "card_state": _validate_card_wait,
+    "card_comment": _validate_card_comment_wait,
+    "ci": _validate_ci_wait,
+    "deploy": _validate_deploy_wait,
+    "github_pr_checks": _validate_github_pr_checks_wait,
+    "github_run": _validate_github_run_wait,
+    "merge_queue": _validate_merge_queue_wait,
+    "release_sha": _validate_release_sha_wait,
+    "git_ancestor": _validate_git_ancestor_wait,
+    "named_probe": _validate_named_probe_wait,
+    "external": _validate_external_wait,
+    "chat": _validate_chat_wait,
+}
+
+
+def _awaiting_to_wait_dict(
+    raw_awaiting: Any,
+    normalized_awaiting: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if isinstance(raw_awaiting, Mapping):
+        akind_raw = str(raw_awaiting.get("kind") or "").strip().lower()
+        aref_raw = str(raw_awaiting.get("ref") or raw_awaiting.get("target") or "").strip()
+        if akind_raw in ("ci", "deploy", "card", "external") and not aref_raw:
+            raise _bad_request("missing_wait_target", f"{akind_raw} wait requires non-empty target/ref")
+    if normalized_awaiting is None:
+        return None
+    wait_in: dict[str, Any] = {"kind": str(normalized_awaiting.get("kind") or "").strip().lower()}
+    if normalized_awaiting.get("ref"):
+        wait_in["target"] = str(normalized_awaiting["ref"]).strip()
+    if normalized_awaiting.get("why"):
+        wait_in["note"] = str(normalized_awaiting["why"]).strip()
+    for extra_k in ("gateway", "board"):
+        if normalized_awaiting.get(extra_k):
+            wait_in[extra_k] = normalized_awaiting[extra_k]
+    return wait_in
+
+
+def normalize_and_validate_wait(
+    *,
+    raw_wait: Any = None,
+    raw_awaiting: Any = None,
+    normalized_awaiting: Mapping[str, Any] | None = None,
+    wake_check: Any = None,
+    until: str = "",
+    clock_only: bool = False,
+) -> dict[str, Any]:
+    """Strictly validate and normalize a structured ``wait`` object at write time (HTTP 400 on violation)."""
+    if until:
+        parse_iso_deadline(until, field_name="scheduled_until")
+
+    eff_wc = clean_wake_check(wake_check)
+    if clock_only and eff_wc:
+        raise _bad_request(
+            "wake_check_requires_explicit_wait_target",
+            "clock_only cannot be combined with wake_check; supply explicit non-clock wait.kind and wait.target",
+        )
+
+    wait_in = _parse_wait_input(raw_wait) or _awaiting_to_wait_dict(raw_awaiting, normalized_awaiting)
+    raw_kind = str((wait_in or {}).get("kind") or "").strip().lower()
+    if not raw_kind:
+        if eff_wc:
+            raise _bad_request(
+                "wake_check_requires_explicit_wait",
+                "wake_check requires explicit wait.kind and wait.target (wake_check is never regex-parsed)",
+            )
+        return {"kind": "clock"}
+
+    validator = _KIND_VALIDATORS.get(raw_kind)
+    if validator is None:
+        raise _bad_request("invalid_wait_kind", f"Unsupported wait.kind {raw_kind!r}")
+    if eff_wc and raw_kind in CLOCK_WAIT_KINDS:
+        raise _bad_request(
+            "wake_check_requires_explicit_wait_target",
+            "wake_check cannot use a clock/timer wait; supply explicit non-clock wait.kind and wait.target",
+        )
+
+    data = {**(wait_in or {}), "kind": raw_kind}
+    out = validator(data, eff_wc)
+    if isinstance(data.get("args"), Mapping) and data["args"]:
+        out["args"] = dict(data["args"])
+    if data.get("note"):
+        out["note"] = str(data["note"]).strip()[:600]
+    for k_extra in ("gateway", "board"):
+        if data.get(k_extra):
+            out[k_extra] = str(data[k_extra]).strip()
+    return out
+
+
+def extract_structured_card_wait(card: Mapping[str, Any], meta: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read structured wait state from ``card.waits`` or ``metadata.wait`` (never regex-parsing ``wake_check``)."""
+    waits_list = card.get("waits")
+    if isinstance(waits_list, Sequence) and not isinstance(waits_list, (str, bytes)):
+        for item in waits_list:
+            if not isinstance(item, Mapping):
+                continue
+            st = str(item.get("state") or "waiting").strip().lower()
+            if st not in ("", "waiting"):
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            if not kind:
+                continue
+            pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+            target = str(
+                item.get("target")
+                or pred.get("target")
+                or item.get("target_card_id")
+                or (f"{item['repo']}#{item['pr_number']}" if item.get("repo") and item.get("pr_number") else "")
+                or (f"{item['repo']}@{item['git_sha']}" if item.get("repo") and item.get("git_sha") else "")
+                or item.get("repo")
+                or item.get("git_sha")
+                or item.get("probe_name")
+                or (str(item["gh_run_id"]) if item.get("gh_run_id") else "")
+            ).strip()
+            out = dict(item)
+            out["kind"] = kind
+            if target:
+                out["target"] = target
+            return out
+
+    if meta.get("clock_only") is True or bool(meta.get("quota_failover")):
+        return None
+    schedule_reason = str(meta.get("schedule_reason") or "").strip()
+    if _STALE_WAIT_REASON_RE.search(schedule_reason):
+        return None
+    raw_meta_wait: Any = meta.get("wait")
+    if schedule_reason.startswith("kanban_continue:"):
+        cont = meta.get("continuation")
+        raw_meta_wait = cont.get("wait") if isinstance(cont, Mapping) else None
+    if isinstance(raw_meta_wait, Mapping):
+        kind = str(raw_meta_wait.get("kind") or "").strip().lower()
+        if kind:
+            return dict(raw_meta_wait, kind=kind)
+    return None
+
+
+def _normalize_ask_choices(
+    raw_choices: Any,
+    *,
+    recommended_choice_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if raw_choices is None:
+        return []
+    if not isinstance(raw_choices, Sequence) or isinstance(raw_choices, (str, bytes)):
+        raise _bad_request("invalid_choices", "choices must be an array of choice objects")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, ch in enumerate(raw_choices):
+        if not isinstance(ch, Mapping):
+            raise _bad_request("invalid_choices", f"choices[{idx}] must be an object")
+        cid = str(ch.get("id") or ch.get("value") or "").strip()
+        label = str(ch.get("label") or "").strip()
+        consequence = str(ch.get("consequence") or "").strip()
+        if not cid or not label or not consequence:
+            raise _bad_request(
+                "invalid_choices",
+                f"choices[{idx}] requires non-empty id, label, and consequence",
+            )
+        if cid in seen:
+            continue
+        seen.add(cid)
+        entry: dict[str, Any] = {
+            "id": cid,
+            "label": label,
+            "value": str(ch.get("value") or cid).strip(),
+            "consequence": consequence,
+        }
+        if ch.get("cost_estimate") is not None and str(ch["cost_estimate"]).strip():
+            entry["cost_estimate"] = str(ch["cost_estimate"]).strip()
+        is_rec = bool(ch.get("recommended")) or (recommended_choice_id is not None and cid == recommended_choice_id)
+        if is_rec:
+            entry["recommended"] = True
+        raw_action = str(ch.get("choice_action") or "").strip().lower()
+        if raw_action:
+            if raw_action not in VALID_CHOICE_ACTIONS:
+                raise _bad_request(
+                    "invalid_choice_action",
+                    f"choices[{idx}].choice_action must be one of {sorted(VALID_CHOICE_ACTIONS)}",
+                )
+            entry["choice_action"] = raw_action
+        else:
+            entry["choice_action"] = "archive" if cid.lower() == "archive" else "release"
+        out.append(entry)
+    return out
+
+
+def _build_legacy_human_request_projection(
+    *,
+    ask_kind: str,
+    question: str,
+    title: str,
+    situation: str,
+    tried: str,
+    why_human: str,
+    if_skipped: str | None,
+    unblock_effect: str | None,
+    archive_effect: str | None,
+    recommended_choice_id: str | None,
+    choices: list[dict[str, Any]],
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    interaction_map = {
+        "decision": "reply",
+        "approval": "approval",
+        "pr_approval": "approval",
+        "physical_step": "physical",
+        "user_terminal": "user_terminal",
+        "free_text": "reply",
+    }
+    unblock_s = unblock_effect or "resume card with your decision"
+    archive_s = archive_effect or "drop this card without executing"
+    action_line = f"{question} (Unblock = {unblock_s}; archive = {archive_s}.)"
+    hr: dict[str, Any] = {
+        "ask_kind": ask_kind,
+        "title": title,
+        "question": question,
+        "action": action_line,
+        "situation": situation,
+        "tried": tried,
+        "why_human": why_human,
+        "interaction": interaction_map.get(ask_kind, "reply"),
+        "scope": title,
+        "evidence": f"Situation: {situation}\nTried: {tried}",
+        "unblock_effect": unblock_s,
+        "archive_effect": archive_s,
+    }
+    if if_skipped:
+        hr["if_skipped"] = if_skipped
+    if recommended_choice_id:
+        hr["recommended_choice_id"] = recommended_choice_id
+    if choices:
+        hr["choices"] = choices
+    if context:
+        hr["context"] = context
+    return hr
+
+
+def tool_ask_human(
+    a: dict[str, Any],
+    *,
+    cli: Any,
+    tid: str,
+    default_tid: str,
+    actor: str,
+    src_env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Dispatch ``kanban_ask_human`` to ``POST /v1/cards/{tid}/holds`` (with 404 fallback to ``/block``)."""
+    ak = _ak()
+    from hermes_cli import kanban_aurora_tools as kat
+    from hermes_cli.control_plane import ControlPlaneError
+
+    resolved_env = env if env is not None else (src_env or {})
+
+    if not tid:
+        return json.dumps({"ok": False, "error": "task_id is required"})
+
+    ask_kind = str(a.get("ask_kind") or "").strip().lower()
+    if ask_kind not in VALID_ASK_KINDS:
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "status": 400,
+            "error": f"ask_kind must be one of {sorted(VALID_ASK_KINDS)}",
+        })
+
+    required_text: dict[str, str] = {}
+    for req_field in ("title", "situation", "tried", "why_human"):
+        val = str(a.get(req_field) or "").strip()
+        if not val:
+            return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": f"{req_field} is required"})
+        required_text[req_field] = val
+
+    title = required_text["title"]
+    situation = required_text["situation"]
+    tried = required_text["tried"]
+    why_human = required_text["why_human"]
+    question = str(a.get("question") or title).strip() or title
+    if_skipped = str(a.get("if_skipped") or "").strip() or None
+    rec_id = str(a.get("recommended_choice_id") or "").strip() or None
+    unblock_eff = str(a.get("unblock_effect") or "").strip() or None
+    archive_eff = str(a.get("archive_effect") or "").strip() or None
+
+    raw_ctx = a.get("context")
+    if raw_ctx is not None and not isinstance(raw_ctx, Mapping):
+        return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": "context must be an object"})
+    context = dict(raw_ctx) if isinstance(raw_ctx, Mapping) else {}
+
+    choices = _normalize_ask_choices(a.get("choices"), recommended_choice_id=rec_id)
+    hold_kind = "human_physical_step" if ask_kind in ("physical_step", "user_terminal") else "human_decision"
+
+    legacy_hr = _build_legacy_human_request_projection(
+        ask_kind=ask_kind,
+        question=question,
+        title=title,
+        situation=situation,
+        tried=tried,
+        why_human=why_human,
+        if_skipped=if_skipped,
+        unblock_effect=unblock_eff,
+        archive_effect=archive_eff,
+        recommended_choice_id=rec_id,
+        choices=choices,
+        context=context,
+    )
+
+    ask_obj: dict[str, Any] = {
+        "ask_kind": ask_kind,
+        "question": question,
+        "title": title,
+        "situation": situation,
+        "tried": tried,
+        "why_human": why_human,
+        "choices": choices,
+        "context": context,
+    }
+    for opt_k, opt_v in (
+        ("if_skipped", if_skipped),
+        ("recommended_choice_id", rec_id),
+        ("unblock_effect", unblock_eff),
+        ("archive_effect", archive_eff),
+    ):
+        if opt_v is not None:
+            ask_obj[opt_k] = opt_v
+
+    hold_payload: dict[str, Any] = {
+        "kind": hold_kind,
+        "question": question,
+        "choices": choices,
+        "ask": ask_obj,
+        "ask_kind": ask_kind,
+        "title": title,
+        "situation": situation,
+        "tried": tried,
+        "why_human": why_human,
+        "context": context,
+        "details": {"human_request": legacy_hr},
+        "actor": actor,
+    }
+    for opt_k, opt_v in (
+        ("if_skipped", if_skipped),
+        ("recommended_choice_id", rec_id),
+        ("unblock_effect", unblock_eff),
+        ("archive_effect", archive_eff),
+    ):
+        if opt_v is not None:
+            hold_payload[opt_k] = opt_v
+
+    sid = str(resolved_env.get("HERMES_SESSION_ID") or "").strip()
+    if sid:
+        hold_payload["session_id"] = sid
+
+    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    leased = bool(run_id and lease_tok and tid == default_tid)
+    uuid_fence = parse_uuid_pair(run_id, lease_tok) if leased else None
+    if uuid_fence is not None:
+        hold_payload["expected_run_id"], hold_payload["lease_token"] = uuid_fence
+
+    resp: dict[str, Any] | None = None
+    if not leased or uuid_fence is not None:
+        try:
+            resp = _cli_request(
+                cli,
+                "POST",
+                f"/v1/cards/{urllib.parse.quote(tid, safe='')}/holds",
+                body=hold_payload,
+            )
+            ak.invalidate_kanban_cache(tid)
+        except (ak.AuroraKanbanError, ControlPlaneError) as exc:
+            if not _is_http_status(exc, 404):
+                raise
+            resp = None
+
+    if resp is None:
+        if leased:
+            block_body: dict[str, Any] = {
+                "lease_token": lease_tok,
+                "block_kind": "needs_input",
+                "question": question,
+                "choices": choices,
+                "human_request": legacy_hr,
+            }
+            if sid:
+                block_body["session_id"] = sid
+            resp = _cli_request(
+                cli,
+                "POST",
+                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
+                body=block_body,
+            )
+            ak.invalidate_kanban_cache(tid)
+        else:
+            resp = kat._patch_card(
+                cli,
+                tid,
+                {
+                    "status": "blocked",
+                    "block_kind": "needs_input",
+                    "blocking_question": question,
+                    "blocking_choices": choices,
+                    "human_request": legacy_hr,
+                },
+                actor=actor,
+            )
+
+    kat._stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
+    if leased:
+        write_run_exit_envelope("blocked", summary=question, env=resolved_env)
+    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
+
+
+def _build_cp_wait_request_body(
+    normalized_wait: Mapping[str, Any],
+    *,
+    deadline_at: str,
+    check_every_seconds: int | None,
+    note: str | None,
+    watch: bool | None,
+    wake_check: str,
+    actor: str,
+    session_id: str | None,
+    uuid_fence: tuple[str, str] | None,
+) -> dict[str, Any]:
+    kind = str(normalized_wait["kind"])
+    body: dict[str, Any] = {
+        "kind": kind,
+        "wake_deadline_at": deadline_at,
+        "actor": actor,
+    }
+    if uuid_fence is not None:
+        body["expected_run_id"], body["lease_token"] = uuid_fence
+    if session_id:
+        body["session_id"] = session_id
+    if note:
+        body["note"] = note
+    if wake_check:
+        body["wake_check"] = wake_check
+    if check_every_seconds is not None:
+        body["wake_every_seconds"] = check_every_seconds
+    if normalized_wait.get("target"):
+        body["target"] = normalized_wait["target"]
+
+    predicate: dict[str, Any] = {}
+    if isinstance(normalized_wait.get("args"), Mapping):
+        predicate["args"] = dict(normalized_wait["args"])
+    if watch is not None:
+        predicate["watch"] = bool(watch)
+    if check_every_seconds is not None:
+        predicate["check_every_seconds"] = check_every_seconds
+    if predicate:
+        body["predicate"] = predicate
+
+    allowed_per_kind: dict[str, tuple[str, ...]] = {
+        "ci": ("repo", "pr_number", "git_sha", "gh_run_id"),
+        "deploy": ("repo", "git_sha"),
+        "card": ("target_card_id", "until_statuses", "from_statuses"),
+        "card_state": ("target_card_id", "until_statuses", "from_statuses"),
+        "card_comment": ("target_card_id", "author_kinds"),
+        "github_pr_checks": ("repo", "pr_number", "git_sha"),
+        "github_run": ("gh_run_id", "repo", "git_sha"),
+        "merge_queue": ("repo", "pr_number", "git_sha"),
+        "release_sha": ("git_sha", "repo"),
+        "git_ancestor": ("repo", "git_sha", "branch"),
+        "named_probe": ("probe_name", "repo"),
+    }
+    for key in allowed_per_kind.get(kind, ()):
+        if key in normalized_wait and normalized_wait[key] is not None:
+            body[key] = normalized_wait[key]
+    return body
+
+
+def _fallback_schedule_wait(
+    cli: AuroraKanbanClient,
+    tid: str,
+    normalized_wait: Mapping[str, Any],
+    *,
+    deadline_at: str,
+    check_every: int | None,
+    note: str | None,
+    watch: bool | None,
+    eff_wc: str,
+    actor: str,
+    uuid_fence: tuple[str, str] | None,
+) -> dict[str, Any]:
+    ak = _ak()
+    from hermes_cli import aurora_actionability_stamp as stamp
+
+    now_s = int(datetime.now(UTC).timestamp())
+    meta: dict[str, Any] = {
+        "wait": dict(normalized_wait),
+        "scheduled_until": deadline_at,
+        "clock_only": normalized_wait["kind"] in CLOCK_WAIT_KINDS,
+        stamp.KEY: stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at)),
+    }
+    sched_body: dict[str, Any] = {
+        "actor": actor,
+        "scheduled_until": deadline_at,
+        "metadata": meta,
+    }
+    if uuid_fence is not None:
+        sched_body["expected_run_id"], sched_body["lease_token"] = uuid_fence
+    if note:
+        meta["schedule_reason"] = note
+        sched_body["schedule_reason"] = note
+    if watch is not None:
+        meta["watch"] = watch
+    if eff_wc:
+        meta["wake_check"] = eff_wc
+        sched_body["wake_check"] = eff_wc
+    if check_every is not None:
+        clamped = max(30, check_every)
+        meta["wake_every_seconds"] = clamped
+        sched_body["wake_every_seconds"] = clamped
+    if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
+        woc = {k: normalized_wait[k] for k in ("until_statuses", "from_statuses") if normalized_wait.get(k)}
+        woc["card_id"] = normalized_wait["target_card_id"]
+        sched_body["wake_on_card"] = woc
+        meta["wake_on_card"] = woc
+    resp = _cli_request(
+        cli,
+        "POST",
+        f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule",
+        body=sched_body,
+    )
+    ak.invalidate_kanban_cache(tid)
+    return resp
+
+
+def tool_wait(
+    a: dict[str, Any],
+    *,
+    cli: Any,
+    tid: str,
+    default_tid: str,
+    actor: str,
+    src_env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Dispatch ``kanban_wait`` to ``POST /v1/cards/{tid}/waits`` (falling back to ``/schedule`` on 404).
+
+    Never posts noisy ``Scheduled: ...`` comments.
+    """
+    ak = _ak()
+    from hermes_cli.control_plane import ControlPlaneError
+
+    resolved_env = env if env is not None else (src_env or {})
+    if not tid:
+        return json.dumps({"ok": False, "error": "task_id is required"})
+    raw_wait = a.get("wait")
+    if not isinstance(raw_wait, Mapping):
+        return json.dumps({"ok": False, "source": "aurora", "status": 400, "error": "wait object is required"})
+
+    deadline_at = parse_iso_deadline(a.get("deadline_at"), field_name="deadline_at")
+    eff_wc = clean_wake_check(a.get("wake_check") or raw_wait.get("wake_check"))
+    normalized_wait = normalize_and_validate_wait(raw_wait=raw_wait, wake_check=eff_wc, until=deadline_at)
+    if normalized_wait["kind"] not in CP_WAITS_ENDPOINT_KINDS:
+        raise _bad_request("invalid_wait_kind", f"kanban_wait does not support kind {normalized_wait['kind']!r}")
+
+    check_every = _pos_int(a.get("check_every_seconds"))
+    if a.get("check_every_seconds") is not None and check_every is None:
+        raise _bad_request("invalid_check_every", "check_every_seconds must be a positive integer")
+
+    note = str(a.get("note") or normalized_wait.get("note") or "").strip() or None
+    watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
+    sid = str(resolved_env.get("HERMES_SESSION_ID") or "").strip() or None
+    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    leased = bool(run_id and lease_tok and tid == default_tid)
+    uuid_fence = parse_uuid_pair(run_id, lease_tok) if leased else None
+
+    resp: dict[str, Any] | None = None
+    if not leased or uuid_fence is not None:
+        wait_body = _build_cp_wait_request_body(
+            normalized_wait,
+            deadline_at=deadline_at,
+            check_every_seconds=check_every,
+            note=note,
+            watch=watch,
+            wake_check=eff_wc,
+            actor=actor,
+            session_id=sid,
+            uuid_fence=uuid_fence,
+        )
+        try:
+            resp = _cli_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
+            ak.invalidate_kanban_cache(tid)
+        except (ak.AuroraKanbanError, ControlPlaneError) as exc:
+            if not _is_http_status(exc, 404):
+                raise
+
+    if resp is None:
+        resp = _fallback_schedule_wait(
+            cli,
+            tid,
+            normalized_wait,
+            deadline_at=deadline_at,
+            check_every=check_every,
+            note=note,
+            watch=watch,
+            eff_wc=eff_wc,
+            actor=actor,
+            uuid_fence=uuid_fence,
+        )
+
+    if leased:
+        write_run_exit_envelope(
+            "scheduled",
+            summary=note or f"Waiting on {normalized_wait['kind']}",
+            retry_after_at=deadline_at,
+            env=resolved_env,
+        )
+    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
+
+
+def tool_depend_on(
+    a: dict[str, Any],
+    *,
+    cli: Any,
+    tid: str,
+    default_tid: str,
+    actor: str,
+    src_env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Link prerequisite cards via ``card_dependencies`` and release any active worker lease into dependency wait."""
+    ak = _ak()
+    from hermes_cli import kanban_aurora_tools as kat
+
+    resolved_env = env if env is not None else (src_env or {})
+    if not tid:
+        return json.dumps({"ok": False, "error": "task_id is required"})
+    raw_prereqs = a.get("prerequisite_card_ids")
+    if not isinstance(raw_prereqs, Sequence) or isinstance(raw_prereqs, (str, bytes)):
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "status": 400,
+            "error": "prerequisite_card_ids must be a non-empty array of card IDs",
+        })
+    prereqs = list(dict.fromkeys(str(cid).strip() for cid in raw_prereqs if str(cid).strip()))
+    if not prereqs:
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "status": 400,
+            "error": "prerequisite_card_ids must contain at least one card ID",
+        })
+    if tid in prereqs:
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "status": 400,
+            "error": f"card {tid} cannot depend on itself",
+        })
+
+    note = str(a.get("note") or "").strip()
+    dep_summary = note or f"Waiting on prerequisite card(s): {', '.join(prereqs)}"
+
+    last_link_res: dict[str, Any] = {}
+    for prereq_id in prereqs:
+        last_link_res = ak.link_cards(prereq_id, tid, client=cli)
+
+    run_id = str(resolved_env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+    lease_tok = str(resolved_env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    leased = bool(run_id and lease_tok and tid == default_tid)
+
+    final_resp: dict[str, Any] = last_link_res
+    if leased:
+        linked_card = last_link_res.get("card") if isinstance(last_link_res, Mapping) else None
+        all_already_done = (
+            isinstance(linked_card, Mapping)
+            and "unmet_dependencies" in linked_card
+            and int(linked_card.get("unmet_dependencies") or 0) == 0
+        )
+        if all_already_done:
+            final_resp = _cli_request(
+                cli,
+                "POST",
+                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/release",
+                body={"lease_token": lease_tok, "reason": dep_summary, "outcome": "released"},
+            )
+        else:
+            final_resp = _cli_request(
+                cli,
+                "POST",
+                f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
+                body={
+                    "lease_token": lease_tok,
+                    "block_kind": "dependency",
+                    "question": dep_summary,
+                    "choices": [],
+                },
+            )
+        ak.invalidate_kanban_cache(tid)
+        write_run_exit_envelope("scheduled", summary=dep_summary, env=resolved_env)
+
+    kat._stamp_link(cli, tid, final_resp, actor=actor)
+    card_out = final_resp.get("card") if isinstance(final_resp, Mapping) else None
+    return json.dumps({
+        "ok": True,
+        "source": "aurora",
+        "task_id": tid,
+        "prerequisite_card_ids": prereqs,
+        "card": card_out,
+    })

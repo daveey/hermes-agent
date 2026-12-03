@@ -126,17 +126,10 @@ _CARD_SUMMARY_PREVIEW_CHARS = 200
 
 _NONHUMAN_BLOCK_KINDS: frozenset[str] = frozenset({"dependency", "time", "transient", "assignment"})
 _SCHEDULED_UNTIL_RE = re.compile(
-    r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?Z?",
+    r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?",
     re.IGNORECASE,
 )
-_WAKE_CARD_RE = re.compile(r"\bwait-check\s+task\s+(t_[0-9a-f]+)\b", re.IGNORECASE)
 _CARD_ID_RE = re.compile(r"\bt_[0-9a-f]{8,}\b")
-_GH_PR_VIEW_RE = re.compile(r"\bgh\s+pr\s+view\s+(\d+)\b", re.IGNORECASE)
-_GH_REPO_RE = re.compile(r"(?:--repo|-R)\s+[\"']?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)[\"']?")
-_CI_WAKE_RE = re.compile(
-    r"\bgh\s+(?:run|pr\s+checks|workflow)\b|\bhermes-core-wt-land\b|actions/runs|/check-runs|/statuses\b",
-    re.IGNORECASE,
-)
 _DEPLOY_TEXT_RE = re.compile(
     r"\bdeploy(?:ment)?\b|\brollout\b|\brollover\b|\bmerge-base\b|\bcore-update\b",
     re.IGNORECASE,
@@ -584,10 +577,12 @@ class AuroraKanbanClient:
 
     def lease_complete(self, run_id: str, lease_token: str, *, summary: str | None = None, result: str | None = None,
                        next_status: str = "done", metadata: dict[str, Any] | None = None,
-                       session_id: str | None = None) -> dict[str, Any]:
+                       session_id: str | None = None, completion: dict[str, Any] | None = None,
+                       exit_envelope: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._lease_post(run_id, "complete", {"lease_token": lease_token, "summary": summary, "result": result,
                                                      "next_status": next_status, "metadata": metadata,
-                                                     "session_id": session_id})
+                                                     "session_id": session_id, "completion": completion,
+                                                     "exit_envelope": exit_envelope})
 
     def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human", question: str = "Blocked",
                     choices: list[dict[str, Any]] | None = None, human_request: dict[str, Any] | None = None,
@@ -1438,16 +1433,40 @@ def _build_schedule_metadata(
     wake_every: Any = None,
     until: str = "",
     awaiting: Mapping[str, Any] | None = None,
+    raw_awaiting: Any = None,
+    wait: Any = None,
     awaiting_why: Any = None,
     check_every: Any = None,
     clock_only: bool = False,
 ) -> dict[str, Any]:
-    """Build structured Aurora schedule metadata so control-plane & wake runner can wake the card.
+    """Build structured Aurora schedule metadata with strict write-time wait validation.
 
-    ``awaiting`` (producer record), ``awaiting_why``, ``check_every`` and ``clock_only`` mirror the legacy
-    ``kanban schedule`` flags/tool args so a producer-backed park keeps its wake producer and probe cadence.
+    ``wake_check`` is stored verbatim as an opaque poll command and is never regex-parsed.
     """
-    meta: dict[str, Any] = {}
+    from hermes_cli.aurora_structural import (
+        CARD_WAIT_KINDS,
+        clean_wake_check,
+        normalize_and_validate_wait,
+    )
+
+    resolved_until = str(until or "").strip()
+    if not resolved_until and reason:
+        m_su = _SCHEDULED_UNTIL_RE.search(reason)
+        if m_su:
+            date_s, hhmm_s, sec_s, tz_s = m_su.group(1), m_su.group(2), m_su.group(3) or "00", m_su.group(4) or "Z"
+            resolved_until = f"{date_s}T{hhmm_s}:{sec_s}{tz_s}"
+
+    eff_wc = clean_wake_check(wake_check)
+    normalized_wait = normalize_and_validate_wait(
+        raw_wait=wait,
+        raw_awaiting=raw_awaiting,
+        normalized_awaiting=awaiting,
+        wake_check=eff_wc,
+        until=resolved_until,
+        clock_only=clock_only,
+    )
+
+    meta: dict[str, Any] = {"wait": normalized_wait}
     if awaiting:
         meta["awaiting"] = dict(awaiting)
     why = str(awaiting_why or "").strip()
@@ -1462,28 +1481,20 @@ def _build_schedule_metadata(
         meta["clock_only"] = True
     if reason:
         meta["schedule_reason"] = reason
-    if wake_check:
-        meta["wake_check"] = wake_check
-        m_task = re.search(r"wait-check\s+task\s+(t_[0-9a-f]+)", wake_check)
-        if m_task:
-            woc: dict[str, Any] = {"card_id": m_task.group(1)}
-            m_until_st = re.search(r"--until\s+([a-zA-Z0-9_,]+)", wake_check)
-            if m_until_st:
-                woc["until_statuses"] = [s.strip().lower() for s in m_until_st.group(1).split(",") if s.strip()]
-            m_from_st = re.search(r"--from\s+([a-zA-Z0-9_,]+)", wake_check)
-            if m_from_st:
-                woc["from_statuses"] = [s.strip().lower() for s in m_from_st.group(1).split(",") if s.strip()]
-            meta["wake_on_card"] = woc
+    if eff_wc:
+        meta["wake_check"] = eff_wc
+    if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
+        woc: dict[str, Any] = {"card_id": normalized_wait["target_card_id"]}
+        if normalized_wait.get("until_statuses"):
+            woc["until_statuses"] = list(normalized_wait["until_statuses"])
+        if normalized_wait.get("from_statuses"):
+            woc["from_statuses"] = list(normalized_wait["from_statuses"])
+        meta["wake_on_card"] = woc
     if wake_every is not None:
         try:
             meta["wake_every_seconds"] = max(30, int(wake_every))
         except (TypeError, ValueError):
             pass
-    resolved_until = until
-    if not resolved_until and reason:
-        m_su = re.search(r"SCHEDULED_UNTIL=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?)", reason)
-        if m_su:
-            resolved_until = m_su.group(1)
     if resolved_until:
         meta["scheduled_until"] = resolved_until
     return meta

@@ -115,6 +115,10 @@ def _wake_check_args():
         _arg("--awaiting", dest="awaiting", default=None, metavar="KIND:REF|JSON",
              help="Producer metadata: card:<id>, ci:<run>, deploy:<id>, external:<ref>, clock:, chat:, resource:"),
         _arg("--awaiting-why", dest="awaiting_why", default=None, help="Evidence for --awaiting"),
+        _arg("--wait", dest="wait", default=None, metavar="KIND:TARGET|JSON",
+             help="Structured wait object (JSON or KIND:TARGET, e.g. ci:owner/repo#123, deploy:url, card:t_abc, clock)"),
+        _arg("--until", "--scheduled-until", "--deadline-at", dest="until", default=None,
+             help="Explicit ISO-8601 wake deadline with timezone (e.g. 2026-12-02T21:00:00Z)"),
     )
 
 

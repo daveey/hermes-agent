@@ -236,10 +236,13 @@ class ControlPlaneClient:
     def lease_complete(self, run_id: str, lease_token: str, *, summary: Optional[str] = None,
                        result: Optional[str] = None, next_status: str = "done",
                        metadata: Optional[dict[str, Any]] = None,
-                       session_id: Optional[str] = None) -> dict[str, Any]:
+                       session_id: Optional[str] = None,
+                       completion: Optional[dict[str, Any]] = None,
+                       exit_envelope: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         body = {k: v for k, v in {
             "lease_token": lease_token, "summary": summary, "result": result,
             "next_status": next_status, "metadata": metadata, "session_id": session_id,
+            "completion": completion, "exit_envelope": exit_envelope,
         }.items() if v is not None}
         return self.request("POST", f"/v1/leases/{_q(run_id)}/complete", body=body)
 

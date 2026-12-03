@@ -323,6 +323,13 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
 
     if emitter is not None:
         _exit_code = emitter.emit_result(result, session_id=cli.session_id or "", exit_code=_exit_code)
+    if _exit_code not in (0, 130):
+        from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+        write_cli_failure_envelope(
+            result=result if isinstance(result, dict) else None,
+            provider=getattr(cli, "provider", None) or getattr(cli, "requested_provider", None),
+            model=getattr(cli, "model", None),
+        )
     exit_single_query(_exit_code)
 
 
@@ -540,6 +547,16 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
             fail_code = _single_query_exit_code(
                 None, credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
                 credentials_terminal=getattr(cli, "_credentials_terminal", False))
+            if fail_code not in (0, 130):
+                from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+                write_cli_failure_envelope(
+                    exc=getattr(cli, "_credentials_failure_exc", None),
+                    provider=getattr(cli, "provider", None) or getattr(cli, "requested_provider", None),
+                    model=getattr(cli, "model", None),
+                    credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
+                    credentials_terminal=getattr(cli, "_credentials_terminal", False),
+                    fallback_summary="credentials or agent init failed",
+                )
             if emitter is not None:
                 emitter.emit_result({"failed": True, "error": "credentials or agent init failed"},
                                     session_id=cli.session_id or "", exit_code=fail_code)
@@ -589,9 +606,22 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.
-        exit_single_query(_single_query_exit_code(
-            cli._last_turn_result,
+        _final_turn = cli._last_turn_result
+        _nq_exit = _single_query_exit_code(
+            _final_turn,
             credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
-            credentials_terminal=getattr(cli, "_credentials_terminal", False)))
+            credentials_terminal=getattr(cli, "_credentials_terminal", False),
+        )
+        if _nq_exit not in (0, 130):
+            from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+            write_cli_failure_envelope(
+                result=_final_turn if isinstance(_final_turn, dict) else None,
+                exc=getattr(cli, "_credentials_failure_exc", None),
+                provider=getattr(cli, "provider", None) or getattr(cli, "requested_provider", None),
+                model=getattr(cli, "model", None),
+                credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False),
+                credentials_terminal=getattr(cli, "_credentials_terminal", False),
+            )
+        exit_single_query(_nq_exit)
     finally:
         _finalize_single_query(cli)

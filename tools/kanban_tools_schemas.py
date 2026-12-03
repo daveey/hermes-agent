@@ -4,6 +4,10 @@ from __future__ import annotations
 from typing import Any
 
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
+from tools.kanban_tools_structural_schemas import (
+    STRUCTURAL_WAIT_OBJECT_SCHEMA,
+    build_structural_tool_schemas,
+)
 
 KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
@@ -217,6 +221,20 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
             "Optional reason or machine-readable wake-up marker recorded on "
             "the completed run and scheduled event."
         )),
+        "deadline_at": _prop("string", (
+            "Optional ISO-8601 wake deadline with timezone (e.g. '2026-12-02T21:00:00Z' or '2026-12-02T13:00:00-08:00')."
+        )),
+        "scheduled_until": _prop("string", (
+            "Alias for deadline_at: ISO-8601 wake timestamp with timezone."
+        )),
+        "until": _prop("string", (
+            "Alias for deadline_at / scheduled_until."
+        )),
+        "wait": STRUCTURAL_WAIT_OBJECT_SCHEMA,
+        "watch": {
+            "type": "boolean",
+            "description": "True for a later check that needs nothing from David before it reports.",
+        },
     },
     [],
 )
@@ -594,6 +612,7 @@ KANBAN_CONTINUE_SCHEMA = _schema(
             "description": "Optional structured metadata describing what the parked run is waiting on.",
             "additionalProperties": True,
         },
+        "wait": STRUCTURAL_WAIT_OBJECT_SCHEMA,
         "metadata": {
             "type": "object",
             "description": "Optional machine-readable continuation state.",
@@ -601,4 +620,10 @@ KANBAN_CONTINUE_SCHEMA = _schema(
         },
     },
     ["checkpoint"],
+)
+
+KANBAN_ASK_HUMAN_SCHEMA, KANBAN_WAIT_SCHEMA, KANBAN_DEPEND_ON_SCHEMA = build_structural_tool_schemas(
+    _schema,
+    _prop,
+    _DESC_TASK_ID_DEFAULT,
 )

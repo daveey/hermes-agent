@@ -44,6 +44,9 @@ _LEASED_TOOLS = frozenset({
     "kanban_continue",
     "kanban_block",
     "kanban_schedule",
+    "kanban_ask_human",
+    "kanban_wait",
+    "kanban_depend_on",
     "kanban_request_review",
     "kanban_request_changes",
     "kanban_heartbeat",
@@ -238,24 +241,52 @@ def _lease_complete(
     next_status: str,
     metadata: Optional[dict[str, Any]],
     session_id: Optional[str],
+    completion: Optional[dict[str, Any]] = None,
+    exit_envelope: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
+    has_v1 = completion is not None or exit_envelope is not None
     if hasattr(cli, "lease_complete"):
-        return cli.lease_complete(
-            run_id,
-            lease_token,
-            summary=summary,
-            result=result,
-            next_status=next_status,
-            metadata=metadata,
-            session_id=session_id,
-        )
+        try:
+            return cli.lease_complete(
+                run_id,
+                lease_token,
+                summary=summary,
+                result=result,
+                next_status=next_status,
+                metadata=metadata,
+                session_id=session_id,
+                completion=completion,
+                exit_envelope=exit_envelope,
+            )
+        except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
+            if not has_v1 or exc.status != 422:
+                raise
+            return cli.lease_complete(
+                run_id,
+                lease_token,
+                summary=summary,
+                result=result,
+                next_status=next_status,
+                metadata=metadata,
+                session_id=session_id,
+            )
     body = {k: v for k, v in {
         "lease_token": lease_token,
         "summary": summary,
         "result": result,
         "next_status": next_status,
+        "completion": completion,
+        "exit_envelope": exit_envelope,
     }.items() if v is not None}
-    return cli._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete", body=body)
+    path = f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/complete"
+    try:
+        return cli._request("POST", path, body=body)
+    except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
+        if not has_v1 or exc.status != 422:
+            raise
+        body.pop("completion", None)
+        body.pop("exit_envelope", None)
+        return cli._request("POST", path, body=body)
 
 
 def _lease_block(
@@ -323,6 +354,8 @@ def _schedule_fields(
     until: str,
     *,
     awaiting: Any = None,
+    raw_awaiting: Any = None,
+    wait: Any = None,
     awaiting_why: Any = None,
     check_every: Any = None,
     clock_only: bool = False,
@@ -337,6 +370,8 @@ def _schedule_fields(
         wake_every=wake_every,
         until=until,
         awaiting=awaiting,
+        raw_awaiting=raw_awaiting,
+        wait=wait,
         awaiting_why=awaiting_why,
         check_every=check_every,
         clock_only=clock_only,
@@ -666,6 +701,10 @@ def _tool_complete(
         metadata = _redact_metadata(metadata)
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
+        from hermes_cli.run_exit_envelope import build_run_exit_envelope, write_run_exit_envelope
+
+        envelope = build_run_exit_envelope("completed", summary=text, completion=metadata)
+        write_run_exit_envelope("completed", summary=text, completion=metadata, env=env)
         lease_summary = text
         if metadata:
             current = _get_card_record(cli, tid)
@@ -682,7 +721,10 @@ def _tool_complete(
             next_status="done",
             metadata=metadata,
             session_id=_current_session_id(env),
+            completion=metadata,
+            exit_envelope=envelope,
         )
+        _ak().invalidate_kanban_cache(tid)
         return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "run_id": run_id, **resp})
     res = _patch_card(cli, tid, {"status": "done", "result": text}, actor=actor)
     out: dict[str, Any] = {"ok": True, "source": "aurora", "task_id": tid, "status": "done", **res}
@@ -734,6 +776,12 @@ def _tool_continue(
     env: Mapping[str, str],
 ) -> str:
     from hermes_cli import aurora_actionability_stamp as stamp
+    from hermes_cli.aurora_structural import (
+        CARD_WAIT_KINDS,
+        clean_wake_check,
+        normalize_and_validate_wait,
+    )
+    from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
     parsed = _parse_continue_args(a)
     if isinstance(parsed, str):
@@ -746,6 +794,17 @@ def _tool_continue(
     refusal = _continue_refusal(tid, default_tid, run_id, cli)
     if refusal is not None:
         return _err(refusal, task_id=tid)
+    eff_wc = clean_wake_check(wake_check)
+    parked = bool(after or eff_wc or a.get("wait") is not None or a.get("awaiting") is not None)
+    normalized_wait: Optional[dict[str, Any]] = None
+    if parked:
+        normalized_wait = normalize_and_validate_wait(
+            raw_wait=a.get("wait"),
+            raw_awaiting=a.get("awaiting"),
+            normalized_awaiting=awaiting,
+            wake_check=eff_wc,
+            clock_only=a.get("clock_only") is True,
+        )
     now = datetime.now(UTC)
     now_s = int(now.timestamp())
     continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat(), "resume_after_seconds": after}
@@ -753,11 +812,12 @@ def _tool_continue(
         continuation["metadata"] = _redact_metadata(dict(a["metadata"]))
     if awaiting is not None:
         continuation["awaiting"] = awaiting
+    if normalized_wait is not None:
+        continuation["wait"] = normalized_wait
     _post_comment(cli, tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor)
     fence = _run_fence(run_id, lease_token)
-    parked = bool(after or wake_check)
     wake_at: Optional[str] = None
-    if parked:
+    if parked and normalized_wait is not None:
         wake_at = (
             (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
             if after
@@ -765,8 +825,9 @@ def _tool_continue(
         )
         meta: dict[str, Any] = {
             "continuation": continuation,
+            "wait": normalized_wait,
             "awaiting": dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None,
-            "clock_only": bool(a.get("clock_only")),
+            "clock_only": bool(a.get("clock_only") is True),
             "scheduled_until": wake_at,
             stamp.KEY: stamp.policy("scheduled", kind="continued", now=now_s, wake_at=stamp.epoch(wake_at)),
         }
@@ -777,13 +838,27 @@ def _tool_continue(
             "metadata": meta,
             **fence,
         }
-        if wake_check:
-            sched_meta = _ak()._build_schedule_metadata(wake_check=wake_check)
-            payload["wake_check"] = wake_check
+        if eff_wc:
+            payload["wake_check"] = eff_wc
+            meta["wake_check"] = eff_wc
             payload["wake_every_seconds"] = check_every or 900
-            if sched_meta.get("wake_on_card"):
-                payload["wake_on_card"] = sched_meta["wake_on_card"]
+        if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
+            woc: dict[str, Any] = {"card_id": normalized_wait["target_card_id"]}
+            if normalized_wait.get("until_statuses"):
+                woc["until_statuses"] = list(normalized_wait["until_statuses"])
+            if normalized_wait.get("from_statuses"):
+                woc["from_statuses"] = list(normalized_wait["from_statuses"])
+            payload["wake_on_card"] = woc
+            meta["wake_on_card"] = woc
         res = cli.schedule_card(tid, payload)
+        _ak().invalidate_kanban_cache(tid)
+        if run_id and lease_token:
+            write_run_exit_envelope(
+                "scheduled",
+                summary=checkpoint.splitlines()[0][:200],
+                retry_after_at=wake_at,
+                env=env,
+            )
     else:
         res = _patch_card(
             cli,
@@ -792,7 +867,7 @@ def _tool_continue(
             actor=actor,
         )
     landed = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))
-    when = f" after {after}s" if after else " when its wake_check passes" if wake_check else " now"
+    when = f" after {after}s" if after else " when its wake_check passes" if eff_wc else " now"
     return json.dumps({
         "ok": True,
         "source": "aurora",
@@ -840,7 +915,13 @@ def _tool_block(
             human_request=hr,
             session_id=_current_session_id(env),
         )
+        _ak().invalidate_kanban_cache(tid)
         _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
+        from hermes_cli.run_exit_envelope import write_run_exit_envelope
+
+        landed_status = str(((resp or {}).get("card") or {}).get("status") or "").strip()
+        env_kind = "scheduled" if (raw_kind == "time" or landed_status == "scheduled") else "blocked"
+        write_run_exit_envelope(env_kind, summary=question, env=env)
         return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "block_kind": raw_kind, **resp})
     patch_fields: dict[str, Any] = {
         "status": "blocked",
@@ -875,7 +956,7 @@ def _tool_schedule(
     if not tid:
         return _err("task_id is required")
     reason = _redact_opt(a.get("reason") or a.get("note"))
-    until = str(a.get("scheduled_until") or a.get("until") or "").strip() or None
+    until = str(a.get("deadline_at") or a.get("scheduled_until") or a.get("until") or "").strip() or None
     if not until and reason:
         m = _SCHEDULED_UNTIL_RE.search(reason)
         if m:
@@ -888,18 +969,23 @@ def _tool_schedule(
     )
     ak = _ak()
     wake_every: Optional[int] = int(raw_every) if raw_every is not None else None
-    awaiting = ak._normalize_awaiting(a.get("awaiting"), a.get("awaiting_why"))
+    raw_awaiting = a.get("awaiting")
+    awaiting = ak._normalize_awaiting(raw_awaiting, a.get("awaiting_why"))
     sched_fields = _schedule_fields(
         reason=reason or "",
         wake_check=wake_check or "",
         wake_every=wake_every,
         until=until or "",
         awaiting=awaiting,
+        raw_awaiting=raw_awaiting,
+        wait=a.get("wait"),
         awaiting_why=a.get("awaiting_why"),
         check_every=a.get("check_every"),
         clock_only=a.get("clock_only") is True,
     )
-    meta = sched_fields["metadata"]
+    meta = dict(sched_fields["metadata"])
+    if isinstance(a.get("watch"), bool):
+        meta["watch"] = a["watch"]
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     payload: dict[str, Any] = {
         "actor": actor,
@@ -907,10 +993,11 @@ def _tool_schedule(
         "metadata": meta,
         **_run_fence(run_id, lease_token),
     }
-    if wake_check:
-        payload["wake_check"] = wake_check
-    if wake_every is not None:
-        payload["wake_every_seconds"] = wake_every
+    if meta.get("wake_check"):
+        payload["wake_check"] = meta["wake_check"]
+    eff_every = meta.get("wake_every_seconds") or meta.get("check_every") or wake_every
+    if eff_every is not None:
+        payload["wake_every_seconds"] = max(30, int(eff_every))
     woc = a.get("wake_on_card") if isinstance(a.get("wake_on_card"), dict) else meta.get("wake_on_card")
     if isinstance(woc, dict):
         payload["wake_on_card"] = woc
@@ -918,11 +1005,16 @@ def _tool_schedule(
         payload["reason"] = reason
         payload["schedule_reason"] = reason
     res = cli.schedule_card(tid, payload)
-    if reason:
-        try:
-            _post_comment(cli, tid, f"Scheduled: {reason}", author=actor)
-        except (ControlPlaneError, ak.AuroraKanbanError):
-            logger.debug("aurora schedule comment failed for %s", tid, exc_info=True)
+    ak.invalidate_kanban_cache(tid)
+    if run_id and lease_token:
+        from hermes_cli.run_exit_envelope import write_run_exit_envelope
+
+        write_run_exit_envelope(
+            "scheduled",
+            summary=reason or "Scheduled",
+            retry_after_at=meta["scheduled_until"],
+            env=env,
+        )
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "scheduled", "reason": reason, **res})
 
 
@@ -1096,6 +1188,8 @@ def _tool_attach_url(a: dict[str, Any], *, tid: str, **_kw: Any) -> str:
     )
 
 
+from hermes_cli.aurora_structural import tool_ask_human, tool_depend_on, tool_wait
+
 _HANDLERS: dict[str, Callable[..., str]] = {
     "kanban_show": _tool_show,
     "kanban_list": _tool_list,
@@ -1104,7 +1198,10 @@ _HANDLERS: dict[str, Callable[..., str]] = {
     "kanban_complete": _tool_complete,
     "kanban_continue": _tool_continue,
     "kanban_block": _tool_block,
+    "kanban_ask_human": tool_ask_human,
     "kanban_schedule": _tool_schedule,
+    "kanban_wait": tool_wait,
+    "kanban_depend_on": tool_depend_on,
     "kanban_request_review": _tool_request_review,
     "kanban_request_changes": _tool_request_changes,
     "kanban_move": _tool_move,
@@ -1224,6 +1321,9 @@ def try_tool_dispatch(
             )
         return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=src_env)
     except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
-        return _err(str(exc), status=exc.status, detail=exc.detail)
+        extra: dict[str, Any] = {"status": exc.status, "detail": exc.detail}
+        if isinstance(exc.detail, Mapping) and exc.detail.get("code"):
+            extra["code"] = exc.detail["code"]
+        return _err(str(exc), **extra)
     except ValueError as exc:
         return _err(f"{tool_name}: {exc}")

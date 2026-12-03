@@ -119,7 +119,7 @@ def anchored_context_tokens(messages: list[dict[str, Any]], anchor: Optional[dic
         delta = delta[1:]
     if delta:
         total += estimate_messages_tokens_rough(delta, charge_stale_thinking=charge_stale_thinking)
-    return total
+    return max(0, total)
 
 
 def _serialize(anchor: Any) -> Optional[dict[str, Any]]:

@@ -370,7 +370,14 @@ def launch_from_args(args) -> int:
         from hermes_cli.stream_json import StreamJsonEmitter
         emitter = StreamJsonEmitter(model=getattr(args, "model", None) or "")
 
-    def failed(message, code):
+    def failed(message, code, exc=None):
+        from hermes_cli.run_exit_envelope import write_cli_failure_envelope
+        write_cli_failure_envelope(
+            exc=exc,
+            provider=getattr(args, "provider", None),
+            model=getattr(args, "model", None),
+            fallback_summary=message,
+        )
         print("Error: " + message, file=sys.stderr)
         if emitter is not None:
             return emitter.emit_result({"failed": True, "error": message}, exit_code=code)
@@ -417,7 +424,11 @@ def launch_from_args(args) -> int:
     except (GatewayClientError, OSError, TimeoutError, WebSocketException) as exc:
         # WebSocket errors can embed credential URLs/remote bodies.
         message = str(exc) if isinstance(exc, GatewayClientError) else "Gateway connection/read failed; no local fallback"
-        return failed(message, 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1)
+        return failed(
+            message,
+            2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1,
+            exc=exc,
+        )
     except KeyboardInterrupt:
         print("Detached; accepted work continues at the gateway.", file=sys.stderr)
         if emitter is not None:

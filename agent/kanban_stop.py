@@ -24,6 +24,9 @@ _TERMINAL_KANBAN_TOOLS = frozenset({
     "kanban_continue",
     "kanban_block",
     "kanban_schedule",
+    "kanban_ask_human",
+    "kanban_wait",
+    "kanban_depend_on",
     "kanban_request_review",
     "kanban_request_changes",
 })

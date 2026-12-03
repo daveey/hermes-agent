@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { cacheHitLabel, tokensPerSecondLabel } from '@/lib/statusbar'
+import { cacheHitLabel, contextBarLabel, tokensPerSecondLabel, usageContextLabel } from '@/lib/statusbar'
 
 const base = { calls: 0, input: 0, output: 0, total: 0 }
 
@@ -13,5 +13,18 @@ describe('statusbar usage readouts', () => {
 
     expect(cacheHitLabel({ ...base, cache_hit_pct: 87 })).toBe('87%')
     expect(tokensPerSecondLabel({ ...base, avg_tps: 41.6 })).toBe('42 t/s')
+  })
+
+  it('clamps negative context_used and context_percent so stale payloads never render ~-37.7k or -14%', () => {
+    const staleNegative = {
+      ...base,
+      context_estimated: true,
+      context_max: 272_000,
+      context_percent: -14,
+      context_used: -37_700
+    }
+
+    expect(usageContextLabel(staleNegative)).toBe('~0/272k')
+    expect(contextBarLabel(staleNegative)).toBe('[░░░░░░░░░░] ~0%')
   })
 })

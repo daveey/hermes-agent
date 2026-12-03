@@ -1315,6 +1315,10 @@ class TestAuroraKanbanContract(unittest.TestCase):
             "owning_session_id": "sess-probe-deploy",
             "metadata": {
                 "parked_at": _iso(parked_s),
+                "wait": {
+                    "kind": "deploy",
+                    "target": "hermes-hub hermes-agent 88cbc8e8c23c86d5d9249117eac7066143851b8e",
+                },
                 "wake_check": (
                     "ssh ubuntu@hermes-hub 'git -C ~/.hermes/hermes-agent "
                     "merge-base --is-ancestor 88cbc8e8c23c86d5d9249117eac7066143851b8e HEAD'"
@@ -1487,7 +1491,7 @@ class TestAuroraKanbanContract(unittest.TestCase):
                     "wake_check": "gh run list --repo softmax-universe/babybear --workflow ios-app-release.yml",
                 },
             },
-            # 3b. BabyBear release probe & hermes-mods git -C probe with [a-f] word 'effaced' before real sha
+            # 3b. BabyBear release wait & hermes-mods deploy wait use explicit structured wait.kind + wait.target
             {
                 "id": "t_bb_rel_probe",
                 "title": "BB release probe",
@@ -1496,6 +1500,7 @@ class TestAuroraKanbanContract(unittest.TestCase):
                 "owning_session_id": "sess-edge",
                 "metadata": {
                     "parked_at": _iso(parked_s),
+                    "wait": {"kind": "deploy", "target": "babybear release"},
                     "wake_check": "python3 ~/.local/lib/bb-watch-aurora/bb_watch_aurora.py release --dry-run",
                 },
             },
@@ -1507,6 +1512,7 @@ class TestAuroraKanbanContract(unittest.TestCase):
                 "owning_session_id": "sess-edge",
                 "metadata": {
                     "parked_at": _iso(parked_s),
+                    "wait": {"kind": "deploy", "target": "hermes-hub hermes-mods a1b2c3d4"},
                     "wake_check": (
                         "ssh -o ConnectTimeout=5 ubuntu@hermes-hub "
                         "'echo effaced && git -C ~/code/hermes-mods merge-base --is-ancestor a1b2c3d4 HEAD'"

@@ -27,8 +27,8 @@ interface ContextUsagePanelProps {
 export function ContextUsagePanel({ breakdown, compact, loading, usage }: ContextUsagePanelProps) {
   const { t } = useI18n()
   const copy = t.shell.statusbar.contextUsagePanel
-  const contextMax = usage.context_max ?? 0
-  const contextUsed = usage.context_used ?? 0
+  const contextMax = Math.max(0, usage.context_max ?? 0)
+  const contextUsed = Math.max(0, usage.context_used ?? 0)
   const contextPercent = Math.max(0, Math.min(100, Math.round(usage.context_percent ?? 0)))
 
   const categories = useMemo(

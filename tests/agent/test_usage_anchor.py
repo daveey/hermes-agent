@@ -172,6 +172,17 @@ class TestAnchorInvalidation:
         edited[-1] = dict(edited[-1], content="different last message")
         assert anchored_context_tokens(edited, anchor) is None
 
+    def test_anchored_context_tokens_clamps_negative_totals_to_zero(self, monkeypatch):
+        messages = _plain_history()
+        anchor = capture_usage_anchor(1_000, 50, messages)
+        assert anchor is not None
+        messages_after = [*messages, _msg("user", "delta")]
+        monkeypatch.setattr(
+            "agent.model_metadata.estimate_messages_tokens_rough",
+            lambda *_a, **_k: -50_000,
+        )
+        assert anchored_context_tokens(messages_after, anchor) == 0
+
     def test_persist_and_restore_across_processes(self, tmp_path):
         """A fresh agent (desktop per-turn ``serve``, ``--resume``) adopts the persisted anchor
         while the durable transcript still matches, and clears it once it does not."""

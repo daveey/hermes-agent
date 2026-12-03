@@ -208,10 +208,11 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
         context_used = measured_used if measured_used > 0 else estimated_total
         source = context_display_source(comp) if measured_used > 0 else "local_estimate"
     else:
-        delta = messages[int(anchor["base_count"]):]
+        delta = messages[int(anchor.get("base_count") or 0):]
         if delta and delta[0].get("role") == "assistant":
             delta = delta[1:]
         source = "provider_usage_plus_estimate" if delta else "provider_usage"
+    context_used = max(0, int(context_used))
     # A single prompt can never exceed the model window; any excess is estimate drift.
     if context_max:
         context_used = min(context_used, context_max)

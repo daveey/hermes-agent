@@ -69,6 +69,22 @@ def test_context_used_never_exceeds_model_window():
                                             last_real_prompt_tokens=150_000))
     assert seeded["context_used"] <= seeded["context_max"]
 
+
+def test_context_used_clamps_negative_values_before_percent():
+    """Regression: negative anchored/estimated figures must never render ~-37.7k/272k or -14%."""
+    history = [{"role": "user", "content": "hi"}]
+    agent, parts = _make_agent(context_length=272_000, last_prompt_tokens=-37_700)
+    agent._turn_base_usage_anchor = {"prompt_tokens": 1, "base_count": 1}
+
+    with (
+        patch("agent.system_prompt.build_system_prompt_parts", return_value=parts),
+        patch("agent.usage_anchor.anchored_context_tokens", return_value=-37_700),
+    ):
+        data = compute_session_context_breakdown(agent, history)
+
+    assert data["context_used"] == 0
+    assert data["context_percent"] == 0
+
 def test_empty_transcript_still_reports_the_conversation_category():
     """Zero conversation tokens is a measurement, not an absence (#87903).
 
