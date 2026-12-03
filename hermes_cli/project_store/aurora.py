@@ -71,8 +71,10 @@ def _read_env(path: Path) -> dict[str, str]:
 
 def open_primary(path: Path):
     """Only the context-bound live path may select Aurora (including explicit live paths)."""
-    home = get_hermes_home().expanduser().resolve()
-    if path.expanduser().resolve() != home / "projects.db":
+    # Profile/root identity is logical: resolving a symlinked profile can turn it
+    # into default and lose the root's inherited settings. Resolve only for I/O equality.
+    home = get_hermes_home().expanduser()
+    if path.expanduser().resolve() != (home / "projects.db").resolve():
         return None
     root = home.parent.parent if home.parent.name == "profiles" else home
     profile = home.name if home != root else "default"
