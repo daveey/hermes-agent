@@ -994,7 +994,8 @@ export function unsealToolPart(messages: ChatMessage[], toolId: string): ChatMes
     const parts = message.parts.map(part => {
       if (
         part.type !== 'tool-call' ||
-        part.toolCallId !== toolId ||
+        !part.toolCallId ||
+        (part.toolCallId !== toolId && part.toolCallId.replace(/:\d+$/, '') !== toolId) ||
         part.result !== undefined ||
         part.completedAt === undefined ||
         part.isError ||

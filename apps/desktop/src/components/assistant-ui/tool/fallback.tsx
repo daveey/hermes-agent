@@ -3,6 +3,7 @@
 import { type ToolCallMessagePartProps, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import { motion, useReducedMotion } from 'motion/react'
+import { atom } from 'nanostores'
 import {
   Children,
   createContext,
@@ -52,7 +53,7 @@ import { recordPreviewArtifact } from '@/store/preview-status'
 import { sessionCommandApprovalPending } from '@/store/prompts'
 import { $showToolActivity } from '@/store/tool-activity'
 import { $toolRowDismissed, dismissToolRow } from '@/store/tool-dismiss'
-import { $toolProgressFor, formatToolProgress } from '@/store/tool-progress'
+import { $toolProgressFor, formatToolProgress, type ToolProgress } from '@/store/tool-progress'
 import {
   $anyToolDisclosureOpen,
   $hideCodeDiffs,
@@ -83,6 +84,83 @@ import {
 } from './fallback-model'
 import { isToolCallPart, summarizeToolRun } from './run-summary'
 import { ToolRunTicker } from './run-ticker'
+
+const EMPTY_TOOL_PROGRESS_ATOM = atom<null | ToolProgress>(null)
+
+function useLiveToolPending(
+  sessionRuntimeIdAtom: ReturnType<typeof useSessionView>['$runtimeId'],
+  toolCallId: string | undefined,
+  messageRunning: boolean,
+  result: unknown,
+  completedAt: number | undefined,
+  isError: boolean | undefined,
+  interrupted: boolean | undefined
+): boolean {
+  const sessionId = useStore(sessionRuntimeIdAtom)
+
+  const progressAtom = useMemo(
+    () =>
+      sessionId && toolCallId && result === undefined && !isError && !interrupted
+        ? $toolProgressFor(sessionId, toolCallId)
+        : null,
+    [interrupted, isError, result, sessionId, toolCallId]
+  )
+
+  const liveProgress = useStore(progressAtom ?? EMPTY_TOOL_PROGRESS_ATOM)
+
+  return (
+    result === undefined &&
+    !isError &&
+    !interrupted &&
+    ((messageRunning && completedAt === undefined) || Boolean(liveProgress))
+  )
+}
+
+function buildPendingAwareToolView(
+  stablePart: Parameters<typeof buildToolView>[0],
+  isPending: boolean,
+  result: unknown,
+  inlineDiff: ReturnType<typeof inlineDiffFromResult>
+) {
+  if (isPending) {
+    const p = stablePart.completedAt !== undefined ? { ...stablePart, completedAt: undefined } : stablePart
+
+    return buildToolView(p, inlineDiff)
+  }
+
+  const p = result === undefined ? { ...stablePart, completedAt: stablePart.completedAt ?? 0 } : stablePart
+
+  return buildToolView(p, inlineDiff)
+}
+
+function useToolViewState(
+  sessionRuntimeIdAtom: ReturnType<typeof useSessionView>['$runtimeId'],
+  stablePart: Parameters<typeof buildToolView>[0],
+  toolCallId: string | undefined,
+  messageRunning: boolean,
+  result: unknown,
+  completedAt: number | undefined,
+  isError: boolean | undefined,
+  interrupted: boolean | undefined,
+  inlineDiff: ReturnType<typeof inlineDiffFromResult>
+) {
+  const isPending = useLiveToolPending(
+    sessionRuntimeIdAtom,
+    toolCallId,
+    messageRunning,
+    result,
+    completedAt,
+    isError,
+    interrupted
+  )
+
+  const view = useMemo(
+    () => buildPendingAwareToolView(stablePart, isPending, result, inlineDiff),
+    [inlineDiff, isPending, result, stablePart]
+  )
+
+  return { isPending, view }
+}
 
 // `true` when a ToolEntry is rendered inside an embedding wrapper that owns
 // the per-row chrome (timer / preview). The flat ToolGroupSlot sets this
@@ -424,29 +502,31 @@ function ToolEntry({ part }: ToolEntryProps) {
     ]
   )
 
+  const { $cwd: $sessionCwd, $runtimeId: $sessionRuntimeId, $storedId: $sessionStoredId, $messages: $sessionMessages } =
+    useSessionView()
+
   const disclosureId = toolEntryDisclosureId(messageId, stablePart)
   const dismissed = useStore($toolRowDismissed(disclosureId))
-  const isPending = messageRunning && result === undefined && completedAt === undefined
   const inlineDiff = inlineDiffFromResult(toolResultRecord(stablePart))
+
+  const { isPending, view } = useToolViewState(
+    $sessionRuntimeId,
+    stablePart,
+    toolCallId,
+    messageRunning,
+    result,
+    completedAt,
+    isError,
+    interrupted,
+    inlineDiff
+  )
+
   const isFileEdit = isFileEditTool(toolName)
   const defaultOpen = Boolean(inlineDiff) && !hideCodeDiffs
   const disclosureOpen = useDisclosureOpen(disclosureId, defaultOpen)
   const canDismiss = !isPending && !embedded
-  // Only animate entries that mount while their message is actively
-  // streaming — historical sessions mount with `messageRunning === false`,
-  // so they paint statically without a settle cascade. The wrapping group
-  // handles its own enter animation, so embedded children skip it.
   const enterRef = useEnterAnimation(messageRunning && !embedded, `tool-entry:${disclosureId}`)
   const elapsed = useElapsedSeconds(isPending, `tool:${disclosureId}`)
-
-  // A stopped turn is not evidence that an unobserved tool succeeded. Use a
-  // presentation-only completion marker, never manufacture a result.
-  const view = useMemo(() => {
-    const p =
-      !isPending && result === undefined ? { ...stablePart, completedAt: stablePart.completedAt ?? 0 } : stablePart
-
-    return buildToolView(p, inlineDiff)
-  }, [inlineDiff, isPending, result, stablePart])
 
   // Keep counts and saved disclosure intent, but never mount code while hidden.
   // Failed edits still expose their explanation.
@@ -460,15 +540,6 @@ function ToolEntry({ part }: ToolEntryProps) {
   // detected target the old inline card did. Idempotent + dedup'd, so re-renders
   // don't churn.
   const previewTarget = view.previewTarget
-  // The session whose transcript this row is IN, which is not necessarily the
-  // primary one: a tool row inside a session tile must feed that tile's composer.
-
-  const {
-    $cwd: $sessionCwd,
-    $runtimeId: $sessionRuntimeId,
-    $storedId: $sessionStoredId,
-    $messages: $sessionMessages
-  } = useSessionView()
 
   useEffect(() => {
     if (view.status !== 'success' || !previewTarget || !isPreviewableTarget(previewTarget)) {

@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from agent.tool_executor import _run_with_activity_heartbeat
+from agent.activity_tracking import run_with_activity_heartbeat
 from gateway.session_active_list import active_list
 from terminal_backends.environment import set_activity_callback, touch_activity_if_due
 from tools.context import bound_tool_progress
@@ -68,10 +68,10 @@ def test_run_with_activity_heartbeat_syncs_waiting_tool_and_emits_progress():
 
     with (
         patch("hermes_cli.aurora_sessions_turn.sync_active_turn_state", side_effect=fake_sync),
-        patch("agent.tool_executor._TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S", 0.02),
+        patch("agent.activity_tracking.TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S", 0.02),
         bound_tool_progress(on_progress, "terminal", "call-hb-1"),
     ):
-        res = _run_with_activity_heartbeat(agent, "terminal", slow_fn)
+        res = run_with_activity_heartbeat(agent, "terminal", slow_fn)
 
     assert res == "ok"
     assert synced == [("local-test-sid", "waiting_tool"), ("local-test-sid", "running")]

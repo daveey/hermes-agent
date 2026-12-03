@@ -65,6 +65,7 @@ import {
   setSessionTodos,
   todosForHydration
 } from '@/store/todos'
+import { clearSessionToolProgress } from '@/store/tool-progress'
 
 import type { ClientSessionState } from '../../types'
 import type { GatewayRequester } from '../types'
@@ -848,6 +849,31 @@ function liveSessionChanged(
   )
 }
 
+function publishLiveSessionIfChanged(
+  runtimeSessionId: string,
+  existing: ClientSessionState | undefined,
+  storedSessionId: string,
+  busy: boolean,
+  needsInput: boolean,
+  lastActivityDescription: null | string
+): void {
+  if (!liveSessionChanged(existing, storedSessionId, busy, needsInput, lastActivityDescription)) {
+    return
+  }
+
+  if (existing?.busy && !busy) {
+    clearSessionToolProgress(runtimeSessionId)
+  }
+
+  publishSessionState(runtimeSessionId, {
+    ...(existing ?? createClientSessionState(storedSessionId)),
+    busy,
+    lastActivityDescription,
+    needsInput,
+    storedSessionId
+  })
+}
+
 export function rehydrateLiveSessionStatuses(
   response: LiveSessionStatusResponse,
   nowMs = Date.now(),
@@ -897,15 +923,7 @@ export function rehydrateLiveSessionStatuses(
     // Avoid re-arming the watchdog on every poll. Publish only when the
     // authoritative live snapshot differs from the renderer mirror; normal
     // gateway events continue to own subsequent transitions.
-    if (liveSessionChanged(existing, storedSessionId, busy, needsInput, lastActivityDescription)) {
-      publishSessionState(runtimeSessionId, {
-        ...(existing ?? createClientSessionState(storedSessionId)),
-        busy,
-        lastActivityDescription,
-        needsInput,
-        storedSessionId
-      })
-    }
+    publishLiveSessionIfChanged(runtimeSessionId, existing, storedSessionId, busy, needsInput, lastActivityDescription)
 
     if (working || session.status === 'starting') {
       // A poll that still lists the turn is an event: reset the silence
@@ -956,6 +974,7 @@ export function rehydrateLiveSessionStatuses(
       }
 
       if (existing?.busy || existing?.needsInput || existing?.awaitingResponse) {
+        clearSessionToolProgress(runtimeSessionId)
         publishSessionState(runtimeSessionId, {
           ...existing,
           awaitingResponse: false,

@@ -31,7 +31,7 @@ _connection_profile_home: contextvars.ContextVar[str | None] = contextvars.Conte
 # foreign-history import (new rows only).
 _SESSION_NAMESPACES = ("session.", "prompt.", "message.")
 _SESSION_FALLBACK_ALLOWED = frozenset({
-    "session.most_recent", "session.active_list", "session.events.stats",
+    "session.most_recent", "session.events.stats",
     "session.foreign.list", "session.foreign.preview", "session.foreign.import",
 })
 # Sidecar verbs whose handler acts on PROCESS-global state. In a TUI's own sidecar that state was
@@ -129,8 +129,8 @@ def _ticket_profile_request(server: Any, req: dict, home: str) -> tuple[dict, st
 
 def _own_profile_read(server: Any, req: dict, home: str) -> dict:
     """A store-wide session read for a ticket bound to the non-launch *home*. Those handlers default
-    to the LAUNCH profile's store and ``session.active_list`` lists every profile's live sessions, so
-    the ticket's own profile is named (or the read refused), never the launch profile's served."""
+    to the LAUNCH profile's store, so the ticket's own profile is named (or the read refused),
+    never the launch profile's served."""
     from hermes_constants import profile_name_for_home
     params = req.get("params") if isinstance(req.get("params"), dict) else {}
     name = params.get("profile") or profile_name_for_home(home)
@@ -140,15 +140,7 @@ def _own_profile_read(server: Any, req: dict, home: str) -> dict:
         resolved = None
     if resolved is None or Path(resolved).resolve() != Path(home).resolve():
         return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": 4064, "message": "profile unavailable"}}
-    if req.get("method") != "session.active_list":
-        return dict(req, params={**params, "profile": name})
-    with server._sessions_lock:
-        live = list(server._sessions.items())
-    current = str(params.get("current_session_id") or "")
-    rows = [server._session_live_item(sid, session, current) for sid, session in live
-            if not session.get("_finalized") and Path(session.get("profile_home") or server._launch_home()).resolve()
-            == Path(home).resolve()]
-    return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"sessions": rows}}
+    return dict(req, params={**params, "profile": name})
 
 
 def dispatch_legacy(server: Any, req: dict, transport: Any, actor: Any) -> dict | None:

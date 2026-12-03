@@ -594,27 +594,6 @@ def _set_worker_activity_callback(agent) -> None:
         set_activity_callback(agent._touch_activity)
 
 
-# Must stay far below the gateway turn-inactivity timeout (default 1800s) so a silent tool never looks idle.
-_TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S = 30.0
-
-
-def _run_tool_activity_heartbeat(
-    agent,
-    stop_event: threading.Event,
-    label: str,
-    interval: float = _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S,
-    worker_tid: int | None = None,
-) -> None:
-    from agent.activity_tracking import run_tool_activity_heartbeat  # health: allow PLC0415 -- sibling module
-    run_tool_activity_heartbeat(agent, stop_event, label, interval=interval, worker_tid=worker_tid)
-
-
-def _run_with_activity_heartbeat(agent, function_name: str, fn):
-    """Run ``fn()`` under the activity heartbeat; covers both executor paths."""
-    from agent.activity_tracking import run_with_activity_heartbeat  # health: allow PLC0415 -- sibling module
-    return run_with_activity_heartbeat(agent, function_name, fn, interval=_TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S)
-
-
 _PRUNED_TOOL_ARGUMENTS_ERROR = "suspected_pruned_tool_arguments"
 _PRUNED_TOOL_ARGUMENTS_MESSAGE = (
     "Tool was not executed because effect-capable arguments contain a Hermes context-compression artifact. "
@@ -727,13 +706,14 @@ def _dispatch_authorized_once(
     from agent.terminal_approval_batch import prepare_current_terminal
     prepare_current_terminal(ref)
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
+    from agent.activity_tracking import run_with_activity_heartbeat  # health: allow PLC0415 -- sibling module
     from tools.context import bound_tool_progress
     from tools.connectors.data_use import collect_data_use
     from tools.mcp.elicitation_form import bound_form_asker  # MCP elicitation asks on this turn's clarify surface
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
             bound_form_asker(getattr(agent, "clarify_callback", None)):
         try:
-            return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+            return run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
         finally:
             state.data_use = frozenset(data_use)
 

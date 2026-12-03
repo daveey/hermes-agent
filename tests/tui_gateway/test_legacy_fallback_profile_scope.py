@@ -49,8 +49,10 @@ def test_profile_bound_ticket_reads_only_its_own_profile(homes, monkeypatch):
 
     recent = call(bee, 'session.most_recent')['result']
     assert (recent['session_id'], recent['title']) == ('bee-sid', 'BEE_TITLE'), recent
-    assert [row['id'] for row in call(bee, 'session.active_list')['result']['sessions']] == ['live-bee']
+    # session.active_list is strictly authority-owned and never allowed on legacy fallback.
+    bee_actor = types.SimpleNamespace(
+        capabilities=frozenset(_PURPOSE_CAPABILITIES['interactive']), profile_id=str(bee),
+    )
+    assert not legacy_fallback_allowed(bee_actor, 'session.active_list')
     # The launch profile's own ticket is unchanged (main's single-profile behaviour).
     assert call(launch, 'session.most_recent')['result']['session_id'] == 'launch-sid'
-    assert {row['id'] for row in call(launch, 'session.active_list')['result']['sessions']} == {
-        'live-launch', 'live-bee'}

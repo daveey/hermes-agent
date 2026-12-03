@@ -170,11 +170,15 @@ def finish_turn_state_safe(admitted: bool, session_id: Optional[str], relay_outc
     sync_turn_state_safe(session_id, "failed" if relay_outcome == "failed" else "idle")
 
 
+# Must stay far below the gateway turn-inactivity timeout (default 1800s) so a silent tool never looks idle.
+TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S = 30.0
+
+
 def run_tool_activity_heartbeat(
     agent,
     stop_event: threading.Event,
     label: str,
-    interval: float = 30.0,
+    interval: float = TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S,
     worker_tid: int | None = None,
 ) -> None:
     """Stamp ``agent._touch_activity`` and emit ``tool.progress`` every ``interval`` seconds."""
@@ -196,10 +200,11 @@ def run_tool_activity_heartbeat(
         logger.debug("tool activity heartbeat failed (ignored)", exc_info=True)
 
 
-def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: float = 30.0):
+def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: float | None = None):
     """Run ``fn()`` under the activity heartbeat and Aurora ``waiting_tool`` turn state."""
     from agent.memory_provider import spawn_context_thread  # health: allow PLC0415 -- sibling module
 
+    resolved_interval = TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S if interval is None else interval
     session_id = getattr(agent, "session_id", None)
     with _activity_lock(agent):
         prev_count = int(getattr(agent, "_active_tool_count", 0))
@@ -212,7 +217,7 @@ def run_with_activity_heartbeat(agent, function_name: str, fn, *, interval: floa
         name=f"tool-activity-hb-{function_name[:24]}",
         daemon=True,
         args=(agent, stop, f"tool running: {function_name}"),
-        kwargs={"interval": interval, "worker_tid": threading.current_thread().ident},
+        kwargs={"interval": resolved_interval, "worker_tid": threading.current_thread().ident},
     )
     thread.start()
     try:
