@@ -513,8 +513,9 @@ class ControlPlaneClient(_BaseAuroraClient):
 
     # -- transport ---------------------------------------------------------------------------
     def request(self, method: str, path: str, *, query: Optional[Mapping[str, Any]] = None,
-                body: Any = None) -> Any:
-        return self._raw_request(method, path, query=query, body=body, omit_empty_query=True)
+                body: Any = None, headers: Optional[Mapping[str, str]] = None) -> Any:
+        kwargs: dict[str, Any] = {"extra_headers": headers} if headers is not None else {}
+        return self._raw_request(method, path, query=query, body=body, omit_empty_query=True, **kwargs)
 
     def _request(
         self,

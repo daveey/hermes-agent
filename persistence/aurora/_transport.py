@@ -43,6 +43,40 @@ _REFUSAL_REASONS = frozenset({
     "invalid_params", "session_idle", "session_busy", "admission_started", "unknown_execution",
     "ownership_conflict", "permission_denied", "runtime_coordination_required", "storage_unavailable",
     "turn_lease_lost", "session_deleted", "notice_receiver_not_enrolled",
+    'foreign_or_missing_session',
+    'lineage_conflict',
+    'lineage_ambiguous',
+    'inline_owner_foreign_lineage',
+    'inline_owner_mismatch',
+    'inline_owner_missing_or_expired',
+    'inline_owner_generation_changed',
+    'session_ended',
+    'session_version_conflict',
+    'inline_owner_cas_conflict',
+    'inline_owner_token_required',
+    'producer_conflict',
+    'completion_owner_mismatch',
+    'completion_claim_conflict',
+    'completion_not_claimed',
+    'terminal_attachment_conflict',
+    'originating_run_mismatch',
+    'card_version_conflict',
+    'current_run_conflict',
+    'active_or_terminal_card_run',
+    'newer_or_active_run',
+    'originating_profile_mismatch',
+    'terminal_binding_mismatch',
+    'terminal_hold_mismatch',
+    'terminal_ask_mismatch',
+    'terminal_ask_profile_mismatch',
+    'terminal_ask_shared',
+    'terminal_attachment_replaced',
+    'terminal_receipt_conflict',
+    'terminal_job_already_reconciled',
+    'terminal_job_unbound',
+    'invalid_payload',
+    'payload_digest_mismatch',
+
 })
 _TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
 _BUSY_STATUSES = frozenset({429, 503})
@@ -121,6 +155,7 @@ class AuroraTransport:
         *,
         query: Optional[Mapping[str, Any]] = None,
         body: Any = None,
+        headers: Optional[Mapping[str, str]] = None,
         entity: str = "session",
         entity_id: str = "",
         missing: Optional[Missing] = None,
@@ -138,7 +173,10 @@ class AuroraTransport:
         for delay in retry_delays:
             client = self._get_client()
             try:
-                out = client.request(method, path, query=query_dict, body=body)
+                kwargs: dict[str, Any] = {"query": query_dict, "body": body}
+                if headers is not None:
+                    kwargs["headers"] = dict(headers)
+                out = client.request(method, path, **kwargs)
                 break
             except ControlPlaneError as exc:
                 status = exc.status
@@ -168,6 +206,8 @@ class AuroraTransport:
         if status == 404:
             return NotFound(entity, entity_id)
         if status == 409:
+            if reason in {"lock_busy", "lineage_conflict"}:
+                return TransientStoreError(message, reason=reason)
             if reason in _REFUSAL_REASONS:
                 return AuthorityRefusal(str(reason), detail=text)
             return Conflict(entity, entity_id)

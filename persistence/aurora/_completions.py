@@ -1,0 +1,169 @@
+"""Exact CP completion routes; no client-side ownership decisions or SQL fallback."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict
+from typing import Any, Literal, Mapping, TypeVar, get_args, get_origin, get_type_hints
+import types
+
+from ..authority.completions import (
+    ClaimedCompletion, CompletionCapabilities, CompletionReceipt, CompletionRepository,
+    CompletionStatus, OwnerCredential, OwnerView, ReconciledTerminal, RegisteredOwner,
+    TerminalBinding, TerminalEnrollment, TerminalPayload,
+)
+from ..core.errors import AuthorityRefusal, NotFound, PermanentStoreError
+from ._base import UnsupportedRepository
+from ._transport import quote
+
+T = TypeVar("T")
+
+
+def _matches(value: Any, annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return value in get_args(annotation)
+    if origin is types.UnionType:
+        return any(_matches(value, arg) for arg in get_args(annotation))
+    return type(value) is annotation
+
+
+def _parse(model: type[T], value: Any) -> T:
+    """Refuse malformed wire values rather than coercing nulls or false into identities."""
+    if not isinstance(value, dict):
+        raise PermanentStoreError(f"aurora completions: invalid {model.__name__}")
+    hints = get_type_hints(model)
+    if set(value) != set(hints):
+        raise PermanentStoreError(f"aurora completions: invalid {model.__name__} fields")
+    for name, annotation in hints.items():
+        if not _matches(value[name], annotation):
+            raise PermanentStoreError(f"aurora completions: invalid {model.__name__}.{name}")
+    return model(**value)
+
+
+def _status(value: Any, *, executable: bool = False) -> CompletionStatus:
+    if not isinstance(value, dict):
+        raise PermanentStoreError("aurora completions: invalid status")
+    data = dict(value)
+    receipt = _parse(CompletionReceipt, data.pop("receipt", None))
+    has_payload = executable and "payload" in data
+    payload = data.pop("payload") if has_payload else None
+    status = _parse(CompletionStatus, {**data, "receipt": receipt})
+    if has_payload:
+        if not isinstance(payload, dict) or status.state != "claimed":
+            raise PermanentStoreError("aurora completions: non-executable claim payload")
+        return ClaimedCompletion(receipt, status.state, status.claim_id, payload)
+    if executable and status.state != "acked":
+        raise PermanentStoreError("aurora completions: missing claim payload")
+    return status
+
+
+def _payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    try:
+        # Round trip freezes the caller's input snapshot and exactly matches CP numeric semantics.
+        raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False, allow_nan=False)
+        snapshot = json.loads(raw)
+        canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False, allow_nan=False)
+        return snapshot, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except (TypeError, ValueError) as exc:
+        raise AuthorityRefusal("invalid_payload") from exc
+
+
+class AuroraCompletions(UnsupportedRepository):
+    _name = "completions"
+    _protocol = CompletionRepository
+
+    def _read(self, path: str, **query: Any) -> dict[str, Any] | None:
+        return self._ctx.transport.request("GET", path, query={"profile_name": self._ctx.profile, **query})
+
+    def _write(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._ctx.require_writable()
+        out = self._ctx.transport.request("POST", path, body={"profile_name": self._ctx.profile, **body},
+                                          missing=lambda: NotFound("completion", path))
+        if out is None:
+            raise PermanentStoreError("aurora completions: missing mutation result")
+        return out
+
+    def capabilities(self) -> CompletionCapabilities:
+        return _parse(CompletionCapabilities, self._ctx.transport.request("GET", "/v1/completion-capabilities"))
+
+    def get_owner(self, *, session_id: str) -> OwnerView | None:
+        out = self._read("/v1/inline-owners", session_id=session_id)
+        if out is None:
+            return None
+        if set(out) != {"owner"}:
+            raise PermanentStoreError("aurora completions: invalid owner readback")
+        return None if out["owner"] is None else _parse(OwnerView, out["owner"])
+
+    def register_owner(self, *, session_id: str, runtime_id: str, expected_revision: int,
+                       expected_generation: int, expected_incarnation: str | None,
+                       owner_token: str | None = None, ttl_seconds: int = 300) -> RegisteredOwner:
+        out = self._write("/v1/inline-owners/register", {
+            "session_id": session_id, "runtime_id": runtime_id, "expected_revision": expected_revision,
+            "expected_generation": expected_generation, "expected_incarnation": expected_incarnation,
+            "owner_token": owner_token, "ttl_seconds": ttl_seconds,
+        })
+        return _parse(RegisteredOwner, {**out, "owner": _parse(OwnerView, out.get("owner"))})
+
+    def renew_owner(self, *, credential: OwnerCredential) -> OwnerView:
+        out = self._write("/v1/inline-owners/renew", asdict(credential))
+        return _parse(OwnerView, out.get("owner"))
+
+    def release_owner(self, *, credential: OwnerCredential) -> OwnerView:
+        out = self._write("/v1/inline-owners/release", asdict(credential))
+        return _parse(OwnerView, out.get("owner"))
+
+    def admit(self, *, session_id: str, producer_id: str, payload: Mapping[str, Any]) -> CompletionReceipt:
+        self._ctx.require_writable()
+        snapshot, digest = _payload(payload)
+        return _parse(CompletionReceipt, self._write("/v1/producer-completions", {
+            "session_id": session_id, "producer_id": producer_id,
+            "payload": snapshot, "payload_digest": digest,
+        }))
+
+    def get(self, *, producer_id: str) -> CompletionStatus | None:
+        out = self._read(f"/v1/producer-completions/{quote(producer_id)}")
+        return None if out is None else _status(out)
+
+    def pending(self, *, credential: OwnerCredential) -> tuple[CompletionStatus, ...]:
+        out = self._ctx.transport.request("GET", "/v1/producer-completions", query={
+            "profile_name": self._ctx.profile, "session_id": credential.session_id,
+            "runtime_id": credential.runtime_id, "incarnation": credential.incarnation,
+        }, headers={"X-Hermes-Inline-Owner-Token": credential.owner_token},
+            missing=lambda: NotFound("completion", credential.session_id))
+        if out is None or set(out) != {"items"} or not isinstance(out["items"], list):
+            raise PermanentStoreError("aurora completions: invalid queue")
+        return tuple(_status(item) for item in out["items"])
+
+    def claim(self, *, credential: OwnerCredential, producer_id: str,
+              claim_id: str) -> ClaimedCompletion | CompletionStatus:
+        return _status(self._write("/v1/producer-completions/claim", {
+            **asdict(credential), "producer_id": producer_id, "claim_id": claim_id,
+        }), executable=True)
+
+    def ack(self, *, credential: OwnerCredential, producer_id: str, claim_id: str) -> CompletionStatus:
+        return _status(self._write("/v1/producer-completions/ack", {
+            **asdict(credential), "producer_id": producer_id, "claim_id": claim_id,
+        }))
+
+    def enroll_terminal(self, *, enrollment: TerminalEnrollment) -> TerminalBinding:
+        body = asdict(enrollment)
+        card_id = body.pop("card_id")
+        out = self._write(f"/v1/cards/{quote(card_id)}/terminal-reconciliations/enroll", body)
+        return _parse(TerminalBinding, out.get("binding"))
+
+    def reconcile_terminal(self, *, enrollment: TerminalEnrollment, receipt_id: str,
+                           payload: TerminalPayload) -> ReconciledTerminal:
+        self._ctx.require_writable()
+        body = asdict(enrollment)
+        card_id = body.pop("card_id")
+        snapshot, digest = _payload(asdict(payload))
+        body.update(receipt_id=receipt_id, payload=snapshot, payload_digest=digest)
+        return _parse(ReconciledTerminal, self._write(
+            f"/v1/cards/{quote(card_id)}/terminal-reconciliations", body))
+
+    def get_receipt(self, *, card_id: str, receipt_id: str) -> ReconciledTerminal | None:
+        out = self._read(f"/v1/cards/{quote(card_id)}/terminal-reconciliations/{quote(receipt_id)}")
+        return None if out is None else _parse(ReconciledTerminal, out)

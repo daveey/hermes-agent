@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 from ..authority.admissions import AdmissionRepository
 from ..authority.bindings import SessionBindingRepository
 from ..authority.coordination import CoordinationRepository
+from ..authority.completions import CompletionRepository
 from ..authority.runtime import SessionRuntimeRepository
 from ..conversation.lineage import LineageRepository
 from ..conversation.messages import MessageRepository
@@ -54,6 +55,7 @@ class PersistenceStore(Protocol):
     search: SessionSearch
     usage: UsageRepository
     usage_analytics: UsageAnalytics
+    completions: CompletionRepository
     admissions: AdmissionRepository
     runtime: SessionRuntimeRepository
     bindings: SessionBindingRepository

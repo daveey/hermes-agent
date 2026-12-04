@@ -1,7 +1,5 @@
 """Loopback HTTP tests for all remote Control-Plane-backed Aurora repositories."""
-
 from __future__ import annotations
-
 import copy
 import json
 import threading
@@ -25,6 +23,7 @@ from persistence.aurora._base import Context
 from persistence.aurora._coordination import AuroraCoordination
 from persistence.aurora._local import LocalCoordination
 from persistence.aurora._remote_registry import REMOTE_SERVED
+from persistence.authority.completions import CompletionRepository
 from persistence.aurora._transport import AuroraTransport
 from persistence.authority.admissions import (
     AdmissionRepository,
@@ -1239,6 +1238,7 @@ def remote_plane(tmp_path):
 def test_remote_registry_exports_all_protocols(remote_plane, no_sqlite):
     _state, repos, _ro = remote_plane
     expected = {
+        "completions": CompletionRepository,
         "sessions": SessionRepository,
         "messages": MessageRepository,
         "runtime": SessionRuntimeRepository,
@@ -1250,7 +1250,7 @@ def test_remote_registry_exports_all_protocols(remote_plane, no_sqlite):
         "maintenance": SessionMaintenance,
     }
     assert set(REMOTE_SERVED.keys()) == set(expected.keys())
-    full_protocols = {"runtime", "admissions", "lineage", "usage", "usage_analytics", "search", "maintenance"}
+    full_protocols = {"completions", "runtime", "admissions", "lineage", "usage", "usage_analytics", "search", "maintenance"}
     for name, proto in expected.items():
         repo = getattr(repos, name)
         for attr in proto.__protocol_attrs__:

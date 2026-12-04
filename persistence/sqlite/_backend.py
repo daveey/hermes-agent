@@ -58,6 +58,7 @@ CAPABILITY_ATTRIBUTES: tuple[str, ...] = (
     "usage",
     "usage_analytics",
     "admissions",
+    "completions",
     "runtime",
     "bindings",
     "coordination",

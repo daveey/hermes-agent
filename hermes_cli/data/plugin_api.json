@@ -104,6 +104,9 @@
       "source": "developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements",
       "entries": [
         "persistence",
+        "persistence.authority.completions",
+        "hermes_cli.producer_completions:InlineCompletionConsumer",
+        "hermes_cli.producer_completions:UncertainCompletion",
         "persistence.conversation.messages",
         "persistence.conversation.search",
         "persistence.conversation.sessions",

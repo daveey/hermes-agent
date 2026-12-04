@@ -1,0 +1,154 @@
+"""Profile-bound CP completion authority; no local authority or runtime execution.
+
+Persist owner credentials securely, claim IDs before execution, and deduplicate external
+side effects by receipt_id. Capability readback describes the server, not runtime delivery.
+UUIDs and timestamps remain wire strings. Nullable fences are required arguments.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
+
+__all__ = ['ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
+
+CompletionState = Literal["queued", "claimed", "acked"]
+TerminalOutcome = Literal["ran", "declined", "failed", "abandoned", "expired-closed"]
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionCapabilities:
+    inline_owners_v1: bool
+    producer_completions_v1: bool
+    terminal_reconciliations_v1: bool
+    runtime_consumer: bool
+    migration: str
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerCredential:
+    session_id: str
+    runtime_id: str
+    incarnation: str
+    owner_token: str = field(repr=False)
+    ttl_seconds: int = 300
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerView:
+    profile_name: str
+    conversation_id: str
+    session_id: str
+    runtime_id: str
+    incarnation: str
+    expires_at: str
+    released: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredOwner:
+    owner: OwnerView
+    owner_token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionReceipt:
+    receipt_id: str
+    profile_name: str
+    producer_id: str
+    session_id: str
+    conversation_id: str
+    owner_incarnation: str
+    payload_digest: str
+    wake_seq: int
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionStatus:
+    receipt: CompletionReceipt
+    state: CompletionState
+    claim_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedCompletion(CompletionStatus):
+    payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalEnrollment:
+    card_id: str
+    job_id: str
+    hold_id: str
+    originating_run_id: str
+    expected_card_version: int
+    expected_current_run_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalPayload:
+    outcome: TerminalOutcome
+    summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalBinding:
+    profile_name: str
+    job_id: str
+    card_id: str
+    hold_id: str
+    ask_id: str
+    originating_run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciledTerminal(TerminalBinding):
+    receipt_id: str
+    payload_digest: str
+    outcome: TerminalOutcome
+    comment_id: int
+    event_id: int
+    state_event_seq: int
+    card_version: int
+    card_status: str
+
+
+@runtime_checkable
+class CompletionRepository(Protocol):
+    """The server is the sole authority. Reads return None only for absent readback.
+
+    Mutations refuse on read-only handles. Check capabilities before using routes;
+    a source merge does not imply a deployed migration or an active runtime consumer.
+    """
+
+    def capabilities(self) -> CompletionCapabilities: ...
+
+    def get_owner(self, *, session_id: str) -> OwnerView | None: ...
+
+    def register_owner(self, *, session_id: str, runtime_id: str,
+                       expected_revision: int, expected_generation: int,
+                       expected_incarnation: str | None, owner_token: str | None = None,
+                       ttl_seconds: int = 300) -> RegisteredOwner: ...
+
+    def renew_owner(self, *, credential: OwnerCredential) -> OwnerView: ...
+
+    def release_owner(self, *, credential: OwnerCredential) -> OwnerView: ...
+
+    def admit(self, *, session_id: str, producer_id: str,
+              payload: Mapping[str, Any]) -> CompletionReceipt: ...
+
+    def get(self, *, producer_id: str) -> CompletionStatus | None: ...
+
+    def pending(self, *, credential: OwnerCredential) -> tuple[CompletionStatus, ...]: ...
+
+    def claim(self, *, credential: OwnerCredential, producer_id: str,
+              claim_id: str) -> ClaimedCompletion | CompletionStatus: ...
+
+    def ack(self, *, credential: OwnerCredential, producer_id: str,
+            claim_id: str) -> CompletionStatus: ...
+
+    def enroll_terminal(self, *, enrollment: TerminalEnrollment) -> TerminalBinding: ...
+
+    def reconcile_terminal(self, *, enrollment: TerminalEnrollment, receipt_id: str,
+                           payload: TerminalPayload) -> ReconciledTerminal: ...
+
+    def get_receipt(self, *, card_id: str, receipt_id: str) -> ReconciledTerminal | None: ...
