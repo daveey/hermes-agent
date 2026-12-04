@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
-__all__ = ['CardSnapshot', 'ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'CurrentRunAttachment', 'CurrentRunCredential', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
+__all__ = ['CardSnapshot', 'ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'CurrentRunAttachment', 'CurrentRunCredential', 'CurrentRunLease', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
 
 CompletionState = Literal["queued", "claimed", "acked"]
 TerminalOutcome = Literal["ran", "declined", "failed", "abandoned", "expired-closed"]
@@ -25,6 +25,7 @@ class CompletionCapabilities:
     coherent_card_snapshot_v1: bool = False
     current_run_attachment_v1: bool = False
     store_id: str | None = None
+    current_run_transfer_v1: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,15 @@ class CurrentRunAttachment:
     card_version: int
 
 
+@dataclass(frozen=True, slots=True)
+class CurrentRunLease:
+    """Opaque CAS identity and immutable originating/current run bindings."""
+
+    attachment_id: str
+    origin: CurrentRunAttachment
+    current: CurrentRunAttachment
+
+
 @runtime_checkable
 class CompletionRepository(Protocol):
     """The server is the sole authority. Reads return None only for absent readback.
@@ -165,6 +175,14 @@ class CompletionRepository(Protocol):
     def attach_current_run(self, *, store_id: str, session_id: str, card_id: str,
                            job_id: str, credential: CurrentRunCredential,
                            expected_card_version: int) -> CurrentRunAttachment: ...
+
+    def current_run_attachment(self, *, store_id: str, session_id: str, card_id: str,
+                               job_id: str) -> CurrentRunLease | None: ...
+
+    def transfer_current_run(self, *, store_id: str, session_id: str, card_id: str,
+                             job_id: str, credential: CurrentRunCredential,
+                             expected_card_version: int,
+                             expected_attachment: CurrentRunLease) -> CurrentRunLease: ...
 
     def capabilities(self) -> CompletionCapabilities: ...
 

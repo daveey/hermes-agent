@@ -2,7 +2,7 @@
 from typing import Any, Mapping, NoReturn
 
 from ...authority.completions import (
-    CardSnapshot, CurrentRunAttachment, CurrentRunCredential,
+    CardSnapshot, CurrentRunAttachment, CurrentRunCredential, CurrentRunLease,
     CompletionCapabilities, CompletionReceipt, CompletionStatus, OwnerCredential, OwnerView,
     ReconciledTerminal, RegisteredOwner, TerminalBinding, TerminalEnrollment, TerminalPayload,
 )
@@ -25,6 +25,16 @@ class UnsupportedCompletions:
                            job_id: str, credential: CurrentRunCredential,
                            expected_card_version: int) -> CurrentRunAttachment:
         _unsupported("attach_current_run")
+
+    def current_run_attachment(self, *, store_id: str, session_id: str, card_id: str,
+                               job_id: str) -> CurrentRunLease | None:
+        _unsupported("current_run_attachment")
+
+    def transfer_current_run(self, *, store_id: str, session_id: str, card_id: str,
+                             job_id: str, credential: CurrentRunCredential,
+                             expected_card_version: int,
+                             expected_attachment: CurrentRunLease) -> CurrentRunLease:
+        _unsupported("transfer_current_run")
 
     def capabilities(self) -> CompletionCapabilities:
         _unsupported("capabilities")

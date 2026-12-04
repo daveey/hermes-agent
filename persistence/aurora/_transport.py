@@ -48,6 +48,7 @@ _REFUSAL_REASONS = frozenset({
     'card_session_mismatch', 'snapshot_overflow', 'current_run_lease_expired',
     'current_run_mismatch', 'lease_token_mismatch', 'worker_mismatch',
     'current_run_session_mismatch',
+    'current_run_transfer_unavailable', 'current_run_attachment_cas_conflict', 'terminal_job_not_pending',
     'lineage_conflict',
     'lineage_ambiguous',
     'inline_owner_foreign_lineage',

@@ -153,7 +153,15 @@ def test_capabilities_absence_and_malformed_response(completion_server):
     cp = completion_server
     cp.result = dict(inline_owners_v1=True, producer_completions_v1=True,
                      terminal_reconciliations_v1=True, runtime_consumer=False, migration="042_producer_completions.sql")
-    assert cp.repo.capabilities().runtime_consumer is False
+    capabilities = cp.repo.capabilities()
+    assert capabilities.runtime_consumer is False
+    assert capabilities.current_run_transfer_v1 is False
+    assert cp.calls[-1][2] == {"card_authority": ["true"], "current_run_transfer": ["true"]}
+    cp.result = {**cp.result, "current_run_transfer_v1": True}
+    assert cp.repo.capabilities().current_run_transfer_v1 is True
+    cp.result = {**cp.result, "current_run_transfer_v1": "true"}
+    with pytest.raises(PermanentStoreError):
+        cp.repo.capabilities()
     cp.status = 404
     assert cp.repo.get(producer_id="p") is None
     assert cp.repo.get_receipt(card_id="c", receipt_id="receipt") is None
@@ -224,16 +232,19 @@ def test_legacy_transport_clients_need_no_headers_keyword():
     assert AuroraTransport(Client()).request("GET", "/v1/test") == {"ok": True}
 
 
-def test_sqlite_completion_repository_is_explicitly_unsupported(tmp_path):
+@pytest.mark.parametrize("kind", ["sqlite", "in_memory"])
+def test_local_completion_repository_is_explicitly_unsupported(tmp_path, kind):
     from persistence.sqlite import SQLiteBackend
-    backend = SQLiteBackend({str(tmp_path): tmp_path / "state.db"})
+    from tests.contracts._reference import InMemoryBackend
+    backend = (SQLiteBackend({str(tmp_path): tmp_path / "state.db"})
+               if kind == "sqlite" else InMemoryBackend())
     try:
         store = backend.open(ProfileScope(tmp_path, "work"))
         assert isinstance(store.completions, CompletionRepository)
         for name in ("capabilities", "get_owner", "register_owner", "renew_owner", "release_owner", "admit", "get",
                      "pending", "claim", "ack", "enroll_terminal", "reconcile_terminal", "get_receipt",
-                     "card_snapshot", "attach_current_run"):
-            with pytest.raises(CapabilityUnsupported, match="sqlite:completions"):
+                     "card_snapshot", "attach_current_run", "current_run_attachment", "transfer_current_run"):
+            with pytest.raises(CapabilityUnsupported, match=f"{kind}:completions"):
                 method = getattr(store.completions, name)
                 kwargs = {key: None for key, param in inspect.signature(method).parameters.items()
                           if param.default is inspect.Parameter.empty}

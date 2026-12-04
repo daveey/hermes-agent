@@ -56,9 +56,10 @@ identities and use authoritative readback.
 
 ## Coherent card acquisition and current-run attachment
 
-`capabilities()` advertises `coherent_card_snapshot_v1`, `current_run_attachment_v1`
-and the persistent CP `store_id`. Older servers yield false flags and no identity.
-The adapter opts into the expanded capability wire shape with `card_authority=true`;
+`capabilities()` advertises `coherent_card_snapshot_v1`, `current_run_attachment_v1`,
+`current_run_transfer_v1` (default false), and the persistent CP `store_id`. Older
+servers yield false flags and no identity. The adapter opts into the expanded
+capability wire shape with both `card_authority=true` and `current_run_transfer=true`;
 legacy clients retain their original exact-field response.
 
 `card_snapshot(*, store_id: str, session_id: str, card_id: str) -> CardSnapshot`
@@ -78,9 +79,35 @@ holds `run_id`, `worker_id`, and a repr-hidden `lease_token`. The CP checks both
 card/run tokens, current-running identity, worker, exact run session/profile,
 card version, both lease expiries and the absolute run deadline while holding
 canonical run/card locks. Replay rechecks the live lease and exact original
-binding; it cannot revive an expired run or rebind a job. A read-only handle
-refuses before HTTP. This does not renew leases, create asks/holds, execute a
-command or replace explicit ended-run terminal reconciliation enrollment.
+binding; it cannot revive an expired run or rebind a job. Replay after an unrelated
+card revision requires the fresh exact `expected_card_version`, but returns the
+original stored `card_version` unchanged. Stale expected versions still refuse.
+A read-only handle refuses before HTTP. This does not renew leases, create asks/holds,
+execute a command or replace explicit ended-run terminal reconciliation enrollment.
+
+### Pending attachment transfer
+
+`current_run_attachment(*, store_id: str, session_id: str, card_id: str,
+job_id: str) -> CurrentRunLease | None` reads the binding on writable or reader
+handles. Only an absent readback (HTTP 404) returns None; transport failures and
+malformed or foreign-scope results raise. The frozen `CurrentRunLease` contains
+`attachment_id: str` (opaque UUID CAS identity), `origin: CurrentRunAttachment`,
+and `current: CurrentRunAttachment`. The original attachment shape is unchanged.
+Tokens and server-private credential hashes are never exposed in this readback.
+
+`transfer_current_run(*, store_id: str, session_id: str, card_id: str, job_id: str,
+credential: CurrentRunCredential, expected_card_version: int,
+expected_attachment: CurrentRunLease) -> CurrentRunLease` explicitly transfers a
+pending, unenrolled, unreconciled job to a newly authenticated current run. It
+requires a writable handle. CP compares every field of the expected lease,
+including its UUID identity, and the exact actual card revision under lock.
+Store/profile/session/card/job bindings and `origin` are immutable: transfer from
+a different originating worker session is refused. Each changed lease gets a fresh
+identity and immutable history. An identical-current-lease replay returns the old
+result without writing, including after an unrelated revision advance, provided
+`expected_card_version` is fresh and exact. A stale prior lease still refuses even
+when the requested run is already current. These methods are explicitly unsupported
+on SQLite and the reference backend; they perform no job lifecycle transitions.
 
 The store identity belongs to the CP database, not the client's local path.
 Persist it with a job so changing the endpoint/profile cannot silently select a
