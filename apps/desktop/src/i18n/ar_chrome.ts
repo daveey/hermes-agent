@@ -267,6 +267,7 @@ export const arChrome = {
       menuAddFolder: 'إضافة مجلد',
       menuSetActive: 'تعيين كنشط',
       menuDelete: 'حذف',
+      createAndMove: name => `إنشاء مشروع «${name}»`,
       movePlaceholder: title => `نقل «${title}» إلى…`,
       reveal: 'إظهار في المجلد',
       copyPath: 'نسخ المسار',

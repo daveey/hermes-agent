@@ -5003,6 +5003,7 @@
     "sidebar.projects.convertBranchTitle",
     "sidebar.projects.copyPath",
     "sidebar.projects.create",
+    "sidebar.projects.createAndMove",
     "sidebar.projects.createDesc",
     "sidebar.projects.createFailed",
     "sidebar.projects.createTitle",

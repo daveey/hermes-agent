@@ -4,10 +4,11 @@ import { useEffect, useMemo } from 'react'
 import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import type { Translations } from '@/i18n'
 import { sessionTitle } from '@/lib/chat-runtime'
-import type { IconComponent } from '@/lib/icons'
+import { type IconComponent, Plus } from '@/lib/icons'
 import { $moveToProjectTarget, type MoveToProjectTarget } from '@/store/command-palette'
 import { notify, notifyError } from '@/store/notifications'
 import { moveSessionToProject, moveToProjectTargets, refreshProjectTree } from '@/store/projects'
+import { createProjectAndMoveSession } from '@/store/projects-create-and-move'
 import { $selectedStoredSessionId, sessionMatchesStoredId } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import type { SessionInfo } from '@/types/hermes'
@@ -37,13 +38,34 @@ function buildMoveToProjectPage(params: {
   codiconIcon: (name: string) => IconComponent
   liveSessions: readonly SessionInfo[]
   projectTree: readonly SidebarProjectTree[]
+  search: string
   t: Translations
   target: MoveToProjectTarget | null
 }): MovePalettePage {
-  const { codiconIcon, liveSessions, projectTree, t, target } = params
+  const { codiconIcon, liveSessions, projectTree, search, t, target } = params
   const p = t.sidebar.projects
   const session = target ? liveSessions.find(s => sessionMatchesStoredId(s, target.sessionId)) : undefined
   const title = session ? sessionTitle(session) : p.moveToProject
+  const typed = search.trim()
+  const typedKey = typed.toLowerCase()
+  const typedIsNew = Boolean(typed) && !projectTree.some(node => node.label.trim().toLowerCase() === typedKey)
+
+  const createItems: MovePaletteItem[] =
+    target && typedIsNew
+      ? [
+          {
+            icon: Plus,
+            id: 'move-to-project-create',
+            keywords: ['create', 'new', 'project', typed],
+            label: p.createAndMove(typed),
+            run: () => {
+              createProjectAndMoveSession(target.sessionId, typed, target.profile)
+                .then(() => notify({ durationMs: 2_000, kind: 'success', message: p.movedTo(typed) }))
+                .catch(err => notifyError(err, p.moveFailed))
+            }
+          }
+        ]
+      : []
 
   return {
     title: p.moveToProject,
@@ -63,7 +85,8 @@ function buildMoveToProjectPage(params: {
                   .catch(err => notifyError(err, p.moveFailed))
               }
             }))
-          }
+          },
+          ...(createItems.length ? [{ items: createItems }] : [])
         ]
       : []
   }
@@ -119,9 +142,10 @@ export function useMoveToProjectPalette(params: {
   openMovePage: () => void
   page: string | null
   projectTree: readonly SidebarProjectTree[]
+  search: string
   t: Translations
 }): { movePage: MovePalettePage; rootMoveGroup: MovePaletteGroup | null } {
-  const { codiconIcon, liveSessions, openMovePage, page, projectTree, t } = params
+  const { codiconIcon, liveSessions, openMovePage, page, projectTree, search, t } = params
   const moveTarget = useStore($moveToProjectTarget)
   const selectedStoredSessionId = useStore($selectedStoredSessionId)
   const focusedStoredSessionId = useStore($focusedStoredSessionId)
@@ -134,8 +158,8 @@ export function useMoveToProjectPalette(params: {
   }, [page])
 
   const movePage = useMemo<MovePalettePage>(
-    () => buildMoveToProjectPage({ codiconIcon, liveSessions, projectTree, t, target: moveTarget }),
-    [codiconIcon, liveSessions, moveTarget, projectTree, t]
+    () => buildMoveToProjectPage({ codiconIcon, liveSessions, projectTree, search, t, target: moveTarget }),
+    [codiconIcon, liveSessions, moveTarget, projectTree, search, t]
   )
 
   const rootMoveGroup = useMemo<MovePaletteGroup | null>(

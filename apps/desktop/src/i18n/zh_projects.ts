@@ -36,6 +36,7 @@ export const zhProjects: NonNullable<TranslationOverrides['sidebar']>['projects'
   moveNoFolder: '该项目没有可移入的文件夹',
   moveBusy: '请先停止正在运行的回合，再移动该聊天',
   moveNoProjects: '没有其他项目',
+  createAndMove: name => `创建项目“${name}”`,
   movePlaceholder: title => `将“${title}”移至…`,
   reveal: '在文件夹中显示',
   copyPath: '复制路径',

@@ -11,6 +11,7 @@ import { $projectTree } from '@/store/projects'
 import { $selectedStoredSessionId, $sessions } from '@/store/session'
 import { makeSessionInfo } from '@/test/session-info'
 
+const createProjectAndMoveSession = vi.fn(async () => undefined)
 const moveSessionToProject = vi.fn(async () => undefined)
 const goToProject = vi.fn()
 
@@ -25,6 +26,10 @@ vi.mock('@/store/projects', async importActual => ({
   goToProject: (...args: unknown[]) => goToProject(...args),
   moveSessionToProject: (...args: unknown[]) => moveSessionToProject(...(args as [])),
   refreshProjectTree: async () => undefined
+}))
+
+vi.mock('@/store/projects-create-and-move', () => ({
+  createProjectAndMoveSession: (...args: unknown[]) => createProjectAndMoveSession(...(args as []))
 }))
 
 import { CommandPalette } from './index'
@@ -59,6 +64,7 @@ describe('⌘P / ⌘⇧P: move the current session to a project', () => {
     $projectTree.set([])
     $sessions.set([])
     $selectedStoredSessionId.set(null)
+    createProjectAndMoveSession.mockClear()
     moveSessionToProject.mockClear()
     goToProject.mockClear()
   })
@@ -105,5 +111,28 @@ describe('⌘P / ⌘⇧P: move the current session to a project', () => {
     fireEvent.click(row)
 
     expect(moveSessionToProject).toHaveBeenCalledWith('chat-1', '/repos/fabric', 'default')
+  })
+
+  it('offers "Create project" when typing a new name in the move-to-project page', async () => {
+    renderPalette()
+    act(() => openMoveToProjectPalette({ profile: 'default', sessionId: 'chat-1' }))
+    typeSearch('craftmax')
+
+    await screen.findByText('craftmax')
+    const row = window.document.querySelector('[data-value$="move-to-project-create"]')
+    expect(row?.textContent).toBe('Create project “craftmax”')
+    fireEvent.click(row!)
+
+    expect(createProjectAndMoveSession).toHaveBeenCalledWith('chat-1', 'craftmax', 'default')
+    expect(moveSessionToProject).not.toHaveBeenCalled()
+  })
+
+  it('does not offer "Create project" when typing an existing project name (case-insensitive)', async () => {
+    renderPalette()
+    act(() => openMoveToProjectPalette({ profile: 'default', sessionId: 'chat-1' }))
+    typeSearch('FABRIC')
+
+    await screen.findByText('fabric')
+    expect(window.document.querySelector('[data-value$="move-to-project-create"]')).toBeNull()
   })
 })

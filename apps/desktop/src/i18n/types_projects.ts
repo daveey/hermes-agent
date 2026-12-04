@@ -35,6 +35,7 @@ export interface SidebarProjectsTranslations {
   moveNoFolder: string
   moveBusy: string
   moveNoProjects: string
+  createAndMove: (name: string) => string
   movePlaceholder: (title: string) => string
   reveal: string
   copyPath: string

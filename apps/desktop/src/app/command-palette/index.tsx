@@ -704,7 +704,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
   const unconfirmedPinWrites = useStore($unconfirmedPinWrites)
   const removedSessionIds = useStore($removedSessionIds)
   const openMovePage = useCallback(() => { setPage('move-to-project'); setSearch('') }, [])
-  const { movePage, rootMoveGroup } = useMoveToProjectPalette({ codiconIcon, liveSessions, openMovePage, page, projectTree, t })
+  const { movePage, rootMoveGroup } = useMoveToProjectPalette({ codiconIcon, liveSessions, openMovePage, page, projectTree, search, t })
 
   // getServers is the shared choke point that also drops malformed (null/
   // scalar) entries, so the palette never lists a server the MCP tab dropped.

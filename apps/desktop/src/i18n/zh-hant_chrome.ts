@@ -146,6 +146,7 @@ export const zhHantChrome = {
       menuAddFolder: '新增資料夾',
       menuSetActive: '設為使用中',
       menuDelete: '刪除',
+      createAndMove: name => `建立專案「${name}」`,
       movePlaceholder: title => `將「${title}」移至…`,
       reveal: '在資料夾中顯示',
       copyPath: '複製路徑',

@@ -31,6 +31,7 @@ export const jaProjects: NonNullable<TranslationOverrides['sidebar']>['projects'
   menuAddFolder: 'フォルダを追加',
   menuSetActive: 'アクティブに設定',
   menuDelete: '削除',
+  createAndMove: name => `プロジェクト「${name}」を作成`,
   movePlaceholder: title => `「${title}」の移動先…`,
   reveal: 'フォルダで表示',
   copyPath: 'パスをコピー',

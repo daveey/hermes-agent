@@ -36,6 +36,7 @@ export const deProjects: NonNullable<TranslationOverrides['sidebar']>['projects'
   moveNoFolder: 'Dieses Projekt hat keinen Ordner, in den verschoben werden kann',
   moveBusy: 'Beende zuerst den laufenden Durchgang und verschiebe dann den Chat',
   moveNoProjects: 'Keine anderen Projekte',
+  createAndMove: name => `Projekt „${name}“ erstellen`,
   movePlaceholder: title => `„${title}“ verschieben nach…`,
   reveal: 'Im Ordner anzeigen',
   copyPath: 'Pfad kopieren',

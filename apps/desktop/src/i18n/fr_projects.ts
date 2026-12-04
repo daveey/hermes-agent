@@ -36,6 +36,7 @@ export const frProjects: NonNullable<TranslationOverrides['sidebar']>['projects'
   moveNoFolder: "Ce projet n'a aucun dossier vers lequel effectuer le déplacement",
   moveBusy: 'Arrêtez le tour en cours, puis déplacez la discussion',
   moveNoProjects: 'Aucun autre projet',
+  createAndMove: name => `Créer le projet « ${name} »`,
   movePlaceholder: title => `Déplacer « ${title} » vers…`,
   reveal: 'Afficher dans le dossier',
   copyPath: 'Copier le chemin',
