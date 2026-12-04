@@ -1,6 +1,6 @@
 # Session Storage
 
-Hermes Agent uses a SQLite database (`~/.hermes/state.db`) to persist session
+By default, Hermes Agent uses a SQLite database (`~/.hermes/state.db`) to persist session
 metadata, full message history, and model configuration across CLI and gateway
 sessions. This replaces the earlier per-session JSONL file approach.
 
@@ -12,6 +12,28 @@ workers write through that owner (`RuntimeSessionStore` RPC), never by opening
 `state.db` for transcript writes themselves.
 
 Source files: the storage contracts in `persistence/`, the entry point `persistence_assembly.py` (`open_persistence`, `open_persistence_reader`), and the SQLite backend in `persistence/sqlite/` (schema, FTS, search, compression, portability, gateway, ...)
+
+## Per-home backend selection
+
+The storage interface accepts `persistence.provider: sqlite` (the default) or
+`persistence.provider: aurora` in the target home's `config.yaml`. A named
+profile's own selection does not switch the default home, sibling profiles, or
+isolated job homes. The existing `HERMES_AURORA_PRIMARY=1` and
+`HERMES_AURORA_SESSIONS=1` process overrides still select Aurora for all homes.
+This setting controls session persistence, not other stores' Aurora activation.
+
+Aurora uses the existing control-plane URL/token configuration. Its readiness,
+location and profile-reader doors follow the selected backend; a control-plane
+failure raises a store error and never falls back to a local session database.
+An explicitly named database file remains a physical SQLite reader/admin target.
+
+Selection is not migration or an online writer handoff: already-bound shared
+stores keep their backend until released. Do not select an operational home
+before proving its destination identity and complete key/content parity and
+providing a supported live handoff with post-activation catch-up. The selector
+does not import records, re-key sessions, close active stores, or establish
+quarantine eligibility. Retained-source verification should inspect approved
+disposable copied bundles, never open watched originals merely to count rows.
 
 ## Hermes home and profile isolation
 

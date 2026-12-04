@@ -1,9 +1,18 @@
 # Aurora session adapter
 
-`persistence_assembly` selects this backend when either existing cutover flag
-`HERMES_AURORA_PRIMARY=1` or `HERMES_AURORA_SESSIONS=1` is set. No flags means
-the unchanged configured SQLite backend. The adapter uses the existing
+`persistence_assembly` selects this backend for a home whose own `config.yaml`
+sets `persistence.provider: aurora`. An unconfigured sibling remains on SQLite.
+Either existing cutover flag `HERMES_AURORA_PRIMARY=1` or
+`HERMES_AURORA_SESSIONS=1` still overrides the configuration for every home.
+No setting means the unchanged SQLite backend. The adapter uses the existing
 `hermes_cli.control_plane.ControlPlaneClient` URL/token configuration.
+
+This selects newly assembled stores, not an online migration. Existing bound
+handles retain their backend until released. Before operational activation,
+provision the destination, independently prove full identity/key/content parity,
+and arrange the live writer handoff and catch-up. Changing configuration alone
+does not do those things. Explicit file reader/admin doors still name SQLite;
+use disposable copied bundles for retained-source audits, not watched originals.
 
 The supported surface is intentionally small:
 

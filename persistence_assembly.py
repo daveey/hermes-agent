@@ -10,7 +10,8 @@ every store the process holds open. ``open_store_admin``
 and ``open_profile_repair`` open the physical admin capability, or answer ``AdminUnsupported`` on a backend without it.
 Only this module names a backend package: callers branch on ``capabilities``, never on a provider name.
 
-``HERMES_AURORA_PRIMARY=1`` or ``HERMES_AURORA_SESSIONS=1`` selects the Aurora backend for every profile: a thin typed
+``persistence.provider: aurora`` selects Aurora for that configured home. ``HERMES_AURORA_PRIMARY=1`` or
+``HERMES_AURORA_SESSIONS=1`` retains the legacy override for every profile: a thin typed
 adapter over the control plane's HTTP routes that serves session and transcript basics and refuses every other verb
 with ``CapabilityUnsupported``. It never opens, creates or falls back to a local ``state.db``; only an explicit database
 *file* target (a reader on a ``state.db`` path, ``open_store_admin`` on a file) still names SQLite, because the caller
@@ -49,7 +50,7 @@ __all__ = [
     "transcript_write_patience_s",
 ]
 
-_KNOWN_PROVIDERS = ("sqlite",)
+_KNOWN_PROVIDERS = ("sqlite", "aurora")
 _AURORA = "aurora"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -170,7 +171,7 @@ def store_owner_name(profile_dir: Path) -> Optional[str]:
 
 def _provider_for_home(home: Path) -> str:
     """The provider for ``home``: ``aurora`` when the Aurora env flags select it (no config is read then), else the
-    configured ``persistence.provider``: the process config for the current home, the target's own ``config.yaml`` for
+    configured ``persistence.provider`` (``sqlite`` or ``aurora``): the process config for the current home, the target's own ``config.yaml`` for
     another one. An absent section or file means ``sqlite``."""
     if _aurora_selected():
         return _AURORA
@@ -287,7 +288,7 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
 
     def bind() -> Any:
         # An explicit database file names SQLite; a profile or home follows the selected provider.
-        provider = "sqlite" if path is not None and _aurora_selected() else _provider_for_home(scope.profile_dir)
+        provider = "sqlite" if path is not None else _provider_for_home(scope.profile_dir)
         backend = _assemble(provider, {scope.hermes_home_key: store}, read_only=True,
                             read_patience_s=patience_s, check_drift=check_drift)
         backends.append(backend)
@@ -325,7 +326,8 @@ def open_store_admin(target: ProfileScope | Path, *, read_only: bool = True,
         path = Path(target).expanduser().resolve(strict=False)
         scope = profile_scope(home=path.parent)
         if provider is None:
-            provider = "sqlite" if _aurora_selected() else _provider_for_home(get_hermes_home())
+            selected = _provider_for_home(get_hermes_home())
+            provider = "sqlite" if selected == _AURORA else selected
     return _admin_door(provider, {scope.hermes_home_key: path}, read_only,
                        lambda backend: backend.open_store_admin(target, read_only=read_only))
 
@@ -339,14 +341,14 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
 
 def store_location(scope: ProfileScope) -> Optional[Path]:
     """The file that holds ``scope``'s store under the configured provider, or ``None`` for a provider without one."""
-    if _aurora_selected():
+    if _provider_for_home(scope.profile_dir) == _AURORA:
         return None
     return _state_db(scope)
 
 
 def storage_health(scope: ProfileScope) -> StorageHealth:
     """The health latch and readiness probe of ``scope``'s store, answered without opening it."""
-    if _aurora_selected():
+    if _provider_for_home(scope.profile_dir) == _AURORA:
         from persistence.aurora import AuroraStorageHealth
 
         return AuroraStorageHealth(scope)
