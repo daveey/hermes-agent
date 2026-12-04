@@ -40,7 +40,14 @@ import {
   openDomContextMenu,
   openTerminalContextMenu
 } from './store'
-import { type ContextMenuDomTarget, isWebUrl, resolveDomTarget } from './target'
+import {
+  type ContextMenuDomTarget,
+  handleScopedSelectAllKeyDown,
+  isWebUrl,
+  resolveDomTarget,
+  selectionIntersectsTarget,
+  selectNodeContentsInRenderer
+} from './target'
 
 /** Marks a surface that owns PLAIN right-clicks itself (the user-message
  *  reaction bubble). Owned targets inside it — links, images, editables,
@@ -478,13 +485,38 @@ function domSections(
         shortcut={EDIT_SHORTCUTS.selectAll}
       />
     ])
-  } else if (target.selectionText) {
+  } else {
+    sections.push(...nonEditableDomSections(target, t))
+  }
+
+  return sections
+}
+
+function nonEditableDomSections(target: ContextMenuDomTarget, t: Translations): ReactNode[][] {
+  const sections: ReactNode[][] = []
+  const selectable = target.selectableContainer
+
+  if (target.selectionText) {
     sections.push([
       <Item
         icon="copy"
         key="selection-copy"
         label={t.common.copy}
         onSelect={() => void writeClipboardText(target.selectionText)}
+      />
+    ])
+  }
+
+  if (selectable) {
+    sections.push([
+      <Item
+        key="selectable-select-all"
+        label={t.contextMenu.edit.selectAll}
+        onSelect={() => {
+          closeContextMenu()
+          requestAnimationFrame(() => selectNodeContentsInRenderer(selectable))
+        }}
+        shortcut={EDIT_SHORTCUTS.selectAll}
       />
     ])
   }
@@ -743,31 +775,21 @@ export function AppContextMenu() {
       }
 
       const target = resolveDomTarget(element)
-      const selection = window.getSelection()
-
-      const selected = Boolean(
-        target.selectionText &&
-        element &&
-        selection &&
-        Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index)).some(range =>
-          range.intersectsNode(element)
-        )
-      )
-
-      const owned = Boolean(target.linkUrl || target.onImage || target.editable || selected)
+      const selected = selectionIntersectsTarget(element, target.selectionText)
+      const skipOwned = Boolean(target.linkUrl || target.onImage || target.editable || selected)
 
       if (leaveEditableToBrowser(event, target)) {
         return
       }
 
       // A selection elsewhere in the same pane must not take its bare menu.
-      if (!owned && trigger) {
+      if (!skipOwned && !target.selectableContainer && trigger) {
         return
       }
 
       // The reaction bubble owns bare right-clicks; a link inside it still
       // opens the link menu.
-      if (!owned && element?.closest(`[${CONTEXT_MENU_SKIP_ATTR}]`)) {
+      if (!skipOwned && element?.closest(`[${CONTEXT_MENU_SKIP_ATTR}]`)) {
         return
       }
 
@@ -775,9 +797,15 @@ export function AppContextMenu() {
       openDomContextMenu(event.clientX, event.clientY, target)
     }
 
-    window.addEventListener('contextmenu', onContextMenu, true)
+    const onKeyDown = (event: KeyboardEvent) => handleScopedSelectAllKeyDown(event, terminalMenuHandleFor)
 
-    return () => window.removeEventListener('contextmenu', onContextMenu, true)
+    window.addEventListener('contextmenu', onContextMenu, true)
+    window.addEventListener('keydown', onKeyDown)
+
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu, true)
+      window.removeEventListener('keydown', onKeyDown)
+    }
   }, [])
 
   // Spell-check facts arrive from main after the menu opens (Chromium reports

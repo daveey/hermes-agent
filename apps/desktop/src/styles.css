@@ -1474,7 +1474,9 @@ html[data-hermes-desktop-host='browser'] [data-slot='aui_assistant-message-conte
 }
 
 button,
-[role='button'] {
+[role='button'],
+[data-selectable-text='true'] :where(button, [role='button'], kbd):where(:not([data-selectable-text='true'], [style*='user-select: text'], [style*='user-select:text'])),
+[data-selectable-text='true'] :where(button, [role='button'], kbd):where(:not([data-selectable-text='true'], [style*='user-select: text'], [style*='user-select:text'])) * {
   -webkit-user-select: none;
   user-select: none;
 }
@@ -1483,7 +1485,8 @@ button,
    drag-to-select and leave ⌘C with nothing to grab. Message text stays
    selectable; chrome controls outside the bubble keep user-select: none. */
 [data-slot='aui_user-message-root'] button,
-[data-slot='aui_user-message-root'] [role='button'] {
+[data-slot='aui_user-message-root'] [role='button'],
+[data-slot='aui_user-message-root'] :where(button, [role='button']) * {
   -webkit-user-select: text;
   user-select: text;
 }

@@ -652,6 +652,138 @@ describe('AppContextMenu', () => {
     expect(await screen.findByText('Settings')).toBeTruthy()
   })
 
+  it('offers scoped Select all on right-click and Mod+A inside a [data-selectable-text="true"] surface without touching inputs', async () => {
+    const contextMenuEdit = vi.fn().mockResolvedValue(undefined)
+
+    installBridge({ contextMenuEdit: contextMenuEdit as unknown as Window['hermesDesktop']['contextMenuEdit'] })
+    mountMenu()
+
+    const host = attach(
+      '<div data-zone-body="attn" data-slot="context-menu-trigger">' +
+        '<aside id="chrome">SIDEBAR CHROME</aside>' +
+        '<div id="route-root" tabindex="-1">' +
+          '<article id="card" data-selectable-text="true">' +
+            '<h2>Card title</h2>' +
+            '<div data-selectable-text="true"><p id="nested">Nested body text</p></div>' +
+            '<input aria-label="nuance" value="editable text" />' +
+            '<input aria-label="readonly-token" readonly value="ro-token" />' +
+          '</article>' +
+        '</div>' +
+      '</div>'
+    )
+
+    const nested = host.querySelector('#nested')!
+    const routeRoot = host.querySelector('#route-root') as HTMLElement
+    const input = host.querySelector('input[aria-label="nuance"]') as HTMLInputElement
+    const roInput = host.querySelector('input[aria-label="readonly-token"]') as HTMLInputElement
+
+    // 1. Right-click inside nested selectable block offers Select all scoped to the outer card
+    fireEvent.contextMenu(nested)
+    fireEvent.click(await screen.findByText('Select all'))
+
+    await waitFor(() => {
+      const selText = window.getSelection()?.toString() ?? ''
+
+      expect(selText).toContain('Card title')
+      expect(selText).toContain('Nested body text')
+      expect(selText).not.toContain('SIDEBAR CHROME')
+    })
+    expect(contextMenuEdit).not.toHaveBeenCalled()
+
+    // 2. Mod+A while route wrapper is focused scopes selection to the card
+    window.getSelection()?.removeAllRanges()
+    routeRoot.focus()
+    const modA = createEvent.keyDown(routeRoot, { bubbles: true, cancelable: true, ctrlKey: true, key: 'a' })
+
+    fireEvent(routeRoot, modA)
+
+    expect(modA.defaultPrevented).toBe(true)
+    expect(window.getSelection()?.toString() ?? '').toContain('Card title')
+    expect(window.getSelection()?.toString() ?? '').not.toContain('SIDEBAR CHROME')
+
+    // 3. Mod+A inside an <input> inside the card is NOT hijacked
+    window.getSelection()?.removeAllRanges()
+    input.focus()
+    const inputModA = createEvent.keyDown(input, { bubbles: true, cancelable: true, ctrlKey: true, key: 'a' })
+
+    fireEvent(input, inputModA)
+
+    expect(inputModA.defaultPrevented).toBe(false)
+
+    // 4. Mod+A inside a readOnly <input> inside the card is ALSO NOT hijacked
+    roInput.focus()
+    const roInputModA = createEvent.keyDown(roInput, { bubbles: true, cancelable: true, ctrlKey: true, key: 'a' })
+
+    fireEvent(roInput, roInputModA)
+
+    expect(roInputModA.defaultPrevented).toBe(false)
+  })
+
+  it('ignores stale selection anchors from another pane and scopes nested selectable roots', () => {
+    installBridge()
+    mountMenu()
+
+    const host = attach(
+      `<div>
+        <section data-selectable-text="true" id="pane-a"><p id="stale-p">Pane A stale text</p></section>
+        <div id="pane-b-wrapper" tabindex="-1">
+          <span>Pane B wrapper chrome</span>
+          <article data-selectable-text="true" id="pane-b-card">
+            <h3>Pane B card heading</h3>
+            <pre data-selectable-text="true">nested code block</pre>
+          </article>
+        </div>
+        <button id="outside-btn" type="button">Outside chrome button</button>
+      </div>`
+    )
+
+    // Leave a live selection anchored in Pane A, then move focus to Pane B's focusable wrapper.
+    const staleRange = document.createRange()
+
+    staleRange.selectNodeContents(host.querySelector('#stale-p')!)
+    window.getSelection()?.removeAllRanges()
+    window.getSelection()?.addRange(staleRange)
+
+    const paneBWrapper = host.querySelector('#pane-b-wrapper') as HTMLElement
+
+    paneBWrapper.focus()
+    const paneBModA = createEvent.keyDown(paneBWrapper, { bubbles: true, cancelable: true, metaKey: true, key: 'a' })
+
+    fireEvent(paneBWrapper, paneBModA)
+
+    // Must select Pane B's single outermost card (not Pane A's stale anchor and not Pane B wrapper chrome).
+    expect(paneBModA.defaultPrevented).toBe(true)
+    const selectedText = window.getSelection()?.toString() ?? ''
+
+    expect(selectedText).toContain('Pane B card heading')
+    expect(selectedText).toContain('nested code block')
+    expect(selectedText).not.toContain('Pane A stale text')
+    expect(selectedText).not.toContain('Pane B wrapper chrome')
+
+    // Moving focus to an unrelated chrome button outside any selectable container ignores the selection anchor too.
+    const outsideBtn = host.querySelector('#outside-btn') as HTMLElement
+
+    outsideBtn.focus()
+    const outsideModA = createEvent.keyDown(outsideBtn, { bubbles: true, cancelable: true, metaKey: true, key: 'a' })
+
+    fireEvent(outsideBtn, outsideModA)
+    expect(outsideModA.defaultPrevented).toBe(false)
+  })
+
+  it('keeps button exclusion low-specificity (:where) and respects inline user-select: text in styles.css', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles.css'), 'utf8')
+
+    expect(css).toContain(
+      "[data-selectable-text='true'] :where(button, [role='button'], kbd):where(:not([data-selectable-text='true'], [style*='user-select: text'], [style*='user-select:text']))"
+    )
+    expect(css).toContain(
+      "[data-selectable-text='true'] :where(button, [role='button'], kbd):where(:not([data-selectable-text='true'], [style*='user-select: text'], [style*='user-select:text'])) *"
+    )
+    expect(css).toContain("[data-slot='aui_user-message-root'] :where(button, [role='button']) *")
+  })
+
   it('skips plain right-clicks inside a skip-marked surface, but not links in it', async () => {
     installBridge()
     mountMenu()
