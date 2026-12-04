@@ -109,6 +109,12 @@ def _check_kanban_mode() -> bool:
 
 
 @no_cache_check_fn
+def _check_continue_mode() -> bool:
+    """``kanban_continue`` requires the Aurora control plane; hide it on local SQLite boards."""
+    return _check_kanban_mode() and kanban_aurora_tools.aurora_tools_enabled()
+
+
+@no_cache_check_fn
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
     return _visible(to_env_worker=False)
@@ -155,7 +161,6 @@ _UNDECLARED_ARGS: dict[str, frozenset[str]] = {
     # ``title`` is the pre-schema alias of ``filename`` that ``_handle_attach_url`` still honours.
     "kanban_attach_url": frozenset({"title"}),
     # Aurora control-plane fields honoured when routing through hermes_cli.kanban_aurora_tools.
-    "kanban_continue": frozenset({"summary"}),
     "kanban_list": frozenset({"session_id", "include_terminal", "all", "lane"}),
 }
 
@@ -1341,7 +1346,6 @@ def _handle_link(args: dict, **kw) -> str:
 @_kanban_handler("kanban_continue")
 def _handle_continue(args: dict, **kw) -> str:
     """Checkpoint and re-queue the current task (requires Aurora control plane)."""
-    _worker_guard("kanban_continue", args)
     return tool_error(
         "kanban_continue requires the Aurora control plane (HERMES_CONTROL_PLANE_URL / "
         "HERMES_AURORA_CP_URL); use kanban_wait or kanban_complete on a local SQLite board.")
@@ -1382,7 +1386,12 @@ _TOOLS = (
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
 for _name, _sch, _handler, _emoji in _TOOLS:
-    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    if _name in _ORCHESTRATOR_TOOLS:
+        _gate = _check_kanban_orchestrator_mode
+    elif _name == "kanban_continue":
+        _gate = _check_continue_mode
+    else:
+        _gate = _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler

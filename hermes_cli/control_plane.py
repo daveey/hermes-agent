@@ -24,6 +24,10 @@ import urllib.request
 from typing import Any, Iterator, Mapping, Optional
 
 from hermes_cli import aurora_env
+from hermes_cli.aurora_pytest_guard import (
+    is_live_control_plane_url as _is_live_control_plane_url,
+    pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
+)
 
 URL_ENV = "HERMES_CONTROL_PLANE_URL"
 URL_ENVS = aurora_env.URL_ENV_KEYS
@@ -32,6 +36,7 @@ TOKEN_ENVS = aurora_env.TOKEN_ENV_KEYS
 CARD_ACTIONS = frozenset({"release", "archive", "unblock", "complete", "block", "reclaim"})
 OPERATOR_ACTIONS = ("release", "archive")  # always offered, whatever the card's status
 _COMPLETION_OUTCOME_VALUES = ("passed", "failed", "partial", "unverified")
+_NOT_MODIFIED = object()
 
 
 def build_lease_complete_body(
@@ -83,6 +88,10 @@ class ControlPlaneError(RuntimeError):
         self.status = status
         self.detail = detail
 
+    @property
+    def status_code(self) -> Optional[int]:
+        return self.status
+
 
 def _unwrap_card(out: Any) -> Any:
     """Aurora wraps a card as ``{"card": {...}, "runs": ..., "comments": ...}``; accept bare and ``task`` too."""
@@ -105,20 +114,24 @@ def _section(config: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
 
 
 def configured_url(config: Optional[Mapping[str, Any]] = None,
-                   env: Optional[Mapping[str, str]] = None) -> str:
+                   env: Optional[Mapping[str, str]] = None,
+                   *,
+                   read_file: bool = False) -> str:
     """The Aurora base URL, or ``""`` when the control plane is not configured (env beats config)."""
     src = os.environ if env is None else env
-    url = aurora_env.resolve_cp_url(src, keys=URL_ENVS, read_file=False)
+    url = aurora_env.resolve_cp_url(env if read_file else src, keys=URL_ENVS, read_file=read_file)
     if not url:
         url = str(_section(config).get("url") or "").strip().rstrip("/")
     return url
 
 
 def configured_token(config: Optional[Mapping[str, Any]] = None,
-                     env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+                     env: Optional[Mapping[str, str]] = None,
+                     *,
+                     read_file: bool = False) -> Optional[str]:
     """Bearer token from control-plane token envs or the env var named by ``control_plane.token_env``."""
     src = os.environ if env is None else env
-    token = aurora_env.resolve_cp_token(src, keys=TOKEN_ENVS, read_file=False)
+    token = aurora_env.resolve_cp_token(env if read_file else src, keys=TOKEN_ENVS, read_file=read_file)
     if not token:
         name = str(_section(config).get("token_env") or "").strip()
         token = str(src.get(name) or "").strip() if name else ""
@@ -129,7 +142,334 @@ def _q(value: str) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
-class ControlPlaneClient:
+def _decode_json_error_detail(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def _get_test_client_override() -> Any:
+    try:
+        from hermes_cli import aurora_sessions as _aurora_sessions
+        return getattr(_aurora_sessions, "_TEST_CLIENT_OVERRIDE", None)
+    except ImportError:
+        return None
+
+
+class _BaseAuroraClient:
+    """Shared HTTP transport, pytest isolation guard, error mapping, and card/lease operations."""
+
+    base_url: str = ""
+
+    def _auth_token(self) -> Optional[str]:
+        return None
+
+    def _request_timeout(self) -> float:
+        return 15.0
+
+    def _make_error(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        detail: Any = None,
+    ) -> ControlPlaneError:
+        return ControlPlaneError(message, status=status, detail=detail)
+
+    def _invalidate_cache(self, card_id: Optional[str] = None) -> None:
+        pass
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+    ) -> Any:
+        raise NotImplementedError
+
+    def _open(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+        accept: str = "application/json",
+        timeout: Optional[float] = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
+        omit_empty_query: bool = True,
+        pass_304: bool = False,
+    ):
+        if _pytest_live_aurora_blocked() and _is_live_control_plane_url(self.base_url):
+            raise self._make_error(
+                f"Refusing live Aurora Control Plane call ({method} {self.base_url}{path}) inside pytest. "
+                "Mock the client, bind a test server on an ephemeral port, or set HERMES_AURORA_ALLOW_IN_PYTEST=1."
+            )
+        url = self.base_url + path
+        if query:
+            params = {
+                k: (str(v).lower() if isinstance(v, bool) else v)
+                for k, v in query.items()
+                if (v not in (None, "") if omit_empty_query else v is not None)
+            }
+            if params:
+                url += "?" + urllib.parse.urlencode(params)
+        method_up = method.upper()
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method=method_up)
+        req.add_header("Accept", accept)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        token = self._auth_token()
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        for name, value in (extra_headers or {}).items():
+            req.add_header(name, value)
+        try:
+            return urllib.request.urlopen(req, timeout=timeout or self._request_timeout())
+        except urllib.error.HTTPError as exc:
+            if pass_304 and exc.code == 304:
+                return None
+            raw = exc.read().decode("utf-8", "replace") if exc.fp else str(exc.reason)
+            raise self._make_error(
+                f"HTTP {exc.code} {method} {path}: {raw[:300]}",
+                status=exc.code,
+                detail=_decode_json_error_detail(raw),
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise self._make_error(f"{method} {path} failed: {exc}") from exc
+
+    def _raw_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+        extra_headers: Optional[Mapping[str, str]] = None,
+        omit_empty_query: bool = True,
+        pass_304: bool = False,
+        on_response_headers: Any = None,
+    ) -> Any:
+        test_client = None if pass_304 else _get_test_client_override()
+        if test_client is not None:
+            params = {
+                k: (str(v).lower() if isinstance(v, bool) else v)
+                for k, v in (query or {}).items()
+                if (v not in (None, "") if omit_empty_query else v is not None)
+            }
+            try:
+                resp = test_client.request(method, path, params=params or None, json=body, headers=extra_headers or None)
+            except Exception as exc:
+                raise self._make_error(f"{method} {path} failed: {exc}") from exc
+            raw = resp.text
+            if resp.status_code >= 400:
+                raise self._make_error(
+                    f"HTTP {resp.status_code} {method} {path}: {raw[:300]}",
+                    status=resp.status_code,
+                    detail=_decode_json_error_detail(raw),
+                )
+            if not raw.strip():
+                return {}
+            try:
+                return json.loads(raw)
+            except ValueError as exc:
+                raise self._make_error(f"{method} {path}: non-JSON response") from exc
+        resp = self._open(
+            method,
+            path,
+            query=query,
+            body=body,
+            extra_headers=extra_headers,
+            omit_empty_query=omit_empty_query,
+            pass_304=pass_304,
+        )
+        if resp is None:
+            return _NOT_MODIFIED
+        with resp:
+            raw = resp.read().decode("utf-8")
+            resp_headers = getattr(resp, "headers", None)
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise self._make_error(f"{method} {path}: non-JSON response") from exc
+        if on_response_headers is not None:
+            on_response_headers(resp_headers, parsed)
+        return parsed
+
+    def get_card_detail(self, card_id: str) -> dict[str, Any]:
+        """Full Aurora card envelope (``card``, ``runs``, ``comments``, ``events``, ``dependencies``)."""
+        out = self._call("GET", f"/v1/cards/{_q(card_id)}")
+        return out if isinstance(out, dict) else {"card": out}
+
+    def create_card_envelope(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        out = self._call("POST", "/v1/cards", body=dict(payload))
+        self._invalidate_cache()
+        if isinstance(out, dict) and isinstance(out.get("card"), dict):
+            return out
+        return {"created": True, "card": out if isinstance(out, dict) else {}}
+
+    def update_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._call("PATCH", f"/v1/cards/{_q(card_id)}", body=dict(payload))
+        self._invalidate_cache(card_id)
+        return res
+
+    def patch_card(self, card_id: str, fields: Mapping[str, Any], *,
+                   actor: Optional[str] = None) -> dict[str, Any]:
+        body = dict(fields)
+        if actor and "actor" not in body:
+            body["actor"] = actor
+        return self.update_card(card_id, body)
+
+    def add_comment(
+        self,
+        card_id: str,
+        body: str,
+        *,
+        author: str = "user",
+        idempotency_key: Optional[str] = None,
+        expected_version: Optional[int] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"author": author, "body": body}
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        if expected_version is not None:
+            payload["expected_version"] = expected_version
+        res = self._call("POST", f"/v1/cards/{_q(card_id)}/comments", body=payload)
+        self._invalidate_cache(card_id)
+        return res
+
+    def comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
+        return self.add_comment(card_id, body, author=author)
+
+    def add_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
+        """Record that ``waiting_card_id`` depends on ``prerequisite_card_id`` completing first."""
+        res = self._call(
+            "POST",
+            f"/v1/cards/{_q(waiting_card_id)}/dependencies",
+            body={"child_id": prerequisite_card_id},
+        )
+        self._invalidate_cache(waiting_card_id)
+        self._invalidate_cache(prerequisite_card_id)
+        return res
+
+    def remove_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
+        res = self._call(
+            "DELETE",
+            f"/v1/cards/{_q(waiting_card_id)}/dependencies/{_q(prerequisite_card_id)}",
+        )
+        self._invalidate_cache(waiting_card_id)
+        self._invalidate_cache(prerequisite_card_id)
+        return res
+
+    def list_attachments(self, card_id: str) -> list[dict[str, Any]]:
+        out = self._call("GET", f"/v1/cards/{_q(card_id)}/attachments")
+        if isinstance(out, dict):
+            items = out.get("attachments", out.get("data"))
+        else:
+            items = out
+        return list(items or [])
+
+    def upload_attachment(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._call("POST", f"/v1/cards/{_q(card_id)}/attachments", body=dict(payload))
+        self._invalidate_cache(card_id)
+        return res
+
+    def create_hold(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._call("POST", f"/v1/cards/{_q(card_id)}/holds", body=dict(payload))
+        self._invalidate_cache(card_id)
+        return res if isinstance(res, dict) else {"card": res}
+
+    def create_wait(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._call("POST", f"/v1/cards/{_q(card_id)}/waits", body=dict(payload))
+        self._invalidate_cache(card_id)
+        return res if isinstance(res, dict) else {"card": res}
+
+    def _lease_post(self, run_id: str, verb: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        res = self._call(
+            "POST",
+            f"/v1/leases/{_q(run_id)}/{verb}",
+            body={k: v for k, v in body.items() if v is not None},
+        )
+        if verb != "heartbeat":
+            self._invalidate_cache()
+        return res
+
+    def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: Optional[str] = None,
+                        lease_ttl_seconds: Optional[int] = None,
+                        session_id: Optional[str] = None, phase: Optional[str] = None,
+                        phase_detail: Optional[str] = None) -> dict[str, Any]:
+        return self._lease_post(
+            run_id,
+            "heartbeat",
+            {
+                "lease_token": lease_token,
+                "worker_id": worker_id,
+                "lease_ttl_seconds": lease_ttl_seconds,
+                "session_id": session_id,
+                "phase": phase,
+                "phase_detail": phase_detail if phase is not None else None,
+            },
+        )
+
+    def lease_complete(self, run_id: str, lease_token: str, *, summary: Optional[str] = None,
+                       result: Optional[str] = None, next_status: str = "done",
+                       metadata: Optional[dict[str, Any]] = None,
+                       session_id: Optional[str] = None,
+                       completion: Optional[dict[str, Any]] = None,
+                       exit_envelope: Optional[dict[str, Any]] = None,
+                       completion_outcome: Optional[str] = None) -> dict[str, Any]:
+        body = build_lease_complete_body(
+            lease_token,
+            summary=summary,
+            result=result,
+            next_status=next_status,
+            metadata=metadata,
+            session_id=session_id,
+            completion=completion,
+            exit_envelope=exit_envelope,
+            completion_outcome=completion_outcome,
+        )
+        return self._lease_post(run_id, "complete", body)
+
+    def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human",
+                    question: str = "Blocked", choices: Optional[list[dict[str, Any]]] = None,
+                    human_request: Optional[dict[str, Any]] = None,
+                    session_id: Optional[str] = None,
+                    clear_authority: Optional[str] = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "lease_token": lease_token,
+            "block_kind": block_kind,
+            "question": question,
+            "choices": list(choices or []),
+            "human_request": human_request,
+            "session_id": session_id or None,
+        }
+        if clear_authority:
+            body["clear_authority"] = clear_authority
+        return self._lease_post(run_id, "block", body)
+
+    def lease_release(
+        self,
+        run_id: str,
+        lease_token: str,
+        *,
+        reason: Optional[str] = None,
+        outcome: str = "released",
+    ) -> dict[str, Any]:
+        return self._lease_post(
+            run_id,
+            "release",
+            {"lease_token": lease_token, "reason": reason, "outcome": outcome},
+        )
+
+
+class ControlPlaneClient(_BaseAuroraClient):
     def __init__(self, base_url: Optional[str] = None, *, token: Optional[str] = None,
                  timeout: float = 15.0) -> None:
         self.base_url = (base_url or configured_url()).rstrip("/")
@@ -138,71 +478,48 @@ class ControlPlaneClient:
         self.token = token if token is not None else configured_token()
         self.timeout = timeout
 
-    # -- transport ---------------------------------------------------------------------------
-    def _open(self, method: str, path: str, *, query: Optional[Mapping[str, Any]] = None,
-              body: Any = None, accept: str = "application/json", timeout: Optional[float] = None,
-              extra_headers: Optional[Mapping[str, str]] = None):
-        url = self.base_url + path
-        params = {k: v for k, v in (query or {}).items() if v not in (None, "")}
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        data = None if body is None else json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Accept", accept)
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        for name, value in (extra_headers or {}).items():
-            req.add_header(name, value)
-        try:
-            return urllib.request.urlopen(req, timeout=timeout or self.timeout)
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", "replace")
-            try:
-                detail: Any = json.loads(raw)
-            except ValueError:
-                detail = raw
-            raise ControlPlaneError(f"HTTP {exc.code} {method} {path}: {raw[:300]}",
-                                    status=exc.code, detail=detail) from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise ControlPlaneError(f"{method} {path} failed: {exc}") from exc
+    def _auth_token(self) -> Optional[str]:
+        return self.token
 
+    def _request_timeout(self) -> float:
+        return self.timeout
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+    ) -> Any:
+        return self.request(method, path, query=query, body=body)
+
+    # -- transport ---------------------------------------------------------------------------
     def request(self, method: str, path: str, *, query: Optional[Mapping[str, Any]] = None,
                 body: Any = None) -> Any:
-        try:
-            from hermes_cli import aurora_sessions as _aurora_sessions
-            test_client = getattr(_aurora_sessions, "_TEST_CLIENT_OVERRIDE", None)
-        except ImportError:
-            test_client = None
-        if test_client is not None:
-            params = {k: v for k, v in (query or {}).items() if v not in (None, "")}
-            try:
-                resp = test_client.request(method, path, params=params or None, json=body)
-            except Exception as exc:
-                raise ControlPlaneError(f"{method} {path} failed: {exc}") from exc
-            raw = resp.text
-            if resp.status_code >= 400:
-                try:
-                    detail: Any = json.loads(raw)
-                except ValueError:
-                    detail = raw
-                raise ControlPlaneError(f"HTTP {resp.status_code} {method} {path}: {raw[:300]}",
-                                        status=resp.status_code, detail=detail)
-            if not raw.strip():
-                return {}
-            try:
-                return json.loads(raw)
-            except ValueError as exc:
-                raise ControlPlaneError(f"{method} {path}: non-JSON response") from exc
-        with self._open(method, path, query=query, body=body) as resp:
-            raw = resp.read().decode("utf-8")
-        if not raw.strip():
-            return {}
-        try:
-            return json.loads(raw)
-        except ValueError as exc:
-            raise ControlPlaneError(f"{method} {path}: non-JSON response") from exc
+        return self._raw_request(method, path, query=query, body=body, omit_empty_query=True)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Mapping[str, Any]] = None,
+        body: Any = None,
+        publisher_token: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if publisher_token:
+            out = self._raw_request(
+                method,
+                path,
+                query=query,
+                body=body,
+                extra_headers={"X-Hermes-Publisher-Token": publisher_token},
+                omit_empty_query=True,
+            )
+        else:
+            out = self.request(method, path, query=query, body=body)
+        return out if isinstance(out, dict) else {"data": out}
 
     def get_blob(self, blob_id: str, *, max_bytes: Optional[int] = None) -> tuple[bytes, str]:
         """Fetch raw bytes and Content-Type for a blob stored at ``/v1/blobs/{blob_id}``.
@@ -212,11 +529,7 @@ class ControlPlaneClient:
         """
         path = f"/v1/blobs/{_q(blob_id)}"
         read_limit = (max_bytes + 1) if max_bytes is not None and max_bytes >= 0 else None
-        try:
-            from hermes_cli import aurora_sessions as _aurora_sessions
-            test_client = getattr(_aurora_sessions, "_TEST_CLIENT_OVERRIDE", None)
-        except ImportError:
-            test_client = None
+        test_client = _get_test_client_override()
         if test_client is not None:
             try:
                 resp = test_client.request("GET", path)
@@ -224,14 +537,10 @@ class ControlPlaneClient:
                 raise ControlPlaneError(f"GET {path} failed: {exc}") from exc
             if resp.status_code >= 400:
                 raw = resp.text
-                try:
-                    detail: Any = json.loads(raw)
-                except ValueError:
-                    detail = raw
                 raise ControlPlaneError(
                     f"HTTP {resp.status_code} GET {path}: {raw[:300]}",
                     status=resp.status_code,
-                    detail=detail,
+                    detail=_decode_json_error_detail(raw),
                 )
             ct = str(resp.headers.get("content-type") or "application/octet-stream")
             raw_content = bytes(resp.content)
@@ -258,39 +567,8 @@ class ControlPlaneClient:
     def get_card(self, card_id: str) -> dict[str, Any]:
         return _unwrap_card(self.request("GET", f"/v1/cards/{_q(card_id)}"))
 
-    def get_card_detail(self, card_id: str) -> dict[str, Any]:
-        """Full Aurora card envelope (``card``, ``runs``, ``comments``, ``events``, ``dependencies``)."""
-        out = self.request("GET", f"/v1/cards/{_q(card_id)}")
-        return out if isinstance(out, dict) else {"card": out}
-
     def create_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return _unwrap_card(self.request("POST", "/v1/cards", body=dict(payload)))
-
-    def patch_card(self, card_id: str, fields: Mapping[str, Any], *,
-                   actor: Optional[str] = None) -> dict[str, Any]:
-        body = dict(fields)
-        if actor and "actor" not in body:
-            body["actor"] = actor
-        return self.request("PATCH", f"/v1/cards/{_q(card_id)}", body=body)
-
-    def comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
-        return self.request("POST", f"/v1/cards/{_q(card_id)}/comments", body={"body": body, "author": author})
-
-    def add_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
-        """Record that ``waiting_card_id`` depends on ``prerequisite_card_id`` completing first."""
-        return self.request("POST", f"/v1/cards/{_q(waiting_card_id)}/dependencies",
-                            body={"child_id": prerequisite_card_id})
-
-    def remove_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
-        return self.request("DELETE", f"/v1/cards/{_q(waiting_card_id)}/dependencies/{_q(prerequisite_card_id)}")
-
-    def list_attachments(self, card_id: str) -> list[dict[str, Any]]:
-        out = self.request("GET", f"/v1/cards/{_q(card_id)}/attachments")
-        items = out.get("attachments", out) if isinstance(out, dict) else out
-        return list(items or [])
-
-    def upload_attachment(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", f"/v1/cards/{_q(card_id)}/attachments", body=dict(payload))
 
     def card_action(self, card_id: str, action: str, *, actor: str = "user",
                     note: Optional[str] = None, **extra: Any) -> dict[str, Any]:
@@ -300,55 +578,6 @@ class ControlPlaneClient:
         if note:
             body["note"] = note
         return self.request("POST", f"/v1/cards/{_q(card_id)}/{action}", body=body)
-
-    # -- worker leases -----------------------------------------------------------------------
-    def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: Optional[str] = None,
-                        lease_ttl_seconds: Optional[int] = None,
-                        session_id: Optional[str] = None, phase: Optional[str] = None,
-                        phase_detail: Optional[str] = None) -> dict[str, Any]:
-        body = {k: v for k, v in {
-            "lease_token": lease_token, "worker_id": worker_id,
-            "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id,
-            "phase": phase, "phase_detail": phase_detail if phase is not None else None,
-        }.items() if v is not None}
-        return self.request("POST", f"/v1/leases/{_q(run_id)}/heartbeat", body=body)
-
-    def lease_complete(self, run_id: str, lease_token: str, *, summary: Optional[str] = None,
-                       result: Optional[str] = None, next_status: str = "done",
-                       metadata: Optional[dict[str, Any]] = None,
-                       session_id: Optional[str] = None,
-                       completion: Optional[dict[str, Any]] = None,
-                       exit_envelope: Optional[dict[str, Any]] = None,
-                       completion_outcome: Optional[str] = None) -> dict[str, Any]:
-        body = build_lease_complete_body(
-            lease_token,
-            summary=summary,
-            result=result,
-            next_status=next_status,
-            metadata=metadata,
-            session_id=session_id,
-            completion=completion,
-            exit_envelope=exit_envelope,
-            completion_outcome=completion_outcome,
-        )
-        return self.request("POST", f"/v1/leases/{_q(run_id)}/complete", body=body)
-
-    def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human",
-                    question: str = "Blocked", choices: Optional[list[dict[str, Any]]] = None,
-                    human_request: Optional[dict[str, Any]] = None,
-                    session_id: Optional[str] = None,
-                    clear_authority: Optional[str] = None) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "lease_token": lease_token, "block_kind": block_kind,
-            "question": question, "choices": list(choices or []),
-        }
-        if human_request is not None:
-            body["human_request"] = human_request
-        if session_id:
-            body["session_id"] = session_id
-        if clear_authority:
-            body["clear_authority"] = clear_authority
-        return self.request("POST", f"/v1/leases/{_q(run_id)}/block", body=body)
 
     # -- drawer state ------------------------------------------------------------------------
     def state(self, *, session: Optional[str] = None) -> dict[str, Any]:

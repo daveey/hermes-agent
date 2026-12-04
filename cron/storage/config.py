@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import dotenv_values
+from hermes_cli import aurora_env
 
 
 @dataclass(frozen=True)
@@ -17,11 +17,6 @@ class PrimaryConfig:
     url: str
     token: str
     scope: str
-
-
-def _read_env(path: Path) -> dict[str, str]:
-    return {key: value for key, value in dotenv_values(path, encoding="utf-8-sig").items()
-            if value is not None}
 
 
 def primary_config(home: Path) -> PrimaryConfig | None:
@@ -37,19 +32,18 @@ def primary_config(home: Path) -> PrimaryConfig | None:
 
     root = get_default_hermes_root().expanduser().resolve()
     # Only direct named profiles inherit CP credentials, never arbitrary descendant homes.
-    root_file = _read_env(root / "aurora-cp.env") if home.parent == root / "profiles" else {}
-    aurora_file = _read_env(home / "aurora-cp.env")
-    home_file = _read_env(home / ".env")
+    root_file = aurora_env.read_dotenv_file(root / "aurora-cp.env", allow_empty=True) if home.parent == root / "profiles" else {}
+    aurora_file = aurora_env.read_dotenv_file(home / "aurora-cp.env", allow_empty=True)
+    home_file = aurora_env.read_dotenv_file(home / ".env", allow_empty=True)
     values = root_file | aurora_file | home_file | dict(os.environ)
-    if values.get("HERMES_AURORA_PRIMARY", "").strip().lower() not in {"1", "true", "yes", "on"}:
+    if values.get("HERMES_AURORA_PRIMARY", "").strip().lower() not in aurora_env.TRUTHY:
         return None
-    token_keys = ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
     # Resolve aliases within each source before considering a lower-precedence source.
-    token = next((source[k].strip() for source in (os.environ, home_file, aurora_file, root_file)
-                  for k in token_keys if source.get(k, "").strip()), "")
+    sources = (os.environ, home_file, aurora_file, root_file)
+    token = aurora_env.resolve_cp_token(sources=sources, keys=aurora_env.PRIMARY_TOKEN_ENV_KEYS) or ""
     identity = socket.gethostname() + "\0" + str(home)
     scope = "home-" + hashlib.sha256(identity.encode()).hexdigest()
-    url = values.get("HERMES_AURORA_CP_URL", "").strip() or "http://127.0.0.1:8780"
+    url = values.get("HERMES_AURORA_CP_URL", "").strip() or aurora_env.DEFAULT_CP_URL
     return PrimaryConfig(url.rstrip("/"), token, scope)
 
 

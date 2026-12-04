@@ -15,30 +15,32 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-from datetime import UTC, datetime
-import hashlib
 import itertools
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import threading
 import time
 from typing import Any, Mapping
-import urllib.error
 import urllib.parse
-import urllib.request
 
 _log = logging.getLogger(__name__)
 
 from hermes_cli import aurora_env
-from hermes_cli.aurora_pytest_guard import (
-    env_files_allowed_under_pytest as _env_files_allowed_under_pytest,
-    is_live_control_plane_url as _is_live_control_plane_url,
-    pytest_live_aurora_blocked as _pytest_live_aurora_blocked,
+from hermes_cli import aurora_pytest_guard as _pytest_guard
+from hermes_cli.aurora_kanban_common import (
+    TERMINAL_STATUSES,
+    extract_choices_from_hr as _extract_choices_from_hr,
+    parse_human_request_arg as _parse_human_request_arg,
+    parse_iso_epoch_ms as _parse_iso_epoch_ms,
+    parse_iso_epoch_s as _parse_iso_epoch_s,
 )
-from hermes_cli.control_plane import ControlPlaneError, build_lease_complete_body
+from hermes_cli.control_plane import (
+    _NOT_MODIFIED,
+    _BaseAuroraClient,
+    ControlPlaneError,
+)
 from hermes_cli.aurora_read_cache import (
     BoundedTTLCache,
     SingleFlightTTLCache,
@@ -177,7 +179,6 @@ VALID_CARD_ACTIONS: frozenset[str] = frozenset({
     "archive",
     "cancel",
 })
-TERMINAL_STATUSES: frozenset[str] = frozenset({"done", "archived", "cancelled"})
 UNSEEN_MS = 10 * 60 * 1000
 METRICS_STALE_MS = 2 * 60 * 1000
 _CARD_SUMMARY_PREVIEW_CHARS = 200
@@ -200,21 +201,17 @@ _OPEN_CARDS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _OPEN_CARDS_CACHE_TTL_S = 3.0
 
 
-class AuroraKanbanError(RuntimeError):
+class AuroraKanbanError(ControlPlaneError):
     """Raised when a control-plane HTTP call fails or returns an invalid payload."""
 
     def __init__(self, status: int | None, message: str, *, detail: Any = None) -> None:
-        super().__init__(message)
-        self.status = status
-        self.detail = detail
-
-    @property
-    def status_code(self) -> int | None:
-        return self.status
+        super().__init__(message, status=status, detail=detail)
 
 
 _ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE
 _load_aurora_env_file = aurora_env.load_aurora_env_file
+_pytest_live_aurora_blocked = _pytest_guard.pytest_live_aurora_blocked
+_is_live_control_plane_url = _pytest_guard.is_live_control_plane_url
 
 
 def _env_lookup(keys: tuple[str, ...], env: Mapping[str, str] | None = None) -> str:
@@ -271,7 +268,7 @@ def control_plane_token(env: Mapping[str, str] | None = None) -> str | None:
     return tok or None
 
 
-class AuroraKanbanClient:
+class AuroraKanbanClient(_BaseAuroraClient):
     """Thread-safe HTTP client for ``hermes-control-plane`` ``/v1/*`` Kanban & Workers endpoints."""
 
     def __init__(
@@ -286,6 +283,44 @@ class AuroraKanbanClient:
         self.api_token = api_token if api_token is not None else control_plane_token(env)
         self.timeout_s = float(timeout_s)
 
+    def _auth_token(self) -> str | None:
+        return self.api_token
+
+    def _request_timeout(self) -> float:
+        return self.timeout_s
+
+    def _make_error(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        detail: Any = None,
+    ) -> AuroraKanbanError:
+        return AuroraKanbanError(status, message, detail=detail)
+
+    def _invalidate_cache(self, card_id: str | None = None) -> None:
+        invalidate_kanban_cache(card_id)
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        body: Any = None,
+    ) -> dict[str, Any]:
+        return self._request(method, path, query=query, body=body)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        body: Any = None,
+    ) -> dict[str, Any]:
+        return self._request(method, path, query=query, body=body)
+
     def _request(
         self,
         method: str,
@@ -295,72 +330,60 @@ class AuroraKanbanClient:
         body: Mapping[str, Any] | None = None,
         publisher_token: str | None = None,
     ) -> dict[str, Any]:
-        if _pytest_live_aurora_blocked() and _is_live_control_plane_url(self.base_url):
-            raise AuroraKanbanError(
-                None,
-                f"Refusing live Aurora Control Plane call ({method} {self.base_url}{path}) inside pytest. "
-                "Mock the client, bind a test server on an ephemeral port, or set HERMES_AURORA_ALLOW_IN_PYTEST=1.",
-            )
-        url = f"{self.base_url}{path}"
-        if query:
-            params = {
-                k: str(v).lower() if isinstance(v, bool) else str(v)
-                for k, v in query.items()
-                if v is not None
-            }
-            if params:
-                url = f"{url}?{urllib.parse.urlencode(params)}"
+        import hashlib
+
         method_up = method.upper()
-        data = None if body is None else json.dumps(body).encode("utf-8")
-        headers = {"Accept": "application/json"}
+        extra_headers: dict[str, str] = {}
         if publisher_token:
-            headers["X-Hermes-Publisher-Token"] = publisher_token
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        if self.api_token:
-            headers["Authorization"] = f"Bearer {self.api_token}"
+            extra_headers["X-Hermes-Publisher-Token"] = publisher_token
         use_etag = method_up == "GET" and _is_etag_path(path)
         etag_key: tuple[str, str] | None = None
         cached_payload: dict[str, Any] | None = None
         if use_etag:
+            full_url = f"{self.base_url}{path}"
+            if query:
+                params = {
+                    k: str(v).lower() if isinstance(v, bool) else str(v)
+                    for k, v in query.items()
+                    if v is not None
+                }
+                if params:
+                    full_url = f"{full_url}?{urllib.parse.urlencode(params)}"
             tok_hash = hashlib.sha256((self.api_token or "").encode("utf-8")).hexdigest()[:16]
-            etag_key = (url, tok_hash)
+            etag_key = (full_url, tok_hash)
             with _ETAG_LOCK:
                 entry = _ETAG_CACHE.get(etag_key)
                 if entry is not None:
                     _ETAG_CACHE.move_to_end(etag_key)
-                    headers["If-None-Match"] = entry[0]
+                    extra_headers["If-None-Match"] = entry[0]
                     cached_payload = entry[1]
-        req = urllib.request.Request(url, data=data, method=method_up, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                raw = resp.read()
-                if not raw:
-                    return {}
-                parsed = json.loads(raw.decode("utf-8"))
-                result = parsed if isinstance(parsed, dict) else {"data": parsed}
-                if use_etag and etag_key is not None:
-                    resp_headers = getattr(resp, "headers", None)
-                    etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
-                    if etag:
-                        with _ETAG_LOCK:
-                            _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(result))
-                            _ETAG_CACHE.move_to_end(etag_key)
-                            while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
-                                _ETAG_CACHE.popitem(last=False)
-                return result
-        except urllib.error.HTTPError as exc:
-            if exc.code == 304 and cached_payload is not None:
-                return copy.deepcopy(cached_payload)
-            raw_err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc.reason)
-            detail: Any = raw_err
-            try:
-                detail = json.loads(raw_err)
-            except ValueError:
-                pass
-            raise AuroraKanbanError(exc.code, f"HTTP {exc.code} {method} {path}: {raw_err}", detail=detail) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-            raise AuroraKanbanError(None, f"Request failed {method} {path}: {exc}") from exc
+
+        def _on_headers(resp_headers: Any, parsed: Any) -> None:
+            if not use_etag or etag_key is None:
+                return
+            etag = resp_headers.get("ETag") if resp_headers is not None and hasattr(resp_headers, "get") else None
+            if etag:
+                result_dict = parsed if isinstance(parsed, dict) else {"data": parsed}
+                with _ETAG_LOCK:
+                    _ETAG_CACHE[etag_key] = (str(etag), copy.deepcopy(result_dict))
+                    _ETAG_CACHE.move_to_end(etag_key)
+                    while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
+                        _ETAG_CACHE.popitem(last=False)
+
+        raw = self._raw_request(
+            method_up,
+            path,
+            query=query,
+            body=body,
+            extra_headers=extra_headers or None,
+            omit_empty_query=False,
+            pass_304=use_etag and cached_payload is not None,
+            on_response_headers=_on_headers if use_etag else None,
+        )
+        if raw is _NOT_MODIFIED:
+            assert cached_payload is not None
+            return copy.deepcopy(cached_payload)
+        return raw if isinstance(raw, dict) else {"data": raw}
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/healthz")
@@ -511,6 +534,10 @@ class AuroraKanbanClient:
             _raise_cached_404(raw.entry)
         return decode_json_bytes(raw)
 
+    def get_card_detail(self, card_id: str) -> dict[str, Any]:
+        out = self.get_card(card_id)
+        return out if isinstance(out, dict) else {"card": out}
+
     def get_wait_history(
         self,
         *,
@@ -529,33 +556,7 @@ class AuroraKanbanClient:
         )
 
     def create_card(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        res = self._request("POST", "/v1/cards", body=payload)
-        invalidate_kanban_cache()
-        return res
-
-    def update_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        res = self._request("PATCH", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}", body=payload)
-        invalidate_kanban_cache(card_id)
-        return res
-
-    def add_dependency(self, parent_id: str, child_id: str) -> dict[str, Any]:
-        res = self._request(
-            "POST",
-            f"/v1/cards/{urllib.parse.quote(parent_id, safe='')}/dependencies",
-            body={"child_id": child_id},
-        )
-        invalidate_kanban_cache(parent_id)
-        invalidate_kanban_cache(child_id)
-        return res
-
-    def remove_dependency(self, parent_id: str, child_id: str) -> dict[str, Any]:
-        res = self._request(
-            "DELETE",
-            f"/v1/cards/{urllib.parse.quote(parent_id, safe='')}/dependencies/{urllib.parse.quote(child_id, safe='')}",
-        )
-        invalidate_kanban_cache(parent_id)
-        invalidate_kanban_cache(child_id)
-        return res
+        return self.create_card_envelope(payload)
 
     def card_action(
         self,
@@ -577,76 +578,6 @@ class AuroraKanbanClient:
         )
         invalidate_kanban_cache(card_id)
         return res
-
-    def add_comment(self, card_id: str, body: str, *, author: str = "user",
-                    idempotency_key: str | None = None, expected_version: int | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"author": author, "body": body}
-        if idempotency_key is not None:
-            payload['idempotency_key'] = idempotency_key
-        if expected_version is not None:
-            payload['expected_version'] = expected_version
-        res = self._request(
-            "POST",
-            f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/comments",
-            body=payload,
-        )
-        invalidate_kanban_cache(card_id)
-        return res
-
-    def list_attachments(self, card_id: str) -> list[dict[str, Any]]:
-        out = self._request("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/attachments")
-        items = out.get("attachments", out.get("data")) if isinstance(out, dict) else out
-        return list(items or [])
-
-    def upload_attachment(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        res = self._request("POST", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/attachments", body=dict(payload))
-        invalidate_kanban_cache(card_id)
-        return res
-
-    def _lease_post(self, run_id: str, verb: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        res = self._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/{verb}",
-                            body={k: v for k, v in body.items() if v is not None})
-        if verb != "heartbeat":
-            invalidate_kanban_cache()
-        return res
-
-    def lease_heartbeat(self, run_id: str, lease_token: str, *, worker_id: str | None = None,
-                        lease_ttl_seconds: int | None = None, session_id: str | None = None,
-                        phase: str | None = None, phase_detail: str | None = None) -> dict[str, Any]:
-        return self._lease_post(run_id, "heartbeat", {"lease_token": lease_token, "worker_id": worker_id,
-                                                      "lease_ttl_seconds": lease_ttl_seconds, "session_id": session_id,
-                                                      "phase": phase,
-                                                      "phase_detail": phase_detail if phase is not None else None})
-
-    def lease_complete(self, run_id: str, lease_token: str, *, summary: str | None = None, result: str | None = None,
-                       next_status: str = "done", metadata: dict[str, Any] | None = None,
-                       session_id: str | None = None, completion: dict[str, Any] | None = None,
-                       exit_envelope: dict[str, Any] | None = None,
-                       completion_outcome: str | None = None) -> dict[str, Any]:
-        body = build_lease_complete_body(
-            lease_token,
-            summary=summary,
-            result=result,
-            next_status=next_status,
-            metadata=metadata,
-            session_id=session_id,
-            completion=completion,
-            exit_envelope=exit_envelope,
-            completion_outcome=completion_outcome,
-        )
-        return self._lease_post(run_id, "complete", body)
-
-    def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human", question: str = "Blocked",
-                    choices: list[dict[str, Any]] | None = None, human_request: dict[str, Any] | None = None,
-                    session_id: str | None = None, clear_authority: str | None = None) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "lease_token": lease_token, "block_kind": block_kind,
-            "question": question, "choices": list(choices or []),
-            "human_request": human_request, "session_id": session_id or None,
-        }
-        if clear_authority:
-            body["clear_authority"] = clear_authority
-        return self._lease_post(run_id, "block", body)
 
     def list_lanes(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/lanes")
@@ -678,44 +609,6 @@ class AuroraKanbanClient:
 # --- Timestamp & field translation helpers -----------------------------------
 
 
-def _parse_iso_epoch_s(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value / 1000) if value > 10_000_000_000 else int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return int(dt.timestamp())
-        except ValueError:
-            return None
-    return None
-
-
-def _parse_iso_epoch_ms(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return int(value) if value > 10_000_000_000 else int(value * 1000)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return int(dt.timestamp() * 1000)
-        except ValueError:
-            return None
-    return None
-
-
 def _card_age(created_s: int | None, started_s: int | None, completed_s: int | None, now_s: int) -> dict[str, int | None]:
     return {
         "created_age_seconds": max(0, now_s - created_s) if created_s is not None else None,
@@ -726,49 +619,6 @@ def _card_age(created_s: int | None, started_s: int | None, completed_s: int | N
             else None
         ),
     }
-
-
-def _parse_human_request_arg(raw: Any) -> dict[str, Any] | None:
-    """Normalize a ``human_request`` dict or JSON-object string; return ``None`` if absent/invalid."""
-    if isinstance(raw, Mapping):
-        out = dict(raw)
-        return out if out else None
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s.startswith("{"):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict) and parsed:
-                    return parsed
-            except (ValueError, TypeError):
-                return None
-    return None
-
-
-def _extract_choices_from_hr(explicit_choices: Any, hr: Mapping[str, Any] | None) -> list[dict[str, Any]]:
-    """Return normalized choice dicts from explicit ``choices`` or ``human_request['choices']``."""
-    raw: list[Any] = list(explicit_choices) if isinstance(explicit_choices, (list, tuple)) and explicit_choices else []
-    if not raw and isinstance(hr, Mapping) and isinstance(hr.get("choices"), list):
-        raw = list(hr["choices"])
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for idx, ch in enumerate(raw):
-        if isinstance(ch, Mapping):
-            lbl = str(ch.get("label") or "").strip()
-            val = str(ch.get("value") or ch.get("id") or (f"choice-{idx}" if lbl else "")).strip()
-            if lbl and val and val not in seen:
-                seen.add(val)
-                entry: dict[str, Any] = {"id": str(ch.get("id") or val), "label": lbl, "value": val}
-                for extra in ("explain", "recommended", "consequence"):
-                    if extra in ch and ch[extra] is not None:
-                        entry[extra] = ch[extra]
-                out.append(entry)
-        elif isinstance(ch, str) and ch.strip():
-            s = ch.strip()
-            if s not in seen:
-                seen.add(s)
-                out.append({"id": s, "label": s, "value": s})
-    return out
 
 
 def enrich_card_active_run(card: Mapping[str, Any], runs_raw: Any) -> dict[str, Any]:
@@ -1475,10 +1325,10 @@ def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
 
 # --- Backward-compatible re-exports from topical sibling modules -------------
 
-from hermes_cli.aurora_kanban_dispatch import (
+from hermes_cli.aurora_kanban_dispatch import try_cli_dispatch
+from hermes_cli.kanban_aurora_tools import (
     COMPLETION_MARK,
     completion_digest,
-    try_cli_dispatch,
     try_tool_dispatch,
 )
 from hermes_cli.aurora_kanban_fleet import (

@@ -23,37 +23,14 @@ _AURORA_PUBLIC_URL_ENVS = (
 )
 
 
-def _real_account_hermes_root():
-    """Return the real OS user's ``~/.hermes`` (ignoring ``Path.home`` monkeypatches in tests)."""
-    from pathlib import Path
-    import os
-
-    try:
-        import pwd
-
-        return (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes").resolve()
-    except (ImportError, KeyError, OSError):
-        return None
-
-
 def _aurora_profile_env_file() -> dict[str, str]:
     """Read ``<profile_home>/aurora-cp.env`` for the bound profile, guarding real ``~/.hermes`` under pytest."""
     from pathlib import Path
-    from agent.secret_scope import load_env_file
-    from hermes_cli.aurora_pytest_guard import pytest_live_aurora_blocked
+    from hermes_cli.aurora_env import load_profile_aurora_env
     from hermes_constants import get_hermes_home_override
 
     home = Path(get_hermes_home_override() or _launch_home())
-    env_path = home / "aurora-cp.env"
-    if pytest_live_aurora_blocked():
-        acct = _real_account_hermes_root()
-        if acct is not None:
-            try:
-                if home.resolve() == acct or (env_path.exists() and env_path.resolve() == (acct / "aurora-cp.env")):
-                    return {}
-            except OSError:
-                return {}
-    return load_env_file(env_path)
+    return load_profile_aurora_env(home)
 
 
 def _aurora_public_url(config, env, file_env) -> str:

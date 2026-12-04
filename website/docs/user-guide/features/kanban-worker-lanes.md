@@ -76,8 +76,12 @@ arbitrary code from deliberately erasing lineage metadata or opening SQLite dire
 Every claim must end in exactly one of:
 
 - `kanban_complete(summary=..., metadata=...)` — task succeeds, status flips to `done`.
-- `kanban_request_review(summary=..., metadata=..., reviewer=...)` — same-card implementation is complete and enters first-class review; status flips to `review`. The dispatcher loads the bundled `sdlc-review` skill unless `kanban.review_dispatch` is disabled. A reviewer approves with `kanban_complete`, returns actionable rework with `kanban_request_changes`, or escalates a genuine external blocker with `kanban_block`.
-- `kanban_block(reason=...)` — task waits for human input, status flips to `blocked`. The dispatcher respawns when `kanban_unblock` runs.
+- `kanban_continue(checkpoint=..., metadata=...)` — saves a checkpoint comment and immediately requeues the card as `ready` for a fresh continuation run when work needs another context/time budget.
+- `kanban_request_review(summary=..., metadata=..., reviewer=...)` — same-card implementation is complete and enters first-class review; status flips to `review`. The dispatcher loads the bundled `sdlc-review` skill unless `kanban.review_dispatch` is disabled. A reviewer approves with `kanban_complete`, returns actionable rework with `kanban_request_changes`, escalates a human decision with `kanban_ask_human`, or parks an external operational block with `kanban_block`.
+- `kanban_ask_human(ask_kind=..., title=..., situation=..., tried=..., why_human=..., choices=...)` — places a structured human hold when only the human owner can decide, approve, or act; status flips to `blocked`.
+- `kanban_wait(wait={...}, deadline_at=...)` — parks the card in `scheduled` on a typed structural wait (`clock`, `timer`, `ci`, `deploy`, `github_pr_checks`, `github_run`, `merge_queue`, `git_ancestor`, `card_state`, `card_comment`) until the condition or deadline fires.
+- `kanban_depend_on(prerequisite_card_ids=[...])` — links prerequisite cards and moves the card to `todo` until all prerequisites finish.
+- `kanban_block(reason=..., kind=...)` — records a non-human operational block (e.g. `kind="transient"` or Repo Manager `clear_authority="owning_session"` triage); status flips to `blocked`. Unstructured human asks via `kanban_block` are rejected for worker runs in favor of `kanban_ask_human`.
 - The worker process exits without a tool call. The kernel reaps it and emits `crashed` (PID died) or `gave_up` (consecutive-failure breaker tripped) or `timed_out` (max_runtime exceeded). This is the failure path; healthy workers don't end here.
 
 The kanban kernel enforces that exactly one of these terminates each run. A worker that calls neither and exits normally is treated as crashed.
@@ -92,7 +96,7 @@ For code-changing tasks, pick the review model encoded by the task graph:
 
 Both review models carry their structured handoff on the lifecycle transition itself. Do not place secrets, tokens, or raw PII in `summary` or `metadata`; run rows are durable.
 
-The injected `KANBAN_GUIDANCE` covers both graph shapes, `kanban_complete`, the same-card review loop, and `kanban_block` for genuine blockers.
+The injected `KANBAN_GUIDANCE` covers both graph shapes, `kanban_complete`, `kanban_continue`, the same-card review loop, `kanban_ask_human` / `kanban_wait` / `kanban_depend_on`, and `kanban_block` for non-human operational blockers.
 
 ## Logs and audit trail
 
@@ -118,7 +122,7 @@ A specialisation of the profile lane: an orchestrator is a Hermes profile whose 
 
 ## Adding an external CLI worker lane
 
-Wiring a non-Hermes CLI tool (Codex CLI, Claude Code CLI, OpenCode CLI, a local coding-model runner, etc.) as a kanban worker lane is *not yet a paved path*. The dispatcher's spawn function is pluggable (`spawn_fn` is a parameter on `dispatch_once`), and a plugin could register its own `spawn_fn` for a non-Hermes assignee, but the surrounding integration work — wrapping the CLI's exit code into `kanban_complete` / `kanban_block` calls, mapping the CLI's workspace/sandbox conventions onto the dispatcher's `HERMES_KANBAN_WORKSPACE` env, handling auth and per-CLI policy — is still per-integration design work.
+Wrapping a non-Hermes CLI tool (Codex CLI, Claude Code CLI, OpenCode CLI, a local coding-model runner, etc.) as a kanban worker lane is *not yet a paved path*. The dispatcher's spawn function is pluggable (`spawn_fn` is a parameter on `dispatch_once`), and a plugin could register its own `spawn_fn` for a non-Hermes assignee, but the surrounding integration work — wrapping the CLI's exit code into `kanban_complete` / `kanban_ask_human` / `kanban_wait` / `kanban_block` calls, mapping the CLI's workspace/sandbox conventions onto the dispatcher's `HERMES_KANBAN_WORKSPACE` env, handling auth and per-CLI policy — is still per-integration design work.
 
 If you're considering adding a CLI lane, open an issue describing the specific CLI and the workflow you're trying to enable. The contract above is the constraints any such lane must satisfy; the implementation shape (one plugin per CLI vs a generic CLI-runner plugin parameterised by config) is open.
 

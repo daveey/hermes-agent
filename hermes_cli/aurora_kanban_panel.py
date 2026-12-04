@@ -32,7 +32,7 @@ _EXTERNAL_DOWN_HEALTH: frozenset[str] = frozenset({
 _TASK_ID_RE = re.compile(r"\bt_[0-9a-f]{6,}\b", re.IGNORECASE)
 _OWNER_REPO_PREFIX_RE = re.compile(r"^([\w.-]+/[\w.-]+?)(?:[#@:/]|$)")
 _STALE_AWAITING_REASON_RE = re.compile(
-    r"^(?:\[?Deferred\b|Quota exhausted across eligible models\b|Transient auth error\b)",
+    r"^(?:\[?Deferred\b|Quota exhausted across eligible models\b|Transient auth error\b|kanban_continue:)",
     re.IGNORECASE,
 )
 
@@ -357,9 +357,6 @@ def _parse_card_awaiting(
     if _STALE_AWAITING_REASON_RE.search(schedule_reason):
         return None
     raw_awaiting: Any = meta.get("awaiting")
-    if schedule_reason.startswith("kanban_continue:"):
-        cont = meta.get("continuation")
-        raw_awaiting = cont.get("awaiting") if isinstance(cont, Mapping) else None
     awaited = _kwi.parse_awaiting(raw_awaiting)
     if awaited and awaited["inferred"] and not (awaited["kind"] == "card" and awaited["ref"]):
         return None

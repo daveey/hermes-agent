@@ -73,7 +73,7 @@ def stamp(cli, tid: str, status: str, *, kind: str, actor: str, now: int, wake_a
     record = policy(status, kind=kind, now=now, wake_at=wake_at, parents=parents)
     if record is None or type(expected_version) is not int or expected_version < 0:
         return None
-    from hermes_cli import aurora_kanban as ak
+    from hermes_cli.control_plane import ControlPlaneError
     try:
         # Do not send an optional field an old server silently ignores. GET is only capability negotiation:
         # its current card/version MUST NOT replace the immutable version from the transition response.
@@ -83,7 +83,7 @@ def stamp(cli, tid: str, status: str, *, kind: str, actor: str, now: int, wake_a
             return None
         cli.update_card(tid, {'actor': actor, 'expected_version': expected_version,
                               'metadata': {**(extra or {}), KEY: record}})
-    except ak.AuroraKanbanError:
+    except ControlPlaneError:
         _log.warning('aurora: escalation deadline not recorded for %s', tid, exc_info=True)
         return None
     return record
@@ -121,6 +121,7 @@ def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
     meta_wake = epoch(meta.get('scheduled_until'))
     if card_status == 'scheduled':
         waits = card.get('waits')
+        waits_wakes: list[int] = []
         if isinstance(waits, (list, tuple)):
             matched_waits: list[tuple[int, int]] = []
             for item in waits:
@@ -128,10 +129,12 @@ def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
                     continue
                 if str(item.get('state') or 'waiting').strip().lower() not in ('', 'waiting'):
                     continue
+                item_wake = epoch(item.get('wake_deadline_at'))
+                if item_wake is not None:
+                    waits_wakes.append(item_wake)
                 pred = item.get('predicate')
                 if not isinstance(pred, Mapping) or not isinstance(pred.get(KEY), Mapping):
                     continue
-                item_wake = epoch(item.get('wake_deadline_at'))
                 if meta_wake is not None:
                     if item_wake is not None and item_wake != meta_wake:
                         continue
@@ -148,6 +151,8 @@ def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
                     matched_waits.append((target_wake, cand))
             if matched_waits:
                 return min(matched_waits, key=lambda pair: pair[0])[1]
+        if meta_wake is None and waits_wakes:
+            meta_wake = min(waits_wakes)
     return _validate_stamp_record(
         meta.get(KEY),
         card_status=card_status,

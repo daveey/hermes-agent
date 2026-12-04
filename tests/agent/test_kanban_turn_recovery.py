@@ -713,3 +713,50 @@ def test_goal_mode_continues_after_a_successful_authorized_recovery(owner_worker
     assert run() == 0
     assert len(entered) == 2
     assert [call["first_response"] for call in goal_spy] == ["done"]
+
+
+def test_aurora_worker_task_id_and_claim_is_live(monkeypatch, caplog):
+    import agent.kanban_turn_recovery as rec
+    from hermes_cli import control_plane
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aurora_1")
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780")
+
+    assert rec.kanban_task_id() == "t_aurora_1"
+
+    # Missing run/lease carrier fails closed in Aurora mode without spurious SQLite missing-DB warning.
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_RUN_ID", raising=False)
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", raising=False)
+    with caplog.at_level("WARNING"):
+        assert rec.worker_claim_is_live() is False
+    assert "pinned board db" not in caplog.text
+
+    card_state = {
+        "id": "t_aurora_1",
+        "status": "running",
+        "current_run_id": "run-aurora-1",
+        "lease_expires_at": "2099-01-01T00:00:00Z",
+    }
+
+    class _FakeCP:
+        def __init__(self, url, token=None):
+            self.url = url
+
+        def get_card(self, tid):
+            assert tid == "t_aurora_1"
+            return dict(card_state)
+
+    monkeypatch.setattr(control_plane, "ControlPlaneClient", _FakeCP)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", "run-aurora-1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", "lease-tok-1")
+    assert rec.worker_claim_is_live() is True
+
+    card_state["current_run_id"] = "run-other"
+    assert rec.worker_claim_is_live() is False
+
+    card_state["current_run_id"] = "run-aurora-1"
+    card_state["lease_expires_at"] = "2020-01-01T00:00:00Z"
+    assert rec.worker_claim_is_live() is False

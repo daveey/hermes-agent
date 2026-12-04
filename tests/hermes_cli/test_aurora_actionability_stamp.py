@@ -14,6 +14,7 @@ import pytest
 
 from hermes_cli import aurora_actionability_stamp as stamp
 from hermes_cli import aurora_kanban as ak
+from hermes_cli import aurora_kanban_common as ak_common
 from hermes_cli import aurora_kanban_dispatch as dispatch
 from hermes_cli import kanban_aurora_tools as tools
 
@@ -115,6 +116,7 @@ def park(monkeypatch):
     transport = ParkTransport()
     cli = ak.AuroraKanbanClient(base_url="http://127.0.0.1:1", api_token="fixture")
     monkeypatch.setattr(cli, "_request", transport.request)
+    monkeypatch.setattr(ak_common, "datetime", FrozenClock)
     monkeypatch.setattr(tools, "datetime", FrozenClock)
     monkeypatch.setattr(dispatch, "datetime", FrozenClock)
     monkeypatch.setattr(aurora_structural, "datetime", FrozenClock)
@@ -129,7 +131,7 @@ def invoke(surface, action, cli, **values):
         args = SimpleNamespace(json=True, task_id="t_fixture", body="", body_file=None, **values)
         assert dispatch.try_cli_dispatch(action, args, client=cli) == 0
     else:
-        result = dispatch.try_tool_dispatch(
+        result = tools.try_tool_dispatch(
             f"kanban_{action}", {"task_id": "t_fixture", **values}, client=cli, actor="fixture",
             env={"HERMES_AURORA_KANBAN": "1", "HERMES_CONTROL_PLANE_URL": "http://127.0.0.1:1"},
         )

@@ -83,12 +83,15 @@ _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 def kanban_task_id() -> Optional[str]:
     """The dispatcher-set kanban task id, or ``None`` when this is not a worker run.
 
-    Single source of truth for every kanban-worker predicate. The env value is
-    stripped exactly once, here, so a whitespace-only value can never read as
-    "worker" to one caller and "not a worker" to another (the exit-code guard and
-    the recovery gate must agree).
+    Single source of truth for every kanban-worker predicate. Checks both
+    ``HERMES_KANBAN_TASK`` (SQLite dispatcher) and ``HERMES_CONTROL_PLANE_CARD_ID``
+    (Aurora worker daemon), stripped once so whitespace never reads as a worker.
     """
-    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    task_id = (
+        os.environ.get("HERMES_KANBAN_TASK")
+        or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- Aurora worker daemon runtime card-id binding
+        or ""
+    ).strip()
     return task_id or None
 
 
@@ -186,6 +189,38 @@ def _now() -> int:
     return int(time.time())
 
 
+def _aurora_claim_is_live(task_id: str, *, run_id: Optional[str] = None) -> bool:
+    """Verify live Aurora worker lease when running without a local SQLite board DB."""
+    from hermes_cli import control_plane
+    from hermes_cli.aurora_kanban_common import parse_iso_epoch_s
+    from hermes_cli.kanban_aurora_tools import aurora_tools_enabled
+
+    if not aurora_tools_enabled():
+        return False
+    cp_run_id = str(run_id if run_id is not None else os.environ.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+    lease_token = str(os.environ.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+    if not cp_run_id or not lease_token:
+        logger.debug("kanban claim check (aurora): missing run-id/lease-token carrier — not retrying in place")
+        return False
+    url = control_plane.configured_url(read_file=True)
+    if not url:
+        return False
+    token = control_plane.configured_token(read_file=True)
+    try:
+        card = control_plane.ControlPlaneClient(url, token=token).get_card(task_id)
+    except (control_plane.ControlPlaneError, OSError, ValueError):
+        logger.debug("kanban claim check (aurora): failed to query card %s", task_id, exc_info=True)
+        return False
+    if not isinstance(card, dict) or card.get("status") != "running":
+        return False
+    if str(card.get("current_run_id") or "").strip() != cp_run_id:
+        return False
+    lease_exp = parse_iso_epoch_s(card.get("lease_expires_at"))
+    if lease_exp is not None and lease_exp < _now():
+        return False
+    return True
+
+
 def worker_claim_is_live(
     *,
     task_id: Optional[str] = None,
@@ -227,6 +262,11 @@ def worker_claim_is_live(
     if task_id is None:
         return False
     db_path = _kanban_db_path() if db_path is None else (db_path.strip() or None)
+    if not db_path:
+        from hermes_cli.kanban_aurora_tools import aurora_tools_enabled
+
+        if aurora_tools_enabled() or (os.environ.get("HERMES_CONTROL_PLANE_CARD_ID") or "").strip():  # health: allow HX002 -- Aurora worker daemon runtime card-id binding
+            return _aurora_claim_is_live(task_id, run_id=run_id)
     if not db_path or not Path(db_path).exists():
         logger.warning("kanban claim check: pinned board db %r not found — not retrying in place", db_path)
         return False

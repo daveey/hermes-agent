@@ -35,9 +35,10 @@ class Row:
 
 
 class Cursor:
-    def __init__(self, result):
-        columns = result["columns"]
-        self._rows = iter(Row(columns, values) for values in result["rows"])
+    def __init__(self, result, *, row_factory=sqlite3.Row):
+        columns = tuple(result["columns"])
+        rows = result["rows"]
+        self._rows = iter(Row(columns, values) if row_factory is sqlite3.Row else tuple(values) for values in rows)
         self.rowcount = result["rowcount"]
         self.description = [(c, None, None, None, None, None, None) for c in columns] or None
 
@@ -74,28 +75,50 @@ class Connection:
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed cron connection")
 
-    def _post(self, path, payload, *, timeout: float = 30):
-        headers = {"Content-Type": "application/json", "X-Hermes-Store-Scope": self.config.scope}
-        if self.config.token:
-            headers["Authorization"] = f"Bearer {self.config.token}"
-        req = urllib.request.Request(self.config.url + self._ROOT + path,
-                                     data=json.dumps(payload).encode(), headers=headers, method="POST")
+    def _send_post(
+        self,
+        full_url: str,
+        payload,
+        *,
+        headers: dict[str, str],
+        timeout: float = 30,
+        error_prefix: str = "cron control plane",
+        include_error_detail: bool = False,
+        close_on_transport_error: bool = True,
+    ):
+        req = urllib.request.Request(full_url, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
             # Do not inherit a proxy for loopback CP and never follow a redirect with the bearer.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(req, timeout=timeout) as response:
                 result = json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            # Do not expose SQL parameters or server error bodies (cron payloads can be private).
             error = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError
-            raise error(f"cron control plane HTTP {exc.code}") from None
+            if include_error_detail:
+                try:
+                    detail = exc.read().decode(errors="replace")
+                except (http.client.HTTPException, OSError) as read_error:
+                    detail = f"unreadable error response: {read_error}"
+                raise error(f"{error_prefix} HTTP {exc.code}: {detail}") from None
+            # Do not expose SQL parameters or server error bodies (cron payloads can be private).
+            raise error(f"{error_prefix} HTTP {exc.code}") from None
         except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
-            self._closed = True
-            raise sqlite3.OperationalError(f"cron control plane unavailable ({type(exc).__name__})") from None
+            if close_on_transport_error:
+                self._closed = True
+            if include_error_detail:
+                raise sqlite3.OperationalError(f"{error_prefix} unavailable or invalid response: {exc}") from None
+            raise sqlite3.OperationalError(f"{error_prefix} unavailable ({type(exc).__name__})") from None
         if not isinstance(result, dict):
-            self._closed = True
-            raise sqlite3.OperationalError("cron control plane returned a non-object")
+            if close_on_transport_error:
+                self._closed = True
+            raise sqlite3.OperationalError(f"{error_prefix} returned a non-object")
         return result
+
+    def _post(self, path, payload, *, timeout: float = 30):
+        headers = {"Content-Type": "application/json", "X-Hermes-Store-Scope": self.config.scope}
+        if self.config.token:
+            headers["Authorization"] = f"Bearer {self.config.token}"
+        return self._send_post(self.config.url + self._ROOT + path, payload, headers=headers, timeout=timeout)
 
     def pending_delivery_keys(self) -> tuple[str, ...]:
         """One short, read-only CP snapshot; no writer lock or retained transaction.

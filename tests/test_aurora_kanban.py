@@ -1197,6 +1197,9 @@ class _CompleteMetaClient:
         self.calls.append(("get", cid))
         return {"card": dict(self.card)}
 
+    def get_card_detail(self, cid: str) -> dict[str, Any]:
+        return self.get_card(cid)
+
     def update_card(self, cid: str, body: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(("patch", cid, body))
         if self.fail_patch:
@@ -1204,6 +1207,12 @@ class _CompleteMetaClient:
         if "metadata" in body:
             self.card["metadata"] = body["metadata"]
         return {"card": dict(self.card)}
+
+    def patch_card(self, cid: str, fields: dict[str, Any], *, actor: str = "user") -> dict[str, Any]:
+        body = dict(fields)
+        if actor and "actor" not in body:
+            body["actor"] = actor
+        return self.update_card(cid, body)
 
     def lease_complete(self, run_id: str, lease_token: str, **kwargs: Any) -> dict[str, Any]:
         return self._request(
@@ -1804,11 +1813,11 @@ def test_cli_schedule_invalid_awaiting_exits_nonzero_without_writing(monkeypatch
 
 
 def test_tool_create_origin_intent_returns_terminal_rejection_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hermes_cli import aurora_kanban_dispatch as disp
+    from hermes_cli import kanban_aurora_tools as kat
 
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     fc, calls = _recording_client()
-    raw = disp.try_tool_dispatch(
+    raw = kat.try_tool_dispatch(
         "kanban_create",
         {"title": "Duplicate helper", "body": "x", "board": "default"},
         client=fc,
@@ -1825,11 +1834,11 @@ def test_tool_create_origin_intent_returns_terminal_rejection_without_writing(mo
 
 
 def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hermes_cli import aurora_kanban_dispatch as disp
+    from hermes_cli import kanban_aurora_tools as kat
 
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
     fc, calls = _recording_client()
-    raw = disp.try_tool_dispatch(
+    raw = kat.try_tool_dispatch(
         "kanban_create",
         {"title": "Bare selfwork card", "body": "body", "board": "default"},
         client=fc,
@@ -1860,7 +1869,7 @@ def test_tool_create_bare_selfwork_intent_is_idempotent_and_completes_handoff(mo
         return out
 
     fc_replay._request = _replay_req  # type: ignore[method-assign]
-    raw_replay = disp.try_tool_dispatch(
+    raw_replay = kat.try_tool_dispatch(
         "kanban_create",
         {"title": "Bare selfwork card", "body": "body", "board": "default"},
         client=fc_replay,

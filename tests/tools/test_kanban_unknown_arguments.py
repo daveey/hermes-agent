@@ -70,21 +70,20 @@ def test_undeclared_internal_keys_survive_the_strict_check():
     assert 'unknown parameter' not in result.get('error', ''), result
 
 
-def test_kanban_continue_and_block_reject_retired_undeclared_args(monkeypatch):
+def test_kanban_continue_and_block_reject_retired_undeclared_args():
     from tools import kanban_tools
     from tools.registry import registry
 
     assert registry.get_schema('kanban_schedule') is None
     assert 'kanban_schedule' not in kanban_tools._UNDECLARED_ARGS
+    assert 'kanban_continue' not in kanban_tools._UNDECLARED_ARGS
     assert 'kanban_block' not in kanban_tools._UNDECLARED_ARGS
-
-    props = set(registry.get_schema('kanban_continue')['parameters']['properties'])
-    assert not (props & kanban_tools._UNDECLARED_ARGS['kanban_continue'])
 
     for retired_args in (
         ('kanban_continue', {'checkpoint': 'waiting on CI', 'resume_after_seconds': 300}),
         ('kanban_continue', {'checkpoint': 'waiting on CI', 'watch': True}),
         ('kanban_continue', {'checkpoint': 'waiting on CI', 'wait': {'kind': 'clock'}}),
+        ('kanban_continue', {'summary': 'checkpoint via retired summary alias'}),
         ('kanban_block', {'reason': 'pick one', 'choices': []}),
         ('kanban_block', {'reason': 'pick one', 'human_request': {'action': 'x'}}),
         ('kanban_block', {'reason': 'pick one', 'question': 'x'}),
@@ -92,27 +91,3 @@ def test_kanban_continue_and_block_reject_retired_undeclared_args(monkeypatch):
         tool_name, args = retired_args
         out = json.loads(registry.dispatch(tool_name, args))
         assert 'unknown parameter' in out.get('error', ''), (tool_name, args, out)
-
-    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
-    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:8780')
-    monkeypatch.setenv('HERMES_CONTROL_PLANE_CARD_ID', 't_watch_1')
-    monkeypatch.setenv('HERMES_CONTROL_PLANE_RUN_ID', 'run-watch-1')
-    monkeypatch.setenv('HERMES_CONTROL_PLANE_LEASE_TOKEN', 'lease-watch-1')
-
-    captured = {}
-
-    def _fake_dispatch(tool_name, args, **_kw):
-        captured['tool_name'] = tool_name
-        captured['args'] = dict(args)
-        return json.dumps({'ok': True, 'summary': args.get('summary')})
-
-    monkeypatch.setattr(kanban_tools.kanban_aurora_tools, 'aurora_tools_enabled', lambda: True)
-    monkeypatch.setattr(kanban_tools.kanban_aurora_tools, 'try_tool_dispatch', _fake_dispatch)
-
-    out = json.loads(registry.dispatch(
-        'kanban_continue',
-        {'summary': 'checkpoint via summary alias'},
-    ))
-    assert out['ok'] is True, out
-    assert out['summary'] == 'checkpoint via summary alias'
-    assert captured['tool_name'] == 'kanban_continue'

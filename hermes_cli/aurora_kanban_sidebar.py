@@ -58,15 +58,6 @@ def _resolve_gateway_profile() -> tuple[str, str]:
     prof: str | None = (os.environ.get("HERMES_PROFILE") or "").strip() or None
     if not gw:
         try:
-            from hermes_cli import kanban_db_sync as _kds
-
-            cand = _kds.sync_config().get("gateway")
-            if isinstance(cand, str) and cand.strip():
-                gw = cand.strip()
-        except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError):
-            _log.debug("aurora_kanban: kanban_db_sync gateway lookup unavailable", exc_info=True)
-    if not gw:
-        try:
             mail_cfg = Path(os.environ.get("HERMES_MAIL_CONFIG") or Path.home() / ".config" / "hermes-mail" / "config.json")  # health: allow HX002 -- explicit hermes-mail config path override from main
             if mail_cfg.is_file():
                 cand = json.loads(mail_cfg.read_text(encoding="utf-8-sig")).get("gateway")

@@ -15,13 +15,24 @@ import hashlib
 import json
 import logging
 import os
-import re
 from typing import Any, Callable, Mapping, Optional
-import urllib.parse
 
-from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.redact import redact_sensitive_text
 from hermes_cli import control_plane
+from hermes_cli.aurora_kanban_common import (
+    COMPLETION_MARK,
+    TERMINAL_STATUSES as _TERMINAL_STATUSES,
+    completion_digest,
+    create_stamp as _create_stamp,
+    current_session_id as _current_session_id,
+    lease_creds as _lease_creds,
+    normalize_human_request_and_choices as _normalize_human_request_and_choices,
+    redact_dict as _redact_metadata,
+    redact_opt as _redact_opt,
+    run_fence as _run_fence,
+    stamp_created as _stamp_created,
+    stamp_landed as _stamp_landed,
+    stamp_link as _stamp_link,
+)
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
 from tools.kanban_tools_schemas import normalize_completion_outcome
 
@@ -33,10 +44,6 @@ def _ak():
 
 logger = logging.getLogger(__name__)
 
-CHOICE_LABEL_MAX = 60
-COMPLETION_MARK = "completion-sha256="
-_SCHEDULED_UNTIL_RE = re.compile(r"\bSCHEDULED_UNTIL=([^\s,;]+)")
-_TERMINAL_STATUSES = frozenset({"done", "archived", "cancelled"})
 _LEASED_TOOLS = frozenset({
     "kanban_complete",
     "kanban_continue",
@@ -66,119 +73,12 @@ def _err(message: str, **extra: Any) -> str:
     return json.dumps({"ok": False, "source": "aurora", "error": message, **extra})
 
 
-def _redact(value: Any) -> str:
-    return redact_sensitive_text(str(value), force=True)
-
-
-def _redact_opt(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return _redact(text) if text else None
-
-
-def _redact_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
-    from agent.redact_structured import redact_structured
-
-    return redact_structured(metadata)
-
-
-def completion_digest(md: Mapping[str, Any]) -> str:
-    canon = json.dumps(md, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
-
-
-_completion_digest = completion_digest
-
-
-def _clamp_label(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if len(text) <= CHOICE_LABEL_MAX:
-        return text
-    return text[: CHOICE_LABEL_MAX - 1].rstrip() + "…"
-
-
-def _clamp_choice_list(items: Any) -> list[dict[str, Any]]:
-    if not isinstance(items, (list, tuple)):
-        return []
-    out: list[dict[str, Any]] = []
-    for item in items:
-        if isinstance(item, Mapping):
-            label = _clamp_label(item.get("label") or item.get("value") or "")
-            value = str(item.get("value") if item.get("value") is not None else label).strip()
-            if label and value:
-                out.append({**dict(item), "label": label, "value": value})
-        elif isinstance(item, str) and item.strip():
-            clamped = _clamp_label(item)
-            out.append({"label": clamped, "value": item.strip()})
-    return out
-
-
-def _normalize_human_request_and_choices(
-    raw_choices: Any,
-    raw_hr: Any,
-) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
-    hr: Optional[dict[str, Any]] = None
-    if isinstance(raw_hr, Mapping):
-        hr = dict(raw_hr)
-        if "choices" in hr:
-            hr["choices"] = _clamp_choice_list(hr.get("choices"))
-    elif isinstance(raw_hr, str) and raw_hr.strip():
-        try:
-            parsed = json.loads(raw_hr)
-            if isinstance(parsed, dict):
-                hr = parsed
-                if "choices" in hr:
-                    hr["choices"] = _clamp_choice_list(hr.get("choices"))
-        except ValueError:
-            hr = None
-    choices = _clamp_choice_list(raw_choices)
-    if not choices and hr and isinstance(hr.get("choices"), list):
-        choices = list(hr["choices"])
-    return choices, hr
-
-
-def _current_session_id(env: Mapping[str, str]) -> Optional[str]:
-    if env is os.environ:
-        from gateway.session_context import get_session_env
-
-        return get_session_env("HERMES_SESSION_ID", "") or None
-    return env.get("HERMES_SESSION_ID") or None
-
-
-def _env_task_id(env: Mapping[str, str]) -> str:
-    if not is_dispatcher_owned_worker_context():
-        return ""
-    cp_card = env.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- worker control-plane card id injected by worker daemon
-    return (cp_card or env.get("HERMES_KANBAN_TASK") or "").strip()
-
-
 def _resolve_tid(args: Mapping[str, Any], env: Mapping[str, str]) -> tuple[str, str]:
-    default_tid = _env_task_id(env)
+    from hermes_cli.aurora_kanban_common import env_task_id
+
+    default_tid = env_task_id(env)
     explicit = str(args.get("task_id") or args.get("id") or "").strip()
     return (explicit or default_tid), default_tid
-
-
-def _lease_creds(tid: str, default_tid: str, env: Mapping[str, str]) -> tuple[str, str]:
-    """Return ``(run_id, lease_token)`` only when this worker owns the lease on ``tid``."""
-    if not is_dispatcher_owned_worker_context():
-        return "", ""
-    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() if is_dispatcher_owned_worker_context() else ""
-    lease_token = (
-        str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip() if is_dispatcher_owned_worker_context() else ""
-    )
-    if run_id and lease_token and default_tid and tid == default_tid:
-        return run_id, lease_token
-    return "", ""
-
-
-def _run_fence(run_id: str, lease_token: str) -> dict[str, str]:
-    if run_id and lease_token:
-        from hermes_cli.aurora_structural import parse_uuid_pair
-
-        cid_run, cid_tok = parse_uuid_pair(run_id, lease_token) or (run_id, lease_token)
-        return {"expected_run_id": cid_run, "lease_token": cid_tok}
-    return {}
 
 
 def _coerce_list(value: Any) -> list[str]:
@@ -189,253 +89,6 @@ def _coerce_list(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [str(x).strip() for x in value if str(x).strip()]
     return []
-
-
-# --- Client adapter helpers (ControlPlaneClient + AuroraKanbanClient + duck-typed fakes) ---
-
-
-def _get_card_envelope(cli: Any, tid: str) -> dict[str, Any]:
-    if hasattr(cli, "get_card_detail"):
-        out = cli.get_card_detail(tid)
-        return out if isinstance(out, dict) else {"card": out}
-    out = cli.get_card(tid)
-    if isinstance(out, dict) and isinstance(out.get("card"), dict):
-        return out
-    return {"card": out if isinstance(out, dict) else {}}
-
-
-def _get_card_record(cli: Any, tid: str) -> dict[str, Any]:
-    env = _get_card_envelope(cli, tid)
-    card = env.get("card")
-    return card if isinstance(card, dict) else {}
-
-
-def _create_card_envelope(cli: Any, payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    raw = cli.create_card(payload)
-    if isinstance(raw, dict) and isinstance(raw.get("card"), dict):
-        return raw, raw["card"]
-    card = raw if isinstance(raw, dict) else {}
-    return {"created": True, "card": card}, card
-
-
-def _patch_card(cli: Any, tid: str, fields: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
-    if hasattr(cli, "patch_card"):
-        return cli.patch_card(tid, fields, actor=actor)
-    body = dict(fields)
-    if actor and "actor" not in body:
-        body["actor"] = actor
-    return cli.update_card(tid, body)
-
-
-def _post_comment(cli: Any, tid: str, body: str, *, author: str) -> dict[str, Any]:
-    if hasattr(cli, "comment"):
-        return cli.comment(tid, body, author=author)
-    return cli.add_comment(tid, body, author=author)
-
-
-def _extract_metadata_completion_outcome(metadata: Optional[dict[str, Any]]) -> Optional[str]:
-    if not isinstance(metadata, dict):
-        return None
-    raw = metadata.get("completion_outcome")
-    if not isinstance(raw, str):
-        return None
-    try:
-        return normalize_completion_outcome(raw)
-    except ValueError:
-        return None
-
-
-def _lease_complete(
-    cli: Any,
-    run_id: str,
-    lease_token: str,
-    *,
-    summary: Optional[str],
-    result: Optional[str],
-    next_status: str,
-    metadata: Optional[dict[str, Any]],
-    session_id: Optional[str],
-    completion: Optional[dict[str, Any]] = None,
-    exit_envelope: Optional[dict[str, Any]] = None,
-    completion_outcome: Optional[str] = None,
-) -> dict[str, Any]:
-    resolved_outcome = completion_outcome
-    if resolved_outcome is not None:
-        try:
-            resolved_outcome = normalize_completion_outcome(resolved_outcome)
-        except ValueError:
-            pass
-    else:
-        resolved_outcome = _extract_metadata_completion_outcome(metadata)
-    return cli.lease_complete(
-        run_id,
-        lease_token,
-        summary=summary,
-        result=result,
-        next_status=next_status,
-        metadata=metadata,
-        session_id=session_id,
-        completion=completion,
-        exit_envelope=exit_envelope,
-        completion_outcome=resolved_outcome,
-    )
-
-
-def _lease_block(
-    cli: Any,
-    run_id: str,
-    lease_token: str,
-    *,
-    block_kind: str,
-    question: str,
-    choices: list[dict[str, Any]],
-    human_request: Optional[dict[str, Any]],
-    session_id: Optional[str],
-    clear_authority: Optional[str] = None,
-) -> dict[str, Any]:
-    extra = {"clear_authority": clear_authority} if clear_authority else {}
-    if hasattr(cli, "lease_block"):
-        return cli.lease_block(
-            run_id,
-            lease_token,
-            block_kind=block_kind,
-            question=question,
-            choices=choices,
-            human_request=human_request,
-            session_id=session_id,
-            **extra,
-        )
-    body: dict[str, Any] = {
-        "lease_token": lease_token,
-        "block_kind": block_kind,
-        "question": question,
-        "choices": choices,
-    }
-    if human_request is not None:
-        body["human_request"] = human_request
-    if session_id:
-        body["session_id"] = session_id
-    if clear_authority:
-        body["clear_authority"] = clear_authority
-    return cli._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block", body=body)
-
-
-class _StampClientAdapter:
-    """Adapt ``ControlPlaneClient`` to ``aurora_actionability_stamp.stamp``'s minimal interface."""
-
-    def __init__(self, cli: Any) -> None:
-        self._cli = cli
-
-    def _request(self, method: str, path: str, *, query: Any = None, body: Any = None) -> dict[str, Any]:
-        try:
-            if hasattr(self._cli, "_request"):
-                return self._cli._request(method, path, query=query, body=body)
-            return self._cli.request(method, path, query=query, body=body)
-        except ControlPlaneError as exc:
-            raise _ak().AuroraKanbanError(exc.status, str(exc), detail=exc.detail) from exc
-
-    def update_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        try:
-            return _patch_card(self._cli, card_id, payload, actor=str(payload.get("actor") or "user"))
-        except ControlPlaneError as exc:
-            raise _ak().AuroraKanbanError(exc.status, str(exc), detail=exc.detail) from exc
-
-
-# --- Actionability deadline & continuation helpers (shared with aurora_kanban_dispatch CLI) ---
-
-
-def _landed_wake_at(card: Mapping[str, Any]) -> Optional[int]:
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    meta = card.get("metadata")
-    wake = stamp.epoch(meta.get("scheduled_until")) if isinstance(meta, Mapping) else None
-    return wake or stamp.epoch(card.get("scheduled_until"))
-
-
-def _stamp_landed(cli: Any, tid: str, res: Any, *, kind: str, actor: str, parents: bool = False) -> None:
-    """Stamp the deadline for the status the write actually landed in (read from its reply)."""
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    card = (res or {}).get("card") if isinstance(res, Mapping) else None
-    status = card.get("status") if isinstance(card, Mapping) else None
-    if isinstance(status, str) and isinstance(card, Mapping):
-        expected_version = card.get("version")
-        if type(expected_version) is not int or expected_version < 0:
-            return
-        wake_at = _landed_wake_at(card) if status == "scheduled" else None
-        parked_at = (
-            int(datetime.now(UTC).timestamp())
-            if status == "scheduled"
-            else stamp.epoch(card.get("blocked_at"))
-        )
-        if parked_at is not None:
-            stamp_cli = cli if (hasattr(cli, "_request") and hasattr(cli, "update_card")) else _StampClientAdapter(cli)
-            stamp.stamp(
-                stamp_cli,
-                tid,
-                status,
-                kind=kind,
-                actor=actor,
-                now=parked_at,
-                wake_at=wake_at,
-                parents=parents,
-                expected_version=expected_version,
-                extra={"scheduled_until": stamp.iso(wake_at)} if wake_at else None,
-            )
-
-
-def _stamp_created(cli: Any, res: Any, *, actor: str) -> None:
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    card = res.get("card") if isinstance(res, Mapping) else None
-    if not isinstance(card, Mapping) or card.get("status") != "scheduled" or not card.get("id"):
-        return
-    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    if stamp.read(card, meta) is not None:
-        return
-    _stamp_landed(cli, str(card["id"]), res, kind="created", actor=actor)
-
-
-def _create_stamp(status: str, parents: list[Any], actor_kind: str = "created") -> dict[str, Any]:
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    landing = "blocked" if status == "blocked" or (parents and status in ("ready", "todo")) else status
-    rec = stamp.policy(
-        landing,
-        kind=actor_kind,
-        now=int(datetime.now(UTC).timestamp()),
-        parents=bool(parents) and status != "blocked",
-    )
-    return {stamp.KEY: rec} if rec else {}
-
-
-def _stamp_link(cli: Any, tid: str, res: Any, *, actor: str) -> None:
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    card = (res or {}).get("card") if isinstance(res, Mapping) else None
-    if not isinstance(card, Mapping) or card.get("status") != "blocked" or card.get("block_kind") != "dependency":
-        return
-    expected_version = card.get("version")
-    if type(expected_version) is not int or expected_version < 0:
-        return
-    now = int(datetime.now(UTC).timestamp())
-    blocked_at = stamp.epoch(card.get("blocked_at"))
-    if not blocked_at or blocked_at < now - stamp.BLOCK_SLACK_S:
-        return
-    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    if stamp.read(card, meta) is not None:
-        return
-    stamp_cli = cli if (hasattr(cli, "_request") and hasattr(cli, "update_card")) else _StampClientAdapter(cli)
-    stamp.stamp(
-        stamp_cli,
-        tid,
-        "blocked",
-        kind="linked",
-        actor=actor,
-        now=blocked_at,
-        parents=True,
-        expected_version=expected_version,
-    )
 
 
 def _continue_refusal(tid: str, default_tid: str, run_id: str, cli: Any) -> Optional[str]:
@@ -449,7 +102,8 @@ def _continue_refusal(tid: str, default_tid: str, run_id: str, cli: Any) -> Opti
             "kanban_continue ends a worker run; no HERMES_CONTROL_PLANE_RUN_ID is set, so there is no run to "
             "checkpoint. Use kanban_wait or kanban_move instead; nothing was changed"
         )
-    card = _get_card_record(cli, tid)
+    detail = cli.get_card_detail(tid)
+    card = detail.get("card") if isinstance(detail.get("card"), dict) else detail
     current = str(card.get("current_run_id") or "").strip()
     if card.get("status") != "running" or current != run_id:
         return (
@@ -472,7 +126,7 @@ def _tool_show(a: dict[str, Any], *, cli: Any, tid: str, **_kw: Any) -> str:
                 "the board, then kanban_show(task_id=<id>) for full state."
             ),
         })
-    detail = _get_card_envelope(cli, tid)
+    detail = cli.get_card_detail(tid)
     card = detail.get("card") if isinstance(detail.get("card"), dict) else detail
     return json.dumps({
         "ok": True,
@@ -613,7 +267,8 @@ def _tool_create(
     for k, v in optional_fields.items():
         if v not in (None, ""):
             payload[k] = v
-    raw_resp, card = _create_card_envelope(cli, payload)
+    raw_resp = cli.create_card_envelope(payload)
+    card = raw_resp.get("card") if isinstance(raw_resp.get("card"), dict) else {}
     _stamp_created(cli, raw_resp, actor=actor)
     card_id = card.get("id") if isinstance(card, dict) else None
     return json.dumps({
@@ -631,7 +286,7 @@ def _tool_comment(a: dict[str, Any], *, cli: Any, tid: str, actor: str, **_kw: A
         return _err("task_id is required: discover task ids with kanban_list, or pass an explicit task_id.")
     if not body:
         return _err("body is required")
-    res = _post_comment(cli, tid, body, author=actor)
+    res = cli.comment(tid, body, author=actor)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **(res if isinstance(res, dict) else {})})
 
 
@@ -664,7 +319,11 @@ def _tool_complete(
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
         metadata["completion_outcome"] = completion_outcome
     else:
-        completion_outcome = _extract_metadata_completion_outcome(metadata)
+        completion_outcome = (
+            normalize_completion_outcome(metadata["completion_outcome"])
+            if isinstance(metadata, dict) and isinstance(metadata.get("completion_outcome"), str)
+            else None
+        )
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
         from hermes_cli.run_exit_envelope import build_run_exit_envelope, write_run_exit_envelope
@@ -673,13 +332,13 @@ def _tool_complete(
         write_run_exit_envelope("completed", summary=text, completion=metadata, env=env)
         lease_summary = text
         if metadata:
-            current = _get_card_record(cli, tid)
+            detail = cli.get_card_detail(tid)
+            current = detail.get("card") if isinstance(detail.get("card"), dict) else detail
             merged = dict(current.get("metadata") or {}) if isinstance(current.get("metadata"), dict) else {}
             merged["completion"] = {"run_id": run_id, "metadata": dict(metadata)}
-            _patch_card(cli, tid, {"metadata": merged, **_run_fence(run_id, lease_token)}, actor=actor)
+            cli.patch_card(tid, {"metadata": merged, **_run_fence(run_id, lease_token)}, actor=actor)
             lease_summary = f"{COMPLETION_MARK}{completion_digest(metadata)} {text}"
-        resp = _lease_complete(
-            cli,
+        resp = cli.lease_complete(
             run_id,
             lease_token,
             summary=lease_summary[:240],
@@ -699,7 +358,7 @@ def _tool_complete(
             "completion_outcome": completion_outcome,
             "completion_outcome_resolved": False,
         }
-    res = _patch_card(cli, tid, patch_payload, actor=actor)
+    res = cli.patch_card(tid, patch_payload, actor=actor)
     out: dict[str, Any] = {"ok": True, "source": "aurora", "task_id": tid, "status": "done", **res}
     extra_metadata = (
         {k: v for k, v in metadata.items() if k != "completion_outcome"}
@@ -733,7 +392,7 @@ def _tool_continue(
     actor: str,
     env: Mapping[str, str],
 ) -> str:
-    checkpoint = _redact_opt(a.get("checkpoint") or a.get("summary"))
+    checkpoint = _redact_opt(a.get("checkpoint"))
     if not checkpoint:
         return _err("checkpoint is required — describe what is done, current state, and exact next steps")
     for wait_key in _RETIRED_CONTINUE_WAIT_KEYS:
@@ -743,20 +402,7 @@ def _tool_continue(
                 "use kanban_wait for any timed or external wait.",
                 task_id=tid or None,
             )
-    if not tid:
-        return _err("task_id is required")
-    if default_tid and tid != default_tid:
-        return _err(f"kanban_continue only ends this worker's own run ({default_tid}), not {tid}", task_id=tid)
-    run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() if is_dispatcher_owned_worker_context() else ""
-    lease_token = (
-        str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip() if is_dispatcher_owned_worker_context() else ""
-    )
-    if not run_id:
-        return _err(
-            "kanban_continue ends a worker run; no HERMES_CONTROL_PLANE_RUN_ID is set, so there is no run to "
-            "checkpoint. Use kanban_wait or kanban_move instead; nothing was changed",
-            task_id=tid,
-        )
+    run_id, lease_token = _lease_creds(tid, default_tid, env)
     refusal = _continue_refusal(tid, default_tid, run_id, cli)
     if refusal is not None:
         return _err(refusal, task_id=tid)
@@ -764,10 +410,9 @@ def _tool_continue(
     continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat()}
     if isinstance(a.get("metadata"), Mapping):
         continuation["metadata"] = _redact_metadata(dict(a["metadata"]))
-    _post_comment(cli, tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor)
+    cli.comment(tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor)
     fence = _run_fence(run_id, lease_token)
-    res = _patch_card(
-        cli,
+    res = cli.patch_card(
         tid,
         {"status": "ready", "metadata": {"continuation": continuation}, **fence},
         actor=actor,
@@ -793,6 +438,7 @@ def _tool_block(
     actor: str,
     env: Mapping[str, str],
 ) -> str:
+    from agent.delegation_context import is_dispatcher_owned_worker_context
     from hermes_cli.aurora_structural import HUMAN_ASK_BLOCK_KINDS
     from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
@@ -804,12 +450,7 @@ def _tool_block(
         return _err("reason is required — explain the operational blocker")
     raw_kind = str(a.get("kind") or "").strip()
     if not raw_kind:
-        if clear_authority == "owning_session":
-            raw_kind = "assignment"
-        elif _SCHEDULED_UNTIL_RE.search(question):
-            raw_kind = "time"
-        else:
-            raw_kind = "human"
+        raw_kind = "assignment" if clear_authority == "owning_session" else "human"
 
     is_worker_run = is_dispatcher_owned_worker_context() and bool(
         str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() or default_tid
@@ -829,8 +470,7 @@ def _tool_block(
 
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
-        resp = _lease_block(
-            cli,
+        resp = cli.lease_block(
             run_id,
             lease_token,
             block_kind=raw_kind,
@@ -843,7 +483,7 @@ def _tool_block(
         _ak().invalidate_kanban_cache(tid)
         _stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
         landed_status = str(((resp or {}).get("card") or {}).get("status") or "").strip()
-        env_kind = "scheduled" if (raw_kind == "time" or landed_status == "scheduled") else "blocked"
+        env_kind = "scheduled" if landed_status == "scheduled" else "blocked"
         write_run_exit_envelope(env_kind, summary=question, env=env)
         return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "block_kind": raw_kind, **resp})
     patch_fields: dict[str, Any] = {
@@ -851,7 +491,7 @@ def _tool_block(
         "block_kind": raw_kind,
         "blocking_question": question,
     }
-    res = _patch_card(cli, tid, patch_fields, actor=actor)
+    res = cli.patch_card(tid, patch_fields, actor=actor)
     _stamp_landed(cli, tid, res, kind="blocked", actor=actor)
     return json.dumps({
         "ok": True,
@@ -877,12 +517,12 @@ def _tool_request_review(
     summary = _redact_opt(a.get("summary"))
     if not summary:
         return _err("summary is required")
-    _post_comment(cli, tid, f"Review requested:\n\n{summary}", author=actor)
+    cli.comment(tid, f"Review requested:\n\n{summary}", author=actor)
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     fields: dict[str, Any] = {"status": "review", **_run_fence(run_id, lease_token)}
     if a.get("reviewer"):
         fields["assignee"] = str(a["reviewer"]).strip()
-    res = _patch_card(cli, tid, fields, actor=actor)
+    res = cli.patch_card(tid, fields, actor=actor)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "review", **res})
 
 
@@ -900,9 +540,9 @@ def _tool_request_changes(
     reason = _redact_opt(a.get("reason"))
     if not reason:
         return _err("reason is required")
-    _post_comment(cli, tid, f"Changes requested:\n\n{reason}", author=actor)
+    cli.comment(tid, f"Changes requested:\n\n{reason}", author=actor)
     run_id, lease_token = _lease_creds(tid, default_tid, env)
-    res = _patch_card(cli, tid, {"status": "ready", **_run_fence(run_id, lease_token)}, actor=actor)
+    res = cli.patch_card(tid, {"status": "ready", **_run_fence(run_id, lease_token)}, actor=actor)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "ready", **res})
 
 
@@ -910,7 +550,7 @@ def _tool_move(a: dict[str, Any], *, cli: Any, tid: str, actor: str, **_kw: Any)
     new_st = str(a.get("status") or a.get("to") or "").strip()
     if not tid or not new_st:
         return _err("task_id and status are required")
-    res = _patch_card(cli, tid, {"status": new_st}, actor=actor)
+    res = cli.patch_card(tid, {"status": new_st}, actor=actor)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **(res if isinstance(res, dict) else {})})
 
 
@@ -1160,10 +800,8 @@ def try_tool_dispatch(
         })
 
     try:
-        url = control_plane.configured_url(env=src_env) or _ak()._env_lookup(
-            ("HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_URL"), env
-        )
-        token = control_plane.configured_token(env=src_env) or _ak().control_plane_token(env)
+        url = control_plane.configured_url(env=env, read_file=(env is None))
+        token = control_plane.configured_token(env=env, read_file=(env is None))
         cli = client or ControlPlaneClient(url, token=token)
         if tool_name == "kanban_create" and isinstance(extra_kw.get("selfwork_intent"), Mapping):
             return _dispatch_selfwork_create(
@@ -1176,7 +814,7 @@ def try_tool_dispatch(
                 src_env=src_env,
             )
         return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=src_env)
-    except (ControlPlaneError, _ak().AuroraKanbanError) as exc:
+    except ControlPlaneError as exc:
         extra: dict[str, Any] = {"status": exc.status, "detail": exc.detail}
         if isinstance(exc.detail, Mapping) and exc.detail.get("code"):
             extra["code"] = exc.detail["code"]

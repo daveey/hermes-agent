@@ -11,18 +11,14 @@ import json
 import os
 import sys
 import urllib.parse
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable
 
-from hermes_cli import control_plane
-from hermes_cli.kanban_aurora_tools import (
-    COMPLETION_MARK,
-    _continue_refusal,
-    _create_stamp,
-    _landed_wake_at,
-    _stamp_created,
-    _stamp_landed,
-    _stamp_link,
-    completion_digest,
+from hermes_cli import aurora_env, control_plane
+from hermes_cli.aurora_kanban_common import (
+    create_stamp as _create_stamp,
+    stamp_created as _stamp_created,
+    stamp_landed as _stamp_landed,
+    stamp_link as _stamp_link,
 )
 
 if TYPE_CHECKING:
@@ -292,22 +288,27 @@ def _cli_complete(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
         return _cli_err("kanban complete: no task id given")
     summary = getattr(args, "result", None) or getattr(args, "summary", None) or getattr(args, "note", None) or "Completed via CLI"
     actor = _cli_actor(args)
-    if ak.is_enabled():
-        results = [ak.patch_card(tid, {"status": "done", "result": str(summary)}, actor=actor, client=cli) for tid in tids]
-    else:
-        body: dict[str, Any] = {
-            "actor": actor,
-            "result": getattr(args, "result", None),
-            "summary": str(summary),
-        }
-        if getattr(args, "note", None):
-            body["note"] = args.note
-        if getattr(args, "metadata", None):
-            body["metadata"] = json.loads(args.metadata)
-        results = [
-            cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/complete", body=body)
-            for tid in tids
-        ]
+    body: dict[str, Any] = {
+        "actor": actor,
+        "result": getattr(args, "result", None),
+        "summary": str(summary),
+    }
+    if getattr(args, "note", None):
+        body["note"] = args.note
+    raw_metadata = getattr(args, "metadata", None)
+    if raw_metadata:
+        try:
+            parsed_md = json.loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+        except ValueError as exc:
+            return _cli_err(f"kanban complete: --metadata: {exc}")
+        if not isinstance(parsed_md, dict):
+            return _cli_err("kanban complete: --metadata must decode to a JSON object")
+        body["metadata"] = parsed_md
+    results = []
+    for tid in tids:
+        res = cli._request("POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/complete", body=body)
+        ak.invalidate_kanban_cache(tid)
+        results.append(res)
     if as_json:
         print(json.dumps({"ok": True, "source": "aurora", "results": results}, indent=2))
     else:
@@ -324,8 +325,6 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     raw_reason = getattr(args, "reason", None) or getattr(args, "question", None) or "Blocked via CLI"
     reason = _join_text_arg(raw_reason, default="Blocked via CLI")
     block_kind = str(getattr(args, "kind", None) or "human")
-    if block_kind == "human" and ak._SCHEDULED_UNTIL_RE.search(reason):
-        block_kind = "time"
     fields: dict[str, Any] = {"status": "blocked", "block_kind": block_kind, "blocking_question": reason}
     hr = ak._parse_human_request_arg(getattr(args, "human_request", None))
     if hr is not None:
@@ -343,7 +342,6 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     from hermes_cli import aurora_actionability_stamp as stamp
     from hermes_cli.aurora_structural import (
-        _cp_request,
         build_cp_wait_request_body,
         clean_wake_check,
         normalize_and_validate_wait,
@@ -430,10 +428,9 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
             actor=actor,
             extra_predicate=extra_pred,
         )
-    except (ak.AuroraKanbanError, ValueError) as exc:
+    except (ak.AuroraKanbanError, control_plane.ControlPlaneError, ValueError) as exc:
         return _cli_err(f"kanban schedule: {exc}")
-    res = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
-    ak.invalidate_kanban_cache(tid)
+    res = cli.create_wait(tid, wait_body)
     if as_json:
         print(json.dumps(res, indent=2))
     else:
@@ -627,7 +624,11 @@ def try_cli_dispatch(action: str, args: Any, *, client: AuroraKanbanClient | Non
         return _cli_err(
             f"kanban: {action!r} is not available on the Aurora control plane (supported: {supported})"
         )
-    base_url = ak._env_lookup(("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL")) or control_plane.configured_url() or None
+    base_url = (
+        ak._env_lookup(aurora_env.AURORA_URL_ENV_KEYS)
+        or control_plane.configured_url()
+        or None
+    )
     api_token = ak.control_plane_token() or control_plane.configured_token()
     cli = client or ak.AuroraKanbanClient(base_url=base_url, api_token=api_token)
     as_json = bool(getattr(args, "json", False))
@@ -635,27 +636,3 @@ def try_cli_dispatch(action: str, args: Any, *, client: AuroraKanbanClient | Non
         return int(handler(args, cli, as_json) or 0)
     except (ak.AuroraKanbanError, control_plane.ControlPlaneError, ValueError, OSError) as exc:
         return _cli_err(f"kanban: {exc}", 1)
-
-
-def try_tool_dispatch(
-    tool_name: str,
-    args: Mapping[str, Any],
-    *,
-    client: AuroraKanbanClient | None = None,
-    env: Mapping[str, str] | None = None,
-    actor: str | None = None,
-    **extra_kw: Any,
-) -> str | None:
-    """Delegate agent ``kanban_*`` tool dispatch to :func:`hermes_cli.kanban_aurora_tools.try_tool_dispatch`."""
-    from hermes_cli import kanban_aurora_tools
-
-    src_env = os.environ if env is None else env
-    resolved_actor = actor or str((args or {}).get("author") or src_env.get("HERMES_PROFILE") or "agent").strip() or "agent"
-    return kanban_aurora_tools.try_tool_dispatch(
-        tool_name,
-        args,
-        actor=resolved_actor,
-        env=env,
-        client=client,
-        **extra_kw,
-    )

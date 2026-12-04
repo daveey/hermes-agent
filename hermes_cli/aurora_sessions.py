@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 import threading
 import time
 from typing import Any, Iterable, Optional
@@ -19,7 +18,6 @@ import httpx
 
 from hermes_cli import aurora_env
 from hermes_cli.aurora_pytest_guard import (
-    cp_env_token_candidates as _cp_env_token_candidates,
     live_cp_refusal_message as _live_cp_refusal_message,
 )
 from hermes_cli.aurora_read_cache import (
@@ -115,28 +113,12 @@ def aurora_cp_url() -> str:
     )
 
 
-def _is_loopback_url(url: str) -> bool:
-    u = (url or "").lower()
-    return (
-        u.startswith("http://127.0.0.1")
-        or u.startswith("http://localhost")
-        or u.startswith("http://[::1]")
-        or u.startswith("https://127.0.0.1")
-        or u.startswith("https://localhost")
-    )
-
-
 def _read_local_cp_env_token() -> str:
     """Fallback-read HERMES_CP_API_TOKEN / HERMES_AURORA_CP_TOKEN from ~/.hermes/aurora-cp.env
     for local loopback processes (timers, samplers, CLI) whose systemd unit lacks EnvironmentFile."""
-    if not _is_loopback_url(aurora_cp_url()):
-        return ""
-    for path in _cp_env_token_candidates(os.environ.get("HERMES_HOME", "").strip()):
-        parsed = aurora_env.read_env_file(Path(path))
-        token = aurora_env.first_nonempty(("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"), parsed)
-        if token:
-            return token
-    return ""
+    return aurora_env.resolve_local_cp_env_token(
+        aurora_cp_url(), home_raw=os.environ.get("HERMES_HOME", "").strip()
+    )
 
 
 def _aurora_cp_token() -> str:

@@ -18,6 +18,7 @@ URL_ENV_KEYS = ("HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_URL")
 AURORA_URL_ENV_KEYS = ("HERMES_AURORA_CP_URL", "HERMES_CONTROL_PLANE_URL")
 TOKEN_ENV_KEYS = ("HERMES_CONTROL_PLANE_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN")
 AURORA_TOKEN_ENV_KEYS = ("HERMES_CP_API_TOKEN", "HERMES_AURORA_CP_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
+PRIMARY_TOKEN_ENV_KEYS = ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN")
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
 
@@ -25,6 +26,77 @@ FALSY = frozenset({"0", "false", "no", "off"})
 # ``aurora_kanban`` and ``agent.class_routing.state`` so test ``.clear()`` calls
 # invalidate the single backing store.
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
+
+
+def _parse_dotenv_stdlib(text: str, *, allow_empty: bool = False) -> dict[str, str]:
+    """Pure-stdlib dotenv parser supporting ``export ``, quotes, and unquoted ``#`` comments."""
+    parsed: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6].isspace():
+            line = line[6:].lstrip()
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] in ("'", '"'):
+            quote = v[0]
+            end = -1
+            escaped = False
+            for idx in range(1, len(v)):
+                ch = v[idx]
+                if escaped:
+                    escaped = False
+                elif quote == '"' and ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    end = idx
+                    break
+            if end != -1:
+                v = v[1:end]
+        else:
+            for idx, ch in enumerate(v):
+                if ch == "#" and (idx == 0 or v[idx - 1].isspace()):
+                    v = v[:idx].rstrip()
+                    break
+        if v or allow_empty:
+            parsed[k] = v
+    return parsed
+
+
+def read_dotenv_file(path: Path, *, allow_empty: bool = False) -> dict[str, str]:
+    """Parse a dotenv file (``export``, quotes, comments) cached by ``st_mtime_ns``."""
+    key = f"dotenv:{int(allow_empty)}:{path}"
+    try:
+        st = path.stat()
+    except OSError:
+        _ENV_FILE_CACHE.pop(key, None)
+        return {}
+    cached = _ENV_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns:
+        return cached[1]
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+    parsed: dict[str, str] | None = None
+    try:
+        import io
+        from dotenv.main import DotEnv
+        parsed = {
+            k: v
+            for k, v in DotEnv(dotenv_path=None, stream=io.StringIO(text), interpolate=False).parse()
+            if k and v is not None and (v or allow_empty)
+        }
+    except (ImportError, AttributeError):
+        parsed = None
+    if parsed is None:
+        parsed = _parse_dotenv_stdlib(text, allow_empty=allow_empty)
+    _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
+    return parsed
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -54,6 +126,30 @@ def read_env_file(path: Path) -> dict[str, str]:
         return {}
     _ENV_FILE_CACHE[key] = (st.st_mtime_ns, parsed)
     return parsed
+
+
+def load_profile_aurora_env(home: Path, filename: str = "aurora-cp.env") -> dict[str, str]:
+    """Read ``<home>/<filename>`` for a bound profile, guarding real ``~/.hermes`` under pytest."""
+    if not _pytest_guard.allow_profile_env_file(home, filename):
+        return {}
+    return read_dotenv_file(home / filename)
+
+
+def resolve_local_cp_env_token(
+    url: str,
+    *,
+    home_raw: str = "",
+    keys: Sequence[str] = ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"),
+) -> str:
+    """Fallback-read CP token from ``aurora-cp.env`` for loopback CP URLs."""
+    if not _pytest_guard.is_loopback_url(url):
+        return ""
+    for path in _pytest_guard.cp_env_token_candidates(home_raw):
+        parsed = read_env_file(Path(path))
+        token = first_nonempty(keys, parsed)
+        if token:
+            return token
+    return ""
 
 
 def load_aurora_env_file(

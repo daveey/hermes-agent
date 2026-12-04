@@ -57,27 +57,13 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     passes ``cli.chat`` so every follow-up turn keeps the tool activity feed that the Kanban
     worker log is made of. The caller swallows all errors: a broken loop must never wedge a worker.
     """
+    from agent.kanban_turn_recovery import kanban_task_id
     from cli import _int_or, _sync_cli_session_id_from_agent
-    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    if not task_id:
-        return
-    raw_run_id = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
-    worker_run_id = _int_or(raw_run_id, None) if raw_run_id else None
-    if raw_run_id and worker_run_id is None:
-        logger.warning("invalid HERMES_KANBAN_RUN_ID=%r", raw_run_id)
-
-    from hermes_cli import kanban_db as _kb
-    from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli.goals import run_kanban_goal_loop as _run_loop, DEFAULT_MAX_TURNS as _DEF_TURNS
+    from hermes_cli.kanban_aurora_tools import aurora_tools_enabled
 
-    # Goal text = title + body (the acceptance criteria the judge evaluates against).
-    with _kbc.connect_closing() as conn:
-        task = _kb.get_task(conn, task_id)
-    if task is None:
-        return
-
-    goal_text = "\n\n".join(p for p in (task.title or "", task.body) if p).strip()
-    if not goal_text:
+    task_id = kanban_task_id()
+    if not task_id:
         return
 
     def _quiet_turn(prompt: str) -> dict:
@@ -93,6 +79,71 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
             "failed": result.get("failed", False) if isinstance(result, dict) else False,
             "failure_reason": result.get("failure_reason") if isinstance(result, dict) else None,
         }
+
+    if aurora_tools_enabled():
+        from hermes_cli import control_plane
+
+        url = control_plane.configured_url(read_file=True)
+        if not url:
+            return
+        cp = control_plane.ControlPlaneClient(url, token=control_plane.configured_token(read_file=True))
+        detail = cp.get_card_detail(task_id)
+        card = detail.get("card") if isinstance(detail.get("card"), dict) else detail
+        if not isinstance(card, dict) or not card:
+            return
+        goal_text = "\n\n".join(p for p in (card.get("title") or "", card.get("body") or "") if p).strip()
+        if not goal_text:
+            return
+        meta = card.get("metadata") if isinstance(card.get("metadata"), dict) else {}
+        max_turns = _int_or(meta.get("goal_max_turns") or card.get("goal_max_turns"), _DEF_TURNS) or _DEF_TURNS
+        cp_run_id = (os.environ.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip()
+        cp_lease_token = (os.environ.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip()
+
+        def _aurora_status() -> str | None:
+            fresh = cp.get_card_detail(task_id)
+            fresh_card = fresh.get("card") if isinstance(fresh.get("card"), dict) else fresh
+            if not isinstance(fresh_card, dict) or not fresh_card:
+                return None
+            status = fresh_card.get("status")
+            if cp_run_id and status in ("running", "ready", "todo") and str(fresh_card.get("current_run_id") or "").strip() != cp_run_id:
+                return "superseded"
+            return status
+
+        def _aurora_block(reason: str) -> None:
+            if cp_run_id and cp_lease_token:
+                cp.lease_block(cp_run_id, cp_lease_token, block_kind="human", question=reason, choices=[])
+            else:
+                cp.patch_card(task_id, {"status": "blocked", "block_kind": "human", "blocking_question": reason}, actor="goal_judge")
+
+        _run_loop(
+            task_id=task_id,
+            goal_text=goal_text,
+            run_turn=run_turn or _quiet_turn,
+            task_status_fn=_aurora_status,
+            block_fn=_aurora_block,
+            max_turns=max_turns,
+            first_response=first_response or "",
+            log=log or (lambda m: logger.info("%s", m)),
+        )
+        return
+
+    raw_run_id = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    worker_run_id = _int_or(raw_run_id, None) if raw_run_id else None
+    if raw_run_id and worker_run_id is None:
+        logger.warning("invalid HERMES_KANBAN_RUN_ID=%r", raw_run_id)
+
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_connect as _kbc
+
+    # Goal text = title + body (the acceptance criteria the judge evaluates against).
+    with _kbc.connect_closing() as conn:
+        task = _kb.get_task(conn, task_id)
+    if task is None:
+        return
+
+    goal_text = "\n\n".join(p for p in (task.title or "", task.body) if p).strip()
+    if not goal_text:
+        return
 
     def _task_status() -> str | None:
         with _kbc.connect_closing() as c:
@@ -379,8 +430,10 @@ def _route_single_query_images(cli, query, effective_query, single_query_images,
 
 def _collect_kanban_task_images(single_query_images):
     """Kanban workers: image paths/URLs in the task body join the first turn's attachments."""
+    from agent.kanban_turn_recovery import kanban_task_id
+
     single_query_image_urls: list[str] = []
-    _kanban_task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    _kanban_task_id = kanban_task_id() or ""
     if not _kanban_task_id:
         return single_query_image_urls
     from hermes_cli.kanban_aurora_tools import aurora_tools_enabled

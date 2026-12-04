@@ -169,6 +169,9 @@ class _FakeAuroraClient:
     def get_card(self, card_id: str) -> dict[str, Any]:
         return {"id": card_id, "status": "running", "metadata": {}}
 
+    def get_card_detail(self, card_id: str) -> dict[str, Any]:
+        return {"card": self.get_card(card_id)}
+
     def patch_card(self, card_id: str, payload: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
         self.patches.append({"card_id": card_id, "payload": dict(payload), "actor": actor})
         return {"id": card_id, "status": "running"}
@@ -276,8 +279,7 @@ def test_aurora_tool_complete_rejects_invalid_outcome():
 def test_aurora_lease_complete_propagates_422_loudly():
     cli = _FakeAuroraClient(fail_first_422=True)
     with pytest.raises(AuroraKanbanError) as exc_info:
-        kanban_aurora_tools._lease_complete(
-            cli,
+        cli.lease_complete(
             "run_422",
             "tok_422",
             summary="No silent strip",
@@ -302,14 +304,19 @@ def test_aurora_lease_complete_propagates_control_plane_422_loudly():
         def __init__(self) -> None:
             self.calls: list[dict[str, Any]] = []
 
+        def get_card_detail(self, card_id: str) -> dict[str, Any]:
+            return {"card": {"id": card_id, "status": "running", "metadata": {}}}
+
+        def patch_card(self, card_id: str, payload: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+            return {"card": {"id": card_id, "status": "running"}}
+
         def lease_complete(self, run_id: str, lease_token: str, **kwargs: Any) -> dict[str, Any]:
             self.calls.append({"run_id": run_id, "lease_token": lease_token, **kwargs})
             raise ControlPlaneError("HTTP 422: validation failed", status=422)
 
     cli = _FailingControlPlaneClient()
     with pytest.raises(ControlPlaneError) as exc_info:
-        kanban_aurora_tools._lease_complete(
-            cli,
+        cli.lease_complete(
             "run_cp422",
             "tok_cp422",
             summary="Fail loud",
@@ -324,6 +331,22 @@ def test_aurora_lease_complete_propagates_control_plane_422_loudly():
     assert exc_info.value.status == 422
     assert len(cli.calls) == 1
     assert cli.calls[0]["completion_outcome"] == "failed"
+
+    out = json.loads(
+        kanban_aurora_tools.try_tool_dispatch(
+            "kanban_complete",
+            {"summary": "Fail loud", "completion_outcome": "failed"},
+            client=cli,
+            env={
+                "HERMES_AURORA_KANBAN": "1",
+                "HERMES_CONTROL_PLANE_CARD_ID": "t_cp422",
+                "HERMES_CONTROL_PLANE_RUN_ID": "run_cp422",
+                "HERMES_CONTROL_PLANE_LEASE_TOKEN": "tok_cp422",
+            },
+        )
+        or "{}"
+    )
+    assert out["ok"] is False and out["status"] == 422
 
 
 def test_aurora_and_control_plane_clients_forward_completion_outcome():

@@ -231,7 +231,7 @@ def test_bug2_kanban_cli_parser_and_unified_routing(monkeypatch, capsys) -> None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         url = f"http://127.0.0.1:{srv.server_address[1]}"
-        # Upstream mode (only control_plane.url set): wait-check (not in kanban_aurora.HANDLERS) routes to dispatch
+        # Upstream mode (only control_plane.url set): wait-check routes through aurora_kanban_dispatch
         monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
         monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", url)
         monkeypatch.setattr(kanban_db, "init_db", lambda *a, **k: pytest.fail("local SQLite touched"))

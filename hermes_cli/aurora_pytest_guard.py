@@ -31,6 +31,53 @@ def pytest_live_aurora_blocked(env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
+def is_loopback_url(url: str) -> bool:
+    """Return True when *url* targets localhost / loopback."""
+    u = (url or "").lower()
+    return (
+        u.startswith("http://127.0.0.1")
+        or u.startswith("http://localhost")
+        or u.startswith("http://[::1]")
+        or u.startswith("https://127.0.0.1")
+        or u.startswith("https://localhost")
+    )
+
+
+def real_account_hermes_root() -> Path | None:
+    """Return the real OS user's ``~/.hermes`` (ignoring ``Path.home`` monkeypatches in tests)."""
+    try:
+        from hermes_state_guard import _account_hermes_root
+        acct = _account_hermes_root()
+        if acct is not None:
+            return acct
+    except (ImportError, OSError, KeyError, RuntimeError):
+        logger.debug("Failed to probe account Hermes root via hermes_state_guard", exc_info=True)
+    try:
+        import pwd
+        get_uid = getattr(os, "getuid", None)
+        if get_uid is None:
+            return None
+        return (Path(pwd.getpwuid(get_uid()).pw_dir) / ".hermes").resolve()
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def allow_profile_env_file(home: Path, filename: str = "aurora-cp.env") -> bool:
+    """Return True when *home*/*filename* may be read under pytest (never real ``~/.hermes``)."""
+    if not pytest_live_aurora_blocked():
+        return True
+    acct = real_account_hermes_root()
+    if acct is None:
+        return True
+    env_path = home / filename
+    try:
+        if home.resolve() == acct or (env_path.exists() and env_path.resolve() == (acct / filename)):
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def is_live_control_plane_url(base_url: str) -> bool:
     """Return True when *base_url* targets the live production CP (port 8780, non-loopback, or malformed)."""
     try:

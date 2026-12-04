@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from hermes_cli.aurora_kanban import AuroraKanbanError
+from hermes_cli.control_plane import ControlPlaneError
 from hermes_cli.aurora_structural import (
     NO_CHOICE_REQUIRED_ASK_KINDS,
     VALID_ASK_KINDS,
@@ -52,7 +52,7 @@ def _make_ask_human_handler(rt: SqliteStructuralRuntime) -> Callable[..., str]:
         rec_id = str(args.get("recommended_choice_id") or "").strip() or None
         try:
             choices = normalize_ask_choices(args.get("choices"), recommended_choice_id=rec_id, redact_text=True)
-        except AuroraKanbanError as exc:
+        except ControlPlaneError as exc:
             code = exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid_choices"
             return tool_error(str(exc), code=code, status=exc.status or 400)
         if ask_kind not in NO_CHOICE_REQUIRED_ASK_KINDS and len(choices) < 2:
@@ -93,7 +93,7 @@ def _make_wait_handler(rt: SqliteStructuralRuntime) -> Callable[..., str]:
                 wake_check=args.get("wake_check"),
                 until=deadline_at,
             )
-        except AuroraKanbanError as exc:
+        except ControlPlaneError as exc:
             code = exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid_wait"
             return tool_error(str(exc), code=code, status=exc.status or 400)
 

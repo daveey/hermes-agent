@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from gateway import session_context
-from hermes_cli import aurora_kanban, control_plane, kanban, kanban_aurora
+from hermes_cli import aurora_kanban, aurora_kanban_dispatch, control_plane, kanban
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, parse_sse
 
 
@@ -204,8 +204,8 @@ def test_parse_sse_multiline_and_plain_data():
     assert out == [{"event": "message", "data": "a\nb"}, {"event": "x", "data": {"k": 1}}]
 
 
-def test_kanban_aurora_handlers_cover_operator_actions():
-    assert {"release", "archive"} <= set(kanban_aurora.HANDLERS)
+def test_aurora_kanban_dispatch_handlers_cover_operator_actions():
+    assert {"release", "archive"} <= set(aurora_kanban_dispatch._CLI_HANDLERS)
     assert control_plane.OPERATOR_ACTIONS == ("release", "archive")
 
 
@@ -323,3 +323,90 @@ def test_kanban_aurora_create_maps_owning_session_depends_on_lane_and_runtime(au
     assert third["owning_session_id"] == "local-interactive-9"
     assert third["lane"] == "default"
     assert "tenant" not in third
+
+
+def test_cli_complete_forwards_summary_note_and_metadata_with_aurora_enabled(aurora, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", aurora.url)
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.setattr(kanban_db, "init_db", lambda *a, **k: pytest.fail("local SQLite board touched"))
+
+    rc = kanban.kanban_command(
+        _parse([
+            "complete",
+            "t_aaa",
+            "--summary",
+            "Shipped fix",
+            "--metadata",
+            '{"pr": 42}',
+        ])
+    )
+    assert rc == 0
+    assert "Completed t_aaa (aurora)" in capsys.readouterr().out
+    assert aurora.cards["t_aaa"]["status"] == "done"
+
+    rc2 = aurora_kanban_dispatch.try_cli_dispatch(
+        "complete",
+        SimpleNamespace(
+            task_ids=["t_bbb"],
+            result=None,
+            summary=None,
+            note="Verified live",
+            metadata=None,
+            json=True,
+        ),
+    )
+    assert rc2 == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert aurora.cards["t_bbb"]["status"] == "done"
+
+    complete_a = [extra["body"] for m, p, _q, extra in aurora.requests if m == "POST" and p == "/v1/cards/t_aaa/complete"]
+    assert len(complete_a) == 1
+    assert complete_a[0]["summary"] == "Shipped fix"
+    assert complete_a[0]["metadata"] == {"pr": 42}
+
+    complete_b = [extra["body"] for m, p, _q, extra in aurora.requests if m == "POST" and p == "/v1/cards/t_bbb/complete"]
+    assert len(complete_b) == 1
+    assert complete_b[0]["summary"] == "Verified live"
+    assert complete_b[0]["note"] == "Verified live"
+
+
+def test_cli_single_query_goal_loop_routes_via_control_plane_in_aurora_mode(aurora, monkeypatch):
+    from hermes_cli import cli_single_query, goals, kanban_db_connect
+
+    aurora.cards["t_goal"] = {
+        "id": "t_goal",
+        "title": "Aurora Goal",
+        "body": "Verify Aurora goal loop",
+        "status": "running",
+        "current_run_id": "run-goal-1",
+        "metadata": {"goal_max_turns": 4},
+    }
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", aurora.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_goal")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", "run-goal-1")
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr(kanban_db_connect, "connect_closing", lambda *a, **k: pytest.fail("SQLite connect touched"))
+
+    captured: list[dict] = []
+    monkeypatch.setattr(goals, "run_kanban_goal_loop", lambda **kw: captured.append(kw) or {"status": "done"})
+
+    cli_single_query._run_kanban_goal_loop_q(
+        None,
+        first_response="step 1 done",
+        run_turn=lambda _prompt: {"final_response": "ok"},
+    )
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["task_id"] == "t_goal"
+    assert call["max_turns"] == 4
+    assert "Aurora Goal" in call["goal_text"]
+    assert call["task_status_fn"]() == "running"
+
+    aurora.cards["t_goal"]["current_run_id"] = "run-other"
+    assert call["task_status_fn"]() == "superseded"

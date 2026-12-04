@@ -14,7 +14,7 @@ import pytest
 
 from hermes_cli import aurora_kanban as ak
 from hermes_cli import aurora_sessions
-from hermes_cli.aurora_kanban_dispatch import _continue_refusal
+from hermes_cli.kanban_aurora_tools import _continue_refusal
 from hermes_cli.aurora_read_cache import poller_reads
 
 
