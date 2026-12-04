@@ -6,9 +6,13 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def reset_multiplex():
+def reset_multiplex(monkeypatch):
     from agent.secret_scope import set_multiplex_active
 
+    # Legacy cases must not inherit the worker's Aurora-enabled environment.
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_CP_URL", raising=False)
     set_multiplex_active(False)
     yield
     set_multiplex_active(False)

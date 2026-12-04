@@ -372,7 +372,14 @@ class GatewaySlashCommandsMixin(
                 action = tok
                 break
         try:
-            output = await asyncio.to_thread(run_slash, text)
+            dispatch, dispatch_args = run_slash, (text,)
+            if action in {'notify-subscribe', 'notify-unsubscribe'}:
+                from hermes_cli import aurora_kanban, control_plane
+                from hermes_cli.aurora_notifications.command import run_chat_slash
+                if aurora_kanban.is_enabled() or control_plane.configured_url():
+                    entry = await self.async_session_store.get_or_create_session(event.source)
+                    dispatch, dispatch_args = run_chat_slash, (text, event.source, entry.session_id)
+            output = await asyncio.to_thread(dispatch, *dispatch_args)
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 
