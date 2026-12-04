@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import HTTPException
-from starlette.responses import JSONResponse
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse, Response
 
 HEADER = 'x-hermes-gateway-ticket'
 
@@ -306,6 +307,8 @@ async def authenticate_native_http(request):
             _check_registry_scope(request, grant['profile_id'], _launch_home(runner))
         elif grant['purpose'] != 'native-profile-create':
             await _check_profile_scope(request, grant['profile_id'])
+    except ClientDisconnect:
+        return Response(status_code=499)
     except PermissionError:
         return JSONResponse({'detail': 'profile_scope_mismatch'}, status_code=403)
     request.state.native_http_principal = grant

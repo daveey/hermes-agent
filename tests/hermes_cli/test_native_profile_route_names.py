@@ -80,3 +80,34 @@ def test_launch_home_guard_compares_home_keys_not_raw_paths(root, tmp_path):
         native_http._check_registry_scope(_request('DELETE', '/api/profiles/beta'),
                                           str(root / 'profiles' / 'beta'), str(link))
     assert Path(link).resolve() == root / 'profiles' / 'beta'
+
+
+def test_authenticate_native_http_returns_499_on_client_disconnect(root, monkeypatch):
+    from starlette.requests import ClientDisconnect
+
+    async def disconnected_json():
+        raise ClientDisconnect()
+
+    profile_dir = str(root / 'profiles' / 'beta')
+    state = SimpleNamespace()
+    request = SimpleNamespace(
+        method='GET',
+        url=SimpleNamespace(path='/api/sessions'),
+        query_params=QueryParams(''),
+        headers=Headers({native_http.HEADER: 'ticket-1'}),
+        json=disconnected_json,
+        state=state,
+    )
+    monkeypatch.setattr(native_http, '_native_store', lambda req, tickets: (object(), object()))
+    monkeypatch.setattr(
+        native_http,
+        '_redeem_http_ticket',
+        lambda store, tok, req: {'profile_id': profile_dir, 'purpose': 'native-http'},
+    )
+    import gateway.session_authorities as sa
+    monkeypatch.setattr(sa, 'authority_for_profile_id', lambda runner, pid: object())
+
+    response = asyncio.run(native_http.authenticate_native_http(request))
+    assert response is not None
+    assert response.status_code == 499
+    assert not hasattr(state, 'native_http_principal')
