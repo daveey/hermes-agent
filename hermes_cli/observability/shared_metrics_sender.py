@@ -150,7 +150,7 @@ def reconcile_send_consent(
     connection.execute(
         """
         INSERT INTO consent_marks(name, stamp) VALUES ('obs', ?)
-        ON CONFLICT(name) DO UPDATE SET stamp = MAX(stamp, excluded.stamp)
+        ON CONFLICT(name) DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)
         """,
         (stamp,),
     )

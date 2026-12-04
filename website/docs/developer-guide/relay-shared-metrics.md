@@ -5,6 +5,39 @@ description: "NeMo Relay shared metrics: what is exported, consent and retention
 
 # NeMo Relay Shared Metrics
 
+## Optional Aurora primary storage
+
+An operator-activated Aurora home stores counters, once-only latches, send-consent
+windows and immutable package/send state through CP's scoped `shared_metrics`
+SQL endpoint instead of opening `telemetry/shared_metrics/metrics.sqlite3`.
+These atomic consent/outbox relationships are not a pure time-series workload;
+a VictoriaMetrics projection cannot replace them. Activation does not enable
+collection or upload. Explicit fixture paths retain SQLite for local tests.
+
+Deploy CP migration `035_shared_metrics.sql` and its matching bridge first.
+For an explicitly opted-out home with no counters, packages, consent windows or
+install identity/latches, run:
+
+```
+python -m hermes_cli.observability.metrics_store.activate_empty
+```
+
+Use the installed Hermes runtime interpreter and the target profile's home/config.
+The command requires Aurora-primary configuration, reads SQLite in read-only
+mode, copies the schema/consent-clock state with conflict-ignore inserts, verifies
+a five-second size/mtime_ns quiet fence (including sidecars), atomically publishes
+`shared-metrics-aurora-primary.json`, then performs a catch-up pass. It refuses
+nonempty history rather than losing it. A nonempty home needs a full-history
+importer and is not authorized by this empty-store command.
+
+The receipt binds version 1 to `metrics-` plus the existing host/home scope hash.
+Unreadable/mismatched receipts or unavailable primary storage fail closed; they
+never open the retired SQLite file. A post-activation catch-up failure leaves
+primary selection sticky. Do not stop the gateway for exclusion. Verify loaded
+writer selection and no open descriptors, retain mtime/size evidence, and only
+quarantine the old file after 24 hours with no writes.
+
+
 Hermes includes NeMo Relay as a normal runtime dependency on platforms for
 which Relay publishes a native wheel. The shared-metrics integration is built
 into Hermes and does not require a Hermes observability plugin. Hermes remains

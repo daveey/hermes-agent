@@ -31,6 +31,7 @@ from .shared_metrics_contract import (
     counter_dimensions_are_valid,
 )
 from .shared_metrics_drift import conform_counter_dimensions, counter_dimensions_shape_is_known
+from .metrics_store.aurora import Connection as AuroraConnection, live_config
 
 
 _PACKAGE_SCHEMA_VERSION = "hermes.shared_metrics.v4"
@@ -133,7 +134,7 @@ _INCREMENT_COUNTER_SQL = """
                 period_start, metric_name, hermes_version, os_family, architecture,
                 install_method, dimensions_json
             )
-            DO UPDATE SET value = value + excluded.value
+            DO UPDATE SET value = counter_aggregates.value + excluded.value
             """
 # (column, declaration) added to package_outbox for transmission bookkeeping.
 _SEND_COLUMNS = (
@@ -214,7 +215,9 @@ class SharedMetricsStore:
         self.outbox_directory = outbox_directory or root / "outbox"
         _ensure_private(self.database_path.parent, 0o700)
         _ensure_private(self.outbox_directory, 0o700)
-        _ensure_private(self.database_path, 0o600)
+        self._primary = live_config(self.database_path)
+        if self._primary is None:
+            _ensure_private(self.database_path, 0o600)
         self._ensure_schema()
         self._deferred: list[Callable[[sqlite3.Connection], None]] = []
         self._deferred_lock = threading.Lock()
@@ -510,8 +513,9 @@ class SharedMetricsStore:
     @contextmanager
     def _connection(
         self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS
-    ) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000)
+    ) -> Iterator[sqlite3.Connection | AuroraConnection]:
+        connection = (AuroraConnection(self._primary) if self._primary is not None
+                      else sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000))
         try:
             connection.row_factory = sqlite3.Row
             connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
@@ -658,7 +662,7 @@ class SharedMetricsStore:
         # underneath packages that already exist.
         connection.execute(
             "INSERT INTO consent_marks(name, stamp) VALUES ('data', ?)"
-            " ON CONFLICT(name) DO UPDATE SET stamp = MAX(stamp, excluded.stamp)",
+            " ON CONFLICT(name) DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)",
             (payload["period_end"],),
         )
         self._mark_packaged(connection, rows, period_value, resource_values)

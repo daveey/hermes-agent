@@ -1411,7 +1411,9 @@ def _reconcile_send_consent_once() -> None:
         # Probe WITHOUT constructing a store: the constructor creates the directory and
         # schema as a side effect, which would make the skip below dead code.
         default_path = get_hermes_home() / "telemetry" / "shared_metrics" / "metrics.sqlite3"
-        if not resolved.send and not default_path.exists():
+        from .metrics_store.aurora import receipt_path
+
+        if not resolved.send and not default_path.exists() and not receipt_path(get_hermes_home()).exists():
             return
         _reconcile_store_consent(SharedMetricsStore(), resolved.send)
     except Exception:
