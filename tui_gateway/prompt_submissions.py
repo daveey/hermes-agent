@@ -113,7 +113,10 @@ def _submission_transition(session: dict, submission_id: str, state: str,
     metadata = {"submission_id": submission_id, "state": state, "nonce": nonce}
     if work is not None:
         metadata["work"] = work
-    dedupe = submission_id if not predecessor else f"{submission_id}:{state}:{predecessor}"
+    # Replay and refusal compete for ONE successor of a handoff token. A stale read in
+    # another process must not append a release after that token already granted a replay.
+    edge = "handoff" if state in {"forwarded", "refused"} else state
+    dedupe = submission_id if not predecessor else f"{submission_id}:{edge}:{predecessor}"
     try:
         if state == "reserved" and _ensure_session_db_row(session) is False:
             return None
@@ -153,6 +156,13 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
             if record.get("state") == "reserved":
                 return _err(rid, 4009, "submission admission unresolved; refusing duplicate dispatch")
             if record.get("state") in {"forwarded", "owner_terminal"}:
+                if record["state"] == "forwarded":
+                    # A second handoff revokes the first invocation's release authority BEFORE
+                    # dialing. Its owner ACK may arrive after that first invocation refuses.
+                    replay = _submission_transition(session, submission_id, "forwarded", record.get("nonce", ""))
+                    if replay is None:
+                        return _err(rid, 4009, "submission owner replay fence unavailable; nothing forwarded")
+                    session.setdefault("_submission_forward_tokens", {})[submission_id] = replay["nonce"]
                 ledger[submission_id] = "forwarded"
             elif record.get("state") != "admitted":
                 work = {"text": (params or {}).get("text", ""), "queued": bool((params or {}).get("queued"))}
@@ -170,9 +180,15 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                      "session_id": sid})
 
 
-def _submission_release(session: dict, submission_id: str, *, refused_forward: bool = False) -> None:
+def _submission_release(session: dict, submission_id: str, *, refused_forward: bool = False,
+                        forward_token: str | None = None) -> None:
     """Release proven refusals only; forwarding requires explicit evidence of no handoff/commit."""
     with _RESERVE_LOCK:
+        if refused_forward:
+            record = _submission_record(session, submission_id)
+            if (not forward_token or record is None or record.get("state") != "forwarded"
+                    or record.get("nonce") != forward_token):
+                return  # another handoff (even without its ACK) or unreadable custody forbids release
         tokens = session.get("_submission_forward_tokens" if refused_forward else "_submission_reservations", {})
         nonce = tokens.get(submission_id)
         if nonce:
@@ -188,7 +204,7 @@ def _submission_release(session: dict, submission_id: str, *, refused_forward: b
         _submission_ledger(session).pop(submission_id, None)
 
 
-def _submission_forward(session: dict, submission_id: str | None) -> bool:
+def _submission_forward(session: dict, submission_id: str | None) -> str | bool:
     """Durably select the owner BEFORE the network handoff. Never fall back to local execution."""
     if submission_id is None:
         return True
@@ -202,7 +218,7 @@ def _submission_forward(session: dict, submission_id: str | None) -> bool:
         with session["history_lock"]:
             session.setdefault("_submission_forward_tokens", {})[submission_id] = forwarded["nonce"]
             session.setdefault("_submission_owner_unresolved", set()).add(submission_id)
-    return True
+    return forwarded["nonce"]
 
 
 def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, params: dict) -> dict:
@@ -285,17 +301,28 @@ def _submission_pending(session: dict) -> list[dict]:
     return rows
 
 
+def _submission_snapshot(session: dict) -> dict:
+    """Unfenced pending projection, or no field when absence cannot be authoritative."""
+    if "_submission_ledger" not in session:
+        return {}
+    # Like the other session-info fields this is readable by callers already holding history_lock.
+    # Never acquire that non-reentrant lock here; publication holds it around snapshot + cache update.
+    if session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved"):
+        return {}
+    return {"pending_submissions": _submission_pending(session)}
+
+
 def _submission_publish(sid: str, session: dict) -> None:
-    """Emit ``pending_submissions`` when it changed; sessions that never saw an identity stay quiet."""
+    """Push changed snapshots; resume also reads them independently of this global push cache."""
     if "_submission_ledger" not in session:
         return
     with session["history_lock"]:
-        # No authoritative absence until every durable forwarded identity has an owner observation.
-        if session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved"):
-            return
         if not session.get("running"):
             session.pop("_turn_submission_ids", None)
-        listed = _submission_pending(session)
+        snapshot = _submission_snapshot(session)
+        if not snapshot:
+            return
+        listed = snapshot["pending_submissions"]
         if listed == session.get("_submission_listed"):
             return
         session["_submission_listed"] = listed

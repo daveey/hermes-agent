@@ -761,14 +761,15 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         if _unstage_refused_images(session):
             why = "an image cannot join its queue, so it was removed from this message"
     else:
-        if not _submission_forward(session, _submission_id_param(params)):
+        forward_token = _submission_forward(session, _submission_id_param(params))
+        if not forward_token:
             return _err(rid, 4009, "submission owner reservation unavailable; nothing forwarded")
         try:
             receipt = owner_forward.forward_prompt(sid, session, text, submission_id=_submission_id_param(params))
         except owner_forward.OwnerNotRunning:
             identity = _submission_id_param(params)
             if identity is not None:
-                _submission_release(session, identity, refused_forward=True)
+                _submission_release(session, identity, refused_forward=True, forward_token=forward_token)
             return not_owned  # discovery failed before any handoff
         except owner_forward.OwnerUnconfirmed:
             return _err(rid, 4090, "The gateway is running a turn in this chat and did not confirm your message"
@@ -777,7 +778,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         except Exception as exc:  # every owner failure is the same named refusal
             identity = _submission_id_param(params)
             if identity is not None and isinstance(exc, owner_forward.OwnerRefused):
-                _submission_release(session, identity, refused_forward=True)
+                _submission_release(session, identity, refused_forward=True, forward_token=forward_token)
             logger.info("forwarding prompt for %s to the owner failed: %s",
                         session.get("session_key") or sid, exc, exc_info=True)
             why = str(exc) if isinstance(exc, owner_forward.OwnerUnavailable) else "the gateway refused it"

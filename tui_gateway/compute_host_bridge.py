@@ -347,6 +347,7 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     if not frame.get("session_info_emitted"):
         _emit("session.info", sid, info)
     _drain_queued_prompt(rid, sid, session)
+    _submission_publish(sid, session)
     try:
         from hermes_cli.web_server_skew_exit import draining as _backend_draining
     except ImportError:
