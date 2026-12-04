@@ -1,0 +1,161 @@
+{
+  "schema": "cooperative_source_inventory_v1",
+  "scope": "source_only_not_loaded_closure_or_runtime_proof",
+  "repository": "softmax-universe/daveey-hermes",
+  "branch": "main",
+  "source_sha": "d82b2300a17b54b24f51814fac6d360dee5cce1a",
+  "supplements": "docs/cooperative-update-source-inventory.json",
+  "files": [
+    {
+      "path": "agent/interrupt_control.py",
+      "bytes": 23680,
+      "sha256": "91c5a76f05b641aeca447cd2ab8c8f2e8164354f2e91d3ba57a776423fa8db94",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/agent/interrupt_control.py",
+      "symbols": [
+        {
+          "name": "interrupt",
+          "line": 163,
+          "end_line": 270,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "steer",
+          "line": 310,
+          "end_line": 321,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "redirect",
+          "line": 323,
+          "end_line": 384,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "_drain_pending_redirect",
+          "line": 391,
+          "end_line": 396,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "_drain_pending_steer",
+          "line": 398,
+          "end_line": 408,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "_drain_leftover_steer",
+          "line": 410,
+          "end_line": 417,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "withdraw_steer",
+          "line": 419,
+          "end_line": 432,
+          "kind": "FunctionDef"
+        }
+      ]
+    },
+    {
+      "path": "agent/agent_runtime_helpers.py",
+      "bytes": 178787,
+      "sha256": "5067f7e8829f67983a03d5c401b6c082e753b540172d1aedae5025545dfa992c",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/agent/agent_runtime_helpers.py",
+      "symbols": [
+        {
+          "name": "apply_pending_steer_to_tool_results",
+          "line": 3162,
+          "end_line": 3200,
+          "kind": "FunctionDef"
+        }
+      ]
+    },
+    {
+      "path": "agent/turn_finalizer.py",
+      "bytes": 52584,
+      "sha256": "95d480107c5a4ac6563eb66e09c4e440fefb8976875e8f90ba0f7aa83b68894e",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/agent/turn_finalizer.py",
+      "symbols": []
+    },
+    {
+      "path": "gateway/session_pending_controls.py",
+      "bytes": 6767,
+      "sha256": "34b244baba53c886e7efdef065d37447a6605bb9989fcffae78c721b3220bcf8",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/gateway/session_pending_controls.py",
+      "symbols": [
+        {
+          "name": "respond",
+          "line": 76,
+          "end_line": 112,
+          "kind": "FunctionDef"
+        }
+      ]
+    },
+    {
+      "path": "gateway/session_authority.py",
+      "bytes": 100206,
+      "sha256": "fa19368f2c6d76331a4e34218becf93427c234a8ad3585ac529e8573652773a7",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/gateway/session_authority.py",
+      "symbols": [
+        {
+          "name": "interrupt",
+          "line": 1025,
+          "end_line": 1055,
+          "kind": "AsyncFunctionDef"
+        },
+        {
+          "name": "steer_agent",
+          "line": 1085,
+          "end_line": 1101,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "adopt_agent",
+          "line": 1103,
+          "end_line": 1122,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "respond",
+          "line": 1164,
+          "end_line": 1178,
+          "kind": "AsyncFunctionDef"
+        }
+      ]
+    },
+    {
+      "path": "gateway/session_busy_controls.py",
+      "bytes": 13798,
+      "sha256": "759c239ed0cdb4e1b27c1655cf45b7f81dca42e8e5805385cee789913961b729",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/gateway/session_busy_controls.py",
+      "symbols": [
+        {
+          "name": "correct",
+          "line": 193,
+          "end_line": 238,
+          "kind": "AsyncFunctionDef"
+        }
+      ]
+    },
+    {
+      "path": "gateway/session_queued_controls.py",
+      "bytes": 14413,
+      "sha256": "0fcc42c3ca31b054c5d500d8c55139714673d44712e5c4d063ef6d8761b36323",
+      "immutable_url": "https://github.com/softmax-universe/daveey-hermes/blob/d82b2300a17b54b24f51814fac6d360dee5cce1a/gateway/session_queued_controls.py",
+      "symbols": [
+        {
+          "name": "_deliver",
+          "line": 123,
+          "end_line": 134,
+          "kind": "FunctionDef"
+        },
+        {
+          "name": "steer_queued",
+          "line": 137,
+          "end_line": 192,
+          "kind": "AsyncFunctionDef"
+        }
+      ]
+    }
+  ]
+}

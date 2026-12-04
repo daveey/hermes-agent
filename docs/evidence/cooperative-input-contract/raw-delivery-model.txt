@@ -1,0 +1,28 @@
+MODEL ONLY: no runtime imports, socket, CP/PG, journal/fsync, genuine prompt or provider proof
+test_bool_sequence_refuses (__main__.ModelTests.test_bool_sequence_refuses) ... ok
+test_chain_gap_refuses (__main__.ModelTests.test_chain_gap_refuses) ... ok
+test_changed_event_refuses (__main__.ModelTests.test_changed_event_refuses) ... ok
+test_claim_first_blocks_prepare_after_any_age (__main__.ModelTests.test_claim_first_blocks_prepare_after_any_age) ... ok
+test_claim_reply_loss_retains_exclusion (__main__.ModelTests.test_claim_reply_loss_retains_exclusion) ... ok
+test_closed_chain_valid (__main__.ModelTests.test_closed_chain_valid) ... ok
+test_complete_drain_then_terminal_then_finish (__main__.ModelTests.test_complete_drain_then_terminal_then_finish) ... ok
+test_corrupt_journal_refuses_all_progress (__main__.ModelTests.test_corrupt_journal_refuses_all_progress) ... ok
+test_death_never_clears_exclusion (__main__.ModelTests.test_death_never_clears_exclusion) ... ok
+test_document_prints_exact_local_types (__main__.ModelTests.test_document_prints_exact_local_types) ... ok
+test_durable_arm_before_call_is_not_never_armed (__main__.ModelTests.test_durable_arm_before_call_is_not_never_armed) ... ok
+test_extra_field_refuses (__main__.ModelTests.test_extra_field_refuses) ... ok
+test_lost_finish_ack_never_calls_again (__main__.ModelTests.test_lost_finish_ack_never_calls_again) ... ok
+test_only_single_live_task_invokes (__main__.ModelTests.test_only_single_live_task_invokes) ... ok
+test_pending_arm_excludes_refusal (__main__.ModelTests.test_pending_arm_excludes_refusal) ... ok
+test_pending_arm_failed_durability_does_not_call (__main__.ModelTests.test_pending_arm_failed_durability_does_not_call) ... ok
+test_post_arm_ambiguous_return_keeps_debt (__main__.ModelTests.test_post_arm_ambiguous_return_keeps_debt) ... ok
+test_prepare_first_blocks_claim (__main__.ModelTests.test_prepare_first_blocks_claim) ... ok
+test_refuse_after_started_before_arm (__main__.ModelTests.test_refuse_after_started_before_arm) ... ok
+test_refuse_before_started (__main__.ModelTests.test_refuse_before_started) ... ok
+test_return_is_not_drain (__main__.ModelTests.test_return_is_not_drain) ... ok
+test_settlement_nonrecursive_projection (__main__.ModelTests.test_settlement_nonrecursive_projection) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 0.001s
+
+OK
