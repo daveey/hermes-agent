@@ -174,14 +174,14 @@ def _provider_for_home(home: Path) -> str:
 
     Storage ownership is not a prompt/runtime config snapshot. Loading the merged process config here can
     initialize a deleted home from a health probe and leak a parent's frozen provider into an isolated job.
-    The cached file reader never creates directories, repairs YAML or backs up the configuration.
+    The raw ConfigBackend reader never initializes homes or merges a runtime snapshot.
     """
     if _aurora_selected():
         return _AURORA
-    from utils import load_yaml_file_readonly
+    from hermes_cli.config_backend import read_config_doc_readonly
 
     try:
-        loaded = load_yaml_file_readonly(home / "config.yaml")
+        loaded = read_config_doc_readonly(home / "config.yaml")
     except FileNotFoundError:
         loaded = None
     if loaded is not None and not isinstance(loaded, dict):

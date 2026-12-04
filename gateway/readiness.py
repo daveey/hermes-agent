@@ -26,10 +26,11 @@ def _probe_state_db(home: Path) -> dict[str, Any]:
     (#72046). ``detail="corrupt"`` is the one reason string consumers key off."""
     from persistence_assembly import profile_scope, storage_health
     from hermes_yaml import YAMLError
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         probe = storage_health(profile_scope(home=home)).probe()
-    except (OSError, ValueError, YAMLError) as exc:
+    except (OSError, ValueError, YAMLError, ConfigBackendUnavailable) as exc:
         # Unknown ownership is unavailable, never permission to probe a SQLite fallback.
         return _check("unavailable", f"store selection refused ({type(exc).__name__})")
     return _check(probe.status, probe.detail)
