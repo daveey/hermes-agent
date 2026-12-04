@@ -20,10 +20,12 @@ from tests.hermes_cli.test_aurora_notification_bindings import KEY
                                   '--boa default ', '--boa=default ',
                                   '--boar default ', '--boar=default '])
 @pytest.mark.parametrize('action', ['notify-subscribe', 'notify-unsubscribe'])
+@pytest.mark.parametrize('wrapped', [False, True])
+@pytest.mark.parametrize('wrapped_board', [False, True])
 @pytest.mark.parametrize('extra', ['', '--session-id current-sid --platform telegram --chat-id current-chat',
                                    '--session-id foreign-sid', '--chat-id foreign-chat',
                                    '--platform discord', '--thread-id foreign-thread'])
-async def test_messaging_notification_identity(monkeypatch, action, extra, board):
+async def test_messaging_notification_identity(monkeypatch, action, extra, board, wrapped, wrapped_board):
     clear_session_vars([])
     monkeypatch.setattr(aurora_kanban, 'is_enabled', lambda: True)
     monkeypatch.setattr(control_plane, 'configured_url', lambda *a: 'https://cp.example')
@@ -40,6 +42,11 @@ async def test_messaging_notification_identity(monkeypatch, action, extra, board
                              profile='default')
     runner = SimpleNamespace(async_session_store=SimpleNamespace(
         get_or_create_session=AsyncMock(return_value=SimpleNamespace(session_id='current-sid'))))
+    # POSIX shlex preserves the inner pair; run_slash removes it again.
+    if wrapped:
+        action = f"'\"{action}\"'"
+    if wrapped_board:
+        board = ' '.join(f"'\"{token}\"'" for token in board.split()) + ' '
     event = MessageEvent(text=f'/kanban {board}{action} card-a {extra}', source=source)
     output = await GatewayRunner._handle_kanban_command(runner, event)
     if 'foreign' in extra or 'discord' in extra:
