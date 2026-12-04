@@ -14,7 +14,8 @@ def test_reconnect_resume_includes_started_and_queued_identities(live):
     emitted.clear()
     response = server.handle_request({"id": "resume", "method": "session.resume", "params": {"session_id": key}})
     assert response["result"]["info"].get("pending_submissions") == expected, response
-    assert server._session_info(None, server._sessions[sid]).get("pending_submissions") == expected
+    assert "pending_submissions" not in server._session_info(None, server._sessions[sid])
+    assert server._fallback_session_info(server._sessions[sid])["pending_submissions"] == expected
 
 
 @pytest.mark.parametrize("unknown", ["_submission_reconciliation_unknown", "_submission_owner_unresolved"])

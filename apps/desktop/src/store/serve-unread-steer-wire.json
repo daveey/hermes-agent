@@ -1,0 +1,5 @@
+[
+  [{"admission_id":"original","input_id":"original","status":"started","user":""}],
+  [{"admission_id":"original","input_id":"original","status":"started","user":""},{"admission_id":"correction","input_id":"correction","status":"started","user":"unread correction","steering":true}],
+  [{"admission_id":"correction","input_id":"correction","status":"queued","user":"unread correction"}]
+]

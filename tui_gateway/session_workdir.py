@@ -488,6 +488,7 @@ def _emit_settled_session_info(sid: str, session: dict, agent) -> None:
     except Exception:
         logger.debug("failed to reconcile settled session cwd", exc_info=True)
     _emit("session.info", sid, _session_info(agent, session))
+    _submission_publish(sid, session)
 
 
 def _session_source(session: dict | None) -> str:

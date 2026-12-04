@@ -366,8 +366,10 @@ def _submission_pending(session: dict) -> list[dict]:
             for i in envelope.get("submission_ids") or ():
                 texts[i] = envelope.get("text") if isinstance(envelope.get("text"), str) else ""
     if session.get("running"):
+        steers = {identity: text for _, _, text, identity in session.get("_submission_steers", ())}
         for i in session.get("_turn_submission_ids") or ():
-            rows.append({"admission_id": i, "input_id": i, "status": "started", "user": ""})
+            rows.append({"admission_id": i, "input_id": i, "status": "started", "user": steers.get(i, ""),
+                         **({"steering": True} if i in steers else {})})
     for i in _submission_queued_ids(session):
         rows.append({"admission_id": i, "input_id": i, "status": "queued", "user": texts.get(i, "")})
     return rows
