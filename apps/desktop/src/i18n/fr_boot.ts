@@ -88,19 +88,28 @@ export const frBoot = {
     },
     updateHold: {
       title: 'Une mise à jour précédente bloque encore Hermes',
+      titleCheckoutLock: 'Une autre mise à jour ou compilation bloque Hermes',
       titleUnverified: 'Hermes ne peut pas confirmer la fin de la dernière mise à jour',
       description:
         "Hermes attend avant de démarrer pour ne pas charger des fichiers qu'une mise à jour modifie peut-être encore. Il démarre tout seul dès que le blocage cesse.",
+      descriptionCheckoutLock:
+        "Hermes attend avant de démarrer pendant qu'une autre mise à jour ou compilation de bureau détient le verrou d'installation. Il démarre tout seul dès que le verrou est libéré.",
       heldByProcess: pid =>
         `La mise à jour (processus ${pid}) s'est terminée, mais un processus qu'elle a lancé bloque encore l'installation de Hermes.`,
       heldUnknown:
         "Une mise à jour s'est terminée, mais un processus qu'elle a lancé bloque encore l'installation de Hermes.",
+      heldByCheckoutProcess: pid =>
+        `Le processus ${pid} détient actuellement le verrou d'installation de Hermes (par exemple, une compilation Hermes Desktop ou une mise à jour).`,
+      heldCheckoutUnknown:
+        "Un autre processus détient actuellement le verrou d'installation de Hermes (par exemple, une compilation Hermes Desktop ou une mise à jour).",
       unverified:
         "L'assistant de mise à jour n'a pas pu vérifier qui détient l'installation de Hermes. Hermes continue de vérifier.",
       since: time => `En attente depuis ${time}`,
       lastChecked: time => `Dernière vérification ${time}`,
       recoveryHint:
         "Cela se règle généralement en quelques minutes. Sinon : quittez Hermes, arrêtez les processus git ou hermes restants (ou redémarrez l'ordinateur), puis rouvrez Hermes.",
+      recoveryHintCheckoutLock:
+        "Cela se libère automatiquement une fois la compilation ou la mise à jour terminée. Si cela semble bloqué, vérifiez qu'aucune compilation hermes desktop ou mise à jour n'est en cours.",
       checkAgain: 'Vérifier à nouveau',
       quit: 'Quitter Hermes',
       openLogs: 'Ouvrir les journaux',
@@ -108,6 +117,9 @@ export const frBoot = {
       confirmTitle: 'Démarrer Hermes alors que la mise à jour le bloque encore ?',
       confirmBody:
         'Le processus de mise à jour restant modifie peut-être encore les fichiers de Hermes. Démarrer maintenant peut charger une installation à moitié mise à jour, qui risque de ne pas fonctionner avant une nouvelle mise à jour. Hermes consigne ce choix dans son journal et laisse le marqueur de mise à jour en place.',
+      confirmCheckoutTitle: "Démarrer Hermes alors que le verrou d'installation est détenu ?",
+      confirmCheckoutBody:
+        'Une autre mise à jour ou compilation de bureau modifie peut-être encore les fichiers de Hermes. Démarrer maintenant peut charger une installation incomplète. Hermes consigne ce choix dans son journal.',
       confirmKeepWaiting: 'Continuer à attendre',
       confirmStart: 'Démarrer quand même',
       startAnywayRefused:

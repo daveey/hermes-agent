@@ -11,7 +11,7 @@ import path from 'path'
 
 import { afterEach, describe, test } from 'vitest'
 
-import { formatCreateTime, markerPath, processCreateTimeSync } from './update-marker'
+import { formatCreateTime, inspectCheckoutLockHolder, markerPath, processCreateTimeSync } from './update-marker'
 import {
   allowStartOverHold,
   HELD_REPROBE_MS,
@@ -24,6 +24,7 @@ import {
   PRIMARY_HOLD_OWNER,
   requestHoldRecheck,
   resetHoldStateForTests,
+  startAnywayLogLine,
   UpdateHoldBoard
 } from './update-marker-gate'
 import { cleanupMarkerFixtures, deadPid, liveOwner, minutesAgo, tmpHome } from './update-marker.test-helpers'
@@ -352,7 +353,13 @@ describe.skipIf(process.platform === 'win32')('gate over a dead marker (R6)', ()
 
     assert.equal(await hasLiveMarker(), true, 'no marker, checkout lock held: parked')
     assert.deepEqual(helperCalls(home), [`--marker-op reclaim --install-root ${root}`])
-    assert.deepEqual([states[0]?.verdict, states[0]?.ownerPid, states[0]?.blocking], ['held', null, true])
+    assert.deepEqual(
+      [states[0]?.verdict, states[0]?.source, states[0]?.ownerPid, states[0]?.livePid, states[0]?.blocking],
+      ['held', 'checkout', null, null, true]
+    )
+    assert.match(heldWaitMessage(states[0]!), /Another update or build currently holds the Hermes install lock/)
+    assert.doesNotMatch(heldWaitMessage(states[0]!), /exited/)
+    assert.match(startAnywayLogLine(states[0]!), /checkout lock is held with no update marker/)
     assert.equal(fs.existsSync(markerPath(home)), false, 'Desktop creates nothing')
 
     requestHoldRecheck()
@@ -368,11 +375,44 @@ describe.skipIf(process.platform === 'win32')('gate over a dead marker (R6)', ()
       )
     }
   })
+
+  test('no marker + live checkout lock holder: surfaces source=checkout and livePid', async () => {
+    const { root, home } = fakeHelperCheckout()
+    const owner = await liveOwner()
+    const ct = processCreateTimeSync(owner.pid)
+    assert.ok(ct !== null)
+    const lockFile = path.join(root, '.hermes-update.lock')
+    fs.writeFileSync(lockFile, `${owner.pid}\n${minutesAgo(1)}\nct:${formatCreateTime(ct)}\n`)
+    fs.writeFileSync(path.join(home, 'helper-verdict'), 'held')
+
+    const states: HeldState[] = []
+
+    const probe = liveMarkerProbe({
+      hermesHome: home,
+      reclaim: () => runMarkerHelper('reclaim', { updateRoot: root, hermesHome: home, isWindows: false }),
+      checkoutLockMayBeHeld: () => checkoutLockMayBeHeld(root, false),
+      inspectCheckoutLock: () => inspectCheckoutLockHolder(lockFile),
+      onHeld: s => states.push(s)
+    })
+
+    assert.equal(await probe(), true)
+    assert.equal(states[0]?.source, 'checkout')
+    assert.equal(states[0]?.ownerPid, null)
+    assert.equal(states[0]?.livePid, owner.pid)
+    assert.match(heldWaitMessage(states[0]!), new RegExp(`process ${owner.pid}`))
+    assert.match(startAnywayLogLine(states[0]!), new RegExp(`process ${owner.pid}`))
+
+    // Dead PID or missing lock file returns null.
+    fs.writeFileSync(lockFile, `${await deadPid()}\n${minutesAgo(1)}\n`)
+    assert.equal(await inspectCheckoutLockHolder(lockFile), null)
+    assert.equal(await inspectCheckoutLockHolder(path.join(root, 'missing.lock')), null)
+  })
 })
 
 test("a pool/profile hold reaches the screen when the primary shows none; the primary's own clear never drops it (R8 M6)", () => {
   const state = (holdId: string): HeldState => ({
     verdict: 'held',
+    source: 'marker',
     ownerPid: 7,
     livePid: null,
     holdId,
@@ -454,6 +494,7 @@ test('without a protocol-2 script the gate judges dead = not running and deletes
 describe('holdTicker', () => {
   const state = (blocking: boolean): HeldState => ({
     verdict: 'held',
+    source: 'marker',
     ownerPid: 7,
     livePid: null,
     holdId: 'h1',

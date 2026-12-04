@@ -3,10 +3,19 @@
 // and the renderer (src/global.d.ts), so the wire shape has one definition.
 export interface UpdateHoldWire {
   holdId: string
-  /** `held`: a leftover process holds the checkout lock; `busy`/`error`: ownership could not be verified. */
+  /** `held`: a process holds the checkout lock; `busy`/`error`: ownership could not be verified. */
   verdict: 'held' | 'busy' | 'error'
+  /**
+   * `'checkout'`: no update marker exists — the checkout lock is held directly
+   * (e.g. a `hermes desktop` build or an update before/after its marker).
+   * `'marker'` (or omitted): a dead/malformed update marker exists and a
+   * leftover process still holds the checkout lock.
+   */
+  source?: 'marker' | 'checkout'
   /** The update process that wrote the marker (exited), when known. */
   ownerPid: number | null
+  /** Live process holding the checkout lock when `source === 'checkout'`, if known. */
+  livePid?: number | null
   /** Epoch ms the hold was first seen. */
   since: number
   /** Epoch ms of the latest check. */

@@ -93,17 +93,26 @@ export const enBoot = {
     },
     updateHold: {
       title: 'An earlier update still holds Hermes',
+      titleCheckoutLock: 'Another update or build holds Hermes',
       titleUnverified: "Hermes can't confirm the last update finished",
       description:
         "Hermes is holding off on starting so it can't load files an update may still be changing. It starts by itself as soon as the hold ends.",
+      descriptionCheckoutLock:
+        'Hermes is holding off on starting while another update or desktop build holds the install lock. It starts by itself as soon as the lock is released.',
       heldByProcess: pid =>
         `The update (process ${pid}) exited, but a process it started still holds the Hermes install.`,
       heldUnknown: 'An update exited, but a process it started still holds the Hermes install.',
+      heldByCheckoutProcess: pid =>
+        `Process ${pid} currently holds the Hermes install lock (for example, a Hermes Desktop build or update).`,
+      heldCheckoutUnknown:
+        'Another process currently holds the Hermes install lock (for example, a Hermes Desktop build or update).',
       unverified: "The update helper couldn't check who owns the Hermes install right now. Hermes keeps checking.",
       since: time => `Waiting since ${time}`,
       lastChecked: time => `Last checked ${time}`,
       recoveryHint:
         'This usually clears in a few minutes. If it does not: quit Hermes, end leftover git or hermes processes (or restart the computer), then open Hermes again.',
+      recoveryHintCheckoutLock:
+        'This clears automatically once the build or update finishes. If it seems stuck, check for a running hermes desktop build or update process.',
       checkAgain: 'Check again',
       quit: 'Quit Hermes',
       openLogs: 'Open logs',
@@ -111,6 +120,9 @@ export const enBoot = {
       confirmTitle: 'Start Hermes while the update still holds it?',
       confirmBody:
         "The leftover update process may still be changing Hermes' files. Starting now can load a half-updated install, which may not work until you run the update again. Hermes records this choice in its log and leaves the update marker in place.",
+      confirmCheckoutTitle: 'Start Hermes while the install lock is held?',
+      confirmCheckoutBody:
+        "Another update or desktop build may still be changing Hermes' files. Starting now can load a half-built or half-updated install. Hermes records this choice in its log.",
       confirmKeepWaiting: 'Keep waiting',
       confirmStart: 'Start anyway',
       startAnywayRefused: 'What holds the install changed before Hermes could start. Review it and try again.'

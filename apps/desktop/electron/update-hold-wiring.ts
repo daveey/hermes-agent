@@ -9,7 +9,7 @@ import type { IpcMain, IpcMainInvokeEvent } from 'electron'
 
 import { type UpdateGateDeps, waitForUpdateClearance, type WaitForUpdateClearanceOptions } from './update-gate'
 import type { UpdateHoldWire } from './update-hold-types'
-import { cachedCreateTimeProbe } from './update-marker'
+import { cachedCreateTimeProbe, inspectCheckoutLockHolder } from './update-marker'
 import {
   allowStartOverHold,
   type HeldState,
@@ -21,7 +21,7 @@ import {
   startAnywayLogLine,
   UpdateHoldBoard
 } from './update-marker-gate'
-import { checkoutLockMayBeHeld, runMarkerHelper } from './updater/marker-helper'
+import { checkoutLockMayBeHeld, checkoutLockPath, runMarkerHelper } from './updater/marker-helper'
 
 export interface MarkerGateCallbacks {
   onLiveMarker?: (marker: { startedAt: number | null; runId: string | null }) => void
@@ -55,6 +55,13 @@ export function markerGateProbe(host: MarkerGateHost, { onLiveMarker, onHeld, on
     onOverride,
     log: host.log,
     checkoutLockMayBeHeld: () => checkoutLockMayBeHeld(host.updateRoot(), host.isWindows),
+    inspectCheckoutLock: () => {
+      try {
+        return inspectCheckoutLockHolder(checkoutLockPath(host.updateRoot(), host.isWindows), { createTime })
+      } catch {
+        return Promise.resolve(null)
+      }
+    },
     // A missing or pre-protocol-2 script answers `unsupported`; one that
     // exists but cannot be read answers `error` (R8 M5).
     reclaim: () =>
@@ -87,7 +94,9 @@ export function createUpdateHoldScreen(host: UpdateHoldScreenHost) {
   const wire = (state: HeldState): UpdateHoldWire => ({
     holdId: state.holdId,
     verdict: state.verdict === 'live' ? 'held' : state.verdict,
+    source: state.source,
     ownerPid: state.ownerPid,
+    livePid: state.livePid,
     since: state.since,
     checkedAt: state.checkedAt,
     logPath: path.join(host.hermesHome, 'logs', 'update.log')
@@ -95,16 +104,25 @@ export function createUpdateHoldScreen(host: UpdateHoldScreenHost) {
 
   function render(state: HeldState, bootPhase: boolean) {
     const previous = current
-    const sameHold = previous?.holdId === state.holdId && previous.verdict === state.verdict
+
+    const sameHold =
+      previous?.holdId === state.holdId &&
+      previous.verdict === state.verdict &&
+      previous.source === state.source &&
+      previous.livePid === state.livePid
 
     if (sameHold && previous.checkedAt === state.checkedAt && host.bootHold()) {
       return
     }
 
     if (previous?.holdId !== state.holdId) {
+      const subject =
+        state.source === 'checkout'
+          ? `the checkout lock is ${state.verdict}${state.livePid ? ` (process ${state.livePid})` : ''} with no update marker`
+          : `the update marker is ${state.verdict}${state.ownerPid ? ` (update pid ${state.ownerPid}, exited)` : ''}`
+
       host.log(
-        `[updates] boot blocked: the update marker is ${state.verdict}` +
-          `${state.ownerPid ? ` (update pid ${state.ownerPid}, exited)` : ''}, hold ${state.holdId}; ` +
+        `[updates] boot blocked: ${subject}, hold ${state.holdId}; ` +
           'the backend stays stopped until the hold ends, the user quits, or the user confirms Start anyway'
       )
     }

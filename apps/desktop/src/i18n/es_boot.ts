@@ -86,18 +86,27 @@ export const esBoot = {
     },
     updateHold: {
       title: 'Una actualización anterior todavía retiene Hermes',
+      titleCheckoutLock: 'Otra actualización o compilación retiene Hermes',
       titleUnverified: 'Hermes no puede confirmar que la última actualización terminó',
       description:
         'Hermes espera antes de iniciar para no cargar archivos que una actualización quizá todavía esté cambiando. Se inicia solo en cuanto termine la retención.',
+      descriptionCheckoutLock:
+        'Hermes espera antes de iniciar mientras otra actualización o compilación de escritorio mantiene el bloqueo de instalación. Se inicia solo en cuanto se libere el bloqueo.',
       heldByProcess: pid =>
         `La actualización (proceso ${pid}) terminó, pero un proceso que inició todavía retiene la instalación de Hermes.`,
       heldUnknown: 'Una actualización terminó, pero un proceso que inició todavía retiene la instalación de Hermes.',
+      heldByCheckoutProcess: pid =>
+        `El proceso ${pid} mantiene actualmente el bloqueo de instalación de Hermes (por ejemplo, una compilación de Hermes Desktop o una actualización).`,
+      heldCheckoutUnknown:
+        'Otro proceso mantiene actualmente el bloqueo de instalación de Hermes (por ejemplo, una compilación de Hermes Desktop o una actualización).',
       unverified:
         'El asistente de actualización no pudo comprobar quién tiene la instalación de Hermes. Hermes sigue comprobando.',
       since: time => `Esperando desde ${time}`,
       lastChecked: time => `Última comprobación ${time}`,
       recoveryHint:
         'Esto suele resolverse en unos minutos. Si no: cierra Hermes, termina los procesos git o hermes que queden (o reinicia el equipo) y vuelve a abrir Hermes.',
+      recoveryHintCheckoutLock:
+        'Esto se resuelve automáticamente cuando termine la compilación o actualización. Si parece atascado, comprueba si hay una compilación de hermes desktop o una actualización en curso.',
       checkAgain: 'Comprobar de nuevo',
       quit: 'Salir de Hermes',
       openLogs: 'Abrir registros',
@@ -105,6 +114,9 @@ export const esBoot = {
       confirmTitle: '¿Iniciar Hermes mientras la actualización todavía lo retiene?',
       confirmBody:
         'El proceso de actualización restante quizá siga cambiando archivos de Hermes. Iniciar ahora puede cargar una instalación a medio actualizar, que puede no funcionar hasta que vuelvas a ejecutar la actualización. Hermes registra esta decisión y deja el marcador de actualización en su lugar.',
+      confirmCheckoutTitle: '¿Iniciar Hermes mientras el bloqueo de instalación está activo?',
+      confirmCheckoutBody:
+        'Otra actualización o compilación de escritorio quizá siga cambiando archivos de Hermes. Iniciar ahora puede cargar una instalación a medio compilar o actualizar. Hermes registra esta decisión.',
       confirmKeepWaiting: 'Seguir esperando',
       confirmStart: 'Iniciar de todos modos',
       startAnywayRefused:

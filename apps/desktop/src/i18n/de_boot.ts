@@ -89,19 +89,28 @@ export const deBoot = {
     },
     updateHold: {
       title: 'Ein früheres Update hält Hermes noch fest',
+      titleCheckoutLock: 'Ein anderes Update oder ein Build hält Hermes fest',
       titleUnverified: 'Hermes kann nicht bestätigen, dass das letzte Update fertig ist',
       description:
         'Hermes startet noch nicht, damit es keine Dateien lädt, die ein Update womöglich noch ändert. Sobald die Sperre endet, startet Hermes von selbst.',
+      descriptionCheckoutLock:
+        'Hermes startet noch nicht, während ein anderes Update oder ein Desktop-Build die Installationssperre hält. Sobald die Sperre freigegeben wird, startet Hermes von selbst.',
       heldByProcess: pid =>
         `Das Update (Prozess ${pid}) wurde beendet, aber ein von ihm gestarteter Prozess hält die Hermes-Installation noch fest.`,
       heldUnknown:
         'Ein Update wurde beendet, aber ein von ihm gestarteter Prozess hält die Hermes-Installation noch fest.',
+      heldByCheckoutProcess: pid =>
+        `Prozess ${pid} hält derzeit die Hermes-Installationssperre (z. B. ein Hermes-Desktop-Build oder ein Update).`,
+      heldCheckoutUnknown:
+        'Ein anderer Prozess hält derzeit die Hermes-Installationssperre (z. B. ein Hermes-Desktop-Build oder ein Update).',
       unverified:
         'Der Update-Helfer konnte gerade nicht prüfen, wem die Hermes-Installation gehört. Hermes prüft weiter.',
       since: time => `Wartet seit ${time}`,
       lastChecked: time => `Zuletzt geprüft ${time}`,
       recoveryHint:
         'Das löst sich meist in wenigen Minuten. Falls nicht: Hermes beenden, übrig gebliebene git- oder hermes-Prozesse beenden (oder den Computer neu starten) und Hermes erneut öffnen.',
+      recoveryHintCheckoutLock:
+        'Dies löst sich automatisch, sobald der Build oder das Update abgeschlossen ist. Falls es hängen bleibt, prüfen Sie laufende hermes-desktop-Build- oder Update-Prozesse.',
       checkAgain: 'Erneut prüfen',
       quit: 'Hermes beenden',
       openLogs: 'Logs öffnen',
@@ -109,6 +118,9 @@ export const deBoot = {
       confirmTitle: 'Hermes starten, obwohl das Update es noch festhält?',
       confirmBody:
         'Der übrig gebliebene Update-Prozess ändert womöglich noch Dateien von Hermes. Ein Start jetzt kann eine halb aktualisierte Installation laden, die erst nach einem erneuten Update wieder funktioniert. Hermes protokolliert diese Entscheidung und lässt die Update-Markierung bestehen.',
+      confirmCheckoutTitle: 'Hermes starten, obwohl die Installationssperre aktiv ist?',
+      confirmCheckoutBody:
+        'Ein anderes Update oder ein Desktop-Build ändert womöglich noch Dateien von Hermes. Ein Start jetzt kann eine unvollständig gebaute oder aktualisierte Installation laden. Hermes protokolliert diese Entscheidung.',
       confirmKeepWaiting: 'Weiter warten',
       confirmStart: 'Trotzdem starten',
       startAnywayRefused:

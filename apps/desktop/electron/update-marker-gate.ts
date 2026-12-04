@@ -63,12 +63,14 @@ export const HELPER_ERROR_ATTEMPTS = 3
 /** How long a blocking verdict must last in one wait before the boot shows the blocked screen. */
 export const HOLD_SCREEN_GRACE_MS = 5_000
 
-/** Why a dead marker still keeps the gate closed, as the script helper put it. */
+/** Why a dead marker or held checkout lock still keeps the gate closed, as the script helper put it. */
 export interface HeldState {
   verdict: 'held' | 'busy' | 'live' | 'error'
+  /** `'checkout'` when no update marker exists and only the checkout lock is held; `'marker'` otherwise. */
+  source: 'marker' | 'checkout'
   /** Line 1 of the marker: the update process that started it (exited), when it parses. */
   ownerPid: number | null
-  /** The live process the helper named (`live <pid>`), else null. */
+  /** The live process holding the lock (`live <pid>` or live checkout-lock PID), else null. */
   livePid: number | null
   /** Stable id of the marker body this answer is about; "Start anyway" is scoped to it. */
   holdId: string
@@ -90,6 +92,12 @@ export interface LiveMarkerProbeOptions {
    * powershell.exe load on every boot's critical path).
    */
   checkoutLockMayBeHeld?: () => boolean
+  /**
+   * Optional read-only probe of the checkout lock file's live holder PID when
+   * no update marker exists (`source === 'checkout'`), e.g. `hermes desktop`
+   * holding `DesktopBuildLock`.
+   */
+  inspectCheckoutLock?: () => Promise<number | null>
   createTime?: CreateTimeProbe
   onLiveMarker?: (marker: { startedAt: number | null; runId: string | null }) => void
   /** Every answer that comes from a running helper verdict (boot progress, the blocked screen). */
@@ -243,6 +251,8 @@ interface AskedEntry {
   errors?: number
   /** The helper gave a real verdict (anything but `error`) for this body at least once. */
   answered?: boolean
+  /** Live PID read from the checkout lock file when no update marker exists. */
+  checkoutPid?: number | null
 }
 
 function statMarkerFile(hermesHome: string): fs.Stats | null {
@@ -399,11 +409,40 @@ async function failedAfterV1Start(hermesHome: string, marker: UpdateMarker | nul
   }
 }
 
+async function probeCheckoutPid(
+  subject: HelperSubject,
+  verdict: MarkerHelperVerdict,
+  inspectCheckoutLock: (() => Promise<number | null>) | undefined
+): Promise<number | null> {
+  if (!subject.absent || verdict.kind !== 'held' || !inspectCheckoutLock) {
+    return null
+  }
+
+  return inspectCheckoutLock().catch(() => null)
+}
+
+function buildHeldState(subject: HelperSubject, entry: AskedEntry, now: () => number): HeldState {
+  const { verdict } = entry
+
+  return {
+    verdict: verdict.kind as HeldState['verdict'],
+    source: subject.absent ? 'checkout' : 'marker',
+    ownerPid: subject.ownerPid,
+    livePid: 'pid' in verdict ? verdict.pid : (entry.checkoutPid ?? null),
+    holdId: subject.holdId,
+    since: heldSince(subject.holdId, now()),
+    checkedAt: entry.at,
+    // An `error` still inside its retries is not a hold yet: no blocked screen.
+    blocking: verdict.kind !== 'live' && (verdict.kind !== 'error' || Boolean(entry.answered))
+  }
+}
+
 /** `hasLiveMarker` for one gate wait (create it per wait, never module-wide). */
 export function liveMarkerProbe({
   hermesHome,
   reclaim,
   checkoutLockMayBeHeld,
+  inspectCheckoutLock,
   createTime,
   onLiveMarker,
   onHeld,
@@ -452,25 +491,15 @@ export function liveMarkerProbe({
 
     if (verdictDue(previous, now, reprobeMs)) {
       entry = await refreshVerdict(previous, holdId, reclaim, now, log, subject.label)
+      entry.checkoutPid = await probeCheckoutPid(subject, entry.verdict, inspectCheckoutLock)
       asked.set(holdId, entry)
     }
 
-    const { verdict } = entry
-
-    if (!keepsGateShut(verdict, subject.absent) || helperUnanswerable(entry, holdId, log)) {
+    if (!keepsGateShut(entry.verdict, subject.absent) || helperUnanswerable(entry, holdId, log)) {
       return false
     }
 
-    const state: HeldState = {
-      verdict: verdict.kind as HeldState['verdict'],
-      ownerPid: subject.ownerPid,
-      livePid: 'pid' in verdict ? verdict.pid : null,
-      holdId,
-      since: heldSince(holdId, now()),
-      checkedAt: entry.at,
-      // An `error` still inside its retries is not a hold yet: no blocked screen.
-      blocking: verdict.kind !== 'live' && (verdict.kind !== 'error' || Boolean(entry.answered))
-    }
+    const state = buildHeldState(subject, entry, now)
 
     if (state.blocking && startAnywayHolds.has(holdId)) {
       logOverrideOnce(entry, state, log)
@@ -486,23 +515,39 @@ export function liveMarkerProbe({
   }
 }
 
-/** Boot-progress text while a dead marker's checkout is still held. */
+/** Boot-progress text while a dead marker or held checkout lock keeps the gate shut. */
 export function heldWaitMessage(state: HeldState): string {
   if (state.verdict === 'busy' || state.verdict === 'error') {
     return 'Hermes could not verify update ownership yet — startup is paused while it retries. Details are in logs/update.log.'
+  }
+
+  if (state.source === 'checkout') {
+    return state.livePid !== null
+      ? `Another update or build (process ${state.livePid}) currently holds the Hermes install lock — Hermes will start automatically when it finishes…`
+      : 'Another update or build currently holds the Hermes install lock — Hermes will start automatically when it finishes…'
   }
 
   if (state.livePid !== null) {
     return `An update is still finishing (process ${state.livePid}) — Hermes will start automatically when it completes…`
   }
 
-  const who = state.ownerPid ? `the update (process ${state.ownerPid}) exited, but a process` : 'a process'
+  const who = state.ownerPid
+    ? `the update (process ${state.ownerPid}) exited, but a process`
+    : 'an earlier update exited, but a process'
 
   return `An update is still finishing: ${who} it started still holds the Hermes install. Hermes will start when it lets go.`
 }
 
 /** The log line for a confirmed "Start anyway" (R8 D3). */
 export function startAnywayLogLine(state: HeldState): string {
+  if (state.source === 'checkout') {
+    return (
+      `[updates] USER OVERRIDE: Start anyway while the checkout lock is ${state.verdict}` +
+      `${state.livePid ? ` (process ${state.livePid})` : ''} with no update marker, hold ${state.holdId}, ` +
+      `blocking since ${new Date(state.since).toISOString()}; starting the local backend without waiting.`
+    )
+  }
+
   return (
     `[updates] USER OVERRIDE: Start anyway over an update marker the helper reports ${state.verdict}` +
     `${state.ownerPid ? ` (update pid ${state.ownerPid}, exited)` : ''}, hold ${state.holdId}, ` +

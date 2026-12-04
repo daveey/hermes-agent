@@ -496,6 +496,36 @@ export async function readLiveUpdateMarker(hermesHome: string, deps: MarkerProbe
   }
 }
 
+/**
+ * Inspect the checkout lock file (`<git-common-dir>/hermes-update.lock` or
+ * `<root>/.hermes-update.lock`) and return the live PID recorded in it, if any.
+ * Never mutates the lock file.
+ */
+export async function inspectCheckoutLockHolder(lockPath: string, deps: MarkerProbeDeps = {}): Promise<number | null> {
+  let raw: string
+
+  try {
+    raw = fs.readFileSync(lockPath, 'utf8')
+  } catch {
+    return null
+  }
+
+  if (!raw.trim()) {
+    return null
+  }
+
+  const judgement = await judgeMarkerText(raw, hostJudgeEnv(deps))
+  const { marker } = judgement
+
+  if (!marker || !hasForeignLiveIdentity(judgement)) {
+    return null
+  }
+
+  const ownerForeign = judgement.ownerState === 'match' || judgement.ownerState === 'unknown'
+
+  return ownerForeign ? marker.pid : (marker.delegate?.pid ?? marker.pid)
+}
+
 function markerBody(pid: number, startedAt: number, ct: number | null, runId?: string | null): string {
   const ctLine = ct === null ? '' : `ct:${formatCreateTime(ct)}\n`
   const runLine = runId ? `run:${runId}\n` : ''

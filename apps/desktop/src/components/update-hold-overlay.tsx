@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import type { UpdateHoldWire } from '@/global'
-import { useI18n } from '@/i18n'
+import { type Translations, useI18n } from '@/i18n'
 import { AlertTriangle, FileText, Loader2, Power, RefreshCw } from '@/lib/icons'
 import { $desktopBoot } from '@/store/boot'
 
@@ -11,6 +11,41 @@ type Busy = 'quit' | 'recheck' | 'start' | null
 
 const formatTime = (ms: number) =>
   new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+function resolveHoldCopy(hold: UpdateHoldWire, copy: Translations['boot']['updateHold']) {
+  const unverified = hold.verdict !== 'held'
+
+  if (unverified) {
+    return {
+      title: copy.titleUnverified,
+      description: copy.description,
+      detail: copy.unverified,
+      confirmTitle: copy.confirmTitle,
+      confirmBody: copy.confirmBody,
+      recoveryHint: copy.recoveryHint
+    }
+  }
+
+  if (hold.source === 'checkout') {
+    return {
+      title: copy.titleCheckoutLock,
+      description: copy.descriptionCheckoutLock,
+      detail: hold.livePid ? copy.heldByCheckoutProcess(hold.livePid) : copy.heldCheckoutUnknown,
+      confirmTitle: copy.confirmCheckoutTitle,
+      confirmBody: copy.confirmCheckoutBody,
+      recoveryHint: copy.recoveryHintCheckoutLock
+    }
+  }
+
+  return {
+    title: copy.title,
+    description: copy.description,
+    detail: hold.ownerPid ? copy.heldByProcess(hold.ownerPid) : copy.heldUnknown,
+    confirmTitle: copy.confirmTitle,
+    confirmBody: copy.confirmBody,
+    recoveryHint: copy.recoveryHint
+  }
+}
 
 /**
  * The blocked boot screen (review R8 D3). While an earlier update's leftover
@@ -47,7 +82,7 @@ export function UpdateHoldOverlay() {
   }
 
   const copy = t.boot.updateHold
-  const unverified = hold.verdict !== 'held'
+  const text = resolveHoldCopy(hold, copy)
 
   const recheck = async () => {
     setRefused(false)
@@ -96,10 +131,10 @@ export function UpdateHoldOverlay() {
           <AlertTriangle className="mt-0.5 size-5 shrink-0 text-amber-500" />
           <div>
             <h2 className="text-[0.9375rem] font-semibold tracking-tight" id={titleId}>
-              {confirming ? copy.confirmTitle : unverified ? copy.titleUnverified : copy.title}
+              {confirming ? text.confirmTitle : text.title}
             </h2>
             <p className="mt-1 text-[0.8125rem] leading-5 text-(--ui-text-tertiary)">
-              {confirming ? copy.confirmBody : copy.description}
+              {confirming ? text.confirmBody : text.description}
             </p>
           </div>
         </div>
@@ -109,7 +144,7 @@ export function UpdateHoldOverlay() {
             className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-(--ui-text-secondary)"
             data-testid="update-hold-detail"
           >
-            <p>{unverified ? copy.unverified : hold.ownerPid ? copy.heldByProcess(hold.ownerPid) : copy.heldUnknown}</p>
+            <p>{text.detail}</p>
             <p className="mt-1 text-muted-foreground">
               {copy.since(formatTime(hold.since))} · {copy.lastChecked(formatTime(hold.checkedAt))}
             </p>
@@ -154,7 +189,7 @@ export function UpdateHoldOverlay() {
                   {copy.startAnyway}
                 </Button>
               </div>
-              <p className="text-xs text-muted-foreground">{copy.recoveryHint}</p>
+              <p className="text-xs text-muted-foreground">{text.recoveryHint}</p>
             </div>
           )}
         </div>

@@ -86,20 +86,27 @@ export interface BootTranslations {
   // The blocked boot screen while an earlier update still holds the install (R8 D3).
   updateHold: {
     title: string
+    titleCheckoutLock: string
     titleUnverified: string
     description: string
+    descriptionCheckoutLock: string
     heldByProcess: (pid: number) => string
     heldUnknown: string
+    heldByCheckoutProcess: (pid: number) => string
+    heldCheckoutUnknown: string
     unverified: string
     since: (time: string) => string
     lastChecked: (time: string) => string
     recoveryHint: string
+    recoveryHintCheckoutLock: string
     checkAgain: string
     quit: string
     openLogs: string
     startAnyway: string
     confirmTitle: string
     confirmBody: string
+    confirmCheckoutTitle: string
+    confirmCheckoutBody: string
     confirmKeepWaiting: string
     confirmStart: string
     startAnywayRefused: string
