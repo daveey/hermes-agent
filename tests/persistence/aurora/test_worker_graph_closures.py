@@ -19,6 +19,8 @@ CLAIM = dict(epoch=1, execution_id='root', session_id='sid', generation=2)
 
 
 def seeded(state):
+    from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+    state.local = WorkerGraphCoordination(state.remote, read_only=False)
     state.snapshot['workers']['executions'] = [helpers.execution()]
     return AuroraWorkerExecutions(state.local)
 
@@ -138,7 +140,7 @@ def test_receipt_insert_check_failure_rolls_back_all_domains(owned_graph):
 def test_real_ordinary_and_receipted_turn_and_compression_locks(owned_graph):
     state = owned_graph
     repo = seeded(state)
-    coord = AuroraCoordination(state.local)
+    coord = AuroraCoordination.for_worker_graph(state.local)
     assert coord.try_acquire_turn_lease(session_id='sid', holder='ordinary')
     assert coord.refresh_turn_lease(session_id='sid', holder='ordinary')
     assert state.snapshot['workers']['turn_leases'][0]['holder'] == 'ordinary'
@@ -244,7 +246,8 @@ def test_real_receipt_cancel_after_insert_rolls_back(owned_graph, monkeypatch):
 
 def test_real_raw_first_and_legacy_fallback_in_single_cut(owned_graph):
     state = owned_graph
-    bindings = AuroraBindings(state.local)
+    from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+    bindings = AuroraBindings(WorkerGraphCoordination(state.remote, read_only=False))
     # list_lineages is the existing closure that reads raw AND legacy in one
     # callback; no separate metadata/authority reads are issued by the bridge.
     state.snapshot['authority']['receipts'] = [

@@ -17,7 +17,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from process_identity import holder_process_is_dead
 from session_rules.session_ids import new_session_id
@@ -65,6 +65,10 @@ from ._coordination import (
     ensure_turn_leases_table,
 )
 from ._local import LocalCoordination, ensure_runtime_epoch_table, table_exists
+
+if TYPE_CHECKING:
+    from ._worker_graph_coordination import WorkerGraphCoordination
+
 
 __all__ = ["AuroraWorkerExecutions", "ensure_worker_tables"]
 
@@ -284,12 +288,12 @@ def _owned_delegation(conn: sqlite3.Connection, session_id: str, execution_id: s
 
 
 class AuroraWorkerExecutions(UnsupportedRepository):
-    """Host-local worker executions & receipted coordination verbs on ``aurora-coordination.db``."""
+    """Worker SQL closures; local by default, or explicitly graph-coordinated."""
 
     _name = "worker_executions"
     _protocol = WorkerExecutionRepository
 
-    def __init__(self, local: LocalCoordination) -> None:
+    def __init__(self, local: LocalCoordination | WorkerGraphCoordination) -> None:
         self._local = local
 
     def _apply_receipt(
@@ -461,10 +465,10 @@ class AuroraWorkerExecutions(UnsupportedRepository):
                 raise AuthorityRefusal("permission_denied")
             return _record(row)
 
-        if not self._local.path.exists():
-            self._local.ensure_open()
+        result = self._local.read(_read, default=None, missing_table_default=False)
+        if result is None:
             raise AuthorityRefusal("not_found")
-        return self._local.read(_read, default=None, missing_table_default=False)  # type: ignore[return-value]
+        return result
 
     def execution_session(self, *, execution_id: WorkerExecutionId) -> SessionId | None:
         if not execution_id:

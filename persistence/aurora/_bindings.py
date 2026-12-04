@@ -12,7 +12,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from session_rules.legacy_local import binding_names
 from session_rules.local_create import same_create_retry
@@ -56,6 +56,10 @@ from ._local import (
     ensure_state_meta_table,
     table_exists,
 )
+
+if TYPE_CHECKING:
+    from ._worker_graph_coordination import WorkerGraphCoordination
+
 
 __all__ = ["AuroraBindings", "ensure_binding_tables"]
 
@@ -168,7 +172,7 @@ def _lineage_owner_conn(conn: sqlite3.Connection, session_id: str) -> str:
 class AuroraBindings:
     """Host-local creation receipts, API bindings and lineage tracking on ``aurora-coordination.db``."""
 
-    def __init__(self, local: LocalCoordination, ctx: Optional[Context] = None) -> None:
+    def __init__(self, local: LocalCoordination | WorkerGraphCoordination, ctx: Optional[Context] = None) -> None:
         self._local = local
         self._ctx = ctx
 

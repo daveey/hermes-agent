@@ -78,11 +78,16 @@ class Cursor(sqlite3.Cursor):
 
 class Connection(sqlite3.Connection):
     restricted = False
+    setup_only = False
     policy: Callable[..., int] | None = None
 
     def prepare(self, sql: str, parameters: Any) -> None:
         if not self.restricted:
             return
+        if self.setup_only:
+            existing = re.match(r'\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+\w+\s*\(', sql, re.IGNORECASE)
+            if existing is None:
+                raise sqlite3.DatabaseError('worker graph setup must be an existing-table no-op')
 
         def authorize(action, arg1, arg2, database, source):
             if action == sqlite3.SQLITE_READ and arg1 == 'sqlite_master' and not _schema_sql(sql, parameters):

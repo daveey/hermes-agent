@@ -1067,3 +1067,10 @@ def test_aurora_validate_lineage_accepts_json_legacy_binding_and_rejects_mismatc
             bindings.validate_lineage(res.binding)
     finally:
         local.close()
+
+def test_default_local_pinned_method_preserves_inherited_store_boundary(tmp_path):
+    from persistence.aurora._local import LocalCoordination
+    local = LocalCoordination(tmp_path, read_only=False)
+    coord = LOCAL_SERVED["coordination"](local)
+    assert coord.list_pinned_subagents(max_resumable=4) == ()
+    local.close()

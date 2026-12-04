@@ -12,7 +12,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Sequence
-from typing import Any, Callable, Literal, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, TypeVar
 
 from process_identity import holder_process_is_dead
 
@@ -77,7 +77,7 @@ from ..sqlite.gateway._delivery_ledger import (
     DeliveryObligationVerbs,
     _ensure_obligations_table,
 )
-from ._base import Context
+from ._base import Context, refuse
 from ._local import LocalCoordination, table_exists
 from ._transport import quote
 
@@ -87,6 +87,10 @@ __all__ = [
     "ensure_delegation_tables",
     "ensure_turn_leases_table",
 ]
+
+if TYPE_CHECKING:
+    from ._worker_graph_coordination import WorkerGraphCoordination
+
 
 _T = TypeVar("_T")
 
@@ -242,6 +246,19 @@ class AuroraCoordination(DeliveryObligationVerbs, SubagentLedgerVerbs):
         self._store = local.store_adapter()
         self._ctx = ctx
 
+    @classmethod
+    def for_worker_graph(cls, local: WorkerGraphCoordination) -> AuroraCoordination:
+        """Explicit graph-only seam: no persistent-store facade or session HTTP.
+
+        Graph callbacks refuse unported domains, including obligations/hygiene.
+        Default construction and backend assembly remain host-local.
+        """
+        instance = cls.__new__(cls)
+        instance._local = local
+        instance._store = None
+        instance._ctx = None
+        return instance
+
     # ── mixin hooks for DeliveryObligationVerbs & SubagentLedgerVerbs ───────
 
     def _ledger_setup(self, step: Callable[[sqlite3.Connection], None]) -> None:
@@ -267,6 +284,13 @@ class AuroraCoordination(DeliveryObligationVerbs, SubagentLedgerVerbs):
         return self._local.read(read, default=gone, patience_s=LEDGER_PATIENCE_S)
 
     # ── SubagentLedgerVerbs overrides that avoid querying a local sessions table ─
+
+    def list_pinned_subagents(self, *, max_resumable: int, now: Optional[float] = None) -> tuple[SubagentRecord, ...]:
+        # The inherited implementation opens a physical store directly. Do not
+        # graft a file/store facade onto the graph-only callback seam.
+        if self._store is None:
+            refuse("coordination.list_pinned_subagents")
+        return super().list_pinned_subagents(max_resumable=max_resumable, now=now)
 
     def has_owed_subagents(self) -> bool:
         def _read(conn: sqlite3.Connection) -> bool:
@@ -419,7 +443,7 @@ class AuroraCoordination(DeliveryObligationVerbs, SubagentLedgerVerbs):
                 lambda conn: conn.execute(
                     "DELETE FROM compression_locks WHERE session_id = ? AND holder = ?",
                     (session_id, holder),
-                ),
+                ).rowcount,
                 setup=ensure_compression_locks_table,
             )
         except StoreReplaced:
@@ -716,7 +740,7 @@ class AuroraCoordination(DeliveryObligationVerbs, SubagentLedgerVerbs):
                        handoff_state = 'completed',
                        handoff_error = NULL""",
                 (session_id, time.time()),
-            ),
+            ).rowcount,
             setup=_ensure_handoffs_table,
         )
 
@@ -1119,7 +1143,7 @@ class AuroraCoordination(DeliveryObligationVerbs, SubagentLedgerVerbs):
 
     def delete_unscheduled_delegation(self, *, delegation_id: DelegationId) -> None:
         self._ledger_write(
-            lambda conn: conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,)),
+            lambda conn: conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,)).rowcount,
         )
 
     def get_delegation(self, *, delegation_id: DelegationId) -> Optional[DelegationRecord]:

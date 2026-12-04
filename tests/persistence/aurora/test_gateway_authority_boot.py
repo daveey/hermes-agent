@@ -156,6 +156,7 @@ async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, mo
         monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
         monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
         monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", f"http://127.0.0.1:{port}")
         monkeypatch.setenv("HERMES_CP_API_TOKEN", "test-token")
 
         scope = assembly.profile_scope(home=home)
@@ -224,6 +225,7 @@ def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypa
         monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
         monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
         monkeypatch.setenv("HERMES_AURORA_CP_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", f"http://127.0.0.1:{port}")
         monkeypatch.setenv("HERMES_CP_API_TOKEN", "test-token")
 
         scope = assembly.profile_scope(home=home)
