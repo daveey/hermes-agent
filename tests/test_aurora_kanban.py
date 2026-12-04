@@ -507,7 +507,7 @@ def test_aurora_tool_and_cli_secondary_verbs_dispatch() -> None:
     assert json.loads(ak.try_tool_dispatch("kanban_unlink", {"parent_id": "t_new1", "child_id": "t_dep1"}, client=fc, env=env) or "{}")["removed"] is True
     assert ("DELETE", "/v1/cards/t_dep1/dependencies/t_new1", None) in calls
     assert json.loads(ak.try_tool_dispatch("kanban_block", {"task_id": "t_new1", "reason": "Need review"}, client=fc, env=env) or "{}")["ok"] is True
-    assert json.loads(ak.try_tool_dispatch("kanban_schedule", {"task_id": "t_new1", "reason": "Wait for CI"}, client=fc, env=env) or "{}")["ok"] is True
+    assert json.loads(ak.try_tool_dispatch("kanban_wait", {"task_id": "t_new1", "wait": {"kind": "clock"}, "deadline_at": "2026-12-03T12:00:00Z", "note": "Wait for CI"}, client=fc, env=env) or "{}")["ok"] is True
     assert json.loads(ak.try_tool_dispatch("kanban_complete", {"task_id": "t_new1", "result": "All green"}, client=fc, env=env) or "{}")["ok"] is True
     assert json.loads(ak.try_tool_dispatch("kanban_show", {"task_id": "t_new1"}, client=fc, env=env) or "{}")["source"] == "aurora"
     assert json.loads(ak.try_tool_dispatch("kanban_list", {"status": "ready"}, client=fc, env=env) or "{}")["source"] == "aurora"
@@ -905,10 +905,11 @@ def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
     assert hr["action"] and hr["why_human"] and hr["interaction"] == "reply" and hr["scope"] and hr["evidence"]
     assert "choices" not in hr
 
-    # Non-human blocked(time) clears human_request and emits canonical clock wait with merge-queue prerequisite
+    # Non-human blocked(time) without structured wait emits canonical clock wait without regex-guessing merge queue
     assert by_id["t_time_1"]["human_request"] is None
     assert by_id["t_time_1"]["wait"]["waiting_on"] == "the clock until 2026-12-01 11:20 UTC"
-    assert by_id["t_time_1"]["wait"]["next_actor"] == "merge queue"
+    assert by_id["t_time_1"]["wait"]["next_actor"] == "the clock"
+    assert "backstop_at" not in by_id["t_time_1"]["wait"]
     assert "PR #1154" in by_id["t_time_1"]["wait"]["prerequisite"]
 
     # PR wake_check emits PR label + GitHub URL
@@ -933,8 +934,8 @@ def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
     assert by_id["t_stale_ready"]["blocked_upstream"]["id"] == "t_time_1"
 
 
-def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
-    """kanban_block must forward human_request and extract choices from human_request['choices']."""
+def test_kanban_block_rejects_worker_human_ask_in_favor_of_ask_human() -> None:
+    """Worker kanban_block rejects human asks in favor of kanban_ask_human; kanban_ask_human posts to /holds."""
     calls: list[tuple[str, str, dict]] = []
 
     class FakeClient(ak.AuroraKanbanClient):
@@ -943,28 +944,8 @@ def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
 
         def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
             calls.append((method, path, dict(body or {})))
-            return {"ok": True, "card": {"id": "t_hr_1", "status": "blocked"}}
+            return {"hold": {"id": "hold-1"}, "card": {"id": "t_hr_1", "status": "blocked"}}
 
-    hr = {
-        "action": "Pick how to proceed with BB CI production reuse",
-        "situation": "PR #1033 landed, but train validates only changed packages.",
-        "tried": "Measured releases #137-#139.",
-        "why_human": "Tried: measured releases #137-#139. Only you can: choose scope.",
-        "interaction": "reply",
-        "scope": (
-            "Situation: PR #1033 landed, but train validates only changed packages.\n"
-            "Options:\n"
-            "A) Close card with PR #1033 landed.\n"
-            "B) Redesign CI workflow.\n"
-            "C) Split out AudioBridgeHandoffTests fix first.\n"
-            "Recommend: C - smallest blast radius."
-        ),
-        "choices": [
-            {"label": "A: Close with PR #1033 landed", "value": "A"},
-            {"label": "B: Redesign CI workflow", "value": "B"},
-            {"label": "C: Split and fix red test first (recommended)", "value": "C"},
-        ],
-    }
     fc = FakeClient()
     env = {
         "HERMES_AURORA_KANBAN": "1",
@@ -972,26 +953,42 @@ def test_kanban_block_preserves_human_request_and_choices_in_aurora() -> None:
         "HERMES_CONTROL_PLANE_RUN_ID": "run-123",
         "HERMES_CONTROL_PLANE_LEASE_TOKEN": "tok-456",
     }
-    out = json.loads(
+    rejected = json.loads(
         ak.try_tool_dispatch(
             "kanban_block",
+            {"task_id": "t_hr_1", "reason": "1) Read Situation.\n2) Reply A, B or C.", "kind": "needs_input"},
+            env=env,
+            client=fc,
+        ) or "{}"
+    )
+    assert rejected["ok"] is False and rejected["code"] == "use_kanban_ask_human"
+    assert calls == []
+
+    ask_out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_ask_human",
             {
                 "task_id": "t_hr_1",
-                "reason": "1) Read Situation and Options.\n2) Reply A, B or C.",
-                "kind": "needs_input",
-                "human_request": hr,
+                "ask_kind": "decision",
+                "title": "Pick how to proceed with BB CI production reuse",
+                "situation": "PR #1033 landed, but train validates only changed packages.",
+                "tried": "Measured releases #137-#139.",
+                "why_human": "Only you can choose scope.",
+                "choices": [
+                    {"id": "A", "label": "A: Close with PR #1033 landed", "consequence": "Closes card"},
+                    {"id": "B", "label": "B: Redesign CI workflow", "consequence": "Rewrites train"},
+                ],
             },
             env=env,
             client=fc,
         ) or "{}"
     )
-    assert out["ok"] is True
-    # This legacy-shaped reply has no exact transition version: never send an unfenced deadline PATCH.
+    assert ask_out["ok"] is True
     assert len(calls) == 1
     method, path, body = calls[0]
-    assert method == "POST" and path == "/v1/leases/run-123/block"
-    assert body["human_request"] == hr
-    assert [c["value"] for c in body["choices"]] == ["A", "B", "C"]
+    assert method == "POST" and path == "/v1/cards/t_hr_1/holds"
+    assert body["ask"]["ask_kind"] == "decision"
+    assert [c["id"] for c in body["choices"]] == ["A", "B"]
 
 
 def test_aurora_panel_human_request_prefers_stored_metadata_brief() -> None:
@@ -1140,60 +1137,16 @@ def test_aurora_kanban_continue_is_handled_and_requeues_now_without_completing()
     assert paths.index(("POST", "/v1/cards/t_cont/comments")) < paths.index(("PATCH", "/v1/cards/t_cont"))
 
 
-def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None:
-    fc = _ContinueClient()
-    out = json.loads(ak.try_tool_dispatch(
-        "kanban_continue",
-        {"checkpoint": "Waiting on CI\nmore", "resume_after_seconds": 1200, "wake_check": "gh pr checks 1",
-         "check_every": 120, "awaiting": {"kind": "ci", "ref": "softmax-universe/daveey-hermes#1"}, "metadata": {"pr": 1}},
-        client=fc, env=_CONT_ENV) or "{}")
-    assert out["ok"] is True and out["status"] == "scheduled" and out["wake_at"]
-    patch_body = next(b for m, p, b in fc.calls if m == "PATCH" and p == "/v1/cards/t_cont")
-    assert patch_body["expected_run_id"] == "run-1" and patch_body["lease_token"] == "lease-1"
-    assert "status" not in patch_body
-    cont = patch_body["metadata"]["continuation"]
-    assert cont["resume_after_seconds"] == 1200
-    assert cont["awaiting"] == {"kind": "ci", "ref": "softmax-universe/daveey-hermes#1"}
-    assert cont["wait"] == {
-        "kind": "ci",
-        "target": "softmax-universe/daveey-hermes#1",
-        "repo": "softmax-universe/daveey-hermes",
-        "pr_number": 1,
-    }
-    assert cont["metadata"] == {"pr": 1}
-    assert patch_body["metadata"]["actionability_deadline"]["policy"] == "scheduled-wake-grace-v1"
-    assert patch_body["metadata"]["scheduled_until"] == out["wake_at"]
-    wait_req = next(b for m, p, b in fc.calls if p == "/v1/cards/t_cont/waits")
-    assert wait_req["wake_deadline_at"] == out["wake_at"] and wait_req["wake_check"] == "gh pr checks 1"
-    assert wait_req["wake_every_seconds"] == 120 and wait_req["note"] == "kanban_continue: Waiting on CI"
-    assert wait_req["expected_run_id"] == "run-1" and wait_req["lease_token"] == "lease-1"
-    assert not any(p.endswith("/schedule") for _, p, _ in fc.calls)
-    # wake_check with explicit card wait parks with the fixed 24 h clock backstop (t_98fddbcad25344d6) on /waits
-    fc2 = _ContinueClient()
-    json.loads(ak.try_tool_dispatch(
-        "kanban_continue",
-        {
-            "checkpoint": "c",
-            "wake_check": "hermes kanban wait-check task t_abc123 --until done",
-            "wait": {"kind": "card", "target": "t_abc123", "until_statuses": ["done"]},
-        },
-        client=fc2, env=_CONT_ENV) or "{}")
-    wait2 = next(b for m, p, b in fc2.calls if p.endswith("/waits"))
-    assert wait2["wake_deadline_at"] and wait2["wake_every_seconds"] == 900
-    assert wait2["kind"] == "card"
-    assert wait2["target_card_id"] == "t_abc123"
-    assert wait2["until_statuses"] == ["done"]
-
-
 @pytest.mark.parametrize("args, fragment", [
     ({}, "checkpoint is required"),
-    ({"checkpoint": "c", "resume_after_seconds": "soon"}, "integer"),
-    ({"checkpoint": "c", "resume_after_seconds": 90000}, "between 0 and 86400"),
-    ({"checkpoint": "c", "resume_after_seconds": 7300}, "needs wake_check"),
+    ({"checkpoint": "c", "resume_after_seconds": 60}, "kanban_wait"),
+    ({"checkpoint": "c", "wake_check": "gh pr checks 1"}, "kanban_wait"),
+    ({"checkpoint": "c", "check_every": 300}, "kanban_wait"),
+    ({"checkpoint": "c", "clock_only": True}, "kanban_wait"),
+    ({"checkpoint": "c", "awaiting": {"kind": "ci", "ref": "owner/repo#1"}}, "kanban_wait"),
+    ({"checkpoint": "c", "wait": {"kind": "clock"}}, "kanban_wait"),
+    ({"checkpoint": "c", "watch": True}, "kanban_wait"),
     ({"checkpoint": "c", "task_id": "t_other"}, "own run"),
-    ({"checkpoint": "c", "check_every": "300"}, "check_every must be an integer"),
-    ({"checkpoint": "c", "check_every": True}, "check_every must be an integer"),
-    ({"checkpoint": "c", "resume_after_seconds": 60, "clock_only": "yes"}, "clock_only must be true or false"),
 ])
 def test_aurora_kanban_continue_refusals_change_nothing(args: dict, fragment: str) -> None:
     fc = _ContinueClient()
@@ -1715,11 +1668,6 @@ _LEASE_ENV = {
             {"wait": {"kind": "clock"}, "deadline_at": "2026-12-03T12:00:00Z"},
             ["/v1/cards/t_lease_1/waits"],
         ),
-        (
-            "kanban_schedule",
-            {"reason": "soak SCHEDULED_UNTIL=2026-12-03T12:00:00Z"},
-            ["/v1/cards/t_lease_1/waits"],
-        ),
     ],
 )
 def test_lost_lease_never_falls_back_to_unfenced_patch(
@@ -1732,7 +1680,7 @@ def test_lost_lease_never_falls_back_to_unfenced_patch(
     assert [(m, p) for m, p, _ in calls] == [("POST", expected_paths[0])]
     for _m, path, payload in calls:
         assert path != "/v1/cards/t_lease_1"
-        if path.endswith(("/waits", "/schedule")):
+        if path.endswith("/waits"):
             assert payload["expected_run_id"] == "run/1 x"
             assert payload["lease_token"] == "tok-1"
 
@@ -1746,19 +1694,18 @@ def test_no_lease_env_still_patches_card(tool: str) -> None:
     assert [(m, p) for m, p, _ in calls] == [("PATCH", "/v1/cards/t_lease_1")]
 
 
-def test_tool_schedule_forwards_awaiting_check_every_and_wake_check() -> None:
+def test_tool_wait_forwards_watch_check_every_and_wake_check() -> None:
     fc, calls = _recording_client()
     out = json.loads(
         ak.try_tool_dispatch(
-            "kanban_schedule",
+            "kanban_wait",
             {
                 "task_id": "t_park_1",
-                "reason": "Waiting on CI",
-                "awaiting": "ci:run-42",
-                "awaiting_why": "required checks pending",
+                "note": "Waiting on CI",
+                "wait": {"kind": "ci", "target": "run-42"},
+                "deadline_at": "2026-12-04T12:00:00Z",
                 "wake_check": "gh run view 42 --exit-status",
-                "check_every": 600,
-                "clock_only": False,
+                "check_every_seconds": 600,
                 "watch": True,
             },
             client=fc,
@@ -1767,44 +1714,53 @@ def test_tool_schedule_forwards_awaiting_check_every_and_wake_check() -> None:
         or "{}"
     )
     assert out["ok"] is True
-    sched_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/schedule"))
-    assert sched_call[1] == "/v1/cards/t_park_1/schedule"
-    assert sched_call[2]["metadata"]["watch"] is True
-    assert sched_call[2]["metadata"]["clock_only"] is False
-    assert sched_call[2]["metadata"]["awaiting"] == {"kind": "ci", "ref": "run-42", "why": "required checks pending"}
-    assert sched_call[2]["metadata"]["awaiting_why"] == "required checks pending"
-    wait_payload = sched_call[2]["wait"]
+    wait_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/waits"))
+    assert wait_call[1] == "/v1/cards/t_park_1/waits"
+    wait_payload = wait_call[2]
     assert wait_payload["kind"] == "ci"
     assert wait_payload["target"] == "run-42"
     assert wait_payload["wake_check"] == "gh run view 42 --exit-status"
     assert wait_payload["wake_every_seconds"] == 600
+    assert wait_payload["watch"] is True
+    assert wait_payload["replace_existing"] is True
     pred = wait_payload["predicate"]
     assert pred["watch"] is True
-    assert pred["awaiting"] == {"kind": "ci", "ref": "run-42", "why": "required checks pending"}
-    assert pred["awaiting_why"] == "required checks pending"
+    assert pred["clock_only"] is False
     assert pred["check_every_seconds"] == 600
 
 
-def test_tool_schedule_accepts_awaiting_dict_and_rejects_invalid() -> None:
+def test_tool_wait_accepts_card_state_and_rejects_invalid() -> None:
     fc, calls = _recording_client()
     env = {"HERMES_AURORA_KANBAN": "1"}
     ok = json.loads(ak.try_tool_dispatch(
-        "kanban_schedule",
-        {"task_id": "t_park_1", "reason": "r", "awaiting": {"kind": "card", "ref": "t_dep1"}}, client=fc, env=env) or "{}")
+        "kanban_wait",
+        {
+            "task_id": "t_park_1",
+            "note": "r",
+            "wait": {"kind": "card_state", "target_card_id": "t_dep1"},
+            "deadline_at": "2026-12-04T12:00:00Z",
+        },
+        client=fc,
+        env=env,
+    ) or "{}")
     assert ok["ok"] is True
-    sched_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/schedule"))
-    wait_payload = sched_call[2]["wait"]
-    assert wait_payload["kind"] == "card"
+    wait_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/waits"))
+    wait_payload = wait_call[2]
+    assert wait_payload["kind"] == "card_state"
     assert wait_payload["target_card_id"] == "t_dep1"
-    assert wait_payload["predicate"]["awaiting"] == {"kind": "card", "ref": "t_dep1"}
-    assert sched_call[2]["metadata"]["watch"] is False
+    assert wait_payload["replace_existing"] is True
+    assert "watch" not in wait_payload
     calls.clear()
     bad = json.loads(ak.try_tool_dispatch(
-        "kanban_schedule", {"task_id": "t_park_1", "awaiting": "bogus:x"}, client=fc, env=env) or "{}")
-    assert bad["ok"] is False and not calls  # a malformed producer never becomes a bare scheduled card
+        "kanban_wait",
+        {"task_id": "t_park_1", "wait": {"kind": "bogus", "target": "x"}, "deadline_at": "2026-12-04T12:00:00Z"},
+        client=fc,
+        env=env,
+    ) or "{}")
+    assert bad["ok"] is False and not calls
 
 
-def test_cli_schedule_forwards_awaiting_awaiting_why_and_check_every(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_schedule_forwards_awaiting_awaiting_why_and_check_every_to_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     from argparse import Namespace
 
     from hermes_cli import aurora_kanban_dispatch as disp
@@ -1816,16 +1772,23 @@ def test_cli_schedule_forwards_awaiting_awaiting_why_and_check_every(monkeypatch
         awaiting="external:vendor/ticket-9", awaiting_why="vendor reply due", clock_only=False, json=True,
     )
     assert disp.try_cli_dispatch("schedule", args, client=fc) == 0
-    patch = next(c for c in calls if c[0] == "PATCH")
-    meta = patch[2]["metadata"]
-    assert meta["awaiting"] == {"kind": "external", "ref": "vendor/ticket-9", "why": "vendor reply due"}
-    assert meta["awaiting_why"] == "vendor reply due"
-    assert meta["check_every"] == 1800
-    assert meta["wake_check"] == "true"
+    wait_call = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/cards/t_park_2/waits")
+    body = wait_call[2]
+    assert body["kind"] == "named_probe"
+    assert body["probe_name"] == "vendor/ticket-9"
+    assert body["replace_existing"] is True
+    assert body["wake_every_seconds"] == 1800
+    assert body["wake_check"] == "true"
+    assert body["predicate"]["awaiting"] == {"kind": "external", "ref": "vendor/ticket-9", "why": "vendor reply due"}
+    assert body["predicate"]["awaiting_why"] == "vendor reply due"
+    assert body["predicate"]["check_every_seconds"] == 1800
     calls.clear()  # a clock park keeps --clock-only too
     args = Namespace(task_id="t_park_2", reason="soak", awaiting="clock:", awaiting_why="soak window", clock_only=True, json=True)
     assert disp.try_cli_dispatch("schedule", args, client=fc) == 0
-    assert next(c for c in calls if c[0] == "PATCH")[2]["metadata"]["clock_only"] is True
+    clock_body = next(c for c in calls if c[0] == "POST" and c[1] == "/v1/cards/t_park_2/waits")[2]
+    assert clock_body["kind"] == "clock"
+    assert clock_body["replace_existing"] is True
+    assert clock_body["predicate"]["clock_only"] is True
 
 
 def test_cli_schedule_invalid_awaiting_exits_nonzero_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:

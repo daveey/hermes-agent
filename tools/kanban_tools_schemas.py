@@ -4,10 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
-from tools.kanban_tools_structural_schemas import (
-    STRUCTURAL_WAIT_OBJECT_SCHEMA,
-    build_structural_tool_schemas,
-)
+from tools.kanban_tools_structural_schemas import build_structural_tool_schemas
 
 KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
@@ -219,7 +216,7 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "For CI/PR/deploy/timer waits call ``kanban_wait``; for prerequisite cards call "
         "``kanban_depend_on``. Reserve ``kanban_block`` strictly for internal Repo Manager / "
         "``clear_authority='owning_session'`` escalations or non-human operational blocks "
-        "(e.g. ``kind='transient'`` or ``kind='dependency'``)."
+        "(e.g. ``kind='transient'`` or ``kind='capability'``)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -230,10 +227,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
         )),
         "kind": {
             "type": "string",
-            "enum": ["dependency", "needs_input", "capability", "transient"],
+            "enum": ["transient", "capability"],
             "description": (
-                "Operational block category. Prefer kanban_depend_on for card dependencies "
-                "and kanban_ask_human for any human input or approval."
+                "Operational block category ('transient' or 'capability'). Use kanban_depend_on "
+                "for card dependencies and kanban_ask_human for any human input or approval."
             ),
         },
         "clear_authority": {
@@ -246,37 +243,6 @@ KANBAN_BLOCK_SCHEMA = _schema(
         },
     },
     ["reason"],
-)
-
-KANBAN_SCHEDULE_SCHEMA = _schema(
-    "kanban_schedule",
-    (
-        "Compatibility alias to park a card as 'scheduled' (prefer kanban_wait). "
-        "Parks the task while it waits for a time or external event; prefer ``kanban_wait`` for all typed waits "
-        "(``merge_queue``, ``github_pr_checks``, ``github_run``, ``git_ancestor``, ``card_state``, "
-        "``card_comment``, ``clock``)."
-    ),
-    {
-        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
-        "reason": _prop("string", (
-            "Optional reason or machine-readable wake-up marker recorded on "
-            "the completed run and scheduled event."
-        )),
-        "deadline_at": _prop("string", (
-            "Optional ISO-8601 wake deadline with timezone (e.g. '2026-12-02T21:00:00Z' or '2026-12-02T13:00:00-08:00')."
-        )),
-        "scheduled_until": _prop("string", (
-            "Alias for deadline_at: ISO-8601 wake timestamp with timezone."
-        )),
-        "until": _prop("string", (
-            "Alias for deadline_at / scheduled_until."
-        )),
-        "wait": STRUCTURAL_WAIT_OBJECT_SCHEMA,
-        "watch": _prop("boolean", (
-            "True when this scheduled wait is a passive background watch that needs nothing from the human before reporting."
-        )),
-    },
-    [],
 )
 
 
@@ -627,42 +593,17 @@ KANBAN_CONTINUE_SCHEMA = _schema(
     "kanban_continue",
     (
         "Checkpoint your current task and end this run so a fresh run continues it. "
-        "Use when work will not finish inside this run's time budget or when waiting on "
-        "CI or an external job that should not burn runtime in a poll loop. Saves your "
-        "checkpoint as a comment and re-queues the card (immediately or after "
-        "``resume_after_seconds`` / ``wake_check``) without marking it done or failed."
+        "Use when work will not finish inside this run's context or time budget; saves your "
+        "checkpoint as a comment and re-queues the card as ready without marking it done or failed. "
+        "For any timed or external wait (CI, PR checks, merge queue, deploy, timer), call ``kanban_wait`` instead."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "checkpoint": _prop("string", (
             "Everything the next run needs to resume without re-deriving state: "
-            "what is done (commits, branches, files, ids), current state, exact "
-            "next steps, and what is being waited on. Markdown; no secrets."
+            "what is done (commits, branches, files, ids), current state, and exact "
+            "next steps. Markdown; no secrets."
         )),
-        "resume_after_seconds": {
-            "type": "integer",
-            "description": (
-                "Optional delay before resuming (0 = re-queue immediately; "
-                "1..86400 parks the card as scheduled until that many seconds pass)."
-            ),
-        },
-        "wake_check": _prop("string", (
-            "Optional shell probe checked while parked: exit 0 wakes the card early."
-        )),
-        "check_every": {
-            "type": "integer",
-            "description": "Seconds between wake_check probes (default 900, min 120, max 21600).",
-        },
-        "clock_only": {
-            "type": "boolean",
-            "description": "Set true for a pure time wait with no wake_check probe.",
-        },
-        "awaiting": {
-            "type": "object",
-            "description": "Optional structured metadata describing what the parked run is waiting on.",
-            "additionalProperties": True,
-        },
-        "wait": STRUCTURAL_WAIT_OBJECT_SCHEMA,
         "metadata": {
             "type": "object",
             "description": "Optional machine-readable continuation state.",

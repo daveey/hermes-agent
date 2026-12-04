@@ -343,7 +343,7 @@ def test_aurora_worker_leased_complete_metadata_and_409_fencing(aurora_server, m
     assert aurora_server.cards["t_aaa"]["metadata"]["completion"]["run_id"] == aurora_server.run_id
 
 
-def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server, monkeypatch, no_sqlite):
+def test_aurora_continue_immediate_and_stale_fence_and_wait_probe(aurora_server, monkeypatch, no_sqlite):
     import tools.kanban_tools
     from tools.registry import registry
     assert tools.kanban_tools._TOOLS
@@ -362,23 +362,23 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
     assert patches[-1]["expected_run_id"] == aurora_server.run_id
     assert patches[-1]["lease_token"] == aurora_server.lease_token
 
-    # Re-arm running for probe-backed continue -> 24h backstop via /waits with explicit wait
+    # Re-arm running for probe-backed wait via kanban_wait -> /waits with explicit wait + wake_check
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
-    res2 = json.loads(registry.dispatch("kanban_continue", {
-        "checkpoint": "Waiting on CI run #42",
-        "wake_check": "gh run view 42 --json status -q '.status == \"completed\"'",
+    res2 = json.loads(registry.dispatch("kanban_wait", {
         "wait": {"kind": "github_run", "gh_run_id": 42, "repo": "softmax-universe/daveey-hermes"},
-        "check_every": 300,
+        "deadline_at": "2026-12-03T12:00:00Z",
+        "wake_check": "gh run view 42 --json status -q '.status == \"completed\"'",
+        "check_every_seconds": 300,
+        "note": "Waiting on CI run #42",
     }))
-    assert res2["ok"] is True and res2["status"] == "scheduled" and res2["wake_at"]
+    assert res2["ok"] is True and res2["card"]["status"] == "scheduled"
     wait_posts = [extra["body"] for m, p, _q, extra in aurora_server.requests
                   if m == "POST" and p == "/v1/cards/t_aaa/waits"]
     assert wait_posts[-1]["wake_check"].startswith("gh run view 42")
     assert wait_posts[-1]["wake_every_seconds"] == 300
     assert wait_posts[-1]["expected_run_id"] == aurora_server.run_id
     assert wait_posts[-1]["lease_token"] == aurora_server.lease_token
-    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["run_id"] == aurora_server.run_id
 
     # Stale run fence: card now owned by different run -> refuses with zero writes
     aurora_server.cards["t_aaa"]["status"] = "running"
@@ -489,19 +489,22 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     atts = json.loads(registry.dispatch("kanban_attachments", {}))
     assert atts["ok"] is True and len(atts["attachments"]) == 1
 
-    # Schedule extracts SCHEDULED_UNTIL from reason and creates a structural wait with zero comment spam
-    comments_before_sched = len(aurora_server.comments)
-    sched = json.loads(registry.dispatch("kanban_schedule", {
-        "reason": "Hold for release window SCHEDULED_UNTIL=2026-12-02T00:00:00Z",
+    # Clock wait creates a structural wait with zero comment spam (kanban_schedule is retired)
+    assert registry.get_schema("kanban_schedule") is None
+    comments_before_wait = len(aurora_server.comments)
+    clock_wait = json.loads(registry.dispatch("kanban_wait", {
+        "wait": {"kind": "clock"},
+        "deadline_at": "2026-12-02T00:00:00Z",
+        "note": "Hold for release window",
     }))
-    assert sched["ok"] is True and sched["status"] == "scheduled"
-    assert len(aurora_server.comments) == comments_before_sched
-    sched_req = [extra["body"] for m, p, _q, extra in aurora_server.requests
+    assert clock_wait["ok"] is True and clock_wait["card"]["status"] == "scheduled"
+    assert len(aurora_server.comments) == comments_before_wait
+    clock_req = [extra["body"] for m, p, _q, extra in aurora_server.requests
                  if m == "POST" and p == "/v1/cards/t_aaa/waits"][-1]
-    assert sched_req["kind"] == "clock"
-    assert sched_req["wake_deadline_at"] == "2026-12-02T00:00:00Z"
-    assert sched_req["expected_run_id"] == aurora_server.run_id
-    assert sched_req["lease_token"] == aurora_server.lease_token
+    assert clock_req["kind"] == "clock"
+    assert clock_req["wake_deadline_at"] == "2026-12-02T00:00:00Z"
+    assert clock_req["expected_run_id"] == aurora_server.run_id
+    assert clock_req["lease_token"] == aurora_server.lease_token
 
     # Unstructured human ask via kanban_block is rejected for worker runs in favor of kanban_ask_human
     aurora_server.cards["t_aaa"]["status"] = "running"
@@ -512,31 +515,23 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     }))
     assert unstructured["ok"] is False and unstructured["code"] == "use_kanban_ask_human"
 
-    # Structured v1 human_request (or kanban_ask_human) clamps long choice labels to <= 60 chars
-    long_label = "A" * 90
-    blocked = json.loads(registry.dispatch("kanban_block", {
+    # Retired human_request / choices args on kanban_block are rejected before dispatch
+    retired_block = json.loads(registry.dispatch("kanban_block", {
         "reason": "Pick rollout option",
-        "kind": "needs_input",
-        "choices": [
-            {"label": long_label, "value": "opt_a"},
-            {"label": "Hold rollout", "value": "opt_b"},
-        ],
-        "human_request": {
-            "action": "Pick rollout option",
-            "situation": "Staging checks green.",
-            "tried": "Verified canary metrics.",
-            "why_human": "Production cutover requires owner selection.",
-            "choices": [
-                {"label": long_label, "value": "opt_a"},
-                {"label": "Hold rollout", "value": "opt_b"},
-            ],
-        },
+        "kind": "transient",
+        "choices": [{"label": "A", "value": "a"}],
     }))
-    assert blocked["ok"] is True and blocked["status"] == "blocked"
+    assert "unknown parameter" in retired_block["error"]
+
+    # Operational transient block on kanban_block succeeds via /leases/{run_id}/block
+    transient_blk = json.loads(registry.dispatch("kanban_block", {
+        "reason": "Upstream 503 during artifact upload",
+        "kind": "transient",
+    }))
+    assert transient_blk["ok"] is True and transient_blk["status"] == "blocked"
     block_req = [extra["body"] for m, p, _q, extra in aurora_server.requests
                  if m == "POST" and p == f"/v1/leases/{aurora_server.run_id}/block"][-1]
-    assert len(block_req["choices"][0]["label"]) == 60
-    assert len(block_req["human_request"]["choices"][0]["label"]) == 60
+    assert block_req["block_kind"] == "transient"
 
     # End-to-end kanban_ask_human, kanban_wait, and kanban_depend_on over live HTTP ControlPlaneClient
     aurora_server.cards["t_aaa"]["status"] = "running"
@@ -591,7 +586,7 @@ def test_explicit_aurora_flag_without_url_never_falls_back(monkeypatch, no_sqlit
 @pytest.mark.parametrize("missing", ["HERMES_CONTROL_PLANE_RUN_ID", "HERMES_CONTROL_PLANE_LEASE_TOKEN"])
 @pytest.mark.parametrize("tool_name", [
     "kanban_complete", "kanban_continue", "kanban_block", "kanban_ask_human",
-    "kanban_schedule", "kanban_wait", "kanban_depend_on",
+    "kanban_wait", "kanban_depend_on",
     "kanban_request_review", "kanban_request_changes", "kanban_heartbeat", "kanban_attach",
 ])
 def test_partial_worker_binding_fails_closed(aurora_server, monkeypatch, no_sqlite, missing, tool_name):
@@ -644,7 +639,9 @@ def test_gateway_kanban_watchers_skip_sqlite_when_aurora_kanban_enabled_without_
     assert not list(no_sqlite.rglob("kanban.db"))
 
 
-def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_server, monkeypatch, no_sqlite):
+def test_aurora_wait_accepts_typed_non_clock_wait_without_wake_check_and_continue_rejects_park(
+    aurora_server, monkeypatch, no_sqlite
+):
     import tools.kanban_tools
     from tools.registry import registry
 
@@ -654,18 +651,18 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
     monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
 
-    # 1. resume_after_seconds=3600 + merge_queue wait with NO wake_check succeeds cleanly via /waits
-    res_3600 = json.loads(
+    # 1. merge_queue shorthand wait with NO wake_check succeeds cleanly via /waits
+    res_1 = json.loads(
         registry.dispatch(
-            "kanban_continue",
+            "kanban_wait",
             {
-                "checkpoint": "Queued PR #1513 on merge train",
-                "resume_after_seconds": 3600,
                 "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "deadline_at": "2026-12-03T12:00:00Z",
+                "note": "Queued PR #1513 on merge train",
             },
         )
     )
-    assert res_3600["ok"] is True and res_3600["status"] == "scheduled"
+    assert res_1["ok"] is True and res_1["card"]["status"] == "scheduled"
     wait_1 = [
         extra["body"]
         for m, p, _q, extra in aurora_server.requests
@@ -676,27 +673,21 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
     assert wait_1["repo"] == "softmax-universe/babybear"
     assert wait_1["pr_number"] == 1513
     assert wait_1["target"] == "softmax-universe/babybear#1513"
-    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["wait"] == {
-        "kind": "merge_queue",
-        "repo": "softmax-universe/babybear",
-        "pr_number": 1513,
-        "target": "softmax-universe/babybear#1513",
-    }
 
-    # 2. resume_after_seconds=14400 (> _CONTINUE_UNPROBED_MAX_S=7200) + non-clock wait with NO wake_check also succeeds!
+    # 2. merge_queue PR URL@sha wait with NO wake_check also succeeds
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
-    res_14400 = json.loads(
+    res_2 = json.loads(
         registry.dispatch(
-            "kanban_continue",
+            "kanban_wait",
             {
-                "checkpoint": "Waiting on long merge train",
-                "resume_after_seconds": 14400,
                 "wait": {"kind": "merge_queue", "target": "https://github.com/softmax-universe/babybear/pull/1513@abc1234"},
+                "deadline_at": "2026-12-03T16:00:00Z",
+                "note": "Waiting on long merge train",
             },
         )
     )
-    assert res_14400["ok"] is True and res_14400["status"] == "scheduled"
+    assert res_2["ok"] is True and res_2["card"]["status"] == "scheduled"
     wait_2 = [
         extra["body"]
         for m, p, _q, extra in aurora_server.requests
@@ -708,77 +699,34 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
     assert wait_2["pr_number"] == 1513
     assert wait_2["git_sha"] == "abc1234"
     assert wait_2["target"] == "https://github.com/softmax-universe/babybear/pull/1513@abc1234"
-    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["wait"] == {
-        "kind": "merge_queue",
-        "repo": "softmax-universe/babybear",
-        "pr_number": 1513,
-        "git_sha": "abc1234",
-        "target": "https://github.com/softmax-universe/babybear/pull/1513@abc1234",
-    }
 
-    # 3. resume_after_seconds=14400 + non-clock awaiting also succeeds without wake_check
-    aurora_server.cards["t_aaa"]["status"] = "running"
-    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
-    res_awaiting = json.loads(
-        registry.dispatch(
-            "kanban_continue",
-            {
-                "checkpoint": "Waiting on PR #1507 CI",
-                "resume_after_seconds": 14400,
-                "awaiting": {"kind": "ci", "ref": "https://github.com/softmax-universe/babybear/pull/1507"},
-            },
-        )
-    )
-    assert res_awaiting["ok"] is True and res_awaiting["status"] == "scheduled"
-
-    # 4. resume_after_seconds=14400 with NO typed wait, NO wake_check, and NO clock_only fails recommending typed wait / kanban_wait
+    # 3. kanban_continue rejects parked wait parameters (directing callers to kanban_wait)
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
     reqs_before = len(aurora_server.requests)
-    res_missing = json.loads(
-        registry.dispatch(
-            "kanban_continue",
-            {
-                "checkpoint": "Unprobed long sleep",
-                "resume_after_seconds": 14400,
-            },
-        )
-    )
-    assert res_missing["ok"] is False
-    assert "kanban_wait" in res_missing["error"]
-    assert "merge_queue" in res_missing["error"]
+    for bad_cont in (
+        {"checkpoint": "Waiting on merge train", "resume_after_seconds": 3600},
+        {"checkpoint": "Waiting on merge train", "wait": {"kind": "merge_queue", "target": "owner/repo#1"}},
+        {"checkpoint": "Waiting on CI", "wake_check": "gh pr checks 1"},
+        {"checkpoint": "Waiting on CI", "awaiting": {"kind": "ci", "ref": "owner/repo#1"}},
+        {"checkpoint": "Cooldown", "clock_only": True},
+    ):
+        err_cont = json.loads(registry.dispatch("kanban_continue", bad_cont))
+        assert "error" in err_cont
     assert len(aurora_server.requests) == reqs_before
 
-    # 5. Ephemeral worker wake_check rejected over live registry.dispatch across kanban_wait, kanban_schedule, kanban_continue
-    for tool_name, payload in (
-        (
+    # 4. Ephemeral worker wake_check rejected over live registry.dispatch on kanban_wait
+    err_out = json.loads(
+        registry.dispatch(
             "kanban_wait",
             {
                 "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
                 "wake_check": "python3 /tmp/hermes-work/deadbeef/work/wake.py",
                 "deadline_at": "2026-12-03T12:00:00Z",
             },
-        ),
-        (
-            "kanban_schedule",
-            {
-                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
-                "wake_check": "cat /Users/daveey/Library/Caches/hermes-worker/work/deadbeef/work/land.log",
-                "deadline_at": "2026-12-03T12:00:00Z",
-            },
-        ),
-        (
-            "kanban_continue",
-            {
-                "checkpoint": "Waiting",
-                "resume_after_seconds": 3600,
-                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
-                "wake_check": "python3 /tmp/hermes-work/deadbeef/work/wake.py",
-            },
-        ),
-    ):
-        err_out = json.loads(registry.dispatch(tool_name, payload))
-        assert err_out["ok"] is False, tool_name
-        assert err_out["code"] == "ephemeral_wake_check_path", tool_name
-        assert err_out["status"] == 400, tool_name
+        )
+    )
+    assert err_out["ok"] is False
+    assert err_out["code"] == "ephemeral_wake_check_path"
+    assert err_out["status"] == 400
     assert len(aurora_server.requests) == reqs_before

@@ -56,7 +56,12 @@ class StructuralFakeCP(ak.AuroraKanbanClient):
             raise ak.AuroraKanbanError(404, "waits endpoint unavailable on older CP")
         card = self.cards[cid]
         card.update(status="scheduled", current_run_id=None, version=card["version"] + 1)
-        waits_list = list(card.get("waits") or [])
+        waits_list = [
+            {**w, "state": "cancelled", "cancel_reason": "replaced"}
+            if payload.get("replace_existing") and w.get("state") == "waiting"
+            else dict(w)
+            for w in (card.get("waits") or [])
+        ]
         new_wait = {
             "id": f"wait-{len(waits_list) + 1}",
             "kind": payload["kind"],
@@ -70,6 +75,10 @@ class StructuralFakeCP(ak.AuroraKanbanClient):
                 new_wait[k] = payload[k]
         waits_list.append(new_wait)
         card["waits"] = waits_list
+        if payload.get("watch") is not None:
+            card["metadata"]["watch"] = bool(payload["watch"])
+        if isinstance(new_wait["predicate"].get("clock_only"), bool):
+            card["metadata"]["clock_only"] = new_wait["predicate"]["clock_only"]
         waiting_deadlines = [w["wake_deadline_at"] for w in waits_list if w.get("state") == "waiting" and w.get("wake_deadline_at")]
         if waiting_deadlines:
             card["metadata"]["scheduled_until"] = min(waiting_deadlines)
@@ -136,7 +145,7 @@ class StructuralFakeCP(ak.AuroraKanbanClient):
             )
             return {
                 "hold": {"id": "hold-1", "kind": payload["kind"], "state": "active"},
-                "ask": {"id": "ask-1", "ask_kind": payload["ask_kind"]},
+                "ask": {"id": "ask-1", "ask_kind": (payload.get("ask") or {}).get("ask_kind")},
                 "card": dict(card),
             }
 
@@ -224,24 +233,25 @@ def test_structural_tool_schemas_registered_across_surfaces() -> None:
             {"role": "assistant", "tool_calls": [{"function": {"name": tool_name, "arguments": "{}"}}]},
         ])
 
-    block_desc = registry.get_schema("kanban_block")["description"]
+    block_schema = registry.get_schema("kanban_block")
+    block_desc = block_schema["description"]
     assert "kanban_ask_human" in block_desc
     assert "kanban_wait" in block_desc
     assert "kanban_depend_on" in block_desc
+    assert block_schema["parameters"]["properties"]["kind"]["enum"] == ["transient", "capability"]
 
-    sched_schema = registry.get_schema("kanban_schedule")
-    sched_desc = sched_schema["description"]
-    assert "kanban_wait" in sched_desc
-    assert "compatibility alias" in sched_desc.lower()
-    for preferred_kind in ("merge_queue", "github_pr_checks", "github_run", "git_ancestor", "card_state", "card_comment", "clock"):
-        assert preferred_kind in sched_desc
-    sched_props = sched_schema["parameters"]["properties"]
-    assert "deadline_at" in sched_props
-    assert "scheduled_until" in sched_props
-    assert "wait" in sched_props
+    assert registry.get_schema("kanban_schedule") is None
+    assert "kanban_schedule" not in kanban_stop._TERMINAL_KANBAN_TOOLS
+    assert "kanban_schedule" not in EXPOSED_TOOLS
+
+    cont_props = set(registry.get_schema("kanban_continue")["parameters"]["properties"])
+    assert cont_props == {"task_id", "checkpoint", "metadata", "board"}
+
+    wait_props = set(registry.get_schema("kanban_wait")["parameters"]["properties"])
+    assert {"watch", "replace_existing"} <= wait_props
 
 
-def test_kanban_ask_human_fenced_hold_choice_requirement_and_404_fallback(tmp_path: Path) -> None:
+def test_kanban_ask_human_fenced_hold_choice_requirement_and_clean_payload(tmp_path: Path) -> None:
     res_file = tmp_path / "ask_result.json"
     cp = StructuralFakeCP(support_holds=True)
     args = {
@@ -295,43 +305,59 @@ def test_kanban_ask_human_fenced_hold_choice_requirement_and_404_fallback(tmp_pa
     assert body["expected_run_id"] == RUN_UUID
     assert body["lease_token"] == LEASE_UUID
     assert body["ask"]["ask_kind"] == "approval"
+    assert body["ask"]["title"] == "Approve production migration"
+    assert body["ask"]["situation"] == args["situation"]
+    assert body["ask"]["tried"] == args["tried"]
+    assert body["ask"]["why_human"] == args["why_human"]
+    assert body["ask"]["context"] == args["context"]
     assert body["choices"][0]["recommended"] is True
+    # No legacy details.human_request or duplicated top-level ask fields
+    assert "details" not in body
+    for dup_key in (
+        "ask_kind", "title", "situation", "tried", "why_human",
+        "context", "if_skipped", "recommended_choice_id", "unblock_effect", "archive_effect",
+    ):
+        assert dup_key not in body, f"Unexpected duplicated top-level key {dup_key!r} on /holds payload"
     assert json.loads(res_file.read_text(encoding="utf-8"))["exit_kind"] == "blocked"
 
-    # Physical step maps to kind="human_physical_step" and falls back to /v1/leases/{run_id}/block on 404
-    fb_file = tmp_path / "ask_fallback.json"
+    # Physical step maps to kind="human_physical_step"
+    cp.calls.clear()
+    cp.cards["t_card1"].update(status="running", current_run_id=RUN_UUID)
+    phys_out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_ask_human",
+            {k: v for k, v in {**args, "ask_kind": "physical_step"}.items() if k != "choices"},
+            client=cp,
+            env=_leased_env(tmp_path / "ask_phys.json"),
+        )
+        or "{}"
+    )
+    assert phys_out["ok"] is True
+    phys_call = next((m, p, b) for m, p, b in cp.calls if p == "/v1/cards/t_card1/holds")
+    assert phys_call[2]["kind"] == "human_physical_step"
+
+    # 404 on /v1/cards/{tid}/holds fails cleanly with zero fallback to /leases/{run_id}/block
     cp_old = StructuralFakeCP(support_holds=False)
-    out_fb = json.loads(
+    out_404 = json.loads(
         ak.try_tool_dispatch(
             "kanban_ask_human",
             {k: v for k, v in {**args, "ask_kind": "physical_step"}.items() if k != "choices"},
             client=cp_old,
-            env=_leased_env(fb_file),
+            env=_leased_env(),
         )
         or "{}"
     )
-    assert out_fb["ok"] is True
-    block_call = next((m, p, b) for m, p, b in cp_old.calls if p == f"/v1/leases/{RUN_UUID}/block")
-    assert block_call[2]["lease_token"] == LEASE_UUID
-    assert block_call[2]["human_request"]["ask_kind"] == "physical_step"
-    assert json.loads(fb_file.read_text(encoding="utf-8"))["exit_kind"] == "blocked"
+    assert out_404["ok"] is False and out_404["status"] == 404
+    assert [p for _m, p, _b in cp_old.calls] == ["/v1/cards/t_card1/holds"]
+    assert not any(p.endswith("/block") for _, p, _ in cp_old.calls)
 
 
 def test_worker_unstructured_kanban_block_rejected_in_favor_of_kanban_ask_human() -> None:
     cp = StructuralFakeCP()
     for bad_payload in (
         {"reason": "Should we deploy to staging or prod first?"},
-        {"kind": "needs_input", "question": "Pick A or B", "choices": []},
+        {"kind": "needs_input", "reason": "Pick A or B"},
         {"kind": "capability", "reason": "Need production token"},
-        {
-            "kind": "needs_input",
-            "reason": "Missing choices",
-            "human_request": {
-                "situation": "PR ready",
-                "tried": "Checked CI",
-                "why_human": "Owner must choose",
-            },
-        },
     ):
         out = json.loads(ak.try_tool_dispatch("kanban_block", bad_payload, client=cp, env=_leased_env()) or "{}")
         assert out["ok"] is False
@@ -430,8 +456,11 @@ def test_kanban_wait_fenced_zero_comment_spam_and_404_fallback(tmp_path: Path) -
     ],
 )
 def test_strict_write_time_wait_validation_rejects_missing_target_with_400(
-    bad_args: dict[str, Any], expected_code: str
+    bad_args: dict[str, Any], expected_code: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from argparse import Namespace
+    from hermes_cli import aurora_kanban_dispatch as akd
+
     cp = StructuralFakeCP()
     out = json.loads(ak.try_tool_dispatch("kanban_wait", bad_args, client=cp, env=_leased_env()) or "{}")
     assert out["ok"] is False
@@ -439,39 +468,37 @@ def test_strict_write_time_wait_validation_rejects_missing_target_with_400(
     assert out["code"] == expected_code
     assert cp.calls == []
 
-    # kanban_schedule with bare wake_check and no structured wait.kind+target is ALSO rejected with 400!
-    out_sched = json.loads(
-        ak.try_tool_dispatch(
-            "kanban_schedule",
-            {"wake_check": "gh pr checks 42", "reason": "Wait for CI"},
-            client=cp,
-            env=_leased_env(),
-        )
-        or "{}"
+    # CLI schedule with bare wake_check and no structured wait.kind+target is ALSO rejected
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    rc = akd.try_cli_dispatch(
+        "schedule",
+        Namespace(task_id="t_card1", wake_check="gh pr checks 42", reason="Wait for CI", json=False),
+        client=cp,
     )
-    assert out_sched["ok"] is False
-    assert out_sched["status"] == 400
-    assert out_sched["code"] == "wake_check_requires_explicit_wait"
+    assert rc == 2
+    assert "wake_check requires explicit wait.kind" in capsys.readouterr().err
 
 
-def test_bare_scheduled_until_defaults_to_clock_and_preserves_tz_offset(tmp_path: Path) -> None:
-    res_file = tmp_path / "sched.json"
+def test_bare_scheduled_until_defaults_to_clock_and_preserves_tz_offset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argparse import Namespace
+    from hermes_cli import aurora_kanban_dispatch as akd
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
     cp = StructuralFakeCP()
-    out = json.loads(
-        ak.try_tool_dispatch(
-            "kanban_schedule",
-            {"reason": "Soak window SCHEDULED_UNTIL=2026-12-02T14:15:00-08:00"},
-            client=cp,
-            env=_leased_env(res_file),
-        )
-        or "{}"
+    rc = akd.try_cli_dispatch(
+        "schedule",
+        Namespace(task_id="t_card1", reason="Soak window SCHEDULED_UNTIL=2026-12-02T14:15:00-08:00", json=False),
+        client=cp,
     )
-    assert out["ok"] is True
+    assert rc == 0
     wait_call = next((m, p, b) for m, p, b in cp.calls if p == "/v1/cards/t_card1/waits")
-    assert wait_call[2]["expected_run_id"] == RUN_UUID
-    assert wait_call[2]["lease_token"] == LEASE_UUID
     assert wait_call[2]["wake_deadline_at"] == "2026-12-02T14:15:00-08:00"
     assert wait_call[2]["kind"] == "clock"
+    assert wait_call[2]["replace_existing"] is True
     assert not any(p.endswith("/schedule") for _, p, _ in cp.calls)
     assert not any(p.endswith("/comments") for _, p, _ in cp.calls)
 
@@ -632,25 +659,6 @@ def test_sqlite_fallback_structural_tools(monkeypatch: pytest.MonkeyPatch, tmp_p
         )
     )
     assert dep_res["ok"] is True and dep_res["prerequisite_card_ids"] == [prereq]
-
-    conn = kbc.connect()
-    try:
-        t_sched = kb.create_task(conn, title="Sched task", assignee="worker")
-    finally:
-        conn.close()
-    sched_res = json.loads(
-        registry.dispatch(
-            "kanban_schedule",
-            {
-                "task_id": t_sched,
-                "deadline_at": "2026-12-03T18:00:00Z",
-                "wait": {"kind": "clock"},
-                "reason": "Soak window",
-            },
-        )
-    )
-    assert sched_res["ok"] is True
-    assert "SCHEDULED_UNTIL=2026-12-03T18:00:00Z" in sched_res["reason"]
 
 
 def test_structural_tools_redact_secrets_before_aurora_and_envelope_writes(tmp_path: Path) -> None:
@@ -825,42 +833,6 @@ def test_ephemeral_worker_scratch_wake_check_rejected_across_tools_and_cli(
     assert out_wait["code"] == "ephemeral_wake_check_path"
     assert "hermes-hub" in out_wait["error"]
     assert "merge_queue" in out_wait["error"]
-
-    out_sched = json.loads(
-        ak.try_tool_dispatch(
-            "kanban_schedule",
-            {
-                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
-                "wake_check": ephemeral_cmd,
-                "deadline_at": "2026-12-03T12:00:00Z",
-                "reason": "Wait on merge queue",
-            },
-            client=cp,
-            env=env,
-        )
-        or "{}"
-    )
-    assert out_sched["ok"] is False
-    assert out_sched["status"] == 400
-    assert out_sched["code"] == "ephemeral_wake_check_path"
-
-    out_cont = json.loads(
-        ak.try_tool_dispatch(
-            "kanban_continue",
-            {
-                "checkpoint": "Waiting on merge queue",
-                "resume_after_seconds": 3600,
-                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
-                "wake_check": ephemeral_cmd,
-            },
-            client=cp,
-            env=env,
-        )
-        or "{}"
-    )
-    assert out_cont["ok"] is False
-    assert out_cont["status"] == 400
-    assert out_cont["code"] == "ephemeral_wake_check_path"
     assert cp.calls == []
 
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
@@ -1028,19 +1000,6 @@ def test_sqlite_cli_and_tools_reject_ephemeral_wake_check(
     )
     assert wait_err["code"] == "ephemeral_wake_check_path"
 
-    sched_err = json.loads(
-        registry.dispatch(
-            "kanban_schedule",
-            {
-                "task_id": tid,
-                "wait": {"kind": "merge_queue", "target": "owner/repo#123"},
-                "wake_check": "python3 /tmp/hermes-work/run1/wake.py",
-                "deadline_at": "2026-12-03T12:00:00Z",
-            },
-        )
-    )
-    assert sched_err["code"] == "ephemeral_wake_check_path"
-
     slash_out = kanban_cli.run_slash(
         f"schedule {tid} --wake-check 'python3 /tmp/hermes-work/run1/wake.py' --wait merge_queue:owner/repo#123"
     )
@@ -1048,7 +1007,7 @@ def test_sqlite_cli_and_tools_reject_ephemeral_wake_check(
 
 
 def _assert_cp_create_wait_payload_compatible(wait_dict: Mapping[str, Any]) -> None:
-    """Verify ``metadata.wait`` conforms to Aurora CP ``CreateWaitPayload`` (``ConfigDict(extra='forbid')``)."""
+    """Verify ``CreateWaitPayload`` conforms to Aurora CP ``ConfigDict(extra='forbid')``."""
     from hermes_cli.aurora_structural import CP_WAITS_ENDPOINT_KINDS, _CP_WAIT_KIND_FIELDS
 
     base_keys = {
@@ -1062,6 +1021,8 @@ def _assert_cp_create_wait_payload_compatible(wait_dict: Mapping[str, Any]) -> N
         "wake_every_seconds",
         "predicate",
         "note",
+        "watch",
+        "replace_existing",
         "actor",
         "session_id",
     }
@@ -1072,65 +1033,48 @@ def _assert_cp_create_wait_payload_compatible(wait_dict: Mapping[str, Any]) -> N
     assert not extra, f"Forbidden extra keys on CreateWaitPayload({kind!r}): {sorted(extra)}"
 
 
-def test_continue_and_schedule_metadata_wait_strict_cp_contract_and_no_orphan_comments() -> None:
+def test_wait_and_cli_schedule_strict_cp_contract_and_no_orphan_comments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argparse import Namespace
+    from hermes_cli import aurora_kanban_dispatch as akd
+
     cp = StructuralFakeCP()
     env = _leased_env()
 
-    # 1. Unprobed external/chat awaiting or self-card wait must fail BEFORE posting checkpoint comment
+    # 1. kanban_continue rejects retired parked wait parameters before any HTTP writes
     for bad_args in (
-        {
-            "checkpoint": "Waiting on external job",
-            "resume_after_seconds": 14400,
-            "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
-        },
-        {
-            "checkpoint": "Waiting on chat",
-            "resume_after_seconds": 14400,
-            "awaiting": {"kind": "chat", "why": "user reply"},
-        },
-        {
-            "checkpoint": "Short external without wake_check",
-            "resume_after_seconds": 600,
-            "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
-        },
-        {
-            "checkpoint": "Self card wait",
-            "resume_after_seconds": 14400,
-            "wait": {"kind": "card_state", "target_card_id": "t_card1"},
-        },
-        {
-            "checkpoint": "Self card wait via gateway ref",
-            "resume_after_seconds": 600,
-            "awaiting": {"kind": "card", "ref": "hub:t_card1"},
-        },
+        {"checkpoint": "Waiting on external job", "resume_after_seconds": 14400},
+        {"checkpoint": "Waiting on chat", "awaiting": {"kind": "chat", "why": "user reply"}},
+        {"checkpoint": "Waiting on card", "wait": {"kind": "card_state", "target_card_id": "t_card2"}},
+        {"checkpoint": "Polling", "wake_check": "true"},
+        {"checkpoint": "Cooldown", "clock_only": True},
+        {"checkpoint": "Watch", "watch": True},
     ):
         out_bad = json.loads(ak.try_tool_dispatch("kanban_continue", bad_args, client=cp, env=env) or "{}")
-        assert out_bad["ok"] is False, bad_args
+        assert out_bad["ok"] is False and "kanban_wait" in out_bad["error"], bad_args
         assert cp.calls == [], f"Expected zero HTTP calls for {bad_args}, got {cp.calls}"
 
-    # Self-card wait also rejected on kanban_wait and kanban_schedule with zero HTTP calls
-    for tool_name, self_args in (
-        (
+    # Self-card wait rejected on kanban_wait with zero HTTP calls
+    self_out = json.loads(
+        ak.try_tool_dispatch(
             "kanban_wait",
             {"wait": {"kind": "card_state", "target_card_id": "t_card1"}, "deadline_at": "2026-12-03T12:00:00Z"},
-        ),
-        (
-            "kanban_schedule",
-            {"wait": {"kind": "card", "target": "t_card1"}, "deadline_at": "2026-12-03T12:00:00Z"},
-        ),
-    ):
-        self_out = json.loads(ak.try_tool_dispatch(tool_name, self_args, client=cp, env=env) or "{}")
-        assert self_out["ok"] is False and self_out["code"] == "self_card_wait"
-        assert cp.calls == []
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert self_out["ok"] is False and self_out["code"] == "self_card_wait"
+    assert cp.calls == []
 
-    # 2. awaiting={"kind": "card", "ref": "hub:t_123", "board": "infra"} packs gateway/board into predicate on /waits
+    # 2. kanban_wait with card_state + gateway/board packs them into predicate on /waits
     out_card = json.loads(
         ak.try_tool_dispatch(
-            "kanban_continue",
+            "kanban_wait",
             {
-                "checkpoint": "Waiting on remote card",
-                "resume_after_seconds": 14400,
-                "awaiting": {"kind": "card", "ref": "hub:t_123", "board": "infra"},
+                "wait": {"kind": "card_state", "target_card_id": "t_123", "gateway": "hub", "board": "infra"},
+                "deadline_at": "2026-12-03T12:00:00Z",
             },
             client=cp,
             env=env,
@@ -1138,35 +1082,28 @@ def test_continue_and_schedule_metadata_wait_strict_cp_contract_and_no_orphan_co
         or "{}"
     )
     assert out_card["ok"] is True
-    patch_card = next(b for m, p, b in cp.calls if m == "PATCH" and p == "/v1/cards/t_card1")
     wait_card = next(b for _m, p, b in cp.calls if p == "/v1/cards/t_card1/waits")
     _assert_cp_create_wait_payload_compatible(wait_card)
-    assert wait_card["kind"] == "card"
+    assert wait_card["kind"] == "card_state"
     assert wait_card["target"] == "t_123"
     assert wait_card["target_card_id"] == "t_123"
     assert wait_card["predicate"]["gateway"] == "hub"
     assert wait_card["predicate"]["board"] == "infra"
-    assert patch_card["metadata"]["continuation"]["wait"] == {
-        "kind": "card",
-        "target": "t_123",
-        "target_card_id": "t_123",
-        "predicate": {"gateway": "hub", "board": "infra"},
-    }
+    assert not any(p.endswith("/comments") for _m, p, _b in cp.calls)
     assert not any(p.endswith("/schedule") for _m, p, _b in cp.calls)
 
     # 3. wait with top-level args packs args into predicate["args"] on /waits
     cp2 = StructuralFakeCP()
     out_mq = json.loads(
         ak.try_tool_dispatch(
-            "kanban_continue",
+            "kanban_wait",
             {
-                "checkpoint": "Waiting on merge queue with args",
-                "resume_after_seconds": 3600,
                 "wait": {
                     "kind": "merge_queue",
                     "target": "owner/repo#123",
                     "args": {"lane": "priority"},
                 },
+                "deadline_at": "2026-12-03T12:00:00Z",
             },
             client=cp2,
             env=env,
@@ -1180,31 +1117,31 @@ def test_continue_and_schedule_metadata_wait_strict_cp_contract_and_no_orphan_co
     assert "args" not in wait_mq
     assert not any(p.endswith("/schedule") for _m, p, _b in cp2.calls)
 
-    # 4. Legacy external awaiting WITH a valid wake_check maps to named_probe on /waits while preserving awaiting
+    # 4. CLI schedule with external awaiting + wake_check maps to named_probe on /waits with replace_existing=True
     cp3 = StructuralFakeCP()
-    out_ext = json.loads(
-        ak.try_tool_dispatch(
-            "kanban_continue",
-            {
-                "checkpoint": "Waiting on vendor webhook",
-                "resume_after_seconds": 3600,
-                "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
-                "wake_check": "curl -fsS https://example.com/job/1",
-            },
-            client=cp3,
-            env=env,
-        )
-        or "{}"
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    rc = akd.try_cli_dispatch(
+        "schedule",
+        Namespace(
+            task_id="t_card1",
+            reason="Waiting on vendor webhook",
+            until="2026-12-03T12:00:00Z",
+            awaiting={"kind": "external", "ref": "https://example.com/job/1"},
+            wake_check="curl -fsS https://example.com/job/1",
+            json=False,
+        ),
+        client=cp3,
     )
-    assert out_ext["ok"] is True
-    patch_ext = next(b for m, p, b in cp3.calls if m == "PATCH" and p == "/v1/cards/t_card1")
+    assert rc == 0
     wait_ext = next(b for _m, p, b in cp3.calls if p == "/v1/cards/t_card1/waits")
     _assert_cp_create_wait_payload_compatible(wait_ext)
     assert wait_ext["kind"] == "named_probe"
     assert wait_ext["probe_name"] == "https://example.com/job/1"
     assert wait_ext["target"] == "https://example.com/job/1"
     assert wait_ext["wake_check"] == "curl -fsS https://example.com/job/1"
-    assert patch_ext["metadata"]["awaiting"] == {"kind": "external", "ref": "https://example.com/job/1"}
+    assert wait_ext["replace_existing"] is True
+    assert wait_ext["predicate"]["awaiting"] == {"kind": "external", "ref": "https://example.com/job/1"}
     assert not any(p.endswith("/schedule") for _m, p, _b in cp3.calls)
 
 
@@ -1246,6 +1183,8 @@ _CP_WAIT_BASE_FIELDS: frozenset[str] = frozenset(
         "wake_every_seconds",
         "predicate",
         "note",
+        "watch",
+        "replace_existing",
         "actor",
         "session_id",
     }
@@ -1389,6 +1328,9 @@ def validate_strict_cp_create_wait_payload(payload: Mapping[str, Any]) -> None:
     if payload.get("wake_every_seconds") is not None:
         we = payload["wake_every_seconds"]
         assert isinstance(we, int) and not isinstance(we, bool)
+    for bool_field in ("watch", "replace_existing"):
+        if payload.get(bool_field) is not None:
+            assert isinstance(payload[bool_field], bool)
     if "predicate" in payload:
         assert isinstance(payload["predicate"], dict)
     if payload.get("author_kinds") is not None:
@@ -1415,7 +1357,7 @@ def test_aurora_structural_allowlist_matches_cp_create_wait_payload_specs_exactl
     for kind, expected_fields in _CP_CREATE_WAIT_SPEC_ALLOWLISTS.items():
         assert frozenset(_CP_WAIT_KIND_FIELDS[kind]) == expected_fields
 
-    for forbidden_key in ("args", "gateway", "board", "ref", "watch", "metadata", "until", "probe_name"):
+    for forbidden_key in ("args", "gateway", "board", "ref", "metadata", "until", "probe_name"):
         with pytest.raises(AssertionError):
             validate_strict_cp_create_wait_payload(
                 {
@@ -1455,64 +1397,44 @@ class _StrictContractCP(StructuralFakeCP):
 @pytest.mark.parametrize("kind", sorted(_SAMPLE_WAITS_BY_KIND.keys()))
 @pytest.mark.parametrize(
     "tool_mode",
-    ["kanban_wait", "kanban_continue", "kanban_schedule", "kanban_schedule_unleased"],
+    ["kanban_wait", "kanban_wait_unleased"],
 )
-def test_all_cp_wait_kinds_across_wait_continue_and_schedule_emit_valid_create_wait_payload(
+def test_all_cp_wait_kinds_across_leased_and_unleased_wait_emit_valid_create_wait_payload(
     kind: str, tool_mode: str
 ) -> None:
     wait_spec = dict(_SAMPLE_WAITS_BY_KIND[kind])
-    non_clock = kind not in ("clock", "timer")
     probe_cmd = "test -f /var/tmp/hub-ready" if kind == "named_probe" else None
-    is_unleased_sched = tool_mode == "kanban_schedule_unleased"
-    cp = _StrictContractCP(allow_reschedule_endpoint=is_unleased_sched)
-    env = {"HERMES_AURORA_KANBAN": "1"} if is_unleased_sched else _leased_env()
-    tool_name = "kanban_schedule" if is_unleased_sched else tool_mode
+    is_unleased = tool_mode == "kanban_wait_unleased"
+    cp = _StrictContractCP(allow_reschedule_endpoint=False)
+    env = {"HERMES_AURORA_KANBAN": "1"} if is_unleased else _leased_env()
 
-    if tool_mode == "kanban_wait":
-        args: dict[str, Any] = {
-            "wait": wait_spec,
-            "deadline_at": "2026-12-04T18:00:00Z",
-            "note": f"Wait on {kind}",
-            "watch": True,
-            "check_every_seconds": 180,
-        }
-    elif tool_mode == "kanban_continue":
-        args = {
-            "checkpoint": f"Checkpointing while waiting on {kind}",
-            "resume_after_seconds": 3600,
-            "wait": wait_spec,
-            "check_every": 240,
-            **({} if non_clock else {"clock_only": True}),
-        }
-    else:
-        args = {
-            **({"task_id": "t_card1"} if is_unleased_sched else {}),
-            "wait": wait_spec,
-            "deadline_at": "2026-12-04T20:00:00Z",
-            "reason": f"Schedule alias on {kind}",
-            "watch": False,
-            "check_every": 300,
-            "clock_only": not non_clock,
-        }
+    args: dict[str, Any] = {
+        **({"task_id": "t_card1"} if is_unleased else {}),
+        "wait": wait_spec,
+        "deadline_at": "2026-12-04T18:00:00Z",
+        "note": f"Wait on {kind}",
+        "watch": not is_unleased,
+        "check_every_seconds": 180,
+    }
     if probe_cmd:
         args["wake_check"] = probe_cmd
 
-    out = json.loads(ak.try_tool_dispatch(tool_name, args, client=cp, env=env) or "{}")
+    out = json.loads(ak.try_tool_dispatch("kanban_wait", args, client=cp, env=env) or "{}")
     assert out.get("ok") is True, f"{tool_mode}({kind}) failed: {out}"
-    if is_unleased_sched:
-        sched_bodies = [b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/schedule"]
-        assert len(sched_bodies) == 1
-        assert sched_bodies[0]["wait"]["kind"] == kind
-        assert sched_bodies[0]["metadata"]["watch"] is False
-        assert cp.cards["t_card1"]["metadata"]["watch"] is False
+    wait_bodies = [b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits"]
+    assert len(wait_bodies) == 1
+    assert wait_bodies[0]["kind"] == kind
+    assert wait_bodies[0]["watch"] is (not is_unleased)
+    if is_unleased:
+        assert wait_bodies[0]["replace_existing"] is True
+        assert "expected_run_id" not in wait_bodies[0]
+        assert "lease_token" not in wait_bodies[0]
     else:
-        wait_bodies = [b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits"]
-        assert len(wait_bodies) == 1
-        assert wait_bodies[0]["kind"] == kind
+        assert "replace_existing" not in wait_bodies[0]
         assert wait_bodies[0]["expected_run_id"] == RUN_UUID
         assert wait_bodies[0]["lease_token"] == LEASE_UUID
-        expected_watch = tool_mode == "kanban_wait"
-        assert cp.cards["t_card1"]["metadata"]["watch"] is expected_watch
+    assert cp.cards["t_card1"]["metadata"]["watch"] is (not is_unleased)
+    assert not any(m == "PATCH" for m, _p, _b in cp.calls)
     if kind == "card_comment":
         active_wait = next(w for w in cp.cards["t_card1"]["waits"] if w["state"] == "waiting")
         assert active_wait["predicate"]["after_comment_id"] == 42
@@ -1527,7 +1449,7 @@ def test_watch_clock_only_and_awaiting_sync_and_wait_scoped_panel_precedence() -
     cp = StructuralFakeCP()
     env = _leased_env()
 
-    # 1. kanban_wait(..., watch=True) persists cards.metadata["watch"] = True (for CP session_outcome)
+    # 1. kanban_wait(..., watch=True) sends watch=True directly in /waits body (zero extra PATCH)
     res_watch = json.loads(
         ak.try_tool_dispatch(
             "kanban_wait",
@@ -1542,20 +1464,21 @@ def test_watch_clock_only_and_awaiting_sync_and_wait_scoped_panel_precedence() -
         or "{}"
     )
     assert res_watch["ok"] is True
+    assert not any(m == "PATCH" for m, _p, _b in cp.calls)
     assert cp.cards["t_card1"]["metadata"]["watch"] is True
     assert extract_card_watch(cp.cards["t_card1"]) is True
 
-    # 2. Subsequent leased kanban_schedule(..., watch=False) clears cards.metadata["watch"] = False
+    # 2. Subsequent leased kanban_wait(..., watch=False, replace_existing=True) clears watch directly via /waits
     cp.cards["t_card1"].update(status="running", current_run_id=RUN_UUID, waits=[])
     res_unwatch = json.loads(
         ak.try_tool_dispatch(
-            "kanban_schedule",
+            "kanban_wait",
             {
                 "wait": {"kind": "clock"},
                 "deadline_at": "2026-12-04T19:00:00Z",
-                "clock_only": True,
                 "watch": False,
-                "reason": "PR #5280 cooldown window",
+                "replace_existing": True,
+                "note": "PR #5280 cooldown window",
             },
             client=cp,
             env=env,
@@ -1563,6 +1486,10 @@ def test_watch_clock_only_and_awaiting_sync_and_wait_scoped_panel_precedence() -
         or "{}"
     )
     assert res_unwatch["ok"] is True
+    assert not any(m == "PATCH" for m, _p, _b in cp.calls)
+    last_wait_body = [b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits"][-1]
+    assert last_wait_body["watch"] is False
+    assert last_wait_body["replace_existing"] is True
     assert cp.cards["t_card1"]["metadata"]["watch"] is False
     assert cp.cards["t_card1"]["metadata"]["clock_only"] is True
     assert extract_card_watch(cp.cards["t_card1"]) is False
@@ -1622,9 +1549,25 @@ def test_watch_clock_only_and_awaiting_sync_and_wait_scoped_panel_precedence() -
     assert panel_clock["next_actor"] == "the clock"
     assert "backstop_at" not in panel_clock
 
+    # 4. _panel_clock_wait never guesses merge queue / CI / clock-only from schedule_reason prose
+    prose_only_clock_card = {
+        "id": "t_prose_no_guess",
+        "title": "Prose mention of merge queue and CI does not spoof next_actor",
+        "status": "scheduled",
+        "metadata": {
+            "scheduled_until": "2026-12-04T22:00:00Z",
+            "schedule_reason": "Waiting on merge queue PR #5280 CI",
+        },
+    }
+    panel_prose = panel._aurora_wait_for_panel(prose_only_clock_card)
+    assert panel_prose is not None
+    assert panel_prose["wait_kind"] == "clock"
+    assert panel_prose["next_actor"] == "the clock"
+    assert "backstop_at" not in panel_prose
 
-def test_unleased_kanban_schedule_replaces_existing_waits_instead_of_stacking_fan_in() -> None:
-    cp = _StrictContractCP(allow_reschedule_endpoint=True)
+
+def test_unleased_kanban_wait_replaces_existing_waits_instead_of_stacking_fan_in() -> None:
+    cp = _StrictContractCP(allow_reschedule_endpoint=False)
     # Initial park via worker kanban_wait at 18:00Z with watch=True
     first = json.loads(
         ak.try_tool_dispatch(
@@ -1646,12 +1589,14 @@ def test_unleased_kanban_schedule_replaces_existing_waits_instead_of_stacking_fa
     # Non-leased orchestrator / Repo Manager reschedules card earlier to 12:00Z on a new target
     second = json.loads(
         ak.try_tool_dispatch(
-            "kanban_schedule",
+            "kanban_wait",
             {
                 "task_id": "t_card1",
                 "wait": {"kind": "github_pr_checks", "target": "softmax-universe/daveey-hermes#5280"},
                 "deadline_at": "2026-12-04T12:00:00Z",
-                "reason": "Pulled earlier onto PR #5280 checks",
+                "note": "Pulled earlier onto PR #5280 checks",
+                "watch": False,
+                "replace_existing": True,
             },
             client=cp,
             env={"HERMES_AURORA_KANBAN": "1"},
@@ -1659,10 +1604,13 @@ def test_unleased_kanban_schedule_replaces_existing_waits_instead_of_stacking_fa
         or "{}"
     )
     assert second["ok"] is True
+    second_body = [b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits"][-1]
+    assert second_body["replace_existing"] is True
+    assert second_body["watch"] is False
     active_waits = [w for w in cp.cards["t_card1"]["waits"] if w["state"] == "waiting"]
     cancelled_waits = [w for w in cp.cards["t_card1"]["waits"] if w["state"] == "cancelled"]
     assert len(active_waits) == 1
-    assert len(cancelled_waits) == 1 and cancelled_waits[0]["cancel_reason"] == "rescheduled"
+    assert len(cancelled_waits) == 1 and cancelled_waits[0]["cancel_reason"] == "replaced"
     assert active_waits[0]["kind"] == "github_pr_checks"
     assert active_waits[0]["wake_deadline_at"] == "2026-12-04T12:00:00Z"
     assert cp.cards["t_card1"]["metadata"]["scheduled_until"] == "2026-12-04T12:00:00Z"

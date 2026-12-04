@@ -207,6 +207,10 @@ def build_structural_tool_schemas(
             ),
             "note": prop_fn("string", "Optional concise human-readable note stored on the wait record (never spammed as a comment)."),
             "watch": prop_fn("boolean", "True when this wait is a passive background watch that should not hold the parent chat open."),
+            "replace_existing": prop_fn(
+                "boolean",
+                "If true, cancel any currently active waiting waits on this card and replace them with this wait.",
+            ),
         },
         ["wait", "deadline_at"],
     )

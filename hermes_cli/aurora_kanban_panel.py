@@ -644,7 +644,7 @@ def _panel_clock_wait(
     waiting_since: float | None,
 ) -> dict[str, Any] | None:
     ak = _ak()
-    from hermes_cli.aurora_structural import extract_card_clock_only
+    from hermes_cli.aurora_structural import extract_card_clock_only, extract_structured_card_wait
 
     due, date_s, hhmm_s = _aurora_scheduled_until(card, meta, reason_text)
     if due is None or not date_s or not hhmm_s:
@@ -652,12 +652,14 @@ def _panel_clock_wait(
     prereq = ak._SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
     first_part = re.split(r"(?<=[.!?])\s+|\n+", prereq, maxsplit=1)[0].strip() if prereq else ""
     prereq_short = (first_part or prereq or "scheduled check")[:200]
-    is_clock_only = extract_card_clock_only(card, meta) or bool(re.search(r"\bclock[- ]only\b", prereq, re.IGNORECASE))
+    is_clock_only = extract_card_clock_only(card, meta)
+    sw = extract_structured_card_wait(card, meta)
+    sw_kind = str(sw.get("kind") or "").strip().lower() if isinstance(sw, Mapping) else ""
     next_actor, is_backstop = "the clock", False
     if not is_clock_only:
-        if re.search(r"\bmerge\s+queue\b|\btrain\b", prereq, re.IGNORECASE):
+        if sw_kind == "merge_queue":
             next_actor, is_backstop = "merge queue", True
-        elif re.search(r"\bCI\b|\bPR\s*#\d+", prereq):
+        elif sw_kind in ("ci", "github_pr_checks", "github_run"):
             next_actor, is_backstop = "CI", True
         elif has_wake_check:
             next_actor, is_backstop = "wake check", True

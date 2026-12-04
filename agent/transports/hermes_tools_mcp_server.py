@@ -68,7 +68,7 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     # Kanban handoff tools: stateless (read HERMES_KANBAN_TASK / control-plane card env, write active Kanban store).
     # Without them a codex-runtime worker can't report completion and hangs.
     "kanban_complete", "kanban_continue", "kanban_ask_human", "kanban_wait", "kanban_depend_on",
-    "kanban_block", "kanban_schedule", "kanban_request_review",
+    "kanban_block", "kanban_request_review",
     "kanban_request_changes", "kanban_comment",
     "kanban_heartbeat", "kanban_show", "kanban_list",
     # Orchestrator-only (the kanban tool gates them on HERMES_KANBAN_TASK unset).

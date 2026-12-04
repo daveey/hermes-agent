@@ -110,10 +110,14 @@ class ParkTransport:
 
 @pytest.fixture
 def park(monkeypatch):
+    from hermes_cli import aurora_structural
+
     transport = ParkTransport()
     cli = ak.AuroraKanbanClient(base_url="http://127.0.0.1:1", api_token="fixture")
     monkeypatch.setattr(cli, "_request", transport.request)
     monkeypatch.setattr(tools, "datetime", FrozenClock)
+    monkeypatch.setattr(dispatch, "datetime", FrozenClock)
+    monkeypatch.setattr(aurora_structural, "datetime", FrozenClock)
     monkeypatch.setattr(FrozenClock, "current", NOW)
     monkeypatch.setattr(ak, "is_enabled", lambda: True)
     monkeypatch.setattr(ak, "_resolve_create_owning_session", lambda *a, **kw: None)
@@ -212,19 +216,46 @@ def test_create_carries_deadline_in_initial_write(park, surface, parents, status
     assert len(transport.calls) == 1
 
 
-@pytest.mark.parametrize("surface", ["cli", "tool"])
-@pytest.mark.parametrize("until", ["", stamp.iso(NOW + 3600)])
-def test_schedule_carries_fixed_backstop_and_grace_atomically(park, surface, until):
+@pytest.mark.parametrize(
+    "surface,until",
+    [
+        ("cli", ""),
+        ("cli", stamp.iso(NOW + 3600)),
+        ("tool", stamp.iso(NOW + 3600)),
+    ],
+)
+def test_schedule_and_wait_carry_fixed_backstop_and_grace_atomically(park, surface, until):
     transport, cli = park
-    invoke(surface, "schedule", cli, until=until, reason="Disposable producer", wake_check="true",
-           wait={"kind": "named_probe", "target": "fixture-ready", "probe_name": "fixture-ready"})
+    wait_spec = {"kind": "named_probe", "target": "fixture-ready", "probe_name": "fixture-ready"}
+    if surface == "cli":
+        invoke(
+            surface,
+            "schedule",
+            cli,
+            until=until,
+            reason="Disposable producer",
+            wake_check="true",
+            wait=wait_spec,
+        )
+    else:
+        invoke(
+            surface,
+            "wait",
+            cli,
+            deadline_at=until,
+            note="Disposable producer",
+            wake_check="true",
+            wait=wait_spec,
+        )
     assert len(transport.calls) == 1  # no after-the-fact GET/stamp renewal
     meta = transport.card["metadata"]
     wake = NOW + (3600 if until else 86400)
     assert meta["scheduled_until"] == stamp.iso(wake)
-    assert meta[stamp.KEY]["wake_at"] == wake
-    assert meta[stamp.KEY]["deadline_at"] == wake + 600
-    assert meta[stamp.KEY]["execution_authority"] is False
+    wait_rec = transport.card["waits"][-1]
+    pred_stamp = wait_rec["predicate"][stamp.KEY]
+    assert pred_stamp["wake_at"] == wake
+    assert pred_stamp["deadline_at"] == wake + 600
+    assert pred_stamp["execution_authority"] is False
     assert stamp.read(transport.card, meta) == wake + 600
     before = deepcopy(transport.card)
     assert stamp.read(transport.card, meta) == wake + 600

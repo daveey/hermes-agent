@@ -156,11 +156,12 @@ def test_bug4_mute_session_returns_503_on_aurora_error_under_primary(monkeypatch
 
 
 def test_bug2_undeclared_args_and_kw_forwarding(monkeypatch) -> None:
-    """Bug 2: ``tools/kanban_tools.py`` accepts extended schedule/continue args and forwards ``origin_intent``."""
+    """Bug 2: ``tools/kanban_tools.py`` routes kanban_wait/kanban_continue and forwards ``origin_intent``."""
     from tools import kanban_tools as kt
     from tools.registry import registry
 
     assert kt._TOOLS
+    assert registry.get_schema("kanban_schedule") is None
     captured: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
 
     def fake_dispatch(tool_name, args, *, actor="worker", env=None, client=None, **kw):
@@ -171,20 +172,17 @@ def test_bug2_undeclared_args_and_kw_forwarding(monkeypatch) -> None:
     monkeypatch.setattr(kt.kanban_aurora_tools, "try_tool_dispatch", fake_dispatch)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_w1")
 
-    sched = json.loads(registry.dispatch("kanban_schedule", {
-        "reason": "wait",
-        "awaiting": "ci:run-1",
-        "awaiting_why": "ci pending",
-        "clock_only": False,
-        "check": "true",
-        "check_cmd": "true",
+    wait_res = json.loads(registry.dispatch("kanban_wait", {
+        "wait": {"kind": "ci", "target": "owner/repo#1"},
+        "deadline_at": "2026-12-03T12:00:00Z",
+        "watch": True,
+        "replace_existing": True,
     }))
-    assert sched["ok"] is True
+    assert wait_res["ok"] is True
 
     cont = json.loads(registry.dispatch("kanban_continue", {
         "checkpoint": "step 1",
-        "awaiting": {"kind": "ci", "ref": "run-1"},
-        "awaiting_why": "checks running",
+        "metadata": {"slice": 1},
     }))
     assert cont["ok"] is True
 

@@ -1629,12 +1629,17 @@ class TestAuroraKanbanContract(unittest.TestCase):
         for stale_id in ("t_stale_clock_only", "t_stale_deferred", "t_stale_continue"):
             self.assertEqual(stale_tasks[stale_id]["wait"]["wait_kind"], "clock", stale_id)
 
-        # Write-side _schedule_fields explicitly clears stale awaiting when omitted
-        from hermes_cli import aurora_kanban_dispatch as akd
+        # Write-side build_cp_wait_request_body explicitly clears stale awaiting when tool_wait parks clock_only=True
+        from hermes_cli.aurora_structural import build_cp_wait_request_body
 
-        sched_patch = akd._schedule_fields("Cooldown", "", None, _iso(wake_s), clock_only=True)
-        self.assertIsNone(sched_patch["metadata"]["awaiting"])
-        self.assertIs(sched_patch["metadata"]["clock_only"], True)
+        wait_body = build_cp_wait_request_body(
+            {"kind": "clock"},
+            deadline_at=_iso(wake_s),
+            clock_only=True,
+            extra_predicate={"clock_only": True, "awaiting": None},
+        )
+        self.assertIsNone(wait_body["predicate"]["awaiting"])
+        self.assertIs(wait_body["predicate"]["clock_only"], True)
 
         # 5. Self wake_on_card falls through to short 6-hex awaiting card target and tracks running timer
         self_w = self_tasks["t_self_woc"]["wait"]

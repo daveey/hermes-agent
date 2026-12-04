@@ -28,7 +28,7 @@ from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CONTINUE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
     KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
-    KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
+    KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
     KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA, normalize_completion_outcome)
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # would silently skip the run-ownership CAS in kanban_db. Non-lifecycle tools
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
-    "kanban_complete", "kanban_continue", "kanban_block", "kanban_schedule",
+    "kanban_complete", "kanban_continue", "kanban_block",
     "kanban_ask_human", "kanban_wait", "kanban_depend_on",
     "kanban_request_review", "kanban_request_changes",
 })
@@ -155,13 +155,7 @@ _UNDECLARED_ARGS: dict[str, frozenset[str]] = {
     # ``title`` is the pre-schema alias of ``filename`` that ``_handle_attach_url`` still honours.
     "kanban_attach_url": frozenset({"title"}),
     # Aurora control-plane fields honoured when routing through hermes_cli.kanban_aurora_tools.
-    "kanban_block": frozenset({"choices", "human_request", "block_kind", "question", "clear_authority"}),
-    "kanban_schedule": frozenset({
-        "wake_check", "wake_every_seconds",
-        "wake_every", "check_every", "wake_on_card", "note",
-        "awaiting", "awaiting_why", "clock_only", "check", "check_cmd",
-    }),
-    "kanban_continue": frozenset({"summary", "wake_every_seconds", "awaiting_why", "watch"}),
+    "kanban_continue": frozenset({"summary"}),
     "kanban_list": frozenset({"session_id", "include_terminal", "all", "lane"}),
 }
 
@@ -921,38 +915,6 @@ def _handle_block(args: dict, **kw) -> str:
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 
-@_kanban_handler("kanban_schedule")
-def _handle_schedule(args: dict, **kw) -> str:
-    """Park the current task until an orchestrator re-gates it."""
-    tid = _worker_guard("kanban_schedule", args)
-    raw_reason = args.get("reason")
-    _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
-    reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
-    try:
-        reason, norm_wait = _structural.resolve_sqlite_schedule_reason_and_wait(
-            args, base_reason=reason, redact_fn=_redact
-        )
-    except _structural.AuroraKanbanError as exc:
-        code = exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid_wait"
-        return tool_error(str(exc), ok=False, code=code, status=exc.status or 400)
-    with _board(args.get("board")) as (kb, conn):
-        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
-        # parking would bypass the completion judge (see kanban_block, #38696).
-        task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_ask_human for human input, "
-               "kanban_depend_on for card dependencies, kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
-        ok = kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
-        extra = {"reason": reason}
-        if norm_wait is not None:
-            extra["wait"] = norm_wait
-        return _ok_landed(kb, conn, tid, "scheduled", **extra)
-
-
 @_kanban_handler("kanban_request_review")
 def _handle_request_review(args: dict, **kw) -> str:
     """Move implementation into the first-class review phase."""
@@ -1382,7 +1344,7 @@ def _handle_continue(args: dict, **kw) -> str:
     _worker_guard("kanban_continue", args)
     return tool_error(
         "kanban_continue requires the Aurora control plane (HERMES_CONTROL_PLANE_URL / "
-        "HERMES_AURORA_CP_URL); use kanban_wait (or kanban_schedule) or kanban_complete on a local SQLite board.")
+        "HERMES_AURORA_CP_URL); use kanban_wait or kanban_complete on a local SQLite board.")
 
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
@@ -1408,7 +1370,6 @@ _TOOLS = (
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
     ("kanban_continue", KANBAN_CONTINUE_SCHEMA, _handle_continue, "⏩"),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
-    ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
     ("kanban_request_review", KANBAN_REQUEST_REVIEW_SCHEMA, _handle_request_review, "👀"),
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),
     ("kanban_heartbeat", KANBAN_HEARTBEAT_SCHEMA, _handle_heartbeat, "💓"),

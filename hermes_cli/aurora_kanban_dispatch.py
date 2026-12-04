@@ -6,6 +6,7 @@ for full backward compatibility. Agent tool dispatch lives in
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
 import os
 import sys
@@ -18,7 +19,6 @@ from hermes_cli.kanban_aurora_tools import (
     _continue_refusal,
     _create_stamp,
     _landed_wake_at,
-    _schedule_fields,
     _stamp_created,
     _stamp_landed,
     _stamp_link,
@@ -341,6 +341,16 @@ def _cli_block(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
 
 
 def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
+    from hermes_cli import aurora_actionability_stamp as stamp
+    from hermes_cli.aurora_structural import (
+        _cp_request,
+        build_cp_wait_request_body,
+        clean_wake_check,
+        normalize_and_validate_wait,
+        parse_iso_deadline,
+        reject_ephemeral_wake_check,
+    )
+
     ak = _ak()
     tid = str(getattr(args, "task_id", None) or getattr(args, "id", "") or "").strip()
     if not tid:
@@ -348,32 +358,82 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     raw_reason = getattr(args, "reason", None) or getattr(args, "note", None)
     reason = _join_text_arg(raw_reason) if raw_reason else ""
     wake_check = str(getattr(args, "wake_check", None) or getattr(args, "check", None) or "").strip()
-    wake_every = getattr(args, "every", None) or getattr(args, "wake_every", None)
+    raw_every = (
+        getattr(args, "check_every", None)
+        if getattr(args, "check_every", None) is not None
+        else getattr(args, "every", None)
+        if getattr(args, "every", None) is not None
+        else getattr(args, "wake_every", None)
+    )
     until = str(
         getattr(args, "deadline_at", None)
         or getattr(args, "until", None)
         or getattr(args, "scheduled_until", None)
         or ""
     ).strip()
+    if not until and reason:
+        m_su = ak._SCHEDULED_UNTIL_RE.search(reason)
+        if m_su:
+            date_s, hhmm_s, sec_s, tz_s = (
+                m_su.group(1),
+                m_su.group(2),
+                m_su.group(3) or "00",
+                m_su.group(4) or "Z",
+            )
+            until = f"{date_s}T{hhmm_s}:{sec_s}{tz_s}"
     raw_awaiting = getattr(args, "awaiting", None)
+    awaiting_why = getattr(args, "awaiting_why", None)
+    clock_only = bool(getattr(args, "clock_only", False))
+    actor = _cli_actor(args)
     try:
-        awaiting = ak._normalize_awaiting(raw_awaiting, getattr(args, "awaiting_why", None))
-        fields = _schedule_fields(
-            reason=reason,
-            wake_check=wake_check,
-            wake_every=wake_every,
-            until=until,
-            awaiting=awaiting,
+        awaiting = ak._normalize_awaiting(raw_awaiting, awaiting_why)
+        eff_wc = clean_wake_check(wake_check)
+        if eff_wc:
+            reject_ephemeral_wake_check(eff_wc)
+        normalized_wait = normalize_and_validate_wait(
+            raw_wait=getattr(args, "wait", None),
             raw_awaiting=raw_awaiting,
-            wait=getattr(args, "wait", None),
-            awaiting_why=getattr(args, "awaiting_why", None),
-            check_every=getattr(args, "check_every", None),
-            clock_only=bool(getattr(args, "clock_only", False)),
-            tid=tid,
+            normalized_awaiting=awaiting,
+            wake_check=eff_wc,
+            until=until,
+            clock_only=clock_only,
         )
-    except ak.AuroraKanbanError as exc:
+        now_s = int(datetime.now(UTC).timestamp())
+        deadline_at = (
+            parse_iso_deadline(until, field_name="scheduled_until")
+            if until
+            else stamp.wake_backstop("", now=now_s)
+        )
+        eff_every: int | None = None
+        if raw_every is not None:
+            if isinstance(raw_every, bool):
+                return _cli_err("kanban schedule: check_every must be an integer")
+            eff_every = max(30, int(raw_every))
+        deadline_rec = stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at))
+        extra_pred: dict[str, Any] = {
+            "clock_only": bool(clock_only),
+            "awaiting": dict(awaiting) if awaiting else None,
+        }
+        if awaiting_why and str(awaiting_why).strip():
+            extra_pred["awaiting_why"] = str(awaiting_why).strip()[:600]
+        if deadline_rec is not None:
+            extra_pred[stamp.KEY] = deadline_rec
+        wait_body = build_cp_wait_request_body(
+            normalized_wait,
+            deadline_at=deadline_at,
+            check_every_seconds=eff_every,
+            note=reason or None,
+            replace_existing=True,
+            wake_check=eff_wc,
+            clock_only=clock_only,
+            tid=tid,
+            actor=actor,
+            extra_predicate=extra_pred,
+        )
+    except (ak.AuroraKanbanError, ValueError) as exc:
         return _cli_err(f"kanban schedule: {exc}")
-    res = ak.patch_card(tid, fields, actor=_cli_actor(args), client=cli)
+    res = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
+    ak.invalidate_kanban_cache(tid)
     if as_json:
         print(json.dumps(res, indent=2))
     else:

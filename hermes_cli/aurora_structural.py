@@ -18,7 +18,6 @@ import uuid
 
 from agent.redact import redact_sensitive_text
 from agent.redact_structured import redact_structured
-from hermes_cli.control_plane import ControlPlaneError
 from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
 VALID_ASK_KINDS: frozenset[str] = frozenset(
@@ -94,7 +93,6 @@ _STALE_WAIT_REASON_RE = re.compile(
     r"(?:\bdeferred\b|\bquota\b|\btransient\s+auth\b|\bcooldown\b)",
     re.IGNORECASE,
 )
-_DOMAIN_CARD_NOT_FOUND_RE = re.compile(r"\bcard\b.+\bnot\s+found\b", re.IGNORECASE)
 
 
 def _ak():
@@ -119,16 +117,6 @@ def _redact_dict(data: Mapping[str, Any]) -> dict[str, Any]:
     return dict(redacted) if isinstance(redacted, Mapping) else {}
 
 
-def _is_domain_not_found_404(exc: Exception) -> bool:
-    detail = getattr(exc, "detail", None)
-    parts = [str(exc)]
-    if isinstance(detail, Mapping):
-        parts.extend(str(detail.get(k) or "") for k in ("detail", "message", "error"))
-    elif detail is not None:
-        parts.append(str(detail))
-    return any(_DOMAIN_CARD_NOT_FOUND_RE.search(p) for p in parts if p)
-
-
 def _bad_request(code: str, message: str) -> Exception:
     ak = _ak()
     return ak.AuroraKanbanError(400, message, detail={"code": code, "message": message})
@@ -150,15 +138,6 @@ def _cp_request(
     return out if isinstance(out, dict) else {"card": out}
 
 
-def _cp_patch_card(cli: Any, tid: str, fields: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
-    ak = _ak()
-    if hasattr(cli, "patch_card"):
-        res = cli.patch_card(tid, fields, actor=actor)
-        ak.invalidate_kanban_cache(tid)
-        return res if isinstance(res, dict) else {"card": res}
-    return ak.patch_card(tid, dict(fields), actor=actor, client=cli)
-
-
 def _cp_add_dependency(cli: Any, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
     ak = _ak()
     if hasattr(cli, "add_dependency"):
@@ -173,23 +152,6 @@ def _cp_add_dependency(cli: Any, waiting_card_id: str, prerequisite_card_id: str
     ak.invalidate_kanban_cache(waiting_card_id)
     ak.invalidate_kanban_cache(prerequisite_card_id)
     return res if isinstance(res, dict) else {"card": res}
-
-
-def is_structural_v1_human_request(
-    hr: Mapping[str, Any] | None,
-    choices: Sequence[Any] | None = None,
-) -> bool:
-    """Return True iff ``hr`` carries structured v1 human-ask fields and valid choice count."""
-    if not isinstance(hr, Mapping):
-        return False
-    for req_key in ("situation", "tried", "why_human"):
-        if not str(hr.get(req_key) or "").strip():
-            return False
-    ask_kind = str(hr.get("ask_kind") or "").strip().lower()
-    if ask_kind in NO_CHOICE_REQUIRED_ASK_KINDS:
-        return True
-    eff_choices = choices if choices is not None else hr.get("choices")
-    return isinstance(eff_choices, Sequence) and not isinstance(eff_choices, (str, bytes)) and len(eff_choices) >= 2
 
 
 def parse_uuid_pair(run_id: str, lease_token: str) -> tuple[str, str] | None:
@@ -852,24 +814,22 @@ def _resolve_cp_wait_kind_and_source(
     )
 
 
-def _extract_wait_kind_fields_and_predicate(
+def _build_cp_wait_predicate(
     source: Mapping[str, Any],
     *,
-    kind: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Extract kind-specific top-level CP fields and redacted ``predicate`` for a wait."""
-    kind_fields: dict[str, Any] = {}
-    for key in _CP_WAIT_KIND_FIELDS.get(kind, ()):
-        if key in source and source[key] is not None and source[key] != "":
-            kind_fields[key] = source[key]
-
+    eff_kind: str,
+    body: Mapping[str, Any],
+    watch: bool | None,
+    check_every_seconds: int | None,
+    extra_predicate: Mapping[str, Any] | None,
+) -> dict[str, Any]:
     predicate: dict[str, Any] = {}
     if isinstance(source.get("predicate"), Mapping):
         predicate.update(_redact_dict(source["predicate"]))
         predicate.pop("wake_check", None)
-    if kind == "card_comment":
+    if eff_kind == "card_comment":
         for pkey in ("body_prefixes", "exclude_body_prefixes"):
-            val = kind_fields.get(pkey) if pkey in kind_fields else source.get(pkey)
+            val = body.get(pkey) if pkey in body else source.get(pkey)
             if isinstance(val, list):
                 predicate[pkey] = list(val)
     if isinstance(source.get("args"), Mapping) and source["args"]:
@@ -877,32 +837,75 @@ def _extract_wait_kind_fields_and_predicate(
     for routing_k in ("gateway", "board"):
         if source.get(routing_k):
             predicate[routing_k] = str(source[routing_k]).strip()
-    return kind_fields, predicate
+    if watch is not None:
+        predicate["watch"] = bool(watch)
+    if check_every_seconds is not None:
+        predicate["check_every_seconds"] = check_every_seconds
+    if isinstance(extra_predicate, Mapping) and extra_predicate:
+        predicate.update(extra_predicate)
+    return predicate
 
 
-def project_cp_schedule_wait(
+def build_cp_wait_request_body(
     normalized_wait: Mapping[str, Any],
     *,
-    eff_wc: str = "",
+    deadline_at: str,
+    check_every_seconds: int | None = None,
+    note: str | None = None,
+    watch: bool | None = None,
+    replace_existing: bool = False,
+    wake_check: str = "",
     clock_only: bool = False,
     tid: str = "",
+    actor: str = "worker",
+    session_id: str | None = None,
+    uuid_fence: tuple[str, str] | None = None,
+    extra_predicate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Project a client-normalized ``wait`` dict into an exact Aurora CP ``CreateWaitPayload``-valid dict."""
+    """Build a canonical Aurora CP ``CreateWaitPayload`` request body from a normalized wait."""
     raw_kind = str(normalized_wait.get("kind") or "").strip().lower()
     if tid and raw_kind in CARD_WAIT_KINDS and str(normalized_wait.get("target_card_id") or "").strip() == tid:
         raise _bad_request("self_card_wait", f"{raw_kind} wait target_card_id cannot equal card_id ({tid})")
 
-    eff_kind, source = _resolve_cp_wait_kind_and_source(normalized_wait, eff_wc=eff_wc, clock_only=clock_only)
-    out: dict[str, Any] = {"kind": eff_kind}
+    eff_kind, source = _resolve_cp_wait_kind_and_source(normalized_wait, eff_wc=wake_check, clock_only=clock_only)
+    body: dict[str, Any] = {
+        "kind": eff_kind,
+        "wake_deadline_at": deadline_at,
+        "actor": actor,
+    }
+    if uuid_fence is not None:
+        body["expected_run_id"], body["lease_token"] = uuid_fence
+    if session_id:
+        body["session_id"] = session_id
+    eff_note = note if note is not None else source.get("note")
+    if eff_note:
+        body["note"] = _redact(eff_note)[:600]
+    if wake_check:
+        body["wake_check"] = wake_check
+    if check_every_seconds is not None:
+        body["wake_every_seconds"] = check_every_seconds
+    if watch is not None:
+        body["watch"] = bool(watch)
+    if replace_existing:
+        body["replace_existing"] = True
     if source.get("target"):
-        out["target"] = str(source["target"]).strip()
-    if source.get("note"):
-        out["note"] = _redact(source["note"])[:600]
-    kind_fields, predicate = _extract_wait_kind_fields_and_predicate(source, kind=eff_kind)
-    out.update(kind_fields)
+        body["target"] = str(source["target"]).strip()
+
+    for key in _CP_WAIT_KIND_FIELDS.get(eff_kind, ()):
+        if key in source and source[key] is not None and source[key] != "":
+            body[key] = source[key]
+
+    predicate = _build_cp_wait_predicate(
+        source,
+        eff_kind=eff_kind,
+        body=body,
+        watch=watch,
+        check_every_seconds=check_every_seconds,
+        extra_predicate=extra_predicate,
+    )
     if predicate:
-        out["predicate"] = predicate
-    return out
+        body["predicate"] = predicate
+    return body
 
 
 def _iter_active_card_waits(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -1059,57 +1062,6 @@ def normalize_ask_choices(
 _normalize_ask_choices = normalize_ask_choices
 
 
-def _build_legacy_human_request_projection(
-    *,
-    ask_kind: str,
-    question: str,
-    title: str,
-    situation: str,
-    tried: str,
-    why_human: str,
-    if_skipped: str | None,
-    unblock_effect: str | None,
-    archive_effect: str | None,
-    recommended_choice_id: str | None,
-    choices: list[dict[str, Any]],
-    context: dict[str, Any],
-) -> dict[str, Any]:
-    interaction_map = {
-        "decision": "reply",
-        "approval": "approval",
-        "pr_approval": "approval",
-        "physical_step": "physical",
-        "user_terminal": "user_terminal",
-        "free_text": "reply",
-    }
-    unblock_s = unblock_effect or "resume card with your decision"
-    archive_s = archive_effect or "drop this card without executing"
-    action_line = f"{question} (Unblock = {unblock_s}; archive = {archive_s}.)"
-    hr: dict[str, Any] = {
-        "ask_kind": ask_kind,
-        "title": title,
-        "question": question,
-        "action": action_line,
-        "situation": situation,
-        "tried": tried,
-        "why_human": why_human,
-        "interaction": interaction_map.get(ask_kind, "reply"),
-        "scope": title,
-        "evidence": f"Situation: {situation}\nTried: {tried}",
-        "unblock_effect": unblock_s,
-        "archive_effect": archive_s,
-    }
-    if if_skipped:
-        hr["if_skipped"] = if_skipped
-    if recommended_choice_id:
-        hr["recommended_choice_id"] = recommended_choice_id
-    if choices:
-        hr["choices"] = choices
-    if context:
-        hr["context"] = context
-    return hr
-
-
 def _resolve_env(env: Mapping[str, str] | None, src_env: Mapping[str, str] | None) -> Mapping[str, str]:
     if env is not None:
         return env
@@ -1129,69 +1081,6 @@ def _resolve_lease_fence(
     return leased, run_id, lease_tok, fence_pair
 
 
-def _submit_ask_human_hold_or_block(
-    cli: Any,
-    tid: str,
-    *,
-    actor: str,
-    leased: bool,
-    run_id: str,
-    lease_tok: str,
-    sid: str,
-    question: str,
-    choices: list[dict[str, Any]],
-    legacy_hr: dict[str, Any],
-    hold_payload: dict[str, Any],
-) -> dict[str, Any]:
-    ak = _ak()
-    resp: dict[str, Any] | None = None
-    try:
-        resp = _cp_request(
-            cli,
-            "POST",
-            f"/v1/cards/{urllib.parse.quote(tid, safe='')}/holds",
-            body=hold_payload,
-        )
-        ak.invalidate_kanban_cache(tid)
-    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
-        if exc.status != 404 or _is_domain_not_found_404(exc):
-            raise
-        resp = None
-
-    if resp is not None:
-        return resp
-    if leased:
-        block_body: dict[str, Any] = {
-            "lease_token": lease_tok,
-            "block_kind": "needs_input",
-            "question": question,
-            "choices": choices,
-            "human_request": legacy_hr,
-        }
-        if sid:
-            block_body["session_id"] = sid
-        resp = _cp_request(
-            cli,
-            "POST",
-            f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/block",
-            body=block_body,
-        )
-        ak.invalidate_kanban_cache(tid)
-        return resp
-    return _cp_patch_card(
-        cli,
-        tid,
-        {
-            "status": "blocked",
-            "block_kind": "needs_input",
-            "blocking_question": question,
-            "blocking_choices": choices,
-            "human_request": legacy_hr,
-        },
-        actor=actor,
-    )
-
-
 def tool_ask_human(
     a: dict[str, Any],
     *,
@@ -1202,7 +1091,8 @@ def tool_ask_human(
     env: Mapping[str, str] | None = None,
     src_env: Mapping[str, str] | None = None,
 ) -> str:
-    """Dispatch ``kanban_ask_human`` to ``POST /v1/cards/{tid}/holds`` (with 404 fallback to ``/block``)."""
+    """Dispatch ``kanban_ask_human`` to ``POST /v1/cards/{tid}/holds``."""
+    ak = _ak()
     from hermes_cli import kanban_aurora_tools as kat
 
     eff_env = _resolve_env(env, src_env)
@@ -1250,21 +1140,6 @@ def tool_ask_human(
         )
     hold_kind = "human_physical_step" if ask_kind in ("physical_step", "user_terminal") else "human_decision"
 
-    legacy_hr = _build_legacy_human_request_projection(
-        ask_kind=ask_kind,
-        question=question,
-        title=title,
-        situation=situation,
-        tried=tried,
-        why_human=why_human,
-        if_skipped=if_skipped,
-        unblock_effect=unblock_eff,
-        archive_effect=archive_eff,
-        recommended_choice_id=rec_id,
-        choices=choices,
-        context=context,
-    )
-
     optional_meta = {
         k: v
         for k, v in (
@@ -1291,118 +1166,28 @@ def tool_ask_human(
         "question": question,
         "choices": choices,
         "ask": ask_obj,
-        "ask_kind": ask_kind,
-        "title": title,
-        "situation": situation,
-        "tried": tried,
-        "why_human": why_human,
-        "context": context,
-        "details": {"human_request": legacy_hr},
         "actor": actor,
-        **optional_meta,
     }
 
     sid = str(kat._current_session_id(eff_env) or "").strip()
     if sid:
         hold_payload["session_id"] = sid
 
-    leased, run_id, lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
+    leased, _run_id, _lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
     if fence_pair is not None:
         hold_payload["expected_run_id"], hold_payload["lease_token"] = fence_pair
 
-    resp = _submit_ask_human_hold_or_block(
+    resp = _cp_request(
         cli,
-        tid,
-        actor=actor,
-        leased=leased,
-        run_id=run_id,
-        lease_tok=lease_tok,
-        sid=sid,
-        question=question,
-        choices=choices,
-        legacy_hr=legacy_hr,
-        hold_payload=hold_payload,
+        "POST",
+        f"/v1/cards/{urllib.parse.quote(tid, safe='')}/holds",
+        body=hold_payload,
     )
+    ak.invalidate_kanban_cache(tid)
     kat._stamp_landed(cli, tid, resp, kind="blocked", actor=actor)
     if leased:
         write_run_exit_envelope("blocked", summary=question, env=eff_env)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **resp})
-
-
-def _build_cp_wait_request_body(
-    normalized_wait: Mapping[str, Any],
-    *,
-    deadline_at: str,
-    check_every_seconds: int | None,
-    note: str | None,
-    watch: bool | None,
-    wake_check: str,
-    actor: str,
-    session_id: str | None,
-    uuid_fence: tuple[str, str] | None,
-    extra_predicate: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    kind = str(normalized_wait["kind"])
-    body: dict[str, Any] = {
-        "kind": kind,
-        "wake_deadline_at": deadline_at,
-        "actor": actor,
-    }
-    if uuid_fence is not None:
-        body["expected_run_id"], body["lease_token"] = uuid_fence
-    if session_id:
-        body["session_id"] = session_id
-    eff_note = note if note is not None else normalized_wait.get("note")
-    if eff_note:
-        body["note"] = _redact(eff_note)[:600]
-    if wake_check:
-        body["wake_check"] = wake_check
-    if check_every_seconds is not None:
-        body["wake_every_seconds"] = check_every_seconds
-    if normalized_wait.get("target"):
-        body["target"] = str(normalized_wait["target"]).strip()
-
-    kind_fields, predicate = _extract_wait_kind_fields_and_predicate(normalized_wait, kind=kind)
-    if watch is not None:
-        predicate["watch"] = bool(watch)
-    if check_every_seconds is not None:
-        predicate["check_every_seconds"] = check_every_seconds
-    if isinstance(extra_predicate, Mapping) and extra_predicate:
-        predicate.update(extra_predicate)
-    if predicate:
-        body["predicate"] = predicate
-
-    body.update(kind_fields)
-    return body
-
-
-def sync_card_metadata_after_wait(
-    cli: Any,
-    tid: str,
-    resp: dict[str, Any],
-    meta_sync: Mapping[str, Any],
-    *,
-    actor: str,
-) -> dict[str, Any]:
-    """CAS-sync card-scoped metadata keys (e.g. ``watch``) after ``POST /v1/cards/{tid}/waits``."""
-    if not meta_sync:
-        return resp
-    ak = _ak()
-    resp_card = resp.get("card") if isinstance(resp, Mapping) else None
-    resp_ver = resp_card.get("version") if isinstance(resp_card, Mapping) else None
-    patch_fields: dict[str, Any] = {"metadata": dict(meta_sync)}
-    has_ver = type(resp_ver) is int and resp_ver >= 0
-    if has_ver:
-        patch_fields["expected_version"] = resp_ver
-    try:
-        patch_res = _cp_patch_card(cli, tid, patch_fields, actor=actor)
-    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
-        if has_ver and exc.status == 409:
-            return resp
-        raise
-    if isinstance(patch_res, Mapping) and isinstance(patch_res.get("card"), Mapping):
-        return {**resp, "card": patch_res["card"]}
-    return resp
 
 
 def tool_wait(
@@ -1451,34 +1236,32 @@ def tool_wait(
         clock_only = pred_clock_only
     else:
         clock_only = bool(normalized_wait["kind"] in CLOCK_WAIT_KINDS)
-    cp_wait = project_cp_schedule_wait(
-        normalized_wait,
-        eff_wc=eff_wc,
-        clock_only=clock_only,
-        tid=tid,
-    )
 
     check_every = _pos_int(a.get("check_every_seconds"))
     if a.get("check_every_seconds") is not None and check_every is None:
         raise _bad_request("invalid_check_every", "check_every_seconds must be a positive integer")
 
-    note = _redact_opt(a.get("note") or cp_wait.get("note"))
+    note = _redact_opt(a.get("note") or normalized_wait.get("note"))
     watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
     sid = str(kat._current_session_id(eff_env) or "").strip() or None
     leased, _run_id, _lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
+    replace_existing = (not leased) or (a.get("replace_existing") is True)
 
     now_s = int(datetime.now(UTC).timestamp())
     deadline_rec = stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at))
     extra_pred: dict[str, Any] = {"clock_only": bool(clock_only), "awaiting": None}
     if deadline_rec is not None:
         extra_pred[stamp.KEY] = deadline_rec
-    wait_body = _build_cp_wait_request_body(
-        cp_wait,
+    wait_body = build_cp_wait_request_body(
+        normalized_wait,
         deadline_at=deadline_at,
         check_every_seconds=check_every,
         note=note,
         watch=watch,
+        replace_existing=replace_existing,
         wake_check=eff_wc,
+        clock_only=clock_only,
+        tid=tid,
         actor=actor,
         session_id=sid,
         uuid_fence=fence_pair,
@@ -1487,17 +1270,10 @@ def tool_wait(
     resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
     ak.invalidate_kanban_cache(tid)
 
-    resp_card = resp.get("card") if isinstance(resp, Mapping) else None
-    resp_meta = resp_card.get("metadata") if isinstance(resp_card, Mapping) and isinstance(resp_card.get("metadata"), Mapping) else {}
-    if watch is not None and resp_meta.get("watch") is not bool(watch):
-        resp = sync_card_metadata_after_wait(cli, tid, resp, {"watch": bool(watch)}, actor=actor)
-    elif watch is None and resp_meta.get("watch") is True:
-        resp = sync_card_metadata_after_wait(cli, tid, resp, {"watch": False}, actor=actor)
-
     if leased:
         write_run_exit_envelope(
             "scheduled",
-            summary=note or f"Waiting on {cp_wait['kind']}",
+            summary=note or f"Waiting on {wait_body['kind']}",
             retry_after_at=deadline_at,
             env=eff_env,
         )

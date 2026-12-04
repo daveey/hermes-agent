@@ -308,14 +308,17 @@ def test_unbound_worker_cannot_mutate_card(monkeypatch, worker_env):
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
 
+    from tools.registry import registry
+
     # Worker is scoped to the task (HERMES_KANBAN_TASK set by the fixture) but
     # has NO run id — the unbound state the dispatcher never produces.
     monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
 
+    wait_handler = registry.get_entry("kanban_wait").handler
     for handler, args in [
         (kt._handle_complete, {"summary": "stale worker says done"}),
         (kt._handle_block, {"reason": "stale worker blocks"}),
-        (kt._handle_schedule, {"reason": "stale worker parks"}),
+        (wait_handler, {"wait": {"kind": "clock"}, "deadline_at": "2026-09-13T00:00:00Z"}),
         (kt._handle_request_review, {"summary": "stale worker hands off"}),
         (kt._handle_request_changes, {"reason": "stale worker requests changes"}),
     ]:
@@ -347,12 +350,16 @@ def test_malformed_run_id_refused_but_nonlifecycle_allowed(monkeypatch, worker_e
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
 
+    from tools.registry import registry
+
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "not-an-int")
 
     # Run-lifecycle mutations are refused on a malformed run id.
     out = json.loads(kt._handle_complete({"summary": "stale worker says done"}))
     assert "refused" in out.get("error", "")
-    out = json.loads(kt._handle_schedule({"reason": "stale worker parks"}))
+    out = json.loads(registry.get_entry("kanban_wait").handler({
+        "wait": {"kind": "clock"}, "deadline_at": "2026-09-13T00:00:00Z",
+    }))
     assert "refused" in out.get("error", "")
 
     # Non-lifecycle tools are NOT gated: heartbeat still extends the claim.
@@ -434,48 +441,63 @@ def test_block_happy_path(worker_env):
         conn.close()
 
 
-def test_schedule_parks_current_worker_with_reason(worker_env):
+def test_wait_parks_current_worker_with_reason(worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    from tools import kanban_tools
     from tools.registry import registry
 
-    reason = "SCHEDULED_UNTIL=2026-09-13T00:00:00Z waiting for reconnect"
-    entry = registry.get_entry("kanban_schedule")
+    deadline = "2026-09-13T00:00:00Z"
+    note = "waiting for reconnect"
+    expected_reason = f"SCHEDULED_UNTIL={deadline} — {note}"
+    assert registry.get_entry("kanban_schedule") is None
+    entry = registry.get_entry("kanban_wait")
     assert entry is not None and entry.toolset == "kanban"
-    out = json.loads(entry.handler({"reason": reason}))
+    out = json.loads(entry.handler({
+        "wait": {"kind": "clock"},
+        "deadline_at": deadline,
+        "note": note,
+    }))
 
     assert out == {
-        "ok": True, "task_id": worker_env, "run_id": out["run_id"],
-        "status": "scheduled", "reason": reason,
+        "ok": True,
+        "task_id": worker_env,
+        "run_id": out["run_id"],
+        "status": "scheduled",
+        "wait": {"kind": "clock"},
+        "deadline_at": deadline,
     }
     with kbc.connect() as conn:
         assert kb.get_task(conn, worker_env).status == "scheduled"
         run = kb.latest_run(conn, worker_env)
-        assert (run.outcome, run.summary) == ("scheduled", reason)
+        assert (run.outcome, run.summary) == ("scheduled", expected_reason)
         assert any(
-            event.kind == "scheduled" and event.payload == {"reason": reason}
+            event.kind == "scheduled" and event.payload == {"reason": expected_reason}
             for event in kb.list_events(conn, worker_env)
         )
 
 
-def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):
+def test_wait_rejects_invalid_deadline_and_unowned_contexts(monkeypatch, worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
+    from tools.registry import registry
 
     with kbc.connect() as conn:
         other = kb.create_task(conn, title="sibling", assignee="peer")
 
-    invalid = json.loads(kt._handle_schedule({"reason": {"until": "tomorrow"}}))
-    foreign = json.loads(kt._handle_schedule({"task_id": other, "reason": "wait"}))
+    invalid = json.loads(registry.dispatch("kanban_wait", {"wait": {"kind": "clock"}, "deadline_at": "not-iso"}))
+    foreign = json.loads(registry.dispatch("kanban_wait", {
+        "task_id": other, "wait": {"kind": "clock"}, "deadline_at": "2026-09-13T00:00:00Z",
+    }))
     monkeypatch.setattr(
         kt, "_delegation_ctx",
         lambda predicate, default: predicate == "is_delegated_child_process_context",
     )
-    delegated = json.loads(kt._handle_schedule({"task_id": worker_env, "reason": "wait"}))
+    delegated = json.loads(registry.dispatch("kanban_wait", {
+        "task_id": worker_env, "wait": {"kind": "clock"}, "deadline_at": "2026-09-13T00:00:00Z",
+    }))
 
-    assert "reason must be a string" in invalid["error"]
+    assert "Invalid ISO-8601" in invalid["error"]
     assert "refusing to mutate" in foreign["error"]
     assert "delegate_task child agents are not Kanban run owners" in delegated["error"]
     with kbc.connect() as conn:
@@ -555,15 +577,19 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
+def test_wait_goal_mode_refused(monkeypatch, tmp_path):
     """``scheduled`` ends the goal loop like ``blocked``, so a goal_mode worker
-    must not use kanban_schedule to exit without the completion judge."""
-    from tools import kanban_tools as kt
+    must not use kanban_wait to exit without the completion judge."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from tools.registry import registry
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    d = json.loads(kt._handle_schedule({"reason": "waiting for CI"}))
+    d = json.loads(registry.dispatch("kanban_wait", {
+        "wait": {"kind": "clock"},
+        "deadline_at": "2026-09-13T00:00:00Z",
+        "note": "waiting for CI",
+    }))
     assert "goal_mode" in d.get("error", "")
 
     conn = kbc.connect()
@@ -573,11 +599,12 @@ def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_schedule_exposed_to_codex_runtime_workers():
+def test_wait_exposed_to_codex_runtime_workers_and_schedule_retired():
     """Codex app-server workers only reach Hermes tools named in EXPOSED_TOOLS."""
     from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS
 
-    assert "kanban_schedule" in EXPOSED_TOOLS
+    assert "kanban_wait" in EXPOSED_TOOLS
+    assert "kanban_schedule" not in EXPOSED_TOOLS
 
 
 def test_block_dependency_without_open_parent_is_rekinded(worker_env):
