@@ -14,11 +14,12 @@ Exact owning-session actors (`id` or `session:id`, including compression aliases
 are suppressed. A profile label is not proof of session identity: another session
 in the same profile still receives a notice.
 
-The existing Desktop chat sideband displays the notice. Source publication bumps
+Source publication bumps
 the owning lineage's activity watermark, including the visible compression tip,
 so an unopened idle chat gets its normal unread dot. No transcript message, turn,
 turn lease, worker admission or automatic wake is created. Opening/marking the
 chat read uses the existing read watermark; UI polling does not re-badge history.
+The Desktop `ChatView` does not mount the inline `SessionNoticeSurface` strip.
 
 At the next actual user turn (not internal notifications, process/delegation
 completions, auto-continuations or bot-authored inputs), the bound Aurora

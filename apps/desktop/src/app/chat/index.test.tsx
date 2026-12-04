@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { atom } from 'nanostores'
 import { useState } from 'react'
 import { MemoryRouter } from 'react-router'
@@ -147,64 +147,18 @@ describe('ChatView render isolation', () => {
     $sessions.set([])
   })
 
-  it.each([false, true])('mounts real ChatView sideband with derived primary/tile ownership (tile=%s)', async tile => {
+  it.each([false, true])('does not render session notice strip or poll notices in ChatView (tile=%s)', tile => {
     $gatewayState.set('open')
     $activeGatewayProfile.set('default')
     const sessionId = tile ? 'tile-stored' : 'stored-1'
 
-    const api = vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
-      expect(request.profile).toBe('default')
-      expect(request.connectionId).toBe(tile ? 'tile-owner' : undefined)
-      expect(request.path).toContain(`/api/sessions/${sessionId}/notices`)
-      const owner = { session_id: sessionId, profile_name: 'default' }
-
-      return request.method === 'POST'
-        ? { ...owner, materialized_count: 1, cursors: { [sessionId]: 17 } }
-        : { ...owner, notices: [{ event_id: 17, delivery_id: 1, session_id: sessionId,
-          event_kind: 'card.completed', payload: { title: 'Done' } }], has_more: false, next_delivery_id: 1 }
-    })
+    const api = vi.spyOn(window.hermesDesktop, 'api').mockResolvedValue({})
 
     const mounted = mountedNoticeChat(sessionId, tile)
 
-    await waitFor(() => expect(mounted.container.querySelectorAll('[data-event-id="17"]')).toHaveLength(1))
-    expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET'])
-    expect($messages.get()).toEqual([assistantMessage('assistant-1', 'Stable historical answer')])
-    expect(mounted.container.querySelector('[role="alert"]')).toBeNull()
-  })
-
-  it.skipIf(!process.env.HERMES_NOTICE_FIXTURE_ORIGIN)('composed authenticated gateway through actual ChatView mount and fresh remount', async () => {
-    const origin = process.env.HERMES_NOTICE_FIXTURE_ORIGIN!
-    const sessionId = process.env.HERMES_NOTICE_FIXTURE_SESSION!
-    const expected = process.env.HERMES_NOTICE_FIXTURE_EVENT!
-    const profile = process.env.HERMES_NOTICE_FIXTURE_PROFILE ?? 'default'
-    $activeGatewayProfile.set(profile)
-    $gatewayState.set('open')
-    $selectedStoredSessionId.set(sessionId)
-    $sessions.set([{ id: sessionId, message_count: 1, title: 'Composed' } as never])
-
-    const api = vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
-      expect(request.profile).toBe(profile)
-
-      const response = await fetch(`${origin}${request.path}`, {
-        method: request.method ?? 'GET',
-        headers: { Authorization: `Bearer ${process.env.HERMES_NOTICE_FIXTURE_TOKEN}`, 'Content-Type': 'application/json' },
-        body: request.body === undefined ? undefined : JSON.stringify(request.body)
-      })
-
-      if (!response.ok) {throw new Error(`${response.status} ${await response.text()}`)}
-
-      return response.json()
-    })
-
-    const mounted = mountedNoticeChat(sessionId)
-    await waitFor(() => expect(mounted.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
-    expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
-    mounted.unmount()
-    const replay = mountedNoticeChat(sessionId, true)
-    await waitFor(() => expect(replay.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
-    expect(replay.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
-    expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET', 'POST', 'GET'])
-    expect(replay.container.querySelector('[role="alert"]')).toBeNull()
+    expect(mounted.container.querySelector('[data-session-notices]')).toBeNull()
+    expect(mounted.container.querySelector('[data-notice-error]')).toBeNull()
+    expect(api).not.toHaveBeenCalled()
     expect($messages.get()).toEqual([assistantMessage('assistant-1', 'Stable historical answer')])
   })
 

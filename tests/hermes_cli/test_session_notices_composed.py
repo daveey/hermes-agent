@@ -144,7 +144,7 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
                 # recover the same single keyed row through the real ChatView.
                 for attempt in range(2):
                     proof = subprocess.run(['pnpm', '--filter', 'hermes', 'exec', 'vitest', 'run', '--project', 'ui',
-                        'src/app/chat/index.test.tsx', '-t',
+                        'src/app/chat/session-notices.test.tsx', '-t',
                         'composed authenticated gateway'], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
                     assert proof.returncode == 0, proof.stdout + proof.stderr
                     print(f'Fresh UI interpreter {attempt + 1}:\n{proof.stdout}')

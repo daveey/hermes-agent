@@ -185,4 +185,48 @@ describe('production ChatView SessionNotices', () => {
     expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(0)
     expect(api.mock.calls.filter(([request]) => request.method !== 'POST')).toHaveLength(0)
   })
+
+  it.skipIf(!process.env.HERMES_NOTICE_FIXTURE_ORIGIN)(
+    'composed authenticated gateway through SessionNoticeSurface mount and fresh remount',
+    async () => {
+      const origin = process.env.HERMES_NOTICE_FIXTURE_ORIGIN!
+      const sessionId = process.env.HERMES_NOTICE_FIXTURE_SESSION!
+      const expected = process.env.HERMES_NOTICE_FIXTURE_EVENT!
+      const profile = process.env.HERMES_NOTICE_FIXTURE_PROFILE ?? 'default'
+
+      const api = vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => {
+        expect(request.profile).toBe(profile)
+
+        const response = await fetch(`${origin}${request.path}`, {
+          method: request.method ?? 'GET',
+          headers: { Authorization: `Bearer ${process.env.HERMES_NOTICE_FIXTURE_TOKEN}`, 'Content-Type': 'application/json' },
+          body: request.body === undefined ? undefined : JSON.stringify(request.body)
+        })
+
+        if (!response.ok) {
+          throw new Error(`${response.status} ${await response.text()}`)
+        }
+
+        return response.json()
+      })
+
+      const surfaceProps = {
+        gatewayOpen: true,
+        selectedSessionId: sessionId,
+        routeSessionMismatch: false,
+        activeGatewayProfile: profile
+      }
+
+      const mounted = render(<SessionNoticeSurface {...surfaceProps} />)
+      await waitFor(() => expect(mounted.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
+      expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
+      mounted.unmount()
+
+      const replay = render(<SessionNoticeSurface {...surfaceProps} />)
+      await waitFor(() => expect(replay.container.querySelector(`[data-event-id="${expected}"]`)).not.toBeNull(), { timeout: 30_000 })
+      expect(replay.container.querySelectorAll('[data-event-id]')).toHaveLength(1)
+      expect(api.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['POST', 'GET', 'POST', 'GET'])
+      expect(replay.container.querySelector('[role="alert"]')).toBeNull()
+    }
+  )
 })

@@ -79,7 +79,6 @@ import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch, routedSessionHasHistory } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
-import { SessionNoticeSurface } from './session-notices'
 import { useSessionView } from './session-view'
 import { SessionActionsMenu } from './sidebar/session-actions-menu'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
@@ -771,10 +770,7 @@ const ChatViewContent = memo(function ChatViewContent({
         <ChatSwitchIndicator failure={profileSwitchFailure} syncing={hydrationSyncProfile} target={switchTarget} />
       )}
 
-      {/* Each primary/tile surface owns its sideband, outside the transcript. */}
       <PromptOverlays sessionId={activeSessionId} />
-      <SessionNoticeSurface {...{ gatewayOpen, selectedSessionId, routeSessionMismatch,
-        modelOptionsOwnerConnectionId, modelOptionsProfile, activeGatewayProfile }} />
 
       <ChatRuntimeBoundary
         busy={busy}
