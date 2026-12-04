@@ -1072,5 +1072,19 @@ def test_default_local_pinned_method_preserves_inherited_store_boundary(tmp_path
     from persistence.aurora._local import LocalCoordination
     local = LocalCoordination(tmp_path, read_only=False)
     coord = LOCAL_SERVED["coordination"](local)
-    assert coord.list_pinned_subagents(max_resumable=4) == ()
+    try:
+        outcome = ('ok', coord.list_pinned_subagents(max_resumable=4))
+    except CapabilityUnsupported as exc:
+        outcome = ('error', type(exc).__name__)
+    assert outcome == ('ok', ())
+    local.close()
+
+def test_default_local_missing_assignment_refuses_not_none(tmp_path):
+    local = LocalCoordination(tmp_path, read_only=False)
+    workers = LOCAL_SERVED['worker_executions'](local)
+    with pytest.raises(AuthorityRefusal) as error:
+        workers.verify_claim(execution_id='absent', session_id='sid', generation=2,
+                             adoption_secret='owned-adoption-secret')
+    assert error.value.reason == 'not_found'
+    assert not local.path.exists()
     local.close()

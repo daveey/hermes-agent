@@ -21,8 +21,6 @@ _T = TypeVar('_T')
 
 
 def _detached(value: object) -> None:
-    if isinstance(value, (sqlite3.Connection, sqlite3.Cursor)):
-        raise PermanentStoreError('worker graph callback returned a connection or cursor')
     if is_dataclass(value) and not isinstance(value, type):
         for field in fields(value):
             _detached(getattr(value, field.name))

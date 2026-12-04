@@ -193,3 +193,41 @@ def test_read_callback_close_never_returns_success(owned_graph):
     with pytest.raises(PersistenceError):
         local.read(run, default=None)
     assert owned_graph.reads == 1 and owned_graph.replaces == 0
+
+def observed(call):
+    try:
+        return ('ok', call())
+    except (PersistenceError, TypeError, AttributeError, RecursionError) as exc:
+        return ('error', type(exc).__name__)
+
+
+@pytest.mark.parametrize('kind', ['scalar','row','dataclass','mapping','tuple','list'])
+@pytest.mark.parametrize('write', [False, True])
+def test_supported_result_shapes_are_accepted(owned_graph, kind, write):
+    from dataclasses import dataclass
+    from persistence.aurora._worker_executions import ensure_worker_tables
+    @dataclass
+    class Value:
+        item: object
+    local = adapter(owned_graph.remote)
+    def run(conn):
+        row = conn.execute('SELECT 1').fetchone()
+        return {'scalar':1, 'row':row, 'dataclass':Value(1), 'mapping':{'k':[1]},
+                'tuple':(1,None), 'list':[1]}[kind]
+    call = (lambda: local.write(run, setup=ensure_worker_tables)) if write else (lambda: local.read(run, default=None))
+    outcome = observed(call)
+    assert outcome[0] == 'ok', outcome
+    result = outcome[1]
+    if kind == 'row':
+        assert result[0] == 1
+    else:
+        assert result == {'scalar':1, 'dataclass':Value(1), 'mapping':{'k':[1]}, 'tuple':(1,None), 'list':[1]}[kind]
+
+
+def test_public_verified_assignment_is_accepted(owned_graph):
+    local = adapter(owned_graph.remote)
+    repo = AuroraWorkerExecutions(local)
+    registration = observed(lambda: repo.register(**CLAIM, kind='kanban', adoption_secret=SECRET))
+    assert registration[0] == 'ok', registration
+    verified = observed(lambda: repo.verify_claim(execution_id='root', session_id='sid', generation=2, adoption_secret=SECRET))
+    assert verified == registration
