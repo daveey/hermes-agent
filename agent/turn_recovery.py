@@ -1048,7 +1048,7 @@ def nonretryable_client_error_result(
         _billing_failure_result, _content_policy_blocked_result, _usage_window_refusal,
     )
 
-    if api_kwargs is not None:
+    if api_kwargs is not None and classified.reason != FailoverReason.model_not_found:
         agent._dump_api_request_debug(api_kwargs, reason="non_retryable_client_error", error=api_error)
     # Terminal — flush buffered context so the user sees what was tried before the abort.
     agent._flush_status_buffer()

@@ -1894,28 +1894,27 @@ def _finish_switch(agent, new_provider, old_norm, new_norm) -> None:
 
 def _persist_switch_billing_route(agent) -> None:
     """Persist the billing route so dashboard Model cards show the post-switch provider."""
-    # _session_db / session_id may be unset (tests, bare agents).
     session_db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
     if session_db is None or not session_id:
         return
+    model, provider = str(getattr(agent, "model", "") or "").strip(), str(getattr(agent, "provider", "") or "").strip()
+    from hermes_cli.models_validate import static_model_provider_conflict
+    if model and provider and static_model_provider_conflict(model, provider) is not None:
+        return logger.warning("Refusing conflicting billing route model=%r provider=%r (%s)", model, provider, session_id)
     try:
         store = agent_interface(agent)
         (store.usage.set_billing_route if store is not None else session_db.update_session_billing_route)(
-            session_id, provider=agent.provider, base_url=agent.base_url, billing_mode=getattr(agent, "api_mode", None),
-        )
+            session_id, provider=provider, base_url=agent.base_url, billing_mode=getattr(agent, "api_mode", None))
     except Exception:
         logger.warning("Failed to persist billing route after model switch", exc_info=True)
 
 
-def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
-):
+def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
     the change persists across turns. A failed swap/rebuild rolls back to the pre-switch
     snapshot and re-raises (callers catch)."""
-    old_model = agent.model
-    old_provider = agent.provider
+    old_model, old_provider = agent.model, agent.provider
     # ── Reload credential pool for the new provider (issue #52727) ── Without this,
     # ``recover_with_credential_pool`` sees a ``pool.provider != agent.provider`` mismatch and
     # short-circuits, leaving the new provider with no rotation/recovery on 401/429 and burning the original

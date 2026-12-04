@@ -389,6 +389,8 @@ _MODEL_NOT_FOUND_PATTERNS = (
     "is not a valid model", "invalid model", "model not found", "model_not_found", "does not exist",
     "no such model", "unknown model", "unsupported model", "no endpoints found that support tool use",
     "openrouter catalog",
+    # Gemini native API 404 when a model is absent or foreign to v1beta (e.g. claude-opus-5-5 on gemini).
+    "is not found for api version", "is not supported for generatecontent",
     # Nous 404 when the provider retires a :free route — the slug is dead for every
     # credential, so fall back instead of burning retries (#123180). Unlike the free-tier
     # billing wording, the account's balance/tier is not what rejected the call.
@@ -1402,6 +1404,13 @@ def _status_403(c: _Ctx) -> Verdict:
     return _V_AUTH_FALLBACK
 
 
+def _has_static_model_provider_conflict(model_slug: str, provider_slug: str) -> bool:
+    if not model_slug or not provider_slug:
+        return False
+    from hermes_cli.models_validate import static_model_provider_conflict
+    return static_model_provider_conflict(model_slug, provider_slug) is not None
+
+
 def _status_404(c: _Ctx) -> Verdict:
     # Structured billing code first, as in _status_429: this handler always returns,
     # so _by_error_code never sees it; a bare "Not Found" message has nothing to match.
@@ -1411,9 +1420,14 @@ def _status_404(c: _Ctx) -> Verdict:
     if verdict is not None:
         return verdict
     # Bare id the catalogue only knows prefixed → malformed id (NVIDIA NIM "404
-    # page not found", #78796). A generic 404 (wrong path, proxy glitch) stays
+    # page not found", #78796), or a statically conflicting (model, provider) pair
+    # (e.g. claude-* routed to gemini). A generic 404 (wrong path, proxy glitch) stays
     # unknown so the real error surfaces instead of a silent misreported fallback.
-    return _V_MODEL_NOT_FOUND if _model_id_missing_known_prefix(c.model_slug, c.provider_slug) else _V_UNKNOWN
+    if _model_id_missing_known_prefix(c.model_slug, c.provider_slug) or _has_static_model_provider_conflict(
+        c.model_slug, c.provider_slug
+    ):
+        return _V_MODEL_NOT_FOUND
+    return _V_UNKNOWN
 
 
 def _status_429(c: _Ctx) -> Verdict:

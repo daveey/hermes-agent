@@ -273,3 +273,54 @@ export function composerServiceTier(value: unknown): string {
 
   return !tier ? '' : tier === 'ultrafast' ? 'ultrafast' : FAST_TIERS.has(tier) ? 'priority' : 'normal'
 }
+
+// Native single-vendor providers that only serve their own model families.
+// Aggregators (openrouter, nous, copilot, bedrock, vertex, custom:*, etc.) are
+// intentionally excluded so multi-vendor routing is never flagged as a mismatch.
+const NATIVE_PROVIDER_FAMILY: Readonly<Record<string, 'anthropic' | 'gemini' | 'openai' | 'xai'>> = {
+  anthropic: 'anthropic',
+  'claude-code': 'anthropic',
+  gemini: 'gemini',
+  google: 'gemini',
+  openai: 'openai',
+  'openai-api': 'openai',
+  'openai-codex': 'openai',
+  xai: 'xai',
+  'xai-oauth': 'xai'
+}
+
+function nativeModelFamily(model: string): 'anthropic' | 'gemini' | 'openai' | 'xai' | null {
+  const base = modelBaseId(model).toLowerCase()
+
+  if (!base) {
+    return null
+  }
+
+  if (base.startsWith('claude-')) {
+    return 'anthropic'
+  }
+
+  if (base.startsWith('gemini-')) {
+    return 'gemini'
+  }
+
+  if (base.startsWith('gpt-') || /^o[134](?:-|$)/.test(base)) {
+    return 'openai'
+  }
+
+  if (base.startsWith('grok-')) {
+    return 'xai'
+  }
+
+  return null
+}
+
+/** True when a session's active native provider cannot serve its model family
+ *  (e.g. `claude-opus-5-5` pinned to `gemini`). Permissive for aggregators,
+ *  custom endpoints, and unknown model families. */
+export function isModelProviderMismatch(model: string, provider: string): boolean {
+  const providerFamily = NATIVE_PROVIDER_FAMILY[provider.trim().toLowerCase()]
+  const modelFamily = nativeModelFamily(model)
+
+  return Boolean(providerFamily && modelFamily && providerFamily !== modelFamily)
+}

@@ -168,6 +168,25 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
             # The route is gone with its endpoint and wire: on the default provider they would send
             # that provider's credentials to the stored URL.
             provider = base_url = api_mode = ""
+    # Heal a routable-but-conflicting provider persisted on the session (e.g. claude-opus-5-5 pinned
+    # to gemini): recover the model's native catalog provider if routable, else drop the conflicting
+    # route so resume does not replay a deterministic 404 forever.
+    if model and provider:
+        from .methods_session_model_guard import heal_conflicting_provider
+        healed_provider, conflicted = heal_conflicting_provider(model, provider, is_routable=_is_routable_provider)
+        if conflicted:
+            if healed_provider:
+                logger.warning(
+                    "stored session model %r conflicts with provider %r; healed to %r on resume",
+                    model, provider, healed_provider,
+                )
+            else:
+                logger.warning(
+                    "stored session model %r conflicts with provider %r; dropping conflicting route on resume",
+                    model, provider,
+                )
+            provider = healed_provider
+            base_url = api_mode = ""
     if model:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.
@@ -211,9 +230,19 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     model, base_url = attr("model"), attr("base_url")
     from hermes_cli.runtime_provider_custom import session_provider_identity
     provider = session_provider_identity(attr("provider"), attr("requested_provider"), base_url, model)
+    api_mode = attr("api_mode")
+    if model and provider:
+        from .methods_session_model_guard import heal_conflicting_provider
+        healed_provider, conflicted = heal_conflicting_provider(model, provider, is_routable=_is_routable_provider)
+        if conflicted:
+            logger.warning(
+                "refusing to persist conflicting session route model=%r provider=%r (healed=%r)",
+                model, provider, healed_provider or "",
+            )
+            provider, base_url, api_mode = healed_provider, "", ""
     reasoning_config = getattr(agent, "reasoning_config", None)
     live = {
-        "model": model, "provider": provider, "base_url": base_url, "api_mode": attr("api_mode"),
+        "model": model, "provider": provider, "base_url": base_url, "api_mode": api_mode,
         # An empty dict is still a real (present) reasoning config.
         "reasoning_config": reasoning_config if isinstance(reasoning_config, dict) else None,
         "service_tier": getattr(agent, "service_tier", None),
@@ -227,7 +256,7 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
         # Resume reads the nested route first, and its model before the top-level pick: an older CLI or
         # gateway route left in place would undo this pick on reopen, so it takes the live pair too.
         config["gateway_runtime"] = {k: v for k, v in (
-            ("provider", provider), ("base_url", base_url), ("api_mode", attr("api_mode")), ("model", model)) if v}
+            ("provider", provider), ("base_url", base_url), ("api_mode", api_mode), ("model", model)) if v}
     return config
 
 

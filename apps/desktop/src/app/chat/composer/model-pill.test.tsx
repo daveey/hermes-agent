@@ -341,4 +341,34 @@ describe('ModelPill speed-tier gating', () => {
 
     expect(screen.getByText('GPT-6.1-sol · Ultrafast')).toBeTruthy()
   })
+
+  it('surfaces a provider prefix and warning marker when model and native provider mismatch', () => {
+    $activeSessionId.set('live-mismatch')
+
+    render(
+      <ModelPill
+        disabled={false}
+        model={modelState({
+          model: 'claude-opus-5-5',
+          provider: 'gemini'
+        })}
+      />
+    )
+
+    const mismatch = screen.getByTestId('model-provider-mismatch')
+    expect(mismatch.textContent).toBe('gemini / Opus 5.5')
+  })
+
+  it('does not flag aggregators or matching native providers as mismatched', () => {
+    $activeSessionId.set('live-ok')
+
+    const { rerender } = render(
+      <ModelPill disabled={false} model={modelState({ model: 'claude-opus-5-5', provider: 'anthropic' })} />
+    )
+
+    expect(screen.queryByTestId('model-provider-mismatch')).toBeNull()
+
+    rerender(<ModelPill disabled={false} model={modelState({ model: 'claude-opus-5-5', provider: 'openrouter' })} />)
+    expect(screen.queryByTestId('model-provider-mismatch')).toBeNull()
+  })
 })

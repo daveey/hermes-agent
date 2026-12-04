@@ -13,7 +13,7 @@ import { releaseTypingFocus } from '@/components/ui/keyboard-first'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { ChevronDown } from '@/lib/icons'
-import { formatModelPillLabel, providerDisplayName } from '@/lib/model-status-label'
+import { formatModelPillLabel, isModelProviderMismatch, providerDisplayName } from '@/lib/model-status-label'
 import { cn } from '@/lib/utils'
 import { $currentModelSource, setModelPickerOpen } from '@/store/session'
 
@@ -35,6 +35,31 @@ const PILL = cn(
   'h-(--composer-control-size) min-w-0 shrink gap-1 rounded-md px-2 text-xs font-normal',
   'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
 )
+
+function ModelPillText({
+  currentModel,
+  currentProvider,
+  resolvedLabel
+}: {
+  currentModel: string
+  currentProvider: string
+  resolvedLabel: string
+}) {
+  if (!currentModel.trim()) {
+    return <GlyphSpinner className="opacity-50" spinner="braille" />
+  }
+
+  const mismatch = isModelProviderMismatch(currentModel, currentProvider)
+
+  return (
+    <span
+      className={cn('truncate', mismatch && 'text-amber-500')}
+      data-testid={mismatch ? 'model-provider-mismatch' : undefined}
+    >
+      {mismatch ? `${currentProvider.trim()} / ${resolvedLabel}` : resolvedLabel}
+    </span>
+  )
+}
 
 /**
  * Composer model selector — the relocated status-bar pill. Reuses the live
@@ -139,24 +164,21 @@ export function ModelPill({
   // the text changes, and a provider that declines leaves the core label.
   const pillLabel = useComposerModelPillLabel({ compact, model: currentModel, reasoningEffort: reasoningEffort || '' })
 
+  const resolvedLabel =
+    pillLabel ??
+    formatModelPillLabel(currentModel, {
+      fastMode,
+      requireCapabilities: !runtimeId,
+      serviceTier,
+      supportsFast: model.supportsFast,
+      supportsUltrafast: model.supportsUltrafast
+    })
+
   const label = compact ? (
     <ChevronDown className="size-3.5 shrink-0 opacity-70" />
   ) : (
     <>
-      {currentModel.trim() ? (
-        <span className="truncate">
-          {pillLabel ??
-            formatModelPillLabel(currentModel, {
-              fastMode,
-              requireCapabilities: !runtimeId,
-              serviceTier,
-              supportsFast: model.supportsFast,
-              supportsUltrafast: model.supportsUltrafast
-            })}
-        </span>
-      ) : (
-        <GlyphSpinner className="opacity-50" spinner="braille" />
-      )}
+      <ModelPillText currentModel={currentModel} currentProvider={currentProvider} resolvedLabel={resolvedLabel} />
       {pinnedOverride && (
         <span
           aria-label={copy.modelPinned}

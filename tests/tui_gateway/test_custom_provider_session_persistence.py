@@ -102,6 +102,7 @@ class TestRuntimeModelConfigPersistsEntryIdentity:
         from tui_gateway.server import _runtime_model_config
 
         agent = _custom_agent()
+        agent.model = "claude-opus-5-5"
         agent.provider = "anthropic"
         agent.base_url = "https://api.anthropic.com"
 

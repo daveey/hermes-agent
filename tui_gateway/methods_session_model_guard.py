@@ -29,6 +29,26 @@ def model_override_conflict(params: dict, build_scope) -> dict | None:
     return static_model_provider_conflict(model, provider)
 
 
+def heal_conflicting_provider(model: str, provider: str, *, is_routable=None) -> tuple[str, bool]:
+    """Detect and heal a persisted ``(model, provider)`` static conflict (e.g. ``claude-opus-5-5``
+    pinned to ``gemini``). Returns ``(provider, False)`` when coherent or undecidable; otherwise
+    returns ``(healed_or_empty, True)`` where ``healed_or_empty`` is the unambiguous native catalog
+    provider if routable, or ``""`` to drop the conflicting route and fall back to profile resolution."""
+    m, p = str(model or "").strip(), str(provider or "").strip()
+    if not m or not p:
+        return p, False
+    from hermes_cli.models_validate import static_model_provider_conflict
+    if static_model_provider_conflict(m, p) is None:
+        return p, False
+    healed = ""
+    with contextlib.suppress(Exception):
+        from hermes_cli.models import detect_static_provider_for_model
+        detected = detect_static_provider_for_model(m, p)
+        if detected and (is_routable is None or is_routable(detected[0])):
+            healed = str(detected[0] or "").strip()
+    return healed, True
+
+
 def create_overrides(params: dict) -> tuple:
     """PER-SESSION (model, reasoning, service_tier) overrides from the composer — never a global config
     write. An explicit ``service_tier`` wins over legacy ``fast`` (an unknown word raises ``ValueError``);
