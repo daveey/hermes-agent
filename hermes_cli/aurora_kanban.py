@@ -601,6 +601,13 @@ class AuroraKanbanClient:
         return res
 
     def _lease_post(self, run_id: str, verb: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        if verb in ("complete", "block"):
+            from hermes_cli.worker_child_settlement import child_settlement
+            bridged = child_settlement(self.base_url, run_id, verb,
+                                       {k: v for k, v in body.items() if v is not None})
+            if bridged is not None:
+                invalidate_kanban_cache()
+                return bridged
         res = self._request("POST", f"/v1/leases/{urllib.parse.quote(run_id, safe='')}/{verb}",
                             body={k: v for k, v in body.items() if v is not None})
         if verb != "heartbeat":

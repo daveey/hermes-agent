@@ -334,6 +334,10 @@ class ControlPlaneClient:
             exit_envelope=exit_envelope,
             completion_outcome=completion_outcome,
         )
+        from hermes_cli.worker_child_settlement import child_settlement
+        bridged = child_settlement(self.base_url, run_id, "complete", body)
+        if bridged is not None:
+            return bridged
         return self.request("POST", f"/v1/leases/{_q(run_id)}/complete", body=body)
 
     def lease_block(self, run_id: str, lease_token: str, *, block_kind: str = "human",
@@ -351,6 +355,10 @@ class ControlPlaneClient:
             body["session_id"] = session_id
         if clear_authority:
             body["clear_authority"] = clear_authority
+        from hermes_cli.worker_child_settlement import child_settlement
+        bridged = child_settlement(self.base_url, run_id, "block", body)
+        if bridged is not None:
+            return bridged
         return self.request("POST", f"/v1/leases/{_q(run_id)}/block", body=body)
 
     # -- drawer state ------------------------------------------------------------------------
