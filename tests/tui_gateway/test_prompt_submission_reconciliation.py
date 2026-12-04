@@ -10,12 +10,12 @@ def test_late_receipt_cannot_overwrite_the_successor_turn_identity(live, monkeyp
     sid, _, _session, _, emitted = live
     settle = server._submission_admitted
 
-    def delayed(sid, session, identity, response):
+    def delayed(sid, session, identity, response, **kwargs):
         if identity == "old":
             session["running"] = False
             server._submission_publish(sid, session)
             assert _submit(sid, "new turn", "new")["result"]["status"] == "started"
-        return settle(sid, session, identity, response)
+        return settle(sid, session, identity, response, **kwargs)
 
     monkeypatch.setattr(server, "_submission_admitted", delayed)
     assert _submit(sid, "old turn", "old")["result"]["status"] == "started"

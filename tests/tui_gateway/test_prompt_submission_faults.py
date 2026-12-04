@@ -16,7 +16,7 @@ def test_crash_after_dispatch_before_receipt_cannot_dispatch_again(live, monkeyp
     monkeypatch.setattr(server, "_run_after_agent_ready",
                         lambda *_: observed.append(server._submission_journaled(session, "crash-id")))
 
-    def crash(*args):
+    def crash(*args, **kwargs):
         raise RuntimeError("cold crash before receipt")
 
     monkeypatch.setattr(server, "_submission_admitted", crash)

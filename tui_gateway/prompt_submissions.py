@@ -155,6 +155,7 @@ def _submission_journaled(session: dict, submission_id: str) -> bool | None:
 def _submission_replay(rid, sid: str, session: dict, submission_id: str, params: dict | None = None) -> dict | None:
     """Fence a new admission durably BEFORE any transcript, queue or worker side effect."""
     ledger = _submission_ledger(session)
+    owner_replay = False
     with _RESERVE_LOCK:
         state = ledger.get(submission_id)
         if state == "admitting":
@@ -174,6 +175,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                         return _err(rid, 4009, "submission owner replay fence unavailable; nothing forwarded")
                     session.setdefault("_submission_forward_tokens", {})[submission_id] = replay["nonce"]
                 ledger[submission_id] = "forwarded"
+                owner_replay = True
             elif record.get("state") != "admitted":
                 work = {"text": (params or {}).get("text", ""), "queued": bool((params or {}).get("queued"))}
                 reserved = _submission_transition(session, submission_id, "reserved", record.get("nonce", ""), work)
@@ -188,7 +190,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                 if _submission_status(session, submission_id) == "terminal":
                     return _err(rid, 4009, "submission accepted by another context; completion unconfirmed")
                 ledger[submission_id] = "admitted"
-    if ledger.get(submission_id) == "forwarded":
+    if owner_replay:
         return _submission_owner_replay(rid, sid, session, submission_id, params or {})
     with session["history_lock"]:
         status = _submission_status(session, submission_id)
@@ -196,7 +198,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
 
 
 def _submission_release(session: dict, submission_id: str, *, refused_forward: bool = False,
-                        forward_token: str | None = None) -> None:
+                        forward_token: str | None = None, reservation_token: str | None = None) -> None:
     """Release proven refusals only; forwarding requires explicit evidence of no handoff/commit."""
     with _RESERVE_LOCK:
         if refused_forward:
@@ -206,6 +208,8 @@ def _submission_release(session: dict, submission_id: str, *, refused_forward: b
                 return  # another handoff (even without its ACK) or unreadable custody forbids release
         tokens = session.get("_submission_forward_tokens" if refused_forward else "_submission_reservations", {})
         nonce = tokens.get(submission_id)
+        if not refused_forward and (not reservation_token or nonce != reservation_token):
+            return  # cleanup cannot touch a successor reservation or owner handoff
         if nonce:
             if _submission_transition(session, submission_id, "refused", nonce) is None:
                 return  # failed release retains durable custody and reconciliation uncertainty
@@ -268,14 +272,15 @@ def _submission_owner_pending(sid: str, session: dict, submission_id: str, admis
     _submission_publish(sid, session)
 
 
-def _submission_admitted(sid: str, session: dict, submission_id: str, response: dict) -> dict:
+def _submission_admitted(sid: str, session: dict, submission_id: str, response: dict, *,
+                         reservation_token: str | None = None) -> dict:
     """Settle an admission: journal it, stamp the canonical receipt, publish the pending list."""
     result = response.get("result") if isinstance(response, dict) else None
     if not isinstance(result, dict):
-        _submission_release(session, submission_id)
+        _submission_release(session, submission_id, reservation_token=reservation_token)
         return response
     if result.get("voice_stopped") is True:
-        _submission_release(session, submission_id)  # nothing admitted: the stop phrase ended voice chat
+        _submission_release(session, submission_id, reservation_token=reservation_token)  # nothing admitted: the stop phrase ended voice chat
         return response
     legacy = result.get("status")
     status = _ADMISSION_STATUS.get(legacy, "started") if isinstance(legacy, str) else "started"

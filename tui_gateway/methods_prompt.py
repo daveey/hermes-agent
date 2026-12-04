@@ -878,11 +878,13 @@ def _(rid, params: dict) -> dict:
     if (replayed := _submission_replay(rid, params.get("session_id", ""), session, submission_id, params)) is not None:
         return replayed
     # Exceptions may follow dispatch: only explicit refusals below release the reservation.
+    reservation_token = session.get("_submission_reservations", {}).get(submission_id)
     response = _prompt_submit_admit(rid, params)
     if not isinstance(response, dict) or response.get("error"):
-        _submission_release(session, submission_id)
+        _submission_release(session, submission_id, reservation_token=reservation_token)
         return response
-    return _submission_admitted(params.get("session_id", ""), session, submission_id, response)
+    return _submission_admitted(params.get("session_id", ""), session, submission_id, response,
+                                reservation_token=reservation_token)
 
 
 def _prompt_submit_admit(rid, params: dict) -> dict:  # health: allow CC -- the existing prompt.submit body, moved unchanged under a name so the identity wrapper above can call it; its CC is main's
