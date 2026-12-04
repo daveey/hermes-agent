@@ -246,8 +246,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' while it waits for a time or external event. "
-        "Prefer ``kanban_wait`` for typed structural waits; this ends the current run and records structured wait metadata."
+        "Compatibility alias to park a card as 'scheduled' (prefer kanban_wait). "
+        "Parks the task while it waits for a time or external event; prefer ``kanban_wait`` for all typed waits "
+        "(``merge_queue``, ``github_pr_checks``, ``github_run``, ``git_ancestor``, ``card_state``, "
+        "``card_comment``, ``clock``)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

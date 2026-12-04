@@ -89,10 +89,14 @@ def stamp(cli, tid: str, status: str, *, kind: str, actor: str, now: int, wake_a
     return record
 
 
-def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
-    """The stamped deadline when it belongs to the card's current park, else None (never inferred)."""
-    record = meta.get(KEY)
-    if not isinstance(record, dict) or record.get('version') != 1 or record.get('status') != card.get('status'):
+def _validate_stamp_record(
+    record: Any,
+    *,
+    card_status: str,
+    expected_wake: int | None,
+    blocked_at: int | None,
+) -> int | None:
+    if not isinstance(record, Mapping) or record.get('version') != 1 or record.get('status') != card_status:
         return None
     deadline = record.get('deadline_at')
     stamped = record.get('stamped_at')
@@ -100,12 +104,53 @@ def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
         return None
     if isinstance(stamped, bool) or not isinstance(stamped, int) or stamped <= 0:
         return None
-    if card.get('status') == 'scheduled':
-        # Bound to the park's own clock: a later park that moved the wake is another episode.
-        if record.get('wake_at') != epoch(meta.get('scheduled_until')):
+    if card_status == 'scheduled':
+        if expected_wake is None or record.get('wake_at') != expected_wake:
             return None
-    elif card.get('status') == 'blocked':
-        blocked_at = epoch(card.get('blocked_at'))
+    elif card_status == 'blocked':
         if blocked_at and blocked_at > stamped + BLOCK_SLACK_S:
             return None
     return deadline
+
+
+def read(card: Mapping[str, Any], meta: Mapping[str, Any]) -> int | None:
+    """The stamped deadline when it belongs to the card's current park, else None (never inferred)."""
+    card_status = str(card.get('status') or '')
+    if card_status not in ('scheduled', 'blocked'):
+        return None
+    meta_wake = epoch(meta.get('scheduled_until'))
+    if card_status == 'scheduled':
+        waits = card.get('waits')
+        if isinstance(waits, (list, tuple)):
+            matched_waits: list[tuple[int, int]] = []
+            for item in waits:
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get('state') or 'waiting').strip().lower() not in ('', 'waiting'):
+                    continue
+                pred = item.get('predicate')
+                if not isinstance(pred, Mapping) or not isinstance(pred.get(KEY), Mapping):
+                    continue
+                item_wake = epoch(item.get('wake_deadline_at'))
+                if meta_wake is not None:
+                    if item_wake is not None and item_wake != meta_wake:
+                        continue
+                    target_wake: int | None = meta_wake
+                else:
+                    target_wake = item_wake
+                cand = _validate_stamp_record(
+                    pred[KEY],
+                    card_status='scheduled',
+                    expected_wake=target_wake,
+                    blocked_at=None,
+                )
+                if cand is not None and target_wake is not None:
+                    matched_waits.append((target_wake, cand))
+            if matched_waits:
+                return min(matched_waits, key=lambda pair: pair[0])[1]
+    return _validate_stamp_record(
+        meta.get(KEY),
+        card_status=card_status,
+        expected_wake=meta_wake,
+        blocked_at=epoch(card.get('blocked_at')) if card_status == 'blocked' else None,
+    )

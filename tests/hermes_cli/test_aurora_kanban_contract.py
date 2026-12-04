@@ -1677,5 +1677,66 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(by_id["t_child_inline"]["upstream"]["id"], "t_parent_inline")
         self.assertEqual(get_card_calls, [])
 
+    def test_panel_and_census_support_wait_scoped_predicate_wake_check_without_metadata_copy(self) -> None:
+        """When CP keeps wake_check strictly on card_waits.predicate, panel & census readers still detect it."""
+        from hermes_cli.aurora_structural import extract_card_wake_check
+        from hermes_cli.stranded import census as stranded_census
+
+        parked_s = NOW_S - 300
+        wake_s = NOW_S + 1800
+        card = {
+            "id": "t_wait_scoped_probe",
+            "title": "Wait-scoped predicate.wake_check card",
+            "status": "scheduled",
+            "lane": "default",
+            "assignee": "worker",
+            "owning_session_id": "sess-wait-scoped",
+            "created_at": _iso(parked_s - 60),
+            "updated_at": _iso(parked_s),
+            "metadata": {
+                "board": "default",
+                "parked_at": _iso(parked_s),
+                "scheduled_until": _iso(wake_s),
+                "schedule_reason": "Wait for vendor endpoint readiness",
+                # Track 1 no longer copies predicate.wake_check onto metadata.wake_check:
+                "wake_check": None,
+            },
+            "waits": [
+                {
+                    "id": "wait-uuid-1",
+                    "state": "waiting",
+                    "kind": "named_probe",
+                    "probe_name": "vendor_ready",
+                    "target": "vendor_ready",
+                    "wake_deadline_at": _iso(wake_s),
+                    "predicate": {
+                        "wake_check": "curl -fsS https://vendor.example/healthz",
+                        "wake_every_seconds": 120,
+                    },
+                    "note": "Wait for vendor endpoint readiness",
+                }
+            ],
+        }
+        self.assertIsNone(card["metadata"].get("wake_check"))
+        self.assertEqual(
+            extract_card_wake_check(card, card["metadata"]),
+            "curl -fsS https://vendor.example/healthz",
+        )
+
+        cli = FakeAuroraClient(cards=[card])
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            with patch.object(ak, "_resolve_gateway_profile", return_value=("hub", "default")):
+                tasks = ak.session_tasks_for_panel(["sess-wait-scoped"], client=cli)
+        self.assertEqual(len(tasks), 1)
+        panel_wait = tasks[0]["wait"]
+        self.assertEqual(panel_wait["wait_kind"], "clock")
+        self.assertEqual(panel_wait["next_actor"], "wake check")
+        self.assertEqual(panel_wait["backstop_at"], wake_s)
+        self.assertEqual(panel_wait["prerequisite"], "Wait for vendor endpoint readiness")
+
+        facts = stranded_census.facts(card, deps=[], deps_unknown=False, now=NOW_S)
+        self.assertEqual(facts.get("probe"), "curl -fsS https://vendor.example/healthz")
+
+
 if __name__ == "__main__":
     unittest.main()

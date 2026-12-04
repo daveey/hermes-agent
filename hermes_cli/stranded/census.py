@@ -172,8 +172,9 @@ def facts(card: dict, *, deps: list[dict], deps_unknown: bool, now: int) -> dict
             out['awaiting'] = {'kind': 'card', 'ref': on_card['card_id'], 'why': why}
         elif wake:
             out['awaiting'] = {'kind': 'clock', 'why': why}
-        probe = meta.get('wake_check')
-        if isinstance(probe, str) and probe.strip():
+        from hermes_cli.aurora_structural import extract_card_wake_check
+        probe = extract_card_wake_check(card, meta)
+        if probe:
             out['probe'] = probe.strip()
     if status == 'running':
         lease = _epoch(card.get('lease_expires_at'))

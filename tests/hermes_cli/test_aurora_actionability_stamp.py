@@ -57,11 +57,39 @@ class ParkTransport:
             self.card.update(body)
             if body.get("depends_on"):
                 self.card.update(status="blocked", block_kind="dependency", blocked_at=stamp.iso(NOW))
+        elif method == "POST" and path.endswith("/waits"):
+            self.card["status"] = "scheduled"
+            self.card["metadata"]["scheduled_until"] = body["wake_deadline_at"]
+            pred = body.get("predicate") or {}
+            waiting = [w for w in (self.card.get("waits") or []) if w.get("state") == "waiting"]
+            waiting.append(
+                {
+                    "id": f"wait-{len(waiting) + 1}",
+                    "kind": body["kind"],
+                    "state": "waiting",
+                    "wake_deadline_at": body["wake_deadline_at"],
+                    "predicate": pred,
+                }
+            )
+            self.card["waits"] = waiting
         elif path.endswith("/schedule") or method == "PATCH":
-            self.card.update({k: v for k, v in body.items() if k != "metadata"})
+            self.card.update({k: v for k, v in body.items() if k not in ("metadata", "wait")})
             self.card["metadata"].update(body.get("metadata", {}))
             if path.endswith("/schedule"):
                 self.card["status"] = "scheduled"
+                if body.get("scheduled_until"):
+                    self.card["metadata"]["scheduled_until"] = body["scheduled_until"]
+                if isinstance(body.get("wait"), dict):
+                    w = body["wait"]
+                    self.card["waits"] = [
+                        {
+                            "id": "wait-sched-1",
+                            "kind": w["kind"],
+                            "state": "waiting",
+                            "wake_deadline_at": w.get("wake_deadline_at") or body.get("scheduled_until"),
+                            "predicate": dict(w.get("predicate") or {}),
+                        }
+                    ]
             if self.card["status"] == "blocked":
                 self.card["blocked_at"] = stamp.iso(NOW)
         else:
@@ -256,3 +284,48 @@ def test_old_dependency_episode_is_never_renewed_by_link(park, monkeypatch, has_
     tools._stamp_link(cli, "t_fixture", {"card": deepcopy(transport.card)}, actor="fixture")
     assert transport.calls == []
     assert transport.card == before
+
+
+def test_wait_scoped_stamp_wins_over_stale_blocked_metadata_and_checks_scheduled_until(park, monkeypatch):
+    from hermes_cli import aurora_structural
+
+    monkeypatch.setattr(aurora_structural, "datetime", FrozenClock)
+    transport, cli = park
+
+    # Episode 1: card blocks and records a blocked stamp in cards.metadata["actionability_deadline"].
+    invoke("tool", "block", cli, reason="waiting on transient dependency", kind="transient")
+    assert transport.card["metadata"][stamp.KEY]["status"] == "blocked"
+    assert transport.card["metadata"][stamp.KEY]["deadline_at"] == NOW + 86400
+
+    # Episode 2: later worker run parks into scheduled via kanban_wait (/waits).
+    # Real CP leaves the old blocked record in cards.metadata[stamp.KEY] and writes the new stamp only on card.waits.
+    monkeypatch.setattr(FrozenClock, "current", NOW + 300)
+    wake_target = NOW + 3900
+    invoke(
+        "tool",
+        "wait",
+        cli,
+        wait={"kind": "github_pr_checks", "repo": "softmax-universe/daveey-hermes", "pr_number": 5280},
+        deadline_at=stamp.iso(wake_target),
+    )
+    assert transport.card["status"] == "scheduled"
+    assert transport.card["metadata"][stamp.KEY]["status"] == "blocked"
+    assert stamp.read(transport.card, transport.card["metadata"]) == wake_target + 600
+
+    # Multi-wait fan-in: when a second wait has an earlier wake_deadline_at and CP projects min(deadlines)
+    # onto metadata.scheduled_until, read() binds to the earliest active wait's stamp.
+    earlier_wake = NOW + 1500
+    invoke(
+        "tool",
+        "wait",
+        cli,
+        wait={"kind": "card_state", "target_card_id": "t_prereq"},
+        deadline_at=stamp.iso(earlier_wake),
+    )
+    assert len(transport.card["waits"]) == 2
+    transport.card["metadata"]["scheduled_until"] = stamp.iso(earlier_wake)
+    assert stamp.read(transport.card, transport.card["metadata"]) == earlier_wake + 600
+
+    # If metadata.scheduled_until moves away from all active waits, read() rejects the stale stamps.
+    transport.card["metadata"]["scheduled_until"] = stamp.iso(earlier_wake + 99)
+    assert stamp.read(transport.card, transport.card["metadata"]) is None

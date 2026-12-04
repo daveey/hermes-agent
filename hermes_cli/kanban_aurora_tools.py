@@ -852,6 +852,80 @@ def _parse_continue_args(
     return checkpoint, after, wake_check, check_every, awaiting
 
 
+def _park_continue_via_waits(
+    cli: Any,
+    tid: str,
+    *,
+    cp_wait: Mapping[str, Any],
+    continuation: Mapping[str, Any],
+    awaiting: Any,
+    clock_only: bool,
+    watch: Optional[bool],
+    after: int,
+    eff_wc: str,
+    check_every: Optional[int],
+    checkpoint: str,
+    actor: str,
+    run_id: str,
+    lease_token: str,
+    fence: Mapping[str, str],
+    now: datetime,
+    env: Mapping[str, str],
+) -> tuple[dict[str, Any], str]:
+    from hermes_cli import aurora_actionability_stamp as stamp
+    from hermes_cli.aurora_structural import _build_cp_wait_request_body, _cp_request
+    from hermes_cli.run_exit_envelope import write_run_exit_envelope
+
+    now_s = int(now.timestamp())
+    wake_at = (
+        (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if after
+        else stamp.wake_backstop("", now=now_s)
+    )
+    deadline_rec = stamp.policy("scheduled", kind="continued", now=now_s, wake_at=stamp.epoch(wake_at))
+    norm_awaiting = dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None
+    meta: dict[str, Any] = {
+        "continuation": dict(continuation),
+        "wait": dict(cp_wait),
+        "awaiting": norm_awaiting,
+        "clock_only": bool(clock_only),
+        "watch": bool(watch) if watch is not None else False,
+        "scheduled_until": wake_at,
+        stamp.KEY: deadline_rec,
+    }
+    _patch_card(cli, tid, {"metadata": meta, **fence}, actor=actor)
+    uuid_fence = (fence["expected_run_id"], fence["lease_token"]) if fence else None
+    eff_check_every = (check_every or 900) if eff_wc else check_every
+    extra_pred: dict[str, Any] = {
+        "awaiting": norm_awaiting,
+        "clock_only": bool(clock_only),
+    }
+    if deadline_rec is not None:
+        extra_pred[stamp.KEY] = deadline_rec
+    wait_body = _build_cp_wait_request_body(
+        cp_wait,
+        deadline_at=wake_at,
+        check_every_seconds=eff_check_every,
+        note=f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
+        watch=watch,
+        wake_check=eff_wc,
+        actor=actor,
+        session_id=_current_session_id(env),
+        uuid_fence=uuid_fence,
+        extra_predicate=extra_pred,
+    )
+    res = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
+    _ak().invalidate_kanban_cache(tid)
+    if run_id and lease_token:
+        write_run_exit_envelope(
+            "scheduled",
+            summary=checkpoint.splitlines()[0][:200],
+            retry_after_at=wake_at,
+            env=env,
+        )
+    return res, wake_at
+
+
 def _tool_continue(
     a: dict[str, Any],
     *,
@@ -861,15 +935,12 @@ def _tool_continue(
     actor: str,
     env: Mapping[str, str],
 ) -> str:
-    from hermes_cli import aurora_actionability_stamp as stamp
     from hermes_cli.aurora_structural import (
-        CARD_WAIT_KINDS,
         clean_wake_check,
         normalize_and_validate_wait,
         project_cp_schedule_wait,
         reject_ephemeral_wake_check,
     )
-    from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
     parsed = _parse_continue_args(a, tid=tid)
     if isinstance(parsed, str):
@@ -914,7 +985,6 @@ def _tool_continue(
     if refusal is not None:
         return _err(refusal, task_id=tid)
     now = datetime.now(UTC)
-    now_s = int(now.timestamp())
     continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat(), "resume_after_seconds": after}
     if isinstance(a.get("metadata"), Mapping):
         continuation["metadata"] = _redact_metadata(dict(a["metadata"]))
@@ -924,49 +994,28 @@ def _tool_continue(
         continuation["wait"] = cp_wait
     _post_comment(cli, tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor)
     fence = _run_fence(run_id, lease_token)
+    watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
     wake_at: Optional[str] = None
     if parked and cp_wait is not None:
-        wake_at = (
-            (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if after
-            else stamp.wake_backstop("", now=now_s)
+        res, wake_at = _park_continue_via_waits(
+            cli,
+            tid,
+            cp_wait=cp_wait,
+            continuation=continuation,
+            awaiting=awaiting,
+            clock_only=clock_only,
+            watch=watch,
+            after=after,
+            eff_wc=eff_wc,
+            check_every=check_every,
+            checkpoint=checkpoint,
+            actor=actor,
+            run_id=run_id,
+            lease_token=lease_token,
+            fence=fence,
+            now=now,
+            env=env,
         )
-        meta: dict[str, Any] = {
-            "continuation": continuation,
-            "wait": cp_wait,
-            "awaiting": dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None,
-            "clock_only": clock_only,
-            "scheduled_until": wake_at,
-            stamp.KEY: stamp.policy("scheduled", kind="continued", now=now_s, wake_at=stamp.epoch(wake_at)),
-        }
-        payload: dict[str, Any] = {
-            "actor": actor,
-            "scheduled_until": wake_at,
-            "schedule_reason": f"kanban_continue: {checkpoint.splitlines()[0][:200]}",
-            "metadata": meta,
-            **fence,
-        }
-        if eff_wc:
-            payload["wake_check"] = eff_wc
-            meta["wake_check"] = eff_wc
-            payload["wake_every_seconds"] = check_every or 900
-        if cp_wait["kind"] in CARD_WAIT_KINDS and cp_wait.get("target_card_id"):
-            woc: dict[str, Any] = {"card_id": cp_wait["target_card_id"]}
-            if cp_wait.get("until_statuses"):
-                woc["until_statuses"] = list(cp_wait["until_statuses"])
-            if cp_wait.get("from_statuses"):
-                woc["from_statuses"] = list(cp_wait["from_statuses"])
-            payload["wake_on_card"] = woc
-            meta["wake_on_card"] = woc
-        res = cli.schedule_card(tid, payload)
-        _ak().invalidate_kanban_cache(tid)
-        if run_id and lease_token:
-            write_run_exit_envelope(
-                "scheduled",
-                summary=checkpoint.splitlines()[0][:200],
-                retry_after_at=wake_at,
-                env=env,
-            )
     else:
         res = _patch_card(
             cli,
@@ -1083,6 +1132,37 @@ def _tool_block(
     })
 
 
+def _sync_leased_schedule_metadata(
+    cli: Any,
+    tid: str,
+    res: dict[str, Any],
+    *,
+    watch: Optional[bool],
+    clock_only: bool,
+    schedule_meta: Mapping[str, Any],
+    actor: str,
+) -> dict[str, Any]:
+    from hermes_cli.aurora_structural import sync_card_metadata_after_wait
+
+    res_card = res.get("card") if isinstance(res, Mapping) else None
+    res_meta = (
+        res_card.get("metadata")
+        if isinstance(res_card, Mapping) and isinstance(res_card.get("metadata"), Mapping)
+        else {}
+    )
+    meta_sync: dict[str, Any] = {}
+    if watch is not None or res_meta.get("watch") is True:
+        meta_sync["watch"] = schedule_meta["watch"]
+    if clock_only or res_meta.get("clock_only") is True:
+        meta_sync["clock_only"] = schedule_meta["clock_only"]
+    if schedule_meta["awaiting"] is not None or res_meta.get("awaiting") is not None:
+        meta_sync["awaiting"] = schedule_meta["awaiting"]
+        meta_sync["awaiting_why"] = schedule_meta["awaiting_why"]
+    if not meta_sync:
+        return res
+    return sync_card_metadata_after_wait(cli, tid, res, meta_sync, actor=actor)
+
+
 def _tool_schedule(
     a: dict[str, Any],
     *,
@@ -1092,70 +1172,141 @@ def _tool_schedule(
     actor: str,
     env: Mapping[str, str],
 ) -> str:
+    from hermes_cli import aurora_actionability_stamp as stamp
+    from hermes_cli.aurora_structural import (
+        _bad_request,
+        _build_cp_wait_request_body,
+        _cp_request,
+        clean_wake_check,
+        normalize_and_validate_wait,
+        parse_iso_deadline,
+        project_cp_schedule_wait,
+        reject_ephemeral_wake_check,
+    )
+
     if not tid:
         return _err("task_id is required")
     reason = _redact_opt(a.get("reason") or a.get("note"))
-    until = str(a.get("deadline_at") or a.get("scheduled_until") or a.get("until") or "").strip() or None
+    until = str(a.get("deadline_at") or a.get("scheduled_until") or a.get("until") or "").strip()
     if not until and reason:
         m = _SCHEDULED_UNTIL_RE.search(reason)
         if m:
             until = m.group(1)
-    wake_check = str(a.get("wake_check") or a.get("check_cmd") or a.get("check") or "").strip() or None
+    raw_wc = str(a.get("wake_check") or a.get("check_cmd") or a.get("check") or "").strip()
+    eff_wc = clean_wake_check(raw_wc)
+    if eff_wc:
+        reject_ephemeral_wake_check(eff_wc, env=env)
     raw_every = (
         a.get("wake_every_seconds")
         if a.get("wake_every_seconds") is not None
         else a.get("check_every") if a.get("check_every") is not None else a.get("wake_every")
     )
+    if isinstance(raw_every, bool):
+        raise _bad_request("invalid_check_every", "wake_every_seconds must be an integer")
+    eff_every: Optional[int] = max(30, int(raw_every)) if raw_every is not None else None
     ak = _ak()
-    wake_every: Optional[int] = int(raw_every) if raw_every is not None else None
     raw_awaiting = a.get("awaiting")
     awaiting = ak._normalize_awaiting(raw_awaiting, a.get("awaiting_why"))
-    sched_fields = _schedule_fields(
-        reason=reason or "",
-        wake_check=wake_check or "",
-        wake_every=wake_every,
-        until=until or "",
-        awaiting=awaiting,
+    raw_wait = a.get("wait")
+    if raw_wait is None and isinstance(a.get("wake_on_card"), Mapping) and a["wake_on_card"].get("card_id"):
+        raw_wait = {
+            "kind": "card_state",
+            "target_card_id": a["wake_on_card"]["card_id"],
+            **{k: a["wake_on_card"][k] for k in ("until_statuses", "from_statuses") if k in a["wake_on_card"]},
+        }
+    clock_only = a.get("clock_only") is True
+    normalized_wait = normalize_and_validate_wait(
+        raw_wait=raw_wait,
         raw_awaiting=raw_awaiting,
-        wait=a.get("wait"),
-        awaiting_why=a.get("awaiting_why"),
-        check_every=a.get("check_every"),
-        clock_only=a.get("clock_only") is True,
+        normalized_awaiting=awaiting,
+        wake_check=eff_wc,
+        until=until,
+        clock_only=clock_only,
         env=env,
+    )
+    cp_wait = project_cp_schedule_wait(
+        normalized_wait,
+        eff_wc=eff_wc,
+        clock_only=clock_only,
         tid=tid,
     )
-    meta = dict(sched_fields["metadata"])
-    if isinstance(a.get("watch"), bool):
-        meta["watch"] = a["watch"]
-    run_id, lease_token = _lease_creds(tid, default_tid, env)
-    payload: dict[str, Any] = {
-        "actor": actor,
-        "scheduled_until": meta["scheduled_until"],
-        "metadata": meta,
-        **_run_fence(run_id, lease_token),
+    now_s = int(datetime.now(UTC).timestamp())
+    deadline_at = parse_iso_deadline(until, field_name="scheduled_until") if until else stamp.wake_backstop("", now=now_s)
+    deadline_rec = stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at))
+    redacted_awaiting = _redact_metadata(dict(awaiting)) if awaiting else None
+    why = _redact_opt(a.get("awaiting_why"))
+    why_clamped = why[:600] if why else None
+    watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
+    extra_pred: dict[str, Any] = {
+        "clock_only": bool(clock_only),
+        "awaiting": redacted_awaiting,
     }
-    if meta.get("wake_check"):
-        payload["wake_check"] = meta["wake_check"]
-    eff_every = meta.get("wake_every_seconds") or meta.get("check_every") or wake_every
-    if eff_every is not None:
-        payload["wake_every_seconds"] = max(30, int(eff_every))
-    woc = a.get("wake_on_card") if isinstance(a.get("wake_on_card"), dict) else meta.get("wake_on_card")
-    if isinstance(woc, dict):
-        payload["wake_on_card"] = woc
-    if reason:
-        payload["reason"] = reason
-        payload["schedule_reason"] = reason
-    res = cli.schedule_card(tid, payload)
-    ak.invalidate_kanban_cache(tid)
-    if run_id and lease_token:
+    if deadline_rec is not None:
+        extra_pred[stamp.KEY] = deadline_rec
+    if why_clamped:
+        extra_pred["awaiting_why"] = why_clamped
+    schedule_meta: dict[str, Any] = {
+        "watch": bool(watch) if watch is not None else False,
+        "clock_only": bool(clock_only),
+        "awaiting": redacted_awaiting,
+        "awaiting_why": why_clamped,
+    }
+    if deadline_rec is not None:
+        schedule_meta[stamp.KEY] = deadline_rec
+
+    run_id, lease_token = _lease_creds(tid, default_tid, env)
+    leased = bool(run_id and lease_token)
+    fence = _run_fence(run_id, lease_token)
+    uuid_fence = (fence["expected_run_id"], fence["lease_token"]) if fence else None
+    wait_body = _build_cp_wait_request_body(
+        cp_wait,
+        deadline_at=deadline_at,
+        check_every_seconds=eff_every,
+        note=reason,
+        watch=watch,
+        wake_check=eff_wc,
+        actor=actor,
+        session_id=_current_session_id(env),
+        uuid_fence=uuid_fence,
+        extra_predicate=extra_pred,
+    )
+    quoted_tid = urllib.parse.quote(tid, safe="")
+    if leased:
+        res = _cp_request(cli, "POST", f"/v1/cards/{quoted_tid}/waits", body=wait_body)
+        ak.invalidate_kanban_cache(tid)
+        res = _sync_leased_schedule_metadata(
+            cli,
+            tid,
+            res,
+            watch=watch,
+            clock_only=clock_only,
+            schedule_meta=schedule_meta,
+            actor=actor,
+        )
         from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
         write_run_exit_envelope(
             "scheduled",
             summary=reason or "Scheduled",
-            retry_after_at=meta["scheduled_until"],
+            retry_after_at=deadline_at,
             env=env,
         )
+    else:
+        schedule_body: dict[str, Any] = {
+            "actor": actor,
+            "scheduled_until": deadline_at,
+            "wait": wait_body,
+            "metadata": schedule_meta,
+        }
+        if reason is not None:
+            schedule_body["reason"] = reason
+            schedule_body["schedule_reason"] = reason
+        if eff_wc:
+            schedule_body["wake_check"] = eff_wc
+        if eff_every is not None:
+            schedule_body["wake_every_seconds"] = eff_every
+        res = _cp_request(cli, "POST", f"/v1/cards/{quoted_tid}/schedule", body=schedule_body)
+        ak.invalidate_kanban_cache(tid)
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "scheduled", "reason": reason, **res})
 
 

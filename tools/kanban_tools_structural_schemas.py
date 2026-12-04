@@ -76,6 +76,16 @@ STRUCTURAL_WAIT_OBJECT_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "enum": ["human", "agent", "system"]},
             "description": "Comment author kinds that satisfy a card_comment wait.",
         },
+        "body_prefixes": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "description": "Optional comment body prefixes that satisfy a card_comment wait.",
+        },
+        "exclude_body_prefixes": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "description": "Optional comment body prefixes ignored by a card_comment wait.",
+        },
         "repo": {
             "type": "string",
             "description": "GitHub repository 'owner/repo' for GitHub/CI/merge_queue/git_ancestor/release_sha waits.",
@@ -105,6 +115,10 @@ STRUCTURAL_WAIT_OBJECT_SCHEMA: dict[str, Any] = {
         "args": {
             "type": "object",
             "description": "Optional structured parameters for the wait predicate / named probe.",
+        },
+        "predicate": {
+            "type": "object",
+            "description": "Optional wait-scoped predicate fields (e.g. after_comment_id for card_comment waits).",
         },
     },
 }

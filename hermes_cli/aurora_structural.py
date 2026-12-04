@@ -78,13 +78,13 @@ _CP_WAIT_KIND_FIELDS: dict[str, tuple[str, ...]] = {
     "clock": (),
     "timer": (),
     "ci": ("repo", "pr_number", "git_sha", "gh_run_id"),
-    "deploy": ("repo", "git_sha"),
+    "deploy": ("repo", "pr_number", "git_sha", "gh_run_id"),
     "card": ("target_card_id", "until_statuses", "from_statuses"),
     "card_state": ("target_card_id", "until_statuses", "from_statuses"),
-    "card_comment": ("target_card_id", "author_kinds"),
+    "card_comment": ("target_card_id", "author_kinds", "body_prefixes", "exclude_body_prefixes"),
     "github_pr_checks": ("repo", "pr_number", "git_sha"),
     "github_run": ("gh_run_id", "repo", "git_sha"),
-    "merge_queue": ("repo", "pr_number", "git_sha"),
+    "merge_queue": ("repo", "pr_number", "git_sha", "gh_run_id"),
     "release_sha": ("git_sha", "repo"),
     "git_ancestor": ("repo", "git_sha", "branch"),
     "named_probe": ("probe_name", "repo"),
@@ -354,6 +354,26 @@ def _validate_card_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]
     return out
 
 
+def _clean_comment_prefixes(raw_prefixes: Any, *, field_name: str) -> list[str]:
+    if not isinstance(raw_prefixes, (list, tuple)):
+        raise _bad_request(
+            "invalid_wait_payload",
+            f"card_comment {field_name} must be a non-empty list of non-blank strings",
+        )
+    if any(not isinstance(item, str) for item in raw_prefixes):
+        raise _bad_request(
+            "invalid_wait_payload",
+            f"card_comment {field_name} must be a non-empty list of non-blank strings",
+        )
+    cleaned = [item.lstrip() for item in raw_prefixes if item.strip()]
+    if not cleaned:
+        raise _bad_request(
+            "invalid_wait_payload",
+            f"card_comment {field_name} must be a non-empty list of non-blank strings",
+        )
+    return cleaned
+
+
 def _validate_card_comment_wait(data: Mapping[str, Any], eff_wc: str) -> dict[str, Any]:
     tcid = str(data.get("target_card_id") or data.get("target") or data.get("ref") or "").strip()
     if eff_wc and not tcid:
@@ -371,6 +391,13 @@ def _validate_card_comment_wait(data: Mapping[str, Any], eff_wc: str) -> dict[st
                 f"card_comment author_kinds must be a subset of {sorted(VALID_AUTHOR_KINDS)} (got {invalid_authors!r})",
             )
         out["author_kinds"] = authors
+    raw_pred = data.get("predicate") if isinstance(data.get("predicate"), Mapping) else {}
+    for pkey in ("body_prefixes", "exclude_body_prefixes"):
+        has_top = pkey in data and data.get(pkey) is not None
+        has_pred = pkey in raw_pred and raw_pred.get(pkey) is not None
+        if has_top or has_pred:
+            raw_val = data.get(pkey) if has_top else raw_pred.get(pkey)
+            out[pkey] = _clean_comment_prefixes(raw_val, field_name=pkey)
     return out
 
 
@@ -506,8 +533,14 @@ def _validate_deploy_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, An
     out: dict[str, Any] = {"kind": "deploy", "target": tgt}
     if raw_repo:
         out["repo"] = raw_repo
+    pr_num = _pos_int(data.get("pr_number"))
+    if pr_num is not None:
+        out["pr_number"] = pr_num
     if raw_sha:
         out["git_sha"] = raw_sha
+    run_id = _pos_int(data.get("gh_run_id"))
+    if run_id is not None:
+        out["gh_run_id"] = run_id
     return out
 
 
@@ -589,6 +622,9 @@ def _validate_merge_queue_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[st
     raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     if raw_sha:
         out["git_sha"] = raw_sha
+    run_id = _pos_int(data.get("gh_run_id")) or parsed.get("gh_run_id")
+    if run_id is not None:
+        out["gh_run_id"] = run_id
     return out
 
 
@@ -730,6 +766,15 @@ def normalize_and_validate_wait(
         parse_iso_deadline(until, field_name="scheduled_until")
 
     wait_in = _parse_wait_input(raw_wait) or _awaiting_to_wait_dict(raw_awaiting, normalized_awaiting)
+    raw_pred_in: dict[str, Any] | None = None
+    if isinstance(wait_in, Mapping) and "predicate" in wait_in and wait_in["predicate"] is not None:
+        if not isinstance(wait_in["predicate"], Mapping):
+            raise _bad_request("invalid_wait_payload", "wait.predicate must be an object")
+        raw_pred_in = dict(wait_in["predicate"])
+        if raw_pred_in.get("wake_check") is not None and str(raw_pred_in.get("wake_check")).strip():
+            reject_ephemeral_wake_check(str(raw_pred_in["wake_check"]), env=env)
+        raw_pred_in.pop("wake_check", None)
+
     eff_wc = clean_wake_check(
         wake_check if wake_check is not None and str(wake_check).strip() else (wait_in or {}).get("wake_check")
     )
@@ -748,7 +793,10 @@ def normalize_and_validate_wait(
                 "wake_check_requires_explicit_wait",
                 "wake_check requires explicit wait.kind and wait.target (wake_check is never regex-parsed)",
             )
-        return {"kind": "clock"}
+        clock_out: dict[str, Any] = {"kind": "clock"}
+        if raw_pred_in:
+            clock_out["predicate"] = raw_pred_in
+        return clock_out
 
     validator = _KIND_VALIDATORS.get(raw_kind)
     if validator is None:
@@ -761,6 +809,12 @@ def normalize_and_validate_wait(
 
     data = {**(wait_in or {}), "kind": raw_kind}
     out = validator(data, eff_wc)
+    if raw_pred_in:
+        cleaned_pred = dict(raw_pred_in)
+        for pkey in ("body_prefixes", "exclude_body_prefixes"):
+            if pkey in out:
+                cleaned_pred[pkey] = list(out[pkey])
+        out["predicate"] = cleaned_pred
     if isinstance(data.get("args"), Mapping) and data["args"]:
         out["args"] = dict(data["args"])
     if data.get("note"):
@@ -823,6 +877,11 @@ def project_cp_schedule_wait(
     predicate: dict[str, Any] = {}
     if isinstance(source.get("predicate"), Mapping):
         predicate.update(_redact_dict(source["predicate"]))
+        predicate.pop("wake_check", None)
+    if eff_kind == "card_comment":
+        for pkey in ("body_prefixes", "exclude_body_prefixes"):
+            if isinstance(out.get(pkey), list):
+                predicate[pkey] = list(out[pkey])
     if isinstance(source.get("args"), Mapping) and source["args"]:
         predicate["args"] = _redact_dict(source["args"])
     for routing_k in ("gateway", "board"):
@@ -833,38 +892,90 @@ def project_cp_schedule_wait(
     return out
 
 
+def _iter_active_card_waits(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    waits_list = card.get("waits")
+    if not isinstance(waits_list, Sequence) or isinstance(waits_list, (str, bytes)):
+        return []
+    out: list[Mapping[str, Any]] = []
+    for item in waits_list:
+        if not isinstance(item, Mapping):
+            continue
+        st = str(item.get("state") or "waiting").strip().lower()
+        if st in ("", "waiting"):
+            out.append(item)
+    return out
+
+
+def extract_card_wake_check(card: Mapping[str, Any], meta: Mapping[str, Any] | None = None) -> str:
+    """Read opaque ``wake_check`` from active ``card.waits`` first, falling back to ``metadata.wake_check``."""
+    for item in _iter_active_card_waits(card):
+        pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+        wc = clean_wake_check(pred.get("wake_check") or item.get("wake_check"))
+        if wc:
+            return wc
+    eff_meta = meta if isinstance(meta, Mapping) else (
+        card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    )
+    return clean_wake_check(eff_meta.get("wake_check"))
+
+
+def extract_card_watch(card: Mapping[str, Any], meta: Mapping[str, Any] | None = None) -> bool:
+    """Read ``watch`` flag from active ``card.waits`` ``predicate`` first, falling back to ``metadata.watch``."""
+    for item in _iter_active_card_waits(card):
+        pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+        if isinstance(pred.get("watch"), bool):
+            return pred["watch"]
+    eff_meta = meta if isinstance(meta, Mapping) else (
+        card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    )
+    return eff_meta.get("watch") is True
+
+
+def extract_card_clock_only(card: Mapping[str, Any], meta: Mapping[str, Any] | None = None) -> bool:
+    """Read ``clock_only`` flag from active ``card.waits`` ``predicate`` first, falling back to ``metadata``."""
+    active_waits = _iter_active_card_waits(card)
+    for item in active_waits:
+        pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+        if isinstance(pred.get("clock_only"), bool):
+            return pred["clock_only"]
+    if active_waits:
+        if any(str(w.get("kind") or "").strip().lower() not in CLOCK_WAIT_KINDS for w in active_waits):
+            return False
+    eff_meta = meta if isinstance(meta, Mapping) else (
+        card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
+    )
+    return bool(eff_meta.get("clock_only"))
+
+
 def extract_structured_card_wait(card: Mapping[str, Any], meta: Mapping[str, Any]) -> dict[str, Any] | None:
     """Read structured wait state from ``card.waits`` or ``metadata.wait`` (never regex-parsing ``wake_check``)."""
-    waits_list = card.get("waits")
-    if isinstance(waits_list, Sequence) and not isinstance(waits_list, (str, bytes)):
-        for item in waits_list:
-            if not isinstance(item, Mapping):
-                continue
-            st = str(item.get("state") or "waiting").strip().lower()
-            if st not in ("", "waiting"):
-                continue
-            kind = str(item.get("kind") or "").strip().lower()
-            if not kind:
-                continue
-            pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
-            target = str(
-                item.get("target")
-                or pred.get("target")
-                or item.get("target_card_id")
-                or (f"{item['repo']}#{item['pr_number']}" if item.get("repo") and item.get("pr_number") else "")
-                or (f"{item['repo']}@{item['git_sha']}" if item.get("repo") and item.get("git_sha") else "")
-                or item.get("repo")
-                or item.get("git_sha")
-                or item.get("probe_name")
-                or (str(item["gh_run_id"]) if item.get("gh_run_id") else "")
-            ).strip()
-            out = dict(item)
-            out["kind"] = kind
-            if target:
-                out["target"] = target
-            return out
+    for item in _iter_active_card_waits(card):
+        kind = str(item.get("kind") or "").strip().lower()
+        if not kind:
+            continue
+        pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+        target = str(
+            item.get("target")
+            or pred.get("target")
+            or item.get("target_card_id")
+            or (f"{item['repo']}#{item['pr_number']}" if item.get("repo") and item.get("pr_number") else "")
+            or (f"{item['repo']}@{item['git_sha']}" if item.get("repo") and item.get("git_sha") else "")
+            or item.get("repo")
+            or item.get("git_sha")
+            or item.get("probe_name")
+            or (str(item["gh_run_id"]) if item.get("gh_run_id") else "")
+        ).strip()
+        out = dict(item)
+        out["kind"] = kind
+        if target:
+            out["target"] = target
+        if isinstance(pred.get("watch"), bool):
+            out.setdefault("watch", pred["watch"])
+        if isinstance(pred.get("clock_only"), bool):
+            out.setdefault("clock_only", pred["clock_only"])
+        return out
 
-    if meta.get("clock_only") is True or bool(meta.get("quota_failover")):
+    if extract_card_clock_only(card, meta) or bool(meta.get("quota_failover")):
         return None
     schedule_reason = str(meta.get("schedule_reason") or "").strip()
     if _STALE_WAIT_REASON_RE.search(schedule_reason):
@@ -1216,6 +1327,7 @@ def _build_cp_wait_request_body(
     actor: str,
     session_id: str | None,
     uuid_fence: tuple[str, str] | None,
+    extra_predicate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     kind = str(normalized_wait["kind"])
     body: dict[str, Any] = {
@@ -1227,90 +1339,71 @@ def _build_cp_wait_request_body(
         body["expected_run_id"], body["lease_token"] = uuid_fence
     if session_id:
         body["session_id"] = session_id
-    if note:
-        body["note"] = note
+    eff_note = note if note is not None else normalized_wait.get("note")
+    if eff_note:
+        body["note"] = _redact(eff_note)[:600]
     if wake_check:
         body["wake_check"] = wake_check
     if check_every_seconds is not None:
         body["wake_every_seconds"] = check_every_seconds
     if normalized_wait.get("target"):
-        body["target"] = normalized_wait["target"]
+        body["target"] = str(normalized_wait["target"]).strip()
 
     predicate: dict[str, Any] = {}
-    if isinstance(normalized_wait.get("args"), Mapping):
-        predicate["args"] = dict(normalized_wait["args"])
+    if isinstance(normalized_wait.get("predicate"), Mapping):
+        predicate.update(_redact_dict(normalized_wait["predicate"]))
+        predicate.pop("wake_check", None)
+    if kind == "card_comment":
+        for pkey in ("body_prefixes", "exclude_body_prefixes"):
+            if isinstance(normalized_wait.get(pkey), list):
+                predicate[pkey] = list(normalized_wait[pkey])
+    if isinstance(normalized_wait.get("args"), Mapping) and normalized_wait["args"]:
+        predicate["args"] = _redact_dict(normalized_wait["args"])
+    for routing_k in ("gateway", "board"):
+        if normalized_wait.get(routing_k):
+            predicate[routing_k] = str(normalized_wait[routing_k]).strip()
     if watch is not None:
         predicate["watch"] = bool(watch)
     if check_every_seconds is not None:
         predicate["check_every_seconds"] = check_every_seconds
+    if isinstance(extra_predicate, Mapping) and extra_predicate:
+        predicate.update(extra_predicate)
     if predicate:
         body["predicate"] = predicate
 
     for key in _CP_WAIT_KIND_FIELDS.get(kind, ()):
-        if key in normalized_wait and normalized_wait[key] is not None:
+        if key in normalized_wait and normalized_wait[key] is not None and normalized_wait[key] != "":
             body[key] = normalized_wait[key]
     return body
 
 
-def _fallback_schedule_wait(
+def sync_card_metadata_after_wait(
     cli: Any,
     tid: str,
-    normalized_wait: Mapping[str, Any],
+    resp: dict[str, Any],
+    meta_sync: Mapping[str, Any],
     *,
-    deadline_at: str,
-    check_every: int | None,
-    note: str | None,
-    watch: bool | None,
-    eff_wc: str,
     actor: str,
-    uuid_fence: tuple[str, str] | None,
 ) -> dict[str, Any]:
+    """CAS-sync card-scoped metadata keys (e.g. ``watch``) after ``POST /v1/cards/{tid}/waits``."""
+    if not meta_sync:
+        return resp
     ak = _ak()
-    from hermes_cli import aurora_actionability_stamp as stamp
-
-    cp_wait = project_cp_schedule_wait(
-        normalized_wait,
-        eff_wc=eff_wc,
-        clock_only=normalized_wait["kind"] in CLOCK_WAIT_KINDS,
-        tid=tid,
-    )
-    now_s = int(datetime.now(UTC).timestamp())
-    meta: dict[str, Any] = {
-        "wait": cp_wait,
-        "scheduled_until": deadline_at,
-        "clock_only": cp_wait["kind"] in CLOCK_WAIT_KINDS,
-        stamp.KEY: stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at)),
-    }
-    sched_body: dict[str, Any] = {
-        "actor": actor,
-        "scheduled_until": deadline_at,
-        "metadata": meta,
-    }
-    if uuid_fence is not None:
-        sched_body["expected_run_id"], sched_body["lease_token"] = uuid_fence
-    if note:
-        meta["schedule_reason"] = note
-        sched_body["schedule_reason"] = note
-    if watch is not None:
-        meta["watch"] = watch
-    if eff_wc:
-        meta["wake_check"] = eff_wc
-        sched_body["wake_check"] = eff_wc
-    if check_every is not None:
-        clamped = max(30, check_every)
-        meta["wake_every_seconds"] = clamped
-        sched_body["wake_every_seconds"] = clamped
-    if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
-        woc = {k: normalized_wait[k] for k in ("until_statuses", "from_statuses") if normalized_wait.get(k)}
-        woc["card_id"] = normalized_wait["target_card_id"]
-        sched_body["wake_on_card"] = woc
-        meta["wake_on_card"] = woc
-    if hasattr(cli, "schedule_card"):
-        resp = cli.schedule_card(tid, sched_body)
-    else:
-        resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/schedule", body=sched_body)
-    ak.invalidate_kanban_cache(tid)
-    return resp if isinstance(resp, dict) else {"card": resp}
+    resp_card = resp.get("card") if isinstance(resp, Mapping) else None
+    resp_ver = resp_card.get("version") if isinstance(resp_card, Mapping) else None
+    patch_fields: dict[str, Any] = {"metadata": dict(meta_sync)}
+    has_ver = type(resp_ver) is int and resp_ver >= 0
+    if has_ver:
+        patch_fields["expected_version"] = resp_ver
+    try:
+        patch_res = _cp_patch_card(cli, tid, patch_fields, actor=actor)
+    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
+        if has_ver and exc.status == 409:
+            return resp
+        raise
+    if isinstance(patch_res, Mapping) and isinstance(patch_res.get("card"), Mapping):
+        return {**resp, "card": patch_res["card"]}
+    return resp
 
 
 def tool_wait(
@@ -1323,11 +1416,12 @@ def tool_wait(
     env: Mapping[str, str] | None = None,
     src_env: Mapping[str, str] | None = None,
 ) -> str:
-    """Dispatch ``kanban_wait`` to ``POST /v1/cards/{tid}/waits`` (falling back to ``/schedule`` on route-missing 404).
+    """Dispatch ``kanban_wait`` to ``POST /v1/cards/{tid}/waits``.
 
     Never posts noisy ``Scheduled: ...`` comments.
     """
     ak = _ak()
+    from hermes_cli import aurora_actionability_stamp as stamp
     from hermes_cli import kanban_aurora_tools as kat
 
     eff_env = _resolve_env(env, src_env)
@@ -1346,25 +1440,29 @@ def tool_wait(
     )
     if normalized_wait["kind"] not in CP_WAITS_ENDPOINT_KINDS:
         raise _bad_request("invalid_wait_kind", f"kanban_wait does not support kind {normalized_wait['kind']!r}")
-    if normalized_wait["kind"] in CARD_WAIT_KINDS and str(normalized_wait.get("target_card_id") or "").strip() == tid:
-        raise _bad_request("self_card_wait", f"{normalized_wait['kind']} wait target_card_id cannot equal card_id ({tid})")
-    if isinstance(normalized_wait.get("args"), Mapping) and normalized_wait["args"]:
-        normalized_wait["args"] = _redact_dict(normalized_wait["args"])
-    if normalized_wait.get("note"):
-        normalized_wait["note"] = _redact(normalized_wait["note"])[:600]
+    cp_wait = project_cp_schedule_wait(
+        normalized_wait,
+        eff_wc=eff_wc,
+        clock_only=normalized_wait["kind"] in CLOCK_WAIT_KINDS,
+        tid=tid,
+    )
 
     check_every = _pos_int(a.get("check_every_seconds"))
     if a.get("check_every_seconds") is not None and check_every is None:
         raise _bad_request("invalid_check_every", "check_every_seconds must be a positive integer")
 
-    note = _redact_opt(a.get("note") or normalized_wait.get("note"))
+    note = _redact_opt(a.get("note") or cp_wait.get("note"))
     watch = a.get("watch") if isinstance(a.get("watch"), bool) else None
     sid = str(kat._current_session_id(eff_env) or "").strip() or None
     leased, _run_id, _lease_tok, fence_pair = _resolve_lease_fence(tid, default_tid, eff_env)
 
-    resp: dict[str, Any] | None = None
+    now_s = int(datetime.now(UTC).timestamp())
+    deadline_rec = stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at))
+    extra_pred: dict[str, Any] = {"clock_only": False, "awaiting": None}
+    if deadline_rec is not None:
+        extra_pred[stamp.KEY] = deadline_rec
     wait_body = _build_cp_wait_request_body(
-        normalized_wait,
+        cp_wait,
         deadline_at=deadline_at,
         check_every_seconds=check_every,
         note=note,
@@ -1373,32 +1471,22 @@ def tool_wait(
         actor=actor,
         session_id=sid,
         uuid_fence=fence_pair,
+        extra_predicate=extra_pred,
     )
-    try:
-        resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
-        ak.invalidate_kanban_cache(tid)
-    except (ak.AuroraKanbanError, ControlPlaneError) as exc:
-        if exc.status != 404 or _is_domain_not_found_404(exc):
-            raise
+    resp = _cp_request(cli, "POST", f"/v1/cards/{urllib.parse.quote(tid, safe='')}/waits", body=wait_body)
+    ak.invalidate_kanban_cache(tid)
 
-    if resp is None:
-        resp = _fallback_schedule_wait(
-            cli,
-            tid,
-            normalized_wait,
-            deadline_at=deadline_at,
-            check_every=check_every,
-            note=note,
-            watch=watch,
-            eff_wc=eff_wc,
-            actor=actor,
-            uuid_fence=fence_pair,
-        )
+    resp_card = resp.get("card") if isinstance(resp, Mapping) else None
+    resp_meta = resp_card.get("metadata") if isinstance(resp_card, Mapping) and isinstance(resp_card.get("metadata"), Mapping) else {}
+    if watch is not None and resp_meta.get("watch") is not bool(watch):
+        resp = sync_card_metadata_after_wait(cli, tid, resp, {"watch": bool(watch)}, actor=actor)
+    elif watch is None and resp_meta.get("watch") is True:
+        resp = sync_card_metadata_after_wait(cli, tid, resp, {"watch": False}, actor=actor)
 
     if leased:
         write_run_exit_envelope(
             "scheduled",
-            summary=note or f"Waiting on {normalized_wait['kind']}",
+            summary=note or f"Waiting on {cp_wait['kind']}",
             retry_after_at=deadline_at,
             env=eff_env,
         )

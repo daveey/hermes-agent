@@ -351,11 +351,28 @@ def _build_ci_delivery_wait(
     return {"wait_kind": "ci", "waited_since": waited_since, "eta": eta, "external": external, "waiting_on": waiting_on}
 
 
-def _parse_card_awaiting(meta: Mapping[str, Any]) -> dict[str, Any] | None:
+def _parse_card_awaiting(
+    meta: Mapping[str, Any],
+    card: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
     from hermes_cli import kanban_wait_info as _kwi
+    from hermes_cli.aurora_structural import _iter_active_card_waits, extract_card_clock_only
 
-    if meta.get("clock_only") is True or bool(meta.get("quota_failover")):
+    eff_card = card or {}
+    if extract_card_clock_only(eff_card, meta) or bool(meta.get("quota_failover")):
         return None
+    for item in _iter_active_card_waits(eff_card):
+        pred = item.get("predicate") if isinstance(item.get("predicate"), Mapping) else {}
+        if "awaiting" in pred:
+            raw_pred_aw = pred.get("awaiting")
+            if raw_pred_aw is None:
+                return None
+            if isinstance(raw_pred_aw, Mapping) and not raw_pred_aw.get("why") and pred.get("awaiting_why"):
+                raw_pred_aw = {**dict(raw_pred_aw), "why": str(pred["awaiting_why"])}
+            awaited = _kwi.parse_awaiting(raw_pred_aw)
+            if awaited and awaited["inferred"] and not (awaited["kind"] == "card" and awaited["ref"]):
+                return None
+            return awaited
     schedule_reason = str(meta.get("schedule_reason") or "").strip()
     if _STALE_AWAITING_REASON_RE.search(schedule_reason):
         return None
@@ -381,7 +398,7 @@ def _extract_card_wake_target(card_id: str, meta: Mapping[str, Any], card: Mappi
     woc_cid = str(wake_on_card.get("card_id") or "").strip()
     if woc_cid and woc_cid != card_id:
         return woc_cid
-    awaited = _parse_card_awaiting(meta)
+    awaited = _parse_card_awaiting(meta, card=card)
     if awaited and awaited["kind"] == "card":
         m_aw = _TASK_ID_RE.search(awaited["ref"])
         if m_aw and m_aw.group(0) != card_id:
@@ -501,7 +518,7 @@ def _aurora_delivery_wait(card: Mapping[str, Any]) -> dict[str, Any] | None:
     if isinstance(sw, Mapping) and sw_kind == "github_pr_checks" and sw_repo and sw.get("pr_number") and not ext_url:
         ext_url = f"https://github.com/{sw_repo}/pull/{sw['pr_number']}"
 
-    awaited = _parse_card_awaiting(meta)
+    awaited = _parse_card_awaiting(meta, card=card)
     awaited_kind = awaited["kind"] if awaited else ""
     awaited_ref = awaited["ref"] if awaited else ""
     awaited_why = awaited["why"] if awaited else ""
@@ -601,7 +618,7 @@ def _panel_card_wake_wait(
         return None
     sw = extract_structured_card_wait(card, meta)
     sw_note = str(sw.get("note") or "") if isinstance(sw, Mapping) else ""
-    awaited = _parse_card_awaiting(meta)
+    awaited = _parse_card_awaiting(meta, card=card)
     awaited_why = sw_note or (awaited["why"] if (awaited and awaited["kind"] == "card") else "")
     extra: dict[str, Any] = {"watching": [target_cid], "next_actor": f"card {target_cid}"}
     due, _d, _h = _aurora_scheduled_until(card, meta, reason_text)
@@ -647,13 +664,15 @@ def _panel_clock_wait(
     waiting_since: float | None,
 ) -> dict[str, Any] | None:
     ak = _ak()
+    from hermes_cli.aurora_structural import extract_card_clock_only
+
     due, date_s, hhmm_s = _aurora_scheduled_until(card, meta, reason_text)
     if due is None or not date_s or not hhmm_s:
         return None
     prereq = ak._SCHEDULED_UNTIL_RE.sub("", reason_text).strip(" —-:\n\t")
     first_part = re.split(r"(?<=[.!?])\s+|\n+", prereq, maxsplit=1)[0].strip() if prereq else ""
     prereq_short = (first_part or prereq or "scheduled check")[:200]
-    is_clock_only = bool(meta.get("clock_only")) or bool(re.search(r"\bclock[- ]only\b", prereq, re.IGNORECASE))
+    is_clock_only = extract_card_clock_only(card, meta) or bool(re.search(r"\bclock[- ]only\b", prereq, re.IGNORECASE))
     next_actor, is_backstop = "the clock", False
     if not is_clock_only:
         if re.search(r"\bmerge\s+queue\b|\btrain\b", prereq, re.IGNORECASE):
@@ -682,7 +701,7 @@ def _panel_clock_wait(
 def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
     """Translate Aurora's structured ``waits`` / ``metadata`` wait fields into ``session-panel`` ``wait`` shape."""
     ak = _ak()
-    from hermes_cli.aurora_structural import clean_wake_check, extract_structured_card_wait
+    from hermes_cli.aurora_structural import extract_card_wake_check, extract_structured_card_wait
 
     status = str(card.get("status") or "")
     if status not in ("blocked", "scheduled", "triage"):
@@ -699,7 +718,7 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
 
     blocking_q = str(card.get("blocking_question") or "").strip()
     schedule_reason = str(meta.get("schedule_reason") or "").strip()
-    has_wake_check = bool(clean_wake_check(meta.get("wake_check")))
+    has_wake_check = bool(extract_card_wake_check(card, meta))
     reason_text = blocking_q or schedule_reason
 
     # 0. Delivery waits (CI / deploy) carry structured ETA + external state
@@ -710,7 +729,7 @@ def _aurora_wait_for_panel(card: Mapping[str, Any]) -> dict[str, Any] | None:
         ext_state = str(ext.get("state") or "")
         sw = extract_structured_card_wait(card, meta)
         sw_note = str(sw.get("note") or "") if isinstance(sw, Mapping) else ""
-        awaited = _parse_card_awaiting(meta)
+        awaited = _parse_card_awaiting(meta, card=card)
         prereq = (sw_note or (awaited["why"] if awaited and awaited["why"] else schedule_reason))[:200]
         return _panel_wait_base(
             delivery["waiting_on"],

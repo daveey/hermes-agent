@@ -362,7 +362,7 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
     assert patches[-1]["expected_run_id"] == aurora_server.run_id
     assert patches[-1]["lease_token"] == aurora_server.lease_token
 
-    # Re-arm running for probe-backed continue -> 24h backstop via /schedule with explicit wait
+    # Re-arm running for probe-backed continue -> 24h backstop via /waits with explicit wait
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
     res2 = json.loads(registry.dispatch("kanban_continue", {
@@ -372,11 +372,13 @@ def test_aurora_continue_immediate_scheduled_probe_and_stale_fence(aurora_server
         "check_every": 300,
     }))
     assert res2["ok"] is True and res2["status"] == "scheduled" and res2["wake_at"]
-    sched_posts = [extra["body"] for m, p, _q, extra in aurora_server.requests
-                   if m == "POST" and p == "/v1/cards/t_aaa/schedule"]
-    assert sched_posts[-1]["wake_check"].startswith("gh run view 42")
-    assert sched_posts[-1]["wake_every_seconds"] == 300
-    assert sched_posts[-1]["expected_run_id"] == aurora_server.run_id
+    wait_posts = [extra["body"] for m, p, _q, extra in aurora_server.requests
+                  if m == "POST" and p == "/v1/cards/t_aaa/waits"]
+    assert wait_posts[-1]["wake_check"].startswith("gh run view 42")
+    assert wait_posts[-1]["wake_every_seconds"] == 300
+    assert wait_posts[-1]["expected_run_id"] == aurora_server.run_id
+    assert wait_posts[-1]["lease_token"] == aurora_server.lease_token
+    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["run_id"] == aurora_server.run_id
 
     # Stale run fence: card now owned by different run -> refuses with zero writes
     aurora_server.cards["t_aaa"]["status"] = "running"
@@ -487,7 +489,7 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     atts = json.loads(registry.dispatch("kanban_attachments", {}))
     assert atts["ok"] is True and len(atts["attachments"]) == 1
 
-    # Schedule extracts SCHEDULED_UNTIL from reason with zero Scheduled: comment spam
+    # Schedule extracts SCHEDULED_UNTIL from reason and creates a structural wait with zero comment spam
     comments_before_sched = len(aurora_server.comments)
     sched = json.loads(registry.dispatch("kanban_schedule", {
         "reason": "Hold for release window SCHEDULED_UNTIL=2026-12-02T00:00:00Z",
@@ -495,8 +497,11 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     assert sched["ok"] is True and sched["status"] == "scheduled"
     assert len(aurora_server.comments) == comments_before_sched
     sched_req = [extra["body"] for m, p, _q, extra in aurora_server.requests
-                 if m == "POST" and p == "/v1/cards/t_aaa/schedule"][-1]
-    assert sched_req["scheduled_until"] == "2026-12-02T00:00:00Z"
+                 if m == "POST" and p == "/v1/cards/t_aaa/waits"][-1]
+    assert sched_req["kind"] == "clock"
+    assert sched_req["wake_deadline_at"] == "2026-12-02T00:00:00Z"
+    assert sched_req["expected_run_id"] == aurora_server.run_id
+    assert sched_req["lease_token"] == aurora_server.lease_token
 
     # Unstructured human ask via kanban_block is rejected for worker runs in favor of kanban_ask_human
     aurora_server.cards["t_aaa"]["status"] = "running"
@@ -649,7 +654,7 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
     monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
 
-    # 1. resume_after_seconds=3600 + merge_queue wait with NO wake_check succeeds cleanly
+    # 1. resume_after_seconds=3600 + merge_queue wait with NO wake_check succeeds cleanly via /waits
     res_3600 = json.loads(
         registry.dispatch(
             "kanban_continue",
@@ -661,13 +666,17 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
         )
     )
     assert res_3600["ok"] is True and res_3600["status"] == "scheduled"
-    sched_1 = [
+    wait_1 = [
         extra["body"]
         for m, p, _q, extra in aurora_server.requests
-        if m == "POST" and p == "/v1/cards/t_aaa/schedule"
+        if m == "POST" and p == "/v1/cards/t_aaa/waits"
     ][-1]
-    assert "wake_check" not in sched_1
-    assert sched_1["metadata"]["wait"] == {
+    assert "wake_check" not in wait_1
+    assert wait_1["kind"] == "merge_queue"
+    assert wait_1["repo"] == "softmax-universe/babybear"
+    assert wait_1["pr_number"] == 1513
+    assert wait_1["target"] == "softmax-universe/babybear#1513"
+    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["wait"] == {
         "kind": "merge_queue",
         "repo": "softmax-universe/babybear",
         "pr_number": 1513,
@@ -688,13 +697,18 @@ def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_
         )
     )
     assert res_14400["ok"] is True and res_14400["status"] == "scheduled"
-    sched_2 = [
+    wait_2 = [
         extra["body"]
         for m, p, _q, extra in aurora_server.requests
-        if m == "POST" and p == "/v1/cards/t_aaa/schedule"
+        if m == "POST" and p == "/v1/cards/t_aaa/waits"
     ][-1]
-    assert "wake_check" not in sched_2
-    assert sched_2["metadata"]["wait"] == {
+    assert "wake_check" not in wait_2
+    assert wait_2["kind"] == "merge_queue"
+    assert wait_2["repo"] == "softmax-universe/babybear"
+    assert wait_2["pr_number"] == 1513
+    assert wait_2["git_sha"] == "abc1234"
+    assert wait_2["target"] == "https://github.com/softmax-universe/babybear/pull/1513@abc1234"
+    assert aurora_server.cards["t_aaa"]["metadata"]["continuation"]["wait"] == {
         "kind": "merge_queue",
         "repo": "softmax-universe/babybear",
         "pr_number": 1513,

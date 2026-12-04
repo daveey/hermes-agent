@@ -59,6 +59,7 @@ def needs_you(card: dict) -> bool:
         return False
     if obj(card.get("wakes")).get("blocks_for_human") and human.get("action"):
         return True
+    from hermes_cli.aurora_structural import extract_card_wake_check
     from hermes_cli.kanban_wait_info import owner_device_step
 
     park = obj(card.get("park"))
@@ -68,7 +69,7 @@ def needs_you(card: dict) -> bool:
             break
         if event.get("kind") in ("claimed", "unblocked", "completed", "archived"):
             break
-    return bool(owner_device_step(park.get("wake_check")))
+    return bool(owner_device_step(park.get("wake_check") or extract_card_wake_check(card)))
 
 
 def board_needs_you(card: dict, events: Iterable[Any] = ()) -> bool:
@@ -80,7 +81,7 @@ def board_needs_you(card: dict, events: Iterable[Any] = ()) -> bool:
     not read."""
     if card.get("status") not in ("blocked", "triage", "scheduled"):
         return False
-    view = {key: card.get(key) for key in ("status", "block_kind", "human_request", "stale", "wait", "wakes")}
+    view = {key: card.get(key) for key in ("status", "block_kind", "human_request", "stale", "wait", "wakes", "waits")}
     if card.get("status") == "scheduled":
         view["events"] = [{"kind": e["kind"], "payload": e["payload"]} for e in events]
     return needs_you(view)
