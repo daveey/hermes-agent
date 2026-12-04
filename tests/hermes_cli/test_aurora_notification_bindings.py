@@ -27,6 +27,23 @@ def key(monkeypatch):
     monkeypatch.setattr(producer, 'get_secret_str', lambda name: json.dumps(KEY))
 
 
+def test_notification_credential_survives_request_transport(key, monkeypatch):
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+
+    client = AuroraKanbanClient(base_url='https://cp.example', api_token='fixture-token')
+    calls = []
+
+    def raw(method, path, *, body, extra_headers, **kwargs):
+        calls.append((method, path, extra_headers))
+        return {'ok': True, 'binding': {**body, 'released': False,
+                                       'evidence_source': 'authenticated_gateway_v1'}}
+
+    monkeypatch.setattr(client, '_raw_request', raw)
+    producer.produce(client, action='subscribe', session_id='session-a', profile='default', card_id='card-a')
+    assert calls[0][0:2] == ('POST', '/v1/cards/card-a/notification-bindings/subscribe')
+    assert calls[0][2]['X-Hermes-Notification-Credential'].startswith('v1.key-a.')
+
+
 def test_signed_identity_and_replay_generation(key):
     client = Client()
     kwargs = dict(session_id='session-a', profile='default', card_id='card-a', kind='notify+wake')
