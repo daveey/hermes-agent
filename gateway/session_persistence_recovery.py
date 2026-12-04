@@ -32,9 +32,13 @@ def _entry(authority, live):
         return store._entries.get(live.route)
 
 
-def _stopped(authority, live, ref, row):
+def _owner_exiting(authority, live, ref):
     return (authority.runner._draining or authority.retiring
-            or authority.sessions.get(ref.session_id) is not live
+            or authority.sessions.get(ref.session_id) is not live)
+
+
+def _stopped(authority, live, ref, row):
+    return (_owner_exiting(authority, live, ref)
             or not live.resume_pending
             or authority.pending_stops.get(ref.session_id) == row['generation']
             or authority.delivered_stops.get(ref.session_id) == row['generation'])
@@ -124,6 +128,24 @@ def schedule_restored_resume(authority, live, ref):
 
 
 async def restore_resume(authority, ref):
+    # Startup publication and direct recovery callers may overlap. Acquire custody
+    # before any await, not merely at the eventual deterministic admission.
+    live = authority.sessions[ref.session_id]
+    entry = _entry(authority, live)
+    key = (ref.session_id, id(live), str(entry.resume_reason if entry else ''))
+    flights = getattr(authority, '_persistence_restore_flights', None)
+    if flights is None:
+        flights = authority._persistence_restore_flights = set()
+    if key in flights:
+        return
+    flights.add(key)
+    try:
+        await _restore_resume(authority, live, ref)
+    finally:
+        flights.discard(key)
+
+
+async def _restore_resume(authority, live, ref):
     """Recover a marker after settlement committed but before continuation admission ACKed.
 
     A started/unknown original still requires explicit resolution. A previously admitted
@@ -131,7 +153,6 @@ async def restore_resume(authority, ref):
     """
     from gateway.run import _is_fresh_gateway_interruption
     from gateway.session_authority import admission_row
-    live = authority.sessions[ref.session_id]
     entry = _entry(authority, live)
     if entry is None or not entry.resume_pending:
         return
@@ -183,7 +204,7 @@ async def _restored_row(authority, ref, failed_id):
 
 
 async def _handoff_existing(authority, live, ref, row, existing):
-    if existing.status != 'queued':
+    if existing.status != 'queued' or _owner_exiting(authority, live, ref):
         return
     if _stopped(authority, live, ref, row):
         await authority._refuse_head(ref, existing.admission_id, 'interrupted')
@@ -196,6 +217,8 @@ async def _enqueue_attempt(authority, live, ref, row, identity, text):
     store = authority_persistence(authority)
     async with live.mutation_lock:
         rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id, pending_only=False)
+        if _owner_exiting(authority, live, ref):
+            return None  # handoff is not consumption; the successor owns the marker
         entry = _entry(authority, live)
         existing = next((item for item in rows if item.request_id == identity
                          and item.principal_id == 'automation:' + live.route), None)
@@ -237,10 +260,17 @@ async def enqueue_resume(authority, live, ref, row):
     deadline = time.monotonic() + _auto_continue_freshness_window()
     text = build_resume_recovery_note('restart_interrupted', '')
     identity = route_wake_identity(authority.runner, live.source, 'persistence-resume', row['admission_id'])
+    consumed = False
     try:
         while time.monotonic() < deadline:
+            if _owner_exiting(authority, live, ref):
+                return
             try:
-                if await _enqueue_attempt(authority, live, ref, row, identity, text):
+                outcome = await _enqueue_attempt(authority, live, ref, row, identity, text)
+                if outcome is None:
+                    return
+                if outcome:
+                    consumed = True
                     return
             except (OSError, *STORE_FAILURES):
                 logger.debug('Recovery admission waits for persistence', exc_info=True)
@@ -250,4 +280,7 @@ async def enqueue_resume(authority, live, ref, row):
     finally:
         # A later human turn or Stop also consumes this failure's allowance. Never
         # leave a durable marker that can resurrect superseded work at startup.
-        await _clear_marker(authority, live, ref, row)
+        # Retirement/drain without a committed continuation transfers custody;
+        # it is not a user cancellation and must survive for the next owner.
+        if consumed or not _owner_exiting(authority, live, ref):
+            await _clear_marker(authority, live, ref, row)

@@ -54,6 +54,98 @@ async def interrupted(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('lifecycle', ['retiring', 'draining'])
+@pytest.mark.parametrize('boundary', ['get', 'settled_result', 'list'])
+async def test_successful_validation_handoff_preserves_unconsumed_marker(
+        interrupted, tmp_path, monkeypatch, lifecycle, boundary):
+    authority, _, ref, row, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    entered, release = threading.Event(), threading.Event()
+    original = getattr(authority.persistence.admissions, boundary)
+
+    def blocked(*args, **kwargs):
+        result = original(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority.persistence.admissions, boundary, blocked)
+        task = asyncio.create_task(recovery.restore_resume(authority, ref))
+        try:
+            await async_wait_until(entered.is_set, timeout=10)
+            if lifecycle == 'retiring':
+                authority.retiring = True
+            else:
+                authority.runner._draining = True
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 10)
+    entry = authority.runner.session_store._entries[live.route]
+    assert entry.resume_pending
+    assert entry.resume_reason == 'persistence_unreachable:' + row['admission_id']
+    assert len(authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)) == 1
+    assert calls == ['original']
+    assert not live.resume_pending
+    # A genuinely fresh owner still has custody and consumes the allowance once.
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    restarted = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
+    try:
+        restored = restarted.sessions[ref.session_id]
+        await recovery.restore_resume(restarted, ref)
+        await asyncio.wait_for(restored.task, 10)
+        assert len(calls) == 2
+        assert not runner.session_store._entries[restored.route].resume_pending
+    finally:
+        for handle in restarted.orphan_closes.values():
+            handle.cancel()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_restore_schedules_do_not_cancel_continuation(interrupted, monkeypatch):
+    authority, _, ref, _, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = recovery._restored_row
+    reads = 0
+
+    async def blocked(*args):
+        nonlocal reads
+        reads += 1
+        result = await original(*args)
+        if reads == 1:
+            entered.set()
+            await release.wait()
+        return result
+
+    await live.claim_gate.acquire()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery, '_restored_row', blocked)
+            recovery.schedule_restored_resume(authority, live, ref)
+            await asyncio.wait_for(entered.wait(), 10)
+            first = set(authority._mutation_tasks)
+            recovery.schedule_restored_resume(authority, live, ref)
+            second = set(authority._mutation_tasks) - first
+            await asyncio.wait_for(asyncio.gather(*second), 10)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*first), 10)
+    finally:
+        release.set()
+        live.claim_gate.release()
+    await asyncio.wait_for(live.task, 10)
+    rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    assert len(rows) == 2
+    assert rows[1].outcome == 'completed'
+    assert len(calls) == 2
+    assert reads == 1
+    # A completed flight releases its registration; replay is now a no-op.
+    await recovery.restore_resume(authority, ref)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('boundary', ['read', 'admit'])
 async def test_stop_during_remote_boundary_suppresses_resume(interrupted, monkeypatch, boundary):
     authority, actor, ref, row, calls = interrupted
