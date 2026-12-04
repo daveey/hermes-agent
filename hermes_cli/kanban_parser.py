@@ -203,6 +203,8 @@ _BOARD_SPECS = [
 _SPECS = [
     _cmd("origin-create", [_arg("--request-file", required=True), _json_flag()],
          help="Trusted courier: create with authoritative Aurora origin evidence (no local fallback)"),
+    _cmd("origin-bind", [_arg("--request-file", required=True), _json_flag()],
+         help="Trusted courier: accept an origin binding through Aurora (no local fallback)"),
     _cmd("origin-adopt", [_arg("--request-file", required=True), _json_flag()],
          help="Trusted courier: bind an already qualified Aurora card (no local fallback)"),
     _cmd("stranded", [

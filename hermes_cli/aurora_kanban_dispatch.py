@@ -582,6 +582,11 @@ def _cli_notify(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     return command(args, cli, as_json)
 
 
+def _cli_origin_bind(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
+    from hermes_cli.aurora_origin.receiver import command
+    return command(args, cli, as_json)
+
+
 def _cli_stranded(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     from hermes_cli.stranded.cli import command
     return command(args, cli, as_json)
@@ -593,6 +598,7 @@ _CLI_HANDLERS: dict[str, Callable[[Any, AuroraKanbanClient, bool], int]] = {
     "stranded": _cli_stranded,
     "origin-create": _cli_origin,
     "origin-adopt": _cli_origin,
+    "origin-bind": _cli_origin_bind,
     "list": _cli_list,
     "ls": _cli_list,
     "show": _cli_show,
