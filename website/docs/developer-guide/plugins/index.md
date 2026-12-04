@@ -1490,6 +1490,30 @@ def open_skill(name):
 Plugin-registered skills (`ctx.register_skill`) are not on disk under these roots; `find_all_skills()`
 returns the on-disk catalog only.
 
+### Read-only SQLite connections
+
+Plugins that need a low-level reader for an existing filesystem SQLite database can use:
+
+```python
+from contextlib import closing
+from hermes_cli.plugin_session import connect_tracked_readonly
+
+with closing(connect_tracked_readonly(db_path, timeout=1.0)) as conn:
+    rows = conn.execute("SELECT name FROM sqlite_master").fetchall()
+```
+
+`connect_tracked_readonly(path, *, timeout=5.0)` accepts a filesystem path (not a SQLite URI)
+with SQLite's busy timeout in seconds. It uses `mode=ro`, never creates a missing database,
+and delegates to the same core lifecycle tracker as Hermes's own connections. Tracking prevents
+concurrent byte probes from cancelling process-wide SQLite locks and lasts until the descriptors
+close, including when an unfinished cursor delays closure. Close the connection explicitly;
+SQLite's transaction context manager alone does not close it.
+
+Opening performs no schema queries or deleted-WAL repair. This low-level API is not a session-store
+reader, authorization check, or database-generation validator: callers retain their existing
+ownership and deleted/replaced-generation checks before querying. Do not use `immutable=1` to
+bypass live WAL handling or import core's private SQLite helpers.
+
 ### Check file paths and read YAML with Hermes's own helpers
 
 A plugin that reads or writes a path the model chose (an attachment, an export target, a file to

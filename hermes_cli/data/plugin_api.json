@@ -245,6 +245,12 @@
       ]
     },
     {
+      "source": "plugins/index.md § Read-only SQLite connections",
+      "entries": [
+        "hermes_cli.plugin_session:connect_tracked_readonly"
+      ]
+    },
+    {
       "source": "plugins/index.md § Check file paths and read YAML with Hermes's own helpers",
       "entries": [
         "agent.file_safety:get_read_block_error",
