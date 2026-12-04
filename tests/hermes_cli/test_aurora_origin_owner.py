@@ -142,7 +142,25 @@ def test_complete_producer_payload_is_forwarded_without_overwriting_intent():
     assert client.calls[1][2] != payload  # CP payload digest must conflict, not duplicate.
 
 
-def test_default_ready_is_explicit():
+def test_default_ready_preserves_old_writer_wire_shape():
     client = Client()
     receive(request(), client, action='origin-create', profile='work', publisher_token='test')
-    assert client.calls[0][2]['initial_status'] == 'ready'
+    payload = client.calls[0][2]
+    assert 'initial_status' not in payload  # CP's existing default is ready.
+    assert 'courier_request_hash' not in payload
+    from hermes_cli.aurora_origin.owner import _digest
+    assert payload['idempotency_key'] == 'origin:' + _digest(request())
+
+
+@pytest.mark.parametrize('supplied_key', [False, True])
+def test_claim_view_and_saved_envelope_have_identical_owner_identity(supplied_key):
+    saved = request()
+    if supplied_key:
+        saved['args']['create']['idempotency_key'] = 'producer-key'
+    claimed = {**copy.deepcopy(saved), 'state': 'waiting', 'claims': 3,
+               'current_version': None, 'result': {'status': 'pending'},
+               'created_at': 123, 'done_at': None}
+    client = Client()
+    first = receive(claimed, client, action='origin-create', profile='work', publisher_token='test')
+    assert receive(saved, client, action='origin-create', profile='work', publisher_token='test') == first
+    assert client.calls[0][2] == client.calls[1][2]

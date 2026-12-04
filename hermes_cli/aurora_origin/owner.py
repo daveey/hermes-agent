@@ -92,10 +92,17 @@ def receive(request, client, *, action, profile, publisher_token):
             session = origin['session']
         if session is not None:
             payload['owning_session_id'] = session
-        payload.setdefault('idempotency_key', 'origin:' + _digest(request))
-        payload.setdefault('initial_status', 'ready')
+        # reqView includes mutable claim/retry state. Only the saved immutable
+        # envelope identifies a courier request, including base_version presence.
+        immutable = {k: request[k] for k in ('id', 'from', 'to_gw', 'coll', 'key',
+                     'action', 'args', 'base_version') if k in request}
+        if 'idempotency_key' in create:
+            payload['courier_request_hash'] = _digest(immutable)
+        else:
+            # Preserve the old writer's wire shape and hash for upgrade replay.
+            # The fallback key already binds the complete immutable request.
+            payload['idempotency_key'] = 'origin:' + _digest(immutable)
         payload.update(created_by='origin-courier', human_approved=False, publication=publication)
-        payload['courier_request_hash'] = _digest(request)
         result = client._request('POST', '/v1/cards', body=payload, publisher_token=publisher_token)
     card = result['card']
     marker = {k: publication[k] for k in ('binding_id', 'version', 'origin')}
