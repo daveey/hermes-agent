@@ -1,4 +1,5 @@
 """Empty-store activation cannot silently discard identity, consent or pending metrics."""
+import os
 import sqlite3
 from dataclasses import replace
 
@@ -56,7 +57,13 @@ def test_quiet_fence_and_post_activation_catchup(empty_home, monkeypatch):
 def test_fence_movement_never_activates(empty_home, monkeypatch):
     home, store = empty_home
     monkeypatch.setattr(activation, 'copy_empty_state', lambda path, config: None)
-    monkeypatch.setattr(activation.time, 'sleep', lambda seconds: store.database_path.touch())
+    def move_source_fence(seconds):
+        before = store.database_path.stat()
+        # touch() can share the original mtime on a fast/coarse-clock filesystem.
+        os.utime(store.database_path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        assert store.database_path.stat().st_mtime_ns != before.st_mtime_ns
+
+    monkeypatch.setattr(activation.time, 'sleep', move_source_fence)
     with pytest.raises(RuntimeError, match='source changed'):
         activation.activate(quiet_seconds=1)
     assert not receipt_path(home).exists()
