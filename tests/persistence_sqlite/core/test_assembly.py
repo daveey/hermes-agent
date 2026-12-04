@@ -164,8 +164,8 @@ def test_opening_reads_no_configuration_and_touches_no_file(monkeypatch):
         assert handle.scope == reader.scope == persistence_assembly.profile_scope(home=home)
         assert calls == [] and _listing(home) == before
         handle.state_meta.set("k", "v")
-        # The store open reads its own database settings after the assembly resolved the provider.
-        assert calls[:2] == [("provider", home.resolve()), ("config",)] and "state.db" in _listing(home)
+        # Provider ownership is persisted per home, not read from a potentially inherited runtime snapshot.
+        assert calls[0] == ("provider", home.resolve()) and "state.db" in _listing(home)
         assert reader.state_meta.get("k") == "v"
     handle.close()
     assert persistence_assembly._shared == {}
@@ -212,7 +212,7 @@ def test_a_foreign_profile_config_is_parsed_once_and_reread_only_when_it_changes
     assert len(parses) == 2
 
 
-def test_an_unknown_provider_raises_at_first_use_and_at_ready(monkeypatch):
+def test_an_unknown_provider_raises_at_first_use_and_at_ready():
     unknown = "unknown persistence provider 'bogus'"
     home = profile_home("zeta")
     (home / "config.yaml").write_text("persistence:\n  provider: bogus\n", encoding="utf-8")
@@ -234,9 +234,7 @@ def test_an_unknown_provider_raises_at_first_use_and_at_ready(monkeypatch):
         with pytest.raises(ValueError, match=unknown):
             reader.state_meta.get("k")
     assert not (home / "state.db").exists()
-    import hermes_cli.config
-
-    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", lambda: {"persistence": {"provider": "bogus"}})
+    (get_hermes_home() / "config.yaml").write_text("persistence:\n  provider: bogus\n", encoding="utf-8")
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope()) as current:
         with pytest.raises(ValueError, match=unknown):
             current.ready()

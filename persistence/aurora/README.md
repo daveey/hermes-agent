@@ -6,6 +6,9 @@ Either existing cutover flag `HERMES_AURORA_PRIMARY=1` or
 `HERMES_AURORA_SESSIONS=1` still overrides the configuration for every home.
 No setting means the unchanged SQLite backend. The adapter uses the existing
 `hermes_cli.control_plane.ControlPlaneClient` URL/token configuration.
+The provider is read without home initialization from the exact persisted file,
+not inherited from a frozen prompt/runtime snapshot; unreadable or malformed
+configuration refuses rather than falling back to SQLite.
 
 This selects newly assembled stores, not an online migration. Existing bound
 handles retain their backend until released. Before operational activation,

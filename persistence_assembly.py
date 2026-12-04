@@ -170,32 +170,25 @@ def store_owner_name(profile_dir: Path) -> Optional[str]:
 
 
 def _provider_for_home(home: Path) -> str:
-    """The provider for ``home``: ``aurora`` when the Aurora env flags select it (no config is read then), else the
-    configured ``persistence.provider`` (``sqlite`` or ``aurora``): the process config for the current home, the target's own ``config.yaml`` for
-    another one. An absent section or file means ``sqlite``."""
+    """The persisted provider of this exact home, unless legacy process flags override it.
+
+    Storage ownership is not a prompt/runtime config snapshot. Loading the merged process config here can
+    initialize a deleted home from a health probe and leak a parent's frozen provider into an isolated job.
+    The cached file reader never creates directories, repairs YAML or backs up the configuration.
+    """
     if _aurora_selected():
         return _AURORA
-    from hermes_constants import get_hermes_home, hermes_home_key
+    from utils import load_yaml_file_readonly
 
-    section: Any = None
-    if hermes_home_key(home) == hermes_home_key(get_hermes_home()):
-        from hermes_cli.config import load_config_readonly
-
-        section = load_config_readonly().get("persistence")
-    else:
-        config_path = home / "config.yaml"
-        # No ``exists()`` pre-check: the read already raises ``FileNotFoundError`` into the ``except`` below,
-        # which means the default provider — one stat instead of two per call on a ~590/min path.
-        from utils import load_yaml_file_readonly
-
-        try:
-            # mtime-cached: the change watcher calls this several times a second across every served home,
-            # and an unchanged profile must not re-parse its YAML each time (#159451).
-            loaded = load_yaml_file_readonly(config_path)
-        except Exception:  # health: allow BLE001 -- an unreadable or missing foreign config means the default
-            loaded = None
-        if isinstance(loaded, dict):
-            section = loaded.get("persistence")
+    try:
+        loaded = load_yaml_file_readonly(home / "config.yaml")
+    except FileNotFoundError:
+        loaded = None
+    if loaded is not None and not isinstance(loaded, dict):
+        raise ValueError(f"persistence configuration must be a mapping for {home}")
+    section = loaded.get("persistence") if isinstance(loaded, dict) else None
+    if section is not None and not isinstance(section, dict):
+        raise ValueError(f"persistence configuration must be a mapping for {home}")
     provider = "sqlite"
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])

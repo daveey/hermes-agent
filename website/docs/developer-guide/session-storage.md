@@ -21,6 +21,10 @@ profile's own selection does not switch the default home, sibling profiles, or
 isolated job homes. The existing `HERMES_AURORA_PRIMARY=1` and
 `HERMES_AURORA_SESSIONS=1` process overrides still select Aurora for all homes.
 This setting controls session persistence, not other stores' Aurora activation.
+Storage ownership is read from that exact persisted file, not from a parent's
+frozen prompt/runtime configuration snapshot. Provider probes do not initialize
+homes or create configuration backups. Malformed or unreadable owner
+configuration refuses instead of silently selecting SQLite.
 
 Aurora uses the existing control-plane URL/token configuration. Its readiness,
 location and profile-reader doors follow the selected backend; a control-plane

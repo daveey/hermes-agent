@@ -98,20 +98,30 @@ def test_existing_env_contract_still_wins_over_home_config(control_plane, monkey
     assert assembly.store_location(cp.scope) is None
 
 
-def test_current_home_uses_process_config_not_foreign_file(control_plane, monkeypatch, no_sqlite):
+def test_current_home_uses_persisted_owner_not_runtime_snapshot(control_plane, monkeypatch, no_sqlite):
     import hermes_cli.config
     import hermes_constants
 
     cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
-    (cp.home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: cp.home)
-    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", lambda: {"persistence": {"provider": "aurora"}})
+
+    def forbidden_config_load():
+        pytest.fail("storage probes must not initialize homes or inherit a prompt/runtime snapshot")
+
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", forbidden_config_load)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "fixture-token")
+    before = sorted(cp.home.rglob("*"))
     with assembly.open_persistence(cp.scope, eager=True) as store:
         assert store.capabilities.remote
     assert assembly.store_location(cp.scope) is None
+    assert assembly.storage_health(cp.scope).probe().status == "ok"
     assert not isinstance(assembly.open_store_admin(cp.home / "copied.db"), AdminUnsupported)
+    assert sorted(cp.home.rglob("*")) == before
+    isolated = cp.home.parent.parent / "isolated-job"
+    assert assembly.store_location(ProfileScope(profile_dir=isolated, name="default")) == isolated / "state.db"
+    assert not isolated.exists()
 
 
 def test_home_selected_unreachable_cp_refuses_without_sqlite(control_plane, monkeypatch, no_sqlite):
@@ -126,4 +136,35 @@ def test_home_selected_unreachable_cp_refuses_without_sqlite(control_plane, monk
         monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
         with pytest.raises(StoreUnavailable):
             assembly.open_persistence(cp.scope, eager=True)
+    assert not (cp.home / "state.db").exists()
+
+
+@pytest.mark.parametrize("text", ["[aurora]\n", "persistence: [aurora]\n"])
+def test_malformed_owner_config_refuses_instead_of_selecting_sqlite(control_plane, monkeypatch, no_sqlite, text):
+    cp = control_plane
+    clear_flags(monkeypatch)
+    configured_home(cp)
+    (cp.home / "config.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a mapping"):
+        assembly.store_location(cp.scope)
+    with pytest.raises(ValueError, match="must be a mapping"):
+        assembly.open_persistence(cp.scope, eager=True)
+    assert not (cp.home / "state.db").exists()
+
+
+def test_unreadable_owner_config_refuses_instead_of_selecting_sqlite(control_plane, monkeypatch, no_sqlite):
+    import utils
+
+    cp = control_plane
+    clear_flags(monkeypatch)
+    configured_home(cp)
+
+    def denied(path):
+        raise PermissionError(str(path))
+
+    monkeypatch.setattr(utils, "load_yaml_file_readonly", denied)
+    with pytest.raises(PermissionError):
+        assembly.storage_health(cp.scope)
+    with pytest.raises(PermissionError):
+        assembly.open_persistence(cp.scope, eager=True)
     assert not (cp.home / "state.db").exists()
