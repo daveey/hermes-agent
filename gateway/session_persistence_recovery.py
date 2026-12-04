@@ -84,10 +84,14 @@ async def prepare_resume(authority, live, ref, row):
     return False
 
 
-async def _clear_marker(authority, live, ref, row):
+async def _clear_marker(authority, live, ref, row, *, retry=False):
     from gateway.run import _auto_continue_freshness_window
     deadline = time.monotonic() + _auto_continue_freshness_window()
     while True:
+        if retry:
+            await asyncio.sleep(5)
+            if authority.retiring or authority.sessions.get(ref.session_id) is not live:
+                return
         async with live.mutation_lock:
             entry = _entry(authority, live)
             if entry is not None and entry.resume_pending and entry.resume_reason != (
@@ -103,7 +107,11 @@ async def _clear_marker(authority, live, ref, row):
                 logger.debug('Recovery marker clear deferred by persistence', exc_info=True)
         if time.monotonic() >= deadline or authority.retiring:
             return
-        await asyncio.sleep(5)
+        if not retry:
+            # Cleanup must not hold the FIFO that is about to run the admitted wake.
+            from gateway.session_runtime_workers import track_mutation
+            track_mutation(authority, _clear_marker(authority, live, ref, row, retry=True))
+            return
 
 
 def schedule_restored_resume(authority, live, ref):
@@ -133,23 +141,40 @@ async def restore_resume(authority, ref):
     # Publish before the first remote read: an idle fresh owner must latch Stop
     # while validating the durable marker, not re-arm it after the read returns.
     _publish(live, ref, True)
-    store = authority_persistence(authority)
     failed_id = reason.partition(':')[2]
+    from gateway.run import _auto_continue_freshness_window
+    deadline = time.monotonic() + _auto_continue_freshness_window()
+    try:
+        while live.resume_pending and time.monotonic() < deadline:
+            try:
+                saved = await _restored_row(authority, ref, failed_id)
+                if saved is not None:
+                    await enqueue_resume(authority, live, ref, admission_row(saved))
+                return
+            except (OSError, *STORE_FAILURES):
+                logger.debug('Restored recovery waits for persistence', exc_info=True)
+            await asyncio.sleep(5)
+    finally:
+        # Failed reads must neither strand a live pending signal nor re-arm Stop.
+        # Invalid/unknown originals retain durable custody for explicit resolution.
+        if _entry(authority, live) is entry and entry.resume_reason == reason:
+            _publish(live, ref, False)
+        if not live.resume_pending and authority.pending_stops.get(ref.session_id) is not None:
+            await _clear_marker(authority, live, ref, {'admission_id': failed_id})
+
+
+async def _restored_row(authority, ref, failed_id):
+    store = authority_persistence(authority)
     saved = await asyncio.to_thread(store.admissions.get, admission_id=failed_id)
     if (saved is None or saved.target_session_id != ref.session_id
             or saved.status != 'terminal' or saved.outcome != 'interrupted'):
-        _publish(live, ref, False)
-        return
+        return None
     result = await asyncio.to_thread(store.admissions.settled_result, admission_id=failed_id)
-    if result is None:
-        _publish(live, ref, False)
-        return
-    value = (result.result or {}).get('result') or {}
+    value = ((result.result or {}).get('result') or {}) if result is not None else {}
     if (value.get('failure_reason') != 'session_persistence_failed:unreachable'
             or value.get('resume_pending') is not True):
-        _publish(live, ref, False)
-        return
-    await enqueue_resume(authority, live, ref, admission_row(saved))
+        return None
+    return saved
 
 
 async def _handoff_existing(authority, live, ref, row, existing):
