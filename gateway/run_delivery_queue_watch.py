@@ -19,6 +19,9 @@ from typing import Callable, Iterable, Optional
 
 # How often the housekeeping thread looks at the queue file between its ticks.
 DELIVERY_QUEUE_WATCH_SECONDS = 1.0
+# Remote Aurora primary polls hit the control plane over HTTP; 3s still wakes well
+# inside the 60s housekeeping tick while cutting idle /exec traffic by 3x.
+REMOTE_DELIVERY_QUEUE_WATCH_SECONDS = 3.0
 DRAIN_LABEL = "Cron durable delivery queue drain"
 
 
@@ -88,6 +91,10 @@ class DeliveryQueueWatch:
         self._remote_stamps = remote
         return tuple(stamps)
 
+    @property
+    def has_remote_primary(self) -> bool:
+        return bool(self._remote_stamps)
+
     def changed(self) -> bool:
         try:
             current = self._stamp()
@@ -114,7 +121,12 @@ def wait_for_next_tick(stop_event, interval: float, watch: Optional[DeliveryQueu
     deadline = time.monotonic() + interval
     while True:
         remaining = max(0.0, deadline - time.monotonic())
-        if stop_event.wait(timeout=min(remaining, DELIVERY_QUEUE_WATCH_SECONDS)):
+        poll_interval = (
+            REMOTE_DELIVERY_QUEUE_WATCH_SECONDS
+            if watch.has_remote_primary
+            else DELIVERY_QUEUE_WATCH_SECONDS
+        )
+        if stop_event.wait(timeout=min(remaining, poll_interval)):
             return
         if watch.changed():
             chore(DRAIN_LABEL, watch.drain)

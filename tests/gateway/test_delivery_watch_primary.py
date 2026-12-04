@@ -41,12 +41,33 @@ def remote_queue(tmp_path, monkeypatch):
             databases[scope] = db
         db = databases[scope]
         if path == "/exec":
-            assert payload["read_only"] is True
-            assert timeout == 0.5
-            statement = payload["statements"][0]
-            cursor = db.execute(statement["sql"], statement["params"])
-            return {"results": [{"columns": [c[0] for c in cursor.description],
-                                 "rows": cursor.fetchall(), "rowcount": -1}]}
+            results = []
+            read_only = bool(payload.get("read_only", False))
+            if not read_only:
+                lock.acquire()
+                db.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in payload["statements"]:
+                    sql = statement["sql"]
+                    if sql == "BEGIN IMMEDIATE":
+                        results.append({"columns": [], "rows": [], "rowcount": -1})
+                        continue
+                    cursor = db.execute(sql, statement.get("params", []))
+                    results.append({
+                        "columns": [c[0] for c in cursor.description or []],
+                        "rows": cursor.fetchall(),
+                        "rowcount": cursor.rowcount,
+                    })
+                if not read_only:
+                    db.commit()
+            except BaseException:
+                if not read_only:
+                    db.rollback()
+                raise
+            finally:
+                if not read_only:
+                    lock.release()
+            return {"results": results}
         if path == "/tx/begin":
             lock.acquire()
             db.execute("BEGIN IMMEDIATE")

@@ -22,3 +22,15 @@ def connect_primary(path: Path, *, home: Path | None = None) -> Connection | Non
 def is_primary_path(path: Path) -> bool:
     """Existence checks must not skip Aurora rows after the SQLite file is quarantined."""
     return connect_primary(path) is not None
+
+
+def run_batch(conn, statements, *, read_only: bool = False):
+    """Execute statements in one atomic POST /exec on Aurora, or locally on SQLite."""
+    if isinstance(conn, Connection):
+        return conn.exec_batch(statements, read_only=read_only)
+    return [conn.execute(sql, params) for sql, params in statements]
+
+
+def run_one(conn, sql: str, parameters=(), *, read_only: bool = False):
+    """Execute a single statement via POST /exec on Aurora, or locally on SQLite."""
+    return run_batch(conn, [(sql, parameters)], read_only=read_only)[0]

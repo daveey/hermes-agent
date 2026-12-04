@@ -113,6 +113,41 @@ class Connection:
         except (KeyError, IndexError, TypeError):
             raise sqlite3.OperationalError("invalid cron queue observation") from None
 
+    def exec_batch(self, statements, *, read_only: bool = False, timeout: float = 30) -> list[Cursor]:
+        """Run one or more statements atomically in a single POST /exec round-trip.
+
+        For write batches (``read_only=False``), prepends ``BEGIN IMMEDIATE`` inside the same
+        server-side transaction so the CP acquires the per-scope advisory lock without burning
+        separate ``tx/begin``, ``tx/exec``, and ``tx/commit`` HTTP round-trips.
+        """
+        self._check_open()
+        if self._tx_id is not None:
+            raise sqlite3.ProgrammingError("Cannot run exec_batch while a transaction is open")
+        payload_stmts = []
+        if not read_only:
+            payload_stmts.append({"sql": "BEGIN IMMEDIATE", "params": []})
+        for sql, params in statements:
+            payload_stmts.append({"sql": sql, "params": list(params)})
+        result = self._post(
+            "/exec",
+            {"read_only": read_only, "statements": payload_stmts},
+            timeout=timeout,
+        )
+        try:
+            raw_results = result["results"]
+            if not isinstance(raw_results, list):
+                raise TypeError("results must be a list")
+            offset = 0 if read_only else 1
+            if len(raw_results) != len(statements) + offset:
+                raise IndexError("statement result count mismatch")
+            return [Cursor(r) for r in raw_results[offset:]]
+        except (KeyError, IndexError, TypeError):
+            raise sqlite3.OperationalError("invalid cron control plane batch result") from None
+
+    def exec_one(self, sql, parameters=(), *, read_only: bool = False, timeout: float = 30) -> Cursor:
+        """Run a single statement atomically via POST /exec (1 HTTP round-trip)."""
+        return self.exec_batch([(sql, parameters)], read_only=read_only, timeout=timeout)[0]
+
     def _begin(self):
         self._check_open()
         if self._tx_id is not None:

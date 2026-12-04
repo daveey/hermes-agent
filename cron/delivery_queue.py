@@ -208,18 +208,35 @@ def enqueue(
     return dict(row)
 
 
+def _run_batch(conn: sqlite3.Connection, statements, *, read_only: bool = False):
+    from cron.storage import run_batch
+
+    return run_batch(conn, statements, read_only=read_only)
+
+
+def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+    return _run_batch(conn, [(sql, parameters)], read_only=read_only)[0]
+
+
 def get_status(execution_id: str) -> Optional[dict]:
+    eid = str(execution_id)
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (str(execution_id),)
-        ).fetchone()
+        row_cur, tomb_cur = _run_batch(
+            conn,
+            [
+                ("SELECT * FROM deliveries WHERE execution_id=?", (eid,)),
+                (
+                    "SELECT execution_id, terminal_status, finished_at "
+                    "FROM delivery_tombstones WHERE execution_id=?",
+                    (eid,),
+                ),
+            ],
+            read_only=True,
+        )
+        row = row_cur.fetchone()
         if row is not None:
             return dict(row)
-        tombstone = conn.execute(
-            "SELECT execution_id, terminal_status, finished_at "
-            "FROM delivery_tombstones WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
+        tombstone = tomb_cur.fetchone()
     if tombstone is None:
         return None
     return {
@@ -232,6 +249,17 @@ def get_status(execution_id: str) -> Optional[dict]:
 
 def claim_next() -> Optional[dict]:
     """Atomically claim one pending send before touching the transport."""
+    # Fast read-only probe so idle ticks do not acquire the per-scope writer lock or
+    # open an interactive transaction when the queue is empty.
+    with _transaction() as conn:
+        probe = _run_one(
+            conn,
+            "SELECT execution_id FROM deliveries WHERE status='pending' "
+            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
+            read_only=True,
+        ).fetchone()
+    if probe is None:
+        return None
     pid = os.getpid()
     started = _process_start_time(pid)
     with _transaction() as conn:
@@ -290,26 +318,34 @@ def recover_abandoned() -> int:
     The firer settled long ago against a ``queued`` row, so each fenced row's outcome is written
     back here (job ``delivery_failed`` + error, ledger ``failed``) instead of leaving the run at
     ``delivery_queued`` forever."""
+    with _transaction() as conn:
+        rows = _run_one(
+            conn,
+            "SELECT execution_id, job_json, owner_process_id, owner_pid, owner_started_at "
+            "FROM deliveries WHERE status='delivering'",
+            read_only=True,
+        ).fetchall()
+    to_fence: list[tuple[dict, str]] = []
+    for row in rows:
+        same_process = row["owner_process_id"] == _PROCESS_ID
+        if same_process:
+            with _lock:
+                if row["execution_id"] in _ACTIVE_DELIVERIES:
+                    continue
+        elif _owner_is_live(int(row["owner_pid"]), row["owner_started_at"]):
+            continue
+        error = (
+            "Gateway finished delivery but could not persist its outcome; "
+            "send was not retried."
+            if same_process
+            else "Gateway exited during delivery; send outcome is unknown and was not retried."
+        )
+        to_fence.append((dict(row), error))
+    if not to_fence:
+        return 0
     fenced: list[tuple[Optional[str], str]] = []
     with _transaction() as conn:
-        rows = conn.execute(
-            "SELECT execution_id, job_json, owner_process_id, owner_pid, owner_started_at "
-            "FROM deliveries WHERE status='delivering'"
-        ).fetchall()
-        for row in rows:
-            same_process = row["owner_process_id"] == _PROCESS_ID
-            if same_process:
-                with _lock:
-                    if row["execution_id"] in _ACTIVE_DELIVERIES:
-                        continue
-            elif _owner_is_live(int(row["owner_pid"]), row["owner_started_at"]):
-                continue
-            error = (
-                "Gateway finished delivery but could not persist its outcome; "
-                "send was not retried."
-                if same_process
-                else "Gateway exited during delivery; send outcome is unknown and was not retried."
-            )
+        for row, error in to_fence:
             cur = conn.execute(
                 """UPDATE deliveries SET status='unknown', finished_at=?, error=?
                    WHERE execution_id=? AND status='delivering'""",
@@ -322,7 +358,8 @@ def recover_abandoned() -> int:
             if cur.rowcount:
                 # Read the job id now: pruning below redacts a terminal row's job_json.
                 fenced.append((json.loads(row["job_json"] or "{}").get("id"), row["execution_id"]))
-        _prune_terminal_unlocked(conn)
+        if fenced:
+            _prune_terminal_unlocked(conn)
     from cron.delivery_outcome import settle_quietly
 
     for job_id, execution_id in fenced:

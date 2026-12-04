@@ -244,6 +244,12 @@ def ack_incident(incident_id: str) -> bool:
     return set_incident_state(incident_id, "closed")
 
 
+def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+    from cron.storage import run_one
+
+    return run_one(conn, sql, parameters, read_only=read_only)
+
+
 def close_incidents_for_recovered_job(job_id: str) -> int:
     """Mark every open incident for ``job_id`` ``resolved`` after a successful run; returns how many.
     Without this the ledger only ever grows: a one-off failure (a config drift skip, a provider
@@ -254,10 +260,12 @@ def close_incidents_for_recovered_job(job_id: str) -> int:
     ``closed`` keeps that signature silent."""
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        cursor = conn.execute(
+        cursor = _run_one(
+            conn,
             """UPDATE cron_incidents SET state='resolved', closed_at=?
                WHERE job_id=? AND state IN ('detected', 'alerted')""",
             (now, str(job_id or "")),
+            read_only=False,
         )
         return int(cursor.rowcount or 0)
 
@@ -273,18 +281,23 @@ def list_incidents(state: Optional[str] = None) -> list[dict[str, Any]]:
     where, params = _state_filter(state)
     with _transaction() as conn:
         # last_seen_at carries a DST-varying offset: order by instant, not text.
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             "SELECT * FROM cron_incidents" + where
             + " ORDER BY julianday(last_seen_at) DESC, last_seen_at DESC, id DESC",
             params,
+            read_only=True,
         ).fetchall()
     return [dict(row) for row in rows]
 
 
 def get_incident(incident_id: str) -> Optional[dict[str, Any]]:
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM cron_incidents WHERE id=?", (incident_id,)
+        row = _run_one(
+            conn,
+            "SELECT * FROM cron_incidents WHERE id=?",
+            (incident_id,),
+            read_only=True,
         ).fetchone()
     return dict(row) if row is not None else None
 
@@ -294,5 +307,10 @@ def count_incidents(state: Optional[str] = None) -> int:
         return 0
     where, params = _state_filter(state)
     with _transaction() as conn:
-        row = conn.execute("SELECT COUNT(*) AS n FROM cron_incidents" + where, params).fetchone()
+        row = _run_one(
+            conn,
+            "SELECT COUNT(*) AS n FROM cron_incidents" + where,
+            params,
+            read_only=True,
+        ).fetchone()
     return int(row["n"]) if row is not None else 0

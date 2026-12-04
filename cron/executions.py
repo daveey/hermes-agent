@@ -153,6 +153,16 @@ def _transaction() -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _run_batch(conn: sqlite3.Connection, statements, *, read_only: bool = False):
+    from cron.storage import run_batch
+
+    return run_batch(conn, statements, read_only=read_only)
+
+
+def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+    return _run_batch(conn, [(sql, parameters)], read_only=read_only)[0]
+
+
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
     row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
     return dict(row) if row is not None else None
@@ -237,16 +247,18 @@ def touch_execution_progress(execution_id: str) -> bool:
     is no longer ours or no longer running (the caller treats that as informational only)."""
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        cur = conn.execute(
+        cur = _run_one(
+            conn,
             """UPDATE executions SET progress_at=?
                WHERE id=? AND status IN ('claimed','running') AND process_id=? AND pid=?""",
             (now, execution_id, _PROCESS_ID, os.getpid()),
+            read_only=False,
         )
         return cur.rowcount == 1
 
 
-def _prune_unlocked(conn: sqlite3.Connection) -> None:
-    conn.execute(
+def _prune_statement() -> tuple[str, tuple[int]]:
+    return (
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown','cancelled','missed')
@@ -255,6 +267,11 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
+
+
+def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    sql, params = _prune_statement()
+    conn.execute(sql, params)
 
 
 def create_execution(
@@ -267,15 +284,23 @@ def create_execution(
     execution_id = uuid.uuid4().hex
     pid = os.getpid()
     with _transaction() as conn:
-        conn.execute(
-            """INSERT INTO executions
-               (id, job_id, source, process_id, pid, process_started_at,
-                status, claimed_at, scheduled_instant)
-               VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)""",
-            (execution_id, str(job_id), str(source), _PROCESS_ID, pid,
-             _process_start_time(pid), now, canonical_instant(scheduled_instant)),
+        _, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """INSERT INTO executions
+                       (id, job_id, source, process_id, pid, process_started_at,
+                        status, claimed_at, scheduled_instant)
+                       VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)""",
+                    (execution_id, str(job_id), str(source), _PROCESS_ID, pid,
+                     _process_start_time(pid), now, canonical_instant(scheduled_instant)),
+                ),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return record  # type: ignore[return-value]
 
@@ -285,10 +310,12 @@ def set_execution_occurrence(execution_id: str, instant: Optional[str]) -> None:
     from cron.occurrences import scheduled_instant
 
     with _transaction() as conn:
-        cur = conn.execute(
+        cur = _run_one(
+            conn,
             "UPDATE executions SET scheduled_instant=? WHERE id=? AND status='claimed' "
             "AND handoff_pending=0 AND process_id=? AND pid=?",
             (scheduled_instant(instant), execution_id, _PROCESS_ID, os.getpid()),
+            read_only=False,
         )
         if cur.rowcount != 1:
             raise RuntimeError("Cron occurrence could not be bound before dispatch")
@@ -297,16 +324,24 @@ def set_execution_occurrence(execution_id: str, instant: Optional[str]) -> None:
 def mark_execution_handoff_pending(execution_id: str) -> Optional[dict[str, Any]]:
     """Fence restart recovery while an external worker is adopting a claim."""
     with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET handoff_pending=1, handoff_started_at=?
-               WHERE id=? AND status='claimed'
-                 AND process_id=? AND pid=?""",
-            (time.time(), execution_id, _PROCESS_ID, os.getpid()),
+        cur, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """UPDATE executions
+                       SET handoff_pending=1, handoff_started_at=?
+                       WHERE id=? AND status='claimed'
+                         AND process_id=? AND pid=?""",
+                    (time.time(), execution_id, _PROCESS_ID, os.getpid()),
+                ),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
         if cur.rowcount != 1:
             return None
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return record
 
@@ -322,17 +357,25 @@ def adopt_claimed_execution(execution_id: str) -> Optional[dict[str, Any]]:
     process_started_at = _process_start_time(pid)
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET process_id=?, pid=?, process_started_at=?,
-                   status='running', started_at=?, handoff_pending=0,
-                   handoff_started_at=NULL
-               WHERE id=? AND status='claimed' AND handoff_pending=1""",
-            (_PROCESS_ID, pid, process_started_at, now, execution_id),
+        cur, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """UPDATE executions
+                       SET process_id=?, pid=?, process_started_at=?,
+                           status='running', started_at=?, handoff_pending=0,
+                           handoff_started_at=NULL
+                       WHERE id=? AND status='claimed' AND handoff_pending=1""",
+                    (_PROCESS_ID, pid, process_started_at, now, execution_id),
+                ),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
         if cur.rowcount != 1:
             return None
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return record
 
@@ -341,17 +384,25 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
     """Transition one claimed attempt to running exactly once."""
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET status='running', started_at=?, handoff_pending=0,
-                   handoff_started_at=NULL
-               WHERE id=? AND status='claimed' AND handoff_pending=0
-                 AND process_id=? AND pid=?""",
-            (now, execution_id, _PROCESS_ID, os.getpid()),
+        cur, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """UPDATE executions
+                       SET status='running', started_at=?, handoff_pending=0,
+                           handoff_started_at=NULL
+                       WHERE id=? AND status='claimed' AND handoff_pending=0
+                         AND process_id=? AND pid=?""",
+                    (now, execution_id, _PROCESS_ID, os.getpid()),
+                ),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
         if cur.rowcount != 1:
             return None
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return record
 
@@ -374,18 +425,26 @@ def finish_execution(
         detail = sanitize_persisted_error(detail)
     with _transaction() as conn:
         owner = (_PROCESS_ID, os.getpid())
-        cur = conn.execute(
-            """UPDATE executions
-               SET status=?, finished_at=?, error=?, handoff_pending=0,
-                   handoff_started_at=NULL, delivery_outcome=?
-               WHERE id=? AND status IN ('claimed','running')
-                 AND process_id=? AND pid=?""",
-            (status, now, detail, delivery_outcome, execution_id, *owner),
+        cur, _, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """UPDATE executions
+                       SET status=?, finished_at=?, error=?, handoff_pending=0,
+                           handoff_started_at=NULL, delivery_outcome=?
+                       WHERE id=? AND status IN ('claimed','running')
+                         AND process_id=? AND pid=?""",
+                    (status, now, detail, delivery_outcome, execution_id, *owner),
+                ),
+                _prune_statement(),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
         if cur.rowcount != 1:
             return None
-        _prune_unlocked(conn)
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     record_cron_finish(record, delivery_outcome)
     return record
@@ -405,16 +464,24 @@ def record_missed_occurrences(
     execution_id = uuid.uuid4().hex
     pid = os.getpid()
     with _transaction() as conn:
-        conn.execute(
-            """INSERT INTO executions
-               (id, job_id, source, process_id, pid, process_started_at,
-                status, claimed_at, finished_at, error, scheduled_instant)
-               VALUES (?, ?, 'scheduler', ?, ?, ?, 'missed', ?, ?, ?, ?)""",
-            (execution_id, str(job_id), _PROCESS_ID, pid, _process_start_time(pid), now, now,
-             f"missed \u00d7{count} ({detail})", canonical_instant(first_instant)),
+        _, _, rec_cur = _run_batch(
+            conn,
+            [
+                (
+                    """INSERT INTO executions
+                       (id, job_id, source, process_id, pid, process_started_at,
+                        status, claimed_at, finished_at, error, scheduled_instant)
+                       VALUES (?, ?, 'scheduler', ?, ?, ?, 'missed', ?, ?, ?, ?)""",
+                    (execution_id, str(job_id), _PROCESS_ID, pid, _process_start_time(pid), now, now,
+                     f"missed \u00d7{count} ({detail})", canonical_instant(first_instant)),
+                ),
+                _prune_statement(),
+                ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+            ],
+            read_only=False,
         )
-        _prune_unlocked(conn)
-        record = _fetch(conn, execution_id)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return record
 
@@ -463,7 +530,13 @@ def execution_owner_live(execution_id: str, job_id: str) -> bool:
     """True while the attempt's own firer (this process included) can still finish it, so receipt
     recovery must not act for it: no output re-save, no job mark, no ledger write."""
     with _transaction() as conn:
-        row = _recoverable_row(conn, execution_id, job_id)
+        row = _run_one(
+            conn,
+            """SELECT status, process_id, pid, process_started_at FROM executions
+               WHERE id=? AND job_id=? AND status IN ('claimed','running','unknown')""",
+            (str(execution_id), str(job_id)),
+            read_only=True,
+        ).fetchone()
     return row is not None and _row_owner_live(row)
 
 
@@ -474,11 +547,13 @@ def settle_delivery_outcome(execution_id: str, outcome: str) -> bool:
     only a ``queued`` handoff can settle, so a replay or a late caller is a no-op.
     """
     with _transaction() as conn:
-        cur = conn.execute(
+        cur = _run_one(
+            conn,
             """UPDATE executions SET delivery_outcome=?
                WHERE id=? AND delivery_outcome='queued'
                  AND status IN ('completed','failed','unknown')""",
             (outcome, execution_id),
+            read_only=False,
         )
     return cur.rowcount == 1
 
@@ -504,6 +579,41 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
                      job_id, execution_id, error, record_err)
 
 
+def _recover_update_statement(row: dict[str, Any], now: str, reason: str) -> tuple[str, list[Any]]:
+    """Build a SQLite+PostgreSQL portable CAS UPDATE for one interrupted execution snapshot."""
+    where_clauses = [
+        "id=?",
+        "status=?",
+        "process_id=?",
+        "pid=?",
+        "handoff_pending=?",
+        "claimed_at=?",
+    ]
+    params: list[Any] = [
+        now,
+        reason,
+        row["id"],
+        row["status"],
+        row["process_id"],
+        row["pid"],
+        row["handoff_pending"],
+        row["claimed_at"],
+    ]
+    for col in ("handoff_started_at", "progress_at"):
+        if row[col] is None:
+            where_clauses.append(f"{col} IS NULL")
+        else:
+            where_clauses.append(f"{col}=?")
+            params.append(row[col])
+    sql = (
+        "UPDATE executions "
+        "SET status='unknown', finished_at=?, error=?, "
+        "handoff_pending=0, handoff_started_at=NULL "
+        "WHERE " + " AND ".join(where_clauses)
+    )
+    return sql, params
+
+
 def recover_interrupted_executions() -> int:
     """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
     dead, plus rows whose live owner holds a claim older than the derived stale bound (the
@@ -516,65 +626,67 @@ def recover_interrupted_executions() -> int:
     stale_after: Optional[float] = None
     stale_after_resolved = False
     with _transaction() as conn:
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             """SELECT id, status, process_id, pid, process_started_at,
                       handoff_pending, handoff_started_at, claimed_at, progress_at
                FROM executions
-               WHERE status IN ('claimed','running')"""
+               WHERE status IN ('claimed','running')""",
+            read_only=True,
         ).fetchall()
-        for row in rows:
-            if row["process_id"] == _PROCESS_ID:
-                continue
-            reason = _OWNER_GONE_REASON
-            if _owner_is_live(int(row["pid"]), row["process_started_at"]):
-                # A live owner is normally a legitimately running job. A worker permanently
-                # deadlocked (e.g. futex_wait behind a route/proxy flip, #115692) also passes
-                # this check, so a claim SILENT for longer than the derived bound is treated
-                # as wedged and released — the external-worker wait loop polls this ledger
-                # for a terminal status, so the job can fire again. Silence is measured from
-                # the owner's last ``progress_at`` stamp (the run monitor refreshes it while
-                # the agent is active), so a healthy multi-hour run is never reclaimed while
-                # it is still working. The wedged worker PROCESS is NOT terminated here
-                # (leaked until host restart); rows owned by this process (process_id ==
-                # _PROCESS_ID, in-process runs) are skipped above and remain out of scope.
-                if not stale_after_resolved:
-                    stale_after = _live_owner_stale_after_seconds()
-                    stale_after_resolved = True
-                if (
-                    stale_after is None
-                    or _stale_age_seconds(row["claimed_at"], row["progress_at"]) <= stale_after
-                ):
-                    continue
-                reason = _OWNER_WEDGED_REASON
-            handoff_started_at = row["handoff_started_at"]
+    candidates: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        if row["process_id"] == _PROCESS_ID:
+            continue
+        reason = _OWNER_GONE_REASON
+        if _owner_is_live(int(row["pid"]), row["process_started_at"]):
+            # A live owner is normally a legitimately running job. A worker permanently
+            # deadlocked (e.g. futex_wait behind a route/proxy flip, #115692) also passes
+            # this check, so a claim SILENT for longer than the derived bound is treated
+            # as wedged and released — the external-worker wait loop polls this ledger
+            # for a terminal status, so the job can fire again. Silence is measured from
+            # the owner's last ``progress_at`` stamp (the run monitor refreshes it while
+            # the agent is active), so a healthy multi-hour run is never reclaimed while
+            # it is still working. The wedged worker PROCESS is NOT terminated here
+            # (leaked until host restart); rows owned by this process (process_id ==
+            # _PROCESS_ID, in-process runs) are skipped above and remain out of scope.
+            if not stale_after_resolved:
+                stale_after = _live_owner_stale_after_seconds()
+                stale_after_resolved = True
             if (
-                row["handoff_pending"]
-                and handoff_started_at is not None
-                and time.time() - float(handoff_started_at)
-                < HANDOFF_ADOPTION_GRACE_SECONDS
+                stale_after is None
+                or _stale_age_seconds(row["claimed_at"], row["progress_at"]) <= stale_after
             ):
                 continue
-            # The SELECT ran outside a write transaction and the liveness probe takes time: the
-            # owner may have stamped progress since, so act only on the snapshot that was judged.
-            cur = conn.execute(
-                """UPDATE executions
-                   SET status='unknown', finished_at=?, error=?,
-                       handoff_pending=0, handoff_started_at=NULL
-                   WHERE id=? AND status=? AND process_id=? AND pid=?
-                     AND handoff_pending=?
-                     AND handoff_started_at IS ?
-                     AND claimed_at=? AND progress_at IS ?""",
-                (now, reason, row["id"], row["status"], row["process_id"], row["pid"],
-                 row["handoff_pending"], row["handoff_started_at"],
-                 row["claimed_at"], row["progress_at"]),
-            )
-            changed += cur.rowcount
-            if cur.rowcount:
-                record = _fetch(conn, row["id"])
-                if record is not None:
-                    recovered.append(record)
-        if changed:
-            _prune_unlocked(conn)
+            reason = _OWNER_WEDGED_REASON
+        handoff_started_at = row["handoff_started_at"]
+        if (
+            row["handoff_pending"]
+            and handoff_started_at is not None
+            and time.time() - float(handoff_started_at)
+            < HANDOFF_ADOPTION_GRACE_SECONDS
+        ):
+            continue
+        candidates.append((dict(row), reason))
+    if not candidates:
+        return 0
+    # The SELECT ran outside a write transaction and the liveness probe takes time: the
+    # owner may have stamped progress since, so act only on the snapshot that was judged.
+    stmts: list[tuple[str, Any]] = []
+    for snap, reason in candidates:
+        stmts.append(_recover_update_statement(snap, now, reason))
+        stmts.append(("SELECT * FROM executions WHERE id=?", (snap["id"],)))
+    stmts.append(_prune_statement())
+    with _transaction() as conn:
+        cursors = _run_batch(conn, stmts, read_only=False)
+        for idx in range(len(candidates)):
+            update_cur = cursors[idx * 2]
+            select_cur = cursors[idx * 2 + 1]
+            changed += update_cur.rowcount
+            if update_cur.rowcount:
+                rec_row = select_cur.fetchone()
+                if rec_row is not None:
+                    recovered.append(dict(rec_row))
     for record in recovered:
         _emit_execution_state(record)
     return changed
@@ -642,15 +754,24 @@ def give_up_execution(execution_id: str, *, reason: str) -> bool:
     the owner's later terminal receipt can settle it only once it is marked given up."""
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions SET status='unknown', finished_at=?, error=?,
-                   handoff_pending=0, handoff_started_at=NULL
-               WHERE id=? AND status IN ('claimed','running') AND process_id=? AND pid=?""",
-            (now, reason, str(execution_id), _PROCESS_ID, os.getpid()))
+        cur, rec_cur, _ = _run_batch(
+            conn,
+            [
+                (
+                    """UPDATE executions SET status='unknown', finished_at=?, error=?,
+                           handoff_pending=0, handoff_started_at=NULL
+                       WHERE id=? AND status IN ('claimed','running') AND process_id=? AND pid=?""",
+                    (now, reason, str(execution_id), _PROCESS_ID, os.getpid()),
+                ),
+                ("SELECT * FROM executions WHERE id=?", (str(execution_id),)),
+                _prune_statement(),
+            ],
+            read_only=False,
+        )
         if cur.rowcount != 1:
             return False
-        record = _fetch(conn, str(execution_id))
-        _prune_unlocked(conn)
+        row = rec_cur.fetchone()
+        record = dict(row) if row is not None else None
     _emit_execution_state(record)
     return True
 
@@ -673,10 +794,12 @@ def list_executions(
     # Stamps carry the local offset, which changes at DST and on a timezone change, so text order
     # is not time order. julianday() compares instants (ms); the text breaks same-ms ties.
     with _transaction() as conn:
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             "SELECT * FROM executions" + where
             + " ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT ?",
             params,
+            read_only=True,
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -684,9 +807,11 @@ def list_executions(
 def get_execution(execution_id: str) -> Optional[dict[str, Any]]:
     """Return one exact execution attempt, or ``None`` when it is absent."""
     with _transaction() as conn:
-        row = conn.execute(
+        row = _run_one(
+            conn,
             "SELECT * FROM executions WHERE id=?",
             (str(execution_id),),
+            read_only=True,
         ).fetchone()
     return dict(row) if row is not None else None
 
@@ -706,10 +831,12 @@ def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
     # A ``missed`` row is the due scan's note about skipped slots, not an attempt: one booked while
     # a long run is still live (machine slept through its next slots) must not hide that run.
     with _transaction() as conn:
-        row = conn.execute(
+        row = _run_one(
+            conn,
             """SELECT * FROM executions WHERE job_id=? AND status != 'missed'
                ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT 1""",
             (job_id,),
+            read_only=True,
         ).fetchone()
     record = dict(row) if row is not None else None
     if not record or record.get("status") not in ("claimed", "running"):
@@ -738,10 +865,12 @@ def live_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
         return {}
     placeholders = ",".join("?" for _ in clean)
     with _transaction() as conn:
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             f"""SELECT * FROM executions WHERE job_id IN ({placeholders}) AND status IN ('claimed', 'running')
                ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC""",
             clean,
+            read_only=True,
         ).fetchall()
     live: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -759,7 +888,8 @@ def latest_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
     # One windowed sort: a per-row correlated ORDER BY julianday() cannot use the index and
     # grows quadratically with history (~90 ms at 1000 rows).
     with _transaction() as conn:
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             f"""SELECT e.* FROM executions e WHERE e.id IN (
                   SELECT id FROM (
                     SELECT id, ROW_NUMBER() OVER (
@@ -769,5 +899,6 @@ def latest_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
                     FROM executions WHERE job_id IN ({placeholders}))
                   WHERE rn=1)""",
             clean,
+            read_only=True,
         ).fetchall()
     return {row["job_id"]: dict(row) for row in rows}

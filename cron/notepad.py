@@ -110,20 +110,30 @@ def set_note(job_id: str, key: str, value: str) -> dict[str, Any]:
     return {"job_id": job_id, "key": key, "value": value, "updated_at": now}
 
 
+def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+    from cron.storage import run_one
+
+    return run_one(conn, sql, parameters, read_only=read_only)
+
+
 def get_note(job_id: str, key: str) -> Optional[str]:
     with _transaction() as conn:
-        row = conn.execute(
+        row = _run_one(
+            conn,
             "SELECT value FROM cron_notepad WHERE job_id=? AND key=?",
             (str(job_id), str(key)),
+            read_only=True,
         ).fetchone()
     return None if row is None else row["value"]
 
 
 def delete_note(job_id: str, key: str) -> bool:
     with _transaction() as conn:
-        cur = conn.execute(
+        cur = _run_one(
+            conn,
             "DELETE FROM cron_notepad WHERE job_id=? AND key=?",
             (str(job_id), str(key)),
+            read_only=False,
         )
     return cur.rowcount > 0
 
@@ -131,10 +141,12 @@ def delete_note(job_id: str, key: str) -> bool:
 def list_notes(job_id: str) -> list[dict[str, Any]]:
     """All entries for one job, sorted by key."""
     with _transaction() as conn:
-        rows = conn.execute(
+        rows = _run_one(
+            conn,
             "SELECT job_id, key, value, updated_at FROM cron_notepad "
             "WHERE job_id=? ORDER BY key",
             (str(job_id),),
+            read_only=True,
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -147,8 +159,11 @@ def clear_notepad(job_id: str) -> int:
     if not is_primary_path(_current_notepad_file()) and not _current_notepad_file().exists():
         return 0
     with _transaction() as conn:
-        cur = conn.execute(
-            "DELETE FROM cron_notepad WHERE job_id=?", (str(job_id),)
+        cur = _run_one(
+            conn,
+            "DELETE FROM cron_notepad WHERE job_id=?",
+            (str(job_id),),
+            read_only=False,
         )
     return cur.rowcount
 
