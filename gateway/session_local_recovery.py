@@ -305,12 +305,15 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
                 entry.yolo = current.yolo
-                # Recovery is route state, not part of the frozen creation receipt.
-                # Replacing it with that receipt silently loses a committed pending
-                # continuation at cold startup (or revives an explicitly suspended route).
-                entry.resume_pending = current.resume_pending
-                entry.resume_reason = current.resume_reason
-                entry.last_resume_marked_at = current.last_resume_marked_at
+                # Persistence recovery is route state, not part of the frozen
+                # creation receipt. Preserve its committed continuation on cold
+                # startup. Legacy restart markers must NOT cross into the local
+                # canonical FIFO: they wrap its first queued human message as a
+                # synthetic recovery turn (the FIFO already owns restart decisions).
+                if str(current.resume_reason or '').startswith('persistence_unreachable:'):
+                    entry.resume_pending = current.resume_pending
+                    entry.resume_reason = current.resume_reason
+                    entry.last_resume_marked_at = current.last_resume_marked_at
                 entry.suspended = current.suspended
             entry.origin = source
             store._entries[route] = entry

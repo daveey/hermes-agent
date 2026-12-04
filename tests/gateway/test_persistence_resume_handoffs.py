@@ -132,6 +132,28 @@ async def test_failed_marker_clear_keeps_cache_retryable(interrupted, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['restart_interrupted', 'restart_timeout', 'shutdown_timeout'])
+async def test_legacy_restart_marker_does_not_wrap_canonical_fifo(interrupted, tmp_path, reason):
+    authority, _, ref, _, calls = interrupted
+    route = authority.sessions[ref.session_id].route
+    await authority.runner.async_session_store.mark_resume_pending(route, reason=reason)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    restarted = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
+    try:
+        restored = restarted.sessions[ref.session_id]
+        entry = runner.session_store._entries[restored.route]
+        # Canonical FIFO decisions already cover graceful interruption and unknown
+        # work. A legacy marker must not rewrite its first queued human input.
+        assert not entry.resume_pending, entry.to_dict()
+        assert entry.resume_reason is None, entry.to_dict()
+        assert calls == ['original']
+    finally:
+        for handle in restarted.orphan_closes.values():
+            handle.cancel()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_startup_publication_on_fresh_owner_resumes_once(interrupted, tmp_path):
     from gateway.session_local_startup import recover_local_sessions_async
     from gateway.session_runtime_workers import mutation_tasks
