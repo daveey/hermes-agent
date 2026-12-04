@@ -56,17 +56,32 @@ _CARD_404_MAX_ENTRIES = 2048
 _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
-_CARD_STAMP_TTL_S = 3.0
-_CARD_STAMP_DETAIL_TTL_S = 15.0
+_CARD_STAMP_TTL_S = 5.0
+_CARD_STAMP_DETAIL_TTL_S = 120.0
 _CARD_STAMP_CACHE = BoundedTTLCache(max_entries=1024)
 _CARD_STAMP_DETAIL_CACHE = BoundedTTLCache(max_entries=512)
+# Panel link hydration (wait targets / parent refs) only renders cosmetic UI metadata;
+# caching 404s for 60s avoids hammering CP for deleted or malformed referenced card IDs
+# while keeping direct get_card() CARD_404_TTL_S <= _KANBAN_READ_CACHE_TTL_S.
+_PANEL_LINK_404_TTL_S = 60.0
+_PANEL_LINK_404_CACHE = BoundedTTLCache(max_entries=1024)
 _WORKERS_LIST_CACHE = SingleFlightTTLCache(max_entries=16)
 _WORKERS_LIST_TTL_S = 5.0
 _ETAG_PATHS = frozenset({"/v1/cards", "/v1/workers"})
-_ETAG_CACHE_MAX = 128
+_ETAG_CARD_NON_DETAIL_TAILS = frozenset({"wait-history", "throughput"})
+_ETAG_CACHE_MAX = 1024
 _ETAG_LOCK = threading.Lock()
 _ETAG_CACHE: OrderedDict[tuple[str, str], tuple[str, dict[str, Any]]] = OrderedDict()
 _SUBCLASS_SCOPE_IDS = itertools.count(1)
+
+
+def _is_etag_path(path: str) -> bool:
+    if path in _ETAG_PATHS:
+        return True
+    if path.startswith("/v1/cards/"):
+        tail = path[len("/v1/cards/"):]
+        return bool(tail) and "/" not in tail and tail not in _ETAG_CARD_NON_DETAIL_TAILS
+    return False
 
 
 def _card_list_stamp(card: Mapping[str, Any]) -> tuple[Any, ...] | None:
@@ -130,14 +145,24 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
         _CARD_404_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
         _CARD_STAMP_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
         _CARD_STAMP_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+        _PANEL_LINK_404_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
+        quoted_cid = urllib.parse.quote(cid, safe="")
+        detail_suffix = f"/v1/cards/{quoted_cid}"
+        with _ETAG_LOCK:
+            for ek in list(_ETAG_CACHE.keys()):
+                ek_url = ek[0]
+                ek_path = urllib.parse.urlsplit(ek_url).path
+                if ek_path == "/v1/cards" or ek_path == detail_suffix:
+                    _ETAG_CACHE.pop(ek, None)
     else:
         _CARD_DETAIL_CACHE.invalidate()
         _CARD_404_CACHE.invalidate()
         _CARD_STAMP_CACHE.invalidate()
         _CARD_STAMP_DETAIL_CACHE.invalidate()
+        _PANEL_LINK_404_CACHE.invalidate()
         _WORKERS_LIST_CACHE.invalidate()
-    with _ETAG_LOCK:
-        _ETAG_CACHE.clear()
+        with _ETAG_LOCK:
+            _ETAG_CACHE.clear()
     _OPEN_CARDS_CACHE = None
 
 
@@ -291,7 +316,7 @@ class AuroraKanbanClient:
             headers["Content-Type"] = "application/json"
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
-        use_etag = method_up == "GET" and path in _ETAG_PATHS
+        use_etag = method_up == "GET" and _is_etag_path(path)
         etag_key: tuple[str, str] | None = None
         cached_payload: dict[str, Any] | None = None
         if use_etag:

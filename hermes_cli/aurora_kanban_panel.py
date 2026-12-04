@@ -1031,11 +1031,26 @@ def _hydrate_panel_upstream(
             return raw_by_id[pid]
         if pid in parent_cache:
             return parent_cache[pid]
+        scope_fn = getattr(cli, "_cache_scope", None)
+        link_404_key = (scope_fn(), pid) if callable(scope_fn) else None
+        if link_404_key is not None and ak.poller_reads_active():
+            neg_hit, _ = ak._PANEL_LINK_404_CACHE.get(link_404_key)
+            if neg_hit:
+                parent_cache[pid] = None
+                return None
+        gen_link_404 = ak._PANEL_LINK_404_CACHE.generation()
         try:
             res = cli.get_card(pid)
             pcard = res.get("card") if isinstance(res, Mapping) else None
             parent_cache[pid] = pcard if isinstance(pcard, Mapping) and pcard.get("id") else None
-        except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
+        except ak.AuroraKanbanError as exc:
+            if exc.status == 404 and link_404_key is not None and ak.poller_reads_active():
+                ak._PANEL_LINK_404_CACHE.put(
+                    link_404_key, True, ttl_s=ak._PANEL_LINK_404_TTL_S, expected_gen=gen_link_404
+                )
+            _log.debug("aurora_kanban: parent card %s fetch failed", pid, exc_info=True)
+            parent_cache[pid] = None
+        except (OSError, ValueError, TypeError):
             _log.debug("aurora_kanban: parent card %s fetch failed", pid, exc_info=True)
             parent_cache[pid] = None
         return parent_cache[pid]
@@ -1186,9 +1201,23 @@ def session_card_detail_for_panel(
 
     link_tasks: list[dict[str, Any]] = []
     for lid in link_ids[:8]:
+        scope_fn = getattr(cli, "_cache_scope", None)
+        link_404_key = (scope_fn(), lid) if callable(scope_fn) else None
+        if link_404_key is not None and ak.poller_reads_active():
+            neg_hit, _ = ak._PANEL_LINK_404_CACHE.get(link_404_key)
+            if neg_hit:
+                continue
+        gen_link_404 = ak._PANEL_LINK_404_CACHE.generation()
         try:
             lraw = cli.get_card(lid)
-        except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
+        except ak.AuroraKanbanError as exc:
+            if exc.status == 404 and link_404_key is not None and ak.poller_reads_active():
+                ak._PANEL_LINK_404_CACHE.put(
+                    link_404_key, True, ttl_s=ak._PANEL_LINK_404_TTL_S, expected_gen=gen_link_404
+                )
+            _log.debug("aurora_kanban: linked card %s fetch failed", lid, exc_info=True)
+            continue
+        except (OSError, ValueError, TypeError):
             _log.debug("aurora_kanban: linked card %s fetch failed", lid, exc_info=True)
             continue
         lcard = lraw.get("card") if isinstance(lraw, Mapping) else None
