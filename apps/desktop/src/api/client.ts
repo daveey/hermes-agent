@@ -81,8 +81,11 @@ const PARENT_ATTACH_REQUIRED = new Set(['session.branch_stored', 'session.branch
 
 // Canonical-only identity keys. The legacy `hermes serve` contract refuses an unknown key as
 // version skew (4000), so they are stripped on a non-canonical dial. `prompt.submit` keeps its
-// `submission_id` on purpose: the submit path retries identityless on that exact refusal and
-// records the send as legacy-attempted, which a silent strip here would hide. A message-level
+// `submission_id` on purpose: a current `hermes serve` admits it idempotently and answers the
+// canonical receipt (tui_gateway/prompt_submissions.py); only a pre-identity backend still refuses
+// it, and the submit path retries identityless on that exact refusal and records the send as
+// legacy-attempted, which a silent strip here would hide. That fallback (legacySubmissionPolicy)
+// exists only for such backends. A message-level
 // `session.branch` keeps its legacy `count` prefix; only the canonical row boundary is dropped.
 const LEGACY_STRIP: Record<string, string[]> = {
   'session.create': ['request_id'],

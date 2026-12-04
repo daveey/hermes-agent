@@ -45,6 +45,9 @@ class PromptSubmitParams(SessionParams):
     confirm_empty_truncate: bool | None = None
     confirm_deep_truncate: bool | None = None  # send when the cut archives >1 user turn (enforced next release)
     rebind_survivor_row_ids: list[int] | None = None
+    # Client-minted admission identity: a resend with the same id answers the original admission
+    # (``tui_gateway/prompt_submissions.py``) instead of running the prompt again.
+    submission_id: str | None = None
     # In-process only: injected by the hosted-room / bot-relay handlers, never accepted from a
     # client (a client dict for ``_turn_author`` answers 4124). Excluded from the rendered wire.
     hosted_task: JsonValue | None = Field(default=None, exclude=True, alias="_hosted_task")
@@ -59,6 +62,9 @@ class PromptSubmitStatus(WireEnum):
     queued = "queued"
     steered = "steered"
     redirected = "redirected"
+    # Canonical admission states, answered whenever the submit carried a ``submission_id``.
+    started = "started"
+    terminal = "terminal"
 
 
 class PromptSubmitResult(Result):
@@ -78,6 +84,9 @@ class PromptSubmitResult(Result):
     # the OWNER's FIFO (``status: queued``) and runs there after the current turn; nothing runs here.
     admission_id: str | None = None
     forwarded: bool | None = None
+    # Echo of the submit's ``submission_id``; ``session_id`` only on a replayed (deduplicated) admission.
+    submission_id: str | None = None
+    session_id: str | None = None
 
 
 method("prompt.submit", params=PromptSubmitParams, result=PromptSubmitResult,

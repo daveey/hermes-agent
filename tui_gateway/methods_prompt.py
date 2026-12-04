@@ -762,7 +762,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
             why = "an image cannot join its queue, so it was removed from this message"
     else:
         try:
-            receipt = owner_forward.forward_prompt(sid, session, text)
+            receipt = owner_forward.forward_prompt(sid, session, text, submission_id=_submission_id_param(params))
         except owner_forward.OwnerNotRunning:
             return not_owned  # no gateway runs the ledger's work: it will not end on its own
         except owner_forward.OwnerUnconfirmed:
@@ -857,6 +857,27 @@ from gateway.session_surface import SURFACES as _CLIENT_SURFACES
 
 @method("prompt.submit")
 def _(rid, params: dict) -> dict:
+    """Admit a prompt at most once per ``submission_id`` (``prompt_submissions``); identityless sends as before."""
+    submission_id = _submission_id_param(params)
+    if submission_id is None:
+        return _prompt_submit_admit(rid, params)
+    session, err = _sess_nowait(params, rid)
+    if err:
+        return err
+    if (replayed := _submission_replay(rid, params.get("session_id", ""), session, submission_id)) is not None:
+        return replayed
+    try:
+        response = _prompt_submit_admit(rid, params)
+    except BaseException:
+        _submission_release(session, submission_id)
+        raise
+    if not isinstance(response, dict) or response.get("error"):
+        _submission_release(session, submission_id)
+        return response
+    return _submission_admitted(params.get("session_id", ""), session, submission_id, response)
+
+
+def _prompt_submit_admit(rid, params: dict) -> dict:  # health: allow CC -- the existing prompt.submit body, moved unchanged under a name so the identity wrapper above can call it; its CC is main's
     from hermes_cli.input_sanitize import sanitize_user_prompt_text
     sid = params.get("session_id", "")
     raw_text = params.get("text", "")
@@ -946,7 +967,7 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4009, "session busy")
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind)
+            display_kind=display_kind, submission_id=_submission_id_param(params))
         if busy_response is not None:
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")

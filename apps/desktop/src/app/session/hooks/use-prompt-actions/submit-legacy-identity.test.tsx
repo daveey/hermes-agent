@@ -304,3 +304,26 @@ describe('retained sends reaching a legacy backend', () => {
     expect(notices()).toEqual([en.promptNotices.legacySendUnconfirmed])
   })
 })
+
+describe('a current `hermes serve` backend', () => {
+  it('a current `hermes serve` admits the identity itself: one send, no identityless retry', async () => {
+    // tui_gateway/prompt_submissions.py: the sidecar accepts `submission_id` and answers the
+    // canonical receipt, so the 4000 -> sendIdentityless fallback is never taken.
+    const submits: Array<Record<string, unknown>> = []
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method !== 'prompt.submit') {return {} as never}
+      submits.push(params!)
+
+      return { status: 'started', submission_id: params!.submission_id } as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness onReady={h => (handle = h)} rawAdmissionReceipts refreshSessions={async () => undefined} requestGateway={requestGateway} />
+    )
+    expect(await handle!.submitText('hi serve')).toBe(true)
+    expect(submits).toHaveLength(1)
+    expect(submits[0]).toMatchObject({ text: 'hi serve', submission_id: expect.any(String) })
+  })
+})
