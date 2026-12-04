@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import random
 import re
 import secrets
@@ -16,6 +17,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
@@ -593,6 +595,7 @@ def repair_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) ->
     (locked/busy) still propagates raw: a locked healthy DB must not be
     quarantined."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _assert_sqlite_path_write_allowed(path)
     try:
         resolved = path.resolve()
     except OSError:
@@ -757,6 +760,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     :func:`kanban_db_path` (``HERMES_KANBAN_DB`` -> ``HERMES_KANBAN_BOARD`` ->
     ``<root>/kanban/current`` -> ``default``)."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _assert_sqlite_path_write_allowed(path)
     from agent.delegation_context import kanban_path_is_fenced
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
@@ -847,6 +851,7 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     migration pass — callers that know the on-disk schema may have drifted
     (tests writing legacy event kinds, external upgrades) use it to force it."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    _assert_sqlite_path_write_allowed(path)
     _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
@@ -1269,15 +1274,149 @@ def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
             time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
 
 
+_AURORA_SQLITE_WRITE_REFUSED = (
+    "Aurora owns the default Kanban board; direct SQLite writes are disabled. "
+    "Use hermes kanban or AuroraKanbanClient; no local fallback is permitted."
+)
+_DB_IDENTITY_ERRORS = (
+    sqlite3.Error,
+    TypeError,
+    ValueError,
+    KeyError,
+    IndexError,
+    OSError,
+    AttributeError,
+)
+
+
+def _decode_sqlite_text(value: Any) -> str:
+    """Decode a ``PRAGMA database_list`` text cell across ``text_factory`` modes."""
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return os.fsdecode(bytes(value))
+    raise TypeError(f"unsupported SQLite database_list value type: {type(value).__name__}")
+
+
+def _extract_database_list_entry(row: Any) -> tuple[str, str]:
+    """Extract ``(schema_name, filename)`` from one ``PRAGMA database_list`` row."""
+    if isinstance(row, Mapping):
+        for name_key, file_key in (("name", "file"), (b"name", b"file")):
+            if name_key in row and file_key in row:
+                return _decode_sqlite_text(row[name_key]), _decode_sqlite_text(row[file_key])
+        raise ValueError("PRAGMA database_list mapping row missing 'name'/'file'")
+    if len(row) != 3 or not isinstance(row[0], int) or isinstance(row[0], bool):
+        raise ValueError("PRAGMA database_list row does not match (seq, name, file)")
+    return _decode_sqlite_text(row[1]), _decode_sqlite_text(row[2])
+
+
+def _conn_database_entries(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Return all ``(schema_name, filename)`` entries attached to *conn*.
+
+    Uses a raw cursor with ``row_factory = None`` so custom row factories
+    (such as ``dict`` row factories) cannot break positional unpacking, decodes
+    ``bytes``/``bytearray`` ``text_factory`` outputs via :func:`os.fsdecode`,
+    bypasses arbitrary custom ``text_factory`` callables via ``CAST(... AS BLOB)``,
+    and requires ``main`` to be present so authorizers returning ``SQLITE_DENY``
+    or ``SQLITE_IGNORE`` on ``PRAGMA database_list`` cannot masquerade as ``:memory:``.
+    """
+    tf = getattr(conn, "text_factory", str)
+    known_tf = tf in (str, bytes, bytearray, memoryview, os.fsdecode, _kb._lossy_text)
+    if hasattr(conn, "cursor"):
+        cur = conn.cursor()
+        try:
+            with contextlib.suppress(AttributeError, TypeError):
+                cur.row_factory = None
+            if known_tf:
+                raw_rows = cur.execute("PRAGMA database_list").fetchall()
+            else:
+                raw_rows = cur.execute(
+                    "SELECT seq, CAST(name AS BLOB), CAST(file AS BLOB) FROM pragma_database_list"
+                ).fetchall()
+        finally:
+            with contextlib.suppress(sqlite3.Error, AttributeError):
+                cur.close()
+    else:
+        if not known_tf:
+            raise TypeError("cannot verify custom text_factory without cursor support")
+        raw_rows = list(conn.execute("PRAGMA database_list") or ())
+    entries = [_extract_database_list_entry(row) for row in raw_rows]
+    if not any(name == "main" for name, _ in entries):
+        raise sqlite3.DatabaseError("PRAGMA database_list did not report main schema")
+    return entries
+
+
 def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
     """Filesystem path of *conn*'s main database (None for in-memory / unreadable)."""
     try:
-        for _seq, name, file in conn.execute("PRAGMA database_list") or ():
+        for name, file in _conn_database_entries(conn):
             if name == "main":
                 return file or None
-    except (sqlite3.Error, TypeError, ValueError):
-        pass
+    except _DB_IDENTITY_ERRORS:
+        return None
     return None
+
+
+def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None:
+    """Reject Kanban mutations from ``delegate_task`` child contexts.
+
+    The tool/CLI fast-fail guards are UX, not a trust boundary (a child can shell
+    out or import this module); the invariant lives here so every ``write_txn``
+    user and board-metadata mutator fails closed before touching durable state.
+    *path* is the board DB / metadata root being mutated; ``None`` means the
+    lineage's own board (``kanban_home()``).
+    """
+    from agent.delegation_context import kanban_path_is_fenced
+
+    if kanban_path_is_fenced(_kb.kanban_home() if path is None else path):
+        raise PermissionError("delegate_task child contexts cannot mutate Kanban tasks or boards")
+
+
+def _paths_refer_to_same_db(candidate: Path, live: Path) -> bool:
+    with contextlib.suppress(OSError):
+        if os.path.samefile(candidate, live):
+            return True
+    try:
+        return candidate.resolve() == live.resolve()
+    except OSError:
+        return os.path.abspath(candidate) == os.path.abspath(live)
+
+
+def assert_sqlite_write_allowed(conn: sqlite3.Connection) -> None:
+    """Fail closed for legacy writers targeting the Aurora-owned default board.
+
+    Inspect every attached schema on *conn* (not just ``main``, and not the
+    selected board or an environment DB pin): unqualified table names resolve
+    across attached schemas when ``main`` is ``:memory:`` or lacks ``tasks``,
+    and callers can pass a raw ``sqlite3`` connection, custom row/text
+    factories, or an alias/hardlink of the live file. If connection identity
+    cannot be verified while Aurora is enabled, fail closed before ``BEGIN``.
+    Scratch, proven in-memory and nondefault boards retain their SQLite semantics.
+    """
+    from hermes_cli import aurora_kanban
+
+    if not aurora_kanban.is_enabled():
+        return
+    try:
+        entries = _conn_database_entries(conn)
+    except Exception as exc:
+        raise RuntimeError(_AURORA_SQLITE_WRITE_REFUSED) from exc
+    for _schema_name, filename in entries:
+        if filename:
+            _assert_sqlite_path_write_allowed(Path(filename))
+
+
+def _assert_sqlite_path_write_allowed(candidate: Path) -> None:
+    """Fence implicit schema/WAL writes as well as explicit task mutations."""
+    from hermes_cli import aurora_kanban
+
+    if not aurora_kanban.is_enabled():
+        return
+    live = _kb.kanban_home() / "kanban.db"
+    if _paths_refer_to_same_db(candidate, live):
+        raise RuntimeError(_AURORA_SQLITE_WRITE_REFUSED)
 
 
 @contextlib.contextmanager
@@ -1291,7 +1430,16 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     (``complete_task`` & co.) must never run under an open outer transaction,
     since those side effects would fire while the outer txn can still roll back.
     """
-    _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
+    assert_sqlite_write_allowed(conn)
+    try:
+        attached_files = [file for _, file in _conn_database_entries(conn) if file]
+    except _DB_IDENTITY_ERRORS:
+        attached_files = []
+    if attached_files:
+        for db_file in attached_files:
+            _kb._assert_not_delegated_child_mutation(db_file)
+    else:
+        _kb._assert_not_delegated_child_mutation(None)
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
             raise RuntimeError(
