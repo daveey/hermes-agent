@@ -62,6 +62,7 @@ from ._codec import (
 )
 from ._sessions import AuroraSessions
 from ._notices import AuroraNotices
+from ._submission_events import AuroraSubmissionEvents
 from ._transport import quote
 
 __all__ = ["AuroraMessages"]
@@ -97,7 +98,7 @@ def _to_message_record(row: TranscriptRow) -> MessageRecord:
     )
 
 
-class AuroraMessages(AuroraNotices, UnsupportedRepository):
+class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepository):
     _name = "messages"
     _protocol = MessageRepository
 
@@ -967,6 +968,8 @@ class AuroraMessages(AuroraNotices, UnsupportedRepository):
             query=params,
             entity_id=str(session_id),
         )
+        if event_kind == "prompt.submission":
+            self._validate_submission_page(session_id, out, after_id, params["limit"])
         if not out:
             return ()
         events = [

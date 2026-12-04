@@ -170,12 +170,21 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                      "session_id": sid})
 
 
-def _submission_release(session: dict, submission_id: str) -> None:
-    """Release only a definitely refused admission, never an exception with uncertain side effects."""
+def _submission_release(session: dict, submission_id: str, *, refused_forward: bool = False) -> None:
+    """Release proven refusals only; forwarding requires explicit evidence of no handoff/commit."""
     with _RESERVE_LOCK:
-        nonce = session.get("_submission_reservations", {}).pop(submission_id, None)
+        tokens = session.get("_submission_forward_tokens" if refused_forward else "_submission_reservations", {})
+        nonce = tokens.get(submission_id)
         if nonce:
-            _submission_transition(session, submission_id, "refused", nonce)
+            if _submission_transition(session, submission_id, "refused", nonce) is None:
+                return  # failed release retains durable custody and reconciliation uncertainty
+            tokens.pop(submission_id, None)
+            if refused_forward:
+                with session["history_lock"]:
+                    session.get("_submission_owner_unresolved", set()).discard(submission_id)
+                    session.get("_submission_owner_pending", {}).pop(submission_id, None)
+                    session.get("_submission_owner_states", {}).pop(submission_id, None)
+                    session.get("_submission_owner_observed", set()).discard(submission_id)
         _submission_ledger(session).pop(submission_id, None)
 
 

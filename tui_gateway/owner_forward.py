@@ -61,6 +61,10 @@ class OwnerNotRunning(OwnerUnavailable):
     """No ready gateway serves the home: nothing will end the ledger's work on its own."""
 
 
+class OwnerRefused(OwnerUnavailable):
+    """The owner explicitly refused before its admission commit; no work was accepted."""
+
+
 class OwnerUnconfirmed(OwnerUnavailable):
     """The owner's admission receipt did not arrive in time. The relay keeps going, so the prompt
     may still be (or already be) queued there: never "nothing was sent", never a retry."""
@@ -178,7 +182,7 @@ class _Relay:
             # The owner names its refusal in ``data.reason``; ``message`` may be a display string.
             reason = exc.data.get("reason", str(exc)) if isinstance(exc, GatewayRPCError) else None
             if isinstance(reason, str) and reason in _REFUSED_BEFORE_COMMIT:
-                raise
+                raise OwnerRefused("the gateway refused it") from exc
             raise OwnerUnconfirmed("the gateway did not confirm it") from exc
 
     def _owner_state(self, admission_id: str, status: str) -> None:

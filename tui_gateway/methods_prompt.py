@@ -766,12 +766,18 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         try:
             receipt = owner_forward.forward_prompt(sid, session, text, submission_id=_submission_id_param(params))
         except owner_forward.OwnerNotRunning:
-            return not_owned  # no gateway runs the ledger's work: it will not end on its own
+            identity = _submission_id_param(params)
+            if identity is not None:
+                _submission_release(session, identity, refused_forward=True)
+            return not_owned  # discovery failed before any handoff
         except owner_forward.OwnerUnconfirmed:
             return _err(rid, 4090, "The gateway is running a turn in this chat and did not confirm your message"
                         " in time. It may already be queued there: check the chat before sending it again.",
                         {"reason": SESSION_OWNER_UNCONFIRMED})
         except Exception as exc:  # every owner failure is the same named refusal
+            identity = _submission_id_param(params)
+            if identity is not None and isinstance(exc, owner_forward.OwnerRefused):
+                _submission_release(session, identity, refused_forward=True)
             logger.info("forwarding prompt for %s to the owner failed: %s",
                         session.get("session_key") or sid, exc, exc_info=True)
             why = str(exc) if isinstance(exc, owner_forward.OwnerUnavailable) else "the gateway refused it"
