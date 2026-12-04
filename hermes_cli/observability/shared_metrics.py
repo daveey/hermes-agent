@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from .shared_metrics_contract import (
 )
 from .shared_metrics_drift import conform_counter_dimensions, counter_dimensions_shape_is_known
 from .metrics_store.aurora import Connection as AuroraConnection, live_config
+from .metrics_store.handoff import admission
 
 
 _PACKAGE_SCHEMA_VERSION = "hermes.shared_metrics.v4"
@@ -210,14 +211,14 @@ class SharedMetricsStore:
     def __init__(
         self, database_path: Path | None = None, outbox_directory: Path | None = None
     ) -> None:
-        root = get_hermes_home() / "telemetry" / "shared_metrics"
+        self._home = get_hermes_home().expanduser().resolve()
+        root = self._home / "telemetry" / "shared_metrics"
         self.database_path = database_path or root / "metrics.sqlite3"
         self.outbox_directory = outbox_directory or root / "outbox"
         _ensure_private(self.database_path.parent, 0o700)
         _ensure_private(self.outbox_directory, 0o700)
-        self._primary = live_config(self.database_path)
-        if self._primary is None:
-            _ensure_private(self.database_path, 0o600)
+        self._live = self.database_path.expanduser().resolve() == root / "metrics.sqlite3"
+        self._primary = None
         self._ensure_schema()
         self._deferred: list[Callable[[sqlite3.Connection], None]] = []
         self._deferred_lock = threading.Lock()
@@ -514,15 +515,22 @@ class SharedMetricsStore:
     def _connection(
         self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS
     ) -> Iterator[sqlite3.Connection | AuroraConnection]:
-        connection = (AuroraConnection(self._primary) if self._primary is not None
-                      else sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000))
-        try:
-            connection.row_factory = sqlite3.Row
-            connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with admission(self._home) if self._live else nullcontext():
+            # Retained objects must reselect before every acquisition. Once selected,
+            # a removed receipt cannot return this object to SQLite.
+            if self._live:
+                self._primary = live_config(self.database_path, home=self._home) or self._primary
+            if self._primary is None:
+                _ensure_private(self.database_path, 0o600)
+            connection = (AuroraConnection(self._primary) if self._primary is not None
+                          else sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000))
+            try:
+                connection.row_factory = sqlite3.Row
+                connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+                with connection:
+                    yield connection
+            finally:
+                connection.close()
 
     @contextmanager
     def _write(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> Iterator[sqlite3.Connection]:

@@ -19,8 +19,8 @@ def receipt_path(home: Path) -> Path:
     return home / "shared-metrics-aurora-primary.json"
 
 
-def live_config(database_path: Path):
-    home = get_hermes_home().expanduser()
+def live_config(database_path: Path, *, home: Path | None = None):
+    home = home or get_hermes_home().expanduser()
     if database_path.expanduser().resolve() != (home / "telemetry/shared_metrics/metrics.sqlite3").resolve():
         return None
     try:

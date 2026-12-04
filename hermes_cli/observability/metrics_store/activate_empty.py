@@ -17,6 +17,7 @@ from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
 from .aurora import Connection, receipt_path
+from .handoff import admission
 
 
 def data_fence(path: Path) -> list[list[int | str] | None]:
@@ -54,9 +55,15 @@ def copy_empty_state(path: Path, config) -> None:
     connection = Connection(config)
     try:
         with connection:
-            for table, values in rows.items():
-                for row in values:
-                    connection.execute(f"INSERT INTO {table} VALUES (?,?) ON CONFLICT DO NOTHING", row)
+            for row in rows["telemetry_state"]:
+                connection.execute("INSERT INTO telemetry_state VALUES (?,?) ON CONFLICT DO NOTHING", row)
+            for row in rows["consent_marks"]:
+                connection.execute(
+                    "INSERT INTO consent_marks(name,stamp) VALUES (?,?) ON CONFLICT(name)"
+                    " DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)", row)
+            marks = dict(connection.execute("SELECT name,stamp FROM consent_marks").fetchall())
+            if any(marks.get(name, "") < stamp for name, stamp in rows["consent_marks"]):
+                raise RuntimeError("consent clock catch-up parity failed")
     finally:
         connection.close()
 
@@ -73,19 +80,19 @@ def activate(*, quiet_seconds: float = 5.0) -> dict:
         raise ValueError("Aurora primary configuration required")
     config = replace(config, scope="metrics-" + config.scope)
     path = home / "telemetry/shared_metrics/metrics.sqlite3"
-    before = data_fence(path)
-    copy_empty_state(path, config)
-    time.sleep(quiet_seconds)
-    if data_fence(path) != before:
-        raise RuntimeError("source changed during quiet window; retry without activation")
-    receipt = {"version": 1, "scope": config.scope, "source_fence": before,
-               "activated_at": time.time(), "history": "verified-empty-opted-out"}
-    atomic_json_write(receipt_path(home), receipt, mode=0o600, fsync_dir=True)
-    # Existing old processes may have completed a startup reconciliation at activation.
-    # Never roll back the receipt on failure: activation is sticky, not SQLite fallback.
-    copy_empty_state(path, config)
-    receipt["post_activation_fence"] = data_fence(path)
-    atomic_json_write(receipt_path(home), receipt, mode=0o600, fsync_dir=True)
+    with admission(home):
+        before = data_fence(path)
+        copy_empty_state(path, config)
+        time.sleep(quiet_seconds)
+        if data_fence(path) != before:
+            raise RuntimeError("source changed during quiet window; retry without activation")
+        receipt = {"version": 1, "scope": config.scope, "source_fence": before,
+                   "activated_at": time.time(), "history": "verified-empty-opted-out"}
+        atomic_json_write(receipt_path(home), receipt, mode=0o600, fsync_dir=True)
+        # Admission remains fenced through catch-up. A failure keeps primary sticky.
+        copy_empty_state(path, config)
+        receipt["post_activation_fence"] = data_fence(path)
+        atomic_json_write(receipt_path(home), receipt, mode=0o600, fsync_dir=True)
     return receipt
 
 

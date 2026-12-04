@@ -13,7 +13,7 @@ from hermes_cli.observability.metrics_store.aurora import receipt_path
 @pytest.fixture
 def empty_home(tmp_path, monkeypatch):
     monkeypatch.setattr(shared_metrics, 'get_hermes_home', lambda: tmp_path)
-    monkeypatch.setattr(shared_metrics, 'live_config', lambda path: None)
+    monkeypatch.setattr(shared_metrics, 'live_config', lambda path, **kwargs: None)
     store = shared_metrics.SharedMetricsStore()
     monkeypatch.setattr(activation, 'get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr(activation, 'read_raw_config_readonly', lambda: {'telemetry': {'shared_metrics': {'enabled': False, 'send': False}}})
